@@ -5,12 +5,12 @@ use crate::runtime::graph_runtime::{PortConnectionQueryResult, PortConnectionSum
 use super::{ViewSession, ViewSessionError, WeakViewSession};
 
 impl ViewSession {
-    /// Resolves ordered summaries and exact work under one authoritative runtime-state borrow.
+    /// Resolves ordered summaries and exact work under one authoritative graph-source borrow.
     pub fn port_connection_summaries(
         &self,
         ports: &[PortId],
     ) -> Result<PortConnectionQueryResult<PortConnectionSummaryBatch>, ViewSessionError> {
-        self.runtime()?
+        self.source()?
             .port_connection_summaries(ports)
             .map_err(Into::into)
     }
@@ -22,7 +22,7 @@ impl WeakViewSession {
         &self,
         ports: &[PortId],
     ) -> Result<PortConnectionQueryResult<PortConnectionSummaryBatch>, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime.port_connection_summaries(ports).map_err(Into::into)
+        let (_, source) = self.open_capability()?;
+        source.port_connection_summaries(ports).map_err(Into::into)
     }
 }

@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
-use std::rc::Rc;
 
 use jellyflow_core::core::{CanvasPoint, CanvasRect, CanvasSize, NodeId, PortDirection, PortId};
 
 use crate::runtime::adapter_protocol::{PublishedPortGeometry, ViewPoint};
 use crate::runtime::graph_runtime::{
     ConnectionAdmissionCursor, ConnectionAdmissionOutcome, ConnectionAdmissionWork, GraphRevision,
-    PortInstanceKey, RuntimeShared,
+    GraphSource, PortInstanceKey,
 };
 use crate::runtime::interaction::{
     ConnectionGestureBinding, ConnectionProbe, ConnectionProbeTarget, ConnectionProbeTargetIdentity,
@@ -600,8 +599,8 @@ impl ViewSession {
         &self,
         query: ConnectionProbeQuery,
     ) -> Result<ConnectionProbeQueryOutcome, ConnectionProbeQueryError> {
-        let runtime = self.runtime()?;
-        connection_probe_page(&self.shared, &runtime, query)
+        let source = self.source()?;
+        connection_probe_page(&self.shared, &source, query)
     }
 }
 
@@ -610,23 +609,23 @@ impl WeakViewSession {
         &self,
         query: ConnectionProbeQuery,
     ) -> Result<ConnectionProbeQueryOutcome, ConnectionProbeQueryError> {
-        let (view, runtime) = self.open_capability()?;
-        connection_probe_page(&view, &runtime, query)
+        let (view, source) = self.open_capability()?;
+        connection_probe_page(&view, &source, query)
     }
 }
 
 fn connection_probe_page(
     view: &ViewShared,
-    runtime: &Rc<RuntimeShared>,
+    source: &GraphSource,
     query: ConnectionProbeQuery,
 ) -> Result<ConnectionProbeQueryOutcome, ConnectionProbeQueryError> {
-    let graph = runtime.snapshot().map_err(ViewSessionError::from)?;
+    let graph = source.snapshot().map_err(ViewSessionError::from)?;
     let entry_budget = query.entry_budget;
     if let ConnectionProbeRequest::Start { intent, .. } = &query.request {
         if intent.provenance() != graph.provenance() {
             return Err(ViewSessionError::ForeignInteractionFacts.into());
         }
-        let policy = runtime.policy().map_err(ViewSessionError::from)?;
+        let policy = source.policy().map_err(ViewSessionError::from)?;
         if !intent.is_interactive(&graph, policy) {
             return Err(ViewSessionError::StaleInteractionFacts.into());
         }
@@ -727,7 +726,7 @@ fn connection_probe_page(
             }
             let spatial_units = usize::try_from(work.spatial_work_units()).unwrap_or(usize::MAX);
             let remaining = entry_budget.saturating_sub(spatial_units);
-            let admission = runtime
+            let admission = source
                 .advance_connection_admission(
                     cursor
                         .admission

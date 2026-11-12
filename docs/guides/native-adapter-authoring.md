@@ -24,9 +24,11 @@ boundary, not base classes for other adapters.
 
 ## Ownership Map
 
-`GraphRuntime` is the only graph mutation authority. A `ViewSession` owns one view's viewport,
-selection, derived geometry, and revisioned adapter protocol. One or more explicitly attached
-`CanvasInteractionSession` values own independent gesture lifecycles and synchronously commit
+For a Jellyflow-authored document, `GraphRuntime` owns graph mutations and history.
+An `ExternalGraphDocument` instead publishes immutable facts from another domain owner and
+does not construct a writable runtime or history. A `ViewSession` owns one view's viewport,
+selection, derived geometry, and revisioned adapter protocol for either source. One or more
+explicitly attached `CanvasInteractionSession` values own independent gesture lifecycles and synchronously commit
 view-local selection and viewport changes through their bound weak view authority. The native
 adapter owns retained or immediate widget state, focus, IME, overlays, pointer capture, theme,
 painting, and conversion from framework events to normalized semantic input.
@@ -35,6 +37,36 @@ An application owns product behavior such as node controls, validation, dynamic-
 connection-search providers, labels, and command construction. An adapter may provide native
 helpers for its framework, but those helpers must preserve real graph identities and explicit
 revision checks.
+
+## External Document Facts
+
+Use `graph::ExternalGraphFacts` and `graph::ExternalGraphDocument` when the application already
+owns authored content, validation, commands, history and persistence. Supply a shared immutable
+`Arc<Graph>` and complete, unique, nonzero node, port and edge incarnation observations.
+Jellyflow checks graph structure and incarnation coverage without canonicalizing or copying
+the authored graph. The external domain remains responsible for its meaning.
+
+Retain the external document owner and attach ordinary `ViewSession`s. Repeated reads share
+the installed snapshot. After an original domain operation, call `publish` with the exact
+previous `GraphVersion` and its new facts. Successful publication advances the read version
+even when authored values are equal. Keep the domain's own document/revision separately;
+do not republish an unchanged observation merely to read it. Use `reset` on a domain
+incarnation change, including reopening equal bytes, to retire every old native identity.
+
+Stable source IDs are insufficient for live native identity. Renew the supplied incarnation
+when an entity is removed and restored, even if a reader observes only the restored result.
+Jellyflow derives opaque native keys from those observations. Incremental publication retains
+unchanged keys; reset replaces them all. Publication validates and compares complete facts,
+rebuilds indices and uses ordered maps; this interface does not promise incremental or strictly
+linear-time publication.
+
+Views retain independent selection, navigation and accepted layout. Closing one View leaves
+the others and the external document intact. Dropping the source terminalizes its Views.
+Nonempty command feedback and direct authored mutations return `ExternalMutationRequired`
+without closing a valid external View. Geometry-only feedback remains available.
+This read interface does not yet provide asynchronous external edit intents, their exact
+completions, or native automatic content-height writeback. Existing native managed mutations
+continue to require a writable `GraphRuntime`.
 
 ## Frame Protocol
 
@@ -57,9 +89,19 @@ collected batch cannot reach submission, settle it as a definite frame-preparati
 submission began but its outcome cannot be observed, settle it as outcome-unknown. Host close,
 retirement, panic unwinding, and dropped frame work must all release the batch exactly once.
 
+`ViewSession::submit_feedback` returns `FeedbackSubmissionFailure` on refusal. Inspect the
+original cause with `error()` or move it out with `into_parts()`. A pre-admission refusal
+returns `Some` of the original move-only feedback; after admission, the packet is unavailable
+for replay and existing partial receipts retain their meaning. Ownership recovery does not
+refresh a stale token. To remove unsupported commands, call `FrameFeedback::split_commands`
+on that returned packet, handle the moved commands explicitly, and submit its layout-only
+remainder using the same original token. Do not create a replacement frame to claim that the
+original packet was accepted.
+
 Content-derived size measurements are observations, not same-frame mutations. Queue a stable,
 revision-bound size intent only after render so it enters a later frame and cannot feed back into
-the measurement that produced it.
+the measurement that produced it. For external sources, use View-local layout feedback rather
+than an authored geometry command.
 
 ## Native Nodes And Ports
 
@@ -173,3 +215,32 @@ On November 12, 2026, the migrated adapter suite passed 519/519 tests, with no s
 These results qualify the changed adapter and product compilation, not foreign native
 execution, a new registry release or all graph-integrity findings. Broader repairs remain
 separate from the maintained-framework migration.
+
+## External Source Qualification
+
+The November 12 external Source prerequisite passes the full release Runtime/public suite:
+620/620, no skips, run `64c58d97-2287-4642-83b3-99a94752dabf`. It includes 15 crate-external
+Source tests and six new publication-impact tests, together with the existing command, frame,
+notification, geometry and lifecycle controls. The first public test build used a nonexistent
+`ViewportTransform::default`; it now constructs the exact valid transform through `new`.
+
+The final public Source replay passes 15/15, no skips, run
+`31d09c5e-7bdc-4565-b2b6-8e2836e51968`. The combined retained/egui adapter suite passes
+560/560 across 23 binaries, no skips, run `4ef357f9-62d0-48df-af6e-d821b623a85f`.
+That preserves 519 retained-adapter and 41 immediate-adapter controls. Two retained Host tests
+were migrated to inspect the same exact stale-frame causes through `failure.error()`;
+their environment and node-layout-generation assertions remain intact. All-target correctness
+Clippy passes for Runtime and both adapters. These results add no real-window or GPU run.
+
+The two producer/receiver source reviews found no concrete P1/P2 in the changed publication,
+notification, View, feedback-ownership and adapter paths. This is source review plus the stated
+CPU/public execution; it does not qualify asynchronous external authored edits, native
+content-height writeback, a complete external-domain native editor, foreign execution or
+numeric performance budgets. The supplied source remains externally authoritative.
+
+Use Rust `1.95.0`, serial Cargo, one build job and the existing target:
+
+```text
+cargo +1.95.0 nextest run --locked --release -p jellyflow-runtime --lib --tests --test-threads=1 --no-fail-fast --no-tests fail
+cargo +1.95.0 nextest run --locked --release -p jellyflow-open-gpui -p jellyflow-egui --lib --tests --test-threads=1 --no-fail-fast --no-tests fail
+```

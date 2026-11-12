@@ -46,14 +46,6 @@ impl Drop for MutationGuard<'_> {
     }
 }
 
-pub(super) struct NotificationDrainGuard<'a>(pub(super) &'a Cell<bool>);
-
-impl Drop for NotificationDrainGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum HistoryDirection {
     Undo,

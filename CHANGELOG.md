@@ -14,12 +14,25 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 - Capture native pointer activity with a stable `PointerCaptureHandle` and explicit button.
   Bind replacement elements with `track_pointer_capture`; capture leases no longer expose or
   rebind transient hitboxes.
+- `ViewSession::submit_feedback` now returns `FeedbackSubmissionFailure`. Use `error()` for
+  the original `FeedbackSubmissionError`, or `into_parts()` for that cause and ownership of
+  feedback refused before admission. After admission, no replayable packet is returned.
+
+### Added
+
+- `ExternalGraphFacts` and `ExternalGraphDocument` publish an external domain's immutable graph
+  and complete live-incarnation observations to ordinary independent Views, without creating
+  another writable runtime or history. Version-checked publication preserves unchanged native
+  keys; explicit reset retires every prior identity.
+- `FrameFeedback::split_commands` moves commands out while retaining the original frame token
+  and layout order, including a layout-only retry after unsupported external command refusal.
 
 ### Changed
 
 - Separate private graph facts, indices and query implementation from command history and
-  mutation hooks. This prepares external-document views; it does not yet add a public external
-  source or asynchronous command-completion interface.
+  mutation hooks. Views now read either the standalone runtime or an external immutable source.
+  Asynchronous external edit intents/completions and native automatic content-height writeback
+  remain outside this read interface.
 - Publish node, port and content measurements only through the original accepted-frame callbacks
   before submitting the complete view feedback. Targeted input and explicit wheel intent retain
   framework ownership of event routing, focus and pointer capture.

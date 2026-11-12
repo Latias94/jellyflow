@@ -209,12 +209,12 @@ impl RuntimeShared {
 }
 
 impl GraphReadState {
-    fn advance_connection_admission(
+    pub(super) fn advance_connection_admission(
         &self,
         cursor: &mut ConnectionAdmissionCursor,
         expected_version: GraphVersion,
         work_budget: usize,
-        has_profile: bool,
+        defer_type_admission: bool,
     ) -> ConnectionAdmissionOutcome {
         let version = GraphVersion::new(self.provenance, self.revision);
         if version != expected_version {
@@ -227,7 +227,7 @@ impl GraphReadState {
             if matches!(cursor.phase, AdmissionPhase::Finish) {
                 return ConnectionAdmissionOutcome::Accepted {
                     version,
-                    deferred: has_profile || cursor.requires_command_planning,
+                    deferred: defer_type_admission || cursor.requires_command_planning,
                     work: page_work,
                 };
             }
@@ -238,7 +238,7 @@ impl GraphReadState {
             match advance_without_or_with_work(
                 cursor,
                 self,
-                has_profile,
+                defer_type_admission,
                 &mut page_work,
                 &mut remaining,
             ) {
@@ -304,7 +304,7 @@ enum AdmissionStep {
 fn advance_without_or_with_work(
     cursor: &mut ConnectionAdmissionCursor,
     state: &GraphReadState,
-    has_profile: bool,
+    defer_type_admission: bool,
     page_work: &mut ConnectionAdmissionWork,
     remaining: &mut u64,
 ) -> AdmissionStep {
@@ -344,7 +344,7 @@ fn advance_without_or_with_work(
                 return AdmissionStep::NeedsBudget;
             }
             let resolved = cursor.resolved();
-            if has_profile {
+            if defer_type_admission {
                 cursor.requires_command_planning = true;
             } else {
                 match stored_type_admission(&state.graph, resolved) {

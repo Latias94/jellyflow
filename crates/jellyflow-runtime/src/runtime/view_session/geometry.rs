@@ -181,7 +181,7 @@ pub(super) enum InternalNodeIntersectionOutcome {
 
 impl ViewSession {
     pub fn geometry_snapshot(&self) -> Result<GeometrySnapshot, ViewSessionError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.geometry_snapshot()
     }
 
@@ -189,7 +189,7 @@ impl ViewSession {
         &self,
         query: NodeIntersectionQuery,
     ) -> Result<NodeIntersectionQueryOutcome, NodeIntersectionQueryError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.nodes_intersecting(query)
     }
 
@@ -198,7 +198,7 @@ impl ViewSession {
         &self,
         query: AlignmentSnapQuery,
     ) -> Result<AlignmentSnapQueryOutcome, ViewSessionError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.alignment_snap(query)
     }
 

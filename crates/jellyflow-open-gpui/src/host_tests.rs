@@ -662,7 +662,7 @@ fn mounted_host_scopes_environment_and_layout_invalidation_to_its_view(
     assert!(environment_changed);
     assert!(
         matches!(
-            &old_host_error,
+            old_host_error.error(),
             FeedbackSubmissionError::StaleFrame {
                 reason: StaleFrameReason::Environment,
                 ..
@@ -725,7 +725,7 @@ fn mounted_host_scopes_environment_and_layout_invalidation_to_its_view(
     assert!(layout_invalidated);
     assert!(
         matches!(
-            &stale_generation_error,
+            stale_generation_error.error(),
             FeedbackSubmissionError::StaleFrame {
                 reason: StaleFrameReason::NodeLayoutGeneration,
                 ..

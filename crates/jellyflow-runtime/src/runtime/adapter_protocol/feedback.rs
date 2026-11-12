@@ -293,6 +293,26 @@ pub struct FrameFeedback {
     pub(crate) operations: Vec<FeedbackOperation>,
 }
 
+impl FrameFeedback {
+    /// Separates commands while retaining the original frame authority and layout order.
+    ///
+    /// This does not execute or rebase commands, clone a token, or refresh stale layouts.
+    pub fn split_commands(mut self) -> (Self, Vec<GraphCommand>) {
+        let mut commands = Vec::new();
+        let mut layouts = Vec::new();
+        for operation in self.operations {
+            match operation {
+                FeedbackOperation::Command(command) => commands.push(command),
+                FeedbackOperation::Layout(layout) => {
+                    layouts.push(FeedbackOperation::Layout(layout))
+                }
+            }
+        }
+        self.operations = layouts;
+        (self, commands)
+    }
+}
+
 #[cfg(test)]
 impl FrameFeedback {
     pub(crate) fn duplicate_for_test(&self) -> Self {
@@ -420,6 +440,46 @@ pub enum FeedbackSubmissionError {
         source: ViewSessionError,
         receipt: Option<Box<FeedbackReceipt>>,
     },
+}
+
+/// An exact feedback failure and custody of operations that were not admitted.
+///
+/// A pre-admission refusal returns the original move-only feedback. Its token is still
+/// subject to ordinary frame validation; recovery never refreshes a stale basis. Once
+/// admission begins, the packet is unavailable for replay, including partial failure.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct FeedbackSubmissionFailure {
+    #[source]
+    error: FeedbackSubmissionError,
+    unsubmitted: Option<Box<FrameFeedback>>,
+}
+
+impl FeedbackSubmissionFailure {
+    pub(crate) fn before_admission(
+        error: FeedbackSubmissionError,
+        feedback: FrameFeedback,
+    ) -> Self {
+        Self {
+            error,
+            unsubmitted: Some(Box::new(feedback)),
+        }
+    }
+
+    pub(crate) fn after_admission(error: FeedbackSubmissionError) -> Self {
+        Self {
+            error,
+            unsubmitted: None,
+        }
+    }
+
+    pub fn error(&self) -> &FeedbackSubmissionError {
+        &self.error
+    }
+
+    pub fn into_parts(self) -> (FeedbackSubmissionError, Option<FrameFeedback>) {
+        (self.error, self.unsubmitted.map(|feedback| *feedback))
+    }
 }
 
 impl FeedbackSubmissionError {

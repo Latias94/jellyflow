@@ -5,12 +5,16 @@ the portable document model in `jellyflow-core` and framework-native adapters.
 
 ```text
 GraphRuntime -> ViewSession -> native adapter
+ExternalGraphDocument -> ViewSession -> native adapter
 ```
 
 ## Responsibilities
 
 - `GraphRuntime` owns the canonical graph, document revision, profiles, connection policy,
   version-checked commands, subscriptions, and undo/redo history.
+- `ExternalGraphDocument` publishes immutable graph and live-incarnation observations from an
+  application-owned document. It owns read publication and native lifetimes, with no writable
+  runtime, history or codec.
 - `ViewSession` owns view-local viewport state, selection, culling, routing, geometry, frame
   tokens, and feedback lifecycle. Multiple sessions can observe one runtime without sharing view
   state.
@@ -40,8 +44,40 @@ assert_eq!(view.graph_snapshot()?.revision(), 0);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-For a persisted document, register known kinds and migrators first, then publish only the canonical
-result:
+When another domain owns authored edits and history, publish its facts without constructing a
+second writable runtime:
+
+```rust
+use std::sync::Arc;
+use jellyflow_core::{Graph, GraphId};
+use jellyflow_runtime::graph::{
+    ExternalGraphDocument, ExternalGraphFacts, GraphRuntimePolicy,
+};
+use jellyflow_runtime::schema::NodeCatalog;
+use jellyflow_runtime::view::ViewSessionOptions;
+
+let graph = Arc::new(Graph::new(GraphId::new()));
+let facts = ExternalGraphFacts::new(graph, [], [], [])?;
+let source = ExternalGraphDocument::new(
+    NodeCatalog::new(),
+    GraphRuntimePolicy::default(),
+    facts,
+)?;
+let first = source.attach_view(ViewSessionOptions::default())?;
+let second = source.attach_view(ViewSessionOptions::default())?;
+assert!(first.graph_snapshot()?.ptr_eq(&second.graph_snapshot()?));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Nonempty graphs need complete, nonzero incarnation observations for nodes, ports and edges.
+Publish with the exact previous version after a domain operation; reset on domain replacement
+to retire all native keys. External Views accept local state and layout feedback, while authored
+mutations return `ExternalMutationRequired`. The
+[adapter guide](../../docs/guides/native-adapter-authoring.md#external-document-facts) records
+publication, feedback ownership and the remaining external mutation interface.
+
+For a Jellyflow-persisted document, register known kinds and migrators first, then publish only
+the canonical result:
 
 ```rust
 use jellyflow_runtime::graph::GraphRuntime;

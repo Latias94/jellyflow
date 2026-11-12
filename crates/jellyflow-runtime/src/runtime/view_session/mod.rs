@@ -1,4 +1,4 @@
-//! View-local capability issued by an authoritative [`GraphRuntime`](super::graph_runtime::GraphRuntime).
+//! View-local capability issued by an authoritative graph source.
 
 mod connection_summaries;
 mod derived_geometry;
@@ -29,10 +29,10 @@ use crate::runtime::commands::{
 };
 use crate::runtime::graph_runtime::{
     CreateFromWireCandidates, CreateFromWireQueryError, EdgeInstanceKey, FactChangeMask,
-    GraphRevision, GraphRuntimeError, GraphRuntimePolicy, GraphSnapshot, NodeLifetimeKey,
-    PortConnectionDragQueryOutcome, PortConnectionFacts, PortConnectionQueryResult,
-    PortConnectionSummary, PortInstanceKey, RuntimeFactKey, RuntimeId, RuntimePatch,
-    RuntimePatchKind, RuntimeProvenance, RuntimeShared,
+    GraphRevision, GraphRuntimeError, GraphRuntimePolicy, GraphSnapshot, GraphSource,
+    NodeLifetimeKey, PortConnectionDragQueryOutcome, PortConnectionFacts,
+    PortConnectionQueryResult, PortConnectionSummary, PortInstanceKey, RuntimeFactKey, RuntimeId,
+    RuntimePatch, RuntimePatchKind, RuntimeProvenance, RuntimeShared, WeakGraphSource,
 };
 use crate::runtime::interaction::{
     AlignmentSnapWork, ConnectionGestureBinding, InteractionQueryId, NodeDragStart,
@@ -414,6 +414,8 @@ pub enum ViewSessionError {
     Busy,
     #[error("view session is closing")]
     Closing,
+    #[error("external graph documents require mutations through their original owner")]
+    ExternalMutationRequired,
     #[error("view subscription identity allocator is exhausted")]
     IdentityExhausted,
     #[error("a close request contains the same command identity more than once: {identity:?}")]
@@ -958,6 +960,7 @@ pub(crate) struct ViewShared {
 /// ```
 pub struct ViewSession {
     runtime: Weak<RuntimeShared>,
+    source: WeakGraphSource,
     shared: Rc<ViewShared>,
     catalog: Arc<NodeCatalog>,
 }
@@ -965,6 +968,7 @@ pub struct ViewSession {
 #[derive(Clone)]
 pub struct WeakViewSession {
     runtime: Weak<RuntimeShared>,
+    source: WeakGraphSource,
     view: Weak<ViewShared>,
     catalog: Arc<NodeCatalog>,
 }
@@ -1000,7 +1004,21 @@ impl ViewSession {
         catalog: Arc<NodeCatalog>,
     ) -> Self {
         Self {
+            source: WeakGraphSource::Runtime(runtime.clone()),
             runtime,
+            shared,
+            catalog,
+        }
+    }
+
+    pub(crate) fn new_external(
+        source: WeakGraphSource,
+        shared: Rc<ViewShared>,
+        catalog: Arc<NodeCatalog>,
+    ) -> Self {
+        Self {
+            runtime: Weak::new(),
+            source,
             shared,
             catalog,
         }
@@ -1031,23 +1049,23 @@ impl ViewSession {
     }
 
     pub fn graph_snapshot(&self) -> Result<GraphSnapshot, ViewSessionError> {
-        self.runtime()?.snapshot().map_err(Into::into)
+        self.source()?.snapshot().map_err(Into::into)
     }
 
-    /// Returns the full current lifetime identity for an edge in this runtime.
+    /// Returns the full current lifetime identity for an edge in this graph source.
     pub fn edge_instance_key(
         &self,
         edge: EdgeId,
     ) -> Result<Option<EdgeInstanceKey>, ViewSessionError> {
-        self.runtime()?.edge_instance_key(edge).map_err(Into::into)
+        self.source()?.edge_instance_key(edge).map_err(Into::into)
     }
 
-    /// Returns the effective runtime fallback policy used to admit graph mutations.
+    /// Returns the effective graph-source fallback policy used to admit graph mutations.
     pub fn graph_policy(&self) -> Result<GraphRuntimePolicy, ViewSessionError> {
-        self.runtime()?.policy().map_err(Into::into)
+        self.source()?.policy().map_err(Into::into)
     }
 
-    /// Returns the exact semantic catalog snapshot that canonicalized this view's runtime.
+    /// Returns the semantic catalog retained by this view's graph source.
     pub fn catalog(&self) -> &NodeCatalog {
         &self.catalog
     }
@@ -1064,7 +1082,7 @@ impl ViewSession {
 
     /// Captures the exact live viewport state owned by this view generation.
     pub fn viewport_snapshot(&self) -> Result<ViewportSnapshot, ViewSessionError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.viewport_snapshot()
     }
 
@@ -1082,15 +1100,15 @@ impl ViewSession {
         &self,
         node: NodeId,
     ) -> Result<Option<NodeLifetimeKey>, ViewSessionError> {
-        self.runtime()?.node_lifetime_key(node).map_err(Into::into)
+        self.source()?.node_lifetime_key(node).map_err(Into::into)
     }
 
-    /// Returns the full current lifetime identity for a real port in this runtime.
+    /// Returns the full current lifetime identity for a real port in this graph source.
     pub fn port_instance_key(
         &self,
         port: PortId,
     ) -> Result<Option<PortInstanceKey>, ViewSessionError> {
-        self.runtime()?.port_instance_key(port).map_err(Into::into)
+        self.source()?.port_instance_key(port).map_err(Into::into)
     }
 
     /// Commits one already constructed transform without seed-style normalization.
@@ -1098,7 +1116,7 @@ impl ViewSession {
         &self,
         transform: ViewportTransform,
     ) -> Result<ViewportSnapshot, ViewSessionError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.set_viewport(transform)
     }
 
@@ -1112,7 +1130,7 @@ impl ViewSession {
         expected: ViewportSnapshot,
         transform: ViewportTransform,
     ) -> Result<Option<ViewportSnapshot>, ViewSessionError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.claim_initial_viewport(expected, transform)
     }
 
@@ -1121,13 +1139,13 @@ impl ViewSession {
         &self,
         intent: ViewportIntent,
     ) -> Result<ViewportSnapshot, ViewSessionError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.apply_viewport_intent(intent)
     }
 
     /// Returns the current normalized selection in stable selection order.
     pub fn selection(&self) -> Result<ViewSelectionSeed, ViewSessionError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.selection()
     }
 
@@ -1233,7 +1251,7 @@ impl ViewSession {
         &self,
         port: PortId,
     ) -> Result<PortConnectionQueryResult<Option<PortConnectionFacts>>, ViewSessionError> {
-        self.runtime()?
+        self.source()?
             .port_connection_facts(port)
             .map_err(Into::into)
     }
@@ -1243,7 +1261,7 @@ impl ViewSession {
         &self,
         port: PortId,
     ) -> Result<PortConnectionQueryResult<Option<PortConnectionSummary>>, ViewSessionError> {
-        self.runtime()?
+        self.source()?
             .port_connection_summary(port)
             .map_err(Into::into)
     }
@@ -1265,7 +1283,7 @@ impl ViewSession {
         &self,
         port: PortInstanceKey,
     ) -> Result<PortConnectionQueryResult<PortConnectionDragQueryOutcome>, ViewSessionError> {
-        self.runtime()?
+        self.source()?
             .port_connection_drag_intent(port)
             .map_err(Into::into)
     }
@@ -1286,8 +1304,8 @@ impl ViewSession {
         node: NodeId,
         callback: impl FnMut(NodeBindingEvent) + 'static,
     ) -> Result<ViewSubscriptionToken, ViewSessionError> {
-        let runtime = self.runtime()?;
-        let lifetime = runtime
+        let source = self.source()?;
+        let lifetime = source
             .node_lifetime_key(node)?
             .ok_or(ViewSessionError::NodeUnavailable { node })?;
         self.shared
@@ -1304,6 +1322,7 @@ impl ViewSession {
     pub fn downgrade(&self) -> WeakViewSession {
         WeakViewSession {
             runtime: self.runtime.clone(),
+            source: self.source.clone(),
             view: Rc::downgrade(&self.shared),
             catalog: Arc::clone(&self.catalog),
         }
@@ -1321,13 +1340,13 @@ impl ViewSession {
             return Err(ViewSessionError::Closed { reason });
         }
         request.validate_unique_identities()?;
-        let runtime = self.runtime()?;
         if request.commands().is_empty() {
+            let source = self.source()?;
             let (terminalization, callback_panic) =
                 self.shared.terminalize(ViewCloseReason::HostClosed);
             let outcome = match terminalization {
                 ViewTerminalization::Installed(reason) => {
-                    runtime.unregister_view(self.id());
+                    source.unregister_view(self.id());
                     Ok(ViewCloseOutcome::new(reason, Vec::new()))
                 }
                 ViewTerminalization::AlreadyClosed(reason) => {
@@ -1338,7 +1357,7 @@ impl ViewSession {
             resume(callback_panic);
             return outcome;
         }
-        runtime.close_view(&self.shared, request)
+        self.runtime()?.close_view(&self.shared, request)
     }
 
     pub fn close_reason(&self) -> Option<ViewCloseReason> {
@@ -1363,8 +1382,15 @@ impl ViewSession {
     }
 
     fn runtime(&self) -> Result<Rc<RuntimeShared>, ViewSessionError> {
+        let _source = self.source()?;
+        self.runtime
+            .upgrade()
+            .ok_or(ViewSessionError::ExternalMutationRequired)
+    }
+
+    pub(super) fn source(&self) -> Result<GraphSource, ViewSessionError> {
         self.ensure_open()?;
-        let Some(runtime) = self.runtime.upgrade() else {
+        let Some(source) = self.source.upgrade() else {
             let (terminalization, callback_panic) =
                 self.shared.terminalize(ViewCloseReason::RuntimeDropped);
             resume(callback_panic);
@@ -1374,7 +1400,7 @@ impl ViewSession {
                     Err(ViewSessionError::Closed { reason })
                 });
         };
-        if !runtime.alive.get() {
+        if !source.is_alive() {
             let (terminalization, callback_panic) =
                 self.shared.terminalize(ViewCloseReason::RuntimeDropped);
             resume(callback_panic);
@@ -1384,7 +1410,7 @@ impl ViewSession {
                     Err(ViewSessionError::Closed { reason })
                 });
         }
-        Ok(runtime)
+        Ok(source)
     }
 }
 
@@ -1394,29 +1420,29 @@ impl Drop for ViewSession {
             self.shared.terminalize(ViewCloseReason::HostClosed);
         suppress(callback_panic);
         if terminalization.installed()
-            && let Some(runtime) = self.runtime.upgrade()
+            && let Some(source) = self.source.upgrade()
         {
-            runtime.unregister_view(self.id());
+            source.unregister_view(self.id());
         }
     }
 }
 
 impl WeakViewSession {
     pub fn is_open(&self) -> bool {
-        self.runtime
+        self.source
             .upgrade()
-            .is_some_and(|runtime| runtime.alive.get())
+            .is_some_and(|source| source.is_alive())
             && self.view.upgrade().is_some_and(|view| view.is_open())
     }
 
     pub fn graph_snapshot(&self) -> Result<GraphSnapshot, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime.snapshot().map_err(Into::into)
+        let (_, source) = self.open_capability()?;
+        source.snapshot().map_err(Into::into)
     }
 
     pub(crate) fn graph_policy(&self) -> Result<GraphRuntimePolicy, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime.policy().map_err(Into::into)
+        let (_, source) = self.open_capability()?;
+        source.policy().map_err(Into::into)
     }
 
     pub(crate) fn live_selection(
@@ -1440,8 +1466,8 @@ impl WeakViewSession {
         &self,
         mutation: SelectionMutation,
     ) -> Result<Option<PanicPayload>, ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
-        let snapshot = runtime.snapshot().map_err(ViewSessionError::from)?;
+        let (view, source) = self.open_capability()?;
+        let snapshot = source.snapshot().map_err(ViewSessionError::from)?;
         let provenance = view.provenance()?;
         apply_selection_mutation(&view, &snapshot, provenance, mutation)
     }
@@ -1470,8 +1496,8 @@ impl WeakViewSession {
         &self,
         receipt: ConnectionProbeQueryReceipt,
     ) -> Result<Option<ConnectionProbeCursorStaleReason>, ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
-        let graph = runtime.snapshot().map_err(ViewSessionError::from)?;
+        let (view, source) = self.open_capability()?;
+        let graph = source.snapshot().map_err(ViewSessionError::from)?;
         let state = view
             .state
             .try_borrow()
@@ -1526,8 +1552,8 @@ impl WeakViewSession {
         &self,
         receipt: AlignmentSnapQueryReceipt,
     ) -> Result<bool, ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
-        let graph = runtime.snapshot().map_err(ViewSessionError::from)?;
+        let (view, source) = self.open_capability()?;
+        let graph = source.snapshot().map_err(ViewSessionError::from)?;
         let state = view
             .state
             .try_borrow()
@@ -1553,12 +1579,12 @@ impl WeakViewSession {
         view.provenance()
     }
 
-    /// Returns the exact semantic catalog snapshot without reviving the view or runtime.
+    /// Returns the exact semantic catalog snapshot without reviving the view or graph source.
     pub fn catalog(&self) -> &NodeCatalog {
         &self.catalog
     }
 
-    /// Clones the read-only catalog provenance without reviving the view or runtime.
+    /// Clones the read-only catalog provenance without reviving the view or graph source.
     pub fn catalog_owned(&self) -> Arc<NodeCatalog> {
         Arc::clone(&self.catalog)
     }
@@ -1620,8 +1646,8 @@ impl WeakViewSession {
 
     /// Captures the exact live selection without reviving the owning view session.
     pub fn selection_baseline(&self) -> Result<SelectionBaseline, ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
-        let snapshot = runtime.snapshot().map_err(ViewSessionError::from)?;
+        let (view, source) = self.open_capability()?;
+        let snapshot = source.snapshot().map_err(ViewSessionError::from)?;
         view.selection_baseline(snapshot.revision())
     }
 
@@ -1631,9 +1657,9 @@ impl WeakViewSession {
         clicked: NodeLifetimeKey,
         selection_mode: SelectionMode,
     ) -> Result<Option<NodeDragStart>, ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
+        let (view, source) = self.open_capability()?;
         let provenance = view.provenance()?;
-        let snapshot = runtime.snapshot().map_err(ViewSessionError::from)?;
+        let snapshot = source.snapshot().map_err(ViewSessionError::from)?;
         let (selected_nodes, _, _) = view.live_selection()?;
         admit_node_drag_start(
             provenance,
@@ -1651,15 +1677,15 @@ impl WeakViewSession {
         edges: Vec<EdgeInstanceKey>,
         groups: Vec<GroupId>,
     ) -> Result<(), ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
-        let snapshot = runtime.snapshot()?;
+        let (view, source) = self.open_capability()?;
+        let snapshot = source.snapshot()?;
         view.set_selection(&snapshot, nodes, edges, groups)
     }
 
     /// Exports the current persisted view facts without owning the view session.
     pub fn export_seed(&self) -> Result<ViewSessionSeed, ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
-        let snapshot = runtime.snapshot()?;
+        let (view, source) = self.open_capability()?;
+        let snapshot = source.snapshot()?;
         view.export_seed(&snapshot)
     }
 
@@ -1668,8 +1694,8 @@ impl WeakViewSession {
         &self,
         node: NodeId,
     ) -> Result<Option<NodeLifetimeKey>, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime.node_lifetime_key(node).map_err(Into::into)
+        let (_, source) = self.open_capability()?;
+        source.node_lifetime_key(node).map_err(Into::into)
     }
 
     /// Returns the full current port identity without reviving a closed view capability.
@@ -1677,8 +1703,8 @@ impl WeakViewSession {
         &self,
         port: PortId,
     ) -> Result<Option<PortInstanceKey>, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime.port_instance_key(port).map_err(Into::into)
+        let (_, source) = self.open_capability()?;
+        source.port_instance_key(port).map_err(Into::into)
     }
 
     /// Executes one revision-checked graph command without reviving a closed view capability.
@@ -1686,24 +1712,24 @@ impl WeakViewSession {
         &self,
         command: GraphCommand,
     ) -> Result<CommandExecutionCompletion, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        Ok(runtime.execute_command(command))
+        Ok(self.runtime()?.execute_command(command))
     }
 
     pub fn evaluate_connection(
         &self,
         edit: ConnectionEdit,
     ) -> Result<ConnectionEvaluation, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime.evaluate_connection(edit).map_err(Into::into)
+        self.runtime()?
+            .evaluate_connection(edit)
+            .map_err(Into::into)
     }
 
     pub(crate) fn promote_node_interaction(
         &self,
         node: NodeLifetimeKey,
     ) -> Result<bool, ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
-        let snapshot = runtime.snapshot().map_err(ViewSessionError::from)?;
+        let (view, source) = self.open_capability()?;
+        let snapshot = source.snapshot().map_err(ViewSessionError::from)?;
         view.promote_node_interaction(&snapshot, node)
     }
 
@@ -1711,7 +1737,7 @@ impl WeakViewSession {
         &self,
         binding: &ConnectionGestureBinding,
     ) -> Result<CreateFromWireCandidates, ViewCreateFromWireQueryError> {
-        let (_, runtime) = self.open_capability()?;
+        let runtime = self.runtime()?;
         runtime.ensure_create_from_wire_query_entry()?;
         let snapshot = runtime.snapshot().map_err(ViewSessionError::from)?;
         if binding.provenance() != snapshot.provenance() {
@@ -1729,8 +1755,8 @@ impl WeakViewSession {
         &self,
         port: PortId,
     ) -> Result<PortConnectionQueryResult<Option<PortConnectionFacts>>, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime.port_connection_facts(port).map_err(Into::into)
+        let (_, source) = self.open_capability()?;
+        source.port_connection_facts(port).map_err(Into::into)
     }
 
     /// Resolves a constant-work connection summary without reviving either capability.
@@ -1738,8 +1764,8 @@ impl WeakViewSession {
         &self,
         port: PortId,
     ) -> Result<PortConnectionQueryResult<Option<PortConnectionSummary>>, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime.port_connection_summary(port).map_err(Into::into)
+        let (_, source) = self.open_capability()?;
+        source.port_connection_summary(port).map_err(Into::into)
     }
 
     /// Resolves a drag decision without reviving either capability.
@@ -1747,10 +1773,8 @@ impl WeakViewSession {
         &self,
         port: PortInstanceKey,
     ) -> Result<PortConnectionQueryResult<PortConnectionDragQueryOutcome>, ViewSessionError> {
-        let (_, runtime) = self.open_capability()?;
-        runtime
-            .port_connection_drag_intent(port)
-            .map_err(Into::into)
+        let (_, source) = self.open_capability()?;
+        source.port_connection_drag_intent(port).map_err(Into::into)
     }
 
     pub fn subscribe(
@@ -1768,8 +1792,8 @@ impl WeakViewSession {
         node: NodeId,
         callback: impl FnMut(NodeBindingEvent) + 'static,
     ) -> Result<ViewSubscriptionToken, ViewSessionError> {
-        let (view, runtime) = self.open_capability()?;
-        let lifetime = runtime
+        let (view, source) = self.open_capability()?;
+        let lifetime = source
             .node_lifetime_key(node)?
             .ok_or(ViewSessionError::NodeUnavailable { node })?;
         view.subscriptions
@@ -1782,7 +1806,14 @@ impl WeakViewSession {
         Ok(view.subscriptions.unsubscribe(token))
     }
 
-    fn open_capability(&self) -> Result<(Rc<ViewShared>, Rc<RuntimeShared>), ViewSessionError> {
+    fn runtime(&self) -> Result<Rc<RuntimeShared>, ViewSessionError> {
+        let _capability = self.open_capability()?;
+        self.runtime
+            .upgrade()
+            .ok_or(ViewSessionError::ExternalMutationRequired)
+    }
+
+    fn open_capability(&self) -> Result<(Rc<ViewShared>, GraphSource), ViewSessionError> {
         let Some(view) = self.view.upgrade() else {
             return Err(ViewSessionError::Closed {
                 reason: ViewCloseReason::HostClosed,
@@ -1795,7 +1826,7 @@ impl WeakViewSession {
                 .map_err(|_| ViewSessionError::Busy)?;
             ensure_open(state.status)?;
         }
-        let Some(runtime) = self.runtime.upgrade() else {
+        let Some(source) = self.source.upgrade() else {
             let (terminalization, callback_panic) =
                 view.terminalize(ViewCloseReason::RuntimeDropped);
             resume(callback_panic);
@@ -1805,7 +1836,7 @@ impl WeakViewSession {
                     Err(ViewSessionError::Closed { reason })
                 });
         };
-        if !runtime.alive.get() {
+        if !source.is_alive() {
             let (terminalization, callback_panic) =
                 view.terminalize(ViewCloseReason::RuntimeDropped);
             resume(callback_panic);
@@ -1815,7 +1846,7 @@ impl WeakViewSession {
                     Err(ViewSessionError::Closed { reason })
                 });
         }
-        Ok((view, runtime))
+        Ok((view, source))
     }
 }
 

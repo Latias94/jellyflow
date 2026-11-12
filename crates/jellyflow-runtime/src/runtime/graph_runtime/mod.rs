@@ -3,25 +3,32 @@
 mod connection_admission;
 mod create_from_wire;
 mod execution;
+mod external;
 mod impact;
 mod index;
+mod notifications;
 mod patch;
 mod port_connection_facts;
 mod profile_evaluator;
 mod read;
+mod source;
 mod subscriptions;
 mod view_registry;
 
 pub use create_from_wire::{CreateFromWireCandidates, CreateFromWireQueryError};
+pub use external::{
+    ExternalGraphDocument, ExternalGraphError, ExternalGraphFacts, ExternalIncarnationIssue,
+};
 pub use port_connection_facts::{
     PortConnectionDragFacts, PortConnectionDragIntent, PortConnectionDragQueryOutcome,
     PortConnectionFacts, PortConnectionQueryResult, PortConnectionQueryWork, PortConnectionSummary,
     PortConnectionSummaryBatch, PortIncidentConnectionFacts,
 };
+pub(crate) use source::{GraphSource, WeakGraphSource};
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::rc::{Rc, Weak};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,7 +36,6 @@ use crate::graph_kernel::GraphHistory;
 use jellyflow_core::core::{EdgeId, Graph, GraphValidationError, NodeId, PortId};
 use rpds::RedBlackTreeMapSync;
 
-use crate::io::ViewSelectionSeed;
 use crate::profile::{ApplyPipelineError, GraphProfile, validate_profile_document};
 use crate::runtime::commands::{
     CommandExecutionCompletion, ConnectionEdit, ConnectionEvaluation, GraphCommand,
@@ -42,20 +48,19 @@ use crate::schema::{CanonicalGraph, NodeCatalog, NodeCatalogMigrationError};
 pub use crate::runtime::policy::GraphRuntimePolicy;
 
 use crate::runtime::view_session::{
-    AttachViewError, RuntimePatchReconciliationReceipt, ViewCloseOutcome, ViewCloseReason,
-    ViewCloseRequest, ViewGeneration, ViewId, ViewSession, ViewSessionError, ViewSessionOptions,
-    ViewShared,
+    AttachViewError, ViewCloseOutcome, ViewCloseReason, ViewCloseRequest, ViewGeneration, ViewId,
+    ViewSession, ViewSessionError, ViewSessionOptions, ViewShared,
 };
 
 pub(crate) use self::connection_admission::{
     ConnectionAdmissionCursor, ConnectionAdmissionOutcome, ConnectionAdmissionWork,
 };
 use self::execution::{
-    CommandExecution, CommandExecutionFailure, MutationGuard, NotificationDrainGuard,
-    allocate_edge_incarnation, allocate_incarnation, allocate_port_incarnation,
-    command_rejection_from_planning, execute_command_locked, middleware_snapshot, validate_graph,
+    CommandExecution, CommandExecutionFailure, MutationGuard, allocate_edge_incarnation,
+    allocate_incarnation, allocate_port_incarnation, command_rejection_from_planning,
+    execute_command_locked, middleware_snapshot, validate_graph,
 };
-use self::index::IncidentNodeQuery;
+use self::notifications::{NotificationBatchGuard, NotificationPump};
 use self::profile_evaluator::ProfileEvaluationGate;
 use self::read::GraphReadState;
 use self::view_registry::RuntimeViewRegistry;
@@ -81,10 +86,10 @@ impl RuntimeId {
     }
 }
 
-/// Opaque identity of the runtime that issued semantic graph facts.
+/// Opaque identity of the source that issued semantic graph facts.
 ///
-/// Values can only be obtained from a live runtime or facts issued by one; callers cannot
-/// manufacture provenance from graph identifiers.
+/// Values come from the standalone runtime or an external read source; callers cannot
+/// manufacture provenance from graph identifiers. Read provenance does not grant mutation rights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuntimeProvenance(RuntimeId);
 
@@ -109,11 +114,11 @@ pub use self::subscriptions::GraphRuntimeSubscriptionToken;
 pub type GraphRevision = u64;
 pub type DocumentEpoch = u64;
 
-/// Exact version of one authoritative graph runtime.
+/// Exact version of one graph fact source.
 ///
-/// A revision is only meaningful inside the runtime that issued it. Keeping both values in one
-/// opaque capability prevents a command planned from one runtime from being accepted by another
-/// runtime that happens to have the same numeric revision.
+/// A revision is only meaningful inside the source that issued it. Keeping both values in one
+/// opaque capability prevents equal numeric revisions from crossing source boundaries.
+/// Executing a command still requires the corresponding mutation authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphVersion {
     provenance: RuntimeProvenance,
@@ -648,44 +653,6 @@ enum CommandFinalization {
     },
 }
 
-enum QueuedNotification {
-    RuntimeEvent(GraphRuntimeEvent),
-    ViewPatch {
-        view: Weak<ViewShared>,
-        generation: ViewGeneration,
-        patch: RuntimePatch,
-        selection_changed: Option<ViewSelectionSeed>,
-        reconciliation: RuntimePatchReconciliationReceipt,
-    },
-}
-
-#[derive(Default)]
-struct NotificationPump {
-    draining: Cell<bool>,
-    deferred: Cell<u32>,
-    queue: RefCell<VecDeque<QueuedNotification>>,
-}
-
-pub(crate) struct NotificationBatchGuard<'a> {
-    runtime: &'a RuntimeShared,
-    active: bool,
-}
-
-impl NotificationBatchGuard<'_> {
-    pub(crate) fn finish(mut self) -> Option<PanicPayload> {
-        self.active = false;
-        self.runtime.finish_notification_batch()
-    }
-}
-
-impl Drop for NotificationBatchGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            self.runtime.release_notification_batch();
-        }
-    }
-}
-
 pub(crate) struct RuntimeShared {
     id: RuntimeId,
     catalog: Arc<NodeCatalog>,
@@ -1046,23 +1013,7 @@ impl Drop for GraphRuntime {
 
 impl RuntimeShared {
     pub(crate) fn defer_notifications(&self) -> NotificationBatchGuard<'_> {
-        let depth = self.notifications.deferred.get();
-        self.notifications.deferred.set(depth.saturating_add(1));
-        NotificationBatchGuard {
-            runtime: self,
-            active: true,
-        }
-    }
-
-    fn finish_notification_batch(&self) -> Option<PanicPayload> {
-        self.release_notification_batch();
-        self.drain_notifications()
-    }
-
-    fn release_notification_batch(&self) {
-        let depth = self.notifications.deferred.get();
-        debug_assert!(depth > 0);
-        self.notifications.deferred.set(depth.saturating_sub(1));
+        self.notifications.defer(Some(&self.subscriptions))
     }
 
     pub(crate) fn snapshot(&self) -> Result<GraphSnapshot, GraphRuntimeError> {
@@ -1111,46 +1062,6 @@ impl RuntimeShared {
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
         Ok(state.read.port_instance_key(port))
-    }
-
-    pub(crate) fn adapter_node_facts(
-        &self,
-        nodes: &BTreeSet<NodeId>,
-    ) -> Result<BTreeMap<NodeId, AdapterNodeRuntimeFacts>, GraphRuntimeError> {
-        let port_nodes = nodes.iter().copied().collect::<Vec<_>>();
-        self.adapter_frame_node_facts(nodes, &port_nodes, usize::MAX)
-            .map(|facts| facts.nodes)
-    }
-
-    pub(crate) fn adapter_frame_node_facts(
-        &self,
-        nodes: &BTreeSet<NodeId>,
-        port_nodes_in_render_order: &[NodeId],
-        port_scan_limit: usize,
-    ) -> Result<AdapterFrameNodeFacts, GraphRuntimeError> {
-        let state = self
-            .state
-            .try_borrow()
-            .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(state
-            .read
-            .adapter_frame_node_facts(nodes, port_nodes_in_render_order, port_scan_limit))
-    }
-
-    pub(crate) fn adapter_frame_incident_routing_dependencies(
-        &self,
-        nodes: &BTreeSet<NodeId>,
-        excluded: &BTreeSet<NodeId>,
-        node_limit: usize,
-        scan_limit: usize,
-    ) -> Result<IncidentNodeQuery, GraphRuntimeError> {
-        let state = self
-            .state
-            .try_borrow()
-            .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(state
-            .read
-            .adapter_frame_incident_routing_dependencies(nodes, excluded, node_limit, scan_limit))
     }
 
     pub(crate) fn history_state(&self) -> Result<HistoryState, GraphRuntimeError> {
@@ -1547,34 +1458,7 @@ impl RuntimeShared {
         patch: &RuntimePatch,
         sessions: &[(Rc<ViewShared>, ViewGeneration)],
     ) {
-        let view_patches = sessions
-            .iter()
-            .filter_map(|(session, generation)| {
-                let (selection_changed, reconciliation) =
-                    session.apply_runtime_patch(patch)?.into_parts();
-                Some((
-                    Rc::downgrade(session),
-                    *generation,
-                    selection_changed,
-                    reconciliation,
-                ))
-            })
-            .collect::<Vec<_>>();
-        let mut queue = self.notifications.queue.borrow_mut();
-        queue.push_back(QueuedNotification::RuntimeEvent(
-            GraphRuntimeEvent::Patched {
-                patch: patch.clone(),
-            },
-        ));
-        queue.extend(view_patches.into_iter().map(
-            |(view, generation, selection_changed, reconciliation)| QueuedNotification::ViewPatch {
-                view,
-                generation,
-                patch: patch.clone(),
-                selection_changed,
-                reconciliation,
-            },
-        ));
+        self.notifications.apply_and_queue_patch(patch, sessions);
     }
 
     fn run_after_command_middleware(&self, patch: &RuntimePatch) {
@@ -1593,44 +1477,7 @@ impl RuntimeShared {
     }
 
     fn drain_notifications(&self) -> Option<PanicPayload> {
-        if self.notifications.deferred.get() > 0 {
-            return None;
-        }
-        if self.notifications.draining.replace(true) {
-            return None;
-        }
-        let guard = NotificationDrainGuard(&self.notifications.draining);
-        let mut panics = PanicCollector::default();
-        loop {
-            let notification = self.notifications.queue.borrow_mut().pop_front();
-            let Some(notification) = notification else {
-                break;
-            };
-            match notification {
-                QueuedNotification::RuntimeEvent(event) => {
-                    panics.record(self.subscriptions.publish(event));
-                }
-                QueuedNotification::ViewPatch {
-                    view,
-                    generation,
-                    patch,
-                    selection_changed,
-                    reconciliation,
-                } => {
-                    let Some(view) = view.upgrade() else {
-                        continue;
-                    };
-                    panics.record(view.publish_runtime_patch(
-                        generation,
-                        patch,
-                        selection_changed,
-                        reconciliation,
-                    ));
-                }
-            }
-        }
-        drop(guard);
-        panics.into_payload()
+        self.notifications.drain(Some(&self.subscriptions))
     }
 
     pub(crate) fn unregister_view(&self, view: ViewId) {

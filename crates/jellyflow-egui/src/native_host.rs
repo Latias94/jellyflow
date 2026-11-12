@@ -164,7 +164,11 @@ impl EguiNativeFrameHost {
             collector.layout(layout)?;
         }
         let feedback = collector.finish()?;
-        let receipt = self.view.submit_feedback(feedback)?;
+        let receipt = self.view.submit_feedback(feedback).map_err(|failure| {
+            let (error, unsubmitted) = failure.into_parts();
+            drop(unsubmitted);
+            EguiNativeFrameError::Submission(error)
+        })?;
 
         Ok(EguiNativeFrameOutcome {
             frame_graph_revision: frame.graph_revision(),

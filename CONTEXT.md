@@ -1,6 +1,6 @@
 # Jellyflow Project Context
 
-Last updated: 2026-08-08
+Last updated: 2026-11-12
 
 This file is the high-signal navigation context for agents working in this repository. Shipped code
 and executable tests define current behavior. The adapter-authoring guide records the current
@@ -23,10 +23,11 @@ with Open GPUI as the first native host and other frameworks supported through i
 - `jellyflow-core` owns stable IDs, the canonical in-memory graph model, validation, type
   descriptors, interaction-policy value types, and mutation footprints. It has no raw Serde graph
   representation or public operation journal.
-- `jellyflow-runtime` exposes an authoritative `GraphRuntime` plus independent `ViewSession`s.
-  The runtime owns opaque-version graph commands, the private reversible mutation/history kernel,
-  persistence, and renderer-neutral graph facts; sessions own transform, selection, geometry,
-  routing, culling, and frame/feedback state.
+- `jellyflow-runtime` exposes an authoritative `GraphRuntime` and an immutable
+  `ExternalGraphDocument` source, both feeding independent `ViewSession`s. The standalone runtime
+  owns opaque-version graph commands, the private reversible mutation/history kernel and
+  persistence. External authored content, history and codecs remain with the supplying domain.
+  Sessions own transform, selection, geometry, routing, culling, and frame/feedback state.
 - `jellyflow-open-gpui` is the first real native adapter. It may depend on Open GPUI and owns the
   retained registry, component lifecycle, measurement bridge, and input arbitration.
 - `jellyflow-egui` is the second native adapter and an independent immediate-mode witness. Future
@@ -55,13 +56,19 @@ frame's ordered feedback log, then submit it once. They must not expose framewor
 the headless crates or recreate a cross-framework UI DSL.
 
 - Use `GraphRuntime` for authoritative graph snapshots, version-checked commands, history, and fan-out.
+- Use `ExternalGraphFacts` / `ExternalGraphDocument` when another domain owns mutations and
+  persistence. Publish complete immutable facts with incarnation observations; keep exact
+  external domain basis separately and reset on domain replacement. External Views support
+  read/local/layout work, but asynchronous native authored intents and completions remain open.
 - Attach one `ViewSession` per native canvas; transform, selection, geometry, routing, and frame
   admission remain view-local.
 - Use `GraphCommand::set_node_geometry` for atomic multi-node drag, resize, and layout commits.
 - Use `ViewSession::evaluate_connection`, `port_connection_facts`, and
   `create_from_wire_candidates` for authoritative connection UI decisions.
 - Use `FrameRequest`, `FeedbackCollector`, and complete real-port `NodeLayout` reports for native
-  frame and measurement integration.
+  frame and measurement integration. `FeedbackSubmissionFailure::into_parts` returns the
+  original cause and, only before admission, the original move-only feedback. Recovering a
+  packet does not refresh its token or permit replay after admission.
 - Use `runtime::geometry` for handle endpoints, edge paths, and numeric hit testing.
 - Use `GraphRuntimePolicy` for authoritative connection, deletion, and reconnection fallbacks.
   Raw framework input, focus, pointer capture, gesture recognition, and hit-target mechanics stay in

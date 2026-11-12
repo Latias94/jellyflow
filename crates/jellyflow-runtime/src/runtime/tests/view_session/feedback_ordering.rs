@@ -274,21 +274,23 @@ fn duplicate_command_identity_rejects_before_consuming_the_frame_or_mutating_sta
     collector.command(command.clone()).unwrap();
     collector.command(command).unwrap();
     let invalid_feedback = collector.finish().unwrap();
-    let mut retry_feedback = invalid_feedback.duplicate_for_test();
-    retry_feedback
-        .operations
-        .pop()
-        .expect("retry removes exactly the duplicate command");
 
     let before_snapshot = runtime.snapshot().unwrap();
     let before_history = runtime.history_state().unwrap();
 
-    let error = session
+    let failure = session
         .submit_feedback(invalid_feedback)
         .expect_err("duplicate command identities must fail before admission");
+    let (error, retry_feedback) = failure.into_parts();
     let FeedbackSubmissionError::DuplicateCommandIdentity { identity } = error else {
         panic!("expected DuplicateCommandIdentity, got {error:?}");
     };
+    let mut retry_feedback =
+        retry_feedback.expect("duplicate refusal must return the original feedback");
+    retry_feedback
+        .operations
+        .pop()
+        .expect("retry removes exactly the duplicate command");
 
     assert_eq!(identity, command_identity);
     assert!(runtime.snapshot().unwrap().ptr_eq(&before_snapshot));
@@ -384,9 +386,11 @@ fn layout_error_after_command_admission_preserves_the_keyed_completion() {
     collector.command(command).unwrap();
     collector.layout(layout_for(&frame)).unwrap();
 
-    let error = session
+    let failure = session
         .submit_feedback(collector.finish().unwrap())
         .expect_err("closing the view during command execution must fail layout publication");
+    let (error, unsubmitted) = failure.into_parts();
+    assert!(unsubmitted.is_none());
     let FeedbackSubmissionError::AfterCommandAdmission { source, receipt } = error else {
         panic!("expected AfterCommandAdmission, got {error:?}");
     };

@@ -7,12 +7,12 @@ use jellyflow_core::core::{CanvasRect, NodeId, PortId};
 
 use crate::runtime::adapter_protocol::{
     AdapterEnvironment, AdapterFrame, FeedbackLayoutWork, FeedbackOperation, FeedbackReceipt,
-    FeedbackSubmissionError, FeedbackWorkReceipt, FrameAdmissionReceipt, FrameBoundsSource,
-    FrameFeedback, FrameGeometryReceipt, FrameIncidentRoutingReceipt, FrameIncidentSnapshotReceipt,
-    FrameInputReceipt, FrameMaterializationError, FrameMaterializationOverflow,
-    FrameMaterializationReceipt, FrameNode, FramePort, FrameRequest, FrameToken,
-    GeometryImpactMergeWork, LayoutOperationReceipt, NodeInstanceKey, NodeLayout, NodeLayoutTarget,
-    RendererStamp, StaleFrameReason,
+    FeedbackSubmissionError, FeedbackSubmissionFailure, FeedbackWorkReceipt, FrameAdmissionReceipt,
+    FrameBoundsSource, FrameFeedback, FrameGeometryReceipt, FrameIncidentRoutingReceipt,
+    FrameIncidentSnapshotReceipt, FrameInputReceipt, FrameMaterializationError,
+    FrameMaterializationOverflow, FrameMaterializationReceipt, FrameNode, FramePort, FrameRequest,
+    FrameToken, GeometryImpactMergeWork, LayoutOperationReceipt, NodeInstanceKey, NodeLayout,
+    NodeLayoutTarget, RendererStamp, StaleFrameReason,
 };
 use crate::runtime::commands::CommandExecutionCompletion;
 use crate::runtime::geometry::CanvasBounds;
@@ -141,8 +141,8 @@ impl ViewSession {
         if !request.viewport.is_positive_finite() {
             return Err(FrameMaterializationError::InvalidViewport);
         }
-        let runtime = self.runtime()?;
-        let snapshot = runtime.snapshot().map_err(ViewSessionError::from)?;
+        let source = self.source()?;
+        let snapshot = source.snapshot().map_err(ViewSessionError::from)?;
         let viewport = expanded_bounds(request.viewport, request.overscan)
             .ok_or(FrameMaterializationError::InvalidViewport)?;
 
@@ -302,7 +302,7 @@ impl ViewSession {
                     routing_budget.saturating_sub(explicit_routing_count);
                 let incident_query = if request.incident_routing_dependencies {
                     Some(
-                        runtime
+                        source
                             .adapter_frame_incident_routing_dependencies(
                                 &visible_ids,
                                 &candidate_ids,
@@ -397,7 +397,7 @@ impl ViewSession {
             .iter()
             .map(|candidate| candidate.node)
             .collect::<Vec<_>>();
-        let frame_facts = runtime
+        let frame_facts = source
             .adapter_frame_node_facts(
                 &candidate_ids,
                 &port_nodes_in_render_order,
@@ -689,25 +689,42 @@ impl ViewSession {
     }
 
     /// Submits one host-ordered log and atomically publishes its valid layout subset.
+    ///
+    /// Pre-admission refusal returns the original feedback in the failure. After admission,
+    /// failures retain their exact receipts but never return a packet that could be replayed.
     pub fn submit_feedback(
         &self,
         feedback: FrameFeedback,
-    ) -> Result<FeedbackReceipt, FeedbackSubmissionError> {
-        let mut command_identities = HashSet::new();
-        for operation in &feedback.operations {
-            let FeedbackOperation::Command(command) = operation else {
-                continue;
-            };
-            let identity = command.identity().clone();
-            if !command_identities.insert(identity.clone()) {
-                return Err(FeedbackSubmissionError::DuplicateCommandIdentity { identity });
+    ) -> Result<FeedbackReceipt, FeedbackSubmissionFailure> {
+        let admission = (|| {
+            let mut command_identities = HashSet::new();
+            for operation in &feedback.operations {
+                let FeedbackOperation::Command(command) = operation else {
+                    continue;
+                };
+                let identity = command.identity().clone();
+                if !command_identities.insert(identity.clone()) {
+                    return Err(FeedbackSubmissionError::DuplicateCommandIdentity { identity });
+                }
             }
-        }
-        let runtime = self.runtime()?;
-        let before = runtime.snapshot().map_err(ViewSessionError::from)?;
-        let pending = self.consume_frame(&feedback.token, &before)?;
+            let runtime = if command_identities.is_empty() {
+                None
+            } else {
+                Some(self.runtime()?)
+            };
+            let source = self.source()?;
+            let before = source.snapshot().map_err(ViewSessionError::from)?;
+            let pending = self.consume_frame(&feedback.token, &before)?;
+            Ok::<_, FeedbackSubmissionError>((command_identities, runtime, source, pending))
+        })();
+        let (command_identities, runtime, source, pending) = match admission {
+            Ok(admission) => admission,
+            Err(error) => {
+                return Err(FeedbackSubmissionFailure::before_admission(error, feedback));
+            }
+        };
         let view_event_batch = self.shared.subscriptions.defer_events();
-        let notification_batch = runtime.defer_notifications();
+        let notification_batch = source.defer_notifications();
         let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let token = feedback.token;
             let mut geometry_impact = pending.geometry_impact.clone();
@@ -722,6 +739,9 @@ impl ViewSession {
             for operation in feedback.operations {
                 match operation {
                     FeedbackOperation::Command(command) => {
+                        let runtime = runtime
+                            .as_ref()
+                            .ok_or(ViewSessionError::ExternalMutationRequired)?;
                         let completion = runtime.execute_command(command);
                         if let Ok(outcome) = completion.result()
                             && let Some(applied) = outcome.applied()
@@ -755,12 +775,12 @@ impl ViewSession {
                 if layouts.is_empty() {
                     return Ok((None, FeedbackLayoutWork::empty()));
                 }
-                let current = runtime.snapshot().map_err(ViewSessionError::from)?;
+                let current = source.snapshot().map_err(ViewSessionError::from)?;
                 let layout_nodes = layouts
                     .iter()
                     .map(|pending| pending.layout.node())
                     .collect::<BTreeSet<_>>();
-                let current_node_facts = runtime
+                let current_node_facts = source
                     .adapter_node_facts(&layout_nodes)
                     .map_err(ViewSessionError::from)?;
                 let mut state = self
@@ -839,7 +859,9 @@ impl ViewSession {
         });
         callback_panics.record(view_event_batch.finish());
         callback_panics.resume();
-        submission.expect("panicking feedback submission must resume its unwind")
+        submission
+            .expect("panicking feedback submission must resume its unwind")
+            .map_err(FeedbackSubmissionFailure::after_admission)
     }
 
     fn consume_frame(
@@ -928,7 +950,7 @@ impl ViewSession {
         &self,
         environment: AdapterEnvironment,
     ) -> Result<bool, ViewSessionError> {
-        let runtime = self.runtime()?;
+        let source = self.source()?;
         {
             let state = self
                 .shared
@@ -940,7 +962,7 @@ impl ViewSession {
                 return Ok(false);
             }
         }
-        let snapshot = runtime.snapshot()?;
+        let snapshot = source.snapshot()?;
         let nodes = self
             .shared
             .state
@@ -948,7 +970,7 @@ impl ViewSession {
             .map_err(|_| ViewSessionError::Busy)?
             .derived
             .node_ids();
-        let facts = runtime.adapter_node_facts(&nodes)?;
+        let facts = source.adapter_node_facts(&nodes)?;
         let publication = {
             let mut state = self
                 .shared
@@ -999,15 +1021,15 @@ impl ViewSession {
         &self,
         instance: &NodeInstanceKey,
     ) -> Result<bool, ViewSessionError> {
-        let runtime = self.runtime()?;
-        let snapshot = runtime.snapshot()?;
-        let Some(lifetime) = runtime.node_lifetime_key(instance.node())? else {
+        let source = self.source()?;
+        let snapshot = source.snapshot()?;
+        let Some(lifetime) = source.node_lifetime_key(instance.node())? else {
             return Err(ViewSessionError::NodeUnavailable {
                 node: instance.node(),
             });
         };
         let nodes = BTreeSet::from([instance.node()]);
-        let facts = runtime.adapter_node_facts(&nodes)?;
+        let facts = source.adapter_node_facts(&nodes)?;
         let publication = {
             let mut state = self
                 .shared

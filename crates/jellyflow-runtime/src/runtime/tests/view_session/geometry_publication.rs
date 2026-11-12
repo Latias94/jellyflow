@@ -2106,16 +2106,17 @@ fn node_instance_invalidation_is_view_local_and_stales_pending_feedback() {
             .is_some()
     );
 
-    let error = first
+    let failure = first
         .submit_feedback(collector.finish().unwrap())
         .unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::StaleFrame {
             reason: StaleFrameReason::NodeLayoutGeneration,
             ..
         }
     ));
+    assert!(failure.into_parts().1.is_some());
     assert_eq!(runtime.snapshot().unwrap().revision(), 0);
 }
 

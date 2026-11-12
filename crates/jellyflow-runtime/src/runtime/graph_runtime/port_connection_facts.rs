@@ -6,8 +6,8 @@ use crate::rules::EdgeEndpoint;
 use crate::runtime::policy::{GraphRuntimePolicy, resolve_edge_policy, resolve_port_policy};
 
 use super::{
-    EdgeIncarnationEntry, EdgeInstanceKey, GraphReadState, GraphRevision, GraphRuntimeError,
-    GraphVersion, PortIncarnationEntry, PortInstanceKey, RuntimeProvenance, RuntimeShared,
+    EdgeIncarnationEntry, EdgeInstanceKey, GraphReadState, GraphRevision, GraphVersion,
+    PortIncarnationEntry, PortInstanceKey, RuntimeProvenance,
 };
 
 /// Exact authoritative work performed by one port-connection query.
@@ -565,52 +565,6 @@ fn resolve_incident_connection_facts(
         opposite_port,
         can_reconnect,
     })
-}
-
-impl RuntimeShared {
-    pub(crate) fn port_connection_summary(
-        &self,
-        port: PortId,
-    ) -> Result<PortConnectionQueryResult<Option<PortConnectionSummary>>, GraphRuntimeError> {
-        let state = self
-            .state
-            .try_borrow()
-            .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(state.read.port_connection_summary(port))
-    }
-
-    pub(crate) fn port_connection_summaries(
-        &self,
-        ports: &[PortId],
-    ) -> Result<PortConnectionQueryResult<PortConnectionSummaryBatch>, GraphRuntimeError> {
-        let state = self
-            .state
-            .try_borrow()
-            .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(state.read.port_connection_summaries(ports))
-    }
-
-    pub(crate) fn port_connection_facts(
-        &self,
-        port: PortId,
-    ) -> Result<PortConnectionQueryResult<Option<PortConnectionFacts>>, GraphRuntimeError> {
-        let state = self
-            .state
-            .try_borrow()
-            .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(state.read.port_connection_facts(port))
-    }
-
-    pub(crate) fn port_connection_drag_intent(
-        &self,
-        instance: PortInstanceKey,
-    ) -> Result<PortConnectionQueryResult<PortConnectionDragQueryOutcome>, GraphRuntimeError> {
-        let state = self
-            .state
-            .try_borrow()
-            .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(state.read.port_connection_drag_intent(instance))
-    }
 }
 
 impl GraphReadState {

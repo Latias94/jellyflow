@@ -485,7 +485,7 @@ impl ViewSession {
         &self,
         query: EdgePickQuery,
     ) -> Result<EdgePickQueryOutcome, EdgePickQueryError> {
-        self.runtime()?;
+        self.source()?;
         self.shared.edge_pick(query)
     }
 }

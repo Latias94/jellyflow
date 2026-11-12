@@ -2,8 +2,9 @@
 
 pub use crate::rules::{Diagnostic, DiagnosticSeverity, DiagnosticTarget, EdgeEndpoint};
 pub use crate::runtime::graph_runtime::{
-    CreateFromWireCandidates, CreateFromWireQueryError, DocumentEpoch, EdgeInstanceKey, FactChange,
-    FactChangeMask, GeometryImpact, GraphRevision, GraphRuntime, GraphRuntimeBuilder,
+    CreateFromWireCandidates, CreateFromWireQueryError, DocumentEpoch, EdgeInstanceKey,
+    ExternalGraphDocument, ExternalGraphError, ExternalGraphFacts, ExternalIncarnationIssue,
+    FactChange, FactChangeMask, GeometryImpact, GraphRevision, GraphRuntime, GraphRuntimeBuilder,
     GraphRuntimeError, GraphRuntimeEvent, GraphRuntimePolicy, GraphRuntimeSubscriptionToken,
     GraphSnapshot, GraphVersion, HistoryState, NodeLifetimeKey, PortConnectionDragFacts,
     PortConnectionDragIntent, PortConnectionDragQueryOutcome, PortConnectionFacts,

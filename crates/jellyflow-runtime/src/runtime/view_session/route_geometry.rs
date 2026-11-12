@@ -1153,7 +1153,7 @@ impl ViewSession {
         &self,
         request: VisibleRouteWorkRequest,
     ) -> Result<(VisibleRouteWorkKey, CanvasRect), VisibleRouteWorkError> {
-        self.runtime()?;
+        self.source()?;
         let state = self
             .shared
             .state
@@ -1241,7 +1241,7 @@ impl ViewSession {
         &self,
         query: VisibleRouteQuery,
     ) -> Result<VisibleRouteQueryOutcome, VisibleRouteQueryError> {
-        self.runtime()?;
+        self.source()?;
         let result = {
             let mut state = self
                 .shared

@@ -179,7 +179,8 @@ impl OpenGpuiFrameTransaction {
                     command_pairing_error,
                 }
             }
-            Ok(Err(mut error)) => {
+            Ok(Err(failure)) => {
+                let (mut error, unsubmitted) = failure.into_parts();
                 let post_admission = error.take_post_admission_receipt();
                 let execution_unknown = matches!(
                     &error,
@@ -201,6 +202,7 @@ impl OpenGpuiFrameTransaction {
                         None,
                     ),
                 };
+                drop(unsubmitted);
                 OpenGpuiFrameTransactionResult {
                     submission: OpenGpuiFrameTransactionSubmission::Failed(
                         OpenGpuiFrameTransactionError::Submission(error),

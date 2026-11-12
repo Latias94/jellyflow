@@ -111,13 +111,13 @@ fn foreign_and_replayed_feedback_have_zero_side_effects() {
     collector.layout(layout_for(&frame)).unwrap();
     let feedback = collector.finish().unwrap();
 
-    let error = second
-        .submit_feedback(feedback.duplicate_for_test())
-        .unwrap_err();
+    let failure = second.submit_feedback(feedback).unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::ForeignFrame { .. }
     ));
+    let (_, feedback) = failure.into_parts();
+    let feedback = feedback.expect("foreign refusal must return the original feedback");
     assert_eq!(runtime.snapshot().unwrap().revision(), 0);
     assert!(second.geometry_snapshot().unwrap().node(nodes[0]).is_none());
 
@@ -137,11 +137,12 @@ fn foreign_and_replayed_feedback_have_zero_side_effects() {
         .subscribe(move |_| callback_events.set(callback_events.get() + 1))
         .unwrap();
 
-    let error = first.submit_feedback(feedback).unwrap_err();
+    let failure = first.submit_feedback(feedback).unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::ReplayedFrame { .. }
     ));
+    assert!(failure.into_parts().1.is_some());
     assert_eq!(runtime.snapshot().unwrap().revision(), 1);
     assert!(runtime.snapshot().unwrap().ptr_eq(&after_first_graph));
     assert_eq!(runtime.history_state().unwrap(), after_first_history);
@@ -211,13 +212,14 @@ fn cross_runtime_feedback_is_rejected_before_consuming_the_local_frame() {
         .subscribe(move |_| callback_events.set(callback_events.get() + 1))
         .unwrap();
 
-    let error = second
+    let failure = second
         .submit_feedback(first_collector.finish().unwrap())
         .unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::ForeignFrame { .. }
     ));
+    assert!(failure.into_parts().1.is_some());
     assert!(
         second_runtime
             .snapshot()
@@ -356,13 +358,14 @@ fn closed_session_rejects_originating_feedback_with_zero_side_effects() {
     assert_eq!(runtime_patch_notifications.get(), 0);
     assert_eq!(layout_notifications.get(), 0);
 
-    let error = session.submit_feedback(feedback).unwrap_err();
+    let failure = session.submit_feedback(feedback).unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::Session(ViewSessionError::Closed {
             reason: crate::runtime::view_session::ViewCloseReason::HostClosed,
         })
     ));
+    assert!(failure.into_parts().1.is_some());
     assert_eq!(runtime.snapshot().unwrap().revision(), 0);
     assert_eq!(
         runtime
@@ -414,16 +417,21 @@ fn superseded_and_future_frames_are_rejected_before_commands_execute() {
         .unwrap()
         .with_sequence_for_test(u64::MAX);
 
-    let error = session.submit_feedback(old).unwrap_err();
+    let failure = session.submit_feedback(old).unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::StaleFrame {
             reason: crate::runtime::adapter_protocol::StaleFrameReason::Superseded,
             ..
         }
     ));
-    let error = session.submit_feedback(future).unwrap_err();
-    assert!(matches!(error, FeedbackSubmissionError::FutureFrame { .. }));
+    assert!(failure.into_parts().1.is_some());
+    let failure = session.submit_feedback(future).unwrap_err();
+    assert!(matches!(
+        failure.error(),
+        FeedbackSubmissionError::FutureFrame { .. }
+    ));
+    assert!(failure.into_parts().1.is_some());
     assert_eq!(runtime.snapshot().unwrap().revision(), 0);
 }
 
@@ -675,16 +683,17 @@ fn commands_own_graph_freshness_while_transform_and_environment_precede_executio
     session
         .set_viewport(ViewportTransform::new(CanvasPoint { x: 10.0, y: 20.0 }, 1.25).unwrap())
         .unwrap();
-    let error = session
+    let failure = session
         .submit_feedback(stale_transform.finish().unwrap())
         .unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::StaleFrame {
             reason: crate::runtime::adapter_protocol::StaleFrameReason::Transform,
             ..
         }
     ));
+    assert!(failure.into_parts().1.is_some());
     assert_eq!(runtime.snapshot().unwrap().revision(), 1);
 
     let frame = session
@@ -706,16 +715,17 @@ fn commands_own_graph_freshness_while_transform_and_environment_precede_executio
             1, 2, 3, 4,
         ))
         .unwrap();
-    let error = session
+    let failure = session
         .submit_feedback(stale_environment.finish().unwrap())
         .unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::StaleFrame {
             reason: crate::runtime::adapter_protocol::StaleFrameReason::Environment,
             ..
         }
     ));
+    assert!(failure.into_parts().1.is_some());
     assert_eq!(runtime.snapshot().unwrap().revision(), 1);
 }
 
@@ -780,16 +790,17 @@ fn document_replacement_retires_frames_targets_and_geometry() {
     assert!(reset_geometry.node(nodes[0]).is_none());
     assert!(complete_nodes_intersecting(&session, measured_rect()).is_empty());
 
-    let error = session
+    let failure = session
         .submit_feedback(retired_collector.finish().unwrap())
         .unwrap_err();
     assert!(matches!(
-        error,
+        failure.error(),
         FeedbackSubmissionError::StaleFrame {
             reason: StaleFrameReason::DocumentEpoch,
             ..
         }
     ));
+    assert!(failure.into_parts().1.is_some());
     assert_eq!(runtime.snapshot().unwrap().revision(), 1);
     assert_eq!(runtime.history_state().unwrap().undo_len(), 0);
     assert_eq!(
