@@ -17,6 +17,9 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 
 ### Changed
 
+- Separate private graph facts, indices and query implementation from command history and
+  mutation hooks. This prepares external-document views; it does not yet add a public external
+  source or asynchronous command-completion interface.
 - Publish node, port and content measurements only through the original accepted-frame callbacks
   before submitting the complete view feedback. Targeted input and explicit wheel intent retain
   framework ownership of event routing, focus and pointer capture.

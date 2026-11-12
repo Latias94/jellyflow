@@ -125,15 +125,15 @@ pub(super) fn execute_command_locked(
     if !alive.get() {
         return Err(GraphRuntimeError::RuntimeUnavailable.into());
     }
-    let current_version = GraphVersion::new(state.provenance, state.revision);
-    if command.expected_version().provenance() != state.provenance {
+    let current_version = GraphVersion::new(state.read.provenance, state.read.revision);
+    if command.expected_version().provenance() != state.read.provenance {
         return Err(GraphRuntimeError::ForeignCommandRuntime {
             command: command.expected_version().provenance(),
-            runtime: state.provenance,
+            runtime: state.read.provenance,
         }
         .into());
     }
-    let mut declared_footprint = command.conflict_footprint(&state.graph, &state.index);
+    let mut declared_footprint = command.conflict_footprint(&state.read.graph, &state.read.index);
     if state.profile.is_some() {
         declared_footprint.touch_graph();
     }
@@ -143,13 +143,13 @@ pub(super) fn execute_command_locked(
                 command.identity().clone(),
                 command.expected_version(),
                 GraphSnapshot::new(
-                    state.provenance,
-                    state.graph.clone(),
-                    state.revision,
-                    state.document_epoch,
-                    state.incarnations.clone(),
-                    state.edge_incarnations.clone(),
-                    state.port_incarnations.clone(),
+                    state.read.provenance,
+                    state.read.graph.clone(),
+                    state.read.revision,
+                    state.read.document_epoch,
+                    state.read.incarnations.clone(),
+                    state.read.edge_incarnations.clone(),
+                    state.read.port_incarnations.clone(),
                 ),
                 declared_footprint,
             ),
@@ -186,22 +186,22 @@ pub(super) fn execute_command_locked(
         Some(profile) => profile_evaluation
             .evaluate(profile, alive, |profile| {
                 plan_graph_command(
-                    &state.graph,
-                    &state.index,
+                    &state.read.graph,
+                    &state.read.index,
                     catalog,
                     command,
                     Some(profile),
-                    &state.policy,
+                    &state.read.policy,
                 )
             })
             .map_err(GraphRuntimeError::from)?,
         None => plan_graph_command(
-            &state.graph,
-            &state.index,
+            &state.read.graph,
+            &state.read.index,
             catalog,
             command,
             None,
-            &state.policy,
+            &state.read.policy,
         ),
     };
     if !alive.get() {
@@ -272,7 +272,7 @@ fn execute_history_command_locked(
     profile_evaluation: &ProfileEvaluationGate,
     views: &RuntimeViewRegistry,
 ) -> Result<CommandExecution, GraphRuntimeError> {
-    let current_version = GraphVersion::new(state.provenance, state.revision);
+    let current_version = GraphVersion::new(state.read.provenance, state.read.revision);
     let middleware_result = run_before_command_middleware(state, command);
     if !alive.get() {
         return Err(GraphRuntimeError::RuntimeUnavailable);
@@ -288,6 +288,7 @@ fn execute_history_command_locked(
         )));
     }
     state
+        .read
         .revision
         .checked_add(1)
         .ok_or(GraphRuntimeError::RevisionExhausted)?;
@@ -325,7 +326,7 @@ fn execute_history_command_locked(
         )));
     }
 
-    let mut after = (*state.graph).clone();
+    let mut after = (*state.read.graph).clone();
     let replay_result: Result<(), ApplyPipelineError> = replayed
         .apply_prevalidated_batch(&mut after)
         .map_err(Into::into);
@@ -561,13 +562,13 @@ pub(super) fn middleware_snapshot(state: &RuntimeState) -> GraphRuntimeMiddlewar
 
 fn snapshot_from_state(state: &RuntimeState) -> GraphSnapshot {
     GraphSnapshot::new(
-        state.provenance,
-        state.graph.clone(),
-        state.revision,
-        state.document_epoch,
-        state.incarnations.clone(),
-        state.edge_incarnations.clone(),
-        state.port_incarnations.clone(),
+        state.read.provenance,
+        state.read.graph.clone(),
+        state.read.revision,
+        state.read.document_epoch,
+        state.read.incarnations.clone(),
+        state.read.edge_incarnations.clone(),
+        state.read.port_incarnations.clone(),
     )
 }
 
@@ -579,10 +580,11 @@ pub(super) fn install_incremental(
     views: &RuntimeViewRegistry,
 ) -> Result<(RuntimePatch, Vec<(Rc<ViewShared>, ViewGeneration)>), GraphRuntimeError> {
     let to_revision = state
+        .read
         .revision
         .checked_add(1)
         .ok_or(GraphRuntimeError::RevisionExhausted)?;
-    let before = state.graph.clone();
+    let before = state.read.graph.clone();
     let InstalledTransactionImpact {
         facts,
         session,
@@ -590,7 +592,7 @@ pub(super) fn install_incremental(
         identities,
         edge_identities,
         port_identities,
-    } = InstalledTransactionImpact::derive(&before, &graph, &state.index, &committed);
+    } = InstalledTransactionImpact::derive(&before, &graph, &state.read.index, &committed);
     let mut next_incarnation = state.next_incarnation;
     let mut incarnation_delta = BTreeMap::new();
     for node in &identities.retired {
@@ -602,7 +604,7 @@ pub(super) fn install_incremental(
             Some(allocate_incarnation(&mut next_incarnation, to_revision)?),
         );
     }
-    let mut incarnations = state.incarnations.clone();
+    let mut incarnations = state.read.incarnations.clone();
     for node in &identities.retired {
         incarnations.remove_mut(node);
     }
@@ -611,7 +613,7 @@ pub(super) fn install_incremental(
             incarnations.insert_mut(*node, *incarnation);
         }
     }
-    let mut edge_incarnations = state.edge_incarnations.clone();
+    let mut edge_incarnations = state.read.edge_incarnations.clone();
     if !edge_identities.retired.is_empty() || !edge_identities.added.is_empty() {
         for edge in &edge_identities.retired {
             edge_incarnations.remove_mut(edge);
@@ -626,7 +628,7 @@ pub(super) fn install_incremental(
             );
         }
     }
-    let mut port_incarnations = state.port_incarnations.clone();
+    let mut port_incarnations = state.read.port_incarnations.clone();
     if !port_identities.retired.is_empty() || !port_identities.added.is_empty() {
         for port in &port_identities.retired {
             port_incarnations.remove_mut(port);
@@ -644,29 +646,29 @@ pub(super) fn install_incremental(
 
     let graph = Arc::new(graph);
     let snapshot = GraphSnapshot::new(
-        state.provenance,
+        state.read.provenance,
         graph.clone(),
         to_revision,
-        state.document_epoch,
+        state.read.document_epoch,
         incarnations.clone(),
         edge_incarnations.clone(),
         port_incarnations.clone(),
     );
     let patch = RuntimePatch::incremental(
-        state.revision,
+        state.read.revision,
         to_revision,
-        state.document_epoch,
+        state.read.document_epoch,
         snapshot,
         facts,
         session,
         incarnation_delta.clone(),
     );
-    state.index.apply_impact(&graph, &index);
-    state.graph = graph;
-    state.revision = to_revision;
-    state.incarnations = incarnations;
-    state.edge_incarnations = edge_incarnations;
-    state.port_incarnations = port_incarnations;
+    state.read.index.apply_impact(&graph, &index);
+    state.read.graph = graph;
+    state.read.revision = to_revision;
+    state.read.incarnations = incarnations;
+    state.read.edge_incarnations = edge_incarnations;
+    state.read.port_incarnations = port_incarnations;
     state.next_incarnation = next_incarnation;
     if record_history {
         state.history.record(committed);

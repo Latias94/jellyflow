@@ -1996,7 +1996,7 @@ mod tests {
         transaction: GraphTransaction,
     ) -> RuntimePatch {
         let mut state = runtime.shared.state.borrow_mut();
-        let mut graph = (*state.graph).clone();
+        let mut graph = (*state.read.graph).clone();
         transaction
             .apply_to(&mut graph)
             .expect("valid installed impact transaction");

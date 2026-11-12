@@ -8,6 +8,7 @@ mod index;
 mod patch;
 mod port_connection_facts;
 mod profile_evaluator;
+mod read;
 mod subscriptions;
 mod view_registry;
 
@@ -56,6 +57,7 @@ use self::execution::{
 };
 use self::index::IncidentNodeQuery;
 use self::profile_evaluator::ProfileEvaluationGate;
+use self::read::GraphReadState;
 use self::view_registry::RuntimeViewRegistry;
 
 static LAST_RUNTIME_ID: AtomicU64 = AtomicU64::new(0);
@@ -630,68 +632,12 @@ pub enum GraphRuntimeError {
 }
 
 struct RuntimeState {
-    provenance: RuntimeProvenance,
-    graph: Arc<Graph>,
-    revision: GraphRevision,
-    document_epoch: DocumentEpoch,
-    policy: GraphRuntimePolicy,
+    read: GraphReadState,
     history: GraphHistory,
     profile: Option<Box<dyn GraphProfile>>,
     middleware: Option<Box<dyn GraphRuntimeMiddleware>>,
-    index: GraphIndex,
-    incarnations: NodeIncarnationMap,
-    edge_incarnations: EdgeIncarnationMap,
-    port_incarnations: PortIncarnationMap,
     next_incarnation: u64,
     next_view_id: u64,
-}
-
-fn node_lifetime_key_from_state(
-    runtime: RuntimeId,
-    state: &RuntimeState,
-    node: NodeId,
-) -> Option<NodeLifetimeKey> {
-    Some(NodeLifetimeKey::new(
-        RuntimeProvenance::new(runtime),
-        node,
-        state.incarnations.get(&node).copied()?,
-    ))
-}
-
-fn port_instance_key_from_state(
-    runtime: RuntimeId,
-    state: &RuntimeState,
-    port: PortId,
-) -> Option<PortInstanceKey> {
-    let record = state.graph.port(&port)?;
-    let node_incarnation = state.incarnations.get(&record.node).copied()?;
-    let port_incarnation = state
-        .port_incarnations
-        .get(&port)
-        .map(PortIncarnationEntry::incarnation)?;
-    Some(PortInstanceKey::new(
-        RuntimeProvenance::new(runtime),
-        record.node,
-        node_incarnation,
-        port,
-        port_incarnation,
-    ))
-}
-
-fn edge_instance_key_from_state(
-    runtime: RuntimeId,
-    state: &RuntimeState,
-    edge: EdgeId,
-) -> Option<EdgeInstanceKey> {
-    let incarnation = state
-        .edge_incarnations
-        .get(&edge)
-        .map(EdgeIncarnationEntry::incarnation)?;
-    Some(EdgeInstanceKey::new(
-        RuntimeProvenance::new(runtime),
-        edge,
-        incarnation,
-    ))
 }
 
 enum CommandFinalization {
@@ -828,9 +774,9 @@ impl std::fmt::Debug for GraphRuntime {
             .try_borrow()
             .map_err(|_| std::fmt::Error)?;
         f.debug_struct("GraphRuntime")
-            .field("graph_id", &state.graph.graph_id())
-            .field("revision", &state.revision)
-            .field("document_epoch", &state.document_epoch)
+            .field("graph_id", &state.read.graph.graph_id())
+            .field("revision", &state.read.revision)
+            .field("document_epoch", &state.read.document_epoch)
             .field("live_views", &self.shared.views.live_count())
             .finish()
     }
@@ -924,18 +870,20 @@ impl GraphRuntime {
                 mutating: Cell::new(false),
                 profile_evaluation: ProfileEvaluationGate::default(),
                 state: RefCell::new(RuntimeState {
-                    provenance: RuntimeProvenance::new(runtime_id),
-                    graph: Arc::new(graph),
-                    revision: 0,
-                    document_epoch: 0,
-                    policy,
+                    read: GraphReadState {
+                        provenance: RuntimeProvenance::new(runtime_id),
+                        graph: Arc::new(graph),
+                        revision: 0,
+                        document_epoch: 0,
+                        policy,
+                        index,
+                        incarnations,
+                        edge_incarnations,
+                        port_incarnations,
+                    },
                     history: GraphHistory::default(),
                     profile,
                     middleware: None,
-                    index,
-                    incarnations,
-                    edge_incarnations,
-                    port_incarnations,
                     next_incarnation,
                     next_view_id: 1,
                 }),
@@ -969,7 +917,7 @@ impl GraphRuntime {
         self.shared
             .state
             .try_borrow()
-            .map(|state| state.policy)
+            .map(|state| state.read.policy)
             .map_err(|_| GraphRuntimeError::Busy)
     }
 
@@ -1039,7 +987,7 @@ impl GraphRuntime {
 
     #[cfg(test)]
     pub(crate) fn set_revision_for_test(&self, revision: GraphRevision) {
-        self.shared.state.borrow_mut().revision = revision;
+        self.shared.state.borrow_mut().read.revision = revision;
     }
 
     #[cfg(test)]
@@ -1048,8 +996,9 @@ impl GraphRuntime {
     ) -> (GraphIndex, BTreeMap<NodeId, NodeIncarnation>, u64) {
         let state = self.shared.state.borrow();
         (
-            state.index.clone(),
+            state.read.index.clone(),
             state
+                .read
                 .incarnations
                 .iter()
                 .map(|(node, incarnation)| (*node, *incarnation))
@@ -1121,21 +1070,13 @@ impl RuntimeShared {
             .state
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(GraphSnapshot::new(
-            state.provenance,
-            state.graph.clone(),
-            state.revision,
-            state.document_epoch,
-            state.incarnations.clone(),
-            state.edge_incarnations.clone(),
-            state.port_incarnations.clone(),
-        ))
+        Ok(state.read.snapshot())
     }
 
     pub(crate) fn policy(&self) -> Result<GraphRuntimePolicy, GraphRuntimeError> {
         self.state
             .try_borrow()
-            .map(|state| state.policy)
+            .map(|state| state.read.policy)
             .map_err(|_| GraphRuntimeError::Busy)
     }
 
@@ -1147,7 +1088,7 @@ impl RuntimeShared {
             .state
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(node_lifetime_key_from_state(self.id, &state, node))
+        Ok(state.read.node_lifetime_key(node))
     }
 
     pub(crate) fn edge_instance_key(
@@ -1158,7 +1099,7 @@ impl RuntimeShared {
             .state
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(edge_instance_key_from_state(self.id, &state, edge))
+        Ok(state.read.edge_instance_key(edge))
     }
 
     pub(crate) fn port_instance_key(
@@ -1169,7 +1110,7 @@ impl RuntimeShared {
             .state
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(port_instance_key_from_state(self.id, &state, port))
+        Ok(state.read.port_instance_key(port))
     }
 
     pub(crate) fn adapter_node_facts(
@@ -1191,54 +1132,9 @@ impl RuntimeShared {
             .state
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
-        let mut remaining_port_scan = port_scan_limit;
-        let mut port_identities_examined = 0_u64;
-        let mut port_budget_omitted_nodes = BTreeSet::new();
-        let mut admitted_port_instances = BTreeMap::new();
-        for node in port_nodes_in_render_order.iter().rev().copied() {
-            let Some(record) = state.graph.node(&node) else {
-                continue;
-            };
-            if record.ports.len() > remaining_port_scan {
-                port_budget_omitted_nodes.insert(node);
-                continue;
-            }
-            remaining_port_scan = remaining_port_scan.saturating_sub(record.ports.len());
-            port_identities_examined =
-                port_identities_examined.saturating_add(record.ports.len() as u64);
-            let mut port_order = Vec::with_capacity(record.ports.len());
-            let mut port_instances = BTreeMap::new();
-            for port in &record.ports {
-                if let Some(instance) = port_instance_key_from_state(self.id, &state, *port) {
-                    port_order.push(*port);
-                    port_instances.insert(*port, instance);
-                }
-            }
-            admitted_port_instances.insert(node, (port_order, port_instances));
-        }
-        let facts = nodes
-            .iter()
-            .filter_map(|node| {
-                let lifetime = node_lifetime_key_from_state(self.id, &state, *node)?;
-                let incident_edges = state.index.incident_edge_snapshot(*node)?;
-                let (port_order, port_instances) =
-                    admitted_port_instances.remove(node).unwrap_or_default();
-                Some((
-                    *node,
-                    AdapterNodeRuntimeFacts {
-                        lifetime,
-                        incident_edges,
-                        port_order,
-                        port_instances,
-                    },
-                ))
-            })
-            .collect();
-        Ok(AdapterFrameNodeFacts {
-            nodes: facts,
-            port_identities_examined,
-            port_budget_omitted_nodes,
-        })
+        Ok(state
+            .read
+            .adapter_frame_node_facts(nodes, port_nodes_in_render_order, port_scan_limit))
     }
 
     pub(crate) fn adapter_frame_incident_routing_dependencies(
@@ -1252,13 +1148,9 @@ impl RuntimeShared {
             .state
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
-        Ok(state.index.incident_nodes_for_nodes(
-            &state.graph,
-            nodes,
-            excluded,
-            node_limit,
-            scan_limit,
-        ))
+        Ok(state
+            .read
+            .adapter_frame_incident_routing_dependencies(nodes, excluded, node_limit, scan_limit))
     }
 
     pub(crate) fn history_state(&self) -> Result<HistoryState, GraphRuntimeError> {
@@ -1284,25 +1176,17 @@ impl RuntimeShared {
             .try_borrow_mut()
             .map_err(|_| AttachViewError::RuntimeBusy)?;
         let initial_viewport_claim_available = options.seed.is_none();
-        let seed = options.sanitized_seed(&state.graph)?;
+        let seed = options.sanitized_seed(&state.read.graph)?;
         let view_id = ViewId::new(self.id, state.next_view_id);
         state.next_view_id = state
             .next_view_id
             .checked_add(1)
             .ok_or(AttachViewError::IdentityExhausted)?;
-        let snapshot = GraphSnapshot::new(
-            state.provenance,
-            state.graph.clone(),
-            state.revision,
-            state.document_epoch,
-            state.incarnations.clone(),
-            state.edge_incarnations.clone(),
-            state.port_incarnations.clone(),
-        );
+        let snapshot = state.read.snapshot();
         let view = ViewShared::new(
             view_id,
             ViewGeneration::initial(),
-            state.policy,
+            state.read.policy,
             &snapshot,
             seed,
             initial_viewport_claim_available,
@@ -1379,29 +1263,29 @@ impl RuntimeShared {
                 .state
                 .try_borrow()
                 .map_err(|_| GraphRuntimeError::Busy)?;
-            let version = GraphVersion::new(state.provenance, state.revision);
+            let version = GraphVersion::new(state.read.provenance, state.read.revision);
             let command = GraphCommand::connection(version, edit);
             let planned = match state.profile.as_deref() {
                 Some(profile) => self
                     .profile_evaluation
                     .evaluate(profile, &self.alive, |profile| {
                         plan_graph_command(
-                            &state.graph,
-                            &state.index,
+                            &state.read.graph,
+                            &state.read.index,
                             &self.catalog,
                             &command,
                             Some(profile),
-                            &state.policy,
+                            &state.read.policy,
                         )
                     })
                     .map_err(GraphRuntimeError::from)?,
                 None => plan_graph_command(
-                    &state.graph,
-                    &state.index,
+                    &state.read.graph,
+                    &state.read.index,
                     &self.catalog,
                     &command,
                     None,
-                    &state.policy,
+                    &state.read.policy,
                 ),
             };
             if !self.alive.get() {
@@ -1449,14 +1333,16 @@ impl RuntimeShared {
                 return Err(GraphRuntimeError::RuntimeUnavailable);
             }
             let to_revision = state
+                .read
                 .revision
                 .checked_add(1)
                 .ok_or(GraphRuntimeError::RevisionExhausted)?;
             let document_epoch = state
+                .read
                 .document_epoch
                 .checked_add(1)
                 .ok_or(GraphRuntimeError::DocumentEpochExhausted)?;
-            let before = state.graph.clone();
+            let before = Arc::clone(&state.read.graph);
             let mut next_incarnation = state.next_incarnation;
             let mut next_incarnations = NodeIncarnationMap::new_sync();
             let mut next_edge_incarnations = EdgeIncarnationMap::new_sync();
@@ -1481,32 +1367,28 @@ impl RuntimeShared {
                 next_port_incarnations.insert_mut(port, PortIncarnationEntry(incarnation));
             }
             let graph = Arc::new(graph);
-            let edge_incarnations = next_edge_incarnations;
-            let snapshot = GraphSnapshot::new(
-                state.provenance,
-                graph.clone(),
-                to_revision,
+            let index = GraphIndex::from_graph(&graph);
+            let read = GraphReadState {
+                provenance: state.read.provenance,
+                graph,
+                revision: to_revision,
                 document_epoch,
-                next_incarnations.clone(),
-                edge_incarnations.clone(),
-                next_port_incarnations.clone(),
-            );
+                policy: state.read.policy,
+                index,
+                incarnations: next_incarnations,
+                edge_incarnations: next_edge_incarnations,
+                port_incarnations: next_port_incarnations,
+            };
             let patch = RuntimePatch::document_reset(
                 &before,
-                state.revision,
+                state.read.revision,
                 to_revision,
                 document_epoch,
-                snapshot,
+                read.snapshot(),
                 incarnation_delta,
             );
-            state.graph = graph.clone();
-            state.revision = to_revision;
-            state.document_epoch = document_epoch;
+            state.read = read;
             state.history.clear();
-            state.index = GraphIndex::from_graph(&graph);
-            state.incarnations = next_incarnations;
-            state.edge_incarnations = edge_incarnations;
-            state.port_incarnations = next_port_incarnations;
             state.next_incarnation = next_incarnation;
             let sessions = self.views.collect_open_for_patch();
             (patch, sessions)

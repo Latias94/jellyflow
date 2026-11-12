@@ -10,7 +10,7 @@ use crate::rules::{Diagnostic, DiagnosticTarget, EdgeEndpoint};
 use crate::runtime::commands::ConnectionEdit;
 use crate::runtime::policy::{GraphRuntimePolicy, resolve_edge_policy, resolve_port_policy};
 
-use super::{GraphRuntimeError, GraphVersion, RuntimeShared, RuntimeState};
+use super::{GraphReadState, GraphRuntimeError, GraphVersion, RuntimeShared};
 
 const HARD_CONNECTION_ADMISSION_WORK_LIMIT: u64 = 65_536;
 
@@ -199,46 +199,69 @@ impl RuntimeShared {
             .state
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
-        let version = GraphVersion::new(state.provenance, state.revision);
+        Ok(state.read.advance_connection_admission(
+            cursor,
+            expected_version,
+            work_budget,
+            state.profile.is_some(),
+        ))
+    }
+}
+
+impl GraphReadState {
+    fn advance_connection_admission(
+        &self,
+        cursor: &mut ConnectionAdmissionCursor,
+        expected_version: GraphVersion,
+        work_budget: usize,
+        has_profile: bool,
+    ) -> ConnectionAdmissionOutcome {
+        let version = GraphVersion::new(self.provenance, self.revision);
         if version != expected_version {
-            return Ok(ConnectionAdmissionOutcome::Stale);
+            return ConnectionAdmissionOutcome::Stale;
         }
 
         let mut page_work = ConnectionAdmissionWork::default();
         let mut remaining = u64::try_from(work_budget).unwrap_or(u64::MAX);
         loop {
             if matches!(cursor.phase, AdmissionPhase::Finish) {
-                return Ok(ConnectionAdmissionOutcome::Accepted {
+                return ConnectionAdmissionOutcome::Accepted {
                     version,
-                    deferred: state.profile.is_some() || cursor.requires_command_planning,
+                    deferred: has_profile || cursor.requires_command_planning,
                     work: page_work,
-                });
+                };
             }
             if cursor.total_work >= HARD_CONNECTION_ADMISSION_WORK_LIMIT {
-                return Ok(ConnectionAdmissionOutcome::BudgetExhausted { work: page_work });
+                return ConnectionAdmissionOutcome::BudgetExhausted { work: page_work };
             }
 
-            match advance_without_or_with_work(cursor, &state, &mut page_work, &mut remaining) {
+            match advance_without_or_with_work(
+                cursor,
+                self,
+                has_profile,
+                &mut page_work,
+                &mut remaining,
+            ) {
                 AdmissionStep::Advanced => {}
                 AdmissionStep::NeedsBudget => {
                     if cursor.total_work >= HARD_CONNECTION_ADMISSION_WORK_LIMIT {
-                        return Ok(ConnectionAdmissionOutcome::BudgetExhausted { work: page_work });
+                        return ConnectionAdmissionOutcome::BudgetExhausted { work: page_work };
                     }
-                    return Ok(ConnectionAdmissionOutcome::Incomplete { work: page_work });
+                    return ConnectionAdmissionOutcome::Incomplete { work: page_work };
                 }
                 AdmissionStep::Invalid(diagnostics) => {
-                    return Ok(ConnectionAdmissionOutcome::Invalid {
+                    return ConnectionAdmissionOutcome::Invalid {
                         version,
                         diagnostics,
                         work: page_work,
-                    });
+                    };
                 }
                 AdmissionStep::Cycle => {
-                    return Ok(ConnectionAdmissionOutcome::Invalid {
+                    return ConnectionAdmissionOutcome::Invalid {
                         version,
                         diagnostics: vec![cycle_diagnostic(cursor.resolved_edge())],
                         work: page_work,
-                    });
+                    };
                 }
             }
         }
@@ -280,7 +303,8 @@ enum AdmissionStep {
 
 fn advance_without_or_with_work(
     cursor: &mut ConnectionAdmissionCursor,
-    state: &RuntimeState,
+    state: &GraphReadState,
+    has_profile: bool,
     page_work: &mut ConnectionAdmissionWork,
     remaining: &mut u64,
 ) -> AdmissionStep {
@@ -320,7 +344,7 @@ fn advance_without_or_with_work(
                 return AdmissionStep::NeedsBudget;
             }
             let resolved = cursor.resolved();
-            if state.profile.is_some() {
+            if has_profile {
                 cursor.requires_command_planning = true;
             } else {
                 match stored_type_admission(&state.graph, resolved) {
@@ -356,7 +380,7 @@ fn advance_without_or_with_work(
 
 fn advance_duplicate_scan(
     cursor: &mut ConnectionAdmissionCursor,
-    state: &RuntimeState,
+    state: &GraphReadState,
     page_work: &mut ConnectionAdmissionWork,
     remaining: &mut u64,
 ) -> AdmissionStep {
@@ -416,7 +440,7 @@ fn first_capacity_phase(resolved: ResolvedConnection) -> AdmissionPhase {
 
 fn advance_capacity_scan(
     cursor: &mut ConnectionAdmissionCursor,
-    state: &RuntimeState,
+    state: &GraphReadState,
     page_work: &mut ConnectionAdmissionWork,
     remaining: &mut u64,
     source: bool,
@@ -477,7 +501,7 @@ fn advance_capacity_scan(
 
 fn advance_cycle_scan(
     cursor: &mut ConnectionAdmissionCursor,
-    state: &RuntimeState,
+    state: &GraphReadState,
     page_work: &mut ConnectionAdmissionWork,
     remaining: &mut u64,
 ) -> AdmissionStep {

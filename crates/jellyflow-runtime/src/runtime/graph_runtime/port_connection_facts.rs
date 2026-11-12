@@ -6,9 +6,8 @@ use crate::rules::EdgeEndpoint;
 use crate::runtime::policy::{GraphRuntimePolicy, resolve_edge_policy, resolve_port_policy};
 
 use super::{
-    EdgeIncarnationEntry, EdgeInstanceKey, GraphRevision, GraphRuntimeError, GraphVersion,
-    PortIncarnationEntry, PortInstanceKey, RuntimeId, RuntimeProvenance, RuntimeShared,
-    RuntimeState,
+    EdgeIncarnationEntry, EdgeInstanceKey, GraphReadState, GraphRevision, GraphRuntimeError,
+    GraphVersion, PortIncarnationEntry, PortInstanceKey, RuntimeProvenance, RuntimeShared,
 };
 
 /// Exact authoritative work performed by one port-connection query.
@@ -55,15 +54,13 @@ impl PortConnectionQueryWork {
 }
 
 struct PortConnectionQueryContext<'state> {
-    runtime: RuntimeId,
-    state: &'state RuntimeState,
+    state: &'state GraphReadState,
     work: Cell<PortConnectionQueryWork>,
 }
 
 impl<'state> PortConnectionQueryContext<'state> {
-    fn new(runtime: RuntimeId, state: &'state RuntimeState) -> Self {
+    fn new(state: &'state GraphReadState) -> Self {
         Self {
-            runtime,
             state,
             work: Cell::new(PortConnectionQueryWork::empty()),
         }
@@ -98,7 +95,7 @@ impl<'state> PortConnectionQueryContext<'state> {
             .get(&port)
             .map(PortIncarnationEntry::incarnation)?;
         Some(PortInstanceKey::new(
-            RuntimeProvenance::new(self.runtime),
+            self.state.provenance,
             record.node,
             node_incarnation,
             port,
@@ -575,14 +572,11 @@ impl RuntimeShared {
         &self,
         port: PortId,
     ) -> Result<PortConnectionQueryResult<Option<PortConnectionSummary>>, GraphRuntimeError> {
-        let query = self.port_connection_summaries(&[port])?;
-        let (batch, work) = query.into_parts();
-        let summary = batch
-            .into_entries()
-            .into_iter()
-            .next()
-            .and_then(|(_, summary)| summary);
-        Ok(PortConnectionQueryResult::new(summary, work))
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| GraphRuntimeError::Busy)?;
+        Ok(state.read.port_connection_summary(port))
     }
 
     pub(crate) fn port_connection_summaries(
@@ -593,8 +587,53 @@ impl RuntimeShared {
             .state
             .try_borrow()
             .map_err(|_| GraphRuntimeError::Busy)?;
-        let version = GraphVersion::new(state.provenance, state.revision);
-        let query = PortConnectionQueryContext::new(self.id, &state);
+        Ok(state.read.port_connection_summaries(ports))
+    }
+
+    pub(crate) fn port_connection_facts(
+        &self,
+        port: PortId,
+    ) -> Result<PortConnectionQueryResult<Option<PortConnectionFacts>>, GraphRuntimeError> {
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| GraphRuntimeError::Busy)?;
+        Ok(state.read.port_connection_facts(port))
+    }
+
+    pub(crate) fn port_connection_drag_intent(
+        &self,
+        instance: PortInstanceKey,
+    ) -> Result<PortConnectionQueryResult<PortConnectionDragQueryOutcome>, GraphRuntimeError> {
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| GraphRuntimeError::Busy)?;
+        Ok(state.read.port_connection_drag_intent(instance))
+    }
+}
+
+impl GraphReadState {
+    pub(super) fn port_connection_summary(
+        &self,
+        port: PortId,
+    ) -> PortConnectionQueryResult<Option<PortConnectionSummary>> {
+        let query = self.port_connection_summaries(&[port]);
+        let (batch, work) = query.into_parts();
+        let summary = batch
+            .into_entries()
+            .into_iter()
+            .next()
+            .and_then(|(_, summary)| summary);
+        PortConnectionQueryResult::new(summary, work)
+    }
+
+    pub(super) fn port_connection_summaries(
+        &self,
+        ports: &[PortId],
+    ) -> PortConnectionQueryResult<PortConnectionSummaryBatch> {
+        let version = GraphVersion::new(self.provenance, self.revision);
+        let query = PortConnectionQueryContext::new(self);
         let mut entries = Vec::with_capacity(ports.len());
         for port in ports.iter().copied() {
             let Some(current_port) = query.port(port) else {
@@ -605,7 +644,7 @@ impl RuntimeShared {
                 entries.push((port, None));
                 continue;
             };
-            let port_policy = resolve_port_policy(owner, current_port, &state.policy);
+            let port_policy = resolve_port_policy(owner, current_port, &self.policy);
             let Some(instance) = query.port_instance(port, current_port) else {
                 entries.push((port, None));
                 continue;
@@ -625,33 +664,26 @@ impl RuntimeShared {
             ));
         }
         let work = query.into_work();
-        Ok(PortConnectionQueryResult::new(
-            PortConnectionSummaryBatch { version, entries },
-            work,
-        ))
+        PortConnectionQueryResult::new(PortConnectionSummaryBatch { version, entries }, work)
     }
 
-    pub(crate) fn port_connection_facts(
+    pub(super) fn port_connection_facts(
         &self,
         port: PortId,
-    ) -> Result<PortConnectionQueryResult<Option<PortConnectionFacts>>, GraphRuntimeError> {
-        let state = self
-            .state
-            .try_borrow()
-            .map_err(|_| GraphRuntimeError::Busy)?;
-        let query = PortConnectionQueryContext::new(self.id, &state);
+    ) -> PortConnectionQueryResult<Option<PortConnectionFacts>> {
+        let query = PortConnectionQueryContext::new(self);
         let Some(current_port) = query.port(port) else {
-            return Ok(PortConnectionQueryResult::new(None, query.into_work()));
+            return PortConnectionQueryResult::new(None, query.into_work());
         };
         let node = current_port.node;
         let direction = current_port.dir;
         let capacity = current_port.capacity;
         let Some(owner) = query.node(node) else {
-            return Ok(PortConnectionQueryResult::new(None, query.into_work()));
+            return PortConnectionQueryResult::new(None, query.into_work());
         };
-        let port_policy = resolve_port_policy(owner, current_port, &state.policy);
+        let port_policy = resolve_port_policy(owner, current_port, &self.policy);
         let Some(instance) = query.port_instance(port, current_port) else {
-            return Ok(PortConnectionQueryResult::new(None, query.into_work()));
+            return PortConnectionQueryResult::new(None, query.into_work());
         };
         let can_start_connection = port_policy.can_start_connection();
         let can_accept_connection = port_policy.can_accept_connection();
@@ -661,7 +693,7 @@ impl RuntimeShared {
             let Some(current) = query.edge(edge_id) else {
                 continue;
             };
-            let Some(edge_incarnation) = state
+            let Some(edge_incarnation) = self
                 .edge_incarnations
                 .get(&edge_id)
                 .map(EdgeIncarnationEntry::incarnation)
@@ -682,11 +714,11 @@ impl RuntimeShared {
                 continue;
             };
             let Some(facts) = resolve_incident_connection_facts(
-                EdgeInstanceKey::new(RuntimeProvenance::new(self.id), edge_id, edge_incarnation),
+                EdgeInstanceKey::new(self.provenance, edge_id, edge_incarnation),
                 port,
                 current,
                 opposite_port,
-                &state.policy,
+                &self.policy,
             ) else {
                 continue;
             };
@@ -694,9 +726,9 @@ impl RuntimeShared {
         }
 
         let work = query.into_work();
-        Ok(PortConnectionQueryResult::new(
+        PortConnectionQueryResult::new(
             Some(PortConnectionFacts {
-                version: GraphVersion::new(state.provenance, state.revision),
+                version: GraphVersion::new(self.provenance, self.revision),
                 instance,
                 direction,
                 capacity,
@@ -705,47 +737,43 @@ impl RuntimeShared {
                 incident,
             }),
             work,
-        ))
+        )
     }
 
-    pub(crate) fn port_connection_drag_intent(
+    pub(super) fn port_connection_drag_intent(
         &self,
         instance: PortInstanceKey,
-    ) -> Result<PortConnectionQueryResult<PortConnectionDragQueryOutcome>, GraphRuntimeError> {
-        let state = self
-            .state
-            .try_borrow()
-            .map_err(|_| GraphRuntimeError::Busy)?;
+    ) -> PortConnectionQueryResult<PortConnectionDragQueryOutcome> {
         let port = instance.port();
-        if instance.provenance() != state.provenance {
-            return Ok(PortConnectionQueryResult::new(
+        if instance.provenance() != self.provenance {
+            return PortConnectionQueryResult::new(
                 PortConnectionDragQueryOutcome::Foreign,
                 PortConnectionQueryWork::empty(),
-            ));
+            );
         }
-        let query = PortConnectionQueryContext::new(self.id, &state);
+        let query = PortConnectionQueryContext::new(self);
         let Some(current_port) = query.port(port) else {
-            return Ok(PortConnectionQueryResult::new(
+            return PortConnectionQueryResult::new(
                 PortConnectionDragQueryOutcome::Stale,
                 query.into_work(),
-            ));
+            );
         };
         if query.port_instance(port, current_port) != Some(instance) {
-            return Ok(PortConnectionQueryResult::new(
+            return PortConnectionQueryResult::new(
                 PortConnectionDragQueryOutcome::Stale,
                 query.into_work(),
-            ));
+            );
         }
         let node = current_port.node;
         let Some(owner) = query.node(node) else {
-            return Ok(PortConnectionQueryResult::new(
+            return PortConnectionQueryResult::new(
                 PortConnectionDragQueryOutcome::Stale,
                 query.into_work(),
-            ));
+            );
         };
-        let port_policy = resolve_port_policy(owner, current_port, &state.policy);
+        let port_policy = resolve_port_policy(owner, current_port, &self.policy);
         let facts = PortConnectionDragFacts {
-            version: GraphVersion::new(state.provenance, state.revision),
+            version: GraphVersion::new(self.provenance, self.revision),
             instance,
             direction: current_port.dir,
             capacity: current_port.capacity,
@@ -755,10 +783,10 @@ impl RuntimeShared {
 
         if facts.direction == PortDirection::Out {
             let work = query.into_work();
-            return Ok(PortConnectionQueryResult::new(
+            return PortConnectionQueryResult::new(
                 PortConnectionDragQueryOutcome::Ready(PortConnectionDragIntent::Connect { facts }),
                 work,
-            ));
+            );
         }
 
         let (candidate, occupied) = {
@@ -768,7 +796,7 @@ impl RuntimeShared {
                 let Some(edge) = query.edge(edge_id) else {
                     continue;
                 };
-                let Some(edge_incarnation) = state
+                let Some(edge_incarnation) = self
                     .edge_incarnations
                     .get(&edge_id)
                     .map(EdgeIncarnationEntry::incarnation)
@@ -790,15 +818,11 @@ impl RuntimeShared {
                     continue;
                 };
                 let Some(incident) = resolve_incident_connection_facts(
-                    EdgeInstanceKey::new(
-                        RuntimeProvenance::new(self.id),
-                        edge_id,
-                        edge_incarnation,
-                    ),
+                    EdgeInstanceKey::new(self.provenance, edge_id, edge_incarnation),
                     port,
                     edge,
                     opposite_port,
-                    &state.policy,
+                    &self.policy,
                 ) else {
                     continue;
                 };
@@ -811,13 +835,13 @@ impl RuntimeShared {
             (candidate, occupied)
         };
         let work = query.into_work();
-        Ok(PortConnectionQueryResult::new(
+        PortConnectionQueryResult::new(
             PortConnectionDragQueryOutcome::Ready(match candidate {
                 Some(candidate) => PortConnectionDragIntent::Reconnect { facts, candidate },
                 None if occupied => PortConnectionDragIntent::BlockedOccupied { facts },
                 None => PortConnectionDragIntent::Connect { facts },
             }),
             work,
-        ))
+        )
     }
 }

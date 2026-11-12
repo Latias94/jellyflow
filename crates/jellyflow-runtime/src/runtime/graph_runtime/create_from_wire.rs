@@ -4,7 +4,6 @@ use jellyflow_core::interaction::NodeGraphConnectionMode;
 use super::profile_evaluator::ProfileEvaluationError;
 use super::{
     GraphRevision, GraphRuntime, GraphVersion, PortInstanceKey, RuntimeProvenance, RuntimeShared,
-    port_instance_key_from_state,
 };
 use crate::profile::{resolved_port_type, type_compatibility_or_default};
 use crate::rules::ConnectionPortFacts;
@@ -105,22 +104,22 @@ impl RuntimeShared {
                 port: source.port(),
             });
         }
-        if port_instance_key_from_state(self.id, &state, source.port()) != Some(source) {
+        if state.read.port_instance_key(source.port()) != Some(source) {
             return Err(CreateFromWireQueryError::SourcePortRetired {
                 port: source.port(),
             });
         }
-        let source_port = state.graph.port(&source.port()).ok_or(
+        let source_port = state.read.graph.port(&source.port()).ok_or(
             CreateFromWireQueryError::MissingSourcePort {
                 port: source.port(),
             },
         )?;
-        let source_node = state.graph.node(&source_port.node).ok_or(
+        let source_node = state.read.graph.node(&source_port.node).ok_or(
             CreateFromWireQueryError::MissingSourceNode {
                 port: source.port(),
             },
         )?;
-        let source_policy = resolve_port_policy(source_node, source_port, &state.policy);
+        let source_policy = resolve_port_policy(source_node, source_port, &state.read.policy);
         let source_is_connectable = match source_port.dir {
             PortDirection::Out => source_policy.can_start_connection(),
             PortDirection::In => source_policy.can_accept_connection(),
@@ -136,7 +135,7 @@ impl RuntimeShared {
                 .profile_evaluation
                 .evaluate(profile, &self.alive, |profile| {
                     let resolved_type =
-                        resolved_port_type(Some(profile), &state.graph, source.port());
+                        resolved_port_type(Some(profile), &state.read.graph, source.port());
                     self.catalog.create_from_wire_candidates_from_facts(
                         ConnectionPortFacts::new(
                             source_port.dir,
@@ -149,7 +148,7 @@ impl RuntimeShared {
                 })
                 .map_err(map_profile_evaluation_error)?,
             None => {
-                let resolved_type = resolved_port_type(None, &state.graph, source.port());
+                let resolved_type = resolved_port_type(None, &state.read.graph, source.port());
                 self.catalog.create_from_wire_candidates_from_facts(
                     ConnectionPortFacts::new(
                         source_port.dir,
@@ -163,7 +162,7 @@ impl RuntimeShared {
         };
 
         Ok(CreateFromWireCandidates {
-            version: GraphVersion::new(state.provenance, state.revision),
+            version: GraphVersion::new(state.read.provenance, state.read.revision),
             source,
             candidates,
         })
