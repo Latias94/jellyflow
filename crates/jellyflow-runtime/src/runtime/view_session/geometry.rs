@@ -1207,6 +1207,12 @@ fn evaluate_layout_candidate(
     {
         return (LayoutNodeStatus::Stale, None);
     }
+    if layout
+        .canonical_size
+        .is_some_and(|size| !size.is_positive_finite())
+    {
+        return (LayoutNodeStatus::InvalidBounds, None);
+    }
     let Some(node_bounds) = layout.bounds.to_canvas_rect(transform) else {
         return (LayoutNodeStatus::InvalidBounds, None);
     };
@@ -1287,6 +1293,7 @@ fn evaluate_layout_candidate(
         expected.renderer.clone(),
         expected.layout_generation,
         node_bounds,
+        layout.canonical_size,
         port_outcomes,
     );
     if state.derived.node_approximately_equals(&candidate, epsilon) {

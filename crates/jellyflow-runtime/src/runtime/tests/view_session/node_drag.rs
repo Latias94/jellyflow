@@ -17,6 +17,8 @@ use crate::runtime::viewport::{ViewportIntent, ViewportPointerSample, ViewportZo
 
 use super::fixtures::{graph_with_nodes, node, publish_graph_layouts};
 
+mod measured_extents;
+
 fn drag_nodes(start: &NodeDragStart) -> Vec<NodeId> {
     start.members().iter().map(|member| member.node()).collect()
 }

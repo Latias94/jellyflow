@@ -3125,3 +3125,94 @@ fn layout_publication_reentrancy_queues_nested_events() {
     assert_eq!(geometry.layout_revision(), 2);
     assert!(!geometry.node(nodes[0]).unwrap().is_fresh());
 }
+
+#[test]
+fn incomplete_port_candidate_cannot_publish_or_replace_canonical_size() {
+    let (graph, ids) = graph_with_routed_edge();
+    let runtime = GraphRuntime::builder(Default::default())
+        .build(graph)
+        .unwrap();
+    let session = runtime.attach_view(ViewSessionOptions::default()).unwrap();
+    let request = || {
+        FrameRequest::new(
+            CanvasRect {
+                origin: CanvasPoint::default(),
+                size: CanvasSize {
+                    width: 800.0,
+                    height: 600.0,
+                },
+            },
+            RendererStamp::new("test.node", 1),
+        )
+    };
+    let canonical = CanvasSize {
+        width: 180.0,
+        height: 240.0,
+    };
+    let frame = session.frame(request()).unwrap();
+    let collector = frame.collector();
+    let mut source = node_layout(
+        &node_target(&frame, ids.source),
+        root_rect(0.0),
+        [port_layout(
+            &port_target(&frame, ids.source_port),
+            port_rect(174.0),
+            HandlePosition::Right,
+        )],
+    );
+    source.canonical_size = Some(canonical);
+    collector.layout(source).unwrap();
+    collector
+        .layout(node_layout(
+            &node_target(&frame, ids.target),
+            root_rect(240.0),
+            [port_layout(
+                &port_target(&frame, ids.target_port),
+                port_rect(240.0),
+                HandlePosition::Left,
+            )],
+        ))
+        .unwrap();
+    session
+        .submit_feedback(collector.finish().unwrap())
+        .unwrap();
+    let original = runtime.snapshot().unwrap();
+    let before = session.geometry_snapshot().unwrap();
+    assert!(before.route(ids.edge).is_some());
+    assert_eq!(
+        before.node(ids.source).unwrap().canonical_size(),
+        Some(canonical)
+    );
+    let frame = session.frame(request()).unwrap();
+    let mut incomplete = node_layout(
+        &node_target(&frame, ids.source),
+        root_rect(0.0),
+        [port_layout(
+            &port_target(&frame, ids.source_port),
+            port_rect(174.0),
+            HandlePosition::Right,
+        )],
+    );
+    incomplete.canonical_size = Some(CanvasSize {
+        width: 900.0,
+        height: 900.0,
+    });
+    incomplete.port_outcomes.clear();
+    let collector = frame.collector();
+    collector.layout(incomplete).unwrap();
+    let receipt = session
+        .submit_feedback(collector.finish().unwrap())
+        .unwrap();
+    assert_eq!(
+        receipt.layout_receipts().next().unwrap().status(),
+        Some(LayoutNodeStatus::IncompletePorts)
+    );
+    assert!(receipt.publication().unwrap().published_nodes().is_empty());
+    let geometry = session.geometry_snapshot().unwrap();
+    let retained = geometry.retained_node(ids.source).unwrap();
+    assert_eq!(retained.canonical_size(), Some(canonical));
+    assert!(!retained.is_fresh());
+    assert!(geometry.port(ids.source_port).is_none());
+    assert!(geometry.route(ids.edge).is_none());
+    assert!(original.ptr_eq(&runtime.snapshot().unwrap()));
+}

@@ -21,6 +21,9 @@ use jellyflow_runtime::view::{
 };
 use jellyflow_runtime::viewport::ViewportTransform;
 
+#[path = "external_document/canonical_sizes.rs"]
+mod canonical_sizes;
+
 struct GraphFixture {
     graph: Arc<Graph>,
     nodes: [NodeId; 2],

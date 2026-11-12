@@ -1814,7 +1814,6 @@ enum ArmedTarget {
 struct NodeDragInteraction {
     generation: InteractionGeneration,
     cohort: NodeMoveCohort,
-    movement_constraint: NodeMoveDeltaConstraint,
     snap_origin: CanvasPoint,
     start: InteractionPosition,
     pointer: InteractionPosition,
@@ -1828,16 +1827,6 @@ struct NodeDragInteraction {
 }
 
 impl NodeDragInteraction {
-    fn constrained_projected_delta(
-        &self,
-        requested: CanvasPoint,
-    ) -> Result<CanvasPoint, FreshGraphMutationBindError> {
-        Ok(self
-            .movement_constraint
-            .constrain(requested)?
-            .unwrap_or_default())
-    }
-
     fn install_projected_delta(&mut self, delta: CanvasPoint) {
         self.raw_delta = delta;
         self.delta = delta;
@@ -1849,11 +1838,9 @@ impl NodeDragInteraction {
         requested: CanvasPoint,
         guides: Box<[AlignmentGuide]>,
         locks: AlignmentSnapLocks,
+        constraint: NodeMoveDeltaConstraint,
     ) -> Result<(), FreshGraphMutationBindError> {
-        let delta = self
-            .movement_constraint
-            .constrain(requested)?
-            .unwrap_or_default();
+        let delta = constraint.constrain(requested)?.unwrap_or_default();
         self.delta = delta;
         if delta == requested {
             self.guides = Arc::from(guides);
@@ -2471,11 +2458,26 @@ impl CanvasInteractionSession {
         &self,
         cohort: &NodeMoveCohort,
     ) -> Result<NodeMoveDeltaConstraint, CanvasInteractionError> {
-        let snapshot = self
-            .bound_view
+        let view = self.authoritative_view()?;
+        let snapshot = view
             .graph_snapshot()
             .map_err(|_| CanvasInteractionError::ViewUnavailable)?;
-        NodeMoveDeltaConstraint::from_snapshot(&snapshot, cohort).map_err(map_node_move_bind_error)
+        let geometry = view
+            .geometry_snapshot()
+            .map_err(|_| CanvasInteractionError::ViewUnavailable)?;
+        NodeMoveDeltaConstraint::from_snapshot(&snapshot, cohort, Some(&geometry))
+            .map_err(map_node_move_bind_error)
+    }
+
+    fn constrained_node_move_delta(
+        &self,
+        cohort: &NodeMoveCohort,
+        requested: CanvasPoint,
+    ) -> Result<CanvasPoint, CanvasInteractionError> {
+        self.node_move_delta_constraint(cohort)?
+            .constrain(requested)
+            .map(|delta| delta.unwrap_or_default())
+            .map_err(map_node_move_bind_error)
     }
 
     fn validate_press_target_provenance(
@@ -2696,7 +2698,10 @@ impl CanvasInteractionSession {
             self.config.grid_size_in_canvas,
         )
         .ok_or(CanvasInteractionError::StaleInteractionFacts)?;
-        let Some(delta) = feasible_cohort_delta(&snapshot, &cohort, requested)
+        let geometry = view
+            .geometry_snapshot()
+            .map_err(|_| CanvasInteractionError::ViewUnavailable)?;
+        let Some(delta) = feasible_cohort_delta(&snapshot, &cohort, requested, Some(&geometry))
             .map_err(map_node_move_bind_error)?
         else {
             return Ok(self.finalize_update(CanvasInteractionUpdate::default()));
@@ -4698,7 +4703,22 @@ impl CanvasInteractionSession {
                 },
             ));
         }
-        let intent = match submission.mutation.resolve(&snapshot) {
+        let geometry = match self.bound_view.geometry_snapshot() {
+            Ok(geometry) if geometry.provenance() == self.provenance => geometry,
+            Ok(_) => {
+                return Err(InteractionGraphSubmissionBindFailure::new(
+                    submission,
+                    InteractionGraphSubmissionBindError::ForeignInteractionFacts,
+                ));
+            }
+            Err(_) => {
+                return Err(InteractionGraphSubmissionBindFailure::new(
+                    submission,
+                    InteractionGraphSubmissionBindError::ViewUnavailable,
+                ));
+            }
+        };
+        let intent = match submission.mutation.resolve(&snapshot, Some(&geometry)) {
             Ok(intent) => intent,
             Err(error) => {
                 return Err(InteractionGraphSubmissionBindFailure::new(
@@ -5525,6 +5545,15 @@ impl CanvasInteractionSession {
         outcome: AlignmentSnapQueryOutcome,
     ) -> Result<CanvasInteractionUpdate, CanvasInteractionError> {
         self.ensure_open()?;
+        let constraint = match &self.state {
+            InteractionState::NodeDrag(drag)
+                if drag.pending_alignment_query == Some(id)
+                    && outcome.generation() == drag.generation =>
+            {
+                Some(self.node_move_delta_constraint(&drag.cohort)?)
+            }
+            _ => None,
+        };
         let state = std::mem::take(&mut self.state);
         let mut update = CanvasInteractionUpdate::default();
         self.state = match state {
@@ -5533,17 +5562,22 @@ impl CanvasInteractionSession {
                     && outcome.generation() == drag.generation =>
             {
                 drag.pending_alignment_query = None;
+                let constraint = constraint.expect("matching drag constraint was validated");
                 match outcome {
                     AlignmentSnapQueryOutcome::Complete { result, .. } => {
                         let (_, delta, guides, locks) = result.into_parts();
-                        drag.apply_alignment_delta(delta, guides, locks)
+                        drag.apply_alignment_delta(delta, guides, locks, constraint)
                             .map_err(map_node_move_bind_error)?;
                     }
                     AlignmentSnapQueryOutcome::BudgetExhausted { .. }
                     | AlignmentSnapQueryOutcome::GeometryIndeterminate { .. } => {
-                        drag.delta = drag.raw_delta;
-                        drag.guides = Arc::default();
-                        drag.alignment_locks = AlignmentSnapLocks::default();
+                        drag.apply_alignment_delta(
+                            drag.raw_delta,
+                            Box::default(),
+                            AlignmentSnapLocks::default(),
+                            constraint,
+                        )
+                        .map_err(map_node_move_bind_error)?;
                     }
                 }
                 update.damage.merge(InteractionDamage::node_drag());
@@ -5641,15 +5675,17 @@ impl CanvasInteractionSession {
             .reproject_preserving_view(snapshot)
             .ok_or(CanvasInteractionError::InvalidPosition)?;
         let projected_node_drag_delta = match &self.state {
-            InteractionState::NodeDrag(drag) if !drag.release_pending => Some(
-                drag.constrained_projected_delta(snapped_delta(
-                    drag.start.canvas(),
-                    pointer.canvas(),
-                    drag.snap_origin,
-                    self.config.grid_size_in_canvas,
-                ))
-                .map_err(map_node_move_bind_error)?,
-            ),
+            InteractionState::NodeDrag(drag) if !drag.release_pending => {
+                Some(self.constrained_node_move_delta(
+                    &drag.cohort,
+                    snapped_delta(
+                        drag.start.canvas(),
+                        pointer.canvas(),
+                        drag.snap_origin,
+                        self.config.grid_size_in_canvas,
+                    ),
+                )?)
+            }
             _ => None,
         };
         let state = std::mem::take(&mut self.state);
@@ -6411,14 +6447,16 @@ impl CanvasInteractionSession {
             .start
             .reproject_preserving_view(snapshot)
             .ok_or(CanvasInteractionError::InvalidPosition)?;
-        drag.constrained_projected_delta(snapped_delta(
-            start.canvas(),
-            pointer.canvas(),
-            drag.snap_origin,
-            self.config.grid_size_in_canvas,
-        ))
+        self.constrained_node_move_delta(
+            &drag.cohort,
+            snapped_delta(
+                start.canvas(),
+                pointer.canvas(),
+                drag.snap_origin,
+                self.config.grid_size_in_canvas,
+            ),
+        )
         .map(Some)
-        .map_err(map_node_move_bind_error)
     }
 
     /// Rebases retained pointer positions after an external viewport change. Callers validate
@@ -6459,14 +6497,16 @@ impl CanvasInteractionSession {
                     .reproject_preserving_view(current)
                     .and_then(|pointer| pointer.reproject_preserving_view(next))
                     .ok_or(CanvasInteractionError::InvalidPosition)?;
-                drag.constrained_projected_delta(snapped_delta(
-                    start.canvas(),
-                    pointer.canvas(),
-                    drag.snap_origin,
-                    self.config.grid_size_in_canvas,
-                ))
+                self.constrained_node_move_delta(
+                    &drag.cohort,
+                    snapped_delta(
+                        start.canvas(),
+                        pointer.canvas(),
+                        drag.snap_origin,
+                        self.config.grid_size_in_canvas,
+                    ),
+                )
                 .map(|_| ())
-                .map_err(map_node_move_bind_error)
             }
             InteractionState::Marquee(marquee) => marquee
                 .start
@@ -6948,7 +6988,6 @@ impl CanvasInteractionSession {
                 let mut drag = NodeDragInteraction {
                     generation: armed.generation,
                     cohort: start.cohort,
-                    movement_constraint,
                     snap_origin: start.snap_origin,
                     start: armed.start,
                     pointer: position,

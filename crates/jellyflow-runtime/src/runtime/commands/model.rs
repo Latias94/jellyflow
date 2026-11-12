@@ -276,8 +276,9 @@ impl GraphCommand {
     /// Omits a derived mutation from user-facing undo and redo history.
     ///
     /// The command still advances the graph revision and publishes the normal patch. Use this only
-    /// for state that is deterministically reconstructed from authoritative graph or adapter facts,
-    /// such as a content-driven node size. Ordinary user edits should remain undoable.
+    /// when the application deliberately requires an authored mutation outside user-facing history.
+    /// Automatic intrinsic measurement belongs to View-local layout feedback and does not need a
+    /// graph command. Ordinary user edits, including explicit resizing, should remain undoable.
     #[must_use]
     pub fn without_history(mut self) -> Self {
         self.record_history = false;

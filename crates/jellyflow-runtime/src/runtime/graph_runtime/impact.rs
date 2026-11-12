@@ -225,6 +225,7 @@ pub(super) struct InstalledTransactionImpact {
 #[derive(Debug, Default)]
 struct SessionDirectives {
     geometry_withdrawals: BTreeSet<NodeId>,
+    canonical_size_resets: BTreeSet<NodeId>,
     layout_dirty_nodes: BTreeSet<NodeId>,
     translated_nodes: BTreeSet<NodeId>,
     complete_layout_retention_candidates: BTreeSet<NodeId>,
@@ -440,6 +441,7 @@ fn declare_operation_impact(
         }
         GraphOp::SetNodeSize { id, .. } => {
             seed.fact(RuntimeFactKey::Node(*id), FactChangeMask::LAYOUT);
+            seed.session.canonical_size_resets.insert(*id);
             seed.session.layout_dirty_nodes.insert(*id);
         }
         GraphOp::SetNodeCollapsed { id, .. } => {
@@ -644,6 +646,7 @@ impl ImpactSeed {
 
     fn withdraw_and_dirty(&mut self, node: NodeId) {
         self.session.geometry_withdrawals.insert(node);
+        self.session.canonical_size_resets.insert(node);
         self.session.layout_dirty_nodes.insert(node);
     }
 }
@@ -808,6 +811,7 @@ fn build_session_impact(
         affected_nodes: affected_nodes.into_iter().collect(),
         retired_nodes: retired_nodes.into_iter().collect(),
         geometry_withdrawals: geometry_withdrawals.into_iter().collect(),
+        canonical_size_resets: directives.canonical_size_resets.into_iter().collect(),
         layout_dirty_nodes: layout_dirty_nodes.into_iter().collect(),
         translated_nodes,
         route_edges: route_edges.into_iter().collect(),
@@ -1704,6 +1708,7 @@ mod tests {
         let mut retired_nodes = BTreeSet::new();
         let mut added_nodes = BTreeSet::new();
         let mut geometry_withdrawals = BTreeSet::new();
+        let mut canonical_size_resets = BTreeSet::new();
         let mut layout_dirty_nodes = BTreeSet::new();
         let mut translated_nodes = Vec::new();
         let mut route_edges = BTreeSet::new();
@@ -1745,6 +1750,7 @@ mod tests {
                                 layout_dirty_nodes.insert(node);
                             }
                             if fields.contains("size") {
+                                canonical_size_resets.insert(node);
                                 layout_dirty_nodes.insert(node);
                                 if fields
                                     .iter()
@@ -1760,6 +1766,7 @@ mod tests {
                                 )
                             }) {
                                 geometry_withdrawals.insert(node);
+                                canonical_size_resets.insert(node);
                                 layout_dirty_nodes.insert(node);
                             }
                             if fields.contains("hidden") {
@@ -1922,6 +1929,7 @@ mod tests {
                 affected_nodes: affected_nodes.into_iter().collect(),
                 retired_nodes: retired_nodes.iter().copied().collect(),
                 geometry_withdrawals: geometry_withdrawals.into_iter().collect(),
+                canonical_size_resets: canonical_size_resets.into_iter().collect(),
                 layout_dirty_nodes: layout_dirty_nodes.into_iter().collect(),
                 translated_nodes,
                 route_edges: route_edges.into_iter().collect(),
@@ -1952,6 +1960,10 @@ mod tests {
         );
         assert_eq!(
             actual.layout_dirty_nodes, expected.session.layout_dirty_nodes,
+            "{context}"
+        );
+        assert_eq!(
+            actual.canonical_size_resets, expected.session.canonical_size_resets,
             "{context}"
         );
         assert_eq!(

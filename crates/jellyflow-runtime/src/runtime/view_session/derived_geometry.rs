@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use jellyflow_core::core::{CanvasRect, EdgeId, Graph, Node, NodeId, PortId};
+use jellyflow_core::core::{CanvasRect, CanvasSize, EdgeId, Graph, Node, NodeId, PortId};
 
 use crate::runtime::adapter_protocol::{
     FrameBoundsSource, FrameRequest, GeometrySnapshot, GeometryVisibleCounts,
@@ -373,21 +373,29 @@ impl DerivedGeometry {
             .nodes_intersecting_with_limit(bounds, entry_limit)
     }
 
-    pub(super) fn frame_bounds(
+    pub(super) fn frame_geometry(
         &self,
         node_id: NodeId,
         node: &Node,
         renderer: &RendererStamp,
         request: &FrameRequest,
-    ) -> Option<(CanvasRect, FrameBoundsSource)> {
-        if let Some(published) = self.nodes.get(&node_id)
-            && published.is_fresh()
-            && published.renderer() == renderer
+    ) -> Option<(CanvasRect, FrameBoundsSource, Option<CanvasSize>)> {
+        let retained = self
+            .nodes
+            .get(&node_id)
+            .filter(|published| published.renderer() == renderer);
+        let canonical_size = retained.and_then(|published| published.canonical_size());
+        if let Some(published) = retained
+            && (published.is_fresh() || canonical_size.is_some())
             && published.bounds().is_positive_finite()
         {
             // A newer generation rejects old feedback, but the last valid geometry remains the
             // best admission bound until that generation publishes its replacement.
-            return Some((published.bounds(), FrameBoundsSource::Published));
+            return Some((
+                published.bounds(),
+                FrameBoundsSource::Published,
+                canonical_size,
+            ));
         }
         let (size, source) = if let Some(size) = node.size.filter(|size| size.is_positive_finite())
         {
@@ -397,7 +405,8 @@ impl DerivedGeometry {
         } else {
             (request.fallback_size, FrameBoundsSource::ProtocolFallback)
         };
-        node.bounds_for_size(size).map(|bounds| (bounds, source))
+        node.bounds_for_size(size)
+            .map(|bounds| (bounds, source, canonical_size))
     }
 
     pub(super) fn inactive_frame_nodes(&self, nodes: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
@@ -634,8 +643,24 @@ impl DerivedGeometry {
                 self.binding_revisions.remove(node);
             }
         }
+        for node in &impact.canonical_size_resets {
+            if let Some(current) = self.nodes.get(node)
+                && current.canonical_size().is_some()
+            {
+                let mut geometry = current.as_ref().clone();
+                geometry.clear_canonical_size();
+                self.upsert_node(*node, geometry, false);
+            }
+        }
         for node in &impact.geometry_withdrawals {
             self.pending_layout_replacements.remove(node);
+            if self
+                .nodes
+                .get(node)
+                .is_some_and(|geometry| geometry.canonical_size().is_some())
+            {
+                continue;
+            }
             if self.remove_node(*node) {
                 spatially_updated.insert(*node);
             }
@@ -660,6 +685,19 @@ impl DerivedGeometry {
             }
         }
         for node in &impact.layout_dirty_nodes {
+            if self
+                .nodes
+                .get(node)
+                .is_some_and(|geometry| geometry.canonical_size().is_some())
+            {
+                let ports = patch
+                    .snapshot()
+                    .graph()
+                    .node(node)
+                    .map(|node| node.ports.clone())
+                    .unwrap_or_default();
+                self.mark_node_stale(*node, ports);
+            }
             if impact.retired_nodes.contains(node) || impact.geometry_withdrawals.contains(node) {
                 self.pending_layout_replacements.remove(node);
             } else if patch.geometry_impact().retains_last_complete_layout(*node) {

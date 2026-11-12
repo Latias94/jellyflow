@@ -30,7 +30,7 @@ fn existing_connection_normalization_retains_binding_and_target_without_dispatch
         snapshot.version(),
     );
 
-    let intent = mutation.resolve(&snapshot).unwrap().unwrap();
+    let intent = mutation.resolve(&snapshot, None).unwrap().unwrap();
     assert!(matches!(
         &intent,
         GraphMutationIntent::Connection {
@@ -91,7 +91,7 @@ fn create_from_wire_normalization_retains_creation_records_and_installation_chec
         snapshot.version(),
     );
 
-    let intent = mutation.resolve(&snapshot).unwrap().unwrap();
+    let intent = mutation.resolve(&snapshot, None).unwrap().unwrap();
     let GraphMutationIntent::Connection {
         target:
             GraphConnectionTarget::CreateFromWire {
@@ -194,7 +194,7 @@ fn move_normalization_uses_fresh_positions_and_one_shared_extent_limited_delta()
         .unwrap();
     let fresh = runtime.snapshot().unwrap();
 
-    let intent = mutation.resolve(&fresh).unwrap().unwrap();
+    let intent = mutation.resolve(&fresh, None).unwrap().unwrap();
     let GraphMutationIntent::MoveNodes(edits) = &intent else {
         panic!("movement must retain its resolved geometry");
     };
@@ -240,7 +240,7 @@ fn edge_deletion_normalization_retains_exact_instance_and_retired_noop() {
         validated_version: snapshot.version(),
     });
 
-    let intent = mutation.resolve(&snapshot).unwrap().unwrap();
+    let intent = mutation.resolve(&snapshot, None).unwrap().unwrap();
     assert!(matches!(
         &intent,
         GraphMutationIntent::DeleteEdge(actual) if *actual == instance
@@ -250,7 +250,7 @@ fn edge_deletion_normalization_retains_exact_instance_and_retired_noop() {
     assert_eq!(command.label(), Some("Delete edge"));
     runtime.execute(command).into_result().unwrap();
     let retired = runtime.snapshot().unwrap();
-    assert!(mutation.resolve(&retired).unwrap().is_none());
+    assert!(mutation.resolve(&retired, None).unwrap().is_none());
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn selection_normalization_preserves_filtered_lifetimes_and_atomic_mixed_deletio
         .unwrap(),
     );
 
-    let intent = mutation.resolve(&snapshot).unwrap().unwrap();
+    let intent = mutation.resolve(&snapshot, None).unwrap().unwrap();
     let GraphMutationIntent::DeleteSelection { nodes, edges } = &intent else {
         panic!("selection deletion must retain its filtered lifetimes");
     };
@@ -310,7 +310,7 @@ fn selection_normalization_preserves_filtered_lifetimes_and_atomic_mixed_deletio
         )
         .unwrap(),
     )
-    .resolve(&snapshot)
+    .resolve(&snapshot, None)
     .unwrap()
     .unwrap();
     assert!(matches!(

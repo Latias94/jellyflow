@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use jellyflow_core::core::{NodeId, PortId};
+use jellyflow_core::core::{CanvasSize, NodeId, PortId};
 
 use crate::runtime::commands::{
     CommandCompletionCorrelationError, CommandExecutionCompletion, CommandExecutionCompletions,
@@ -121,6 +121,7 @@ impl PortLayoutOutcome {
 pub struct NodeLayoutBuilder {
     target: NodeLayoutTarget,
     bounds: ViewRect,
+    canonical_size: Option<CanvasSize>,
     expected_order: Vec<PortId>,
     outcomes: BTreeMap<PortId, PortLayoutOutcome>,
 }
@@ -148,9 +149,20 @@ impl NodeLayoutBuilder {
         Self {
             target: target.clone(),
             bounds,
+            canonical_size: None,
             expected_order: ports.into_iter().collect(),
             outcomes: BTreeMap::new(),
         }
+    }
+
+    /// Supplies the actual unscaled node size used by this complete layout.
+    ///
+    /// This is independent of the displayed bounds at non-unit zoom or pinned detail.
+    /// It becomes a View-local fact only when the complete node and real-port report is
+    /// accepted. Nonpositive or non-finite sizes reject the layout as invalid bounds.
+    pub fn with_canonical_size(mut self, size: CanvasSize) -> Self {
+        self.canonical_size = Some(size);
+        self
     }
 
     pub fn port_rendered(
@@ -230,6 +242,7 @@ impl NodeLayoutBuilder {
         Ok(NodeLayout {
             target: self.target,
             bounds: self.bounds,
+            canonical_size: self.canonical_size,
             port_outcomes: self
                 .expected_order
                 .into_iter()
@@ -260,6 +273,7 @@ impl NodeLayoutBuilder {
 pub struct NodeLayout {
     pub(crate) target: NodeLayoutTarget,
     pub(crate) bounds: ViewRect,
+    pub(crate) canonical_size: Option<CanvasSize>,
     pub(crate) port_outcomes: Vec<PortLayoutOutcome>,
 }
 
@@ -274,6 +288,11 @@ impl NodeLayout {
 
     pub fn bounds(&self) -> ViewRect {
         self.bounds
+    }
+
+    /// Actual unscaled node size, independent of this report's displayed bounds.
+    pub fn canonical_size(&self) -> Option<CanvasSize> {
+        self.canonical_size
     }
 
     pub fn port_outcomes(&self) -> &[PortLayoutOutcome] {

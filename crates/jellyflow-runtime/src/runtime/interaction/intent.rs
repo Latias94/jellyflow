@@ -5,7 +5,7 @@ use jellyflow_core::core::{
     CanvasPoint, CanvasRect, CanvasSize, EdgeId, GroupId, NodeExtent, NodeId, PortId,
 };
 
-use crate::runtime::adapter_protocol::PublishedEdgeRoute;
+use crate::runtime::adapter_protocol::{GeometrySnapshot, PublishedEdgeRoute};
 use crate::runtime::commands::{
     ConnectionEdit, GraphCommand, IncidentEdgePolicy, NodeGeometryEdit, TopologyEdit,
 };
@@ -309,6 +309,7 @@ impl FreshGraphMutation {
     pub(super) fn resolve(
         &self,
         snapshot: &GraphSnapshot,
+        geometry: Option<&GeometrySnapshot>,
     ) -> Result<Option<GraphMutationIntent>, FreshGraphMutationBindError> {
         match &self.0 {
             FreshGraphMutationAuthority::Connection {
@@ -397,7 +398,7 @@ impl FreshGraphMutation {
                     target,
                 }))
             }
-            FreshGraphMutationAuthority::MoveNodes(intent) => intent.resolve(snapshot),
+            FreshGraphMutationAuthority::MoveNodes(intent) => intent.resolve(snapshot, geometry),
             FreshGraphMutationAuthority::DeleteEdge(intent) => (*intent).resolve(snapshot),
             FreshGraphMutationAuthority::DeleteSelection(intent) => intent.resolve(snapshot),
         }
@@ -408,7 +409,7 @@ impl FreshGraphMutation {
         self,
         snapshot: &GraphSnapshot,
     ) -> Result<Option<GraphCommand>, FreshGraphMutationBindError> {
-        self.resolve(snapshot)
+        self.resolve(snapshot, None)
             .map(|intent| intent.map(|intent| intent.into_command(snapshot.version())))
     }
 }
@@ -736,10 +737,11 @@ impl NodeMoveCohort {
     }
 }
 
-/// Immutable movement limits for one admitted node cohort.
+/// Immutable movement limits resolved from one View observation for an admitted cohort.
 ///
-/// Pointer movement, alignment projection, and command binding all use this same constraint so an
-/// optimistic node position cannot cross an extent that the authoritative command will enforce.
+/// Pointer movement, alignment projection, and final binding use the same constraint calculation.
+/// Fresh matching canvas bounds take precedence over authored size; geometry commands still commit
+/// the resulting explicit positions without interpreting extents as document invariants.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct NodeMoveDeltaConstraint {
     representative: NodeId,
@@ -753,6 +755,7 @@ impl NodeMoveDeltaConstraint {
     pub(super) fn from_snapshot(
         snapshot: &GraphSnapshot,
         cohort: &NodeMoveCohort,
+        geometry: Option<&GeometrySnapshot>,
     ) -> Result<Self, FreshGraphMutationBindError> {
         let representative = cohort.nodes()[0];
         let mut constraint = Self {
@@ -788,9 +791,18 @@ impl NodeMoveDeltaConstraint {
             let Some(extent) = movement_extent(snapshot, node, current.extent)? else {
                 continue;
             };
-            let Some((min_x, max_x, min_y, max_y)) =
-                movement_delta_bounds(current.pos, current.origin, current.size, extent)
-            else {
+            let bounds = geometry
+                .filter(|geometry| geometry.provenance().runtime() == snapshot.provenance())
+                .and_then(|geometry| geometry.retained_node(node))
+                .filter(|published| published.is_fresh() && published.lifetime() == *member)
+                .map(|published| published.bounds());
+            let limits = match bounds {
+                Some(bounds) => {
+                    movement_delta_bounds(bounds.origin, None, Some(bounds.size), extent)
+                }
+                None => movement_delta_bounds(current.pos, current.origin, current.size, extent),
+            };
+            let Some((min_x, max_x, min_y, max_y)) = limits else {
                 return Err(FreshGraphMutationBindError::NodeDragMemberPositionOverflow { node });
             };
             constraint.min_x = constraint.min_x.max(min_x);
@@ -857,8 +869,9 @@ impl RelativeNodeMoveIntent {
     fn resolve(
         &self,
         snapshot: &GraphSnapshot,
+        geometry: Option<&GeometrySnapshot>,
     ) -> Result<Option<GraphMutationIntent>, FreshGraphMutationBindError> {
-        let delta = feasible_cohort_delta(snapshot, &self.cohort, self.delta)?;
+        let delta = feasible_cohort_delta(snapshot, &self.cohort, self.delta, geometry)?;
         let Some(delta) = delta else {
             return Ok(None);
         };
@@ -907,8 +920,9 @@ pub(super) fn feasible_cohort_delta(
     snapshot: &GraphSnapshot,
     cohort: &NodeMoveCohort,
     requested: CanvasPoint,
+    geometry: Option<&GeometrySnapshot>,
 ) -> Result<Option<CanvasPoint>, FreshGraphMutationBindError> {
-    NodeMoveDeltaConstraint::from_snapshot(snapshot, cohort)?.constrain(requested)
+    NodeMoveDeltaConstraint::from_snapshot(snapshot, cohort, geometry)?.constrain(requested)
 }
 
 fn movement_extent(

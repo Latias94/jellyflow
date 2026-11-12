@@ -900,9 +900,11 @@ pub struct FrameNode {
     ports: Vec<FramePort>,
     bounds: CanvasRect,
     bounds_source: FrameBoundsSource,
+    canonical_size: Option<CanvasSize>,
 }
 
 impl FrameNode {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         snapshot: GraphSnapshot,
         layout_target: Arc<NodeLayoutTarget>,
@@ -911,6 +913,7 @@ impl FrameNode {
         ports: Vec<FramePort>,
         bounds: CanvasRect,
         bounds_source: FrameBoundsSource,
+        canonical_size: Option<CanvasSize>,
     ) -> Self {
         Self {
             snapshot,
@@ -920,6 +923,7 @@ impl FrameNode {
             ports,
             bounds,
             bounds_source,
+            canonical_size,
         }
     }
 
@@ -974,6 +978,14 @@ impl FrameNode {
 
     pub fn bounds_source(&self) -> FrameBoundsSource {
         self.bounds_source
+    }
+
+    /// Actual unscaled size from this View's matching retained complete layout.
+    ///
+    /// This remains independent of displayed canvas bounds and does not change the
+    /// authored node size. It is absent until a matching layout reports it.
+    pub fn canonical_size(&self) -> Option<CanvasSize> {
+        self.canonical_size
     }
 
     /// Begins a complete layout report for this node and all of its real ports.

@@ -250,6 +250,7 @@ pub(crate) struct SessionImpact {
     pub(crate) affected_nodes: Vec<NodeId>,
     pub(crate) retired_nodes: Vec<NodeId>,
     pub(crate) geometry_withdrawals: Vec<NodeId>,
+    pub(crate) canonical_size_resets: Vec<NodeId>,
     pub(crate) layout_dirty_nodes: Vec<NodeId>,
     pub(crate) translated_nodes: Vec<NodeTranslation>,
     pub(crate) route_edges: Vec<EdgeId>,

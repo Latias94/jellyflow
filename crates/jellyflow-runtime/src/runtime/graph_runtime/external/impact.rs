@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
 use jellyflow_core::core::{
-    Edge, EdgeId, Graph, GraphElements, GraphImport, Group, Node, NodeId, Port, PortId, StickyNote,
-    Symbol,
+    CanvasPoint, Edge, EdgeId, Graph, GraphElements, GraphImport, Group, Node, NodeId, Port,
+    PortId, StickyNote, Symbol,
 };
 
 use super::super::patch::{
-    FactChange, FactChangeMask, GeometryImpact, RuntimeFactDelta, RuntimeFactKey, SessionImpact,
+    FactChange, FactChangeMask, GeometryImpact, NodeTranslation, RuntimeFactDelta, RuntimeFactKey,
+    SessionImpact,
 };
 
 pub(super) fn publication_impact(
@@ -136,6 +137,33 @@ pub(super) fn publication_impact(
         }
     }
 
+    let only_node_facts = !global
+        && facts
+            .iter()
+            .all(|fact| matches!(fact.key(), RuntimeFactKey::Node(_)));
+    let mut position_only_nodes = BTreeSet::new();
+    let mut translated_nodes = Vec::new();
+    let mut canonical_size_resets = Vec::new();
+    for node in &affected_nodes {
+        let (Some(previous), Some(current)) = (before.node(node), after.node(node)) else {
+            continue;
+        };
+        if !nodes_equal_except_position_and_data(previous, current) {
+            canonical_size_resets.push(*node);
+        }
+        if !global && !changed_node_lifetimes.contains(node) && previous.pos != current.pos {
+            translated_nodes.push(NodeTranslation {
+                node: *node,
+                delta: CanvasPoint {
+                    x: current.pos.x - previous.pos.x,
+                    y: current.pos.y - previous.pos.y,
+                },
+            });
+            if only_node_facts && nodes_equal_except_position(previous, current) {
+                position_only_nodes.insert(*node);
+            }
+        }
+    }
     let mut geometry = GeometryImpact::default();
     if global {
         geometry.make_global();
@@ -144,14 +172,17 @@ pub(super) fn publication_impact(
         for port in changed_ports {
             geometry.include_port(port);
         }
-        for edge in &route_edges {
-            geometry.include_incident_edge(*edge);
+        if !only_node_facts {
+            for edge in &route_edges {
+                geometry.include_incident_edge(*edge);
+            }
         }
+        geometry.mark_translation_only(position_only_nodes.iter().copied());
     }
     let live_affected_nodes = affected_nodes
         .iter()
         .copied()
-        .filter(|node| after.node(node).is_some())
+        .filter(|node| after.node(node).is_some() && !position_only_nodes.contains(node))
         .collect::<Vec<_>>();
     let sanitize_view_state = global || !facts.is_empty();
     (
@@ -160,7 +191,9 @@ pub(super) fn publication_impact(
             affected_nodes: affected_nodes.into_iter().collect(),
             retired_nodes: retired_nodes.into_iter().collect(),
             geometry_withdrawals: live_affected_nodes.clone(),
+            canonical_size_resets,
             layout_dirty_nodes: live_affected_nodes,
+            translated_nodes,
             route_edges: route_edges.into_iter().collect(),
             sanitize_view_state,
             geometry,
@@ -231,10 +264,18 @@ fn include_edge_nodes(graph: &Graph, edge: &Edge, nodes: &mut BTreeSet<NodeId>) 
 }
 
 fn nodes_equal(before: &Node, after: &Node) -> bool {
+    before.pos == after.pos && nodes_equal_except_position(before, after)
+}
+
+fn nodes_equal_except_position(before: &Node, after: &Node) -> bool {
+    before.data == after.data && nodes_equal_except_position_and_data(before, after)
+}
+
+fn nodes_equal_except_position_and_data(before: &Node, after: &Node) -> bool {
     let Node {
         kind,
         kind_version,
-        pos,
+        pos: _,
         origin,
         selectable,
         draggable,
@@ -247,11 +288,10 @@ fn nodes_equal(before: &Node, after: &Node) -> bool {
         hidden,
         collapsed,
         ports,
-        data,
+        data: _,
     } = before;
     kind == &after.kind
         && kind_version == &after.kind_version
-        && pos == &after.pos
         && origin == &after.origin
         && selectable == &after.selectable
         && draggable == &after.draggable
@@ -264,7 +304,6 @@ fn nodes_equal(before: &Node, after: &Node) -> bool {
         && hidden == &after.hidden
         && collapsed == &after.collapsed
         && ports == &after.ports
-        && data == &after.data
 }
 
 fn ports_equal(before: &Port, after: &Port) -> bool {

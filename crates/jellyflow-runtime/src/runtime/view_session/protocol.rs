@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use jellyflow_core::core::{CanvasRect, NodeId, PortId};
+use jellyflow_core::core::{CanvasRect, CanvasSize, NodeId, PortId};
 
 use crate::runtime::adapter_protocol::{
     AdapterEnvironment, AdapterFrame, FeedbackLayoutWork, FeedbackOperation, FeedbackReceipt,
@@ -97,6 +97,7 @@ struct FrameCandidate {
     binding_revision: GraphRevision,
     bounds: CanvasRect,
     bounds_source: FrameBoundsSource,
+    canonical_size: Option<CanvasSize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -200,9 +201,9 @@ impl ViewSession {
                     let renderer = request.renderer_for(node_id, &node.kind, node.kind_version);
                     let layout_generation = state.derived.layout_generation(node_id);
                     let binding_revision = state.derived.binding_revision(node_id);
-                    let (bounds, bounds_source) = state
+                    let (bounds, bounds_source, canonical_size) = state
                         .derived
-                        .frame_bounds(node_id, node, &renderer, &request)?;
+                        .frame_geometry(node_id, node, &renderer, &request)?;
                     let is_visible = CanvasBounds::from_rect(bounds)
                         .is_some_and(|bounds| bounds.intersects(viewport));
                     (forced || is_visible).then(|| {
@@ -215,6 +216,7 @@ impl ViewSession {
                             binding_revision,
                             bounds,
                             bounds_source,
+                            canonical_size,
                         }
                     })
                 };
@@ -469,6 +471,7 @@ impl ViewSession {
             binding_revision,
             bounds,
             bounds_source,
+            canonical_size,
         } in candidates
         {
             let Some(runtime_facts) = facts.get(&node_id) else {
@@ -518,6 +521,7 @@ impl ViewSession {
                 ports,
                 bounds,
                 bounds_source,
+                canonical_size,
             ));
         }
 
@@ -1142,6 +1146,7 @@ mod candidate_budget_tests {
                 },
             },
             bounds_source: FrameBoundsSource::Persisted,
+            canonical_size: None,
         }
     }
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::Index;
 use std::sync::Arc;
 
-use jellyflow_core::core::{CanvasPoint, CanvasRect, EdgeId, NodeId, PortId};
+use jellyflow_core::core::{CanvasPoint, CanvasRect, CanvasSize, EdgeId, NodeId, PortId};
 use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 
 use crate::runtime::geometry::{EdgeRouteFacts, HandlePosition};
@@ -197,6 +197,7 @@ pub struct PublishedNodeGeometry {
     layout_generation: u64,
     fresh: bool,
     bounds: CanvasRect,
+    canonical_size: Option<CanvasSize>,
     ports: BTreeMap<PortId, PublishedPortGeometry>,
     port_outcomes: BTreeMap<PortId, PublishedPortOutcome>,
 }
@@ -207,6 +208,7 @@ impl PublishedNodeGeometry {
         renderer: RendererStamp,
         layout_generation: u64,
         bounds: CanvasRect,
+        canonical_size: Option<CanvasSize>,
         port_outcomes: BTreeMap<PortId, PublishedPortOutcome>,
     ) -> Self {
         let ports = rendered_ports(&port_outcomes);
@@ -216,6 +218,7 @@ impl PublishedNodeGeometry {
             layout_generation,
             fresh: true,
             bounds,
+            canonical_size,
             ports,
             port_outcomes,
         }
@@ -243,6 +246,14 @@ impl PublishedNodeGeometry {
 
     pub fn bounds(&self) -> CanvasRect {
         self.bounds
+    }
+
+    /// Actual unscaled size accepted with this View's complete node layout.
+    ///
+    /// Displayed canvas bounds can differ at pinned detail or non-unit zoom. This is
+    /// layout metadata, not an authored graph size or a separate hit-testing bound.
+    pub fn canonical_size(&self) -> Option<CanvasSize> {
+        self.canonical_size
     }
 
     pub fn ports(&self) -> &BTreeMap<PortId, PublishedPortGeometry> {
@@ -280,6 +291,10 @@ impl PublishedNodeGeometry {
         changed
     }
 
+    pub(crate) fn clear_canonical_size(&mut self) {
+        self.canonical_size = None;
+    }
+
     fn replace_port_outcomes(
         &mut self,
         ports: impl IntoIterator<Item = PortId>,
@@ -303,6 +318,7 @@ impl PublishedNodeGeometry {
             && self.layout_generation == other.layout_generation
             && self.fresh == other.fresh
             && rect_approximately_eq(self.bounds, other.bounds, epsilon)
+            && optional_size_approximately_eq(self.canonical_size, other.canonical_size, epsilon)
             && self.port_outcomes.len() == other.port_outcomes.len()
             && self.port_outcomes.iter().all(|(port, current)| {
                 other.port_outcomes.get(port).is_some_and(|candidate| {
@@ -354,6 +370,21 @@ fn optional_rect_approximately_eq(
 ) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => rect_approximately_eq(left, right, epsilon),
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
+fn optional_size_approximately_eq(
+    left: Option<CanvasSize>,
+    right: Option<CanvasSize>,
+    epsilon: f32,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            (left.width - right.width).abs() <= epsilon
+                && (left.height - right.height).abs() <= epsilon
+        }
         (None, None) => true,
         (Some(_), None) | (None, Some(_)) => false,
     }
@@ -684,6 +715,15 @@ impl GeometrySnapshot {
         if self.inner.frame_culled_nodes.contains(&node) {
             return None;
         }
+        self.inner.nodes.get(&node).map(Arc::as_ref)
+    }
+
+    /// Reads retained layout metadata, including a node omitted by frame culling.
+    ///
+    /// This does not make the node or its ports visible or eligible for hit testing.
+    /// A stale record may retain canonical size as a layout seed, without restoring
+    /// fresh port geometry or routing authority.
+    pub fn retained_node(&self, node: NodeId) -> Option<&PublishedNodeGeometry> {
         self.inner.nodes.get(&node).map(Arc::as_ref)
     }
 
