@@ -64,9 +64,10 @@ Views retain independent selection, navigation and accepted layout. Closing one 
 the others and the external document intact. Dropping the source terminalizes its Views.
 Nonempty command feedback and direct authored mutations return `ExternalMutationRequired`
 without closing a valid external View. Geometry-only feedback remains available.
-Renderer-neutral interactions can bind typed external requests as described below. Existing
-native journal and managed-mutation adapters still require a writable `GraphRuntime`; the
-external native transport and automatic content-height adaptation remain separate work.
+Renderer-neutral interactions can bind typed external requests as described below. The Open-GPUI
+canvas host provides explicit external transport through its existing journal. Managed
+`GraphCommand` mutations still require a writable `GraphRuntime`; external automatic content-height
+adaptation remains separate work.
 
 ## External Interaction Requests
 
@@ -121,6 +122,50 @@ success adopts canonical identities but still waits for the original View's acce
 and route publication. Closing a View does not reexecute or cancel a domain operation already
 admitted by another owner.
 
+### Native External Canvas Transport
+
+Configure `OpenGpuiSceneHost::with_external_graph_handler` when the attached View reads an
+external document. The handler selects external canvas binding; absent configuration retains
+the standalone path and explicitly refuses an external source. Configuring external binding
+on a standalone document likewise refuses the mismatched writer.
+
+The original native command journal retains its sequence, capacity, prefix barriers and one
+in-flight batch. An external operation occupies one slot. Native frame feedback must be
+accepted before delivery. `FeedbackCollector::matches_receipt` checks the original materialized
+frame; an unrelated empty command receipt cannot admit external delivery. The callback then
+runs on the UI thread outside the Host borrow and
+receives its move-only `ExternalGraphRequest` and `OpenGpuiExternalGraphCompletionPort`.
+
+The callback can retain both in the application's existing command queue. Process that queue
+through the original domain owner, publish the exact operation's facts and pass the matching
+`ExternalGraphCompletion` to `port.complete(completion)`. No Window, App borrow or native resource
+lease is required to complete the port. Its original foreground task wakes the originating Host
+and settles that same journal slot and interaction ticket. Layout-only frames remain available
+while the domain result is pending.
+
+Pure external waiting stops interaction ticks immediately. Platform input-rate and presentation
+policies remain independent: the pinned framework may retain a one-second VRR input tail.
+That tail uses real monotonic time, while the test dispatcher's virtual clock controls timers.
+Public captured-drag tests wait past the bounded platform tail before asserting whole-window
+idle, and separately assert immediate Jellyflow tick retirement.
+
+Completion failure preserves the port and supplied evidence in `into_parts()`. `RequestMismatch`
+does not consume either request's result. `Busy` can be retried with the same evidence after
+the temporary original journal borrow or close transaction ends. `Retired` means the original
+native authority is gone; preserve the historical domain result and dispose of that UI port.
+None of these errors authorize reexecuting an accepted domain command.
+
+Undelivered work is definitely unexecuted by this transport. Once delivered, dropping the
+port or panicking without an exact result is execution-unknown. Close never places external
+requests in `ViewCloseRequest` or executes them as standalone commands. It recovers an exact
+already-ready result before canceling the waiter; otherwise delivered work remains unknown.
+Closing the originating View does not close the shared domain or another View.
+
+Custom node property controls for an external domain should use that domain's own typed
+commands and exact basis. The managed `GraphCommand` authoring API remains the standalone
+writer path. Native content measurement still needs the separate View-local canonical-size
+successor before external variable-height controls qualify as a complete consumer.
+
 ### Qualified External Request Consumer
 
 The November 13, 2026 Windows/Rust 1.95.0 qualification passes the Runtime library and public
@@ -139,6 +184,41 @@ within that scope. Nonblocking enum-size warnings remain. These are protocol/CPU
 native asynchronous journal delivery, content-height adaptation and physical input remain
 unqualified by this consumer. Complete publication still scans facts and rebuilds indices;
 no incremental-cost or frame-time improvement is claimed.
+
+### Qualified Native External Transport
+
+The subsequent November 13, 2026 Windows/Rust 1.95.0 qualification passes the Runtime/public
+Source cohort 647/647 (`7f556dd4-92ee-4873-a0c0-0dd3307f5ec1`) and the complete affected
+Open-GPUI/egui adapter library/integration cohort 583/583, no skips, across 24 binaries
+(`1fa23580-f44e-4844-8e9d-bfba1781460c`). The latter includes 14 external journal controls
+and nine crate-external TestApp/Visual consumers.
+
+The public consumer uses actual keyboard and captured pointer events, native layout feedback,
+delayed publication/ACK, independent Views, wrong-result repair, provider drop, close and
+synchronous domain acceptance/refusal followed by source retirement. It preserves the original
+semantic interaction, journal and receipt. Separate journal and Host reviews closed concrete
+frame-association, panic-custody, retirement and scheduling findings; the journal's three initial
+review regressions were observed failing before correction.
+
+These results qualify the native adapter's framework protocol. They do not by themselves
+qualify a new desktop/GPU external-domain editor, physical input, external intrinsic sizing,
+complete multiline/popup authoring or numeric performance budgets. Nara's complete native
+Dialogue product remains a separate consumer.
+
+The independently locked Nara Session/file consumer also passes 110/110, run
+`43bd8276-35b4-4471-84cb-e9da6c13abb4`. After rebuilding its release example, the existing
+Scene, captured graph gestures and standalone Jellyflow/two-View native controls pass 3/3 on
+DX12 (`92159a0c-c34f-4fc6-9ad0-09d50f9d9957`) and 3/3 on Vulkan
+(`8d7e0068-a1c1-40e9-bc0e-5ab8c5c240b4`), with three unselected tests per run. These retain
+their original engine-renderer and ordinary-writer scope; they do not establish an external
+Dialogue native workflow.
+
+The final completion-failure representation boxes only its retained repair payload. Its
+affected journal/public cohort passes 54/54 (`0d9c4332-876a-403c-97f5-9ee9de0ea5d3`);
+all-target/all-feature correctness Clippy and workspace formatting pass. Existing Runtime
+enum-size warnings remain; the new adapter's oversized-error warning is resolved.
+The independent Nara consumer's all-target correctness Clippy and formatting also pass, with
+existing project/style warnings.
 
 ## Frame Protocol
 

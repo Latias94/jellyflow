@@ -748,6 +748,7 @@ impl OpenGpuiSceneHost {
         let window_cleanup_required = self.owns_window_resources();
         self.interaction_owner
             .prepare_terminal(window_cleanup_required);
+        self.external_graph_task.take();
         self.content_sizes.clear();
         self.discard_frame_transaction();
         self.scene_origin = None;
@@ -769,6 +770,7 @@ impl Drop for OpenGpuiSceneHost {
     fn drop(&mut self) {
         self.native_input.terminate();
         let completed = self.commands.terminate_dropped();
+        self.external_graph_task.take();
         self.content_sizes.clear();
         self.discard_frame_transaction();
         let resolutions = self.handle_completed_commands(completed);

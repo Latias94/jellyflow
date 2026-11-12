@@ -23,6 +23,10 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 
 ### Added
 
+- Open-GPUI canvas hosts can deliver external-document requests through an application handler.
+  The original journal retains ordering and exact completion while the domain owns mutation,
+  allocation and history. Completion ports preserve mismatched evidence, classify delivered
+  work without a result as unknown and never replay it during close.
 - Typed external canvas requests retain the original interaction, graph snapshot and optional
   immutable owner basis. Exact original publication receipts settle accepted work, including
   canonical node/port/edge adoption, without another document writer or history. Invalid

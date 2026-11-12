@@ -17,6 +17,14 @@ use jellyflow_runtime::interaction::InteractionTicketId;
 
 use crate::panic_sink::OpenGpuiPanicAccumulator;
 
+mod external;
+pub(crate) use external::OpenGpuiExternalDelivery;
+use external::{CommandPayload, DetachedCommandResult};
+pub use external::{
+    OpenGpuiExternalGraphCompletionError, OpenGpuiExternalGraphCompletionFailure,
+    OpenGpuiExternalGraphCompletionPort,
+};
+
 /// Maximum number of commands owned by one native host across its queue and in-flight batch.
 pub(crate) const OPEN_GPUI_COMMAND_JOURNAL_CAPACITY: usize = 256;
 
@@ -64,6 +72,8 @@ pub(crate) enum OpenGpuiCommandTicketError {
     FeedbackOutcomeUnknown,
     #[error("native command session failed")]
     Session(#[from] ViewSessionError),
+    #[error("external graph request was delivered without a terminal domain result")]
+    ExternalResultDropped,
 }
 
 /// Transport-only failure classified while the journal still owns submission-stage evidence.
@@ -259,7 +269,24 @@ impl OpenGpuiCommandPrefixPermit {
             .journal
             .upgrade()
             .ok_or(OpenGpuiCommandEnqueueError::HostUnavailable)?;
-        journal.enqueue_reserved(sequence, command, origin, false)?;
+        journal.enqueue_reserved(sequence, CommandPayload::Runtime(command), origin, false)?;
+        self.sequence = None;
+        Ok(())
+    }
+
+    pub(crate) fn enqueue_external(
+        mut self,
+        request: jellyflow_runtime::interaction::ExternalGraphRequest,
+        origin: OpenGpuiCommandOrigin,
+    ) -> Result<(), OpenGpuiCommandEnqueueError> {
+        let sequence = self
+            .sequence
+            .ok_or(OpenGpuiCommandEnqueueError::PrefixReservationInactive)?;
+        let journal = self
+            .journal
+            .upgrade()
+            .ok_or(OpenGpuiCommandEnqueueError::HostUnavailable)?;
+        journal.enqueue_reserved(sequence, CommandPayload::external(request), origin, false)?;
         self.sequence = None;
         Ok(())
     }
@@ -277,7 +304,12 @@ impl OpenGpuiCommandPrefixPermit {
             .upgrade()
             .ok_or(OpenGpuiCommandEnqueueError::HostUnavailable)?;
         let ticket = journal
-            .enqueue_reserved(sequence, command, OpenGpuiCommandOrigin::Binding, true)?
+            .enqueue_reserved(
+                sequence,
+                CommandPayload::Runtime(command),
+                OpenGpuiCommandOrigin::Binding,
+                true,
+            )?
             .ok_or(OpenGpuiCommandEnqueueError::IdentityExhausted)?;
         self.sequence = None;
         Ok(OpenGpuiAdmittedCommand {
@@ -444,6 +476,17 @@ impl<T> OneShotCompletion<T> {
             waker.wake();
         }
     }
+
+    fn take_ready(&self) -> Option<T> {
+        let mut state = self.state.borrow_mut();
+        if !matches!(*state, OneShotCompletionState::Ready(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut *state, OneShotCompletionState::Consumed) {
+            OneShotCompletionState::Ready(result) => Some(*result),
+            _ => None,
+        }
+    }
 }
 
 type CommandCompletion = OneShotCompletion<OpenGpuiCommandTicketResult>;
@@ -451,7 +494,7 @@ type PrefixBarrierCompletion = OneShotCompletion<PrefixBarrierCompletionResult>;
 
 struct JournalEntry {
     sequence: u64,
-    command: GraphCommand,
+    command: CommandPayload,
     origin: OpenGpuiCommandOrigin,
     completion: Option<Rc<CommandCompletion>>,
 }
@@ -460,12 +503,15 @@ struct InFlightBatch {
     id: u64,
     phase: InFlightPhase,
     entries: Vec<JournalEntry>,
+    feedback: FeedbackCollector,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InFlightPhase {
     Collected,
     Submitted,
+    ExternalReady,
+    ExternalDelivered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -835,7 +881,7 @@ impl OpenGpuiCommandJournal {
         }
         state.queue.push_back(JournalEntry {
             sequence,
-            command,
+            command: CommandPayload::Runtime(command),
             origin,
             completion: completion.clone(),
         });
@@ -847,7 +893,7 @@ impl OpenGpuiCommandJournal {
     fn enqueue_reserved(
         &self,
         sequence: u64,
-        command: GraphCommand,
+        command: CommandPayload,
         origin: OpenGpuiCommandOrigin,
         with_ticket: bool,
     ) -> Result<Option<OpenGpuiCommandTicket>, OpenGpuiCommandEnqueueError> {
@@ -994,11 +1040,17 @@ impl OpenGpuiCommandJournal {
             .checked_add(1)
             .ok_or(OpenGpuiCommandCollectError::IdentityExhausted)?;
         let mut expected_sequence = state.terminal_prefix_exclusive;
+        let external = state
+            .queue
+            .front()
+            .is_some_and(|entry| entry.command.is_external());
         let batch_len = state
             .queue
             .iter()
+            .take(if external { 1 } else { usize::MAX })
             .take_while(|entry| {
-                let contiguous = entry.sequence == expected_sequence;
+                let contiguous =
+                    entry.sequence == expected_sequence && entry.command.is_external() == external;
                 if contiguous {
                     expected_sequence = expected_sequence.saturating_add(1);
                 }
@@ -1009,7 +1061,9 @@ impl OpenGpuiCommandJournal {
             return Ok(None);
         }
         for entry in state.queue.iter().take(batch_len) {
-            collector.command(entry.command.clone())?;
+            if let Some(command) = entry.command.runtime_command() {
+                collector.command(command.clone())?;
+            }
         }
         let id = state.next_batch_id;
         state.next_batch_id = next_batch_id;
@@ -1018,10 +1072,12 @@ impl OpenGpuiCommandJournal {
             id,
             phase: InFlightPhase::Collected,
             entries,
+            feedback: collector.clone(),
         });
         Ok(Some(OpenGpuiCommandBatch {
             id,
             journal: Rc::downgrade(self),
+            parked: Cell::new(false),
         }))
     }
 
@@ -1029,6 +1085,7 @@ impl OpenGpuiCommandJournal {
         &self,
         batch: &OpenGpuiCommandBatch,
     ) -> Result<(), OpenGpuiCommandBatchStateError> {
+        self.ensure_batch_owner(batch)?;
         let mut state = self
             .state
             .try_borrow_mut()
@@ -1050,14 +1107,50 @@ impl OpenGpuiCommandJournal {
         batch: &OpenGpuiCommandBatch,
         mut receipt: FeedbackReceipt,
     ) -> Result<Vec<OpenGpuiCompletedCommand>, OpenGpuiCommandBatchStateError> {
+        self.ensure_batch_owner(batch)?;
+        {
+            let state = self
+                .state
+                .try_borrow()
+                .map_err(|_| OpenGpuiCommandBatchStateError::Busy)?;
+            let current = state
+                .in_flight
+                .as_ref()
+                .filter(|current| current.id == batch.id)
+                .ok_or(OpenGpuiCommandBatchStateError::UnknownBatch)?;
+            if !current.feedback.matches_receipt(&receipt) {
+                return Err(OpenGpuiCommandBatchStateError::ForeignFeedback);
+            }
+        }
         let expected = self.batch_command_identities(batch.id, InFlightPhase::Submitted)?;
         let completions = receipt.take_exact_command_completions(&expected)?;
-        let entries = self.take_batch(batch.id, Some(InFlightPhase::Submitted))?;
-        Ok(entries
+        {
+            let mut state = self
+                .state
+                .try_borrow_mut()
+                .map_err(|_| OpenGpuiCommandBatchStateError::Busy)?;
+            let current = state
+                .in_flight
+                .as_mut()
+                .filter(|current| current.id == batch.id)
+                .ok_or(OpenGpuiCommandBatchStateError::UnknownBatch)?;
+            if current
+                .entries
+                .iter()
+                .any(|entry| entry.command.is_external())
+            {
+                current.phase = InFlightPhase::ExternalReady;
+                batch.parked.set(true);
+                return Ok(Vec::new());
+            }
+        }
+        let (entries, barriers) = self.take_batch(batch.id, Some(InFlightPhase::Submitted))?;
+        let completed = entries
             .into_iter()
             .zip(completions)
             .map(|(entry, completion)| OpenGpuiCompletedCommand::new(entry, Ok(completion)))
-            .collect())
+            .collect();
+        Ok(self.publish_completed_commands(completed, barriers, Ok(())))
     }
 
     fn batch_command_identities(
@@ -1077,7 +1170,8 @@ impl OpenGpuiCommandJournal {
         Ok(batch
             .entries
             .iter()
-            .map(|entry| entry.command.identity().clone())
+            .filter_map(|entry| entry.command.runtime_command())
+            .map(|command| command.identity().clone())
             .collect())
     }
 
@@ -1086,11 +1180,13 @@ impl OpenGpuiCommandJournal {
         batch: OpenGpuiCommandBatch,
         mut failure: impl FnMut() -> OpenGpuiCommandTicketFailure,
     ) -> Result<Vec<OpenGpuiCompletedCommand>, OpenGpuiCommandBatchStateError> {
-        let entries = self.take_batch(batch.id, None)?;
-        Ok(entries
+        self.ensure_batch_owner(&batch)?;
+        let (entries, barriers) = self.take_batch(batch.id, None)?;
+        let completed = entries
             .into_iter()
             .map(|entry| OpenGpuiCompletedCommand::new(entry, Err(failure())))
-            .collect())
+            .collect();
+        Ok(self.publish_completed_commands(completed, barriers, Ok(())))
     }
 
     pub(crate) fn fail_batch_from_phase(
@@ -1098,21 +1194,23 @@ impl OpenGpuiCommandJournal {
         batch: OpenGpuiCommandBatch,
         mut error: impl FnMut() -> OpenGpuiCommandTicketError,
     ) -> Result<Vec<OpenGpuiCompletedCommand>, OpenGpuiCommandBatchStateError> {
-        let (phase, entries) = self.take_batch_with_phase(batch.id, None)?;
-        Ok(entries
+        self.ensure_batch_owner(&batch)?;
+        let (phase, entries, barriers) = self.take_batch_with_phase(batch.id, None)?;
+        let completed = entries
             .into_iter()
             .map(|entry| {
                 let failure = match phase {
-                    InFlightPhase::Collected => {
+                    InFlightPhase::Collected | InFlightPhase::ExternalReady => {
                         OpenGpuiCommandTicketFailure::definitely_not_executed(error())
                     }
-                    InFlightPhase::Submitted => {
+                    InFlightPhase::Submitted | InFlightPhase::ExternalDelivered => {
                         OpenGpuiCommandTicketFailure::execution_unknown(error())
                     }
                 };
                 OpenGpuiCompletedCommand::new(entry, Err(failure))
             })
-            .collect())
+            .collect();
+        Ok(self.publish_completed_commands(completed, barriers, Ok(())))
     }
 
     fn abandon_batch(&self, batch_id: u64) {
@@ -1153,14 +1251,13 @@ impl OpenGpuiCommandJournal {
             let barriers = state.advance_terminal_prefix(&batch.entries);
             (batch, barriers)
         };
-        self.resolve_prefix_barriers(barriers, Ok(()));
         let phase = batch.phase;
         let completed = batch
             .entries
             .into_iter()
             .map(|entry| {
                 let failure = match phase {
-                    InFlightPhase::Collected => {
+                    InFlightPhase::Collected | InFlightPhase::ExternalReady => {
                         OpenGpuiCommandTicketFailure::definitely_not_executed(
                             OpenGpuiCommandTicketError::FramePreparation {
                                 message:
@@ -1169,13 +1266,16 @@ impl OpenGpuiCommandJournal {
                             },
                         )
                     }
-                    InFlightPhase::Submitted => OpenGpuiCommandTicketFailure::execution_unknown(
-                        OpenGpuiCommandTicketError::FeedbackOutcomeUnknown,
-                    ),
+                    InFlightPhase::Submitted | InFlightPhase::ExternalDelivered => {
+                        OpenGpuiCommandTicketFailure::execution_unknown(
+                            OpenGpuiCommandTicketError::FeedbackOutcomeUnknown,
+                        )
+                    }
                 };
                 OpenGpuiCompletedCommand::new(entry, Err(failure))
             })
             .collect();
+        let completed = self.publish_completed_commands(completed, barriers, Ok(()));
         resolve_command_tickets(self.defer_completions(completed));
     }
 
@@ -1230,20 +1330,16 @@ impl OpenGpuiCommandJournal {
             let barriers = state.terminate_prefixes();
             (in_flight, queued, barriers)
         };
-        self.resolve_prefix_barriers(
-            barriers,
-            Err(OpenGpuiCommandPrefixBarrierError::HostClosed { reason }),
-        );
         let mut completed = Vec::new();
         if let Some(batch) = in_flight {
             let phase = batch.phase;
             completed.extend(batch.entries.into_iter().map(|entry| {
                 let error = OpenGpuiCommandTicketError::HostClosed { reason };
                 let failure = match phase {
-                    InFlightPhase::Collected => {
+                    InFlightPhase::Collected | InFlightPhase::ExternalReady => {
                         OpenGpuiCommandTicketFailure::definitely_not_executed(error)
                     }
-                    InFlightPhase::Submitted => {
+                    InFlightPhase::Submitted | InFlightPhase::ExternalDelivered => {
                         OpenGpuiCommandTicketFailure::execution_unknown(error)
                     }
                 };
@@ -1258,7 +1354,11 @@ impl OpenGpuiCommandJournal {
                 )),
             )
         }));
-        completed
+        self.publish_completed_commands(
+            completed,
+            barriers,
+            Err(OpenGpuiCommandPrefixBarrierError::HostClosed { reason }),
+        )
     }
 
     pub(crate) fn terminate_dropped(&self) -> Vec<OpenGpuiCompletedCommand> {
@@ -1274,23 +1374,21 @@ impl OpenGpuiCommandJournal {
             let barriers = state.terminate_prefixes();
             (in_flight, queued, barriers)
         };
-        self.resolve_prefix_barriers(
-            barriers,
-            Err(OpenGpuiCommandPrefixBarrierError::HostDropped),
-        );
         let mut completed = Vec::new();
         if let Some(batch) = in_flight {
             let phase = batch.phase;
             completed.extend(batch.entries.into_iter().map(|entry| {
                 let failure = match phase {
-                    InFlightPhase::Collected => {
+                    InFlightPhase::Collected | InFlightPhase::ExternalReady => {
                         OpenGpuiCommandTicketFailure::definitely_not_executed(
                             OpenGpuiCommandTicketError::HostDropped,
                         )
                     }
-                    InFlightPhase::Submitted => OpenGpuiCommandTicketFailure::execution_unknown(
-                        OpenGpuiCommandTicketError::HostDropped,
-                    ),
+                    InFlightPhase::Submitted | InFlightPhase::ExternalDelivered => {
+                        OpenGpuiCommandTicketFailure::execution_unknown(
+                            OpenGpuiCommandTicketError::HostDropped,
+                        )
+                    }
                 };
                 OpenGpuiCompletedCommand::new(entry, Err(failure))
             }));
@@ -1303,23 +1401,46 @@ impl OpenGpuiCommandJournal {
                 )),
             )
         }));
-        completed
+        self.publish_completed_commands(
+            completed,
+            barriers,
+            Err(OpenGpuiCommandPrefixBarrierError::HostDropped),
+        )
     }
 
     fn take_batch(
         &self,
         batch_id: u64,
         required_phase: Option<InFlightPhase>,
-    ) -> Result<Vec<JournalEntry>, OpenGpuiCommandBatchStateError> {
+    ) -> Result<(Vec<JournalEntry>, Vec<Rc<PrefixBarrierCompletion>>), OpenGpuiCommandBatchStateError>
+    {
         self.take_batch_with_phase(batch_id, required_phase)
-            .map(|(_, entries)| entries)
+            .map(|(_, entries, barriers)| (entries, barriers))
+    }
+
+    fn ensure_batch_owner(
+        &self,
+        batch: &OpenGpuiCommandBatch,
+    ) -> Result<(), OpenGpuiCommandBatchStateError> {
+        if std::ptr::eq(batch.journal.as_ptr(), self) {
+            Ok(())
+        } else {
+            Err(OpenGpuiCommandBatchStateError::UnknownBatch)
+        }
     }
 
     fn take_batch_with_phase(
         &self,
         batch_id: u64,
         required_phase: Option<InFlightPhase>,
-    ) -> Result<(InFlightPhase, Vec<JournalEntry>), OpenGpuiCommandBatchStateError> {
+    ) -> Result<
+        (
+            InFlightPhase,
+            Vec<JournalEntry>,
+            Vec<Rc<PrefixBarrierCompletion>>,
+        ),
+        OpenGpuiCommandBatchStateError,
+    > {
         self.drain_deferred_abandonments();
         let (phase, entries, barriers) = {
             let mut state = self
@@ -1340,8 +1461,26 @@ impl OpenGpuiCommandJournal {
             let barriers = state.advance_terminal_prefix(&entries);
             (phase, entries, barriers)
         };
-        self.resolve_prefix_barriers(barriers, Ok(()));
-        Ok((phase, entries))
+        Ok((phase, entries, barriers))
+    }
+
+    fn publish_completed_commands(
+        &self,
+        completed: Vec<OpenGpuiCompletedCommand>,
+        barriers: Vec<Rc<PrefixBarrierCompletion>>,
+        prefix_result: PrefixBarrierCompletionResult,
+    ) -> Vec<OpenGpuiCompletedCommand> {
+        let wake = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.resolve_prefix_barriers(barriers, prefix_result);
+        }));
+        if let Err(payload) = wake {
+            self.state
+                .borrow_mut()
+                .deferred_completions
+                .extend(completed);
+            std::panic::resume_unwind(payload);
+        }
+        completed
     }
 }
 
@@ -1369,12 +1508,12 @@ impl Drop for OpenGpuiCommandJournal {
                 let phase = batch.phase;
                 ticket_resolutions.extend(batch.entries.into_iter().filter_map(|entry| {
                     let failure = match phase {
-                        InFlightPhase::Collected => {
+                        InFlightPhase::Collected | InFlightPhase::ExternalReady => {
                             OpenGpuiCommandTicketFailure::definitely_not_executed(
                                 OpenGpuiCommandTicketError::HostDropped,
                             )
                         }
-                        InFlightPhase::Submitted => {
+                        InFlightPhase::Submitted | InFlightPhase::ExternalDelivered => {
                             OpenGpuiCommandTicketFailure::execution_unknown(
                                 OpenGpuiCommandTicketError::HostDropped,
                             )
@@ -1409,6 +1548,7 @@ impl Drop for OpenGpuiCommandJournal {
 pub(crate) struct OpenGpuiCommandBatch {
     id: u64,
     journal: Weak<OpenGpuiCommandJournal>,
+    parked: Cell<bool>,
 }
 
 impl std::fmt::Debug for OpenGpuiCommandBatch {
@@ -1422,7 +1562,9 @@ impl std::fmt::Debug for OpenGpuiCommandBatch {
 
 impl Drop for OpenGpuiCommandBatch {
     fn drop(&mut self) {
-        if let Some(journal) = self.journal.upgrade() {
+        if !self.parked.get()
+            && let Some(journal) = self.journal.upgrade()
+        {
             journal.abandon_batch(self.id);
         }
     }
@@ -1446,6 +1588,8 @@ pub(crate) enum OpenGpuiCommandBatchStateError {
     UnknownBatch,
     #[error("native command batch was already submitted")]
     AlreadySubmitted,
+    #[error("native command batch receipt belongs to another materialized frame")]
+    ForeignFeedback,
     #[error(transparent)]
     Correlation(#[from] CommandCompletionCorrelationError),
 }
@@ -1479,7 +1623,8 @@ impl OpenGpuiCommandCloseEntries {
             .iter()
             .flat_map(|batch| batch.entries.iter())
             .chain(self.queued.iter())
-            .map(|entry| entry.command.identity().clone())
+            .filter_map(|entry| entry.command.runtime_command())
+            .map(|command| command.identity().clone())
             .collect()
     }
 
@@ -1494,7 +1639,9 @@ impl OpenGpuiCommandCloseEntries {
             .flat_map(|batch| batch.entries.iter())
             .chain(self.queued.iter())
         {
-            request = request.with_command(entry.command.clone());
+            if let Some(command) = entry.command.runtime_command() {
+                request = request.with_command(command.clone());
+            }
         }
         for command in caller.commands() {
             request = request.with_command(command.clone());
@@ -1652,11 +1799,20 @@ impl OpenGpuiCommandCloseTransaction {
             reason,
             certainty: CloseTerminalCertainty::OutcomeUnknown,
         };
+        let mut completions = completions.into_iter();
         self.prepared = Some(PreparedCloseCompletion {
             completed: entries
                 .into_iter()
-                .zip(completions)
-                .map(|(entry, completion)| OpenGpuiCompletedCommand::new(entry, Ok(completion)))
+                .map(|entry| {
+                    if entry.command.is_external() {
+                        OpenGpuiCompletedCommand::new(entry, Err(close_ticket_failure(settlement)))
+                    } else {
+                        let completion = completions
+                            .next()
+                            .expect("exact runtime completions were paired before close commit");
+                        OpenGpuiCompletedCommand::new(entry, Ok(completion))
+                    }
+                })
                 .collect(),
             settlement,
         });
@@ -1906,16 +2062,23 @@ fn apply_close_recovery(
 
 pub(crate) struct OpenGpuiCompletedCommand {
     pub(crate) origin: OpenGpuiCommandOrigin,
-    result: Option<OpenGpuiCommandTicketResult>,
+    result: Option<DetachedCommandResult>,
     completion: Option<Rc<CommandCompletion>>,
+    retired_request: Option<Box<jellyflow_runtime::interaction::ExternalGraphRequest>>,
 }
 
 impl OpenGpuiCompletedCommand {
-    fn new(entry: JournalEntry, result: OpenGpuiCommandTicketResult) -> Self {
+    fn new(mut entry: JournalEntry, result: OpenGpuiCommandTicketResult) -> Self {
+        let result = entry.command.classify_result(result);
+        let retired_request = match &mut entry.command {
+            CommandPayload::External { request, .. } => request.take(),
+            CommandPayload::Runtime(_) => None,
+        };
         Self {
             origin: entry.origin,
             result: Some(result),
             completion: entry.completion,
+            retired_request,
         }
     }
 
@@ -1928,7 +2091,11 @@ impl OpenGpuiCompletedCommand {
     ) -> Result<OpenGpuiCommandTicketResult, Box<OpenGpuiCompletedCommand>> {
         if self.completion.is_none() {
             match self.result.take() {
-                Some(result) => Ok(result),
+                Some(DetachedCommandResult::Runtime(result)) => Ok(result),
+                Some(result) => {
+                    self.result = Some(result);
+                    Err(Box::new(self))
+                }
                 None => Err(Box::new(self)),
             }
         } else {
@@ -1942,20 +2109,30 @@ impl OpenGpuiCompletedCommand {
             self.result = Some(result);
             return None;
         };
-        Some(OpenGpuiPendingCommandResolution {
-            completion,
-            result: Some(result),
-        })
+        match result {
+            DetachedCommandResult::Runtime(result) => Some(OpenGpuiPendingCommandResolution {
+                completion,
+                result: Some(result),
+            }),
+            result => {
+                self.result = Some(result);
+                self.completion = Some(completion);
+                None
+            }
+        }
     }
 }
 
 impl Drop for OpenGpuiCompletedCommand {
     fn drop(&mut self) {
+        let mut panics = OpenGpuiPanicAccumulator::default();
         if let Some(resolution) = self.take_resolution() {
-            let mut panics = OpenGpuiPanicAccumulator::default();
             panics.capture(|| resolution.resolve());
-            let _ = panics.suppress();
         }
+        if let Some(request) = self.retired_request.take() {
+            panics.capture(|| drop(request));
+        }
+        let _ = panics.suppress();
     }
 }
 

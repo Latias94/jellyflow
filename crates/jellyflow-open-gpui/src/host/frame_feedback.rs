@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use jellyflow_core::NodeId;
 use jellyflow_runtime::{
-    view::FeedbackCollector, view::FeedbackCollectorError, view::FeedbackReceipt,
-    view::FeedbackSubmissionError, view::LayoutNodeStatus, view::ViewSession,
+    interaction::InteractionTicketId, view::FeedbackCollector, view::FeedbackCollectorError,
+    view::FeedbackReceipt, view::FeedbackSubmissionError, view::LayoutNodeStatus,
+    view::ViewSession,
 };
 
 use crate::command_journal::{
@@ -483,24 +484,41 @@ impl OpenGpuiSceneHost {
                     }
                 }
                 OpenGpuiCommandOrigin::Interaction { ticket } => {
-                    if let Ok(result) = command.into_detached_result() {
-                        match result {
-                            Ok(completion) => {
+                    if command.is_external() {
+                        match command.into_external_result() {
+                            Ok(Ok(completion)) => {
+                                if let Some(message) = completion.rejection() {
+                                    self.record_command_diagnostic(message.to_owned());
+                                }
+                                self.settle_interaction_external(ticket, completion);
+                            }
+                            Ok(Err(error)) => {
+                                self.settle_interaction_transport_failure(ticket, error);
+                            }
+                            Err(command) => {
+                                self.commands.retain_completions_for_host(vec![*command]);
+                                self.record_command_diagnostic(
+                                    "native external graph completion is not detached".to_owned(),
+                                );
+                            }
+                        }
+                    } else {
+                        match command.into_detached_result() {
+                            Ok(Ok(completion)) => {
                                 if let Some(message) = completion.diagnostic_message() {
                                     self.record_command_diagnostic(message);
                                 }
                                 self.settle_interaction_command(ticket, completion);
                             }
-                            Err(error) => {
-                                self.record_command_diagnostic(error.to_string());
-                                match error {
-                                    OpenGpuiCommandTicketFailure::DefinitelyNotExecuted(_) => {
-                                        self.interaction_submission_not_dispatched(ticket);
-                                    }
-                                    OpenGpuiCommandTicketFailure::ExecutionUnknown(_) => {
-                                        self.interaction_submission_outcome_unknown(ticket);
-                                    }
-                                }
+                            Ok(Err(error)) => {
+                                self.settle_interaction_transport_failure(ticket, error);
+                            }
+                            Err(command) => {
+                                self.commands.retain_completions_for_host(vec![*command]);
+                                self.record_command_diagnostic(
+                                    "native runtime interaction completion is not detached"
+                                        .to_owned(),
+                                );
                             }
                         }
                     }
@@ -508,5 +526,21 @@ impl OpenGpuiSceneHost {
             }
         }
         resolutions
+    }
+
+    fn settle_interaction_transport_failure(
+        &mut self,
+        ticket: InteractionTicketId,
+        error: OpenGpuiCommandTicketFailure,
+    ) {
+        self.record_command_diagnostic(error.to_string());
+        match error {
+            OpenGpuiCommandTicketFailure::DefinitelyNotExecuted(_) => {
+                self.interaction_submission_not_dispatched(ticket);
+            }
+            OpenGpuiCommandTicketFailure::ExecutionUnknown(_) => {
+                self.interaction_submission_outcome_unknown(ticket);
+            }
+        }
     }
 }

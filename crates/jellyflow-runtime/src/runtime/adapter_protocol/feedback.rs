@@ -345,16 +345,26 @@ struct FeedbackCollectorState {
 #[derive(Debug, Clone)]
 pub struct FeedbackCollector {
     state: Rc<RefCell<FeedbackCollectorState>>,
+    identity: FrameToken,
 }
 
 impl FeedbackCollector {
     pub(crate) fn new(token: FrameToken) -> Self {
         Self {
+            identity: token.clone(),
             state: Rc::new(RefCell::new(FeedbackCollectorState {
                 token: Some(token),
                 operations: Vec::new(),
             })),
         }
+    }
+
+    /// Checks whether a receipt was accepted from this original materialized frame.
+    ///
+    /// This observation does not refresh a frame, replay feedback or grant mutation authority.
+    #[must_use]
+    pub fn matches_receipt(&self, receipt: &FeedbackReceipt) -> bool {
+        self.identity == receipt.identity
     }
 
     pub fn command(&self, command: GraphCommand) -> Result<(), FeedbackCollectorError> {
@@ -746,6 +756,7 @@ impl FeedbackWorkReceipt {
 
 #[derive(Debug)]
 pub struct FeedbackReceipt {
+    identity: FrameToken,
     command_completions: CommandExecutionCompletions,
     layouts: Vec<LayoutOperationReceipt>,
     publication: Option<LayoutPublicationReceipt>,
@@ -754,12 +765,14 @@ pub struct FeedbackReceipt {
 
 impl FeedbackReceipt {
     pub(crate) fn from_prevalidated_parts(
+        identity: FrameToken,
         command_completions: Vec<CommandExecutionCompletion>,
         layouts: Vec<LayoutOperationReceipt>,
         publication: Option<LayoutPublicationReceipt>,
         work: FeedbackWorkReceipt,
     ) -> Self {
         Self {
+            identity,
             command_completions: CommandExecutionCompletions::from_prevalidated_ordered(
                 command_completions,
             ),

@@ -5,6 +5,7 @@ mod edge_actions;
 mod edge_layer;
 mod edge_semantics;
 mod endpoint_resolver;
+mod external_graph;
 mod focus_navigation;
 mod frame_feedback;
 mod interaction_session;
@@ -23,7 +24,12 @@ pub use self::diagnostics::{
     OpenGpuiEdgeLayerOverflow, OpenGpuiSceneHostDiagnostic, OpenGpuiSceneHostDiagnosticKind,
     OpenGpuiSceneHostResourceSnapshot,
 };
+pub use self::external_graph::OpenGpuiExternalGraphHandler;
 pub use self::lifecycle::OpenGpuiSceneHostCloseError;
+pub use crate::command_journal::{
+    OpenGpuiExternalGraphCompletionError, OpenGpuiExternalGraphCompletionFailure,
+    OpenGpuiExternalGraphCompletionPort,
+};
 
 use self::content_size_submission_owner::ContentSizeSubmissionOwner;
 use self::edge_layer::{OpenGpuiEdgePathCache, OpenGpuiVisibleRouteCache};
@@ -185,6 +191,8 @@ pub struct OpenGpuiSceneHost {
     prepared_edges: OpenGpuiPreparedEdgeCache,
     edge_paths: Rc<RefCell<OpenGpuiEdgePathCache>>,
     connection_options: OpenGpuiConnectionOptions,
+    external_graph_handler: Option<OpenGpuiExternalGraphHandler>,
+    external_graph_task: Option<open_gpui::Task<()>>,
     blank_canvas_context_handler: Option<OpenGpuiBlankCanvasContextHandler>,
     pending_blank_canvas_context: Option<PendingBlankCanvasContext>,
     navigation: OpenGpuiNavigationConfig,
@@ -299,6 +307,8 @@ impl OpenGpuiSceneHost {
             prepared_edges: OpenGpuiPreparedEdgeCache::default(),
             edge_paths: Rc::new(RefCell::new(OpenGpuiEdgePathCache::default())),
             connection_options: OpenGpuiConnectionOptions::default(),
+            external_graph_handler: None,
+            external_graph_task: None,
             blank_canvas_context_handler: None,
             pending_blank_canvas_context: None,
             navigation,
@@ -457,6 +467,20 @@ impl OpenGpuiSceneHost {
     #[must_use]
     pub const fn connection_options(&self) -> OpenGpuiConnectionOptions {
         self.connection_options
+    }
+
+    /// Routes canvas mutations to the application that owns an external graph document.
+    ///
+    /// The handler runs on the UI thread after native frame feedback has been accepted and the
+    /// Host borrow has ended. It may enqueue the request in the application's existing command
+    /// queue and retain its completion port until the exact domain result is available.
+    ///
+    /// Installing a handler selects external interaction binding. Without a handler, canvas
+    /// mutations use the standalone runtime path; a mismatched document source is refused.
+    #[must_use]
+    pub fn with_external_graph_handler(mut self, handler: OpenGpuiExternalGraphHandler) -> Self {
+        self.external_graph_handler = Some(handler);
+        self
     }
 
     /// Installs an application-owned blank-canvas context-menu request handler before mounting.
@@ -901,6 +925,9 @@ impl Render for OpenGpuiSceneHost {
             window.request_animation_frame();
         }
         self.process_one_ready_interaction_prefix(window, cx);
+        if self.external_graph_handler.is_some() && self.commands.has_pending() {
+            self.schedule_external_graph_delivery(cx);
+        }
         self.process_one_interaction_query(window, cx);
         self.sync_native_connection_state(window, cx);
         self.materialized_frame_instances.clear();

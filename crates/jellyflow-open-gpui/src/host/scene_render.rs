@@ -1478,7 +1478,8 @@ impl OpenGpuiSceneHost {
         for error in measurement_errors {
             self.record_measurement_failure(error);
         }
-        let mut request_next_frame = viewport_changed || feedback.requires_follow_up_frame();
+        let had_command_batch = feedback.requires_follow_up_frame();
+        let mut request_next_frame = viewport_changed || had_command_batch;
         let mut submission_panic = None;
         let mut terminal_cleanup_pending = false;
         let mut node_drag_route_handoff_candidate = None;
@@ -1543,6 +1544,9 @@ impl OpenGpuiSceneHost {
                 request_next_frame = true;
                 submission_panic = Some(payload);
             }
+        }
+        if had_command_batch {
+            self.schedule_external_graph_delivery(cx);
         }
         let measurement_errors = self.take_prepaint_measurement_errors(feedback.measurements());
         for error in measurement_errors {

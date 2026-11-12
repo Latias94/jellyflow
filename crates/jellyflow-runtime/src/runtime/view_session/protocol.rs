@@ -821,6 +821,7 @@ impl ViewSession {
                 layout_work,
             );
             let receipt = FeedbackReceipt::from_prevalidated_parts(
+                token,
                 command_completions,
                 layout_receipts,
                 publication,

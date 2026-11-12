@@ -2137,14 +2137,19 @@ impl CanvasInteractionSession {
     /// Reports whether the current semantic interaction needs continuous native frame ticks.
     ///
     /// Adapters use this as the scheduling authority so duplicate callbacks and stale redraws cannot
-    /// keep an idle, release-pending, or terminal interaction alive.
+    /// keep an idle, release-pending, or terminal interaction alive. A bound external request waits
+    /// for its explicit completion instead of polling; active gestures and query work retain their
+    /// existing scheduling paths.
     pub fn tick_demand(&self) -> InteractionTickDemand {
         if self.lifecycle != InteractionSessionLifecycle::Open
             || self.terminal.is_some()
             || self.query_work.cleanup_pending()
         {
             InteractionTickDemand::None
-        } else if self.submission_binding.is_some() || state_needs_tick(&self.state) {
+        } else if self.submission_binding.as_ref().is_some_and(|binding| {
+            !matches!(binding.phase, SubmissionBindingPhase::External { .. })
+        }) || state_needs_tick(&self.state)
+        {
             InteractionTickDemand::WhileActive
         } else {
             InteractionTickDemand::None

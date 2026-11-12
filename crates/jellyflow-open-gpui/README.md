@@ -63,6 +63,20 @@ still initialize the themes, globals, and services required by their chosen Open
 
 ## Authoring facts, ports, and commands
 
+For an `ExternalGraphDocument`, configure the host with `with_external_graph_handler`.
+The callback receives the original `ExternalGraphRequest` and its one-shot
+`OpenGpuiExternalGraphCompletionPort` after frame feedback and the Host borrow have ended.
+It can enqueue both in the application's existing domain command queue. Execute once through
+that domain, publish the exact result's facts, then complete the port with the request's
+matching accepted or rejected completion. The original journal and interaction session retain
+ordering, canonical identity adoption and native geometry handoff.
+
+Closing the View never forwards external work through a standalone `GraphCommand` or replays
+an admitted domain operation. A wrong or retired completion returns its evidence through the
+failure's `into_parts`; keep original domain results rather than retrying execution.
+See [native adapter authoring](../../docs/guides/native-adapter-authoring.md#native-external-canvas-transport)
+for lifecycle and qualification scope. Automatic external content sizing remains open.
+
 Open a fresh authoring view inside a render pass or input callback and do not retain it as component
 state. Every item returned by `ports()` is a real graph port in node order. A dynamic marker only
 exists after the corresponding `Port` has entered the graph and a newer authoring view observes it.

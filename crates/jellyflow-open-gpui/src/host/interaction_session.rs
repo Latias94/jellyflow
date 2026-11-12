@@ -18,8 +18,8 @@ use jellyflow_runtime::{
     interaction::CanvasInteractionUpdate, interaction::CanvasPressTarget,
     interaction::ConnectionGestureBinding, interaction::ConnectionInteractionStart,
     interaction::ConnectionSearchRequest, interaction::ConnectionSearchSelection,
-    interaction::InteractionGeneration, interaction::InteractionGraphSubmission,
-    interaction::InteractionGraphSubmissionAbandonFailure,
+    interaction::ExternalGraphCompletion, interaction::InteractionGeneration,
+    interaction::InteractionGraphSubmission, interaction::InteractionGraphSubmissionAbandonFailure,
     interaction::InteractionGraphSubmissionBindFailure,
     interaction::InteractionGraphSubmissionResumeFailure, interaction::InteractionOwner,
     interaction::InteractionSubmissionSettlementEvidence,
@@ -502,6 +502,13 @@ impl OpenGpuiNativeInteractionOwner {
         submission: InteractionGraphSubmission,
     ) -> Result<BoundInteractionSubmission, InteractionGraphSubmissionBindFailure> {
         self.session.bind_submission(submission)
+    }
+
+    pub(super) fn bind_external_submission_for_transport(
+        &mut self,
+        submission: InteractionGraphSubmission,
+    ) -> Result<BoundInteractionSubmission, InteractionGraphSubmissionBindFailure> {
+        self.session.bind_external_submission(submission)
     }
 
     #[cfg(test)]
@@ -2303,6 +2310,9 @@ impl OpenGpuiSceneHost {
                 self.interaction_owner.restore_pending_submission(
                     PendingInteractionSubmission::enqueued(pending_ticket, token, bound),
                 );
+                if self.interaction_owner.session.tick_demand() == InteractionTickDemand::None {
+                    self.interaction_owner.stop_ticking();
+                }
                 cx.notify();
                 Ok(())
             }
@@ -2435,17 +2445,30 @@ impl OpenGpuiSceneHost {
         permit: OpenGpuiCommandPrefixPermit,
     ) -> Result<(BoundInteractionSubmission, bool), InteractionEnqueueFailure> {
         let ticket = submission.ticket();
-        let mut submission = self
-            .interaction_owner
-            .bind_submission_for_transport(submission)
-            .map_err(InteractionEnqueueFailure::Bind)?;
-        let Some(command) = submission.take_command() else {
-            permit.abandon();
-            return Ok((submission, false));
+        let external = self.external_graph_handler.is_some();
+        let mut submission = if external {
+            self.interaction_owner
+                .bind_external_submission_for_transport(submission)
+        } else {
+            self.interaction_owner
+                .bind_submission_for_transport(submission)
+        }
+        .map_err(InteractionEnqueueFailure::Bind)?;
+        let origin = OpenGpuiCommandOrigin::Interaction { ticket };
+        let enqueued = if external {
+            let Some(request) = submission.take_external_request() else {
+                permit.abandon();
+                return Ok((submission, false));
+            };
+            permit.enqueue_external(request, origin)
+        } else {
+            let Some(command) = submission.take_command() else {
+                permit.abandon();
+                return Ok((submission, false));
+            };
+            permit.enqueue_detached(command, origin)
         };
-        if let Err(error) =
-            permit.enqueue_detached(command, OpenGpuiCommandOrigin::Interaction { ticket })
-        {
+        if let Err(error) = enqueued {
             return Err(InteractionEnqueueFailure::Transport {
                 message: error.to_string(),
                 submission: Box::new(submission),
@@ -2462,6 +2485,17 @@ impl OpenGpuiSceneHost {
         self.settle_interaction_evidence(
             ticket,
             InteractionSubmissionSettlementEvidence::Command(completion),
+        );
+    }
+
+    pub(super) fn settle_interaction_external(
+        &mut self,
+        ticket: InteractionTicketId,
+        completion: ExternalGraphCompletion,
+    ) {
+        self.settle_interaction_evidence(
+            ticket,
+            InteractionSubmissionSettlementEvidence::External(completion),
         );
     }
 
@@ -2532,6 +2566,9 @@ impl OpenGpuiSceneHost {
     }
 
     pub(super) fn retry_pending_interaction_settlement(&mut self) {
+        if self.view.close_reason().is_some() {
+            return;
+        }
         let Some(result) = self.interaction_owner.retry_pending_settlement() else {
             return;
         };

@@ -60,8 +60,10 @@ the headless crates or recreate a cross-framework UI DSL.
   persistence. Publish complete immutable facts with incarnation observations, retain one
   immutable owner basis with those facts and reset on domain replacement. Renderer-neutral
   interactions bind typed external requests and settle from exact original publication receipts,
-  adopting the domain's canonical identities. Native journal/managed-mutation transport and
-  intrinsic content-height adaptation remain open.
+  adopting the domain's canonical identities. The Open-GPUI canvas can deliver those requests
+  through an explicit application handler and its existing journal. Managed `GraphCommand`
+  mutations remain standalone operations; external intrinsic content-height adaptation remains
+  open.
 - Attach one `ViewSession` per native canvas; transform, selection, geometry, routing, and frame
   admission remain view-local.
 - Use `GraphCommand::set_node_geometry` for atomic multi-node drag, resize, and layout commits.
