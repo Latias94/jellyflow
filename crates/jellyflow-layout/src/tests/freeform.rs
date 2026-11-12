@@ -41,7 +41,7 @@ fn freeform_mixed_board_separates_overlaps_and_uses_context_sizes() {
         height: 180.0,
     };
     let context = LayoutContext::new()
-        .with_measured_node_sizes([(note, measured_note_size)])
+        .with_node_sizes([(note, measured_note_size)])
         .with_pinned_nodes([root]);
 
     let result = run_freeform_layout(&graph, &request, &context).expect("layout");

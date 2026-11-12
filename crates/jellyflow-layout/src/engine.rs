@@ -226,7 +226,7 @@ pub struct LayoutRequest {
     pub options: LayoutOptions,
     #[serde(default)]
     pub scope: LayoutScope,
-    /// Adapter-reported node sizes. Graph node sizes win over these facts.
+    /// Raw size hints used only when neither the context nor the graph supplies a node size.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub measured_node_sizes: BTreeMap<NodeId, CanvasSize>,
 }
@@ -341,12 +341,16 @@ impl LayoutEngineRequest {
     }
 }
 
-/// Runtime or host-owned context available to layout engines.
+/// Resolved facts supplied for one layout run without changing the graph.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LayoutContext {
-    /// Runtime-reported node sizes. Graph node sizes and request-local measured sizes win.
+    /// Resolved canonical sizes at zoom=1, taking precedence over authored sizes and raw hints.
+    ///
+    /// A view host supplies accepted sizes after applying its sizing policy. These values are
+    /// inputs to this run, not document edits, raw measurement samples, or zoomed display bounds.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub measured_node_sizes: BTreeMap<NodeId, CanvasSize>,
+    pub node_sizes: BTreeMap<NodeId, CanvasSize>,
     /// Nodes that engines should treat as fixed when they support pinning.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pinned_nodes: BTreeSet<NodeId>,
@@ -358,12 +362,12 @@ impl LayoutContext {
         Self::default()
     }
 
-    /// Adds runtime-reported node sizes.
-    pub fn with_measured_node_sizes(
+    /// Adds resolved canonical node sizes for this layout run.
+    pub fn with_node_sizes(
         mut self,
         sizes: impl IntoIterator<Item = (NodeId, CanvasSize)>,
     ) -> Self {
-        self.measured_node_sizes.extend(sizes);
+        self.node_sizes.extend(sizes);
         self
     }
 
@@ -887,12 +891,12 @@ pub(crate) fn resolve_node_size(
     context: &LayoutContext,
     node: NodeId,
 ) -> Result<CanvasSize, LayoutError> {
-    let size = graph
-        .nodes()
+    let size = context
+        .node_sizes
         .get(&node)
-        .and_then(|node| node.size)
+        .copied()
+        .or_else(|| graph.nodes().get(&node).and_then(|node| node.size))
         .or_else(|| request.measured_node_sizes.get(&node).copied())
-        .or_else(|| context.measured_node_sizes.get(&node).copied())
         .unwrap_or(request.options.default_node_size);
 
     if size.is_positive_finite() {

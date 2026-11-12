@@ -109,6 +109,45 @@ fn engine_request_serializes_engine_id() {
 }
 
 #[test]
+fn resolved_context_serializes_node_sizes_and_round_trips_pinning() {
+    let node = NodeId::from_u128(1);
+    let context = LayoutContext::new()
+        .with_node_sizes([(
+            node,
+            CanvasSize {
+                width: 220.0,
+                height: 176.0,
+            },
+        )])
+        .with_pinned_nodes([node]);
+
+    let encoded = serde_json::to_value(&context).expect("serialize resolved context");
+    assert!(encoded.get("node_sizes").is_some());
+    assert!(encoded.get("measured_node_sizes").is_none());
+    let decoded: LayoutContext =
+        serde_json::from_value(encoded).expect("deserialize resolved context");
+    assert_eq!(decoded, context);
+    assert_eq!(
+        serde_json::from_value::<LayoutContext>(serde_json::json!({}))
+            .expect("empty context uses defaults"),
+        LayoutContext::default()
+    );
+}
+
+#[test]
+fn resolved_context_rejects_obsolete_measurement_fields_and_unknown_fields() {
+    for field in ["measured_node_sizes", "measured_sizes", "node_sizse"] {
+        let mut encoded = serde_json::json!({"node_sizes": {}, "pinned_nodes": []});
+        encoded[field] = serde_json::json!({});
+
+        let error = serde_json::from_value::<LayoutContext>(encoded)
+            .expect_err("obsolete or unknown context fields must not be silently discarded");
+        assert!(error.to_string().contains("unknown field"));
+        assert!(error.to_string().contains(field));
+    }
+}
+
+#[test]
 fn registry_rejects_incomplete_custom_placements() {
     let mut registry = LayoutEngineRegistry::new();
     let engine = LayoutEngineId::new("custom.test");
@@ -169,6 +208,7 @@ fn layout_resolves_node_size_precedence_for_every_engine() {
         NodeId::from_u128(2),
         NodeId::from_u128(3),
         NodeId::from_u128(4),
+        NodeId::from_u128(5),
     ];
     let mut graph = graph_with_nodes(nodes);
     let graph_size = CanvasSize {
@@ -183,11 +223,16 @@ fn layout_resolves_node_size_precedence_for_every_engine() {
         width: 60.0,
         height: 30.0,
     };
+    let canonical_size = CanvasSize {
+        width: 340.0,
+        height: 176.0,
+    };
     let default_size = CanvasSize {
         width: 20.0,
         height: 20.0,
     };
     graph.node_mut(&nodes[0]).expect("node").size = Some(graph_size);
+    graph.node_mut(&nodes[1]).expect("node").size = Some(graph_size);
     let request = LayoutRequest::all()
         .with_measured_node_sizes([
             (
@@ -198,21 +243,14 @@ fn layout_resolves_node_size_precedence_for_every_engine() {
                 },
             ),
             (nodes[1], request_size),
+            (nodes[2], request_size),
         ])
         .with_options(LayoutOptions {
             default_node_size: default_size,
             ..LayoutOptions::default()
         });
-    let context = LayoutContext::new().with_measured_node_sizes([
-        (
-            nodes[1],
-            CanvasSize {
-                width: 2.0,
-                height: 2.0,
-            },
-        ),
-        (nodes[2], context_size),
-    ]);
+    let context = LayoutContext::new()
+        .with_node_sizes([(nodes[0], canonical_size), (nodes[3], context_size)]);
     let (registry, engine) = test_registry("custom.sizes", TestEngine);
 
     let result = registry
@@ -220,20 +258,58 @@ fn layout_resolves_node_size_precedence_for_every_engine() {
         .expect("layout");
 
     assert_eq!(
-        result.node_position(nodes[0]).expect("graph").size,
+        result
+            .node_position(nodes[0])
+            .expect("resolved context")
+            .size,
+        canonical_size
+    );
+    assert_eq!(
+        result.node_position(nodes[1]).expect("graph").size,
         graph_size
     );
     assert_eq!(
-        result.node_position(nodes[1]).expect("request").size,
+        result.node_position(nodes[2]).expect("request").size,
         request_size
     );
     assert_eq!(
-        result.node_position(nodes[2]).expect("context").size,
+        result.node_position(nodes[3]).expect("context").size,
         context_size
     );
     assert_eq!(
-        result.node_position(nodes[3]).expect("default").size,
+        result.node_position(nodes[4]).expect("default").size,
         default_size
+    );
+}
+
+#[test]
+fn invalid_resolved_size_is_rejected_instead_of_falling_back_to_authored_geometry() {
+    let node = NodeId::from_u128(1);
+    let mut graph = graph_with_one_node(node);
+    graph.node_mut(&node).expect("node").size = Some(CanvasSize {
+        width: 220.0,
+        height: 120.0,
+    });
+    let invalid_size = CanvasSize {
+        width: 220.0,
+        height: 0.0,
+    };
+    let context = LayoutContext::new().with_node_sizes([(node, invalid_size)]);
+    let (registry, engine) = test_registry("custom.invalid-resolved-size", TestEngine);
+    let error = registry
+        .layout(
+            &graph,
+            &LayoutEngineRequest::new(engine, LayoutRequest::all()),
+            &context,
+        )
+        .expect_err("invalid resolved geometry must not fall back to authored size");
+
+    assert_eq!(
+        error,
+        LayoutError::InvalidNodeSize {
+            node,
+            size: invalid_size
+        }
     );
 }
 

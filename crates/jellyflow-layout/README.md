@@ -14,7 +14,7 @@ values. Applying those results belongs to a revision-aware runtime or host.
 - `LayoutEngineDescriptor` registers an engine together with its stable id and discovery metadata.
 - `LayoutEngineRegistry` owns preparation, dispatch, and the single result finalizer.
 - `LayoutEngineRequest` selects one engine and carries a `LayoutRequest`.
-- `LayoutContext` carries runtime-only facts such as measured node sizes and fallback node origin.
+- `LayoutContext` carries resolved canonical node sizes and pinning for one layout run.
 - `LayoutResult` is the finalized immutable output: node positions, edge routes, and bounds.
 - `LayoutFamilyMetadata` and `LayoutEngineMetadata` expose discovery-only family/capability data
   without changing the stable engine-id dispatch contract.
@@ -108,3 +108,44 @@ fn custom_descriptor() -> LayoutEngineDescriptor {
 
 This boundary keeps product-specific algorithms extensible without creating a portable layout DSL
 or allowing engines to duplicate graph validation and coordinate-frame finalization.
+
+## View-Local Sizes And Authored Layout
+
+Node-size precedence is `LayoutContext::node_sizes`, authored `Node::size`,
+`LayoutRequest::measured_node_sizes`, then the request's default size. Use
+`LayoutContext::with_node_sizes` to project accepted canonical sizes from the View that initiated
+the layout. These are sizes at zoom=1 after the host has resolved its sizing policy, not raw
+measurement samples, zoomed wrapper bounds, or pending layout candidates. A document-authoritative
+policy still supplies its authored size; content policies can supply a different accepted size
+without modifying the graph.
+
+The context is an input to one run. It does not own a second graph or retain a size cache, and the
+layout engine remains independent of Runtime and native adapters. Applying an explicit Auto Layout
+action changes only the returned positions through one ordinary authored geometry command. Do not
+copy `LayoutNodePosition::size` into that command. The initiating View determines the dimensions
+used to arrange shared authored positions; other Views retain their own measured sizes. Different
+View presentations are not guaranteed to fit the same arrangement without overlap.
+
+Capture the graph version and accepted View geometry when preparing a layout action. A host that
+defers execution must revalidate both observations before applying a result: unchanged graph
+version alone does not mean that View-local dimensions are unchanged. Explicit user resize remains
+an authored size command with ordinary persistence and Undo/Redo.
+
+### Context API And Serialization Migration
+
+`LayoutContext::measured_node_sizes` and `LayoutContext::with_measured_node_sizes` are replaced by
+`node_sizes` and `with_node_sizes`; there is no compatibility map or builder. The context now
+deserializes with `deny_unknown_fields`. Serialized contexts containing `measured_node_sizes`,
+including an empty old field, are rejected instead of silently losing their dimensions. Callers
+must resolve those measurements under the originating View's policy and explicitly construct a
+new context. `LayoutRequest::measured_node_sizes` and its preset builder remain raw fallback hints.
+
+This public Rust and serialized Context change does not change Graph V2 or View seed formats.
+Previously persisted `Node::size` values are preserved verbatim: their fields do not distinguish
+explicit resize from historical automatic measurement, so no inferred clearing or migration is
+performed. Canonical View dimensions are reconstructed after reopening.
+
+`tests/view_layout_workflow.rs` exercises the public headless workflow through two Runtime Views:
+complete canonical layouts, an actual registered layout, one positions-only command, Undo/Redo,
+canonical Save/Reopen, and persisted explicit resize. This is public headless integration evidence,
+not an Auto Layout or Save/Reopen UI in `examples/canvas-jellyflow`.
