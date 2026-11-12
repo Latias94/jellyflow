@@ -51,6 +51,7 @@ pub(super) struct MountedNode {
     pub(super) registration_policy: OpenGpuiNodeRegistrationPolicy,
     pub(super) scale_state: OpenGpuiNodeScaleState,
     pub(super) binding_revision: jellyflow_runtime::graph::GraphRevision,
+    pub(super) frame_binding_revision: GraphRevision,
     pub(super) accessible_name: String,
     pub(super) selected: bool,
     pub(super) mount: OpenGpuiMountCapability,
@@ -60,7 +61,8 @@ pub(super) struct MountedNode {
 ///
 /// A pinned detail surface intentionally remains fixed in view pixels while its runtime graph
 /// footprint stays compact. Keeping both rectangles together prevents host chrome and pointer hit
-/// testing from independently reconstructing that exception.
+/// testing from independently reconstructing that exception. Both rectangles preserve the authored
+/// anchor; their top-left positions can differ for a non-top-left node origin.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct NodeScenePlacement {
     pub(super) graph_bounds: ViewRect,
@@ -110,10 +112,6 @@ impl MountedNode {
         transform: ViewportTransform,
         presentation_offset: CanvasPoint,
     ) -> Option<NodeScenePlacement> {
-        let mut canvas_bounds = self.canonical_bounds();
-        canvas_bounds.origin.x += presentation_offset.x;
-        canvas_bounds.origin.y += presentation_offset.y;
-        let origin = transform.screen_point_for_canvas(canvas_bounds.origin)?;
         let presentation = self.graph_presentation();
         let graph_size = self.semantic_zoom.view_size(
             transform.zoom,
@@ -133,8 +131,12 @@ impl MountedNode {
         if !surface_size.is_positive_finite() {
             return None;
         }
-        let graph_bounds = ViewRect::new(origin, graph_size);
-        let surface_bounds = ViewRect::new(origin, surface_size);
+        let graph_bounds =
+            self.semantic_zoom
+                .view_bounds(graph_size, transform, presentation_offset)?;
+        let surface_bounds =
+            self.semantic_zoom
+                .view_bounds(surface_size, transform, presentation_offset)?;
         Some(NodeScenePlacement {
             graph_bounds,
             surface_bounds,
@@ -254,8 +256,14 @@ impl OpenGpuiSceneHost {
             preparation.insert_mount(frame_node.instance().clone(), mounted);
         }
         let previous_geometry = self.view.geometry_snapshot().ok();
-        let input =
-            RetainedFrameReconcileInput::new(frame, &self.view, zoom, previous_geometry.as_ref());
+        let content_size_targets = self.content_sizes.candidate_sizes();
+        let input = RetainedFrameReconcileInput::new(
+            frame,
+            &self.view,
+            zoom,
+            previous_geometry.as_ref(),
+            &content_size_targets,
+        );
         let RetainedFrameReconcileReceipt {
             releases,
             binding_failures,
@@ -366,9 +374,8 @@ impl OpenGpuiSceneHost {
         {
             return Ok(false);
         }
-        let (invalidated_content, effects) = self.content_sizes.invalidate_content(instance, mount);
+        let (_, effects) = self.content_sizes.invalidate_content(instance, mount);
         self.apply_content_size_effects(effects);
-        debug_assert!(invalidated_content);
         let invalidated = self.view.invalidate_node_layout(instance)?;
         if invalidated {
             cx.notify();
@@ -465,6 +472,7 @@ impl OpenGpuiSceneHost {
             registration_policy,
             scale_state,
             binding_revision: frame.binding_revision(),
+            frame_binding_revision: frame.binding_revision(),
             accessible_name,
             selected: frame.selected(),
             mount,

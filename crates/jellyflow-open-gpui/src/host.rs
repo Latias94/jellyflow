@@ -1,5 +1,5 @@
 mod connection;
-mod content_size_submission_owner;
+mod content_size;
 mod diagnostics;
 mod edge_actions;
 mod edge_layer;
@@ -31,7 +31,7 @@ pub use crate::command_journal::{
     OpenGpuiExternalGraphCompletionPort,
 };
 
-use self::content_size_submission_owner::ContentSizeSubmissionOwner;
+use self::content_size::ContentSizeOwner;
 use self::edge_layer::{OpenGpuiEdgePathCache, OpenGpuiVisibleRouteCache};
 use self::focus_navigation::OpenGpuiGraphFocusTarget;
 use self::frame_feedback::OpenGpuiFrameTransaction;
@@ -202,7 +202,7 @@ pub struct OpenGpuiSceneHost {
     retained_nodes: RetainedNodeOwner,
     interaction_owner: interaction_session::OpenGpuiNativeInteractionOwner,
     native_input: NativeInputOwner,
-    content_sizes: ContentSizeSubmissionOwner,
+    content_sizes: ContentSizeOwner,
     scene_origin: Option<open_gpui::Point<Pixels>>,
     scene_transform: Option<ViewportTransform>,
     terminal_reason: Option<ViewCloseReason>,
@@ -323,7 +323,7 @@ impl OpenGpuiSceneHost {
                 canvas_interaction,
             ),
             native_input: NativeInputOwner::new(),
-            content_sizes: ContentSizeSubmissionOwner::default(),
+            content_sizes: ContentSizeOwner::default(),
             scene_origin: None,
             scene_transform: None,
             terminal_reason: None,
@@ -564,7 +564,8 @@ impl OpenGpuiSceneHost {
 
     /// Fits every visible node with canonical size into the measured native surface.
     ///
-    /// Hidden nodes and nodes without a document size are ignored. An empty fit set, an unmeasured
+    /// Accepted canonical sizes include retained offscreen nodes, with authored sizes as fallback.
+    /// Hidden nodes and nodes without either size are ignored. An empty fit set, an unmeasured
     /// surface, or an active graph gesture is a deterministic no-op.
     pub fn fit_view(&mut self, cx: &mut Context<Self>) -> Result<bool, ViewSessionError> {
         if self.interaction_owner.presentation().phase() != CanvasInteractionPhase::Idle {
@@ -574,15 +575,22 @@ impl OpenGpuiSceneHost {
             return Ok(false);
         };
         let snapshot = self.view.graph_snapshot()?;
+        let geometry = self.view.geometry_snapshot()?;
         let bounds = snapshot
             .graph()
             .nodes()
             .into_iter()
-            .filter_map(|(_, node)| {
+            .filter_map(|(node_id, node)| {
                 if node.hidden {
                     return None;
                 }
-                let size = node.size?;
+                let size = geometry
+                    .retained_node(*node_id)
+                    .filter(|published| {
+                        snapshot.node_lifetime_key(*node_id) == Some(published.lifetime())
+                    })
+                    .and_then(|published| published.canonical_size())
+                    .or(node.size)?;
                 node.bounds_for_size(size)
             })
             .reduce(union_canvas_rects);
@@ -629,14 +637,17 @@ impl OpenGpuiSceneHost {
                 if node.hidden {
                     return None;
                 }
-                let measured = geometry.node(*node_id).filter(|published| {
+                let measured = geometry.retained_node(*node_id).filter(|published| {
                     published.is_fresh()
                         && published.bounds().is_positive_finite()
                         && graph.node_lifetime_key(*node_id) == Some(published.lifetime())
                 });
                 if let Some(measured) = measured {
                     saw_fresh_measurement = true;
-                    return Some(measured.bounds());
+                    return measured
+                        .canonical_size()
+                        .and_then(|size| node.bounds_for_size(size))
+                        .or_else(|| Some(measured.bounds()));
                 }
                 let size = node.size?;
                 node.bounds_for_size(size)
@@ -909,7 +920,7 @@ impl Render for OpenGpuiSceneHost {
             .set_focus_handle(focus_handle.clone());
         self.interaction_owner
             .schedule_pending_native_drain(window, cx);
-        if self.observe_content_size_mutation(cx) {
+        if self.stage_content_size_layouts(cx) {
             window.request_animation_frame();
         }
         let superseded = self.abort_frame_transaction(
@@ -959,8 +970,6 @@ impl Render for OpenGpuiSceneHost {
             window,
             cx,
         );
-        self.process_one_ready_content_size_prefix(cx);
-        self.schedule_content_size_prefix(cx);
         let command_batch = match self.commands.collect_next_batch(&collector) {
             Ok(batch) => batch,
             Err(error) => {

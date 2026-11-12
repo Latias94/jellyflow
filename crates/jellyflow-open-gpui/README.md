@@ -264,10 +264,17 @@ registry.register(
 ```
 
 The component wraps one naturally sized native root with `binding.measure_content(content)`. Two
-stable 1:1 samples are required before the host queues a version-checked geometry command. One
-command may be pending, newer targets coalesce, and bounded cycle detection freezes a non-convergent
-epoch. Call `binding.invalidate_layout(cx)` when product state changes intrinsic layout; environment
-changes start a separate convergence epoch. No graph mutation occurs during render or prepaint.
+stable 1:1 samples are required before the host stages a later View-local layout. One target may
+be pending, newer targets coalesce, and bounded cycle detection freezes a non-convergent epoch.
+Only complete accepted node/real-port feedback publishes its canonical size. Missing geometry
+receives bounded recovery, then releases its retention protection and stops forced frames.
+Call `binding.invalidate_layout(cx)` when product state changes intrinsic layout; environment
+changes start a separate convergence epoch.
+
+Observe the result with `view.geometry_snapshot()?.retained_node(node_id)` and
+`canonical_size()`. Displayed bounds can differ under semantic zoom and pinned detail.
+Automatic measurements do not modify `Node.size`, revision, history or saved graph bytes, for
+standalone and external documents alike. Explicit authored resize remains a separate command.
 
 ## Lifecycle and fallback
 

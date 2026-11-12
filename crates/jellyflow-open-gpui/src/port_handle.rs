@@ -32,6 +32,7 @@ use crate::interaction::{
     OpenGpuiPortListener, port_drag_owner,
 };
 use crate::presentation::OpenGpuiPortInteractionState;
+use crate::semantic_zoom::node_view_bounds;
 use crate::theme::OPEN_GPUI_DEFAULT_PORT_HIT_DIAMETER;
 
 pub(crate) type OpenGpuiHostPortListener =
@@ -888,6 +889,7 @@ impl OpenGpuiMeasurementSink {
         pending: &Rc<OpenGpuiPendingMeasurements>,
         source: OpenGpuiGraphPresentationSource,
         content_epoch: u64,
+        canonical_size: CanvasSize,
     ) -> Result<(), OpenGpuiMeasurementError> {
         if !self.mount.is_live() {
             return Err(OpenGpuiMeasurementError::Inactive {
@@ -901,7 +903,7 @@ impl OpenGpuiMeasurementSink {
                     node: Some(self.instance.node()),
                 })?;
         self.next_port_wrapper.set(0);
-        pending.activate(&self.instance, source, content_epoch)?;
+        pending.activate(&self.instance, source, content_epoch, canonical_size)?;
         *current = Some(Rc::downgrade(pending));
         Ok(())
     }
@@ -1048,6 +1050,7 @@ struct PendingNodeMeasurement {
     expected_ports: BTreeMap<PortId, PortInstanceKey>,
     source: Option<OpenGpuiGraphPresentationSource>,
     content_epoch: u64,
+    canonical_size: Option<CanvasSize>,
     root: Option<ViewRect>,
     ports: BTreeMap<PortId, RecordedPortMeasurement>,
     duplicate_ports: BTreeSet<PortId>,
@@ -1114,6 +1117,7 @@ impl OpenGpuiPendingMeasurements {
                             .collect(),
                         source: None,
                         content_epoch: 0,
+                        canonical_size: None,
                         root: None,
                         ports: BTreeMap::new(),
                         duplicate_ports: BTreeSet::new(),
@@ -1229,7 +1233,13 @@ impl OpenGpuiPendingMeasurements {
         instance: &NodeInstanceKey,
         source: OpenGpuiGraphPresentationSource,
         content_epoch: u64,
+        canonical_size: CanvasSize,
     ) -> Result<(), OpenGpuiMeasurementError> {
+        if !canonical_size.is_positive_finite() {
+            return Err(OpenGpuiMeasurementError::InvalidContentBounds {
+                node: instance.node(),
+            });
+        }
         let mut nodes =
             self.nodes
                 .try_borrow_mut()
@@ -1243,6 +1253,7 @@ impl OpenGpuiPendingMeasurements {
             })?;
         node.source = Some(source);
         node.content_epoch = content_epoch;
+        node.canonical_size = Some(canonical_size);
         Ok(())
     }
 
@@ -1291,6 +1302,47 @@ impl OpenGpuiPendingMeasurements {
 
     pub(crate) fn environment_epoch(&self) -> u64 {
         self.environment_epoch
+    }
+
+    /// Active generation and selected positive finite canonical layout input.
+    ///
+    /// Scene, root and ports may be missing or invalid. This identifies the chosen native
+    /// input without asserting that a complete report exists or that the View accepted it.
+    pub(crate) fn materialized_layout_basis(
+        &self,
+        instance: &NodeInstanceKey,
+    ) -> Option<(u64, CanvasSize)> {
+        let nodes = self.nodes.try_borrow().ok()?;
+        let node = nodes.get(instance)?;
+        node.source?;
+        let canonical_size = node
+            .canonical_size
+            .filter(|size| size.is_positive_finite())?;
+        Some((node.frame_node.layout_generation(), canonical_size))
+    }
+
+    /// Selected generation and canonical size for this frame's complete measured node.
+    ///
+    /// This identifies the native layout input. Acceptance still requires the original
+    /// View's fresh publication with the same instance, generation and canonical size.
+    pub(crate) fn canonical_layout_basis(
+        &self,
+        instance: &NodeInstanceKey,
+    ) -> Option<(u64, CanvasSize)> {
+        self.scene_origin
+            .get()
+            .filter(|origin| origin.is_finite())?;
+        let nodes = self.nodes.try_borrow().ok()?;
+        let node = nodes.get(instance)?;
+        if node.source.is_none()
+            || !node.root.is_some_and(ViewRect::is_positive_finite)
+            || node.has_foreign_port
+            || !node.duplicate_ports.is_empty()
+            || node.ports.len() != node.expected_ports.len()
+        {
+            return None;
+        }
+        Some((node.frame_node.layout_generation(), node.canonical_size?))
     }
 
     pub(crate) fn content_sizes(&self) -> Vec<(NodeInstanceKey, u64, CanvasSize)> {
@@ -1373,8 +1425,8 @@ impl OpenGpuiPendingMeasurements {
                 })
                 .unwrap_or_default();
             let measured_root = remove_presentation_offset(measured_root, presentation_offset);
-            let Some(authoritative_origin) =
-                authoritative_node_origin(&node.frame_node, self.transform)
+            let Some(authoritative_bounds) =
+                node_view_bounds(&node.frame_node, measured_root.size, self.transform)
             else {
                 errors.push(OpenGpuiMeasurementError::InvalidContentBounds {
                     node: instance.node(),
@@ -1382,11 +1434,20 @@ impl OpenGpuiPendingMeasurements {
                 continue;
             };
             let root_alignment = ViewDelta::new(
-                authoritative_origin.x - measured_root.origin.x,
-                authoritative_origin.y - measured_root.origin.y,
+                authoritative_bounds.origin.x - measured_root.origin.x,
+                authoritative_bounds.origin.y - measured_root.origin.y,
             );
             let root = translate_view_rect(measured_root, root_alignment);
-            let mut layout = node.frame_node.begin_layout(root);
+            let Some(canonical_size) = node.canonical_size else {
+                errors.push(OpenGpuiMeasurementError::InvalidContentBounds {
+                    node: instance.node(),
+                });
+                continue;
+            };
+            let mut layout = node
+                .frame_node
+                .begin_layout(root)
+                .with_canonical_size(canonical_size);
             let mut invalid = None;
             for port in node.frame_node.ports() {
                 let Some(measurement) = node.ports.get(&port.id()).map(|port| &port.measurement)
@@ -1475,25 +1536,6 @@ fn remove_presentation_offset(rect: ViewRect, offset: ViewDelta) -> ViewRect {
 
 fn remove_point_presentation_offset(point: ViewPoint, offset: ViewDelta) -> ViewPoint {
     ViewPoint::new(point.x - offset.x, point.y - offset.y)
-}
-
-fn authoritative_node_origin(
-    frame_node: &FrameNode,
-    transform: ViewportTransform,
-) -> Option<ViewPoint> {
-    let frame_bounds = frame_node.bounds();
-    let canvas_bounds = frame_node
-        .node()
-        .and_then(|node| {
-            let size = node
-                .size
-                .filter(|size| size.is_positive_finite())
-                .unwrap_or(frame_bounds.size);
-            node.bounds_for_size(size)
-        })
-        .unwrap_or(frame_bounds);
-    let origin = transform.screen_point_for_canvas(canvas_bounds.origin)?;
-    Some(origin)
 }
 
 fn align_measured_rect(
@@ -1647,7 +1689,7 @@ fn relative_point(point: ViewPoint, origin: ViewPoint) -> ViewPoint {
 #[cfg(test)]
 mod tests {
     use jellyflow_core::{
-        CanvasPoint, CanvasRect, CanvasSize, GraphBuilder, GraphId, NodeKindKey, Port,
+        CanvasPoint, CanvasRect, CanvasSize, GraphBuilder, GraphId, NodeKindKey, NodeOrigin, Port,
         PortCapacity, PortKey, PortKind,
     };
     use jellyflow_runtime::{
@@ -1780,6 +1822,253 @@ mod tests {
     }
 
     #[test]
+    fn native_complete_layout_keeps_canonical_size_and_real_ports_across_zoom() {
+        use crate::scale_policy::OpenGpuiNodeScalePolicy;
+        use crate::semantic_zoom::{OpenGpuiNodePresentation, OpenGpuiSemanticZoomState};
+
+        let node_id = NodeId::from_u128(0xc01);
+        let port_id = PortId::from_u128(0xc02);
+        let authored_size = CanvasSize {
+            width: 180.0,
+            height: 100.0,
+        };
+        let canonical_size = CanvasSize {
+            width: 300.0,
+            height: 240.0,
+        };
+        let mut graph = GraphBuilder::new(GraphId::from_u128(0xc03));
+        graph.insert_node(
+            node_id,
+            jellyflow_core::Node {
+                kind: NodeKindKey::new("test.canonical-native-layout"),
+                kind_version: 1,
+                pos: CanvasPoint { x: 260.0, y: 220.0 },
+                origin: Some(NodeOrigin { x: 0.5, y: 1.0 }),
+                selectable: None,
+                draggable: None,
+                connectable: None,
+                deletable: None,
+                parent: None,
+                extent: None,
+                expand_parent: None,
+                size: Some(authored_size),
+                hidden: false,
+                collapsed: false,
+                ports: vec![port_id],
+                data: serde_json::Value::Null,
+            },
+        );
+        graph.insert_port(port_id, test_port(node_id, "output", PortDirection::Out));
+        let runtime = GraphRuntime::builder(Default::default())
+            .build(graph.build().expect("canonical native graph"))
+            .expect("canonical native runtime");
+        let view = runtime
+            .attach_view(ViewSessionOptions::default())
+            .expect("canonical native view");
+        let source_version = runtime.snapshot().unwrap().version();
+        let request = || {
+            FrameRequest::new(
+                CanvasRect {
+                    origin: CanvasPoint {
+                        x: -1_000.0,
+                        y: -1_000.0,
+                    },
+                    size: CanvasSize {
+                        width: 4_000.0,
+                        height: 4_000.0,
+                    },
+                },
+                RendererStamp::new("test.canonical-native-layout", 1),
+            )
+        };
+
+        let mut has_published = false;
+        for (zoom, source, presentation) in [
+            (
+                2.0,
+                OpenGpuiGraphPresentationSource::Detail,
+                OpenGpuiNodePresentation::Detail,
+            ),
+            (
+                0.5,
+                OpenGpuiGraphPresentationSource::Overview,
+                OpenGpuiNodePresentation::Overview,
+            ),
+            (
+                2.0,
+                OpenGpuiGraphPresentationSource::Detail,
+                OpenGpuiNodePresentation::Detail,
+            ),
+        ] {
+            view.set_viewport(
+                ViewportTransform::new(CanvasPoint { x: 7.0, y: -3.0 }, zoom).unwrap(),
+            )
+            .unwrap();
+            let frame = view.frame(request()).expect("canonical frame");
+            let frame_node = &frame.nodes()[0];
+            let instance = frame_node.instance().clone();
+            let port_instance = frame_node.ports()[0].instance();
+            let mut state =
+                OpenGpuiSemanticZoomState::from_frame(frame_node, frame.document_epoch());
+            if has_published {
+                assert_eq!(frame_node.canonical_size(), Some(canonical_size));
+                assert_eq!(state.canonical_size(), canonical_size);
+            }
+            state.apply_content_size(frame_node, canonical_size);
+            let graph_size =
+                state.view_size(zoom, presentation, OpenGpuiNodeScalePolicy::default());
+            let expected = state
+                .view_bounds(graph_size, frame.transform(), CanvasPoint::default())
+                .unwrap();
+            let offset = CanvasPoint { x: 12.0, y: -5.0 };
+            let measurements = OpenGpuiPendingMeasurements::new(
+                frame.nodes(),
+                frame.transform(),
+                BTreeMap::from([(node_id, offset)]),
+                0,
+            );
+            assert_eq!(measurements.materialized_layout_basis(&instance), None);
+            measurements
+                .activate(&instance, source, 0, canonical_size)
+                .unwrap();
+            assert_eq!(
+                measurements.materialized_layout_basis(&instance),
+                Some((frame_node.layout_generation(), canonical_size))
+            );
+            measurements.record_scene(pixel_bounds(100.0, 200.0, 1_600.0, 1_200.0));
+            assert_eq!(
+                measurements.materialized_layout_basis(&instance),
+                Some((frame_node.layout_generation(), canonical_size))
+            );
+            let raw_origin = ViewPoint::new(
+                100.0 + expected.origin.x + offset.x * zoom + 4.0,
+                200.0 + expected.origin.y + offset.y * zoom - 6.0,
+            );
+            measurements
+                .record_root(
+                    &instance,
+                    source,
+                    pixel_bounds(
+                        raw_origin.x,
+                        raw_origin.y,
+                        graph_size.width,
+                        graph_size.height,
+                    ),
+                )
+                .unwrap();
+            let (incomplete, errors) = measurements.seal_layouts().into_parts();
+            assert!(incomplete.is_empty());
+            assert_eq!(measurements.canonical_layout_basis(&instance), None);
+            assert_eq!(
+                measurements.materialized_layout_basis(&instance),
+                Some((frame_node.layout_generation(), canonical_size))
+            );
+            assert_eq!(
+                errors,
+                vec![OpenGpuiMeasurementError::MissingPortMeasurements {
+                    node: node_id,
+                    ports: vec![port_id],
+                }]
+            );
+            let port_point = ViewPoint::new(
+                raw_origin.x + graph_size.width,
+                raw_origin.y + graph_size.height * 0.75,
+            );
+            let visual = ViewRect::new(
+                ViewPoint::new(port_point.x - 4.0, port_point.y - 4.0),
+                ViewSize::new(8.0, 8.0),
+            );
+            measurements
+                .record_port(
+                    &instance,
+                    source,
+                    OpenGpuiPortWrapperId(0),
+                    RawPortMeasurement {
+                        port_instance,
+                        visual_bounds: visual,
+                        hit_bounds: visual,
+                        interaction_bounds: None,
+                        route_anchor: port_point,
+                        outward: HandlePosition::Right,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                measurements.canonical_layout_basis(&instance),
+                Some((frame_node.layout_generation(), canonical_size))
+            );
+            let before = view.geometry_snapshot().unwrap();
+            assert_eq!(
+                before
+                    .retained_node(node_id)
+                    .and_then(|node| node.canonical_size()),
+                has_published.then_some(canonical_size)
+            );
+            let other_source = match source {
+                OpenGpuiGraphPresentationSource::Detail => {
+                    OpenGpuiGraphPresentationSource::Overview
+                }
+                OpenGpuiGraphPresentationSource::Overview => {
+                    OpenGpuiGraphPresentationSource::Detail
+                }
+            };
+            measurements
+                .record_root(
+                    &instance,
+                    other_source,
+                    pixel_bounds(-90.0, -80.0, 900.0, 800.0),
+                )
+                .unwrap();
+            measurements
+                .record_port(
+                    &instance,
+                    other_source,
+                    OpenGpuiPortWrapperId(99),
+                    raw_port_measurement(port_instance, -20.0),
+                )
+                .unwrap();
+            let (mut layouts, errors) = measurements.seal_layouts().into_parts();
+            assert!(errors.is_empty());
+            assert_eq!(layouts.len(), 1);
+            let layout = layouts.pop().unwrap();
+            assert_eq!(layout.canonical_size(), Some(canonical_size));
+            assert!((layout.bounds().origin.x - expected.origin.x).abs() < 0.000_1);
+            assert!((layout.bounds().origin.y - expected.origin.y).abs() < 0.000_1);
+            let collector = frame.collector();
+            collector.layout(layout).unwrap();
+            view.submit_feedback(collector.finish().unwrap()).unwrap();
+            has_published = true;
+            let geometry = view.geometry_snapshot().unwrap();
+            let published = geometry.node(node_id).unwrap();
+            assert!(published.is_fresh());
+            assert_eq!(published.canonical_size(), Some(canonical_size));
+            assert!((published.bounds().size.width - graph_size.width / zoom).abs() < 0.000_1);
+            assert!((published.bounds().size.height - graph_size.height / zoom).abs() < 0.000_1);
+            let expected_port = frame
+                .transform()
+                .canvas_point_at_screen(ViewPoint::new(
+                    expected.origin.x + graph_size.width,
+                    expected.origin.y + graph_size.height * 0.75,
+                ))
+                .unwrap();
+            let port = geometry.port(port_id).unwrap();
+            assert!((port.route_anchor().x - expected_port.x).abs() < 0.000_1);
+            assert!((port.route_anchor().y - expected_port.y).abs() < 0.000_1);
+            assert_eq!(runtime.snapshot().unwrap().version(), source_version);
+            assert_eq!(
+                runtime
+                    .snapshot()
+                    .unwrap()
+                    .graph()
+                    .node(&node_id)
+                    .unwrap()
+                    .size,
+                Some(authored_size)
+            );
+        }
+    }
+
+    #[test]
     fn wrapper_identity_allows_repeat_prepaint_and_rejects_duplicate_semantics() {
         let node_id = NodeId::from_u128(0x21);
         let port_id = PortId::from_u128(0x22);
@@ -1841,7 +2130,15 @@ mod tests {
             0,
         );
         measurements
-            .activate(&instance, OpenGpuiGraphPresentationSource::Detail, 0)
+            .activate(
+                &instance,
+                OpenGpuiGraphPresentationSource::Detail,
+                0,
+                CanvasSize {
+                    width: 180.0,
+                    height: 100.0,
+                },
+            )
             .expect("activate repeated measurement");
         measurements.record_scene(pixel_bounds(0.0, 0.0, 400.0, 300.0));
         measurements
@@ -1895,7 +2192,15 @@ mod tests {
             0,
         );
         measurements
-            .activate(&instance, OpenGpuiGraphPresentationSource::Detail, 0)
+            .activate(
+                &instance,
+                OpenGpuiGraphPresentationSource::Detail,
+                0,
+                CanvasSize {
+                    width: 180.0,
+                    height: 100.0,
+                },
+            )
             .unwrap();
         measurements.record_scene(pixel_bounds(0.0, 0.0, 400.0, 300.0));
         measurements
@@ -1918,6 +2223,17 @@ mod tests {
                 )
                 .unwrap();
         }
+        assert_eq!(
+            measurements.materialized_layout_basis(&instance),
+            Some((
+                duplicate.nodes()[0].layout_generation(),
+                CanvasSize {
+                    width: 180.0,
+                    height: 100.0,
+                },
+            ))
+        );
+        assert_eq!(measurements.canonical_layout_basis(&instance), None);
         let (layouts, errors) = measurements.seal_layouts().into_parts();
         assert!(layouts.is_empty());
         assert_eq!(
@@ -1996,6 +2312,10 @@ mod tests {
                 &initial_node_instance,
                 OpenGpuiGraphPresentationSource::Detail,
                 0,
+                CanvasSize {
+                    width: 180.0,
+                    height: 100.0,
+                },
             )
             .unwrap();
         assert!(initial_pending.admits_port(
@@ -2036,6 +2356,10 @@ mod tests {
                 &replacement_node_instance,
                 OpenGpuiGraphPresentationSource::Detail,
                 0,
+                CanvasSize {
+                    width: 180.0,
+                    height: 100.0,
+                },
             )
             .unwrap();
         assert!(!replacement_pending.admits_port(
@@ -2048,6 +2372,14 @@ mod tests {
             replacement_port_instance,
             OpenGpuiGraphPresentationSource::Detail,
         ));
+        replacement_pending.record_scene(pixel_bounds(0.0, 0.0, 400.0, 300.0));
+        replacement_pending
+            .record_root(
+                &replacement_node_instance,
+                OpenGpuiGraphPresentationSource::Detail,
+                pixel_bounds(0.0, 0.0, 180.0, 100.0),
+            )
+            .unwrap();
         assert_eq!(
             replacement_pending.record_port(
                 &replacement_node_instance,
@@ -2059,6 +2391,20 @@ mod tests {
                 node: node_id,
                 port: port_id,
             }),
+        );
+        assert_eq!(
+            replacement_pending.materialized_layout_basis(&replacement_node_instance),
+            Some((
+                replacement_frame.nodes()[0].layout_generation(),
+                CanvasSize {
+                    width: 180.0,
+                    height: 100.0,
+                },
+            ))
+        );
+        assert_eq!(
+            replacement_pending.canonical_layout_basis(&replacement_node_instance),
+            None
         );
 
         let clean_pending = OpenGpuiPendingMeasurements::new(
@@ -2072,6 +2418,10 @@ mod tests {
                 &replacement_node_instance,
                 OpenGpuiGraphPresentationSource::Detail,
                 0,
+                CanvasSize {
+                    width: 180.0,
+                    height: 100.0,
+                },
             )
             .unwrap();
         clean_pending

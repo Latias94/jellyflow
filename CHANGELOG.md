@@ -8,6 +8,13 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 
 ### Breaking Changes
 
+- Automatic Open-GPUI `ContentHeight` and `Content` measurements no longer write `Node.size`
+  or advance graph history/revision. Observe each View's accepted `canonical_size()` instead.
+  Explicit authored resize remains undoable and persistent; stored graph sizes are preserved.
+- Rename layout Context `measured_node_sizes` / `with_measured_node_sizes` to
+  `node_sizes` / `with_node_sizes`. Resolved canonical sizes precede authored sizes and raw
+  request hints. Context deserialization rejects the obsolete field; graph and View-seed
+  formats are unchanged.
 - Exhaustive matches on `InteractionSubmissionSettlementEvidence` must handle `External`.
   Choose `bind_external_submission` for an external document; standalone `bind_submission`
   explicitly refuses the wrong writer while returning the original submission.
@@ -23,6 +30,9 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 
 ### Added
 
+- Complete node layouts may retain an actual unscaled canonical size independently of displayed
+  bounds. Each View owns that metadata with its original geometry; incomplete/stale layouts
+  cannot publish it as current hit or routing authority.
 - Open-GPUI canvas hosts can deliver external-document requests through an application handler.
   The original journal retains ordering and exact completion while the domain owns mutation,
   allocation and history. Completion ports preserve mismatched evidence, classify delivered
@@ -41,6 +51,8 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 
 ### Changed
 
+- Match native sample option observations to the maintained Select's scoped Listbox identifiers.
+  The separately reproduced popup lifecycle and zoomed port-boundary failures remain open.
 - Separate private graph facts, indices and query implementation from command history and
   mutation hooks. Views now read either the standalone runtime or an external immutable source.
   Native external journal/managed-mutation transport and automatic content-height adaptation

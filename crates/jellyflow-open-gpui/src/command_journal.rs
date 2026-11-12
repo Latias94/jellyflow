@@ -43,8 +43,6 @@ pub(crate) enum OpenGpuiCommandEnqueueError {
     IdentityExhausted,
     #[error("native command prefix reservation is no longer active")]
     PrefixReservationInactive,
-    #[error("native command prefix reservation belongs to another host journal")]
-    ForeignPrefixReservation,
     #[error("native command journal is busy in another callback")]
     Busy,
 }
@@ -139,14 +137,6 @@ pub(crate) enum OpenGpuiCommandPrefixBarrierError {
     QueueFull { capacity: usize },
     #[error("native command prefix reservation is no longer active")]
     ReservationInactive,
-}
-
-impl OpenGpuiCommandPrefixBarrierError {
-    /// Returns whether no command was admitted and a later capture may succeed after journal
-    /// progress or callback completion.
-    pub(crate) const fn is_pre_admission_backpressure(&self) -> bool {
-        matches!(self, Self::Busy | Self::QueueFull { .. })
-    }
 }
 
 type PrefixBarrierCompletionResult = Result<(), OpenGpuiCommandPrefixBarrierError>;
@@ -269,7 +259,7 @@ impl OpenGpuiCommandPrefixPermit {
             .journal
             .upgrade()
             .ok_or(OpenGpuiCommandEnqueueError::HostUnavailable)?;
-        journal.enqueue_reserved(sequence, CommandPayload::Runtime(command), origin, false)?;
+        journal.enqueue_reserved(sequence, CommandPayload::Runtime(command), origin)?;
         self.sequence = None;
         Ok(())
     }
@@ -286,36 +276,9 @@ impl OpenGpuiCommandPrefixPermit {
             .journal
             .upgrade()
             .ok_or(OpenGpuiCommandEnqueueError::HostUnavailable)?;
-        journal.enqueue_reserved(sequence, CommandPayload::external(request), origin, false)?;
+        journal.enqueue_reserved(sequence, CommandPayload::external(request), origin)?;
         self.sequence = None;
         Ok(())
-    }
-
-    fn admit(
-        mut self,
-        command: GraphCommand,
-        notification: OpenGpuiCommandNotification,
-    ) -> Result<OpenGpuiAdmittedCommand, OpenGpuiCommandEnqueueError> {
-        let sequence = self
-            .sequence
-            .ok_or(OpenGpuiCommandEnqueueError::PrefixReservationInactive)?;
-        let journal = self
-            .journal
-            .upgrade()
-            .ok_or(OpenGpuiCommandEnqueueError::HostUnavailable)?;
-        let ticket = journal
-            .enqueue_reserved(
-                sequence,
-                CommandPayload::Runtime(command),
-                OpenGpuiCommandOrigin::Binding,
-                true,
-            )?
-            .ok_or(OpenGpuiCommandEnqueueError::IdentityExhausted)?;
-        self.sequence = None;
-        Ok(OpenGpuiAdmittedCommand {
-            ticket,
-            notification,
-        })
     }
 
     pub(crate) fn abandon(self) {
@@ -382,17 +345,6 @@ impl OpenGpuiCommandSink {
             ticket,
             notification: OpenGpuiCommandNotification { host: self.host },
         })
-    }
-
-    pub(crate) fn admit_reserved(
-        &self,
-        command: GraphCommand,
-        permit: OpenGpuiCommandPrefixPermit,
-    ) -> Result<OpenGpuiAdmittedCommand, OpenGpuiCommandEnqueueError> {
-        if !Weak::ptr_eq(&self.journal, &permit.journal) {
-            return Err(OpenGpuiCommandEnqueueError::ForeignPrefixReservation);
-        }
-        permit.admit(command, OpenGpuiCommandNotification { host: self.host })
     }
 }
 
@@ -694,8 +646,7 @@ impl OpenGpuiCommandJournal {
         command: GraphCommand,
         origin: OpenGpuiCommandOrigin,
     ) -> Result<OpenGpuiCommandTicket, OpenGpuiCommandEnqueueError> {
-        self.enqueue_entry(command, origin, true)?
-            .ok_or(OpenGpuiCommandEnqueueError::IdentityExhausted)
+        self.enqueue_entry(command, origin)
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -827,8 +778,7 @@ impl OpenGpuiCommandJournal {
         &self,
         command: GraphCommand,
         origin: OpenGpuiCommandOrigin,
-        with_ticket: bool,
-    ) -> Result<Option<OpenGpuiCommandTicket>, OpenGpuiCommandEnqueueError> {
+    ) -> Result<OpenGpuiCommandTicket, OpenGpuiCommandEnqueueError> {
         self.drain_deferred_abandonments();
         let mut state = self
             .state
@@ -861,33 +811,20 @@ impl OpenGpuiCommandJournal {
         let next_entry_sequence = sequence
             .checked_add(1)
             .ok_or(OpenGpuiCommandEnqueueError::IdentityExhausted)?;
-        let (id, next_ticket_id, completion) = if with_ticket {
-            let id = state.next_ticket_id;
-            let next_ticket_id = state
-                .next_ticket_id
-                .checked_add(1)
-                .ok_or(OpenGpuiCommandEnqueueError::IdentityExhausted)?;
-            (
-                Some(id),
-                Some(next_ticket_id),
-                Some(Rc::new(CommandCompletion::new())),
-            )
-        } else {
-            (None, None, None)
-        };
+        let id = state.next_ticket_id;
+        let next_ticket_id = id
+            .checked_add(1)
+            .ok_or(OpenGpuiCommandEnqueueError::IdentityExhausted)?;
+        let completion = Rc::new(CommandCompletion::new());
         state.next_entry_sequence = next_entry_sequence;
-        if let Some(next_ticket_id) = next_ticket_id {
-            state.next_ticket_id = next_ticket_id;
-        }
+        state.next_ticket_id = next_ticket_id;
         state.queue.push_back(JournalEntry {
             sequence,
             command: CommandPayload::Runtime(command),
             origin,
-            completion: completion.clone(),
+            completion: Some(Rc::clone(&completion)),
         });
-        Ok(id
-            .zip(completion)
-            .map(|(id, completion)| OpenGpuiCommandTicket { id, completion }))
+        Ok(OpenGpuiCommandTicket { id, completion })
     }
 
     fn enqueue_reserved(
@@ -895,8 +832,7 @@ impl OpenGpuiCommandJournal {
         sequence: u64,
         command: CommandPayload,
         origin: OpenGpuiCommandOrigin,
-        with_ticket: bool,
-    ) -> Result<Option<OpenGpuiCommandTicket>, OpenGpuiCommandEnqueueError> {
+    ) -> Result<(), OpenGpuiCommandEnqueueError> {
         self.drain_deferred_abandonments();
         let mut state = self
             .state
@@ -910,25 +846,8 @@ impl OpenGpuiCommandJournal {
             }
             JournalStatus::Dropped => return Err(OpenGpuiCommandEnqueueError::HostUnavailable),
         }
-        let (id, next_ticket_id, completion) = if with_ticket {
-            let id = state.next_ticket_id;
-            let next_ticket_id = state
-                .next_ticket_id
-                .checked_add(1)
-                .ok_or(OpenGpuiCommandEnqueueError::IdentityExhausted)?;
-            (
-                Some(id),
-                Some(next_ticket_id),
-                Some(Rc::new(CommandCompletion::new())),
-            )
-        } else {
-            (None, None, None)
-        };
         if !state.prefix_reservations.remove(&sequence) {
             return Err(OpenGpuiCommandEnqueueError::PrefixReservationInactive);
-        }
-        if let Some(next_ticket_id) = next_ticket_id {
-            state.next_ticket_id = next_ticket_id;
         }
         let insertion_index = state
             .queue
@@ -941,12 +860,10 @@ impl OpenGpuiCommandJournal {
                 sequence,
                 command,
                 origin,
-                completion: completion.clone(),
+                completion: None,
             },
         );
-        Ok(id
-            .zip(completion)
-            .map(|(id, completion)| OpenGpuiCommandTicket { id, completion }))
+        Ok(())
     }
 
     fn abandon_prefix_reservation(&self, sequence: u64) {
@@ -2623,22 +2540,77 @@ mod tests {
     }
 
     #[test]
-    fn reserved_admission_rejects_a_foreign_host_journal() {
-        let (_runtime, view) = runtime_and_view();
+    fn prefix_permits_remain_bound_to_their_original_host_journals() {
+        let (runtime, view) = runtime_and_view();
         let permit_journal = OpenGpuiCommandJournal::new();
-        let sink_journal = OpenGpuiCommandJournal::new();
-        let sink = OpenGpuiCommandSink::new(Rc::downgrade(&sink_journal), EntityId::from(1));
+        let other_journal = OpenGpuiCommandJournal::new();
         let mut barrier = permit_journal
             .capture_prefix_barrier()
             .expect("capture empty prefix");
+        let mut other_barrier = other_journal
+            .capture_prefix_barrier()
+            .expect("capture another host's empty prefix");
         let permit = ready_prefix_permit(&mut barrier);
+        let other_permit = ready_prefix_permit(&mut other_barrier);
+        assert_eq!(permit.sequence, other_permit.sequence);
 
-        assert!(matches!(
-            sink.admit_reserved(command(&view, 1), permit),
-            Err(OpenGpuiCommandEnqueueError::ForeignPrefixReservation)
-        ));
+        permit
+            .enqueue_detached(command(&view, 1), OpenGpuiCommandOrigin::Binding)
+            .expect("the first permit enqueues into its own journal");
+        assert!(other_journal.has_pending());
+        assert!(
+            other_journal
+                .collect_next_batch(&collector(&view))
+                .expect("the other journal still holds only its reservation")
+                .is_none()
+        );
+        resolve_completed(submit_next_batch(&permit_journal, &view));
         assert!(!permit_journal.has_pending());
-        assert!(!sink_journal.has_pending());
+        assert!(other_journal.has_pending());
+        assert_eq!(runtime.snapshot().unwrap().revision(), 1);
+
+        other_permit
+            .enqueue_detached(command(&view, 2), OpenGpuiCommandOrigin::Binding)
+            .expect("the other permit still owns its original reservation");
+        resolve_completed(submit_next_batch(&other_journal, &view));
+        assert!(!other_journal.has_pending());
+        assert!(!permit_journal.has_pending());
+        let snapshot = runtime
+            .snapshot()
+            .expect("both original journal commands settle");
+        assert_eq!(snapshot.revision(), 2);
+        assert_eq!(
+            snapshot.graph().node(&node_id()).unwrap().data,
+            serde_json::json!({ "value": 2 })
+        );
+    }
+
+    #[test]
+    fn detached_prefix_enqueue_does_not_allocate_an_unused_ticket_identity() {
+        let (_runtime, view) = runtime_and_view();
+        let journal = OpenGpuiCommandJournal::new();
+        journal.state.borrow_mut().next_ticket_id = u64::MAX;
+        let mut barrier = journal
+            .capture_prefix_barrier()
+            .expect("capture empty prefix");
+        let permit = ready_prefix_permit(&mut barrier);
+        assert!(matches!(
+            journal.enqueue(command(&view, 1), OpenGpuiCommandOrigin::Binding),
+            Err(OpenGpuiCommandEnqueueError::IdentityExhausted)
+        ));
+        let expected = command(&view, 2);
+        let expected_identity = expected.identity().clone();
+        permit
+            .enqueue_detached(expected, OpenGpuiCommandOrigin::Binding)
+            .expect("detached admission needs no command ticket");
+        let mut completed = submit_next_batch(&journal, &view);
+        assert_eq!(completed.len(), 1);
+        let completion = detached_result(completed.pop().expect("detached completion"))
+            .expect("detached command transport");
+        assert_eq!(completion.identity(), &expected_identity);
+        assert!(completion.applied_revision().is_some());
+        assert!(!journal.has_pending());
+        assert_eq!(journal.state.borrow().next_ticket_id, u64::MAX);
     }
 
     #[test]
@@ -2771,18 +2743,19 @@ mod tests {
         let permit = ready_prefix_permit(&mut barrier);
         assert!(matches!(poll_ticket(&mut suffix_ticket), Poll::Pending));
 
-        let sink = OpenGpuiCommandSink::new(Rc::downgrade(&journal), EntityId::from(1));
-        let (mut priority_ticket, _) = sink
-            .admit_reserved(command(&view, 3), permit)
-            .expect("priority command admission")
-            .into_parts();
-        resolve_completed(submit_next_batch(&journal, &view));
-        assert!(
-            ready_ticket(&mut priority_ticket)
-                .expect("priority transport")
-                .applied_revision()
-                .is_some()
-        );
+        let priority = command(&view, 3);
+        let priority_identity = priority.identity().clone();
+        permit
+            .enqueue_detached(priority, OpenGpuiCommandOrigin::Binding)
+            .expect("priority command admission");
+        let completed = submit_next_batch(&journal, &view);
+        assert_eq!(completed.len(), 2);
+        let mut completed = completed.into_iter();
+        let priority_completion = detached_result(completed.next().expect("priority completion"))
+            .expect("priority transport");
+        assert_eq!(priority_completion.identity(), &priority_identity);
+        assert!(priority_completion.applied_revision().is_some());
+        resolve_completed(completed.collect());
         assert_eq!(
             ready_ticket(&mut suffix_ticket)
                 .expect("suffix transport")
@@ -3156,14 +3129,16 @@ mod tests {
         let permit = ready_prefix_permit(&mut barrier);
         assert_eq!(runtime.snapshot().expect("fresh snapshot").revision(), 1);
 
-        let sink = OpenGpuiCommandSink::new(Rc::downgrade(&journal), EntityId::from(1));
-        let (mut stale_ticket, _) = sink
-            .admit_reserved(command_at(stale_version, 2), permit)
-            .expect("stale follow-up command admission")
-            .into_parts();
-        resolve_completed(submit_next_batch(&journal, &view));
-
-        let completion = ready_ticket(&mut stale_ticket).expect("stale command transport");
+        let stale = command_at(stale_version, 2);
+        let stale_identity = stale.identity().clone();
+        permit
+            .enqueue_detached(stale, OpenGpuiCommandOrigin::Binding)
+            .expect("stale follow-up command admission");
+        let mut completed = submit_next_batch(&journal, &view);
+        assert_eq!(completed.len(), 1);
+        let completion = detached_result(completed.pop().expect("stale completion"))
+            .expect("stale command transport");
+        assert_eq!(completion.identity(), &stale_identity);
         assert_eq!(completion.kind(), CommandExecutionKind::Conflict);
         assert!(!journal.has_pending());
         let snapshot = runtime.snapshot().expect("snapshot after conflict");
@@ -3189,27 +3164,25 @@ mod tests {
             .enqueue(command(&view, 1), OpenGpuiCommandOrigin::Binding)
             .expect("suffix command");
         let permit = ready_prefix_permit(&mut barrier);
-        let sink = OpenGpuiCommandSink::new(Rc::downgrade(&journal), EntityId::from(1));
-        let (mut rejected_ticket, _) = sink
-            .admit_reserved(
-                GraphCommand::set_node_data(
-                    graph_version(&view),
-                    NodeId::from_u128(0xdead),
-                    serde_json::json!({ "value": "missing" }),
-                ),
-                permit,
-            )
-            .expect("reserved rejected command admission")
-            .into_parts();
-
-        resolve_completed(submit_next_batch(&journal, &view));
-
-        assert_eq!(
-            ready_ticket(&mut rejected_ticket)
-                .expect("rejected command transport")
-                .kind(),
-            CommandExecutionKind::Rejected
+        let rejected = GraphCommand::set_node_data(
+            graph_version(&view),
+            NodeId::from_u128(0xdead),
+            serde_json::json!({ "value": "missing" }),
         );
+        let rejected_identity = rejected.identity().clone();
+        permit
+            .enqueue_detached(rejected, OpenGpuiCommandOrigin::Binding)
+            .expect("reserved rejected command admission");
+
+        let completed = submit_next_batch(&journal, &view);
+        assert_eq!(completed.len(), 2);
+        let mut completed = completed.into_iter();
+        let rejection = detached_result(completed.next().expect("priority rejection"))
+            .expect("rejected command transport");
+
+        assert_eq!(rejection.identity(), &rejected_identity);
+        assert_eq!(rejection.kind(), CommandExecutionKind::Rejected);
+        resolve_completed(completed.collect());
         assert!(
             ready_ticket(&mut suffix_ticket)
                 .expect("suffix transport")
@@ -3383,6 +3356,13 @@ mod tests {
             ))
         ));
         drop(batch);
+    }
+
+    fn detached_result(completed: OpenGpuiCompletedCommand) -> OpenGpuiCommandTicketResult {
+        match completed.into_detached_result() {
+            Ok(result) => result,
+            Err(_) => panic!("detached command must not own a command-ticket completion"),
+        }
     }
 
     fn resolve_completed(completed: Vec<OpenGpuiCompletedCommand>) {

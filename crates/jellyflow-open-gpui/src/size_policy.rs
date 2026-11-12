@@ -2,9 +2,9 @@ use jellyflow_core::CanvasSize;
 
 /// Default material-difference tolerance in canvas units.
 pub const OPEN_GPUI_DEFAULT_SIZE_EPSILON: f32 = 0.5;
-/// Default number of consecutive equivalent 1:1 samples required before a command.
+/// Default number of consecutive equivalent 1:1 samples required before a layout target.
 pub const OPEN_GPUI_DEFAULT_STABLE_SIZE_SAMPLES: u16 = 2;
-/// Default maximum number of size commands emitted during one content/environment epoch.
+/// Default maximum number of layout targets emitted during one content/environment epoch.
 pub const OPEN_GPUI_DEFAULT_SIZE_ATTEMPT_BOUND: u16 = 8;
 /// Default minimum content-driven node size.
 pub const OPEN_GPUI_DEFAULT_MIN_CONTENT_SIZE: CanvasSize = CanvasSize {
@@ -65,7 +65,7 @@ impl OpenGpuiNodeSizeConvergence {
         self.stable_samples
     }
 
-    /// Returns the maximum number of commands permitted during one epoch.
+    /// Returns the maximum number of layout targets permitted during one epoch.
     #[must_use]
     pub const fn attempt_bound(self) -> u16 {
         self.attempt_bound
@@ -291,8 +291,8 @@ pub enum OpenGpuiNodeSizeConfigError {
 
 /// Independent content and environment identity for one size-convergence session.
 ///
-/// Neither field should be derived from graph or binding revision: a size command itself advances
-/// those revisions and would otherwise reset convergence indefinitely.
+/// The identity remains independent of layout generations: accepting a size target must not
+/// restart the convergence attempt bound.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct OpenGpuiNodeSizeEpoch {
     content: u64,
@@ -309,11 +309,11 @@ impl OpenGpuiNodeSizeEpoch {
     }
 }
 
-/// Adapter-local identity for one pending size command.
+/// Adapter-local identity for one pending size target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct OpenGpuiNodeSizeTicket(u64);
 
-/// One command intent emitted by the pure convergence reducer.
+/// One layout target emitted by the pure convergence reducer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct OpenGpuiNodeSizeCommand {
     ticket: OpenGpuiNodeSizeTicket,
@@ -397,6 +397,7 @@ impl OpenGpuiNodeSizeUpdate {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub const fn is_idle(self) -> bool {
         self.command.is_none() && self.diagnostic.is_none()
     }
@@ -429,7 +430,23 @@ pub(crate) struct OpenGpuiNodeSizeState {
 }
 
 impl OpenGpuiNodeSizeState {
-    /// Starts convergence from one authoritative graph size.
+    pub(crate) fn needs_sample(&self, policy: OpenGpuiNodeSizePolicy) -> bool {
+        let Some(convergence) = policy.convergence() else {
+            return false;
+        };
+        self.frozen.is_none()
+            && self.pending.is_none()
+            && self.stable_sample_count < convergence.stable_samples()
+            && self.stable_candidate.is_some_and(|candidate| {
+                !sizes_are_equivalent(
+                    candidate,
+                    self.last_applied_size,
+                    convergence.epsilon_in_canvas(),
+                )
+            })
+    }
+
+    /// Starts convergence from one resolved canonical size.
     ///
     /// # Errors
     ///
@@ -459,8 +476,8 @@ impl OpenGpuiNodeSizeState {
 
     /// Begins a new content/environment epoch while preserving any in-flight ticket.
     ///
-    /// Preserving the pending ticket prevents two graph size commands from becoming in flight at
-    /// once. New stable measurements may coalesce behind it and dispatch only after settlement.
+    /// Preserving the pending ticket prevents two layout targets from becoming in flight at
+    /// once. New stable measurements may coalesce behind it and stage only after settlement.
     ///
     /// # Errors
     ///
@@ -486,11 +503,10 @@ impl OpenGpuiNodeSizeState {
         Ok(())
     }
 
-    /// Returns whether a reconciled graph size is the latest size accepted by this reducer.
+    /// Returns whether a reconciled size is the latest accepted or pending layout target.
     ///
-    /// Hosts use this to distinguish their own revisioned size command from an external
-    /// authoritative resize. The latter starts a new content epoch; the former must preserve the
-    /// current convergence attempt history.
+    /// Hosts use this to preserve the current convergence attempt history while the selected
+    /// layout input adopts a pending target. Authored resize starts a new content epoch.
     #[must_use]
     pub fn recognizes_authoritative_size(
         &self,
@@ -506,7 +522,7 @@ impl OpenGpuiNodeSizeState {
     /// Observes one content measurement taken at native 1:1 scale.
     ///
     /// Material targets require the configured number of consecutive epsilon-equivalent samples.
-    /// While a command is pending, only the latest stable target is retained.
+    /// While a layout is pending, only the latest stable target is retained.
     #[must_use]
     pub fn observe(
         &mut self,
@@ -573,7 +589,7 @@ impl OpenGpuiNodeSizeState {
         self.issue(desired_size, convergence)
     }
 
-    /// Completes one ticket after shared mutation settlement proves its target authoritative.
+    /// Completes one ticket after the original View accepts its complete layout.
     #[must_use]
     pub fn complete_satisfied(
         &mut self,
@@ -588,7 +604,7 @@ impl OpenGpuiNodeSizeState {
         self.issue_latest(policy)
     }
 
-    /// Completes one ticket after shared mutation settlement proves a definitive failure.
+    /// Completes one ticket after layout staging definitively fails.
     #[must_use]
     pub fn complete_definitive_failure(
         &mut self,
@@ -599,24 +615,6 @@ impl OpenGpuiNodeSizeState {
             return OpenGpuiNodeSizeUpdate::default();
         };
         self.suppressed_size = Some(pending.desired_size);
-        self.issue_latest(policy)
-    }
-
-    /// Releases a settled command that belongs to an older content/environment epoch.
-    ///
-    /// The obsolete command is neither an authoritative success nor a definitive failure for the
-    /// current epoch. Its exact ticket is removed while the latest stable target, if any, remains
-    /// eligible for one successor submission.
-    #[must_use]
-    pub fn complete_obsolete(
-        &mut self,
-        policy: OpenGpuiNodeSizePolicy,
-        ticket: OpenGpuiNodeSizeTicket,
-    ) -> OpenGpuiNodeSizeUpdate {
-        if self.take_pending(ticket).is_none() {
-            return OpenGpuiNodeSizeUpdate::default();
-        }
-        self.suppressed_size = None;
         self.issue_latest(policy)
     }
 
@@ -1009,33 +1007,6 @@ mod tests {
             Some(size(140.0, 140.0))
         );
         assert_eq!(state.attempts, 1);
-    }
-
-    #[test]
-    fn obsolete_completion_releases_the_old_ticket_and_issues_the_latest_epoch_target() {
-        let policy = OpenGpuiNodeSizePolicy::Content(OpenGpuiContentSizePolicy::default());
-        let document = size(100.0, 100.0);
-        let mut state = state(document);
-        let first = observe_twice(&mut state, policy, document, size(120.0, 120.0))
-            .command()
-            .expect("first command");
-        let next_epoch = OpenGpuiNodeSizeEpoch::new(4, 5);
-
-        state
-            .reset_epoch(next_epoch, document)
-            .expect("valid next epoch");
-        assert!(
-            observe_twice(&mut state, policy, document, size(140.0, 140.0)).is_idle(),
-            "the next target coalesces behind the admitted obsolete command"
-        );
-
-        let successor = state.complete_obsolete(policy, first.ticket());
-        assert_eq!(
-            successor.command().map(OpenGpuiNodeSizeCommand::size),
-            Some(size(140.0, 140.0))
-        );
-        assert_eq!(state.attempts, 1);
-        assert_eq!(state.suppressed_size, None);
     }
 
     #[test]

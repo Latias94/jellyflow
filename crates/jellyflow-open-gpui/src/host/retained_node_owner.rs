@@ -58,6 +58,7 @@ pub(super) struct RetainedContentSizeSource {
     pub(super) presentation: OpenGpuiGraphPresentationSource,
     pub(super) registration_policy: OpenGpuiNodeRegistrationPolicy,
     pub(super) canonical_size: CanvasSize,
+    pub(super) binding_revision: GraphRevision,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +253,7 @@ pub(super) struct RetainedFrameReconcileInput<'a> {
     view: &'a ViewSession,
     zoom: f32,
     previous_geometry: Option<&'a GeometrySnapshot>,
+    content_size_targets: &'a BTreeMap<NodeInstanceKey, (GraphRevision, CanvasSize)>,
 }
 
 impl<'a> RetainedFrameReconcileInput<'a> {
@@ -260,12 +262,14 @@ impl<'a> RetainedFrameReconcileInput<'a> {
         view: &'a ViewSession,
         zoom: f32,
         previous_geometry: Option<&'a GeometrySnapshot>,
+        content_size_targets: &'a BTreeMap<NodeInstanceKey, (GraphRevision, CanvasSize)>,
     ) -> Self {
         Self {
             frame,
             view,
             zoom,
             previous_geometry,
+            content_size_targets,
         }
     }
 }
@@ -445,6 +449,7 @@ impl RetainedNodeOwner {
                     preparation.document_epoch,
                     input.zoom,
                     input.previous_geometry,
+                    input.content_size_targets.get(instance).copied(),
                 );
                 if let Some(binding) = binding {
                     match Self::advance_binding_from_frame(&binding, frame_node, cx) {
@@ -656,6 +661,7 @@ impl RetainedNodeOwner {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn binding_for_mount(
         &self,
         instance: &NodeInstanceKey,
@@ -695,15 +701,18 @@ impl RetainedNodeOwner {
         {
             return false;
         }
-        // The target generation is the publication fence. Its canvas bounds may intentionally
-        // differ from the document size when semantic LOD keeps native detail at 1:1 pixels.
-        geometry.node(instance.node()).is_some_and(|published| {
-            published.is_fresh()
-                && published.lifetime() == instance.lifetime()
-                && published.renderer() == instance.renderer()
-                && published.layout_generation()
-                    == mounted.semantic_zoom.expected_layout_generation()
-        })
+        geometry
+            .retained_node(instance.node())
+            .is_some_and(|published| {
+                published.is_fresh()
+                    && published.lifetime() == instance.lifetime()
+                    && published.renderer() == instance.renderer()
+                    && published.layout_generation()
+                        == mounted.semantic_zoom.expected_layout_generation()
+                    && published
+                        .canonical_size()
+                        .is_some_and(|size| policy.sizes_are_equivalent(size, desired_size))
+            })
     }
 
     pub(super) fn take_active_measurement_errors(&self) -> Vec<OpenGpuiMeasurementError> {
@@ -768,6 +777,7 @@ impl RetainedNodeOwner {
         document_epoch: DocumentEpoch,
         zoom: f32,
         previous_geometry: Option<&GeometrySnapshot>,
+        content_size_target: Option<(GraphRevision, CanvasSize)>,
     ) -> Option<Entity<OpenGpuiNodeBinding>> {
         let mounted = self
             .store
@@ -782,6 +792,12 @@ impl RetainedNodeOwner {
         }
 
         mounted.semantic_zoom.reconcile(frame, document_epoch);
+        if let Some((revision, size)) = content_size_target
+            && revision == frame.binding_revision()
+        {
+            mounted.semantic_zoom.apply_content_size(frame, size);
+        }
+        mounted.frame_binding_revision = frame.binding_revision();
         mounted
             .scale_state
             .reconcile(mounted.registration_policy.scale_policy(), zoom);
@@ -802,6 +818,7 @@ impl RetainedNodeOwner {
             presentation: mounted.graph_measurement_source(),
             registration_policy: mounted.registration_policy,
             canonical_size: mounted.semantic_zoom.canonical_size(),
+            binding_revision: mounted.frame_binding_revision,
         }
     }
 

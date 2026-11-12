@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use jellyflow_core::{CanvasPoint, Edge, EdgeId, EdgeKind, Graph, NodeId, PortId};
+use jellyflow_core::{CanvasPoint, CanvasSize, Edge, EdgeId, EdgeKind, Graph, NodeId, PortId};
 use jellyflow_runtime::geometry::{
     EdgePath, EdgePresentationFacts, HandlePosition, resolve_edge_route_path,
 };
@@ -26,6 +26,7 @@ use crate::interaction::{
     OpenGpuiSceneGestureCancelReason,
 };
 use crate::port_handle::OpenGpuiHostPortListener;
+use crate::semantic_zoom::node_view_size;
 use crate::theme::OpenGpuiGraphStyleSlot;
 
 use super::OpenGpuiSceneHost;
@@ -761,8 +762,39 @@ impl OpenGpuiSceneHost {
             .filter(|geometry| geometry.is_fresh())
             .map(|geometry| geometry.bounds())
             .or_else(|| {
-                let size = node.size?;
-                node.bounds_for_size(size)
+                let mounted =
+                    self.retained_nodes
+                        .retained_instance(port.node)
+                        .and_then(|instance| {
+                            self.retained_nodes
+                                .get(instance)
+                                .map(|mounted| (instance, mounted))
+                        });
+                let retained_size = resolver
+                    .geometry()
+                    .retained_node(port.node)
+                    .filter(|geometry| {
+                        mounted.is_some_and(|(instance, _)| {
+                            geometry.lifetime() == instance.lifetime()
+                                && geometry.renderer() == instance.renderer()
+                        })
+                    })
+                    .and_then(|geometry| geometry.canonical_size());
+                let canonical_size = retained_size.or(node.size)?;
+                let Some((_, mounted)) = mounted else {
+                    return node.bounds_for_size(canonical_size);
+                };
+                let transform = self.view.viewport_transform().ok()?;
+                let view_size = node_view_size(
+                    canonical_size,
+                    transform.zoom,
+                    mounted.graph_presentation(),
+                    mounted.registration_policy.scale_policy(),
+                );
+                node.bounds_for_size(CanvasSize {
+                    width: view_size.width / transform.zoom,
+                    height: view_size.height / transform.zoom,
+                })
             })?;
         resolver
             .explicit_node_box_fallback(bounds, HandlePosition::fallback_for_direction(port.dir))

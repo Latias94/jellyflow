@@ -1107,13 +1107,15 @@ fn incomplete_layout_keeps_command_and_authoritative_route_until_atomic_refresh(
 }
 
 #[open_gpui::test]
-fn content_height_policy_converges_through_revisioned_geometry_commands(
+fn content_height_policy_converges_in_view_without_mutating_source_or_history(
     cx: &mut open_gpui::TestAppContext,
 ) {
     let node_catalog = catalog();
     let runtime = GraphRuntime::builder(node_catalog.clone())
         .build(content_graph())
         .unwrap();
+    let original = runtime.snapshot().expect("original authored graph");
+    let original_history = runtime.history_state().expect("original history");
     let view = runtime.attach_view(ViewSessionOptions::default()).unwrap();
     let weak_view = view.downgrade();
     let height = Rc::new(Cell::new(176.0));
@@ -1151,22 +1153,26 @@ fn content_height_policy_converges_through_revisioned_geometry_commands(
     });
     draw(cx);
 
-    let snapshot = weak_view.graph_snapshot().expect("converged graph");
-    let node = snapshot
-        .graph()
-        .node(&NodeId::from_u128(10))
-        .expect("content-authoritative node");
+    let initial_geometry = weak_view
+        .geometry_snapshot()
+        .expect("converged View geometry");
+    let node = initial_geometry
+        .node(NodeId::from_u128(10))
+        .expect("content-authoritative layout");
+    assert!(node.is_fresh());
     assert_eq!(
-        node.size,
+        node.canonical_size(),
         Some(CanvasSize {
             width: 220.0,
             height: 176.0,
         })
     );
+    assert!(original.ptr_eq(&runtime.snapshot().unwrap()));
+    assert!(original.ptr_eq(&weak_view.graph_snapshot().unwrap()));
     assert_eq!(
-        runtime.history_state().unwrap().undo_len(),
-        0,
-        "content-derived geometry must not create a user-facing undo step"
+        runtime.history_state().unwrap(),
+        original_history,
+        "automatic content measurement must preserve the authored history"
     );
 
     height.set(244.0);
@@ -1178,20 +1184,48 @@ fn content_height_policy_converges_through_revisioned_geometry_commands(
     });
     draw(cx);
 
-    let snapshot = weak_view.graph_snapshot().expect("resized graph");
+    let grown_geometry = weak_view.geometry_snapshot().expect("grown View geometry");
+    let grown = grown_geometry
+        .node(NodeId::from_u128(10))
+        .expect("grown content-authoritative layout");
+    assert!(grown.is_fresh());
     assert_eq!(
-        snapshot
-            .graph()
-            .node(&NodeId::from_u128(10))
-            .expect("content-authoritative node")
-            .size,
+        grown.canonical_size(),
         Some(CanvasSize {
             width: 220.0,
             height: 244.0,
         })
     );
-    assert_eq!(runtime.history_state().unwrap().undo_len(), 0);
-    let settled_graph_revision = snapshot.revision();
+    assert!(grown_geometry.layout_revision() > initial_geometry.layout_revision());
+    assert!(original.ptr_eq(&runtime.snapshot().unwrap()));
+    assert!(original.ptr_eq(&weak_view.graph_snapshot().unwrap()));
+    assert_eq!(runtime.history_state().unwrap(), original_history);
+
+    height.set(96.0);
+    cx.update_entity(&host, |host, cx| {
+        assert!(
+            host.invalidate_node_layout(NodeId::from_u128(10), cx)
+                .expect("shrinking content invalidation")
+        );
+    });
+    draw(cx);
+
+    let shrunk_geometry = weak_view.geometry_snapshot().expect("shrunk View geometry");
+    let shrunk = shrunk_geometry
+        .node(NodeId::from_u128(10))
+        .expect("shrunk content-authoritative layout");
+    assert!(shrunk.is_fresh());
+    assert_eq!(
+        shrunk.canonical_size(),
+        Some(CanvasSize {
+            width: 220.0,
+            height: 96.0,
+        })
+    );
+    assert!(shrunk_geometry.layout_revision() > grown_geometry.layout_revision());
+    assert!(original.ptr_eq(&runtime.snapshot().unwrap()));
+    assert_eq!(runtime.history_state().unwrap(), original_history);
+    let settled_graph_revision = original.revision();
     let settled_layout_revision = weak_view
         .geometry_snapshot()
         .expect("settled geometry")
@@ -1208,17 +1242,34 @@ fn content_height_policy_converges_through_revisioned_geometry_commands(
         weak_view.geometry_snapshot().unwrap().layout_revision(),
         settled_layout_revision
     );
+    assert!(original.ptr_eq(&runtime.snapshot().unwrap()));
+    assert!(original.ptr_eq(&weak_view.graph_snapshot().unwrap()));
+    assert_eq!(runtime.history_state().unwrap(), original_history);
+    cx.read_entity(&host, |host, _| {
+        let resources = host.resource_snapshot();
+        assert_eq!(resources.protected_instances(), 0);
+        assert_eq!(resources.protected_leases(), 0);
+        assert!(!resources.interaction_submission_pending());
+        assert!(!resources.interaction_tick_scheduled());
+        assert!(host.last_diagnostic().is_none());
+    });
 }
 
 #[open_gpui::test]
-fn content_size_waits_for_queued_prefix_and_binds_one_fresh_revision(
-    cx: &mut open_gpui::TestAppContext,
-) {
+fn content_size_converges_with_one_queued_authored_edit(cx: &mut open_gpui::TestAppContext) {
     let node_catalog = catalog();
     let runtime = GraphRuntime::builder(node_catalog.clone())
         .build(content_graph())
         .unwrap();
+    let original = runtime.snapshot().expect("original authored graph");
+    let mut expected_node = original
+        .graph()
+        .node(&NodeId::from_u128(10))
+        .expect("original content node")
+        .clone();
+    expected_node.data = serde_json::json!({ "prefix": true });
     let view = runtime.attach_view(ViewSessionOptions::default()).unwrap();
+    let weak_view = view.downgrade();
     let policy = OpenGpuiNodeRegistrationPolicy::default().with_size_policy(
         OpenGpuiNodeSizePolicy::ContentHeight(
             OpenGpuiContentHeightPolicy::new(80.0, 320.0).expect("valid content-height bounds"),
@@ -1249,34 +1300,59 @@ fn content_size_waits_for_queued_prefix_and_binds_one_fresh_revision(
 
     draw(cx);
 
-    let snapshot = runtime.snapshot().expect("prefix and size commands settle");
+    let snapshot = runtime.snapshot().expect("queued authored edit settles");
     let node = snapshot
         .graph()
         .node(&NodeId::from_u128(10))
         .expect("content node remains present");
-    assert_eq!(snapshot.revision(), 2);
-    assert_eq!(node.data, serde_json::json!({ "prefix": true }));
+    assert_eq!(snapshot.revision(), original.revision() + 1);
     assert_eq!(
-        node.size,
+        serde_json::to_value(node).unwrap(),
+        serde_json::to_value(&expected_node).unwrap(),
+    );
+    let geometry = weak_view
+        .geometry_snapshot()
+        .expect("converged View geometry");
+    let published = geometry
+        .node(NodeId::from_u128(10))
+        .expect("content node has complete View geometry");
+    assert!(published.is_fresh());
+    assert_eq!(
+        published.canonical_size(),
         Some(CanvasSize {
             width: 220.0,
             height: 176.0,
         })
     );
+    assert_eq!(runtime.history_state().unwrap().undo_len(), 1);
+    let settled_layout_revision = geometry.layout_revision();
+    for _ in 0..3 {
+        draw(cx);
+    }
+    assert!(snapshot.ptr_eq(&runtime.snapshot().unwrap()));
+    assert_eq!(
+        weak_view.geometry_snapshot().unwrap().layout_revision(),
+        settled_layout_revision
+    );
+    assert_eq!(runtime.history_state().unwrap().undo_len(), 1);
     cx.read_entity(&host, |host, _| {
         assert!(host.last_diagnostic().is_none());
+        assert_eq!(host.resource_snapshot().protected_leases(), 0);
     });
 }
 
 #[open_gpui::test]
-fn content_sizes_from_one_frame_commit_as_one_atomic_geometry_revision(
+fn content_sizes_publish_complete_view_geometry_without_a_graph_revision(
     cx: &mut open_gpui::TestAppContext,
 ) {
     let node_catalog = catalog();
     let runtime = GraphRuntime::builder(node_catalog.clone())
         .build(graph_with_content_sibling())
         .unwrap();
+    let original = runtime.snapshot().expect("original authored graph");
+    let original_history = runtime.history_state().expect("original history");
     let view = runtime.attach_view(ViewSessionOptions::default()).unwrap();
+    let weak_view = view.downgrade();
     let height = Rc::new(Cell::new(176.0));
     let policy = OpenGpuiNodeRegistrationPolicy::default().with_size_policy(
         OpenGpuiNodeSizePolicy::ContentHeight(
@@ -1312,18 +1388,37 @@ fn content_sizes_from_one_frame_commit_as_one_atomic_geometry_revision(
 
     draw(cx);
 
-    let snapshot = runtime.snapshot().expect("atomically resized graph");
-    assert_eq!(snapshot.revision(), 1);
+    let snapshot = runtime
+        .snapshot()
+        .expect("authored graph after measurement");
+    assert!(original.ptr_eq(&snapshot));
+    let geometry = weak_view
+        .geometry_snapshot()
+        .expect("complete View geometry");
+    assert_eq!(geometry.nodes().len(), 2);
     for node in [NodeId::from_u128(10), NodeId::from_u128(11)] {
+        let published = geometry.node(node).expect("published content node");
+        assert!(published.is_fresh());
+        assert!(published.port_outcomes().is_empty());
         assert_eq!(
-            snapshot.graph().node(&node).expect("content node").size,
+            published.canonical_size(),
             Some(CanvasSize {
                 width: 220.0,
                 height: 176.0,
             })
         );
     }
-    assert_eq!(runtime.history_state().unwrap().undo_len(), 0);
+    assert_eq!(runtime.history_state().unwrap(), original_history);
+    let settled_layout_revision = geometry.layout_revision();
+    for _ in 0..3 {
+        draw(cx);
+    }
+    assert!(original.ptr_eq(&runtime.snapshot().unwrap()));
+    assert_eq!(
+        weak_view.geometry_snapshot().unwrap().layout_revision(),
+        settled_layout_revision
+    );
+    assert_eq!(runtime.history_state().unwrap(), original_history);
 }
 
 #[open_gpui::test]

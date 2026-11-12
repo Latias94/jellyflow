@@ -1187,8 +1187,12 @@ impl OpenGpuiSceneHost {
                 wrapper = wrapper.child(
                     div()
                         .absolute()
-                        .left_0()
-                        .top_0()
+                        .left(px(
+                            placement.surface_bounds.origin.x - placement.graph_bounds.origin.x
+                        ))
+                        .top(px(
+                            placement.surface_bounds.origin.y - placement.graph_bounds.origin.y
+                        ))
                         .w(px(visible_size.width))
                         .h(px(visible_size.height))
                         .child(
@@ -1505,6 +1509,7 @@ impl OpenGpuiSceneHost {
                 );
                 request_next_frame |= self.observe_content_size_publication_after_feedback(
                     &disposition.stale_content_nodes,
+                    feedback.measurements(),
                 );
                 node_drag_route_handoff_candidate = feedback.node_drag_route_handoff();
                 if self.interaction_owner.needs_authoritative_reconciliation() {
@@ -1552,7 +1557,7 @@ impl OpenGpuiSceneHost {
         for error in measurement_errors {
             self.record_measurement_failure(error);
         }
-        request_next_frame |= self.schedule_content_size_prefix(cx);
+        request_next_frame |= self.stage_content_size_layouts(cx);
         request_next_frame |= self.content_sizes.needs_frame();
         request_next_frame |= self.interaction_owner.has_pending_settlement();
         OpenGpuiPrepaintFrameOutcome {
@@ -1873,7 +1878,7 @@ impl OpenGpuiSceneHost {
                                         feedback.abort_frame_preparation(message.clone());
                                     let resolutions = host.settle_command_batch(completed);
                                     host.record_feedback_failure(None, message);
-                                    host.schedule_content_size_prefix(cx);
+                                    host.stage_content_size_layouts(cx);
                                     OpenGpuiPrepaintFrameOutcome {
                                         request_next_frame: true,
                                         resolutions,

@@ -273,6 +273,12 @@ struct RoutedNode {
 
 struct RootOnlyNode;
 
+struct RecoverableContentSizeNode {
+    binding: Entity<OpenGpuiNodeBinding>,
+    reports_ports: Rc<Cell<bool>>,
+    content_measurement: Option<(Rc<Cell<f32>>, Rc<Cell<Option<f32>>>)>,
+}
+
 struct RegisteredPointerCaptureNode {
     activity: Option<OpenGpuiNodeActivityHandle>,
     handle: PointerCaptureHandle,
@@ -546,6 +552,45 @@ impl Render for RootOnlyNode {
         _cx: &mut Context<Self>,
     ) -> impl open_gpui::IntoElement {
         div().size_full()
+    }
+}
+
+impl Render for RecoverableContentSizeNode {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl open_gpui::IntoElement {
+        let mut root = div().relative().size_full();
+        let binding = self.binding.read(cx);
+        if let Some((height, observed)) = &self.content_measurement {
+            let observed = Rc::clone(observed);
+            root = root.child(binding.measure_content(open_gpui::measured_element(
+                open_gpui::ElementId::Name(
+                    format!("intrinsic-content-{:?}", self.binding.entity_id()).into(),
+                ),
+                div().w(px(180.0)).h(px(height.get())).flex_shrink_0(),
+                move |snapshot, _| {
+                    observed.set(Some(f32::from(
+                        snapshot.geometry().layout_bounds().size.height,
+                    )));
+                },
+            )));
+        }
+        if !self.reports_ports.get() {
+            return root;
+        }
+        let authoring = binding.authoring().expect("live intrinsic node binding");
+        for port in authoring.ports() {
+            let marker = div().absolute().top(px(43.0)).w(px(14.0)).h(px(14.0));
+            let marker = match port.facts().dir {
+                PortDirection::In => marker.left(px(0.0)),
+                PortDirection::Out => marker.right(px(0.0)),
+            };
+            let handle = port.handle().clone();
+            root = root.child(handle.measure(marker));
+        }
+        root
     }
 }
 
@@ -8933,52 +8978,35 @@ fn cancelling_a_pending_interaction_releases_its_prefix_task_reservation(
 }
 
 #[open_gpui::test]
-fn node_size_updates_after_a_captured_prefix_wait_for_their_own_barrier(
+fn authored_resize_supersedes_a_pending_intrinsic_layout_without_an_automatic_command(
     cx: &mut open_gpui::TestAppContext,
 ) {
     let (runtime, host, cx) = mount_content_size_scene(cx);
     draw(cx);
 
     let source = NodeId::from_u128(10);
-    let target = NodeId::from_u128(11);
-    let (mut prefix_ticket, mut suffix_ticket) = cx.update_entity(&host, |host, cx| {
+    let mut resize_ticket = cx.update_entity(&host, |host, cx| {
         let initial_version = host
             .view
             .graph_snapshot()
-            .expect("node-size ordering graph version")
+            .expect("authored resize graph version")
             .version();
         issue_content_height_update(host, source, 172.0);
-        let prefix_ticket = host
-            .commands
+        assert!(host.stage_content_size_layouts(cx));
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        assert!(!host.commands.has_pending());
+        host.commands
             .enqueue(
                 GraphCommand::set_node_geometry(
                     initial_version,
                     [NodeGeometryEdit::new(source).with_size(Some(CanvasSize {
-                        width: 180.0,
+                        width: 240.0,
                         height: 150.0,
                     }))],
-                )
-                .without_history(),
-                super::OpenGpuiCommandOrigin::Binding,
-            )
-            .expect("authoritative prefix resize");
-        host.schedule_content_size_prefix(cx);
-        assert!(host.content_sizes.has_prefix_task());
-
-        let suffix_ticket = host
-            .commands
-            .enqueue(
-                GraphCommand::set_node_data(
-                    initial_version,
-                    target,
-                    serde_json::json!({ "suffix": true }),
                 ),
                 super::OpenGpuiCommandOrigin::Binding,
             )
-            .expect("suffix command queued after the captured prefix");
-        issue_content_height_update(host, target, 188.0);
-        assert_eq!(host.content_sizes.pending_command_counts(), Some((1, 1)));
-        (prefix_ticket, suffix_ticket)
+            .expect("explicit authored resize")
     });
 
     for _ in 0..8 {
@@ -8986,37 +9014,34 @@ fn node_size_updates_after_a_captured_prefix_wait_for_their_own_barrier(
     }
 
     assert!(
-        poll_command_ticket(&mut prefix_ticket)
-            .expect("prefix ticket transport")
+        poll_command_ticket(&mut resize_ticket)
+            .expect("authored resize ticket transport")
             .applied_revision()
             .is_some()
     );
-    assert_eq!(
-        poll_command_ticket(&mut suffix_ticket)
-            .expect("suffix ticket transport")
-            .kind(),
-        jellyflow_runtime::commands::CommandExecutionKind::Conflict
-    );
-    let snapshot = runtime.snapshot().expect("ordered node-size graph");
-    assert_eq!(snapshot.revision(), 2);
+    let snapshot = runtime.snapshot().expect("authored resize graph");
+    assert_eq!(snapshot.revision(), 1);
     assert_eq!(
         snapshot.graph().node(&source).expect("source node").size,
         Some(CanvasSize {
-            width: 180.0,
+            width: 240.0,
             height: 150.0,
         })
     );
-    let target_node = snapshot.graph().node(&target).expect("target node");
-    assert_eq!(target_node.data, serde_json::Value::Null);
-    assert_eq!(
-        target_node.size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 188.0,
-        })
-    );
+    assert_eq!(runtime.history_state().unwrap().undo_len(), 1);
+    let history = runtime.history_state().unwrap();
+    cx.update_entity(&host, |host, cx| {
+        issue_content_height_update(host, source, 188.0);
+        host.stage_content_size_layouts(cx);
+    });
+    for _ in 0..8 {
+        draw(cx);
+    }
+    assert_content_size_source_unchanged(&runtime, &snapshot, history);
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
+        assert_content_size_publication(host, source, 240.0, 188.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.commands.has_pending());
         assert!(
             host.last_diagnostic().is_none(),
             "unexpected host diagnostic: {:?}",
@@ -9026,44 +9051,75 @@ fn node_size_updates_after_a_captured_prefix_wait_for_their_own_barrier(
 }
 
 #[open_gpui::test]
+fn authored_content_change_retires_the_old_target_without_replacing_the_node_lifetime(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    let (runtime, host, cx) = mount_content_size_scene(cx);
+    draw(cx);
+    let source = NodeId::from_u128(10);
+    let before = runtime.snapshot().unwrap();
+    let lifetime = before.node_lifetime_key(source).unwrap();
+    cx.update_entity(&host, |host, cx| {
+        issue_content_height_update(host, source, 172.0);
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        runtime
+            .execute(GraphCommand::set_node_data(
+                before.version(),
+                source,
+                serde_json::json!({"label": "new authored content"}),
+            ))
+            .into_result()
+            .expect("explicit payload edit")
+            .applied()
+            .expect("payload edit applies");
+    });
+    let authored = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
+    assert_eq!(authored.revision(), 1);
+    assert_eq!(authored.node_lifetime_key(source), Some(lifetime));
+    assert_eq!(history.undo_len(), 1);
+    for _ in 0..8 {
+        draw(cx);
+    }
+    cx.read_entity(&host, |host, _| {
+        assert!(!host.content_sizes.has_targets());
+        assert_content_size_publication(host, source, 180.0, 100.0);
+    });
+    cx.update_entity(&host, |host, cx| {
+        issue_content_height_update(host, source, 188.0);
+        host.stage_content_size_layouts(cx);
+    });
+    for _ in 0..8 {
+        draw(cx);
+    }
+    assert_content_size_source_unchanged(&runtime, &authored, history);
+    cx.read_entity(&host, |host, _| {
+        assert_content_size_publication(host, source, 180.0, 188.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.commands.has_pending());
+    });
+}
+
+#[open_gpui::test]
 fn content_size_capacity_prefers_already_protected_targets_and_parks_until_woken(
     cx: &mut open_gpui::TestAppContext,
 ) {
     let (runtime, host, cx) = mount_content_size_scene_for_graph(cx, content_size_capacity_graph());
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
 
     let first_unprotected = NodeId::from_u128(1);
     let protected_target = NodeId::from_u128((OPEN_GPUI_DEFAULT_PROTECTED_CAPACITY + 1) as u128);
-    let leases = cx.update_entity(&host, |host, cx| {
-        (2..=OPEN_GPUI_DEFAULT_PROTECTED_CAPACITY + 1)
-            .map(|index| {
-                let node = NodeId::from_u128(index as u128);
-                let instance = host
-                    .retained_nodes
-                    .retained_instance(node)
-                    .cloned()
-                    .expect("protected content-size instance");
-                let mount = host
-                    .mount_capability(&instance)
-                    .cloned()
-                    .expect("protected content-size mount");
-                host.retained_nodes
-                    .binding_for_mount(&instance, &mount)
-                    .expect("protected content-size binding")
-                    .read(cx)
-                    .activity()
-                    .acquire(OpenGpuiActivityKind::Focus)
-                    .expect("fill protected capacity")
-            })
-            .collect::<Vec<_>>()
-    });
+    let leases = cx.update_entity(&host, protect_content_size_capacity);
 
     cx.update_entity(&host, |host, cx| {
         issue_content_height_update(host, first_unprotected, 172.0);
         issue_content_height_update(host, protected_target, 188.0);
-        host.schedule_content_size_prefix(cx);
+        host.stage_content_size_layouts(cx);
         assert!(
-            host.content_sizes.has_prefix_task(),
+            host.content_sizes.pending_len() == 1,
             "an already-protected target must bypass an unprotected queue head"
         );
     });
@@ -9071,34 +9127,13 @@ fn content_size_capacity_prefers_already_protected_targets_and_parks_until_woken
     for _ in 0..12 {
         draw(cx);
     }
-    let snapshot = runtime
-        .snapshot()
-        .expect("partially settled capacity graph");
-    assert_eq!(
-        snapshot
-            .graph()
-            .node(&protected_target)
-            .expect("already-protected content-size target")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 188.0,
-        })
-    );
-    assert_eq!(
-        snapshot
-            .graph()
-            .node(&first_unprotected)
-            .expect("capacity-blocked content-size target")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 100.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
     cx.read_entity(&host, |host, _| {
-        assert!(host.content_sizes.pending_command_counts().is_some());
-        assert!(host.content_sizes.has_capacity_wait_task());
+        assert_content_size_publication(host, protected_target, 180.0, 188.0);
+        assert_content_size_publication(host, first_unprotected, 180.0, 100.0);
+        assert_eq!(host.content_sizes.queued_len(), 1);
+        assert_eq!(host.content_sizes.pending_len(), 0);
+        assert!(host.content_sizes.has_capacity_wait());
         assert!(
             !host.content_sizes.needs_frame(),
             "full protected capacity must park instead of spinning animation frames"
@@ -9110,29 +9145,23 @@ fn content_size_capacity_prefers_already_protected_targets_and_parks_until_woken
     for _ in 0..12 {
         draw(cx);
     }
-    let snapshot = runtime.snapshot().expect("capacity-woken content graph");
-    assert_eq!(
-        snapshot
-            .graph()
-            .node(&first_unprotected)
-            .expect("capacity-woken content-size target")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 172.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
+        assert_content_size_publication(host, first_unprotected, 180.0, 172.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.has_capacity_wait());
+        assert!(!host.commands.has_pending());
     });
 }
 
 #[open_gpui::test]
-fn content_size_target_survives_prefix_capture_queue_backpressure(
+fn content_size_layout_does_not_require_capacity_in_the_authored_command_journal(
     cx: &mut open_gpui::TestAppContext,
 ) {
     let (runtime, host, cx) = mount_content_size_scene(cx);
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
 
     let source = NodeId::from_u128(10);
     let target = NodeId::from_u128(11);
@@ -9154,12 +9183,13 @@ fn content_size_target_survives_prefix_capture_queue_backpressure(
             );
         }
 
-        assert!(host.schedule_content_size_prefix(cx));
-        assert_eq!(host.content_sizes.pending_command_counts(), Some((0, 1)));
-        assert!(!host.content_sizes.has_prefix_task());
+        assert!(host.stage_content_size_layouts(cx));
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        assert_eq!(host.content_sizes.queued_len(), 0);
+        assert!(!host.content_sizes.has_capacity_wait());
         assert!(
             host.last_diagnostic().is_none(),
-            "pre-admission backpressure is not a semantic size failure"
+            "authored journal capacity does not reject a View-local layout"
         );
     });
 
@@ -9167,157 +9197,152 @@ fn content_size_target_survives_prefix_capture_queue_backpressure(
         draw(cx);
     }
 
-    assert_eq!(
-        runtime
-            .snapshot()
-            .expect("queue-backpressure graph")
-            .graph()
-            .node(&source)
-            .expect("content-sized source")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 172.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
+        assert_content_size_publication(host, source, 180.0, 172.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.commands.has_pending());
     });
 }
 
 #[open_gpui::test]
-fn content_size_mutation_coalesces_the_latest_target_while_pending(
+fn content_size_layout_coalesces_the_latest_target_while_pending(
     cx: &mut open_gpui::TestAppContext,
 ) {
     let (runtime, host, cx) = mount_content_size_scene(cx);
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
 
     let source = NodeId::from_u128(10);
     cx.update_entity(&host, |host, cx| {
         issue_content_height_update(host, source, 172.0);
-        host.schedule_content_size_prefix(cx);
-        assert!(host.content_sizes.has_prefix_task());
-
-        let instance = host
-            .retained_nodes
-            .retained_instance(source)
-            .cloned()
-            .expect("content-sized source instance");
-        host.content_sizes
-            .coalesce_stable_height_for_test(&instance, 188.0);
-        assert_eq!(host.content_sizes.pending_command_counts(), Some((1, 0)));
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        issue_content_height_update(host, source, 188.0);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        assert!(!host.commands.has_pending());
     });
 
     for _ in 0..12 {
         draw(cx);
     }
 
-    let snapshot = runtime.snapshot().expect("coalesced content-size graph");
-    assert_eq!(snapshot.revision(), 2);
-    assert_eq!(
-        snapshot
-            .graph()
-            .node(&source)
-            .expect("coalesced content-sized node")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 188.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
-    });
-}
-
-#[open_gpui::test]
-fn content_size_batch_primary_retirement_preserves_the_surviving_latest_target(
-    cx: &mut open_gpui::TestAppContext,
-) {
-    assert_content_size_batch_retirement_preserves_the_surviving_latest_target(
-        cx,
-        NodeId::from_u128(10),
-        NodeId::from_u128(11),
-    );
-}
-
-#[open_gpui::test]
-fn content_size_batch_non_primary_retirement_preserves_the_surviving_latest_target(
-    cx: &mut open_gpui::TestAppContext,
-) {
-    assert_content_size_batch_retirement_preserves_the_surviving_latest_target(
-        cx,
-        NodeId::from_u128(11),
-        NodeId::from_u128(10),
-    );
-}
-
-#[open_gpui::test]
-fn content_size_batch_secondary_close_overrides_primary_authoring(
-    cx: &mut open_gpui::TestAppContext,
-) {
-    let (_runtime, host, cx) = mount_content_size_scene(cx);
-    draw(cx);
-
-    let primary = NodeId::from_u128(10);
-    let secondary = NodeId::from_u128(11);
-    let (primary_activity, secondary_activity, secondary_mount) =
-        cx.update_entity(&host, |host, cx| {
-            issue_content_height_update(host, primary, 172.0);
-            issue_content_height_update(host, secondary, 172.0);
-            let effects = host.content_sizes.dispatch_queued_for_test(
-                Rc::clone(&host.commands),
-                &host.retained_nodes,
-                cx,
-            );
-            host.apply_content_size_effects(effects);
-            assert_eq!(host.content_sizes.pending_command_counts(), Some((0, 2)));
-
-            let primary_instance = host
-                .retained_nodes
-                .retained_instance(primary)
-                .cloned()
-                .expect("primary content-sized node instance");
-            let secondary_instance = host
-                .retained_nodes
-                .retained_instance(secondary)
-                .cloned()
-                .expect("secondary content-sized node instance");
-            let primary_node = host
-                .retained_nodes
-                .get(&primary_instance)
-                .expect("primary content-sized node mount");
-            let secondary_node = host
-                .retained_nodes
-                .get(&secondary_instance)
-                .expect("secondary content-sized node mount");
-            (
-                primary_node.activity.clone(),
-                secondary_node.activity.clone(),
-                secondary_node.mount.clone(),
-            )
-        });
-
-    // The primary binding can still open authoring facts, but terminal state belongs to the whole
-    // admitted mount set. Closing the later owner must therefore win before command observation.
-    secondary_mount.close(ViewCloseReason::HostClosed);
-    cx.update_entity(&host, |host, cx| {
-        host.observe_content_size_mutation(cx);
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
-    });
-
-    assert_eq!(primary_activity.active_count(), 0);
-    assert_eq!(secondary_activity.active_count(), 0);
-    for _ in 0..8 {
-        draw(cx);
-    }
-    cx.read_entity(&host, |host, _| {
+        assert_content_size_publication(host, source, 180.0, 188.0);
+        assert!(!host.content_sizes.has_targets());
         assert!(!host.commands.has_pending());
     });
 }
 
 #[open_gpui::test]
-fn content_size_batch_runtime_primary_removal_preserves_the_surviving_latest_target(
+fn content_size_staging_observer_panic_preserves_target_and_recovers_on_normal_draw(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    let (runtime, host, cx) = mount_content_size_scene(cx);
+    draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
+    let source = NodeId::from_u128(10);
+    let panic_marker = std::sync::Arc::new(());
+    let observer_marker = std::sync::Arc::clone(&panic_marker);
+    let observer_calls = Rc::new(Cell::new(0_usize));
+    let callback_calls = Rc::clone(&observer_calls);
+    let panic_once = Rc::new(Cell::new(true));
+    let callback_panic_once = Rc::clone(&panic_once);
+    let (subscription, activity) = cx.update_entity(&host, |host, cx| {
+        let subscription = host
+            .view
+            .subscribe(move |event| {
+                if matches!(event, ViewSessionEvent::LayoutPublished { .. }) {
+                    callback_calls.set(callback_calls.get() + 1);
+                    if callback_panic_once.replace(false) {
+                        std::panic::panic_any(std::sync::Arc::clone(&observer_marker));
+                    }
+                }
+            })
+            .expect("original View observer");
+        issue_content_height_update(host, source, 172.0);
+        let instance = host
+            .retained_nodes
+            .retained_instance(source)
+            .unwrap()
+            .clone();
+        let activity = host.retained_nodes.get(&instance).unwrap().activity.clone();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host.stage_content_size_layouts(cx)
+        }))
+        .expect_err("the original View observer panic must remain observable");
+        let observed = panic
+            .downcast_ref::<std::sync::Arc<()>>()
+            .expect("staging rethrows the original panic payload");
+        assert!(std::sync::Arc::ptr_eq(observed, &panic_marker));
+        assert!(!panic_once.get());
+        assert_eq!(host.content_sizes.queued_len(), 0);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        assert!(host.content_sizes.needs_frame());
+        assert!(
+            host.content_sizes
+                .awaiting_publication_nodes()
+                .contains(&source)
+        );
+        assert_eq!(activity.active_count(), 1);
+        assert!(!host.commands.has_pending());
+        let geometry = host.view.geometry_snapshot().unwrap();
+        let retained = geometry.retained_node(source).unwrap();
+        assert!(!retained.is_fresh());
+        assert_eq!(
+            retained.canonical_size(),
+            Some(CanvasSize {
+                width: 180.0,
+                height: 100.0
+            }),
+        );
+        (subscription, activity)
+    });
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    for _ in 0..8 {
+        draw(cx);
+    }
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    assert!(observer_calls.get() >= 2);
+    assert_eq!(activity.active_count(), 0);
+    cx.update_entity(&host, |host, _| {
+        assert_content_size_publication(host, source, 180.0, 172.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.has_capacity_wait());
+        assert!(!host.content_sizes.needs_frame());
+        assert!(!host.commands.has_pending());
+        assert_eq!(host.resource_snapshot().protected_leases(), 0);
+        assert!(host.view.unsubscribe(subscription).unwrap());
+    });
+}
+
+#[open_gpui::test]
+fn content_size_primary_mount_retirement_preserves_the_surviving_latest_target(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    assert_content_size_retirement_preserves_the_surviving_latest_target(
+        cx,
+        NodeId::from_u128(10),
+        NodeId::from_u128(11),
+    );
+}
+
+#[open_gpui::test]
+fn content_size_non_primary_mount_retirement_preserves_the_surviving_latest_target(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    assert_content_size_retirement_preserves_the_surviving_latest_target(
+        cx,
+        NodeId::from_u128(11),
+        NodeId::from_u128(10),
+    );
+}
+
+#[open_gpui::test]
+fn content_size_runtime_removal_preserves_the_surviving_latest_target(
     cx: &mut open_gpui::TestAppContext,
 ) {
     let (runtime, host, cx) = mount_content_size_scene(cx);
@@ -9328,29 +9353,14 @@ fn content_size_batch_runtime_primary_removal_preserves_the_surviving_latest_tar
     cx.update_entity(&host, |host, cx| {
         issue_content_height_update(host, removed_node, 172.0);
         issue_content_height_update(host, surviving_node, 172.0);
-        let effects = host.content_sizes.dispatch_queued_for_test(
-            Rc::clone(&host.commands),
-            &host.retained_nodes,
-            cx,
-        );
-        host.apply_content_size_effects(effects);
-
-        let surviving_instance = host
-            .retained_nodes
-            .retained_instance(surviving_node)
-            .cloned()
-            .expect("surviving content-sized node instance");
-        host.content_sizes
-            .coalesce_stable_height_for_test(&surviving_instance, 188.0);
-    });
-    cx.run_until_parked();
-
-    cx.update_entity(&host, |host, cx| {
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.pending_len(), 2);
+        issue_content_height_update(host, surviving_node, 188.0);
         runtime
             .execute(GraphCommand::topology(
                 runtime
                     .snapshot()
-                    .expect("content-size command applied before runtime removal")
+                    .expect("graph before explicit node removal")
                     .version(),
                 TopologyEdit::new().remove_node(removed_node, IncidentEdgePolicy::Cascade),
             ))
@@ -9358,100 +9368,97 @@ fn content_size_batch_runtime_primary_removal_preserves_the_surviving_latest_tar
             .expect("remove the primary content-size node")
             .applied()
             .expect("primary content-size node removal applies");
-
-        // Observe before the lifecycle bridge drains the removal. The retained store still contains
-        // the retired primary binding, while the same authoring snapshot can be opened through the
-        // surviving batch member.
-        host.observe_content_size_mutation(cx);
     });
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
+    assert_eq!(original.revision(), 1);
+    assert_eq!(history.undo_len(), 1);
 
     for _ in 0..20 {
         draw(cx);
     }
 
-    assert_eq!(
-        runtime
-            .snapshot()
-            .expect("partial-removal content-size graph")
-            .graph()
-            .node(&surviving_node)
-            .expect("surviving content-sized node")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 188.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
+        assert_content_size_publication(host, surviving_node, 180.0, 188.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.commands.has_pending());
     });
 }
 
-fn assert_content_size_batch_retirement_preserves_the_surviving_latest_target(
+fn assert_content_size_retirement_preserves_the_surviving_latest_target(
     cx: &mut open_gpui::TestAppContext,
     retired_node: NodeId,
     surviving_node: NodeId,
 ) {
     let (runtime, host, cx) = mount_content_size_scene(cx);
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
 
-    let retired_mount = cx.update_entity(&host, |host, cx| {
-        issue_content_height_update(host, retired_node, 172.0);
-        issue_content_height_update(host, surviving_node, 172.0);
-        let effects = host.content_sizes.dispatch_queued_for_test(
-            Rc::clone(&host.commands),
-            &host.retained_nodes,
-            cx,
-        );
-        host.apply_content_size_effects(effects);
-        assert_eq!(host.content_sizes.pending_command_counts(), Some((0, 2)));
+    let (retired_mount, retired_activity, surviving_activity) =
+        cx.update_entity(&host, |host, cx| {
+            issue_content_height_update(host, retired_node, 172.0);
+            issue_content_height_update(host, surviving_node, 172.0);
+            host.stage_content_size_layouts(cx);
+            assert_eq!(host.content_sizes.pending_len(), 2);
+            issue_content_height_update(host, surviving_node, 188.0);
 
-        let surviving_instance = host
-            .retained_nodes
-            .retained_instance(surviving_node)
-            .cloned()
-            .expect("surviving content-sized node instance");
-        host.content_sizes
-            .coalesce_stable_height_for_test(&surviving_instance, 188.0);
-
-        let retired_instance = host
-            .retained_nodes
-            .retained_instance(retired_node)
-            .cloned()
-            .expect("retired content-sized node instance");
-        host.detach_instance(&retired_instance)
-            .expect("detach one admitted content-size batch mount")
-    });
+            let retired_instance = host
+                .retained_nodes
+                .retained_instance(retired_node)
+                .cloned()
+                .expect("retired content-sized node instance");
+            let retired_activity = host
+                .retained_nodes
+                .get(&retired_instance)
+                .unwrap()
+                .activity
+                .clone();
+            let surviving_instance = host
+                .retained_nodes
+                .retained_instance(surviving_node)
+                .unwrap();
+            let surviving_activity = host
+                .retained_nodes
+                .get(surviving_instance)
+                .unwrap()
+                .activity
+                .clone();
+            assert_eq!(retired_activity.active_count(), 1);
+            assert_eq!(surviving_activity.active_count(), 1);
+            let retired_mount = host
+                .detach_instance(&retired_instance)
+                .expect("detach one pending intrinsic layout mount");
+            (retired_mount, retired_activity, surviving_activity)
+        });
     retired_mount.retire();
+    assert_eq!(retired_activity.active_count(), 0);
 
     for _ in 0..20 {
         draw(cx);
     }
 
-    assert_eq!(
-        runtime
-            .snapshot()
-            .expect("partial-retirement content-size graph")
-            .graph()
-            .node(&surviving_node)
-            .expect("surviving content-sized node")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 188.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
+        assert_content_size_publication(host, surviving_node, 180.0, 188.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.commands.has_pending());
     });
+    assert_eq!(surviving_activity.active_count(), 0);
 }
 
 #[open_gpui::test]
 fn content_size_publication_settles_against_layout_generation_at_semantic_zoom(
     cx: &mut open_gpui::TestAppContext,
 ) {
-    let (runtime, host, cx) = mount_content_size_scene(cx);
+    let (runtime, host, cx) =
+        mount_content_size_scene_with_renderer(cx, routed_graph(), |binding, _, cx| {
+            cx.new(|_| RoutedNode { binding })
+        });
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
 
     let source = NodeId::from_u128(10);
     cx.update_entity(&host, |host, cx| {
@@ -9459,29 +9466,24 @@ fn content_size_publication_settles_against_layout_generation_at_semantic_zoom(
             .set_viewport(ViewportTransform::new(CanvasPoint::default(), 2.0).unwrap())
             .expect("set non-unit semantic zoom");
         issue_content_height_update(host, source, 172.0);
-        host.schedule_content_size_prefix(cx);
+        host.stage_content_size_layouts(cx);
     });
 
     for _ in 0..12 {
         draw(cx);
     }
 
-    assert_eq!(
-        runtime
-            .snapshot()
-            .expect("semantic-zoom content-size graph")
-            .graph()
-            .node(&source)
-            .expect("content-sized source")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 172.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
     cx.read_entity(&host, |host, _| {
         let geometry = host.view.geometry_snapshot().expect("published geometry");
         let published = geometry.node(source).expect("published source geometry");
+        assert_eq!(
+            published.canonical_size(),
+            Some(CanvasSize {
+                width: 180.0,
+                height: 172.0
+            })
+        );
         assert_eq!(
             published.bounds().size,
             CanvasSize {
@@ -9490,7 +9492,23 @@ fn content_size_publication_settles_against_layout_generation_at_semantic_zoom(
             },
             "semantic detail stays at native pixels while runtime geometry remains in canvas space"
         );
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
+        let output = geometry
+            .port(PortId::from_u128(20))
+            .expect("real pinned output");
+        let input = geometry
+            .port(PortId::from_u128(21))
+            .expect("real pinned input");
+        assert!(published.bounds().is_positive_finite());
+        assert_eq!(output.node(), source);
+        assert_eq!(input.node(), NodeId::from_u128(11));
+        let edge = original.graph().edges().keys().copied().next().unwrap();
+        let route = geometry
+            .route(edge)
+            .expect("route from accepted pinned ports");
+        assert_eq!(route.facts().endpoints.source.point, output.route_anchor());
+        assert_eq!(route.facts().endpoints.target.point, input.route_anchor());
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.commands.has_pending());
     });
 }
 
@@ -9500,11 +9518,13 @@ fn content_size_settlement_restores_a_parked_node_for_geometry_publication(
 ) {
     let (runtime, host, cx) = mount_content_size_scene(cx);
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
 
     let source = NodeId::from_u128(10);
     cx.update_entity(&host, |host, cx| {
         issue_content_height_update(host, source, 172.0);
-        host.schedule_content_size_prefix(cx);
+        host.stage_content_size_layouts(cx);
         host.set_frame_bounds(CanvasRect {
             origin: CanvasPoint {
                 x: 10_000.0,
@@ -9521,151 +9541,367 @@ fn content_size_settlement_restores_a_parked_node_for_geometry_publication(
         draw(cx);
     }
 
-    assert_eq!(
-        runtime
-            .snapshot()
-            .expect("parked content-size graph")
-            .graph()
-            .node(&source)
-            .expect("parked content-sized node")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 172.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
-    });
-}
-
-#[open_gpui::test]
-fn unavailable_geometry_parks_content_size_publication_after_one_recovery_frame(
-    cx: &mut open_gpui::TestAppContext,
-) {
-    let (_runtime, host, cx) = mount_content_size_scene(cx);
-    draw(cx);
-
-    let source = NodeId::from_u128(10);
-    cx.update_entity(&host, |host, _| {
-        issue_content_height_update(host, source, 172.0);
-        let instance = host
-            .retained_nodes
-            .retained_instance(source)
-            .cloned()
-            .expect("content-sized source instance");
-        host.content_sizes
-            .force_queued_publication_for_test(&instance);
-        host.view.close().expect("close content-size view");
-
-        assert!(host.observe_content_size_publication_after_feedback(&BTreeSet::new()));
-        assert_eq!(host.content_sizes.pending_command_counts(), Some((0, 1)));
-        assert!(!host.observe_content_size_publication_after_feedback(&BTreeSet::new()));
-        assert_eq!(host.content_sizes.pending_command_counts(), Some((0, 1)));
+        assert_content_size_publication(host, source, 180.0, 172.0);
+        assert!(!host.content_sizes.has_targets());
         assert!(!host.content_sizes.needs_frame());
-        assert!(host.last_diagnostic().is_some_and(|diagnostic| {
-            diagnostic
-                .message()
-                .contains("authoritative geometry snapshot was unavailable")
-        }));
+        assert_eq!(host.resource_snapshot().protected_leases(), 0);
     });
 }
 
 #[open_gpui::test]
-fn content_epoch_invalidation_isolates_a_pending_prefix_callback(
+fn unavailable_ports_bound_actual_candidate_recovery_and_later_publish_without_a_command(
     cx: &mut open_gpui::TestAppContext,
 ) {
-    let (runtime, host, cx) = mount_content_size_scene(cx);
+    let reports_ports = Rc::new(Cell::new(false));
+    let factory_reports_ports = Rc::clone(&reports_ports);
+    let (runtime, host, cx) =
+        mount_content_size_scene_with_renderer(cx, routed_graph(), move |binding, _, cx| {
+            cx.new(|_| RecoverableContentSizeNode {
+                binding,
+                reports_ports: Rc::clone(&factory_reports_ports),
+                content_measurement: None,
+            })
+        });
     draw(cx);
-    let source = NodeId::from_u128(10);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
 
-    let (binding, mut prefix_ticket) = cx.update_entity(&host, |host, cx| {
-        let version = host
-            .view
-            .graph_snapshot()
-            .expect("content epoch prefix graph version")
-            .version();
-        let prefix_ticket = host
-            .commands
-            .enqueue(
-                GraphCommand::set_node_data(
-                    version,
-                    NodeId::from_u128(11),
-                    serde_json::json!({ "content-epoch-prefix": true }),
-                )
-                .without_history(),
-                super::OpenGpuiCommandOrigin::Binding,
-            )
-            .expect("queue content epoch prefix");
+    let source = NodeId::from_u128(10);
+    let activity = cx.update_entity(&host, |host, cx| {
         issue_content_height_update(host, source, 172.0);
-        host.schedule_content_size_prefix(cx);
-        assert!(host.content_sizes.has_prefix_task());
         let instance = host
             .retained_nodes
             .retained_instance(source)
             .cloned()
             .expect("content-sized source instance");
-        let mount = host
-            .mount_capability(&instance)
-            .cloned()
-            .expect("content-sized source mount");
-        host.retained_nodes
-            .binding_for_mount(&instance, &mount)
-            .map(|binding| (binding, prefix_ticket))
-            .expect("content-sized source binding")
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        let activity = host.retained_nodes.get(&instance).unwrap().activity.clone();
+        assert_eq!(activity.active_count(), 1);
+        activity
     });
-    assert!(
-        binding
-            .update(cx, |binding, cx| binding.invalidate_layout(cx))
-            .expect("invalidate content epoch")
-    );
+    for _ in 0..6 {
+        draw(cx);
+    }
+    assert_eq!(activity.active_count(), 0);
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
-        assert!(!host.content_sizes.has_prefix_task());
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        assert_eq!(host.content_sizes.queued_len(), 0);
+        assert!(!host.content_sizes.needs_frame());
+        assert!(host.content_sizes.awaiting_publication_nodes().is_empty());
+        assert_eq!(host.resource_snapshot().protected_leases(), 0);
+        assert!(!host.commands.has_pending());
+        let geometry = host.view.geometry_snapshot().unwrap();
+        assert!(geometry.port(PortId::from_u128(20)).is_none());
+        assert!(geometry.routes().is_empty());
+        assert!(
+            host.last_diagnostic()
+                .is_some_and(|diagnostic| { diagnostic.message().contains("missing real ports") })
+        );
     });
-
-    cx.run_until_parked();
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    reports_ports.set(true);
+    cx.update_entity(&host, |_host, cx| cx.notify());
     for _ in 0..4 {
         draw(cx);
     }
-    assert!(
-        poll_command_ticket(&mut prefix_ticket)
-            .expect("content epoch prefix transport")
-            .applied_revision()
-            .is_some()
-    );
-    assert_eq!(
-        runtime
-            .snapshot()
-            .expect("content-invalidated graph")
-            .graph()
-            .node(&source)
-            .expect("content-invalidated source")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 100.0,
-        })
-    );
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    cx.read_entity(&host, |host, _| {
+        assert_content_size_publication(host, source, 180.0, 172.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.needs_frame());
+        let geometry = host.view.geometry_snapshot().unwrap();
+        assert!(geometry.port(PortId::from_u128(20)).is_some());
+        assert_eq!(geometry.routes().len(), 1);
+    });
+    assert_eq!(activity.active_count(), 0);
 }
 
 #[open_gpui::test]
-fn content_epoch_invalidation_drains_an_admitted_command_before_issuing_the_successor(
+fn first_intrinsic_sample_then_missing_ports_stops_forced_sampling_until_recovery(
     cx: &mut open_gpui::TestAppContext,
+) {
+    assert_first_intrinsic_sample_pauses_and_recovers(cx, false);
+}
+
+#[open_gpui::test]
+fn first_intrinsic_sample_then_offscreen_stops_forced_sampling_until_reentry(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    assert_first_intrinsic_sample_pauses_and_recovers(cx, true);
+}
+
+fn assert_first_intrinsic_sample_pauses_and_recovers(
+    cx: &mut open_gpui::TestAppContext,
+    park_after_sample: bool,
+) {
+    let reports_ports = Rc::new(Cell::new(true));
+    let height = Rc::new(Cell::new(100.0));
+    let measured_height = Rc::new(Cell::new(None));
+    let factory_reports_ports = Rc::clone(&reports_ports);
+    let factory_height = Rc::clone(&height);
+    let factory_measured_height = Rc::clone(&measured_height);
+    let (runtime, host, cx) =
+        mount_content_size_scene_with_renderer(cx, routed_graph(), move |binding, _, cx| {
+            cx.new(|_| RecoverableContentSizeNode {
+                binding,
+                reports_ports: Rc::clone(&factory_reports_ports),
+                content_measurement: Some((
+                    Rc::clone(&factory_height),
+                    Rc::clone(&factory_measured_height),
+                )),
+            })
+        });
+    draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
+    let source = NodeId::from_u128(10);
+    let first_sample_seen = Rc::new(Cell::new(false));
+    let callback_first_sample = Rc::clone(&first_sample_seen);
+    let callback_height = Rc::clone(&measured_height);
+    let callback_ports = Rc::clone(&reports_ports);
+    height.set(172.0);
+    let (subscription, instance) = cx.update_entity(&host, |host, cx| {
+        host.track_surface_viewport();
+        let weak_view = host.view.downgrade();
+        let subscription = host
+            .view
+            .subscribe(move |event| {
+                let ViewSessionEvent::LayoutPublished { nodes, .. } = event else {
+                    return;
+                };
+                if callback_first_sample.get()
+                    || !nodes.contains(&source)
+                    || callback_height.get() != Some(172.0)
+                    || !weak_view.geometry_snapshot().is_ok_and(|geometry| {
+                        geometry.node(source).is_some_and(|node| node.is_fresh())
+                    })
+                {
+                    return;
+                }
+                callback_first_sample.set(true);
+                if park_after_sample {
+                    weak_view
+                        .set_viewport(
+                            ViewportTransform::new(
+                                CanvasPoint {
+                                    x: -10_000.0,
+                                    y: -10_000.0,
+                                },
+                                1.0,
+                            )
+                            .unwrap(),
+                        )
+                        .expect("park through the original View after the first native sample");
+                } else {
+                    callback_ports.set(false);
+                }
+            })
+            .expect("observe the first complete native measurement");
+        let instance = host
+            .retained_nodes
+            .retained_instance(source)
+            .unwrap()
+            .clone();
+        host.view.invalidate_node_layout(&instance).unwrap();
+        cx.notify();
+        (subscription, instance)
+    });
+    for _ in 0..6 {
+        draw(cx);
+    }
+    assert!(
+        first_sample_seen.get(),
+        "the first sample must come from complete native geometry"
+    );
+    assert_eq!(measured_height.get(), Some(172.0));
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    cx.read_entity(&host, |host, _| {
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.needs_frame());
+        assert!(host.content_sizes.awaiting_publication_nodes().is_empty());
+        assert_eq!(host.resource_snapshot().protected_leases(), 0);
+        assert!(!host.commands.has_pending());
+        assert_eq!(
+            host.materialized_frame_instances.contains(&instance),
+            !park_after_sample,
+        );
+        let geometry = host.view.geometry_snapshot().unwrap();
+        assert_eq!(
+            geometry.retained_node(source).unwrap().canonical_size(),
+            Some(CanvasSize {
+                width: 180.0,
+                height: 100.0
+            }),
+            "one native sample must not commit the two-sample intrinsic target",
+        );
+    });
+    reports_ports.set(true);
+    cx.update_entity(&host, |host, cx| {
+        host.view
+            .set_viewport(ViewportTransform::new(CanvasPoint::default(), 1.0).unwrap())
+            .unwrap();
+        cx.notify();
+    });
+    for _ in 0..12 {
+        draw(cx);
+    }
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    cx.update_entity(&host, |host, _| {
+        assert_content_size_publication(host, source, 180.0, 172.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.needs_frame());
+        assert_eq!(host.resource_snapshot().protected_leases(), 0);
+        assert!(!host.commands.has_pending());
+        assert!(host.view.unsubscribe(subscription).unwrap());
+    });
+}
+
+#[open_gpui::test]
+fn hiding_a_staged_external_node_retires_its_target_and_mutation_lease(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    let (document, host, cx) = mount_external_content_size_scene(cx);
+    draw(cx);
+    let source = NodeId::from_u128(10);
+    let original = document.snapshot().unwrap();
+    let lifetime = original.node_lifetime_key(source).unwrap();
+    let mut hidden = GraphBuilder::from_detached_graph(original.graph().clone());
+    hidden.node_mut(&source).unwrap().hidden = true;
+    let hidden = external_content_size_facts(hidden.build().unwrap());
+    let (activity, instance) = cx.update_entity(&host, |host, cx| {
+        issue_content_height_update(host, source, 172.0);
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        let instance = host
+            .retained_nodes
+            .retained_instance(source)
+            .unwrap()
+            .clone();
+        let activity = host.retained_nodes.get(&instance).unwrap().activity.clone();
+        assert_eq!(activity.active_count(), 1);
+        document
+            .publish(original.version(), hidden)
+            .expect("publish actual hidden source");
+        (activity, instance)
+    });
+    let hidden = document.snapshot().unwrap();
+    assert_eq!(hidden.revision(), original.revision() + 1);
+    assert_eq!(hidden.node_lifetime_key(source), Some(lifetime));
+    for _ in 0..6 {
+        draw(cx);
+    }
+    assert!(hidden.ptr_eq(&document.snapshot().unwrap()));
+    assert_eq!(activity.active_count(), 0);
+    cx.read_entity(&host, |host, _| {
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.needs_frame());
+        assert!(host.content_sizes.awaiting_publication_nodes().is_empty());
+        assert_eq!(host.resource_snapshot().protected_leases(), 0);
+        assert!(!host.materialized_frame_instances.contains(&instance));
+        assert!(
+            host.view
+                .geometry_snapshot()
+                .unwrap()
+                .retained_node(source)
+                .is_none()
+        );
+        assert!(!host.commands.has_pending());
+    });
+    cx.update_entity(&host, |host, cx| {
+        assert_eq!(
+            host.retained_nodes.retained_instance(source),
+            Some(&instance)
+        );
+        assert!(
+            host.invalidate_node_layout(source, cx)
+                .expect("public invalidation remains valid for the hidden parked mount"),
+        );
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.needs_frame());
+        assert!(host.content_sizes.awaiting_publication_nodes().is_empty());
+        assert_eq!(host.resource_snapshot().protected_leases(), 0);
+    });
+    for _ in 0..2 {
+        draw(cx);
+    }
+    assert!(hidden.ptr_eq(&document.snapshot().unwrap()));
+    assert_eq!(activity.active_count(), 0);
+    cx.read_entity(&host, |host, _| {
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.needs_frame());
+        assert!(!host.materialized_frame_instances.contains(&instance));
+        assert!(
+            host.view
+                .geometry_snapshot()
+                .unwrap()
+                .retained_node(source)
+                .is_none()
+        );
+    });
+    document
+        .publish(
+            hidden.version(),
+            external_content_size_facts(original.graph().clone()),
+        )
+        .expect("show the same external node incarnation");
+    let visible = document.snapshot().unwrap();
+    assert_eq!(visible.revision(), hidden.revision() + 1);
+    assert_eq!(visible.node_lifetime_key(source), Some(lifetime));
+    for _ in 0..6 {
+        draw(cx);
+    }
+    assert!(visible.ptr_eq(&document.snapshot().unwrap()));
+    assert_eq!(
+        visible.graph().node(&source).unwrap().size,
+        Some(CanvasSize {
+            width: 180.0,
+            height: 100.0
+        })
+    );
+    assert_eq!(activity.active_count(), 0);
+    cx.read_entity(&host, |host, _| {
+        assert_content_size_publication(host, source, 180.0, 100.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.needs_frame());
+        assert!(!host.commands.has_pending());
+    });
+}
+
+#[open_gpui::test]
+fn content_epoch_invalidation_retires_an_unstaged_intrinsic_target(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    assert_content_epoch_retires_intrinsic_target(cx, false);
+}
+
+#[open_gpui::test]
+fn content_epoch_invalidation_retires_a_candidate_before_accepting_the_successor(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    assert_content_epoch_retires_intrinsic_target(cx, true);
+}
+
+fn assert_content_epoch_retires_intrinsic_target(
+    cx: &mut open_gpui::TestAppContext,
+    stage_candidate: bool,
 ) {
     let (runtime, host, cx) = mount_content_size_scene(cx);
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
     let source = NodeId::from_u128(10);
 
-    let binding = cx.update_entity(&host, |host, cx| {
+    let (binding, activity) = cx.update_entity(&host, |host, cx| {
         issue_content_height_update(host, source, 172.0);
-        let effects = host.content_sizes.dispatch_queued_for_test(
-            Rc::clone(&host.commands),
-            &host.retained_nodes,
-            cx,
-        );
-        host.apply_content_size_effects(effects);
-        assert_eq!(host.content_sizes.pending_command_counts(), Some((0, 1)));
+        if stage_candidate {
+            host.stage_content_size_layouts(cx);
+            assert_eq!(host.content_sizes.pending_len(), 1);
+        } else {
+            assert_eq!(host.content_sizes.queued_len(), 1);
+        }
         let instance = host
             .retained_nodes
             .retained_instance(source)
@@ -9675,151 +9911,156 @@ fn content_epoch_invalidation_drains_an_admitted_command_before_issuing_the_succ
             .mount_capability(&instance)
             .cloned()
             .expect("content-sized source mount");
-        host.retained_nodes
+        let binding = host
+            .retained_nodes
             .binding_for_mount(&instance, &mount)
-            .expect("content-sized source binding")
+            .expect("content-sized source binding");
+        let activity = binding.read(cx).activity();
+        (binding, activity)
     });
     assert!(
         binding
             .update(cx, |binding, cx| binding.invalidate_layout(cx))
-            .expect("invalidate content epoch after admission")
-    );
-    cx.update_entity(&host, |host, _| {
-        let instance = host
-            .retained_nodes
-            .retained_instance(source)
-            .cloned()
-            .expect("content-sized source instance");
-        assert_eq!(host.content_sizes.pending_command_counts(), Some((0, 1)));
-        host.content_sizes
-            .coalesce_stable_height_for_test(&instance, 188.0);
-    });
-
-    for _ in 0..20 {
-        draw(cx);
-    }
-    assert_eq!(
-        runtime
-            .snapshot()
-            .expect("drained content-size graph")
-            .graph()
-            .node(&source)
-            .expect("content-sized source")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 188.0,
-        })
+            .expect("invalidate original content epoch")
     );
     cx.read_entity(&host, |host, _| {
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.has_capacity_wait());
+    });
+    assert_eq!(activity.active_count(), 0);
+    draw(cx);
+    cx.update_entity(&host, |host, cx| {
+        issue_content_height_update(host, source, 188.0);
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+    });
+    for _ in 0..8 {
+        draw(cx);
+    }
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    cx.read_entity(&host, |host, _| {
+        assert_content_size_publication(host, source, 180.0, 188.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.commands.has_pending());
     });
 }
 
 #[open_gpui::test]
-fn environment_invalidation_isolates_a_pending_prefix_callback(cx: &mut open_gpui::TestAppContext) {
+fn environment_invalidation_retires_a_pending_intrinsic_layout(cx: &mut open_gpui::TestAppContext) {
     let (runtime, host, cx) = mount_content_size_scene(cx);
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
     let source = NodeId::from_u128(10);
 
-    let mut prefix_ticket = cx.update_entity(&host, |host, cx| {
-        let version = host
-            .view
-            .graph_snapshot()
-            .expect("environment prefix graph version")
-            .version();
-        let prefix_ticket = host
-            .commands
-            .enqueue(
-                GraphCommand::set_node_data(
-                    version,
-                    NodeId::from_u128(11),
-                    serde_json::json!({ "environment-prefix": true }),
-                )
-                .without_history(),
-                super::OpenGpuiCommandOrigin::Binding,
-            )
-            .expect("queue environment prefix");
+    let activity = cx.update_entity(&host, |host, cx| {
         issue_content_height_update(host, source, 172.0);
-        host.schedule_content_size_prefix(cx);
-        assert!(host.content_sizes.has_prefix_task());
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        let instance = host.retained_nodes.retained_instance(source).unwrap();
+        let activity = host.retained_nodes.get(instance).unwrap().activity.clone();
         assert!(
             host.set_adapter_environment(AdapterEnvironment::new(2, 3, 5, 7), cx)
                 .expect("advance adapter environment")
         );
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
-        assert!(!host.content_sizes.has_prefix_task());
-        prefix_ticket
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.has_capacity_wait());
+        activity
     });
 
     cx.run_until_parked();
     for _ in 0..4 {
         draw(cx);
     }
-    assert!(
-        poll_command_ticket(&mut prefix_ticket)
-            .expect("environment prefix transport")
-            .applied_revision()
-            .is_some()
-    );
-    assert_eq!(
-        runtime
-            .snapshot()
-            .expect("environment-invalidated graph")
-            .graph()
-            .node(&source)
-            .expect("environment-invalidated source")
-            .size,
-        Some(CanvasSize {
-            width: 180.0,
-            height: 100.0,
-        })
-    );
+    assert_eq!(activity.active_count(), 0);
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    cx.read_entity(&host, |host, _| {
+        assert_content_size_publication(host, source, 180.0, 100.0);
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.commands.has_pending());
+    });
 }
 
 #[open_gpui::test]
-fn closing_with_a_pending_content_size_prefix_releases_its_task_and_reservation(
+fn closing_with_pending_intrinsic_layouts_releases_targets_and_mutation_leases(
     cx: &mut open_gpui::TestAppContext,
 ) {
-    let (_runtime, host, cx) = mount_content_size_scene(cx);
+    let (runtime, host, cx) = mount_content_size_scene(cx);
     draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
 
-    let mut prefix_ticket = cx.update_window_entity(&host, |host, window, cx| {
-        let version = host
-            .view
-            .graph_snapshot()
-            .expect("close-prefix graph version")
-            .version();
+    let activities = cx.update_window_entity(&host, |host, window, cx| {
         issue_content_height_update(host, NodeId::from_u128(10), 172.0);
-        let prefix_ticket = host
-            .commands
-            .enqueue(
-                GraphCommand::set_node_data(
-                    version,
-                    NodeId::from_u128(11),
-                    serde_json::json!({ "close-prefix": true }),
-                ),
-                super::OpenGpuiCommandOrigin::Binding,
-            )
-            .expect("queued close prefix");
-        host.schedule_content_size_prefix(cx);
-        assert!(host.content_sizes.has_prefix_task());
+        issue_content_height_update(host, NodeId::from_u128(11), 188.0);
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.pending_len(), 2);
+        let activities = [NodeId::from_u128(10), NodeId::from_u128(11)].map(|node| {
+            let instance = host.retained_nodes.retained_instance(node).unwrap();
+            host.retained_nodes.get(instance).unwrap().activity.clone()
+        });
+        for activity in &activities {
+            assert_eq!(activity.active_count(), 1);
+        }
+        assert!(!host.commands.has_pending());
 
         host.close_in_window(window, cx)
-            .expect("window close drains the prefix and cancels node sizing");
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
-        assert!(!host.content_sizes.has_prefix_task());
-        assert!(host.content_sizes.ready_is_empty());
+            .expect("window close retires pending intrinsic layouts");
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.has_capacity_wait());
         assert!(!host.commands.has_pending());
-        prefix_ticket
+        activities
     });
 
     cx.run_until_parked();
-    assert!(poll_command_ticket(&mut prefix_ticket).is_ok());
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    for activity in activities {
+        assert_eq!(activity.active_count(), 0);
+    }
     cx.read_entity(&host, |host, _| {
         assert_eq!(host.close_reason(), Some(ViewCloseReason::HostClosed));
-        assert_eq!(host.content_sizes.pending_command_counts(), None);
-        assert!(host.content_sizes.ready_is_empty());
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.has_capacity_wait());
+        assert!(!host.content_sizes.needs_frame());
+    });
+}
+
+#[open_gpui::test]
+fn closing_with_intrinsic_capacity_wait_cancels_wakeup_without_a_source_write(
+    cx: &mut open_gpui::TestAppContext,
+) {
+    let (runtime, host, cx) = mount_content_size_scene_for_graph(cx, content_size_capacity_graph());
+    draw(cx);
+    let original = runtime.snapshot().unwrap();
+    let history = runtime.history_state().unwrap();
+    let leases = cx.update_entity(&host, protect_content_size_capacity);
+    cx.update_window_entity(&host, |host, window, cx| {
+        issue_content_height_update(host, NodeId::from_u128(1), 172.0);
+        issue_content_height_update(
+            host,
+            NodeId::from_u128((OPEN_GPUI_DEFAULT_PROTECTED_CAPACITY + 1) as u128),
+            188.0,
+        );
+        host.stage_content_size_layouts(cx);
+        assert_eq!(host.content_sizes.queued_len(), 1);
+        assert_eq!(host.content_sizes.pending_len(), 1);
+        assert!(host.content_sizes.has_capacity_wait());
+        host.close_in_window(window, cx)
+            .expect("close while intrinsic capacity is blocked");
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.has_capacity_wait());
+        assert!(!host.content_sizes.needs_frame());
+    });
+    drop(leases);
+    cx.run_until_parked();
+    assert_content_size_source_unchanged(&runtime, &original, history);
+    cx.read_entity(&host, |host, _| {
+        assert_eq!(host.close_reason(), Some(ViewCloseReason::HostClosed));
+        assert!(!host.content_sizes.has_targets());
+        assert!(!host.content_sizes.has_capacity_wait());
+        assert!(!host.content_sizes.needs_frame());
+        assert!(!host.commands.has_pending());
+        assert_eq!(host.resource_snapshot().protected_instances(), 0);
     });
 }
 
@@ -10394,9 +10635,8 @@ fn assert_settled_host_has_no_pending_work(host: &OpenGpuiSceneHost) {
     let resources = host.resource_snapshot();
     assert!(!host.commands.has_pending());
     assert!(host.frame_transaction.is_none());
-    assert!(host.content_sizes.pending_command_counts().is_none());
-    assert!(!host.content_sizes.has_prefix_task());
-    assert!(host.content_sizes.ready_is_empty());
+    assert!(!host.content_sizes.has_targets());
+    assert!(!host.content_sizes.has_capacity_wait());
     assert!(host.pending_blank_canvas_context.is_none());
     assert!(host.lifecycle_bridge.is_some());
     assert!(host.window_owner.is_some());
@@ -10798,6 +11038,59 @@ fn mount_content_size_scene(
     mount_content_size_scene_for_graph(cx, content_size_graph())
 }
 
+fn external_content_size_facts(
+    graph: jellyflow_core::Graph,
+) -> jellyflow_runtime::graph::ExternalGraphFacts {
+    let incarnations = graph
+        .nodes()
+        .keys()
+        .copied()
+        .map(|node| (node, 1))
+        .collect::<Vec<_>>();
+    jellyflow_runtime::graph::ExternalGraphFacts::new(
+        std::sync::Arc::new(graph),
+        incarnations,
+        [],
+        [],
+    )
+    .expect("complete portless external content source")
+}
+
+fn mount_external_content_size_scene(
+    cx: &mut open_gpui::TestAppContext,
+) -> (
+    jellyflow_runtime::graph::ExternalGraphDocument,
+    Entity<OpenGpuiSceneHost>,
+    &mut open_gpui::VisualTestContext,
+) {
+    let catalog = catalog();
+    let document = jellyflow_runtime::graph::ExternalGraphDocument::new(
+        catalog.clone(),
+        jellyflow_runtime::graph::GraphRuntimePolicy::default(),
+        external_content_size_facts(content_size_graph()),
+    )
+    .expect("external content document");
+    let view = document.attach_view(ViewSessionOptions::default()).unwrap();
+    let policy = OpenGpuiNodeRegistrationPolicy::default().with_size_policy(
+        OpenGpuiNodeSizePolicy::ContentHeight(
+            OpenGpuiContentHeightPolicy::new(80.0, 320.0).unwrap(),
+        ),
+    );
+    let mut registry = OpenGpuiNodeRegistry::builder();
+    register_test_renderer_with_policy(&mut registry, policy, |_, _, cx| cx.new(|_| RootOnlyNode));
+    let captured_host = Rc::new(RefCell::new(None));
+    let scene_host = Rc::clone(&captured_host);
+    let (_scene, cx) = cx.add_window_view(move |_, cx| {
+        let host = cx.new(|_| {
+            OpenGpuiSceneHost::new(view, registry.seal(&catalog).unwrap(), viewport()).unwrap()
+        });
+        *scene_host.borrow_mut() = Some(host.clone());
+        InteractiveScene { host }
+    });
+    let host = captured_host.borrow().clone().unwrap();
+    (document, host, cx)
+}
+
 fn mount_content_size_scene_for_graph(
     cx: &mut open_gpui::TestAppContext,
     graph: jellyflow_core::Graph,
@@ -10806,6 +11099,24 @@ fn mount_content_size_scene_for_graph(
     Entity<OpenGpuiSceneHost>,
     &mut open_gpui::VisualTestContext,
 ) {
+    mount_content_size_scene_with_renderer(cx, graph, |_binding, _window, cx| {
+        cx.new(|_| RootOnlyNode)
+    })
+}
+
+fn mount_content_size_scene_with_renderer<F, V>(
+    cx: &mut open_gpui::TestAppContext,
+    graph: jellyflow_core::Graph,
+    factory: F,
+) -> (
+    GraphRuntime,
+    Entity<OpenGpuiSceneHost>,
+    &mut open_gpui::VisualTestContext,
+)
+where
+    F: Fn(Entity<OpenGpuiNodeBinding>, &mut Window, &mut App) -> Entity<V> + 'static,
+    V: Render + 'static,
+{
     let catalog = catalog();
     let runtime = GraphRuntime::builder(catalog.clone())
         .build(graph)
@@ -10819,9 +11130,7 @@ fn mount_content_size_scene_for_graph(
         ),
     );
     let mut registry = OpenGpuiNodeRegistry::builder();
-    register_test_renderer_with_policy(&mut registry, policy, |_binding, _window, cx| {
-        cx.new(|_| RootOnlyNode)
-    });
+    register_test_renderer_with_policy(&mut registry, policy, factory);
     let captured_host = std::rc::Rc::new(std::cell::RefCell::new(None));
     let scene_host = captured_host.clone();
     let (_scene, cx) = cx.add_window_view(move |_, cx| {
@@ -10850,6 +11159,64 @@ fn issue_content_height_update(host: &mut OpenGpuiSceneHost, node: NodeId, heigh
         .content_sizes
         .issue_stable_height_for_test(&instance, height);
     assert!(host.apply_content_size_effects(effects));
+}
+
+fn protect_content_size_capacity(
+    host: &mut OpenGpuiSceneHost,
+    cx: &mut Context<OpenGpuiSceneHost>,
+) -> Vec<OpenGpuiActivityLease> {
+    (2..=OPEN_GPUI_DEFAULT_PROTECTED_CAPACITY + 1)
+        .map(|index| {
+            let instance = host
+                .retained_nodes
+                .retained_instance(NodeId::from_u128(index as u128))
+                .cloned()
+                .expect("protected intrinsic node");
+            let mount = host.mount_capability(&instance).unwrap();
+            host.retained_nodes
+                .binding_for_mount(&instance, mount)
+                .unwrap()
+                .read(cx)
+                .activity()
+                .acquire(OpenGpuiActivityKind::Focus)
+                .expect("fill protected intrinsic capacity")
+        })
+        .collect()
+}
+
+fn assert_content_size_source_unchanged(
+    runtime: &GraphRuntime,
+    original: &jellyflow_runtime::graph::GraphSnapshot,
+    history: jellyflow_runtime::graph::HistoryState,
+) {
+    let current = runtime.snapshot().expect("intrinsic layout source");
+    assert!(original.ptr_eq(&current));
+    assert_eq!(current.version(), original.version());
+    assert_eq!(runtime.history_state().unwrap(), history);
+}
+
+fn assert_content_size_publication(
+    host: &OpenGpuiSceneHost,
+    node: NodeId,
+    width: f32,
+    height: f32,
+) {
+    let geometry = host
+        .view
+        .geometry_snapshot()
+        .expect("intrinsic layout geometry");
+    let published = geometry
+        .retained_node(node)
+        .expect("retained complete intrinsic layout");
+    assert!(published.is_fresh());
+    assert_eq!(
+        published.canonical_size(),
+        Some(CanvasSize { width, height })
+    );
+    assert_eq!(
+        Some(published.lifetime()),
+        host.view.node_lifetime_key(node).unwrap()
+    );
 }
 
 fn mount_connection_scene_for_graph(

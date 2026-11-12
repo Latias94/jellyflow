@@ -12,7 +12,7 @@ use jellyflow_runtime::geometry::HandlePosition;
 use jellyflow_runtime::graph::{GraphRuntime, GraphRuntimeError};
 use jellyflow_runtime::interaction::CanvasInteractionPhase;
 use jellyflow_runtime::io::GraphFile;
-use jellyflow_runtime::view::{PublishedPortGeometry, ViewSessionOptions};
+use jellyflow_runtime::view::{PublishedPortGeometry, ViewSessionOptions, WeakViewSession};
 use jellyflow_runtime::viewport::ViewportTransform;
 use open_gpui::{
     AppContext, Bounds, Entity, MouseButton, Pixels, ScrollDelta, ScrollEvent, ScrollSource,
@@ -57,6 +57,15 @@ fn native_registry(cx: &mut open_gpui::App) -> OpenGpuiNodeRegistry {
 
 fn frozen_graph_value(graph: &Graph) -> serde_json::Value {
     serde_json::to_value(GraphFile::from_graph(graph.clone())).expect("frozen graph DTO serializes")
+}
+
+fn canonical_workflow_size(view: &WeakViewSession, node: NodeId) -> CanvasSize {
+    let geometry = view.geometry_snapshot().expect("workflow View geometry");
+    let published = geometry.node(node).expect("published workflow node");
+    assert!(published.is_fresh());
+    published
+        .canonical_size()
+        .expect("complete workflow layout carries its canonical size")
 }
 
 #[test]
@@ -389,6 +398,11 @@ fn workflow_measured_surface_fit_publishes_every_intrinsic_size_without_diagnost
 ) {
     cx.update(init_text_input);
     let runtime = Rc::new(native_runtime(workflow_demo_graph().unwrap()).unwrap());
+    let original = runtime
+        .snapshot()
+        .expect("authored workflow before measurement");
+    let original_file = frozen_graph_value(original.graph());
+    let original_history = runtime.history_state().expect("original workflow history");
     let view = runtime.attach_view(ViewSessionOptions::default()).unwrap();
     let weak_view = view.downgrade();
     let (host, cx) = cx.add_window_view(move |_, cx| {
@@ -417,7 +431,15 @@ fn workflow_measured_surface_fit_publishes_every_intrinsic_size_without_diagnost
             .unwrap_or_else(|| panic!("workflow node {node_id:?} has no published geometry"));
         assert!(published.is_fresh());
         assert!(published.bounds().is_positive_finite());
+        assert!(
+            published
+                .canonical_size()
+                .is_some_and(|size| size.is_positive_finite())
+        );
     }
+    assert!(original.ptr_eq(&snapshot));
+    assert_eq!(frozen_graph_value(snapshot.graph()), original_file);
+    assert_eq!(runtime.history_state().unwrap(), original_history);
     cx.read_entity(&host, |host, _| {
         assert_eq!(host.resource_snapshot().protected_instances(), 0);
         assert_eq!(host.resource_snapshot().protected_leases(), 0);
@@ -429,9 +451,11 @@ fn workflow_llm_content_height_converges_with_conflict_content(cx: &mut open_gpu
     cx.update(init_text_input);
     let runtime = Rc::new(native_runtime(workflow_demo_graph().unwrap()).unwrap());
     let llm = workflow_llm_node_id();
-    let initial_size = runtime
+    let original = runtime
         .snapshot()
-        .unwrap()
+        .expect("authored workflow before measurement");
+    let original_history = runtime.history_state().expect("original workflow history");
+    let initial_size = original
         .graph()
         .node(&llm)
         .and_then(|node| node.size)
@@ -445,13 +469,7 @@ fn workflow_llm_content_height_converges_with_conflict_content(cx: &mut open_gpu
     });
 
     draw(cx);
-    let ready_size = runtime
-        .snapshot()
-        .unwrap()
-        .graph()
-        .node(&llm)
-        .and_then(|node| node.size)
-        .expect("converged ready LLM size");
+    let ready_size = canonical_workflow_size(&weak_view, llm);
     assert_eq!(ready_size.width, initial_size.width);
     assert!(
         ready_size.height + 100.0 < initial_size.height,
@@ -470,8 +488,10 @@ fn workflow_llm_content_height_converges_with_conflict_content(cx: &mut open_gpu
             - ready_size.height)
             .abs()
             <= 1.0,
-        "published ready geometry must match the converged document size",
+        "published ready geometry must match its canonical View size at unit zoom",
     );
+    assert!(original.ptr_eq(&runtime.snapshot().unwrap()));
+    assert_eq!(runtime.history_state().unwrap(), original_history);
 
     let model = cx
         .debug_bounds(&workflow_model_selector(llm))
@@ -482,6 +502,8 @@ fn workflow_llm_content_height_converges_with_conflict_content(cx: &mut open_gpu
         .debug_bounds(&workflow_model_option_selector(llm, "claude-3.7-sonnet"))
         .expect("native model option");
     apply_remote_model(&remote_view, "remote-provider-model");
+    let remote_snapshot = runtime.snapshot().expect("remote authored model");
+    let remote_history = runtime.history_state().expect("remote edit history");
     cx.simulate_click(claude.center(), Default::default());
     draw(cx);
 
@@ -489,35 +511,36 @@ fn workflow_llm_content_height_converges_with_conflict_content(cx: &mut open_gpu
         cx.debug_bounds(&workflow_model_conflict_selector(llm))
             .is_some()
     );
-    let conflict_size = runtime
-        .snapshot()
-        .unwrap()
-        .graph()
-        .node(&llm)
-        .and_then(|node| node.size)
-        .expect("converged conflict LLM size");
+    let conflict_size = canonical_workflow_size(&weak_view, llm);
     assert!(
         conflict_size.height > ready_size.height,
         "visible conflict controls must grow the content-authoritative LLM node: \
          ready={ready_size:?}, conflict={conflict_size:?}",
     );
+    assert!(remote_snapshot.ptr_eq(&runtime.snapshot().unwrap()));
+    assert_eq!(runtime.history_state().unwrap(), remote_history);
 
     let reapply = cx
         .debug_bounds(&workflow_model_reapply_selector(llm))
         .expect("model conflict reapply action");
     cx.simulate_click(reapply.center(), Default::default());
     draw(cx);
-    let restored_size = runtime
-        .snapshot()
-        .unwrap()
-        .graph()
-        .node(&llm)
-        .and_then(|node| node.size)
-        .expect("restored ready LLM size");
+    let restored_size = canonical_workflow_size(&weak_view, llm);
     assert!(
         (restored_size.height - ready_size.height).abs() <= 1.0,
         "resolving the conflict must restore the compact ready height: \
          ready={ready_size:?}, restored={restored_size:?}",
+    );
+    let reapplied = runtime.snapshot().expect("reapplied authored model");
+    assert_eq!(reapplied.revision(), remote_snapshot.revision() + 1);
+    assert_eq!(
+        runtime.history_state().unwrap().undo_len(),
+        remote_history.undo_len() + 1
+    );
+    assert_eq!(
+        reapplied.graph().node(&llm).unwrap().size,
+        Some(initial_size),
+        "content growth and shrink must preserve the authored LLM size"
     );
 }
 
@@ -642,11 +665,7 @@ fn native_workflow_controls_commit_graph_facts_and_publish_real_case_ports(
         .unwrap()
         .cases()
         .to_vec();
-    let initial_condition_size = initial
-        .graph()
-        .node(&condition)
-        .and_then(|node| node.size)
-        .expect("content-height condition has a converged persisted size");
+    let initial_condition_size = canonical_workflow_size(&weak_view, condition);
     assert_eq!(initial_branches.len(), 2);
     for branch in &initial_branches {
         assert!(
@@ -721,6 +740,8 @@ fn native_workflow_controls_commit_graph_facts_and_publish_real_case_ports(
     let add = cx
         .debug_bounds(&workflow_condition_add_selector(condition))
         .expect("native add-branch button");
+    let before_add = host_runtime.snapshot().expect("authored graph before Add");
+    let history_before_add = host_runtime.history_state().expect("history before Add");
     cx.simulate_click(add.center(), Default::default());
     for _ in 0..4 {
         draw(cx);
@@ -735,11 +756,7 @@ fn native_workflow_controls_commit_graph_facts_and_publish_real_case_ports(
     let branches = updated_condition.cases();
     assert_eq!(branches.len(), 3);
     let added = branches.last().expect("native Add creates one case");
-    let updated_condition_size = updated
-        .graph()
-        .node(&condition)
-        .and_then(|node| node.size)
-        .expect("resized condition keeps a persisted size");
+    let updated_condition_size = canonical_workflow_size(&weak_view, condition);
     assert!(
         updated_condition_size.height > initial_condition_size.height,
         "adding a visible branch must grow the content-authoritative condition node"
@@ -750,8 +767,24 @@ fn native_workflow_controls_commit_graph_facts_and_publish_real_case_ports(
         .expect("resized condition geometry remains published");
     assert!(
         (condition_geometry.bounds().size.height - updated_condition_size.height).abs() <= 1.0,
-        "published node geometry must agree with the converged graph size"
+        "published node geometry must agree with its canonical View size at unit zoom"
     );
+    assert_eq!(updated.revision(), before_add.revision() + 1);
+    assert_eq!(
+        host_runtime.history_state().unwrap().undo_len(),
+        history_before_add.undo_len() + 1
+    );
+    for (node_id, authored) in initial.graph().nodes() {
+        assert_eq!(
+            updated
+                .graph()
+                .node(node_id)
+                .expect("workflow node remains present")
+                .size,
+            authored.size,
+            "automatic workflow sizing must preserve each authored node size"
+        );
+    }
     for port in [added.port_id(), added.value_port_id()] {
         assert_eq!(
             updated
@@ -962,6 +995,7 @@ fn native_condition_reorder_and_remove_controls_republish_dynamic_port_geometry(
     draw(cx);
 
     let after_up = runtime.snapshot().unwrap();
+    let size_after_up = canonical_workflow_size(&weak_view, condition);
     let after_up_condition = ConditionObservation::from_snapshot(&after_up, condition).unwrap();
     assert_eq!(
         after_up_condition.cases(),
@@ -982,24 +1016,24 @@ fn native_condition_reorder_and_remove_controls_republish_dynamic_port_geometry(
             connected.port_id(),
         ))
         .expect("connected branch Remove button");
+    let history_before_remove = runtime.history_state().expect("history before Remove");
     cx.simulate_click(remove.center(), Default::default());
     draw(cx);
 
     let after_remove = runtime.snapshot().unwrap();
     assert!(
-        after_remove
-            .graph()
-            .node(&condition)
-            .and_then(|node| node.size)
-            .expect("condition size after remove")
-            .height
-            < after_up
-                .graph()
-                .node(&condition)
-                .and_then(|node| node.size)
-                .expect("condition size before remove")
-                .height,
+        canonical_workflow_size(&weak_view, condition).height < size_after_up.height,
         "removing a visible branch must shrink the content-authoritative condition node"
+    );
+    assert_eq!(after_remove.revision(), after_up.revision() + 1);
+    assert_eq!(
+        runtime.history_state().unwrap().undo_len(),
+        history_before_remove.undo_len() + 1
+    );
+    assert_eq!(
+        after_remove.graph().node(&condition).unwrap().size,
+        initial.graph().node(&condition).unwrap().size,
+        "removing a branch changes content and topology without authoring a measured size"
     );
     assert_eq!(
         ConditionObservation::from_snapshot(&after_remove, condition)
@@ -1301,7 +1335,7 @@ fn stale_condition_add_waits_for_refresh_and_explicit_retry_without_render_resub
     assert_eq!(
         generation_after_retry,
         generation_before_retry + 3,
-        "retry publishes one topology patch, one managed invalidation, and one converged size patch"
+        "retry publishes one topology patch, one managed invalidation, and one canonical View size"
     );
     draw(cx);
     draw(cx);
@@ -2032,9 +2066,13 @@ fn condition_discard_selector(node: NodeId) -> String {
 }
 
 fn condition_field_option_selector(node: NodeId, value: &str) -> String {
+    let owner = format!("jellyflow-workflow-condition-field-{}", node.0);
+    let child = "listbox";
+    let value = value.replace('%', "%25").replace(':', "%3A");
     format!(
-        "listbox:jellyflow-workflow-condition-field-{}-listbox:option:{value}",
-        node.0
+        "listbox:%00c{}-{owner}-{}-{child}:option:{value}",
+        owner.len(),
+        child.len(),
     )
 }
 

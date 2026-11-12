@@ -115,6 +115,7 @@ impl MutationDiagnostic {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn is_native_activity_backpressure(&self) -> bool {
         matches!(
             self.kind,
@@ -278,12 +279,6 @@ enum MutationTerminalSignal {
     Closed(ViewCloseReason),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ManagedMutationRetirementPolicy {
-    Terminal,
-    DrainAdmittedWithSurvivors,
-}
-
 enum MutationTerminal<I> {
     Retired {
         intent: Option<I>,
@@ -326,7 +321,6 @@ impl<I> MutationTerminal<I> {
 /// command.
 pub struct OpenGpuiManagedMutation<I> {
     owners: Vec<OpenGpuiManagedMutationOwner>,
-    retirement_policy: ManagedMutationRetirementPolicy,
     admitted_attempt: Option<MutationAttemptId>,
     reconciler: MutationReconciler<I>,
     terminal: Option<MutationTerminal<I>>,
@@ -414,22 +408,6 @@ impl<I> OpenGpuiManagedMutation<I> {
     }
 
     pub(crate) fn mount_set(owners: Vec<OpenGpuiManagedMutationOwner>) -> Option<Self> {
-        Self::mount_set_with_retirement(owners, ManagedMutationRetirementPolicy::Terminal)
-    }
-
-    pub(crate) fn mount_set_draining_admitted(
-        owners: Vec<OpenGpuiManagedMutationOwner>,
-    ) -> Option<Self> {
-        Self::mount_set_with_retirement(
-            owners,
-            ManagedMutationRetirementPolicy::DrainAdmittedWithSurvivors,
-        )
-    }
-
-    fn mount_set_with_retirement(
-        owners: Vec<OpenGpuiManagedMutationOwner>,
-        retirement_policy: ManagedMutationRetirementPolicy,
-    ) -> Option<Self> {
         let primary = owners.first()?;
         let provenance = primary.mount.provenance();
         let mut instances = std::collections::BTreeSet::new();
@@ -441,7 +419,6 @@ impl<I> OpenGpuiManagedMutation<I> {
         }
         Some(Self {
             owners,
-            retirement_policy,
             admitted_attempt: None,
             reconciler: MutationReconciler::default(),
             terminal: None,
@@ -632,31 +609,6 @@ where
         layout_effect: MutationLayoutEffect,
         cx: &mut Context<N>,
     ) -> Result<MutationSettlement, MutationDispatchError> {
-        self.dispatch_with_admission(
-            authoring,
-            command,
-            request,
-            layout_effect,
-            OpenGpuiNodeAuthoring::admit,
-            cx,
-        )
-    }
-
-    pub(crate) fn dispatch_with_admission<N: 'static>(
-        &mut self,
-        authoring: OpenGpuiNodeAuthoring,
-        command: GraphCommand,
-        request: MutationRequest<I>,
-        layout_effect: MutationLayoutEffect,
-        admit: impl FnOnce(
-            OpenGpuiNodeAuthoring,
-            GraphCommand,
-        ) -> Result<
-            crate::command_journal::OpenGpuiAdmittedCommand,
-            OpenGpuiCommandAdmissionError,
-        >,
-        cx: &mut Context<N>,
-    ) -> Result<MutationSettlement, MutationDispatchError> {
         self.synchronize_terminal();
         self.ensure_dispatchable()?;
         if self.has_live_admitted_transport() {
@@ -706,7 +658,7 @@ where
                 return Err(self.fail_not_dispatched(attempt, diagnostic));
             }
         };
-        let admitted = match admit(authoring, command) {
+        let admitted = match authoring.admit(command) {
             Ok(admitted) => admitted,
             Err(error) => return Err(self.handle_admission_failure(attempt, error)),
         };
@@ -908,21 +860,17 @@ where
         self.retention_leases.clear();
         let mut leases = Vec::with_capacity(self.owners.len());
         for owner in &self.owners {
-            let lease = if self.retirement_policy == ManagedMutationRetirementPolicy::Terminal {
-                let task = Rc::downgrade(&self.task);
-                owner
-                    .activity
-                    .acquire_with_revocation(OpenGpuiActivityKind::Mutation, move || {
-                        if let Some(task) = task.upgrade()
-                            && let Ok(mut task) = task.try_borrow_mut()
-                        {
-                            AdmittedCommandTask::shutdown(&mut task);
-                        }
-                    })
-            } else {
-                owner.activity.acquire(OpenGpuiActivityKind::Mutation)
-            }
-            .map_err(MutationDiagnostic::native_activity)?;
+            let task = Rc::downgrade(&self.task);
+            let lease = owner
+                .activity
+                .acquire_with_revocation(OpenGpuiActivityKind::Mutation, move || {
+                    if let Some(task) = task.upgrade()
+                        && let Ok(mut task) = task.try_borrow_mut()
+                    {
+                        AdmittedCommandTask::shutdown(&mut task);
+                    }
+                })
+                .map_err(MutationDiagnostic::native_activity)?;
             leases.push(lease);
         }
         self.retention_leases = leases;
@@ -934,17 +882,10 @@ where
 
     fn same_owner(&self, authoring: &OpenGpuiNodeAuthoring) -> bool {
         let stamp = authoring.stamp();
-        let matches = |owner: &OpenGpuiManagedMutationOwner| {
-            stamp.context.instance() == owner.mount.instance()
-                && stamp.context.mount().is_same_mount(owner.mount.mount())
-                && stamp.context.provenance() == owner.mount.provenance()
-        };
-        match self.retirement_policy {
-            ManagedMutationRetirementPolicy::Terminal => matches(self.primary_owner()),
-            ManagedMutationRetirementPolicy::DrainAdmittedWithSurvivors => {
-                self.owners.iter().any(matches)
-            }
-        }
+        let owner = self.primary_owner();
+        stamp.context.instance() == owner.mount.instance()
+            && stamp.context.mount().is_same_mount(owner.mount.mount())
+            && stamp.context.provenance() == owner.mount.provenance()
     }
 
     fn handle_admission_failure(
@@ -1276,26 +1217,16 @@ where
 
     fn owner_terminal_signal(&self) -> Option<MutationTerminalSignal> {
         let mut retired = false;
-        let mut live = false;
         for owner in &self.owners {
             match owner.mount.mount().state() {
-                OpenGpuiMountState::Live => live = true,
+                OpenGpuiMountState::Live => {}
                 OpenGpuiMountState::Retired => retired = true,
                 OpenGpuiMountState::Closed(reason) => {
                     return Some(MutationTerminalSignal::Closed(reason));
                 }
             }
         }
-        if !retired {
-            return None;
-        }
-        if self.retirement_policy == ManagedMutationRetirementPolicy::DrainAdmittedWithSurvivors
-            && live
-            && self.admitted_attempt.is_some()
-        {
-            return None;
-        }
-        Some(MutationTerminalSignal::Retired)
+        retired.then_some(MutationTerminalSignal::Retired)
     }
 }
 

@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use jellyflow_core::{
     CanvasPoint, CanvasRect, CanvasSize, NodeId, PortDirection, PortId, PortKind, TypeDesc,
 };
-use jellyflow_runtime::geometry::{HandlePosition, ViewSize};
+use jellyflow_runtime::geometry::{HandlePosition, ViewPoint, ViewRect, ViewSize};
 #[cfg(test)]
 use jellyflow_runtime::schema::NodeCatalog;
+use jellyflow_runtime::viewport::ViewportTransform;
 use jellyflow_runtime::{
     graph::DocumentEpoch, graph::GraphRevision, graph::PortInstanceKey, view::FrameNode,
     view::GeometrySnapshot, view::NodeInstanceKey,
@@ -68,6 +69,7 @@ struct NormalizedDetailPortAnchor {
 
 #[derive(Clone, Debug)]
 pub(crate) struct OpenGpuiSemanticZoomState {
+    anchor: OpenGpuiNodeAnchor,
     canonical_origin: CanvasPoint,
     canonical_size: CanvasSize,
     ports: Vec<OpenGpuiOverviewPort>,
@@ -75,6 +77,61 @@ pub(crate) struct OpenGpuiSemanticZoomState {
     structural_signature: Option<OpenGpuiSemanticStructureSignature>,
     expected_layout_generation: u64,
     detail_geometry_freshness: Option<OpenGpuiDetailGeometryFreshness>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenGpuiNodeAnchor {
+    position: CanvasPoint,
+    fraction: CanvasPoint,
+}
+
+impl OpenGpuiNodeAnchor {
+    fn from_frame(frame: &FrameNode) -> Self {
+        let Some(node) = frame.node() else {
+            return Self {
+                position: frame.bounds().origin,
+                fraction: CanvasPoint::default(),
+            };
+        };
+        let normalized = |value: f32| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let fraction = node
+            .origin
+            .map(|origin| CanvasPoint {
+                x: normalized(origin.x),
+                y: normalized(origin.y),
+            })
+            .unwrap_or_default();
+        Self {
+            position: node.pos,
+            fraction,
+        }
+    }
+
+    fn view_bounds(
+        self,
+        size: ViewSize,
+        transform: ViewportTransform,
+        presentation_offset: CanvasPoint,
+    ) -> Option<ViewRect> {
+        let anchor = transform.screen_point_for_canvas(CanvasPoint {
+            x: self.position.x + presentation_offset.x,
+            y: self.position.y + presentation_offset.y,
+        })?;
+        let bounds = ViewRect::new(
+            ViewPoint::new(
+                anchor.x - self.fraction.x * size.width,
+                anchor.y - self.fraction.y * size.height,
+            ),
+            size,
+        );
+        bounds.is_positive_finite().then_some(bounds)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +170,7 @@ impl OpenGpuiSemanticZoomState {
         let canonical_size = authoritative_size(frame).unwrap_or(frame.bounds().size);
         let canonical_origin = authoritative_origin(frame, canonical_size);
         Self {
+            anchor: OpenGpuiNodeAnchor::from_frame(frame),
             canonical_origin,
             canonical_size,
             ports: overview_ports(frame, BTreeMap::new()),
@@ -129,9 +187,8 @@ impl OpenGpuiSemanticZoomState {
     }
 
     pub(crate) fn reconcile(&mut self, frame: &FrameNode, document_epoch: DocumentEpoch) {
-        if let Some(size) = authoritative_size(frame) {
-            self.canonical_size = size;
-        }
+        self.anchor = OpenGpuiNodeAnchor::from_frame(frame);
+        self.canonical_size = authoritative_size(frame).unwrap_or(frame.bounds().size);
         self.canonical_origin = authoritative_origin(frame, self.canonical_size);
         if self.expected_layout_generation != frame.layout_generation() {
             self.expected_layout_generation = frame.layout_generation();
@@ -160,6 +217,19 @@ impl OpenGpuiSemanticZoomState {
             self.canonical_origin,
             self.canonical_size,
         ));
+        self.detail_geometry_freshness = None;
+    }
+
+    pub(crate) fn apply_content_size(&mut self, frame: &FrameNode, size: CanvasSize) {
+        if !size.is_positive_finite() || self.canonical_size == size {
+            return;
+        }
+        self.canonical_size = size;
+        self.canonical_origin = authoritative_origin(frame, size);
+        if let Some(signature) = &mut self.structural_signature {
+            signature.canonical_origin = self.canonical_origin;
+            signature.canonical_size = size;
+        }
         self.detail_geometry_freshness = None;
     }
 
@@ -239,6 +309,16 @@ impl OpenGpuiSemanticZoomState {
         self.canonical_origin
     }
 
+    pub(crate) fn view_bounds(
+        &self,
+        size: ViewSize,
+        transform: ViewportTransform,
+        presentation_offset: CanvasPoint,
+    ) -> Option<ViewRect> {
+        self.anchor
+            .view_bounds(size, transform, presentation_offset)
+    }
+
     pub(crate) fn expected_layout_generation(&self) -> u64 {
         self.expected_layout_generation
     }
@@ -253,18 +333,7 @@ impl OpenGpuiSemanticZoomState {
         presentation: OpenGpuiNodePresentation,
         scale_policy: OpenGpuiNodeScalePolicy,
     ) -> ViewSize {
-        let scale = match (presentation, scale_policy) {
-            (OpenGpuiNodePresentation::Overview, OpenGpuiNodeScalePolicy::SemanticLod(policy)) => {
-                (zoom / policy.overview_enter_zoom()).min(1.0)
-            }
-            (OpenGpuiNodePresentation::Overview, OpenGpuiNodeScalePolicy::ComponentManaged)
-            | (OpenGpuiNodePresentation::Detail, OpenGpuiNodeScalePolicy::ComponentManaged) => zoom,
-            (OpenGpuiNodePresentation::Detail, OpenGpuiNodeScalePolicy::SemanticLod(_)) => 1.0,
-        };
-        ViewSize::new(
-            self.canonical_size.width * scale,
-            self.canonical_size.height * scale,
-        )
+        node_view_size(self.canonical_size, zoom, presentation, scale_policy)
     }
 
     pub(crate) fn overview_element(
@@ -508,8 +577,35 @@ const fn port_side(position: HandlePosition) -> OpenGpuiPortSide {
 }
 
 fn authoritative_size(frame: &FrameNode) -> Option<CanvasSize> {
-    let node = frame.node()?;
-    node.size.filter(|size| size.is_positive_finite())
+    frame
+        .canonical_size()
+        .filter(|size| size.is_positive_finite())
+        .or_else(|| frame.node()?.size.filter(|size| size.is_positive_finite()))
+}
+
+pub(crate) fn node_view_bounds(
+    frame: &FrameNode,
+    size: ViewSize,
+    transform: ViewportTransform,
+) -> Option<ViewRect> {
+    OpenGpuiNodeAnchor::from_frame(frame).view_bounds(size, transform, CanvasPoint::default())
+}
+
+pub(crate) fn node_view_size(
+    canonical_size: CanvasSize,
+    zoom: f32,
+    presentation: OpenGpuiNodePresentation,
+    scale_policy: OpenGpuiNodeScalePolicy,
+) -> ViewSize {
+    let scale = match (presentation, scale_policy) {
+        (OpenGpuiNodePresentation::Overview, OpenGpuiNodeScalePolicy::SemanticLod(policy)) => {
+            (zoom / policy.overview_enter_zoom()).min(1.0)
+        }
+        (OpenGpuiNodePresentation::Overview, OpenGpuiNodeScalePolicy::ComponentManaged)
+        | (OpenGpuiNodePresentation::Detail, OpenGpuiNodeScalePolicy::ComponentManaged) => zoom,
+        (OpenGpuiNodePresentation::Detail, OpenGpuiNodeScalePolicy::SemanticLod(_)) => 1.0,
+    };
+    ViewSize::new(canonical_size.width * scale, canonical_size.height * scale)
 }
 
 fn structural_signature(
@@ -577,7 +673,9 @@ fn overview_ports(
 
 #[cfg(test)]
 mod tests {
-    use jellyflow_core::{GraphBuilder, GraphId, Node, NodeKindKey, Port, PortCapacity, PortKey};
+    use jellyflow_core::{
+        GraphBuilder, GraphId, Node, NodeKindKey, NodeOrigin, Port, PortCapacity, PortKey,
+    };
     use jellyflow_runtime::{
         commands::GraphCommand, commands::IncidentEdgePolicy, commands::NodeGeometryEdit,
         commands::TopologyEdit, commands::TopologyPort, graph::GraphRuntime, view::FrameRequest,
@@ -596,6 +694,13 @@ mod tests {
     fn semantic_runtime(
         ports: &[(PortId, PortDirection, PortKind)],
     ) -> (GraphRuntime, ViewSession) {
+        semantic_runtime_with_origin(ports, None)
+    }
+
+    fn semantic_runtime_with_origin(
+        ports: &[(PortId, PortDirection, PortKind)],
+        origin: Option<NodeOrigin>,
+    ) -> (GraphRuntime, ViewSession) {
         let mut graph = GraphBuilder::new(GraphId::from_u128(0x5e00));
         graph.insert_node(
             test_node_id(),
@@ -603,7 +708,7 @@ mod tests {
                 kind: NodeKindKey::new(TEST_KIND),
                 kind_version: 1,
                 pos: CanvasPoint { x: 40.0, y: 20.0 },
-                origin: None,
+                origin,
                 selectable: None,
                 draggable: None,
                 connectable: None,
@@ -689,6 +794,10 @@ mod tests {
         ports: Vec<OpenGpuiOverviewPort>,
     ) -> OpenGpuiSemanticZoomState {
         OpenGpuiSemanticZoomState {
+            anchor: OpenGpuiNodeAnchor {
+                position: canonical_origin,
+                fraction: CanvasPoint::default(),
+            },
             canonical_origin,
             canonical_size,
             ports,
@@ -850,6 +959,75 @@ mod tests {
         assert_eq!(detail, threshold);
         assert!((below.width / threshold.width - 0.84 / 0.85).abs() < 0.000_01);
         assert!((below.height / threshold.height - 0.84 / 0.85).abs() < 0.000_01);
+    }
+
+    #[test]
+    fn semantic_footprints_preserve_authored_anchor_through_zoom_and_content_changes() {
+        for origin in [
+            NodeOrigin { x: 0.5, y: 0.5 },
+            NodeOrigin { x: 0.25, y: 1.0 },
+        ] {
+            let (_runtime, view) = semantic_runtime_with_origin(&[], Some(origin));
+            let frame = view
+                .frame(frame_request())
+                .expect("anchored semantic frame");
+            let frame_node = &frame.nodes()[0];
+            let mut state =
+                OpenGpuiSemanticZoomState::from_frame(frame_node, frame.document_epoch());
+            let canonical_size = CanvasSize {
+                width: 300.0,
+                height: 240.0,
+            };
+            state.apply_content_size(frame_node, canonical_size);
+            let offset = CanvasPoint { x: 13.0, y: -7.0 };
+            for zoom in [0.5, 1.0, 2.0] {
+                let transform = ViewportTransform::new(CanvasPoint { x: 19.0, y: -11.0 }, zoom)
+                    .expect("anchored transform");
+                let expected_anchor = transform
+                    .screen_point_for_canvas(CanvasPoint {
+                        x: frame_node.node().unwrap().pos.x + offset.x,
+                        y: frame_node.node().unwrap().pos.y + offset.y,
+                    })
+                    .expect("anchored screen position");
+                for presentation in [
+                    OpenGpuiNodePresentation::Detail,
+                    OpenGpuiNodePresentation::Overview,
+                ] {
+                    for policy in [
+                        OpenGpuiNodeScalePolicy::default(),
+                        OpenGpuiNodeScalePolicy::ComponentManaged,
+                    ] {
+                        let size = state.view_size(zoom, presentation, policy);
+                        let bounds = state
+                            .view_bounds(size, transform, offset)
+                            .expect("anchored displayed bounds");
+                        assert!(
+                            (bounds.origin.x + origin.x * bounds.size.width - expected_anchor.x)
+                                .abs()
+                                < 0.000_1
+                        );
+                        assert!(
+                            (bounds.origin.y + origin.y * bounds.size.height - expected_anchor.y)
+                                .abs()
+                                < 0.000_1
+                        );
+                    }
+                }
+                let pinned_size = ViewSize::new(canonical_size.width, canonical_size.height);
+                let pinned = state
+                    .view_bounds(pinned_size, transform, offset)
+                    .expect("pinned detail bounds");
+                assert!(
+                    (pinned.origin.x + origin.x * pinned.size.width - expected_anchor.x).abs()
+                        < 0.000_1
+                );
+                assert!(
+                    (pinned.origin.y + origin.y * pinned.size.height - expected_anchor.y).abs()
+                        < 0.000_1
+                );
+                assert_eq!(state.canonical_size(), canonical_size);
+            }
+        }
     }
 
     #[test]

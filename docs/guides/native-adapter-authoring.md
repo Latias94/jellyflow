@@ -66,8 +66,8 @@ Nonempty command feedback and direct authored mutations return `ExternalMutation
 without closing a valid external View. Geometry-only feedback remains available.
 Renderer-neutral interactions can bind typed external requests as described below. The Open-GPUI
 canvas host provides explicit external transport through its existing journal. Managed
-`GraphCommand` mutations still require a writable `GraphRuntime`; external automatic content-height
-adaptation remains separate work.
+`GraphCommand` mutations still require a writable `GraphRuntime`. Automatic content sizing uses
+View-local complete layout publication for either source kind.
 
 ## External Interaction Requests
 
@@ -163,8 +163,8 @@ Closing the originating View does not close the shared domain or another View.
 
 Custom node property controls for an external domain should use that domain's own typed
 commands and exact basis. The managed `GraphCommand` authoring API remains the standalone
-writer path. Native content measurement still needs the separate View-local canonical-size
-successor before external variable-height controls qualify as a complete consumer.
+writer path. Native intrinsic measurements remain per-View geometry, independent of the
+domain's authored size, revision, history and persistence.
 
 ### Qualified External Request Consumer
 
@@ -250,10 +250,22 @@ on that returned packet, handle the moved commands explicitly, and submit its la
 remainder using the same original token. Do not create a replacement frame to claim that the
 original packet was accepted.
 
-Content-derived size measurements are observations, not same-frame mutations. Queue a stable,
-revision-bound size intent only after render so it enters a later frame and cannot feed back into
-the measurement that produced it. For external sources, use View-local layout feedback rather
-than an authored geometry command.
+Content-derived size measurements are observations, not same-frame mutations. After stable
+native 1:1 samples, stage a mount/content/environment-bound layout target for a later frame.
+Publish its actual unscaled size with `NodeLayoutBuilder::with_canonical_size`, alongside the
+complete root and all real ports. Only original accepted feedback satisfies that target.
+Canonical size and displayed canvas bounds may differ under pinned semantic detail; never
+recover one by dividing the other by zoom.
+
+Both standalone and external Views follow this path. Measurements do not issue graph commands,
+consume journal slots, advance source revisions or alter Undo/Redo. Explicit authored resize
+continues through the original writer and resets obsolete canonical metadata. Old stored graph
+sizes cannot be classified as automatic or authored and remain unchanged.
+
+`GeometrySnapshot::retained_node` exposes accepted metadata for offscreen layout seeds and Fit.
+It does not grant stale geometry hit, port or routing authority. A layout run may consume these
+resolved canonical sizes through `LayoutContext::with_node_sizes` and submit only its authored
+position changes. Separate Views can resolve different sizes for the same source.
 
 ## Native Nodes And Ports
 
@@ -396,3 +408,62 @@ Use Rust `1.95.0`, serial Cargo, one build job and the existing target:
 cargo +1.95.0 nextest run --locked --release -p jellyflow-runtime --lib --tests --test-threads=1 --no-fail-fast --no-tests fail
 cargo +1.95.0 nextest run --locked --release -p jellyflow-open-gpui -p jellyflow-egui --lib --tests --test-threads=1 --no-fail-fast --no-tests fail
 ```
+
+## View-Local Intrinsic Geometry Qualification
+
+The November 13, 2026 Windows/Rust 1.95.0 successor accepts canonical size with the original
+complete layout. Automatic Open-GPUI sizing no longer submits standalone geometry commands.
+The same native path serves immutable external documents and ordinary standalone runtimes.
+Explicit authored resize, original graph identities, history and graph-file formats remain
+with their existing owner.
+
+| Scope | Actual result |
+|---|---|
+| Runtime and optional layout libraries/public consumers | Release 715/715, no skips; run `cb61ac9f-2f0e-4c3b-9063-f475f2ac18ca`. |
+| Open-GPUI and egui libraries/integrations | Release 585/585, no skips; run `92480ab5-b7ed-4544-acb0-b0037a089a8b`. |
+
+The adapter cohort includes the public dual-View external-document workflow in
+`tests/canonical_node_geometry.rs`: native Entity growth/shrink, non-unit zoom and origins,
+complete real ports/routes, eviction/remount, retained offscreen Fit, authored width replacement,
+incomplete-port refusal and recovery. Each View accepts its own canonical sizes while the
+original source and revision remain unchanged. The Runtime/layout consumer additionally
+executes registered layout with one View's dimensions, commits positions only, then exercises
+Undo/Redo and canonical Save/Reopen.
+
+Independent review corrected hidden-target retirement, bounded sampling/publication recovery
+and observer-panic custody. A paused layout releases its protection without fabricating accepted
+geometry. Hidden nodes may keep a valid native mount without a sizing actor; ordinary layout
+invalidation still belongs to the original View. Fresh accepted feedback, not a selected target
+or a matching value alone, satisfies sizing.
+
+These are headless protocol and native-component framework tests. They do not establish physical
+input, desktop GPU execution, foreign platforms, numeric performance budgets, a complete
+domain editor or automatic parent-group expansion.
+
+### Native Workflow Sample Gaps
+
+The separately locked native product sample passes 22/25 across `native_workflow_host` and
+`native_model_options`, run `a03ede78-f08a-493c-9478-a8dc848c63e8`. Its real LLM conflict
+growth/shrink, Condition branch growth/deletion, measured Fit, source/history and model-provider
+controls pass. The complete sample gate remains failing:
+
+- An open model Select crossing semantic zoom reports `DuplicateLayer` in the pinned Select
+  overlay registration.
+- After culling/restoration, a model Select trigger does not complete the expected popup close.
+- At zoom `0.5`, the native press 0.5 px inside the published port hit boundary fails to acquire
+  the exact port.
+
+These failures precede the canonical-size successor. A detached checkout of exact parent
+`3a430b906d8b902bee6a682c436dcdede1de7cd5` first reproduced eight failures in 23 tests, run
+`74448a19-dc39-45fe-ab9d-96d43e2fd622`. Repairing only its stale Model/Field automation selectors
+reaches 20/23 with the same three failures, run `38577a28-759f-46ea-986c-2823064f51a1`.
+The current selector helpers match the fixed framework's scoped `NamedChild` identifiers;
+they do not alter controlled Select behavior. A supported framework observation/selector API
+would remove this private encoding dependency.
+
+Preserve all three assertions as the next product gate. Investigate original Select overlay
+lifetime across presentation changes and culling. For the port, first observe the native Bubble
+target, hit rank, pointer capture, mount validity and exact `begin_port_drag` refusal branch.
+The 22px native hitbox already exists, MouseDown/Up update coordinates, and an extra settled
+frame after the preceding release did not repair the failure. The source review does not yet
+identify its owning defect; it does not justify changing GPUI or inventing another hit index.

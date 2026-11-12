@@ -17,7 +17,9 @@ use crate::activity::{OpenGpuiNodeActivityHandle, OpenGpuiNodeActivityRegistry};
 use crate::authoring::{OpenGpuiNodeAuthoring, OpenGpuiNodeAuthoringError};
 use crate::command_journal::OpenGpuiCommandSink;
 use crate::interaction::OpenGpuiOverlayInteractionBoundary;
-use crate::managed_mutation::{OpenGpuiManagedMutation, OpenGpuiManagedMutationOwner};
+use crate::managed_mutation::OpenGpuiManagedMutation;
+#[cfg(test)]
+use crate::managed_mutation::OpenGpuiManagedMutationOwner;
 use crate::node_drag_handle::OpenGpuiNodeDragHandle;
 use crate::port_handle::{OpenGpuiMeasurementSink, OpenGpuiPortHandle};
 use crate::presentation::{
@@ -750,6 +752,7 @@ impl OpenGpuiNodeBinding {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn managed_mutation_owner(&self) -> OpenGpuiManagedMutationOwner {
         OpenGpuiManagedMutationOwner::new(
             self.mount.context.clone(),

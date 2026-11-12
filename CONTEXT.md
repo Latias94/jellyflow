@@ -62,11 +62,17 @@ the headless crates or recreate a cross-framework UI DSL.
   interactions bind typed external requests and settle from exact original publication receipts,
   adopting the domain's canonical identities. The Open-GPUI canvas can deliver those requests
   through an explicit application handler and its existing journal. Managed `GraphCommand`
-  mutations remain standalone operations; external intrinsic content-height adaptation remains
-  open.
+  mutations remain standalone operations. Automatic intrinsic measurement uses View-local
+  complete layout publication for either source kind; it does not write graph sizes.
 - Attach one `ViewSession` per native canvas; transform, selection, geometry, routing, and frame
   admission remain view-local.
 - Use `GraphCommand::set_node_geometry` for atomic multi-node drag, resize, and layout commits.
+- Carry actual unscaled canonical size with complete node/real-port layout feedback. Retained
+  canonical metadata may seed remount/layout and Fit while stale geometry remains unavailable
+  to hit testing and routing. Explicit authored resize invalidates the old size seed.
+- Supply accepted canonical sizes to `jellyflow-layout::LayoutContext::with_node_sizes` for
+  one layout run. Commit returned positions through the original graph/domain owner; layout
+  inputs and native measurements are not persistent size edits.
 - Use `ViewSession::evaluate_connection`, `port_connection_facts`, and
   `create_from_wire_candidates` for authoritative connection UI decisions.
 - Use `FrameRequest`, `FeedbackCollector`, and complete real-port `NodeLayout` reports for native
@@ -80,6 +86,11 @@ the headless crates or recreate a cross-framework UI DSL.
   runtime interaction session.
 
 ## Testing And Validation
+
+The [intrinsic geometry qualification](docs/guides/native-adapter-authoring.md#view-local-intrinsic-geometry-qualification)
+records the current library/public consumer results. The same guide retains three reproduced
+native Workflow sample failures in popup lifecycle and the zoomed port boundary. Compiling a
+maintained-framework migration does not establish complete product interaction acceptance.
 
 Prefer the smallest meaningful gate for local edits, and record fresh evidence before closing a
 workstream.
