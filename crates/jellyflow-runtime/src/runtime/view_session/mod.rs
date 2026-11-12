@@ -28,9 +28,9 @@ use crate::runtime::commands::{
     ConnectionEdit, ConnectionEvaluation, GraphCommand, GraphCommandIdentity,
 };
 use crate::runtime::graph_runtime::{
-    CreateFromWireCandidates, CreateFromWireQueryError, EdgeInstanceKey, FactChangeMask,
-    GraphRevision, GraphRuntimeError, GraphRuntimePolicy, GraphSnapshot, GraphSource,
-    NodeLifetimeKey, PortConnectionDragQueryOutcome, PortConnectionFacts,
+    CreateFromWireCandidates, CreateFromWireQueryError, EdgeInstanceKey, ExternalGraphFacts,
+    FactChangeMask, GraphRevision, GraphRuntimeError, GraphRuntimePolicy, GraphSnapshot,
+    GraphSource, NodeLifetimeKey, PortConnectionDragQueryOutcome, PortConnectionFacts,
     PortConnectionQueryResult, PortConnectionSummary, PortInstanceKey, RuntimeFactKey, RuntimeId,
     RuntimePatch, RuntimePatchKind, RuntimeProvenance, RuntimeShared, WeakGraphSource,
 };
@@ -1435,9 +1435,20 @@ impl WeakViewSession {
             && self.view.upgrade().is_some_and(|view| view.is_open())
     }
 
+    pub(crate) fn uses_external_document(&self) -> bool {
+        matches!(self.source, WeakGraphSource::External(_))
+    }
+
     pub fn graph_snapshot(&self) -> Result<GraphSnapshot, ViewSessionError> {
         let (_, source) = self.open_capability()?;
         source.snapshot().map_err(Into::into)
+    }
+
+    pub(crate) fn mutation_binding_snapshot(
+        &self,
+    ) -> Result<(GraphSnapshot, Option<Arc<ExternalGraphFacts>>), ViewSessionError> {
+        let (_, source) = self.open_capability()?;
+        source.mutation_binding_snapshot().map_err(Into::into)
     }
 
     pub(crate) fn graph_policy(&self) -> Result<GraphRuntimePolicy, ViewSessionError> {

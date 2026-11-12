@@ -2126,6 +2126,7 @@ fn session_fingerprint(session: &CanvasInteractionSession) -> SessionFingerprint
                 SubmissionBindingPhase::Pending => "pending",
                 SubmissionBindingPhase::NoCommand => "no-command",
                 SubmissionBindingPhase::Command(_) => "command",
+                SubmissionBindingPhase::External { .. } => "external",
             };
             (binding.ticket, phase)
         }),

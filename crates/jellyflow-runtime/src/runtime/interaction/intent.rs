@@ -70,6 +70,74 @@ impl SelectionBaseline {
     }
 }
 
+/// Semantic graph mutation data resolved from one fresh interaction snapshot.
+///
+/// These values describe an operation without granting dispatch authority. Runtime commands and
+/// external requests retain their own submission ownership and freshness requirements.
+#[derive(Debug, Clone)]
+pub enum GraphMutationIntent {
+    Connection {
+        binding: ConnectionGestureBinding,
+        target: GraphConnectionTarget,
+    },
+    MoveNodes(Vec<NodeGeometryEdit>),
+    DeleteEdge(EdgeInstanceKey),
+    DeleteSelection {
+        nodes: Vec<NodeLifetimeKey>,
+        edges: Vec<EdgeInstanceKey>,
+    },
+}
+
+impl GraphMutationIntent {
+    pub(super) fn into_command(self, version: GraphVersion) -> GraphCommand {
+        match self {
+            Self::Connection { binding, target } => {
+                let (target, topology) = match target {
+                    GraphConnectionTarget::Existing(instance) => {
+                        (instance.port(), TopologyEdit::new())
+                    }
+                    GraphConnectionTarget::CreateFromWire { target, creation } => {
+                        (target, creation.into_topology_edit())
+                    }
+                };
+                GraphCommand::topology(
+                    version,
+                    topology.connection(binding.edit_for_target(target)),
+                )
+            }
+            Self::MoveNodes(edits) => {
+                GraphCommand::set_node_geometry(version, edits).with_label("Move nodes")
+            }
+            Self::DeleteEdge(instance) => {
+                GraphCommand::disconnect(version, instance.edge()).with_label("Delete edge")
+            }
+            Self::DeleteSelection { nodes, edges } => {
+                let mut topology = TopologyEdit::new();
+                for member in edges {
+                    topology = topology.connection(ConnectionEdit::disconnect(member.edge()));
+                }
+                for member in nodes {
+                    topology = topology.remove_node(member.node(), IncidentEdgePolicy::Cascade);
+                }
+                GraphCommand::topology(version, topology).with_label("Delete selection")
+            }
+        }
+    }
+}
+
+/// An existing connection endpoint or the complete prospective node creation.
+///
+/// The node and port records remain inspectable by an external domain that owns canonical
+/// identities. Constructing this value does not validate it or authorize its publication.
+#[derive(Debug, Clone)]
+pub enum GraphConnectionTarget {
+    Existing(PortInstanceKey),
+    CreateFromWire {
+        target: PortId,
+        creation: NodeCreation,
+    },
+}
+
 /// Closed connection target authority retained through freshness and settlement.
 ///
 /// Keeping the target and its optional topology in one enum makes impossible combinations
@@ -82,7 +150,7 @@ pub(super) enum ConnectionCommitTarget {
         target: PortId,
         node: NodeId,
         ports: Arc<[PortId]>,
-        edit: Arc<TopologyEdit>,
+        creation: NodeCreation,
     },
 }
 
@@ -117,7 +185,7 @@ impl ConnectionCommitTarget {
             target,
             node,
             ports: ports.into(),
-            edit: Arc::new(creation.into_topology_edit()),
+            creation,
         })
     }
 
@@ -189,15 +257,6 @@ impl ConnectionCommitTarget {
             }
         }
     }
-
-    fn into_edit(self) -> TopologyEdit {
-        match self {
-            Self::Existing(_) => TopologyEdit::new(),
-            Self::CreateFromWire { edit, .. } => {
-                Arc::try_unwrap(edit).unwrap_or_else(|shared| shared.as_ref().clone())
-            }
-        }
-    }
 }
 
 /// A session-owned graph mutation that is sealed inside an opaque submission before it leaves the
@@ -247,10 +306,10 @@ impl FreshGraphMutation {
     }
 
     /// Resolves this sealed intent against the supplied authoritative snapshot.
-    pub(super) fn to_command(
+    pub(super) fn resolve(
         &self,
         snapshot: &GraphSnapshot,
-    ) -> Result<Option<GraphCommand>, FreshGraphMutationBindError> {
+    ) -> Result<Option<GraphMutationIntent>, FreshGraphMutationBindError> {
         match &self.0 {
             FreshGraphMutationAuthority::Connection {
                 binding,
@@ -322,19 +381,25 @@ impl FreshGraphMutation {
                         current: snapshot.version(),
                     });
                 }
-                Ok(Some(GraphCommand::topology(
-                    snapshot.version(),
-                    target
-                        .clone()
-                        .into_edit()
-                        .connection(binding.edit_for_target(target.port())),
-                )))
+                let target = match target {
+                    ConnectionCommitTarget::Existing(instance) => {
+                        GraphConnectionTarget::Existing(*instance)
+                    }
+                    ConnectionCommitTarget::CreateFromWire {
+                        target, creation, ..
+                    } => GraphConnectionTarget::CreateFromWire {
+                        target: *target,
+                        creation: creation.clone(),
+                    },
+                };
+                Ok(Some(GraphMutationIntent::Connection {
+                    binding: binding.clone(),
+                    target,
+                }))
             }
-            FreshGraphMutationAuthority::MoveNodes(intent) => intent.clone().into_command(snapshot),
-            FreshGraphMutationAuthority::DeleteEdge(intent) => (*intent).into_command(snapshot),
-            FreshGraphMutationAuthority::DeleteSelection(intent) => {
-                intent.clone().into_command(snapshot)
-            }
+            FreshGraphMutationAuthority::MoveNodes(intent) => intent.resolve(snapshot),
+            FreshGraphMutationAuthority::DeleteEdge(intent) => (*intent).resolve(snapshot),
+            FreshGraphMutationAuthority::DeleteSelection(intent) => intent.resolve(snapshot),
         }
     }
 
@@ -343,7 +408,8 @@ impl FreshGraphMutation {
         self,
         snapshot: &GraphSnapshot,
     ) -> Result<Option<GraphCommand>, FreshGraphMutationBindError> {
-        self.to_command(snapshot)
+        self.resolve(snapshot)
+            .map(|intent| intent.map(|intent| intent.into_command(snapshot.version())))
     }
 }
 
@@ -445,10 +511,10 @@ impl EdgeDeletionIntent {
         self.instance.edge()
     }
 
-    fn into_command(
+    fn resolve(
         self,
         snapshot: &GraphSnapshot,
-    ) -> Result<Option<GraphCommand>, FreshGraphMutationBindError> {
+    ) -> Result<Option<GraphMutationIntent>, FreshGraphMutationBindError> {
         let edge = self.instance.edge();
         if self.instance.provenance() != snapshot.provenance() {
             return Err(FreshGraphMutationBindError::EdgeDeleteForeignRuntime { edge });
@@ -470,9 +536,7 @@ impl EdgeDeletionIntent {
                 current: snapshot.version(),
             });
         }
-        Ok(Some(
-            GraphCommand::disconnect(snapshot.version(), edge).with_label("Delete edge"),
-        ))
+        Ok(Some(GraphMutationIntent::DeleteEdge(self.instance)))
     }
 }
 
@@ -555,10 +619,10 @@ impl SelectionDeletionIntent {
         self.edges.iter().map(|member| member.edge())
     }
 
-    fn into_command(
-        self,
+    fn resolve(
+        &self,
         snapshot: &GraphSnapshot,
-    ) -> Result<Option<GraphCommand>, FreshGraphMutationBindError> {
+    ) -> Result<Option<GraphMutationIntent>, FreshGraphMutationBindError> {
         if self.provenance != snapshot.provenance() {
             return Err(FreshGraphMutationBindError::SelectionForeignRuntime);
         }
@@ -609,15 +673,11 @@ impl SelectionDeletionIntent {
             });
         }
 
-        let mut topology = TopologyEdit::new();
-        for member in self.edges.iter() {
-            topology = topology.connection(ConnectionEdit::disconnect(member.edge()));
-        }
-        for member in self.nodes.iter() {
-            topology = topology.remove_node(member.node(), IncidentEdgePolicy::Cascade);
-        }
-        Ok((!topology.is_empty()).then(|| {
-            GraphCommand::topology(snapshot.version(), topology).with_label("Delete selection")
+        Ok((!self.nodes.is_empty() || !self.edges.is_empty()).then(|| {
+            GraphMutationIntent::DeleteSelection {
+                nodes: self.nodes.to_vec(),
+                edges: self.edges.to_vec(),
+            }
         }))
     }
 }
@@ -794,10 +854,10 @@ impl RelativeNodeMoveIntent {
         Some(Self { cohort, delta })
     }
 
-    fn into_command(
-        self,
+    fn resolve(
+        &self,
         snapshot: &GraphSnapshot,
-    ) -> Result<Option<GraphCommand>, FreshGraphMutationBindError> {
+    ) -> Result<Option<GraphMutationIntent>, FreshGraphMutationBindError> {
         let delta = feasible_cohort_delta(snapshot, &self.cohort, self.delta)?;
         let Some(delta) = delta else {
             return Ok(None);
@@ -834,9 +894,7 @@ impl RelativeNodeMoveIntent {
             }
             edits.push(NodeGeometryEdit::new(node).with_position(position));
         }
-        Ok(Some(
-            GraphCommand::set_node_geometry(snapshot.version(), edits).with_label("Move nodes"),
-        ))
+        Ok(Some(GraphMutationIntent::MoveNodes(edits)))
     }
 }
 
@@ -908,6 +966,8 @@ fn clamp_shared_axis(requested: f32, min: f32, max: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    mod normalization;
+
     use jellyflow_core::core::{
         CanvasSize, Edge, EdgeId, EdgeKind, Graph, GraphBuilder, GraphId, Node, NodeKindKey, Port,
         PortCapacity, PortDirection, PortId, PortKey, PortKind,

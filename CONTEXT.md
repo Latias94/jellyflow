@@ -1,6 +1,6 @@
 # Jellyflow Project Context
 
-Last updated: 2026-11-12
+Last updated: 2026-11-13
 
 This file is the high-signal navigation context for agents working in this repository. Shipped code
 and executable tests define current behavior. The adapter-authoring guide records the current
@@ -57,9 +57,11 @@ the headless crates or recreate a cross-framework UI DSL.
 
 - Use `GraphRuntime` for authoritative graph snapshots, version-checked commands, history, and fan-out.
 - Use `ExternalGraphFacts` / `ExternalGraphDocument` when another domain owns mutations and
-  persistence. Publish complete immutable facts with incarnation observations; keep exact
-  external domain basis separately and reset on domain replacement. External Views support
-  read/local/layout work, but asynchronous native authored intents and completions remain open.
+  persistence. Publish complete immutable facts with incarnation observations, retain one
+  immutable owner basis with those facts and reset on domain replacement. Renderer-neutral
+  interactions bind typed external requests and settle from exact original publication receipts,
+  adopting the domain's canonical identities. Native journal/managed-mutation transport and
+  intrinsic content-height adaptation remain open.
 - Attach one `ViewSession` per native canvas; transform, selection, geometry, routing, and frame
   admission remain view-local.
 - Use `GraphCommand::set_node_geometry` for atomic multi-node drag, resize, and layout commits.

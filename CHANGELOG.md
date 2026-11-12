@@ -8,6 +8,9 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 
 ### Breaking Changes
 
+- Exhaustive matches on `InteractionSubmissionSettlementEvidence` must handle `External`.
+  Choose `bind_external_submission` for an external document; standalone `bind_submission`
+  explicitly refuses the wrong writer while returning the original submission.
 - Pin the retained adapter and native product example to maintained Open-GPUI Git revision
   `f75c10b2a9bf7b4dcb2c8c2aa446203997601369`. Applications must use that same framework source;
   the earlier registry `0.2.0` API is not interchangeable with the maintained packages.
@@ -20,6 +23,11 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 
 ### Added
 
+- Typed external canvas requests retain the original interaction, graph snapshot and optional
+  immutable owner basis. Exact original publication receipts settle accepted work, including
+  canonical node/port/edge adoption, without another document writer or history. Invalid
+  evidence retains the request for repair; unknown delivered work cannot be inferred successful
+  from a later observation or automatically retried.
 - `ExternalGraphFacts` and `ExternalGraphDocument` publish an external domain's immutable graph
   and complete live-incarnation observations to ordinary independent Views, without creating
   another writable runtime or history. Version-checked publication preserves unchanged native
@@ -31,8 +39,8 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 
 - Separate private graph facts, indices and query implementation from command history and
   mutation hooks. Views now read either the standalone runtime or an external immutable source.
-  Asynchronous external edit intents/completions and native automatic content-height writeback
-  remain outside this read interface.
+  Native external journal/managed-mutation transport and automatic content-height adaptation
+  remain separate from the renderer-neutral request interface.
 - Publish node, port and content measurements only through the original accepted-frame callbacks
   before submitting the complete view feedback. Targeted input and explicit wheel intent retain
   framework ownership of event routing, focus and pointer capture.

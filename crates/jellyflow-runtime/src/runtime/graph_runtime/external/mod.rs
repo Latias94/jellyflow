@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use jellyflow_core::core::{GraphId, NodeId};
 
-use crate::runtime::unwind::{resume, suppress};
+use crate::runtime::unwind::{PanicCollector, suppress};
 use crate::runtime::view_session::{
     AttachViewError, ViewCloseReason, ViewGeneration, ViewId, ViewSession, ViewSessionOptions,
     ViewShared,
@@ -59,7 +59,7 @@ pub enum ExternalGraphError {
 
 pub(super) struct ExternalState {
     pub(super) read: GraphReadState,
-    facts: ExternalGraphFacts,
+    pub(super) facts: Arc<ExternalGraphFacts>,
     next_incarnation: u64,
     next_view_id: u64,
 }
@@ -118,7 +118,7 @@ impl ExternalGraphDocument {
                 publishing: Cell::new(false),
                 state: RefCell::new(ExternalState {
                     read,
-                    facts,
+                    facts: Arc::new(facts),
                     next_incarnation,
                     next_view_id: 1,
                 }),
@@ -178,9 +178,10 @@ impl ExternalGraphDocument {
     /// Publishes one new observation of the same external document incarnation.
     ///
     /// A successful call always advances the view version, including equal authored values.
-    /// The caller retains its original domain basis separately and must not republish an
-    /// unchanged observation merely to query it. Preparation scans the complete facts and
-    /// rebuilds the read index; this API makes no incremental publication-cost claim.
+    /// Facts may retain the original immutable domain basis alongside the graph. The caller
+    /// must not republish an unchanged observation merely to query it. Preparation scans the
+    /// complete facts and rebuilds the read index; this API makes no incremental
+    /// publication-cost claim.
     pub fn publish(
         &self,
         expected: GraphVersion,
@@ -212,7 +213,7 @@ impl ExternalGraphDocument {
             return Err(ExternalGraphError::ReentrantPublication);
         }
         let guard = PublicationGuard(&self.shared.publishing);
-        let (patch, sessions) = {
+        let (patch, sessions, previous_facts) = {
             let mut state = self
                 .shared
                 .state
@@ -287,15 +288,18 @@ impl ExternalGraphDocument {
             };
             let sessions = self.shared.views.collect_open_for_patch();
             state.read = read;
-            state.facts = facts;
+            let previous_facts = std::mem::replace(&mut state.facts, Arc::new(facts));
             state.next_incarnation = next_incarnation;
-            (patch, sessions)
+            (patch, sessions, previous_facts)
         };
         self.shared
             .notifications
             .apply_and_queue_patch(&patch, &sessions);
+        let mut panics = PanicCollector::default();
+        panics.catch(|| drop(previous_facts));
         drop(guard);
-        resume(self.shared.notifications.drain(None));
+        panics.record(self.shared.notifications.drain(None));
+        panics.resume();
         Ok(patch)
     }
 }

@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -12,12 +13,29 @@ use super::{ExternalGraphError, ExternalIncarnationIssue};
 /// Incarnation numbers are source observations, not command capabilities. Change the number
 /// when an entity is removed and restored, including changes coalesced between observations.
 /// The source still issues its own opaque native identities and validates publication versions.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExternalGraphFacts {
     pub(super) graph: Arc<Graph>,
     pub(super) nodes: BTreeMap<NodeId, u64>,
     pub(super) ports: BTreeMap<PortId, u64>,
     pub(super) edges: BTreeMap<EdgeId, u64>,
+    owner_basis: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ExternalGraphFacts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExternalGraphFacts")
+            .field("graph", &self.graph)
+            .field("nodes", &self.nodes)
+            .field("ports", &self.ports)
+            .field("edges", &self.edges)
+            .field(
+                "owner_basis",
+                &self.owner_basis.as_ref().map(|_| "<opaque>"),
+            )
+            .finish()
+    }
 }
 
 impl ExternalGraphFacts {
@@ -43,11 +61,26 @@ impl ExternalGraphFacts {
             nodes,
             ports,
             edges,
+            owner_basis: None,
         })
     }
 
     pub fn graph(&self) -> &Arc<Graph> {
         &self.graph
+    }
+
+    /// Retains one immutable owner observation alongside this publication's graph facts.
+    ///
+    /// Replaces any previous observation. Clones share the original allocation; the runtime
+    /// neither interprets the value nor treats it as a mutation capability.
+    pub fn with_owner_basis<T: Any + Send + Sync>(mut self, basis: Arc<T>) -> Self {
+        self.owner_basis = Some(basis);
+        self
+    }
+
+    /// Returns the original observation only when its concrete type matches `T`.
+    pub fn owner_basis<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.owner_basis.as_deref()?.downcast_ref()
     }
 }
 

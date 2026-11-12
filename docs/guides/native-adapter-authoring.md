@@ -64,9 +64,81 @@ Views retain independent selection, navigation and accepted layout. Closing one 
 the others and the external document intact. Dropping the source terminalizes its Views.
 Nonempty command feedback and direct authored mutations return `ExternalMutationRequired`
 without closing a valid external View. Geometry-only feedback remains available.
-This read interface does not yet provide asynchronous external edit intents, their exact
-completions, or native automatic content-height writeback. Existing native managed mutations
-continue to require a writable `GraphRuntime`.
+Renderer-neutral interactions can bind typed external requests as described below. Existing
+native journal and managed-mutation adapters still require a writable `GraphRuntime`; the
+external native transport and automatic content-height adaptation remain separate work.
+
+## External Interaction Requests
+
+Retain the domain's immutable document/revision and identity mapping in
+`ExternalGraphFacts::with_owner_basis(Arc<T>)`. Binding captures that observation and the graph
+snapshot under one original read borrow. This single optional value is not a writer, callback,
+metadata registry or history. Without an observation, the generic interface remains usable,
+but the application must retain another exact association with its original domain basis.
+
+Use `CanvasInteractionSession::bind_external_submission` for an external source and take its
+move-only `ExternalGraphRequest` from the returned `BoundInteractionSubmission`. Standalone
+`bind_submission` refuses that source and returns the original unbound submission; external
+binding likewise refuses a standalone writer. Both paths use the original ticket, binding
+checks, cancellation rules and drop lease.
+
+Inspect `GraphMutationIntent` for a validated connection, movement or deletion. It contains
+semantic data rather than an opaque `GraphCommand`. The standalone runtime lowers the same
+normalized data through its existing command path. For creation from a wire, the complete
+`NodeCreation` describes the proposed kind and ports; its proposed identities are not an
+external allocator's result.
+
+Dispatch once through the original domain. On acceptance, publish that operation's exact
+post-command immutable facts and retain its original `RuntimePatch`. Consume the request with
+`accept(patch, effect, connection)`; connection completion supplies the actual canonical edge,
+opposite endpoint and optional created node. Validation checks source, predecessor, document
+epoch, requested effects and canonical live identities. A Noop publication preserves authored
+facts and live identities. Invalid evidence returns the original request and supplied receipt
+through `ExternalGraphCompletionFailure::into_parts` for explicit repair.
+
+For creation, `ExternalCreatedNodeIdentity` supplies the complete one-to-one mapping from
+proposed ports to canonical ports. Derive this semantic correspondence from the original
+domain result, including dynamically allocated keys. The selected target must match that
+mapping; equal direction or port kind cannot identify one branch among several outputs.
+Validation also checks full port coverage, fresh ownership, kind/version and placement.
+
+Retiring an old owner observation occurs after the new source state and View fanout are
+installed, outside the mutable state borrow. A destructor panic is propagated after the
+existing notification drain; it cannot leave the new graph paired with an old basis or
+partially advanced incarnation allocator.
+
+Retain each operation's receipt before publishing subsequent observations. A delayed result A
+can settle from its original receipt after B is current; settlement never republishes A.
+For a refused operation, consume its original request with `reject`. Deliver the resulting
+`InteractionSubmissionSettlementEvidence::External` to the original session and bound
+submission. Wrong completion identity retains both authorities in `StillBound`. Reset retires
+the old binding even when bytes and stable IDs are equal.
+
+NotDispatched and OutcomeUnknown retain their existing distinct meanings. Dropping a taken
+request does not establish refusal. Unknown external connection work cannot become successful
+from coincidental proposed IDs or a later revision and offers no speculative retry. Definite
+success adopts canonical identities but still waits for the original View's accepted geometry
+and route publication. Closing a View does not reexecute or cancel a domain operation already
+admitted by another owner.
+
+### Qualified External Request Consumer
+
+The November 13, 2026 Windows/Rust 1.95.0 qualification passes the Runtime library and public
+Source/interaction consumers 647/647, no skips, run
+`66e1e4b8-89ff-4379-9c82-4b6e867683cd`. It includes 16 crate-external interaction tests,
+canonical publication/ABA controls and panicking owner-observation retirement. Existing
+Open-GPUI/egui adapter libraries and integrations pass 560/560, no skips, run
+`ea4e72b4-910e-4cb0-a295-1b7a3ea90154`.
+
+The independently compiled Nara Dialogue domain/graph/Session/file consumer passes 110/110,
+run `644140b2-b3e8-4ed1-a57a-3506e9de829e`, using its original document, allocator, history
+and persistence. Canonical allocations, dynamic port mapping, both reconnection directions,
+creation during reconnection, delayed receipts, Noop, refusal and Save/Reopen are exercised.
+All-target correctness Clippy, formatting, document checks and independent source review pass
+within that scope. Nonblocking enum-size warnings remain. These are protocol/CPU/file results;
+native asynchronous journal delivery, content-height adaptation and physical input remain
+unqualified by this consumer. Complete publication still scans facts and rebuilds indices;
+no incremental-cost or frame-time improvement is claimed.
 
 ## Frame Protocol
 

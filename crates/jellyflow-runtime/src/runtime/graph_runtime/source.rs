@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use jellyflow_core::core::{EdgeId, NodeId, PortId};
 
@@ -10,8 +11,8 @@ use super::index::IncidentNodeQuery;
 use super::notifications::NotificationBatchGuard;
 use super::{
     AdapterFrameNodeFacts, AdapterNodeRuntimeFacts, ConnectionAdmissionCursor,
-    ConnectionAdmissionOutcome, EdgeInstanceKey, GraphReadState, GraphRuntimeError,
-    GraphRuntimePolicy, GraphSnapshot, GraphVersion, NodeLifetimeKey,
+    ConnectionAdmissionOutcome, EdgeInstanceKey, ExternalGraphFacts, GraphReadState,
+    GraphRuntimeError, GraphRuntimePolicy, GraphSnapshot, GraphVersion, NodeLifetimeKey,
     PortConnectionDragQueryOutcome, PortConnectionFacts, PortConnectionQueryResult,
     PortConnectionSummary, PortConnectionSummaryBatch, PortInstanceKey, RuntimeShared,
 };
@@ -71,6 +72,31 @@ impl GraphSource {
 
     pub(crate) fn snapshot(&self) -> Result<GraphSnapshot, GraphRuntimeError> {
         self.read(GraphReadState::snapshot)
+    }
+
+    /// Captures graph identity and optional external facts under one source read borrow.
+    pub(crate) fn mutation_binding_snapshot(
+        &self,
+    ) -> Result<(GraphSnapshot, Option<Arc<ExternalGraphFacts>>), GraphRuntimeError> {
+        if !self.is_alive() {
+            return Err(GraphRuntimeError::RuntimeUnavailable);
+        }
+        match self {
+            Self::Runtime(source) => {
+                let state = source
+                    .state
+                    .try_borrow()
+                    .map_err(|_| GraphRuntimeError::Busy)?;
+                Ok((state.read.snapshot(), None))
+            }
+            Self::External(source) => {
+                let state = source
+                    .state
+                    .try_borrow()
+                    .map_err(|_| GraphRuntimeError::Busy)?;
+                Ok((state.read.snapshot(), Some(Arc::clone(&state.facts))))
+            }
+        }
     }
 
     pub(crate) fn policy(&self) -> Result<GraphRuntimePolicy, GraphRuntimeError> {

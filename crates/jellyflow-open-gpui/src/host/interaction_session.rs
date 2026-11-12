@@ -865,6 +865,13 @@ impl OpenGpuiNativeInteractionOwner {
             InteractionSubmissionSettlementEvidence::Command(completion) => {
                 completion.applied_revision()
             }
+            InteractionSubmissionSettlementEvidence::External(completion) => completion
+                .publication()
+                .filter(|_| {
+                    completion.effect()
+                        == Some(jellyflow_runtime::interaction::ExternalGraphEffect::Applied)
+                })
+                .map(|patch| patch.to_revision()),
             InteractionSubmissionSettlementEvidence::NoCommand
             | InteractionSubmissionSettlementEvidence::NotDispatched
             | InteractionSubmissionSettlementEvidence::OutcomeUnknown => None,

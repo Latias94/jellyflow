@@ -39,9 +39,13 @@ use crate::runtime::viewport::{
 use crate::schema::NodeCreation;
 
 use super::connection_settlement::{
-    ConnectionSettlementIntent, ConnectionSettlementOwner, ConnectionSettlementReconciliation,
-    ConnectionSettlementResolutionKind, ConnectionSettlementRetry, ConnectionSettlementRetryError,
-    ConnectionSettlementRetryOutcome,
+    ConnectionPublicationProof, ConnectionSettlementIntent, ConnectionSettlementOwner,
+    ConnectionSettlementReconciliation, ConnectionSettlementResolutionKind,
+    ConnectionSettlementRetry, ConnectionSettlementRetryError, ConnectionSettlementRetryOutcome,
+};
+use super::external_submission::{
+    ExternalGraphCompletion, ExternalGraphCompletionResult, ExternalGraphEffect,
+    ExternalGraphRequest, ExternalGraphRequestIdentity,
 };
 use super::intent::{
     ConnectionCommitTarget, EdgeDeletionIntent, FreshGraphMutation, FreshGraphMutationBindError,
@@ -1069,6 +1073,10 @@ pub enum InteractionGraphSubmissionBindError {
     SubmissionAlreadyBound,
     #[error("the interaction session belongs to another runtime or view generation")]
     ForeignInteractionFacts,
+    #[error("this source requires external document request transport")]
+    ExternalTransportRequired,
+    #[error("this source requires standalone runtime command transport")]
+    RuntimeTransportRequired,
     #[error(transparent)]
     Mutation(#[from] FreshGraphMutationBindError),
 }
@@ -1156,7 +1164,7 @@ impl InteractionGraphSubmissionAbandonFailure {
     }
 }
 
-/// Single-use post-bind authority for one interaction command transport.
+/// Single-use post-bind authority for one interaction mutation transport.
 ///
 /// The command may be taken exactly once for dispatch. The remaining value is the only authority
 /// accepted by [`CanvasInteractionSession::settle_submission`], so adapters cannot accidentally
@@ -1166,8 +1174,14 @@ impl InteractionGraphSubmissionAbandonFailure {
 pub struct BoundInteractionSubmission {
     ticket: InteractionTicketId,
     phase: SubmissionBindingPhase,
-    command: Option<GraphCommand>,
+    payload: Option<BoundSubmissionPayload>,
     lease: SubmissionLease,
+}
+
+#[derive(Debug)]
+enum BoundSubmissionPayload {
+    Command(GraphCommand),
+    External(ExternalGraphRequest),
 }
 
 impl BoundInteractionSubmission {
@@ -1177,14 +1191,30 @@ impl BoundInteractionSubmission {
 
     /// Takes the command for dispatch.
     ///
-    /// A `None` result means either this binding is a runtime no-op or the command was already
-    /// taken. Settlement still validates the binding phase and submitted evidence.
+    /// A `None` result means this binding has no runtime command or it was already taken.
+    /// External bindings expose `take_external_request` instead. Choosing the wrong accessor
+    /// leaves its payload intact and cannot turn that binding into a no-command settlement.
     pub fn take_command(&mut self) -> Option<GraphCommand> {
-        let command = self.command.take();
-        if command.is_some() {
-            self.lease.mark_command_taken();
+        if !matches!(self.payload, Some(BoundSubmissionPayload::Command(_))) {
+            return None;
         }
-        command
+        let Some(BoundSubmissionPayload::Command(command)) = self.payload.take() else {
+            unreachable!();
+        };
+        self.lease.mark_command_taken();
+        Some(command)
+    }
+
+    /// Takes the original external request once, without lowering it to a runtime command.
+    pub fn take_external_request(&mut self) -> Option<ExternalGraphRequest> {
+        if !matches!(self.payload, Some(BoundSubmissionPayload::External(_))) {
+            return None;
+        }
+        let Some(BoundSubmissionPayload::External(request)) = self.payload.take() else {
+            unreachable!();
+        };
+        self.lease.mark_command_taken();
+        Some(request)
     }
 
     fn disarm(&self) {
@@ -1300,6 +1330,7 @@ enum DroppedSubmissionDisposition {
 #[allow(clippy::large_enum_variant)]
 pub enum InteractionSubmissionSettlementEvidence {
     Command(CommandExecutionCompletion),
+    External(ExternalGraphCompletion),
     NoCommand,
     NotDispatched,
     OutcomeUnknown,
@@ -1711,6 +1742,10 @@ enum SubmissionBindingPhase {
     Pending,
     NoCommand,
     Command(GraphCommandIdentity),
+    External {
+        identity: ExternalGraphRequestIdentity,
+        document_epoch: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4570,6 +4605,25 @@ impl CanvasInteractionSession {
         &mut self,
         submission: InteractionGraphSubmission,
     ) -> Result<BoundInteractionSubmission, InteractionGraphSubmissionBindFailure> {
+        self.bind_submission_with_transport(submission, false)
+    }
+
+    /// Binds typed work for the original external document owner.
+    ///
+    /// This shares standalone interaction admission and its drop lease. The returned request
+    /// retains the exact graph snapshot and immutable domain observation from one read borrow.
+    pub fn bind_external_submission(
+        &mut self,
+        submission: InteractionGraphSubmission,
+    ) -> Result<BoundInteractionSubmission, InteractionGraphSubmissionBindFailure> {
+        self.bind_submission_with_transport(submission, true)
+    }
+
+    fn bind_submission_with_transport(
+        &mut self,
+        submission: InteractionGraphSubmission,
+        external: bool,
+    ) -> Result<BoundInteractionSubmission, InteractionGraphSubmissionBindFailure> {
         if self.lifecycle != InteractionSessionLifecycle::Open {
             return Err(InteractionGraphSubmissionBindFailure::new(
                 submission,
@@ -4620,8 +4674,8 @@ impl CanvasInteractionSession {
                 InteractionGraphSubmissionBindError::ForeignInteractionFacts,
             ));
         }
-        let snapshot = match self.bound_view.graph_snapshot() {
-            Ok(snapshot) => snapshot,
+        let (snapshot, facts) = match self.bound_view.mutation_binding_snapshot() {
+            Ok(binding) => binding,
             Err(_) => {
                 return Err(InteractionGraphSubmissionBindFailure::new(
                     submission,
@@ -4629,8 +4683,18 @@ impl CanvasInteractionSession {
                 ));
             }
         };
-        let command = match submission.mutation.to_command(&snapshot) {
-            Ok(command) => command,
+        if external != facts.is_some() {
+            return Err(InteractionGraphSubmissionBindFailure::new(
+                submission,
+                if external {
+                    InteractionGraphSubmissionBindError::RuntimeTransportRequired
+                } else {
+                    InteractionGraphSubmissionBindError::ExternalTransportRequired
+                },
+            ));
+        }
+        let intent = match submission.mutation.resolve(&snapshot) {
+            Ok(intent) => intent,
             Err(error) => {
                 return Err(InteractionGraphSubmissionBindFailure::new(
                     submission,
@@ -4638,12 +4702,28 @@ impl CanvasInteractionSession {
                 ));
             }
         };
-        let phase = command
-            .as_ref()
-            .map_or(SubmissionBindingPhase::NoCommand, |command| {
-                SubmissionBindingPhase::Command(command.identity().clone())
-            });
-        let (session_lease, capability_lease) = SubmissionLease::pair(command.is_some());
+        let (phase, payload) = match (intent, facts) {
+            (Some(intent), Some(facts)) => {
+                let document_epoch = snapshot.document_epoch();
+                let request = ExternalGraphRequest::new(snapshot, facts, intent);
+                (
+                    SubmissionBindingPhase::External {
+                        identity: request.identity().clone(),
+                        document_epoch,
+                    },
+                    Some(BoundSubmissionPayload::External(request)),
+                )
+            }
+            (Some(intent), None) => {
+                let command = intent.into_command(snapshot.version());
+                (
+                    SubmissionBindingPhase::Command(command.identity().clone()),
+                    Some(BoundSubmissionPayload::Command(command)),
+                )
+            }
+            (None, _) => (SubmissionBindingPhase::NoCommand, None),
+        };
+        let (session_lease, capability_lease) = SubmissionLease::pair(payload.is_some());
         self.submission_binding = Some(SubmissionBinding {
             ticket,
             phase: phase.clone(),
@@ -4652,7 +4732,7 @@ impl CanvasInteractionSession {
         Ok(BoundInteractionSubmission {
             ticket,
             phase,
-            command,
+            payload,
             lease: capability_lease,
         })
     }
@@ -4704,12 +4784,42 @@ impl CanvasInteractionSession {
             }
         }
 
+        if let SubmissionBindingPhase::External { document_epoch, .. } = &submission.phase {
+            match self.bound_view.graph_snapshot() {
+                Ok(snapshot) if snapshot.document_epoch() != *document_epoch => {
+                    let damage = damage_for_state(&self.state);
+                    self.query_work.clear();
+                    self.clear_submission_binding();
+                    self.pending_selection_transition = None;
+                    self.state = InteractionState::Idle;
+                    self.terminal = Some(InteractionTerminalReason::OwnerRetired);
+                    submission.disarm();
+                    return InteractionSubmissionSettlementResult::Stale(
+                        self.finalize_update(
+                            CanvasInteractionUpdate::default().with_damage(damage),
+                        ),
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return InteractionSubmissionSettlementResult::StillBound(
+                        InteractionSubmissionSettlementFailure::new(
+                            submission,
+                            evidence,
+                            CanvasInteractionError::ViewUnavailable,
+                        ),
+                    );
+                }
+            }
+        }
+
         let result = match (&submission.phase, &evidence) {
             (
-                SubmissionBindingPhase::Command(_),
+                SubmissionBindingPhase::Command(_) | SubmissionBindingPhase::External { .. },
                 InteractionSubmissionSettlementEvidence::Command(_)
+                | InteractionSubmissionSettlementEvidence::External(_)
                 | InteractionSubmissionSettlementEvidence::OutcomeUnknown,
-            ) if submission.command.is_some() => {
+            ) if submission.payload.is_some() => {
                 Err(CanvasInteractionError::SubmissionCompletionStateMismatch)
             }
             (
@@ -4723,27 +4833,28 @@ impl CanvasInteractionSession {
                 InteractionSubmissionSettlementEvidence::Command(_),
             ) => Err(CanvasInteractionError::CommandCompletionIdentityMismatch),
             (
+                SubmissionBindingPhase::External { identity, .. },
+                InteractionSubmissionSettlementEvidence::External(completion),
+            ) if identity == completion.identity() => {
+                self.settle_external_submission(ticket, completion)
+            }
+            (
+                SubmissionBindingPhase::External { .. },
+                InteractionSubmissionSettlementEvidence::External(_),
+            ) => Err(CanvasInteractionError::CommandCompletionIdentityMismatch),
+            (
                 SubmissionBindingPhase::NoCommand,
                 InteractionSubmissionSettlementEvidence::NoCommand,
             ) => self.settle_submission_without_command(ticket),
             (
-                SubmissionBindingPhase::Command(_),
+                SubmissionBindingPhase::Command(_) | SubmissionBindingPhase::External { .. },
                 InteractionSubmissionSettlementEvidence::NotDispatched,
             ) => self.settle_bound_submission_not_dispatched(ticket),
             (
-                SubmissionBindingPhase::Command(_),
+                SubmissionBindingPhase::Command(_) | SubmissionBindingPhase::External { .. },
                 InteractionSubmissionSettlementEvidence::OutcomeUnknown,
             ) => self.settle_bound_submission_outcome_unknown(ticket),
-            (
-                SubmissionBindingPhase::Pending | SubmissionBindingPhase::NoCommand,
-                InteractionSubmissionSettlementEvidence::Command(_)
-                | InteractionSubmissionSettlementEvidence::NotDispatched
-                | InteractionSubmissionSettlementEvidence::OutcomeUnknown,
-            )
-            | (
-                SubmissionBindingPhase::Pending | SubmissionBindingPhase::Command(_),
-                InteractionSubmissionSettlementEvidence::NoCommand,
-            ) => Err(CanvasInteractionError::SubmissionCompletionStateMismatch),
+            _ => Err(CanvasInteractionError::SubmissionCompletionStateMismatch),
         };
 
         match result {
@@ -4752,6 +4863,79 @@ impl CanvasInteractionSession {
                 InteractionSubmissionSettlementFailure::new(submission, evidence, error),
             ),
         }
+    }
+
+    fn settle_external_submission(
+        &mut self,
+        ticket: InteractionTicketId,
+        completion: &ExternalGraphCompletion,
+    ) -> Result<CanvasInteractionUpdate, CanvasInteractionError> {
+        if !matches!(
+            self.submission_binding.as_ref(),
+            Some(SubmissionBinding {
+                ticket: bound_ticket,
+                phase: SubmissionBindingPhase::External { identity, .. },
+            }) if *bound_ticket == ticket && identity == completion.identity()
+        ) {
+            return Err(CanvasInteractionError::SubmissionCompletionStateMismatch);
+        }
+        let current = self
+            .bound_view
+            .graph_snapshot()
+            .map_err(|_| CanvasInteractionError::ViewUnavailable)?;
+        let policy = self
+            .bound_view
+            .graph_policy()
+            .map_err(|_| CanvasInteractionError::ViewUnavailable)?;
+        let (terminal, snapshot, result, proof) = match &completion.result {
+            ExternalGraphCompletionResult::Accepted {
+                patch,
+                effect,
+                connection,
+            } => {
+                let (terminal, result) = match effect {
+                    ExternalGraphEffect::Applied => (
+                        InteractionTerminalReason::Applied,
+                        MutationCommandResult::Applied {
+                            revision: patch.to_revision(),
+                        },
+                    ),
+                    ExternalGraphEffect::Noop => (
+                        InteractionTerminalReason::Noop,
+                        MutationCommandResult::Noop {
+                            revision: patch.to_revision(),
+                        },
+                    ),
+                };
+                (
+                    terminal,
+                    Some(patch.snapshot().clone()),
+                    result,
+                    *connection,
+                )
+            }
+            ExternalGraphCompletionResult::Rejected { diagnostic } => (
+                InteractionTerminalReason::Rejected,
+                None,
+                MutationCommandResult::Rejected {
+                    revision: completion.expected_version().revision(),
+                    diagnostic: diagnostic.clone(),
+                },
+                None,
+            ),
+        };
+        self.clear_submission_binding();
+        self.pending_selection_transition = None;
+        let mut update = self.complete_submission_with_terminal(
+            ticket,
+            terminal,
+            snapshot,
+            Some(result),
+            None,
+            proof,
+        );
+        update.merge_internal(self.reconcile_graph_snapshot(&current, policy));
+        Ok(self.finalize_update(update))
     }
 
     fn settle_command_submission(
@@ -4772,7 +4956,10 @@ impl CanvasInteractionSession {
             }
             Some(SubmissionBinding {
                 ticket: bound_ticket,
-                phase: SubmissionBindingPhase::Pending | SubmissionBindingPhase::NoCommand,
+                phase:
+                    SubmissionBindingPhase::Pending
+                    | SubmissionBindingPhase::NoCommand
+                    | SubmissionBindingPhase::External { .. },
             }) if *bound_ticket == ticket => {
                 return Err(CanvasInteractionError::SubmissionCompletionStateMismatch);
             }
@@ -4822,6 +5009,7 @@ impl CanvasInteractionSession {
             completion_snapshot,
             Some(mutation_result),
             keyboard_rejection,
+            None,
         ))
     }
 
@@ -4843,6 +5031,7 @@ impl CanvasInteractionSession {
         Ok(self.complete_submission_with_terminal(
             ticket,
             InteractionTerminalReason::Noop,
+            None,
             None,
             None,
             None,
@@ -4872,6 +5061,7 @@ impl CanvasInteractionSession {
                 diagnostic: "connection command was not dispatched".to_owned(),
             }),
             None,
+            None,
         ))
     }
 
@@ -4883,7 +5073,7 @@ impl CanvasInteractionSession {
             self.submission_binding.as_ref(),
             Some(SubmissionBinding {
                 ticket: bound_ticket,
-                phase: SubmissionBindingPhase::Command(_),
+                phase: SubmissionBindingPhase::Command(_) | SubmissionBindingPhase::External { .. },
             }) if *bound_ticket == ticket
         ) {
             return Err(CanvasInteractionError::SubmissionCompletionStateMismatch);
@@ -4898,6 +5088,7 @@ impl CanvasInteractionSession {
                 diagnostic: "connection command was not dispatched".to_owned(),
             }),
             None,
+            None,
         ))
     }
 
@@ -4909,7 +5100,7 @@ impl CanvasInteractionSession {
             self.submission_binding.as_ref(),
             Some(SubmissionBinding {
                 ticket: bound_ticket,
-                phase: SubmissionBindingPhase::Command(_),
+                phase: SubmissionBindingPhase::Command(_) | SubmissionBindingPhase::External { .. },
             }) if *bound_ticket == ticket
         ) {
             return Err(CanvasInteractionError::SubmissionCompletionStateMismatch);
@@ -4923,6 +5114,7 @@ impl CanvasInteractionSession {
             Some(MutationCommandResult::Uncertain {
                 diagnostic: "connection command outcome is unknown".to_owned(),
             }),
+            None,
             None,
         ))
     }
@@ -4945,6 +5137,7 @@ impl CanvasInteractionSession {
         completion_snapshot: Option<GraphSnapshot>,
         mutation_result: Option<MutationCommandResult>,
         keyboard_rejection: Option<Vec<Diagnostic>>,
+        connection_proof: Option<ConnectionPublicationProof>,
     ) -> CanvasInteractionUpdate {
         let state = std::mem::take(&mut self.state);
         let mut update = CanvasInteractionUpdate::default();
@@ -4958,6 +5151,7 @@ impl CanvasInteractionSession {
                     terminal,
                     completion_snapshot.as_ref(),
                     mutation_result.clone(),
+                    connection_proof,
                 )
             }
             InteractionState::Committing(CommitInteraction::KeyboardConnection(commit))
@@ -4970,6 +5164,7 @@ impl CanvasInteractionSession {
                     completion_snapshot.as_ref(),
                     mutation_result,
                     keyboard_rejection,
+                    connection_proof,
                 )
             }
             InteractionState::Committing(CommitInteraction::NodeMove(commit))
@@ -5517,9 +5712,11 @@ impl CanvasInteractionSession {
             Some(SubmissionBindingPhase::Pending) | None => {
                 OrdinaryCancellationDisposition::Revocable
             }
-            Some(SubmissionBindingPhase::NoCommand | SubmissionBindingPhase::Command(_)) => {
-                OrdinaryCancellationDisposition::RetainedPostAdmission
-            }
+            Some(
+                SubmissionBindingPhase::NoCommand
+                | SubmissionBindingPhase::Command(_)
+                | SubmissionBindingPhase::External { .. },
+            ) => OrdinaryCancellationDisposition::RetainedPostAdmission,
         }
     }
 
@@ -5584,6 +5781,24 @@ impl CanvasInteractionSession {
             drag.target_lock = None;
             drag.probe = ConnectionProbe::None;
             update.damage.merge(InteractionDamage::connection());
+        }
+        if let Some(SubmissionBinding {
+            phase: SubmissionBindingPhase::External { document_epoch, .. },
+            ..
+        }) = &self.submission_binding
+        {
+            match self.bound_view.graph_snapshot() {
+                Ok(snapshot) if snapshot.document_epoch() != *document_epoch => {
+                    let damage = damage_for_state(&self.state);
+                    self.query_work.clear();
+                    self.clear_submission_binding();
+                    self.pending_selection_transition = None;
+                    self.state = InteractionState::Idle;
+                    self.terminal = Some(InteractionTerminalReason::OwnerRetired);
+                    return self.finalize_update(update.with_damage(damage));
+                }
+                Ok(_) | Err(_) => return self.finalize_update(update),
+            }
         }
         if !state_uses_owner(&self.state, owner) {
             return self.finalize_update(update);
@@ -5690,6 +5905,23 @@ impl CanvasInteractionSession {
             drag.target_lock = None;
             drag.probe = ConnectionProbe::None;
             update.damage.merge(InteractionDamage::connection());
+        }
+
+        if let Some(SubmissionBinding {
+            phase: SubmissionBindingPhase::External { document_epoch, .. },
+            ..
+        }) = &self.submission_binding
+        {
+            if snapshot.document_epoch() == *document_epoch {
+                return update;
+            }
+            let damage = damage_for_state(&self.state);
+            self.query_work.clear();
+            self.clear_submission_binding();
+            self.pending_selection_transition = None;
+            self.state = InteractionState::Idle;
+            self.terminal = Some(InteractionTerminalReason::OwnerRetired);
+            return update.with_damage(damage);
         }
 
         let settlement_reconciliation =
@@ -6431,6 +6663,7 @@ impl CanvasInteractionSession {
                 None,
                 None,
                 None,
+                None,
             )
         }))
     }
@@ -7080,6 +7313,7 @@ impl CanvasInteractionSession {
         terminal: InteractionTerminalReason,
         completion_snapshot: Option<&GraphSnapshot>,
         mutation_result: Option<MutationCommandResult>,
+        connection_proof: Option<ConnectionPublicationProof>,
     ) -> InteractionState {
         if let Some(retry) = commit.settlement_retry.take() {
             let result = mutation_result.unwrap_or_else(|| MutationCommandResult::NotDispatched {
@@ -7113,14 +7347,26 @@ impl CanvasInteractionSession {
                         InteractionTerminalReason::TransportFailure,
                     );
                 };
-                let intent = ConnectionSettlementIntent::new(
+                let intent = self.connection_settlement_intent(
                     commit.start.provenance,
                     commit.start.binding.clone(),
                     commit.target.clone(),
                     commit.validated_revision,
                 );
-                let Some(settlement) =
-                    ConnectionSettlementOwner::awaiting_publication(intent, snapshot)
+                let Some(settlement) = connection_proof
+                    .map(|proof| {
+                        ConnectionSettlementOwner::awaiting_proven_publication(
+                            intent.clone(),
+                            proof,
+                        )
+                    })
+                    .or_else(|| {
+                        (!self.bound_view.uses_external_document())
+                            .then(|| {
+                                ConnectionSettlementOwner::awaiting_publication(intent, snapshot)
+                            })
+                            .flatten()
+                    })
                 else {
                     return self.reject_connection_commit(
                         commit,
@@ -7133,7 +7379,7 @@ impl CanvasInteractionSession {
                 ))
             }
             InteractionTerminalReason::Uncertain => {
-                let intent = ConnectionSettlementIntent::new(
+                let intent = self.connection_settlement_intent(
                     commit.start.provenance,
                     commit.start.binding.clone(),
                     commit.target.clone(),
@@ -7162,6 +7408,7 @@ impl CanvasInteractionSession {
         completion_snapshot: Option<&GraphSnapshot>,
         mutation_result: Option<MutationCommandResult>,
         rejection: Option<Vec<Diagnostic>>,
+        connection_proof: Option<ConnectionPublicationProof>,
     ) -> InteractionState {
         if let Some(retry) = commit.settlement_retry.take() {
             let result = mutation_result.unwrap_or_else(|| MutationCommandResult::NotDispatched {
@@ -7200,7 +7447,7 @@ impl CanvasInteractionSession {
         }
 
         let target = ConnectionCommitTarget::existing(commit.target.instance());
-        let intent = ConnectionSettlementIntent::new(
+        let intent = self.connection_settlement_intent(
             self.provenance,
             commit.start.binding.clone(),
             target,
@@ -7212,8 +7459,20 @@ impl CanvasInteractionSession {
                     self.terminal = Some(InteractionTerminalReason::TransportFailure);
                     return InteractionState::Idle;
                 };
-                let Some(settlement) =
-                    ConnectionSettlementOwner::awaiting_publication(intent, snapshot)
+                let Some(settlement) = connection_proof
+                    .map(|proof| {
+                        ConnectionSettlementOwner::awaiting_proven_publication(
+                            intent.clone(),
+                            proof,
+                        )
+                    })
+                    .or_else(|| {
+                        (!self.bound_view.uses_external_document())
+                            .then(|| {
+                                ConnectionSettlementOwner::awaiting_publication(intent, snapshot)
+                            })
+                            .flatten()
+                    })
                 else {
                     self.terminal = Some(InteractionTerminalReason::ProtocolFailure);
                     return InteractionState::Idle;
@@ -7238,6 +7497,21 @@ impl CanvasInteractionSession {
                 self.terminal = Some(terminal);
                 InteractionState::Idle
             }
+        }
+    }
+
+    fn connection_settlement_intent(
+        &self,
+        provenance: ViewProvenance,
+        binding: ConnectionGestureBinding,
+        target: ConnectionCommitTarget,
+        revision: GraphRevision,
+    ) -> ConnectionSettlementIntent {
+        let intent = ConnectionSettlementIntent::new(provenance, binding, target, revision);
+        if self.bound_view.uses_external_document() {
+            intent.without_observation_inference()
+        } else {
+            intent
         }
     }
 
@@ -8058,21 +8332,22 @@ fn state_uses_owner(state: &InteractionState, owner: InteractionOwner) -> bool {
                 || connection_target_uses_owner(&commit.target, owner)
         }
         InteractionState::ConnectionProjection(projection) => {
-            connection_binding_uses_owner(projection.settlement.binding(), owner)
-                || connection_target_uses_owner(projection.settlement.target(), owner)
-                || projection
-                    .settlement
-                    .publication_proof()
-                    .is_some_and(|proof| match owner {
-                        InteractionOwner::Node(node) => {
-                            proof.route().source().owner() == node
-                                || proof.route().target().owner() == node
-                        }
-                        InteractionOwner::Port(port) => {
-                            proof.route().source() == port || proof.route().target() == port
-                        }
-                        InteractionOwner::Edge(edge) => proof.route().edge() == edge,
-                    })
+            match projection.settlement.publication_proof() {
+                Some(proof) => match owner {
+                    InteractionOwner::Node(node) => {
+                        proof.route().source().owner() == node
+                            || proof.route().target().owner() == node
+                    }
+                    InteractionOwner::Port(port) => {
+                        proof.route().source() == port || proof.route().target() == port
+                    }
+                    InteractionOwner::Edge(edge) => proof.route().edge() == edge,
+                },
+                None => {
+                    connection_binding_uses_owner(projection.settlement.binding(), owner)
+                        || connection_target_uses_owner(projection.settlement.target(), owner)
+                }
+            }
         }
         InteractionState::Committing(CommitInteraction::KeyboardConnection(commit)) => {
             connection_binding_uses_owner(&commit.start.binding, owner)

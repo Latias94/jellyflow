@@ -21,6 +21,7 @@ pub(super) struct ConnectionSettlementIntent {
     binding: ConnectionGestureBinding,
     target: ConnectionCommitTarget,
     submission_revision: GraphRevision,
+    infer_from_observations: bool,
 }
 
 impl ConnectionSettlementIntent {
@@ -35,7 +36,13 @@ impl ConnectionSettlementIntent {
             binding,
             target,
             submission_revision,
+            infer_from_observations: true,
         }
+    }
+
+    pub(super) fn without_observation_inference(mut self) -> Self {
+        self.infer_from_observations = false;
+        self
     }
 
     pub(super) fn provenance(&self) -> ViewProvenance {
@@ -60,6 +67,7 @@ impl ConnectionSettlementIntent {
             binding: self.binding.clone(),
             target: self.target.clone(),
             submission_revision,
+            infer_from_observations: self.infer_from_observations,
         }
     }
 
@@ -68,6 +76,9 @@ impl ConnectionSettlementIntent {
     }
 
     fn edge_instance(&self, snapshot: &GraphSnapshot) -> Option<EdgeInstanceKey> {
+        if !self.infer_from_observations {
+            return None;
+        }
         let expected_revision = self.expected_installation_revision()?;
         let binding = &self.binding;
         let fixed = binding.fixed_port_instance();
@@ -169,6 +180,23 @@ pub(super) struct ConnectionPublicationProof {
 }
 
 impl ConnectionPublicationProof {
+    pub(super) fn from_canonical(
+        snapshot: &GraphSnapshot,
+        edge: EdgeInstanceKey,
+        source: PortInstanceKey,
+        target: PortInstanceKey,
+    ) -> Option<Self> {
+        let route = EdgeRoutePublicationIdentity {
+            edge,
+            source,
+            target,
+        };
+        route.is_current(snapshot).then_some(Self {
+            minimum_revision: snapshot.revision(),
+            route,
+        })
+    }
+
     fn from_intent(intent: &ConnectionSettlementIntent, snapshot: &GraphSnapshot) -> Option<Self> {
         Some(Self {
             minimum_revision: snapshot.revision(),
@@ -341,6 +369,16 @@ fn publication_phase(
 }
 
 impl ConnectionSettlementOwner {
+    pub(super) fn awaiting_proven_publication(
+        intent: ConnectionSettlementIntent,
+        proof: ConnectionPublicationProof,
+    ) -> Self {
+        Self {
+            intent,
+            phase: ConnectionSettlementPhase::AwaitingPublication(proof),
+        }
+    }
+
     pub(super) fn awaiting_publication(
         intent: ConnectionSettlementIntent,
         snapshot: &GraphSnapshot,
@@ -508,9 +546,15 @@ impl ConnectionSettlementOwner {
     }
 
     fn retry_capability(&self) -> Option<MutationRetry<ConnectionSettlementIntent>> {
+        if !self.intent.infer_from_observations {
+            return None;
+        }
         let ConnectionSettlementPhase::Reconciling(reconciler) = &self.phase else {
             return None;
         };
         reconciler.retry(matches!(reconciler.phase(), MutationPhase::Uncertain))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -74,7 +74,10 @@ Publish with the exact previous version after a domain operation; reset on domai
 to retire all native keys. External Views accept local state and layout feedback, while authored
 mutations return `ExternalMutationRequired`. The
 [adapter guide](../../docs/guides/native-adapter-authoring.md#external-document-facts) records
-publication, feedback ownership and the remaining external mutation interface.
+publication and feedback ownership. Renderer-neutral interactions use
+[`bind_external_submission`](../../docs/guides/native-adapter-authoring.md#external-interaction-requests)
+to capture typed requests, original domain basis and exact asynchronous completion without a
+second writer or history. Existing native adapters still need external journal transport.
 
 For a Jellyflow-persisted document, register known kinds and migrators first, then publish only
 the canonical result:
