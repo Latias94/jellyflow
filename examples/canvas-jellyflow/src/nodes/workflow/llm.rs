@@ -1032,7 +1032,14 @@ fn workflow_llm_diagnostic_selector(node: NodeId) -> String {
 
 #[must_use]
 pub fn workflow_model_option_selector(node: NodeId, model: &str) -> String {
-    format!("listbox:{}-listbox:option:{model}", workflow_model_id(node))
+    let owner = workflow_model_id(node);
+    let child = "listbox";
+    let value = model.replace('%', "%25").replace(':', "%3A");
+    format!(
+        "listbox:%00c{}-{owner}-{}-{child}:option:{value}",
+        owner.len(),
+        child.len(),
+    )
 }
 
 #[must_use]
