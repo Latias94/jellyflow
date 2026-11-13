@@ -390,6 +390,17 @@ impl OpenGpuiPortHandle {
                 );
             },
         );
+        let child = if let Some(focus_handle) = focus_handle.filter(|_| interaction_enabled) {
+            let mount = self.core.sink.mount.clone();
+            let interactions = self.core.sink.interactions.clone();
+            child.on_a11y_action(open_gpui::accesskit::Action::Focus, move |_, window, cx| {
+                if mount.is_live() && !interactions.graph_input_blocked() {
+                    window.focus(&focus_handle, cx);
+                }
+            })
+        } else {
+            child
+        };
         OpenGpuiPortInteractionElement {
             id: measurement_id,
             child: Some(child.into_any_element()),

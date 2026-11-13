@@ -320,6 +320,18 @@ Native controls must form interaction islands so text input, buttons, scrolling,
 do not arm graph gestures. Focus and IME stay framework-native. Cancellation, retirement, and host
 close must release capture and settle pending semantic work exactly once.
 
+Keep the identified ancestry of a retained native component stable when switching graph
+detail/overview layout. The framework may key widget state by its complete element path;
+retaining the native entity alone does not preserve that state. Render one occurrence of the
+component and change its surface bounds inside the same node and measurement ancestry.
+
+An open node Overlay lease restricts new graph interaction through the original interaction
+owner's accepted scene admission. It does not cover native controls with a full-canvas hit
+blocker. Existing pointer capture keeps its Move/Release/Cancel path. Focus-only pinned native
+surfaces retain local occlusion without claiming global modal input. Application-owned overlay
+bodies can still use `overlay_boundary().wrap` or `wrap_focus_domain`; they retain their original
+native routing, focus and dismissal behavior.
+
 ## Geometry And Performance
 
 Use published view geometry for markers, previews, committed routes, reconnect handles, picking, and
@@ -442,10 +454,11 @@ domain editor or automatic parent-group expansion.
 
 ### Native Workflow Sample Gaps
 
-The separately locked native product sample passes 22/25 across `native_workflow_host` and
+At the intrinsic geometry checkpoint, the separately locked native product sample passed
+22/25 across `native_workflow_host` and
 `native_model_options`, run `a03ede78-f08a-493c-9478-a8dc848c63e8`. Its real LLM conflict
 growth/shrink, Condition branch growth/deletion, measured Fit, source/history and model-provider
-controls pass. The complete sample gate remains failing:
+controls passed. Three assertions still failed:
 
 - An open model Select crossing semantic zoom reports `DuplicateLayer` in the pinned Select
   overlay registration.
@@ -461,9 +474,47 @@ The current selector helpers match the fixed framework's scoped `NamedChild` ide
 they do not alter controlled Select behavior. A supported framework observation/selector API
 would remove this private encoding dependency.
 
-Preserve all three assertions as the next product gate. Investigate original Select overlay
-lifetime across presentation changes and culling. For the port, first observe the native Bubble
-target, hit rank, pointer capture, mount validity and exact `begin_port_drag` refusal branch.
-The 22px native hitbox already exists, MouseDown/Up update coordinates, and an extra settled
-frame after the preceding release did not repair the failure. The source review does not yet
-identify its owning defect; it does not justify changing GPUI or inventing another hit index.
+The repair retains all three original assertions. The qualification below supersedes this
+failed checkpoint without changing its historical result.
+
+## Workflow Presentation And Native Admission
+
+The November 13 repair keeps detail and pinned native components beneath the same identified
+node, measurement root and `native-surface` slot. It removes the full-canvas `BlockMouse`
+underlay that prevented the original Select trigger from receiving its own close press.
+New graph gestures, activation, focus and viewport input instead consult the original
+interaction owner's accepted modal admission. Native controls retain both Capture and Bubble;
+an existing graph capture still settles normally.
+
+Exact diagnostic execution, run `ee950a75-0e78-4997-911b-dc4e695c0467`, separates the causes:
+stable ancestry removes `DuplicateLayer`, but the blocked trigger still emits no close intent.
+For the port, the inside point reaches the original native target with a live mount; capture
+refuses with `WindowInactive`. The fixture now activates its real test window before asserting
+capture. Port extents, coordinates and connection admission are unchanged. Temporary event
+and branch traces are removed.
+
+The three selected original failures pass 3/3, run
+`7c968dde-6a01-4d41-94f5-05ccc4ecdddc`. The complete Workflow/model-provider product passes
+25/25, no skips, run `1af8da8b-7478-45cb-966b-07d42f86e7c6`. These are native-component
+TestApp/Visual executions, not physical desktop input or GPU evidence.
+
+The final formatted source repeats that complete product gate at 25/25, no skips, run
+`e13b4846-cb56-426a-bc41-02462f4b9ab8`. Adapter all-target/all-feature correctness Clippy and
+root/independent-product format checks pass. Existing Runtime warnings remain. All four scoped
+implementation/review agents are closed.
+
+The focused admission, native boundary and capture owner cohort passes 24/24, 425 unselected,
+run `780824ee-d0ec-40f0-9132-f7e741a7fa9e`. The complete Open-GPUI/egui adapter library and
+integration cohort passes 588/588, no skips, run `6d396f0c-5567-454a-ac62-0bf55e130bba`.
+New controls prove native Capture/Bubble under an Overlay lease, refusal and later recovery
+of graph input, and exact keyed state plus live pan/capture under Focus-only semantic pinning.
+Existing public overlay/capture/retirement controls remain intact. Independent production
+review finds no concrete new P1/P2. This unit reuses the original accepted callback fence;
+it adds no new refused/deferred candidate execution evidence.
+
+The rebuilt independent Nara standalone Jellyflow/two-View consumer passes its actual
+native trajectory on DX12, run `bab01c7f-83c8-4d1e-a290-9f4492b43cb4`, and Vulkan, run
+`0781da95-b006-404a-82b7-7e8becb81f0c`: 1/1 each, six unselected tests per run. That trajectory
+retains actual pixels, a local control, captured node movement with one history entry, Undo,
+independent navigation and retirement through Nara's original renderer. It does not establish
+the external-domain Dialogue editor, physical IME or numeric performance budgets.

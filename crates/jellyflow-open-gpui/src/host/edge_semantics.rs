@@ -8,6 +8,7 @@ use open_gpui::{
 };
 
 use crate::accessibility::OPEN_GPUI_EDGE_ROLE;
+use crate::interaction::OpenGpuiNativeInteractionHandle;
 
 /// Stable screen-space size used by edge accessibility and debug bounds.
 pub(super) const OPEN_GPUI_EDGE_SEMANTIC_SIZE_IN_VIEW: f32 = 22.0;
@@ -29,6 +30,7 @@ pub(super) struct OpenGpuiEdgeSemanticElement {
     name: SharedString,
     selected: bool,
     focus: FocusHandle,
+    interactions: OpenGpuiNativeInteractionHandle,
     activation: Option<OpenGpuiEdgeActivation>,
     child: Option<AnyElement>,
 }
@@ -40,6 +42,7 @@ impl OpenGpuiEdgeSemanticElement {
         name: impl Into<SharedString>,
         selected: bool,
         focus: FocusHandle,
+        interactions: OpenGpuiNativeInteractionHandle,
         activation: Option<OpenGpuiEdgeActivation>,
         left: f32,
         top: f32,
@@ -69,6 +72,7 @@ impl OpenGpuiEdgeSemanticElement {
             name: name.into(),
             selected,
             focus,
+            interactions,
             activation,
             child: Some(child.into_any_element()),
         }
@@ -127,11 +131,12 @@ impl Element for OpenGpuiEdgeSemanticElement {
         if let Some(activation) = self.activation.clone()
             && let Some(id) = id
         {
+            let interactions = self.interactions.clone();
             window.on_a11y_action(
                 id.accesskit_node_id(),
                 open_gpui::accesskit::Action::Click,
                 move |_, window, cx| {
-                    if activation(window, cx) {
+                    if !interactions.graph_input_blocked() && activation(window, cx) {
                         window.prevent_default();
                         cx.stop_propagation();
                     }
@@ -141,10 +146,15 @@ impl Element for OpenGpuiEdgeSemanticElement {
 
         if let Some(id) = id {
             let focus = self.focus.clone();
+            let interactions = self.interactions.clone();
             window.on_a11y_action(
                 id.accesskit_node_id(),
                 open_gpui::accesskit::Action::Focus,
-                move |_, window, cx| window.focus(&focus, cx),
+                move |_, window, cx| {
+                    if !interactions.graph_input_blocked() {
+                        window.focus(&focus, cx);
+                    }
+                },
             );
         }
     }

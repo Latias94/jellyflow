@@ -88,9 +88,12 @@ the headless crates or recreate a cross-framework UI DSL.
 ## Testing And Validation
 
 The [intrinsic geometry qualification](docs/guides/native-adapter-authoring.md#view-local-intrinsic-geometry-qualification)
-records the current library/public consumer results. The same guide retains three reproduced
-native Workflow sample failures in popup lifecycle and the zoomed port boundary. Compiling a
-maintained-framework migration does not establish complete product interaction acceptance.
+records the library/public consumer results. The subsequent
+[Workflow repair](docs/guides/native-adapter-authoring.md#workflow-presentation-and-native-admission)
+closes the three reproduced sample failures with stable native ancestry, accepted graph modal
+admission and an activated pointer-capture fixture. The complete product cohort passes 25/25.
+The guide distinguishes framework-native component tests from Nara's actual GPU consumer and
+the still-open complete external-domain Dialogue editor.
 
 Prefer the smallest meaningful gate for local edits, and record fresh evidence before closing a
 workstream.

@@ -501,6 +501,13 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            return;
+        }
         let Ok(port) = self.view.keyboard_connection_port(owner.port_instance()) else {
             return;
         };

@@ -52,7 +52,10 @@ The format is based on *Keep a Changelog*, and this project adheres to *Semantic
 ### Changed
 
 - Match native sample option observations to the maintained Select's scoped Listbox identifiers.
-  The separately reproduced popup lifecycle and zoomed port-boundary failures remain open.
+- Keep native component ancestry stable across graph detail/overview transitions. Open node
+  overlays now restrict new graph interactions through accepted scene admission instead of a
+  full-canvas hit blocker; native triggers and controls retain their normal event routing.
+  Focus-only pinned surfaces remain local interaction boundaries.
 - Separate private graph facts, indices and query implementation from command history and
   mutation hooks. Views now read either the standalone runtime or an external immutable source.
   Native external journal/managed-mutation transport and automatic content-height adaptation

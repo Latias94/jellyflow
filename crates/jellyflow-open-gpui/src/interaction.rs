@@ -156,6 +156,12 @@ impl OpenGpuiOverlayInteractionBoundary {
         OpenGpuiOverlayInteractionElement::new(self.interactions.clone(), child)
     }
 
+    pub(crate) fn wrap_native_surface(&self, child: impl IntoElement) -> impl IntoElement {
+        let mut element = OpenGpuiOverlayInteractionElement::new(self.interactions.clone(), child);
+        element.claims_overlay = false;
+        element
+    }
+
     /// Occludes graph input and registers the native focus domain owned by this overlay.
     ///
     /// Registering the domain lets the host restore connection-search focus precisely and clear
@@ -381,6 +387,7 @@ struct NativeInteractionState {
     port_focus: Option<PortFocusOwnership>,
     keyboard_ports: BTreeMap<PortInstanceKey, (OpenGpuiPortDragOwner, OpenGpuiPortListener)>,
     overlay_active: bool,
+    graph_input_blocked: bool,
     overlay_focus_domains: Vec<WeakFocusHandle>,
     space_pan_held: bool,
     terminal: bool,
@@ -489,6 +496,7 @@ impl OpenGpuiNativeInteractionHandle {
                 port_focus: None,
                 keyboard_ports: BTreeMap::new(),
                 overlay_active: false,
+                graph_input_blocked: false,
                 overlay_focus_domains: Vec::new(),
                 space_pan_held: false,
                 terminal: false,
@@ -541,6 +549,9 @@ impl OpenGpuiNativeInteractionHandle {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        if self.graph_input_blocked() {
+            return false;
+        }
         let activation = self.state.borrow().keyboard_ports.get(&port).cloned();
         let Some((owner, listener)) = activation else {
             return false;
@@ -575,9 +586,28 @@ impl OpenGpuiNativeInteractionHandle {
         self.state.borrow().overlay_active
     }
 
+    pub(crate) fn graph_input_blocked(&self) -> bool {
+        let state = self.state.borrow();
+        state.terminal || state.graph_input_blocked
+    }
+
+    fn commit_graph_input_blocked(&self, blocked: bool) {
+        let mut state = self.state.borrow_mut();
+        if !state.terminal {
+            state.graph_input_blocked = blocked;
+            if blocked {
+                state.space_pan_held = false;
+            }
+        }
+    }
+
     pub(crate) fn hold_space_pan(&self) -> bool {
         let mut state = self.state.borrow_mut();
-        if state.terminal || state.overlay_active || state.space_pan_held {
+        if state.terminal
+            || state.overlay_active
+            || state.graph_input_blocked
+            || state.space_pan_held
+        {
             return false;
         }
         state.space_pan_held = true;
@@ -697,7 +727,10 @@ impl OpenGpuiNativeInteractionHandle {
         }
         let interaction_busy = {
             let state = self.state.borrow();
-            state.terminal || state.capture.is_busy() || state.port_focus.is_some()
+            state.terminal
+                || state.graph_input_blocked
+                || state.capture.is_busy()
+                || state.port_focus.is_some()
         };
         if interaction_busy {
             return true;
@@ -1359,7 +1392,11 @@ impl OpenGpuiNativeInteractionHandle {
             return false;
         }
         let state = self.state.borrow();
-        if state.terminal || state.capture.is_busy() || state.port_focus.is_some() {
+        if state.terminal
+            || state.graph_input_blocked
+            || state.capture.is_busy()
+            || state.port_focus.is_some()
+        {
             return true;
         }
         drop(state);
@@ -1900,6 +1937,7 @@ pub(crate) fn interaction_root(
     focus_handle: FocusHandle,
     graph_key_down_listener: Option<OpenGpuiGraphKeyDownListener>,
     graph_key_up_listener: Option<OpenGpuiGraphKeyUpListener>,
+    graph_input_blocked: bool,
     child: impl IntoElement,
 ) -> impl IntoElement {
     let child = div()
@@ -1914,6 +1952,7 @@ pub(crate) fn interaction_root(
         focus_handle,
         graph_key_down_listener,
         graph_key_up_listener,
+        graph_input_blocked,
         child: Some(child.into_any_element()),
     }
 }
@@ -1930,6 +1969,7 @@ struct OpenGpuiInteractionRoot {
     focus_handle: FocusHandle,
     graph_key_down_listener: Option<OpenGpuiGraphKeyDownListener>,
     graph_key_up_listener: Option<OpenGpuiGraphKeyUpListener>,
+    graph_input_blocked: bool,
     child: Option<AnyElement>,
 }
 
@@ -1971,6 +2011,11 @@ impl Element for OpenGpuiInteractionRoot {
             .cancel_replaced_capture_deferred(window, cx);
         window.set_focus_handle(&self.focus_handle, cx);
         child.prepaint(window, cx);
+        let interactions = self.interactions.clone();
+        let graph_input_blocked = self.graph_input_blocked;
+        window.record_prepaint_commit(move |_, _| {
+            interactions.commit_graph_input_blocked(graph_input_blocked);
+        });
     }
 
     fn paint(
@@ -2046,6 +2091,11 @@ impl Element for OpenGpuiInteractionRoot {
                 native_input.defer_native_tab_fallback(&event.keystroke);
                 return;
             }
+            if matches!(owner, OpenGpuiNativeKeyOwner::Graph(_))
+                && interactions.graph_input_blocked()
+            {
+                return;
+            }
             if let OpenGpuiNativeKeyOwner::Graph(graph_owner) = owner
                 && is_unmodified_tab(event)
             {
@@ -2118,6 +2168,7 @@ impl IntoElement for OpenGpuiInteractionRoot {
 struct OpenGpuiOverlayInteractionElement {
     interactions: OpenGpuiNativeInteractionHandle,
     focus_domain: Option<FocusHandle>,
+    claims_overlay: bool,
     child: Option<AnyElement>,
 }
 
@@ -2126,6 +2177,7 @@ impl OpenGpuiOverlayInteractionElement {
         Self {
             interactions,
             focus_domain: None,
+            claims_overlay: true,
             child: Some(child.into_any_element()),
         }
     }
@@ -2138,6 +2190,7 @@ impl OpenGpuiOverlayInteractionElement {
         Self {
             interactions,
             focus_domain: Some(focus_domain),
+            claims_overlay: true,
             child: Some(child.into_any_element()),
         }
     }
@@ -2194,7 +2247,9 @@ impl Element for OpenGpuiOverlayInteractionElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.interactions.mark_overlay_active();
+        if self.claims_overlay {
+            self.interactions.mark_overlay_active();
+        }
         if let Some(focus_domain) = self.focus_domain.as_ref() {
             self.interactions.mark_overlay_focus_domain(focus_domain);
         }
@@ -2436,6 +2491,7 @@ mod capture_bookkeeping_tests {
                     scene.focus.clone(),
                     None,
                     None,
+                    false,
                     div()
                         .size_full()
                         .track_pointer_capture(&scene.capture_handle)

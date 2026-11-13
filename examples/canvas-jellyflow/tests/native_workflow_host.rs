@@ -207,6 +207,8 @@ fn workflow_port_layout_anchor_and_hit_target_stay_stable_across_zoom(
         OpenGpuiSceneHost::new(view, native_registry(cx), viewport())
             .expect("valid Open GPUI scene host")
     });
+    let _ = cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
 
     for zoom in [0.5, 1.0, 2.0] {
         weak_view

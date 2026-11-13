@@ -65,6 +65,14 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            self.pending_blank_canvas_context = None;
+            return false;
+        }
         if self.pending_blank_canvas_context.is_some() {
             return true;
         }
@@ -85,6 +93,10 @@ impl OpenGpuiSceneHost {
             return false;
         };
         if self.interaction_owner.presentation().phase() != CanvasInteractionPhase::Idle
+            || self
+                .interaction_owner
+                .native_capability()
+                .graph_input_blocked()
             || self.interaction_owner.native_capability().overlay_active()
         {
             return false;
@@ -118,6 +130,14 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            self.pending_blank_canvas_context = None;
+            return false;
+        }
         let Some(pending) = self.pending_blank_canvas_context.as_mut() else {
             return false;
         };
@@ -165,6 +185,14 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            self.pending_blank_canvas_context = None;
+            return;
+        }
         if self.pending_blank_canvas_context.is_none()
             || self
                 .pending_blank_canvas_context
@@ -192,7 +220,20 @@ impl OpenGpuiSceneHost {
         else {
             return;
         };
-        window.defer(cx, move |window, cx| handler(request, window, cx));
+        let host = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let admitted = host.upgrade().is_some_and(|host| {
+                let host = host.read(cx);
+                !host.interaction_owner.terminal()
+                    && !host
+                        .interaction_owner
+                        .native_capability()
+                        .graph_input_blocked()
+            });
+            if admitted {
+                handler(request, window, cx);
+            }
+        });
     }
 
     pub(super) fn handle_scene_pointer_move(
@@ -208,7 +249,12 @@ impl OpenGpuiSceneHost {
         {
             self.pending_blank_canvas_context = None;
         }
-        if self.interaction_owner.presentation().phase() != CanvasInteractionPhase::Idle {
+        if self.interaction_owner.presentation().phase() != CanvasInteractionPhase::Idle
+            || self
+                .interaction_owner
+                .native_capability()
+                .graph_input_blocked()
+        {
             return;
         }
         let Some((sample, has_hovered_node, _)) =
@@ -229,6 +275,14 @@ impl OpenGpuiSceneHost {
         position: open_gpui::Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<(ViewportPointerSample, bool, bool)> {
+        if self.interaction_owner.presentation().phase() == CanvasInteractionPhase::Idle
+            && self
+                .interaction_owner
+                .native_capability()
+                .graph_input_blocked()
+        {
+            return None;
+        }
         let (sample, hovered_node, hovered_port) = self.scene_hover_target(position)?;
         let has_hovered_node = hovered_node.is_some();
         let changed = self.retained_nodes.set_hover(hovered_node, hovered_port);
@@ -409,6 +463,13 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            return false;
+        }
         if self
             .interaction_owner
             .armed_keyboard_connection_source()
@@ -626,6 +687,13 @@ impl OpenGpuiSceneHost {
         event: &ScrollEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            return false;
+        }
         let Ok(transform) = self.view.viewport_transform() else {
             return false;
         };
@@ -668,6 +736,13 @@ impl OpenGpuiSceneHost {
         event: &PinchEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            return false;
+        }
         let Ok(transform) = self.view.viewport_transform() else {
             return false;
         };

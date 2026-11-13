@@ -75,6 +75,12 @@ mod frame_transaction;
 #[path = "host/tests/pointer_capture_lifecycle.rs"]
 mod pointer_capture_lifecycle;
 
+#[path = "host/tests/port_hit_boundary.rs"]
+mod port_hit_boundary;
+
+#[path = "host/tests/overlay_admission.rs"]
+mod overlay_admission;
+
 const KIND: &str = "test.scene-layer-node";
 const EXEC_KIND: &str = "test.scene-layer-exec-node";
 const RENDERER: &str = "test.native.scene-layer-node";

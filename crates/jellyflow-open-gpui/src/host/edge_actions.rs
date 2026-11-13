@@ -45,6 +45,13 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            return false;
+        }
         let selectable = self
             .view
             .graph_snapshot()
@@ -78,7 +85,12 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.edge_instance_is_current(instance) {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+            || !self.edge_instance_is_current(instance)
+        {
             return false;
         }
         let edge = instance.edge();
@@ -126,6 +138,13 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+        {
+            return false;
+        }
         let root_focused = owner.is_root();
         let exact_graph_target = owner.target();
         if is_unmodified_tab(event) {
@@ -200,7 +219,12 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !event.keystroke.modifiers.modified()
+        let graph_input_blocked = self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked();
+        if !graph_input_blocked
+            && !event.keystroke.modifiers.modified()
             && (event.keystroke.key.eq_ignore_ascii_case("enter")
                 || event.keystroke.key.eq_ignore_ascii_case("space"))
         {
@@ -228,13 +252,13 @@ impl OpenGpuiSceneHost {
             }
         }
         if !event.keystroke.key.eq_ignore_ascii_case("space") {
-            return false;
+            return graph_input_blocked && event.keystroke.key.eq_ignore_ascii_case("enter");
         }
         let was_held = self.interaction_owner.clear_space_pan();
         if was_held {
             cx.notify();
         }
-        was_held && owner.is_root()
+        graph_input_blocked || (was_held && owner.is_root())
     }
 
     fn delete_selection_action(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -387,7 +411,12 @@ impl OpenGpuiSceneHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.edge_instance_is_current(instance) {
+        if self
+            .interaction_owner
+            .native_capability()
+            .graph_input_blocked()
+            || !self.edge_instance_is_current(instance)
+        {
             return false;
         }
         let edge = instance.edge();

@@ -79,8 +79,6 @@ use super::node_lifecycle::suppress_host_panic;
 pub(super) const OPEN_GPUI_SELECTION_RECTANGLE_SELECTOR: &str = "jellyflow-selection-rectangle";
 pub(super) const OPEN_GPUI_GRID_SELECTOR: &str = "jellyflow-grid";
 pub(super) const OPEN_GPUI_ALIGNMENT_GUIDE_SELECTOR: &str = "jellyflow-alignment-guide";
-pub(super) const OPEN_GPUI_OVERLAY_UNDERLAY_BARRIER_SELECTOR: &str =
-    "jellyflow-overlay-underlay-barrier";
 
 struct OpenGpuiPrepaintFrameOutcome {
     request_next_frame: bool,
@@ -879,6 +877,7 @@ impl OpenGpuiSceneHost {
                 semantic_name,
                 selected,
                 edge_focus,
+                native_interactions.clone(),
                 activation,
                 position.x - semantic_size * 0.5,
                 position.y - semantic_size * 0.5,
@@ -928,6 +927,8 @@ impl OpenGpuiSceneHost {
                 let target = OpenGpuiGraphFocusTarget::reconnect(edge_instance, endpoint);
                 let reconnect_focus = self.interaction_owner.graph_focus_action_handle(target, cx);
                 let reconnect_focused = reconnect_focus.is_focused(window);
+                let accessibility_focus = reconnect_focus.clone();
+                let focus_interactions = native_interactions.clone();
                 let hover_group = format!("jellyflow-reconnect-hover-{edge:?}-{endpoint:?}");
                 focus_entries.push(OpenGpuiGraphFocusEntry::new(
                     target,
@@ -955,6 +956,11 @@ impl OpenGpuiSceneHost {
                     .rounded_full()
                     .cursor(CursorStyle::DragLink)
                     .group(hover_group.clone())
+                    .on_a11y_action(open_gpui::accesskit::Action::Focus, move |_, window, cx| {
+                        if !focus_interactions.graph_input_blocked() {
+                            window.focus(&accessibility_focus, cx);
+                        }
+                    })
                     .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         if interaction_handle.begin(
                             OpenGpuiSceneGestureKind::EdgeReconnect(edge_instance, endpoint),
@@ -1060,7 +1066,7 @@ impl OpenGpuiSceneHost {
                 }
             }
             let content = match presentation {
-                OpenGpuiNodePresentation::Detail => mounted.view.clone().into_any_element(),
+                OpenGpuiNodePresentation::Detail => div().size_full().into_any_element(),
                 OpenGpuiNodePresentation::Overview => {
                     let overview = mounted.semantic_zoom.overview_element(
                         overview_binding,
@@ -1085,11 +1091,37 @@ impl OpenGpuiSceneHost {
                     }
                 }
             };
+            let native_surface =
+                (presentation == OpenGpuiNodePresentation::Detail || pinned_detail).then(|| {
+                    let native = if pinned_detail {
+                        self.interaction_owner
+                            .overlay_boundary()
+                            .wrap_native_surface(mounted.view.clone())
+                            .into_any_element()
+                    } else {
+                        mounted.view.clone().into_any_element()
+                    };
+                    div()
+                        .id("native-surface")
+                        .absolute()
+                        .left(px(
+                            placement.surface_bounds.origin.x - placement.graph_bounds.origin.x
+                        ))
+                        .top(px(
+                            placement.surface_bounds.origin.y - placement.graph_bounds.origin.y
+                        ))
+                        .w(px(visible_size.width))
+                        .h(px(visible_size.height))
+                        .child(native)
+                });
             let accessibility_host = cx.weak_entity();
             let pointer_host = accessibility_host.clone();
             let node_for_accessibility = key.lifetime();
             let node_for_pointer = key.lifetime();
             let pointer_focus = node_focus.clone();
+            let accessibility_focus = node_focus.clone();
+            let focus_interactions = self.interaction_owner.native_capability();
+            let pointer_interactions = focus_interactions.clone();
             let focused = node_focus.contains_focused(window, cx);
             let dragging = feedback
                 .measurements()
@@ -1122,6 +1154,11 @@ impl OpenGpuiSceneHost {
             .tab_stop(node_enabled)
             .relative()
             .size_full()
+            .on_a11y_action(open_gpui::accesskit::Action::Focus, move |_, window, cx| {
+                if !focus_interactions.graph_input_blocked() {
+                    window.focus(&accessibility_focus, cx);
+                }
+            })
             .on_a11y_action(open_gpui::accesskit::Action::Click, move |_, window, cx| {
                 let Some(host) = accessibility_host.upgrade() else {
                     return;
@@ -1139,7 +1176,10 @@ impl OpenGpuiSceneHost {
                 }
             })
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                if node_enabled && !window.default_prevented() {
+                if node_enabled
+                    && !window.default_prevented()
+                    && !pointer_interactions.graph_input_blocked()
+                {
                     window.focus(&pointer_focus, cx);
                     let selection_mode =
                         selection_bindings.selection_mode(event.window_event().modifiers, cx);
@@ -1164,7 +1204,8 @@ impl OpenGpuiSceneHost {
                     cx.stop_propagation();
                 }
             })
-            .child(content);
+            .child(content)
+            .children(native_surface);
             let instance = key.clone();
             let source = mounted.graph_measurement_source();
             let measurements = feedback.measurement_writer();
@@ -1183,25 +1224,6 @@ impl OpenGpuiSceneHost {
                 .w(px(graph_size.width))
                 .h(px(graph_size.height))
                 .child(measured);
-            if pinned_detail {
-                wrapper = wrapper.child(
-                    div()
-                        .absolute()
-                        .left(px(
-                            placement.surface_bounds.origin.x - placement.graph_bounds.origin.x
-                        ))
-                        .top(px(
-                            placement.surface_bounds.origin.y - placement.graph_bounds.origin.y
-                        ))
-                        .w(px(visible_size.width))
-                        .h(px(visible_size.height))
-                        .child(
-                            self.interaction_owner
-                                .overlay_boundary()
-                                .wrap(mounted.view.clone()),
-                        ),
-                );
-            }
             if let Some(chrome_color) = chrome_color {
                 let chrome_node = key.node();
                 let chrome = div()
@@ -1434,16 +1456,6 @@ impl OpenGpuiSceneHost {
                     .border_color(self.graph_theme.palette.selection)
                     .bg(self.graph_theme.palette.selection.opacity(0.14)),
             );
-        }
-        if self
-            .retained_nodes
-            .has_activity(OpenGpuiActivityKind::Overlay)
-        {
-            let barrier = div()
-                .debug_selector(|| OPEN_GPUI_OVERLAY_UNDERLAY_BARRIER_SELECTOR.to_owned())
-                .absolute()
-                .size_full();
-            overlay = overlay.child(self.interaction_owner.overlay_boundary().wrap(barrier));
         }
         overlay.into_any_element()
     }
@@ -1937,6 +1949,8 @@ impl OpenGpuiSceneHost {
             focus_handle,
             Some(graph_key_down_listener),
             Some(graph_key_up_listener),
+            self.retained_nodes
+                .has_activity(OpenGpuiActivityKind::Overlay),
             scene,
         )
         .into_any_element()
