@@ -1109,3 +1109,135 @@ fn wave5_group_frame_backdrop_drag_alt_detach_and_edge_route_change(cx: &mut Tes
         jellyflow::EdgeRoute::bezier()
     );
 }
+
+#[open_gpui::test]
+fn wave6_edge_bend_drag_reset_focus_node_and_registry_search(cx: &mut TestAppContext) {
+    let mut registry = demo_registry(false);
+    registry.register(
+        NodeDef::new("math.multiply", "Multiply", |ctx, _, cx| {
+            cx.new(|_| DemoNode {
+                ctx,
+                with_input: false,
+            })
+        })
+        .category(["Shader", "Math"]),
+    );
+    registry.register(
+        NodeDef::new("math.add", "Add", |ctx, _, cx| {
+            cx.new(|_| DemoNode {
+                ctx,
+                with_input: false,
+            })
+        })
+        .category(["Shader", "Math"]),
+    );
+
+    // 1. NodeRegistry::search ranks prefix matches ahead of substring/category matches
+    let mul_hits = registry.search("mul");
+    assert_eq!(
+        mul_hits.first().map(|d| d.kind.as_str()),
+        Some("math.multiply")
+    );
+    let cat_hits = registry.search("shader");
+    assert_eq!(cat_hits.len(), 2);
+    assert_eq!(registry.search("").len(), 3);
+
+    let mut graph = Graph::new();
+    let (_n1, _p1_in, p1_out) = spawn_demo_node(&mut graph, "Start", CanvasPoint::new(40.0, 80.0));
+    let (n2, p2_in, _p2_out) = spawn_demo_node(&mut graph, "End", CanvasPoint::new(420.0, 220.0));
+    let edge_id =
+        graph.add_edge(Edge::new(p1_out, p2_in).with_route(jellyflow::EdgeRoute::smooth_step()));
+
+    let store = cx.new(|_| GraphStore::new(graph));
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx)
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let canvas_entity = win.entity(&visual).unwrap();
+
+    // 2. Select SmoothStep edge and drag its midpoint bend handle by (+40, +35)
+    let bend_pt = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .with_view(|v| v.edge_route(edge_id).unwrap().path.label.point)
+    });
+    // Click edge to select it
+    visual.simulate_mouse_down(
+        point(px(bend_pt.x), px(bend_pt.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(bend_pt.x), px(bend_pt.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(visual.update(|_, cx| canvas_entity.read(cx).selection().edges.contains(&edge_id)));
+
+    // Drag midpoint bend handle!
+    let drag_target = point(px(bend_pt.x + 40.0), px(bend_pt.y + 35.0));
+    visual.simulate_mouse_down(
+        point(px(bend_pt.x), px(bend_pt.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_move(drag_target, Some(MouseButton::Left), Modifiers::none());
+    visual.simulate_mouse_up(drag_target, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+
+    let custom_center = visual
+        .update(|_, cx| store.read(cx).graph().edges[&edge_id].route.center())
+        .expect("bending SmoothStep edge must persist custom center");
+    assert!(
+        (custom_center.x - (bend_pt.x + 40.0)).abs() < 2.0
+            && (custom_center.y - (bend_pt.y + 35.0)).abs() < 2.0
+    );
+
+    // Reset edge bend -> restores center: None; Undo -> brings custom center back!
+    assert!(
+        visual.update(|_, cx| { canvas_entity.update(cx, |c, cx| c.reset_edge_bend(edge_id, cx)) })
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().edges[&edge_id].route.center()),
+        None
+    );
+    assert!(visual.update(|_, cx| canvas_entity.update(cx, |c, cx| c.undo(cx))));
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().edges[&edge_id].route.center()),
+        Some(custom_center)
+    );
+
+    // 3. focus_node raises low zoom (>= 0.85), selects node, and centers it in viewport
+    visual.update(|_, cx| {
+        canvas_entity.update(cx, |c, cx| {
+            c.set_viewport(
+                ViewportTransform::new(CanvasPoint::new(-800.0, -600.0), 0.35).unwrap(),
+                cx,
+            );
+            assert!(c.focus_node(n2, true, cx));
+        });
+    });
+    visual.run_until_parked();
+    let (zoom, selected, screen_n2) = visual.update(|_, cx| {
+        let c = canvas_entity.read(cx);
+        let vp = c.viewport();
+        let center = c.with_view(|v| v.node_rect(store.read(cx), n2).unwrap().center().unwrap());
+        (
+            vp.zoom,
+            c.is_node_selected(n2),
+            vp.screen_point_for_canvas(center).unwrap(),
+        )
+    });
+    assert!(selected);
+    assert!(
+        zoom >= 0.85,
+        "focus_node should lift far-out zoom, got {zoom}"
+    );
+    assert!((screen_n2.x - 500.0).abs() < 2.0 && (screen_n2.y - 350.0).abs() < 2.0);
+}

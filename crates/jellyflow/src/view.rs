@@ -873,6 +873,77 @@ impl CanvasView {
         true
     }
 
+    /// Fits the viewport to show the union bounds of the specified visible `nodes`.
+    pub fn fit_nodes<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        nodes: &[NodeId],
+        viewport: ViewSize,
+        padding_px: f32,
+        min_zoom: f32,
+        max_zoom: f32,
+    ) -> bool {
+        let mut union: Option<CanvasRect> = None;
+        for &id in nodes {
+            let Some(facts) = source.node(id) else {
+                continue;
+            };
+            if facts.hidden {
+                continue;
+            }
+            if let Some(rect) = self.node_rect(source, id) {
+                union = Some(match union {
+                    Some(acc) => acc.union(rect).unwrap_or(acc),
+                    None => rect,
+                });
+            }
+        }
+        let Some(bounds) = union else {
+            return false;
+        };
+        let Some(next) = fit_viewport(bounds, viewport, padding_px, min_zoom, max_zoom) else {
+            return false;
+        };
+        self.viewport = next;
+        true
+    }
+
+    /// Resolves a live route for `edge` using an ephemeral `route_override` (e.g. while dragging an
+    /// orthogonal or smooth-step midpoint bend handle before committing `GraphChange::SetEdgeRoute`).
+    #[must_use]
+    pub fn resolve_edge_with_route<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        route_override: EdgeRoute,
+    ) -> Option<CachedEdgeRoute> {
+        if edge.hidden {
+            return None;
+        }
+        let src_port = source.port(edge.from)?;
+        let dst_port = source.port(edge.to)?;
+        if source.node(src_port.node).is_none_or(|n| n.hidden)
+            || source.node(dst_port.node).is_none_or(|n| n.hidden)
+        {
+            return None;
+        }
+        let endpoints = EdgePosition {
+            source: self.port_anchor(source, edge.from)?,
+            target: self.port_anchor(source, edge.to)?,
+        };
+        let path = resolve_edge_path(route_override, endpoints)?;
+        let bounds = path.conservative_bounds()?;
+        Some(CachedEdgeRoute {
+            edge: edge.id,
+            endpoints,
+            path,
+            bounds,
+            interaction_width: edge
+                .interaction_width
+                .unwrap_or(DEFAULT_EDGE_INTERACTION_WIDTH),
+        })
+    }
+
     /// Computes a live edge route ONLY when at least one endpoint node belongs to `moving_nodes`
     /// and `delta` is non-zero. Returns `None` for stationary edges so renderers can hit cached
     /// routes and GPU path caches in O(1) while dragging a subset of nodes.

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewSize};
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{EdgeEndpoint, PortCapacity, PortDirection, normalized_origin};
+use crate::model::{EdgeEndpoint, EdgeRoute, PortCapacity, PortDirection, normalized_origin};
 use crate::policy::{
     ConnectionDecision, ConnectionMode, ConnectionRejection, ConnectionValidator, GraphPolicy,
     evaluate_connection,
@@ -84,6 +84,14 @@ pub struct NodeResizePreview {
     pub size: CanvasSize,
 }
 
+/// Live preview state for an actively dragged orthogonal or smooth-step edge midpoint bend handle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeBendPreview {
+    pub edge: EdgeId,
+    pub route: EdgeRoute,
+    pub handle_pos: CanvasPoint,
+}
+
 /// Action initiated when pressing on empty canvas background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanvasPressAction {
@@ -146,6 +154,7 @@ pub struct InteractionPresentation {
     pub dragging_nodes: BTreeSet<NodeId>,
     pub drag_delta: CanvasPoint,
     pub resizing_node: Option<NodeResizePreview>,
+    pub bending_edge: Option<EdgeBendPreview>,
     pub alignment_guides: Vec<AlignmentGuide>,
     pub marquee_rect: Option<CanvasRect>,
     pub connection_preview: Option<ConnectionPreview>,
@@ -205,6 +214,13 @@ enum InteractionMode {
         current_rect: CanvasRect,
         current_pos: CanvasPoint,
         guides: Vec<AlignmentGuide>,
+    },
+    BendingEdge {
+        edge: EdgeId,
+        initial_route: EdgeRoute,
+        current_route: EdgeRoute,
+        current_view: ViewPoint,
+        handle_pos: CanvasPoint,
     },
     Panning {
         last_view: ViewPoint,
@@ -377,6 +393,64 @@ impl CanvasController {
                 size: current_rect.size,
             }),
             _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn bending_edge(&self) -> Option<EdgeBendPreview> {
+        match &self.mode {
+            InteractionMode::BendingEdge {
+                edge,
+                current_route,
+                handle_pos,
+                ..
+            } => Some(EdgeBendPreview {
+                edge: *edge,
+                route: *current_route,
+                handle_pos: *handle_pos,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Starts an interactive midpoint bend drag on an `Orthogonal` or `SmoothStep` edge.
+    pub fn on_edge_bend_pointer_down<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &mut CanvasView,
+        edge_id: EdgeId,
+        pos: ViewPoint,
+        policy: &GraphPolicy,
+    ) -> InteractionOutput {
+        let Some(edge) = source.edge(edge_id) else {
+            return InteractionOutput::default();
+        };
+        if edge.hidden || !edge.route.supports_bend_handle() {
+            return InteractionOutput::default();
+        }
+        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
+            return InteractionOutput::default();
+        };
+        if policy.edge_selectable(&edge) && !view.selection.edges.contains(&edge_id) {
+            view.selection.select_edge(edge_id, SelectionMode::Replace);
+        }
+        let handle_pos = edge
+            .route
+            .center()
+            .or_else(|| view.edge_route(edge_id).map(|r| r.path.label.point))
+            .unwrap_or(start_canvas);
+        self.hovered_port = None;
+        self.hovered_edge = None;
+        self.mode = InteractionMode::BendingEdge {
+            edge: edge_id,
+            initial_route: edge.route,
+            current_route: edge.route,
+            current_view: pos,
+            handle_pos,
+        };
+        InteractionOutput {
+            needs_redraw: true,
+            ..InteractionOutput::default()
         }
     }
 
@@ -962,6 +1036,30 @@ impl CanvasController {
                 }
             }
 
+            InteractionMode::BendingEdge {
+                initial_route,
+                current_route,
+                current_view,
+                handle_pos,
+                ..
+            } => {
+                *current_view = pos;
+                let snapped = match self.config.grid_snap {
+                    Some(g) if g.is_positive_finite() => CanvasPoint::new(
+                        (canvas_pos.x / g.width).round() * g.width,
+                        (canvas_pos.y / g.height).round() * g.height,
+                    ),
+                    _ => canvas_pos,
+                };
+                *handle_pos = snapped;
+                *current_route = initial_route.with_center(Some(snapped));
+                InteractionOutput {
+                    needs_redraw: true,
+                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
+                    ..InteractionOutput::default()
+                }
+            }
+
             InteractionMode::Panning { last_view } => {
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
@@ -1174,6 +1272,26 @@ impl CanvasController {
                     changes.push(GraphChange::ResizeNode {
                         node,
                         size: Some(current_rect.size),
+                    });
+                }
+                InteractionOutput {
+                    changes,
+                    needs_redraw: true,
+                    ..InteractionOutput::default()
+                }
+            }
+
+            InteractionMode::BendingEdge {
+                edge,
+                initial_route,
+                current_route,
+                ..
+            } => {
+                let mut changes = Vec::new();
+                if current_route != initial_route {
+                    changes.push(GraphChange::SetEdgeRoute {
+                        edge,
+                        route: current_route,
                     });
                 }
                 InteractionOutput {
@@ -1424,6 +1542,7 @@ impl CanvasController {
         let pointer = match &self.mode {
             InteractionMode::DraggingNodes { current_view, .. }
             | InteractionMode::ResizingNode { current_view, .. }
+            | InteractionMode::BendingEdge { current_view, .. }
             | InteractionMode::Marquee { current_view, .. }
             | InteractionMode::Connecting {
                 current_view,
@@ -1488,6 +1607,18 @@ impl CanvasController {
                     size: current_rect.size,
                 });
                 out.alignment_guides = guides.clone();
+            }
+            InteractionMode::BendingEdge {
+                edge,
+                current_route,
+                handle_pos,
+                ..
+            } => {
+                out.bending_edge = Some(EdgeBendPreview {
+                    edge: *edge,
+                    route: *current_route,
+                    handle_pos: *handle_pos,
+                });
             }
             InteractionMode::Marquee {
                 start_canvas,

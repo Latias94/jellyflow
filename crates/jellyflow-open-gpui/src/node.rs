@@ -226,6 +226,46 @@ impl<S: CanvasDataSource + 'static> NodeRegistry<S> {
     pub fn defs(&self) -> impl Iterator<Item = &NodeDef<S>> {
         self.defs.values()
     }
+
+    /// Case-insensitive ranked search across registered node `title`, `kind`, and `category`
+    /// segments (empty query returns all registered definitions in deterministic order).
+    #[must_use]
+    pub fn search(&self, query: &str) -> Vec<&NodeDef<S>> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.defs.values().collect();
+        }
+        let mut ranked: Vec<(u8, &NodeDef<S>)> = self
+            .defs
+            .values()
+            .filter_map(|def| {
+                let title = def.title.to_ascii_lowercase();
+                let kind = def.kind.to_ascii_lowercase();
+                let rank = if title.starts_with(&needle) {
+                    0
+                } else if title.contains(&needle) {
+                    1
+                } else if kind.contains(&needle) {
+                    2
+                } else if def
+                    .category
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains(&needle))
+                {
+                    3
+                } else {
+                    return None;
+                };
+                Some((rank, def))
+            })
+            .collect();
+        ranked.sort_by(|(ra, a), (rb, b)| {
+            ra.cmp(rb)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.kind.cmp(&b.kind))
+        });
+        ranked.into_iter().map(|(_, d)| d).collect()
+    }
 }
 
 /// Strongly typed, zero-copy handle passed into every custom Open GPUI node view.

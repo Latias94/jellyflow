@@ -213,14 +213,20 @@ pub(crate) fn render_edge_layer<S: CanvasDataSource + 'static>(
                 let Some(edge_facts) = src.edge(edge_id) else {
                     continue;
                 };
-                // Only dynamically resolve & rebuild paths for edges attached to moving nodes;
-                // stationary edges hit `EdgePathCache` in O(1)!
-                let dynamic_route = view_mut.resolve_edge_if_moved(
-                    src,
-                    &edge_facts,
-                    &pres.dragging_nodes,
-                    pres.drag_delta,
-                );
+                // Only dynamically resolve & rebuild paths for actively bent edges or edges
+                // attached to moving nodes; stationary edges hit `EdgePathCache` in O(1)!
+                let dynamic_route = if let Some(bend) = pres.bending_edge
+                    && bend.edge == edge_id
+                {
+                    view_mut.resolve_edge_with_route(src, &edge_facts, bend.route)
+                } else {
+                    view_mut.resolve_edge_if_moved(
+                        src,
+                        &edge_facts,
+                        &pres.dragging_nodes,
+                        pres.drag_delta,
+                    )
+                };
                 let is_dynamic = dynamic_route.is_some();
                 let Some(route) = dynamic_route
                     .as_ref()
@@ -593,6 +599,61 @@ pub(crate) fn render_reconnect_knobs<S: CanvasDataSource + 'static>(
                         .size(px(10.0))
                         .rounded(px(999.0))
                         .bg(theme.node_bg)
+                        .border_2()
+                        .border_color(theme.edge_selected),
+                )
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// Renders floating midpoint bend handles on selected `Orthogonal` / `SmoothStep` edges.
+/// Dragging shifts `EdgeRoute::center`; double-clicking resets to automatic routing (`center: None`).
+pub(crate) fn render_edge_bend_handles<S: CanvasDataSource + 'static>(
+    handles: Vec<(EdgeId, ViewPoint, bool)>,
+    theme: GraphTheme,
+    canvas_weak: WeakEntity<GraphCanvas<S>>,
+) -> Vec<AnyElement> {
+    handles
+        .into_iter()
+        .map(|(edge_id, screen, has_custom_center)| {
+            let weak = canvas_weak.clone();
+            div()
+                .absolute()
+                .left(px(screen.x - 8.0))
+                .top(px(screen.y - 8.0))
+                .size(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::OpenHand)
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    let win_ev = ev.window_event();
+                    cx.stop_propagation();
+                    if let Some(canvas) = weak.upgrade() {
+                        canvas.update(cx, |this, cx| {
+                            if win_ev.click_count >= 2 {
+                                this.reset_edge_bend(edge_id, cx);
+                            } else {
+                                this.handle_edge_bend_mouse_down(
+                                    edge_id,
+                                    win_ev.position,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .size(px(9.0))
+                        .rounded(px(2.5))
+                        .bg(if has_custom_center {
+                            theme.edge_selected
+                        } else {
+                            theme.node_bg
+                        })
                         .border_2()
                         .border_color(theme.edge_selected),
                 )

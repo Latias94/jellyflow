@@ -1,5 +1,5 @@
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, Edge, EdgeId, Graph, GraphPolicy, GraphStore,
+    CanvasPoint, CanvasRect, CanvasSize, Edge, EdgeId, EdgeRoute, Graph, GraphPolicy, GraphStore,
     HandlePosition, Node, NodeId, Port, PortCapacity, PortDirection,
 };
 use jellyflow_open_gpui::{
@@ -37,6 +37,21 @@ pub enum ShowcaseNodeData {
     Llm { prompt: String, model: String },
     Condition { next_branch: usize },
     Group { title: String, accent_hue: f32 },
+}
+
+impl ShowcaseNodeData {
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::FloatConst { value } => format!("Float ({value:.2})"),
+            Self::Multiply { factor } => format!("Multiply ({factor:.2}x)"),
+            Self::SurfaceOutput { channel } => format!("Surface Output ({channel})"),
+            Self::Start { trigger } => format!("Start ({trigger})"),
+            Self::Llm { model, .. } => format!("LLM ({model})"),
+            Self::Condition { next_branch } => format!("Condition ({next_branch} branches)"),
+            Self::Group { title, .. } => format!("Group: {title}"),
+        }
+    }
 }
 
 pub type ShowcaseStore = GraphStore<ShowcaseNodeData, (), SignalType>;
@@ -667,8 +682,16 @@ pub fn workflow_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
     let p_llm_out = graph.find_port(llm, "out").unwrap().id;
     let p_cond_in = graph.find_port(cond, "in").unwrap().id;
 
-    graph.add_edge(Edge::new(p_start, p_llm_in).with_label("prompt"));
-    graph.add_edge(Edge::new(p_llm_out, p_cond_in).with_label("result"));
+    graph.add_edge(
+        Edge::new(p_start, p_llm_in)
+            .with_route(EdgeRoute::smooth_step())
+            .with_label("prompt"),
+    );
+    graph.add_edge(
+        Edge::new(p_llm_out, p_cond_in)
+            .with_route(EdgeRoute::smooth_step())
+            .with_label("result"),
+    );
 
     GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true))
 }

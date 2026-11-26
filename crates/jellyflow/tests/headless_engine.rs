@@ -1167,3 +1167,83 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
     assert!(store.undo());
     assert_eq!(store.graph().edges[&edge_id].route, EdgeRoute::bezier());
 }
+
+#[test]
+fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
+    let mut graph: Graph = Graph::new();
+    let n1 = graph.add_node(
+        Node::new("a", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+    );
+    let n2 = graph.add_node(
+        Node::new("b", CanvasPoint::new(400.0, 120.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+    );
+    let n3 = graph.add_node(
+        Node::new("c", CanvasPoint::new(1200.0, 800.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+    );
+    let p_out = graph.add_port(Port::new(n1, "out", PortDirection::Out));
+    let p_in = graph.add_port(Port::new(n2, "in", PortDirection::In));
+    let edge_id = graph.add_edge(Edge::new(p_out, p_in).with_route(EdgeRoute::smooth_step()));
+
+    assert!(EdgeRoute::smooth_step().supports_bend_handle());
+    assert!(EdgeRoute::orthogonal().supports_bend_handle());
+    assert!(!EdgeRoute::bezier().supports_bend_handle());
+    assert!(!EdgeRoute::Straight.supports_bend_handle());
+
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    view.refresh_routes(&store);
+    let policy = store.policy();
+    let vp_size = ViewSize::new(1000.0, 700.0);
+
+    let mut ctrl = CanvasController::new(InteractionConfig {
+        grid_snap: Some(CanvasSize::new(20.0, 20.0)),
+        ..InteractionConfig::default()
+    });
+    ctrl.on_edge_bend_pointer_down(
+        &store,
+        &mut view,
+        edge_id,
+        ViewPoint::new(280.0, 100.0),
+        &policy,
+    );
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(337.0, 143.0),
+        vp_size,
+        &policy,
+        None,
+    );
+    let preview = ctrl.bending_edge().expect("active bend preview");
+    assert_eq!(preview.edge, edge_id);
+    assert_eq!(preview.handle_pos, CanvasPoint::new(340.0, 140.0));
+    assert_eq!(preview.route.center(), Some(CanvasPoint::new(340.0, 140.0)));
+
+    let facts = jellyflow::GraphSource::edge(&store, edge_id).unwrap();
+    let live_route = view
+        .resolve_edge_with_route(&store, &facts, preview.route)
+        .expect("live bent route");
+    assert!((live_route.path.label.point.x - 340.0).abs() < 0.01);
+
+    let up = ctrl.on_pointer_up(
+        &store,
+        &mut view,
+        ViewPoint::new(337.0, 143.0),
+        &policy,
+        None,
+    );
+    store.apply_changes(&up.changes).unwrap();
+    assert_eq!(
+        store.graph().edges[&edge_id].route.center(),
+        Some(CanvasPoint::new(340.0, 140.0))
+    );
+
+    assert!(store.undo());
+    assert_eq!(store.graph().edges[&edge_id].route.center(), None);
+
+    assert!(view.fit_nodes(&store, &[n3], vp_size, 40.0, 0.1, 2.0));
+    let n3_center = view.node_rect(&store, n3).unwrap().center().unwrap();
+    let screen_n3 = view.viewport.screen_point_for_canvas(n3_center).unwrap();
+    assert!((screen_n3.x - 500.0).abs() < 2.0 && (screen_n3.y - 350.0).abs() < 2.0);
+}

@@ -24,9 +24,9 @@ use crate::minimap::{MiniMapConfig, MiniMapDragState, render_minimap_overlay};
 use crate::node::{NodeContext, NodeFrameElement, NodeRegistry, NodeSelectHandler};
 use crate::port::PortVisualState;
 use crate::scene::{
-    FrameSceneState, GeometryFlushElement, render_edge_labels, render_edge_layer,
-    render_grid_layer, render_overlay, render_reconnect_knobs, render_rejection_badge,
-    render_resize_handles,
+    FrameSceneState, GeometryFlushElement, render_edge_bend_handles, render_edge_labels,
+    render_edge_layer, render_grid_layer, render_overlay, render_reconnect_knobs,
+    render_rejection_badge, render_resize_handles,
 };
 use crate::theme::{GraphTheme, InputBindings, InputPreset, ThemeProvider, WheelMode};
 
@@ -464,6 +464,104 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         }
     }
 
+    /// Fits the viewport onto the specified `nodes` (optionally replacing selection with them).
+    pub fn focus_nodes(&mut self, nodes: &[NodeId], select: bool, cx: &mut Context<Self>) -> bool {
+        if nodes.is_empty() {
+            return false;
+        }
+        let size = self.geometry.viewport_size();
+        let padding = self.input.fit_view_padding_px;
+        let (min_zoom, max_zoom) = {
+            let c = self.controller.borrow();
+            (c.config.min_zoom, c.config.max_zoom)
+        };
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let mut view = self.view.borrow_mut();
+        if select {
+            view.selection.clear();
+            for &id in nodes {
+                if src.node(id).is_some_and(|n| policy.node_selectable(&n)) {
+                    view.selection.nodes.insert(id);
+                    view.bring_to_front(id);
+                }
+            }
+        }
+        let fitted = if size.is_positive_finite() {
+            view.fit_nodes(src, nodes, size, padding, min_zoom, max_zoom)
+        } else {
+            false
+        };
+        drop(view);
+        if fitted || select {
+            cx.notify();
+        }
+        fitted
+    }
+
+    /// Centers the viewport on a single `node` (raising zoom gently to at least `0.85` if zoomed
+    /// far out) and optionally selects and raises it.
+    pub fn focus_node(&mut self, node: NodeId, select: bool, cx: &mut Context<Self>) -> bool {
+        let (center, min_zoom, max_zoom, constraints) = {
+            let src = self.source.read(cx);
+            let policy = src.policy();
+            let mut view = self.view.borrow_mut();
+            let Some(rect) = view.node_rect(src, node) else {
+                return false;
+            };
+            let Some(center) = rect.center() else {
+                return false;
+            };
+            if select && src.node(node).is_some_and(|n| policy.node_selectable(&n)) {
+                view.selection
+                    .select_node(node, jellyflow::SelectionMode::Replace);
+                view.bring_to_front(node);
+            }
+            let ctrl = self.controller.borrow();
+            (
+                center,
+                ctrl.config.min_zoom,
+                ctrl.config.max_zoom,
+                ctrl.constraints,
+            )
+        };
+        let size = self.geometry.viewport_size();
+        if size.is_positive_finite() {
+            let mut view = self.view.borrow_mut();
+            let zoom = view.viewport.zoom.max(0.85).clamp(min_zoom, max_zoom);
+            if let Some(candidate) = ViewportTransform::new(
+                CanvasPoint::new(
+                    size.width * 0.5 / zoom - center.x,
+                    size.height * 0.5 / zoom - center.y,
+                ),
+                zoom,
+            ) && let Some(next) = constrain_viewport(candidate, constraints)
+            {
+                view.viewport = next;
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Resets a custom midpoint bend (`EdgeRoute::center = None`) on `edge_id` as one undo step.
+    pub fn reset_edge_bend(&mut self, edge_id: EdgeId, cx: &mut Context<Self>) -> bool {
+        let Some(route) = self.source.read(cx).edge(edge_id).map(|e| e.route) else {
+            return false;
+        };
+        if route.center().is_none() {
+            return false;
+        }
+        self.apply_changes(
+            &[GraphChange::SetEdgeRoute {
+                edge: edge_id,
+                route: route.with_center(None),
+            }],
+            cx,
+        );
+        true
+    }
+
     /// Copies the currently selected nodes (and internal edges) via `CanvasDataSource`.
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let nodes: Vec<NodeId> = self.view.borrow().selection.nodes.iter().copied().collect();
@@ -746,6 +844,32 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             &self.view.borrow(),
             edge_id,
             endpoint,
+            pos,
+            &policy,
+        );
+        if self.controller.borrow().is_pointer_captured()
+            && let Some(capture) = &self.pointer_capture
+        {
+            let _ = window.capture_pointer(capture, MouseButton::Left);
+        }
+        self.finish_interaction_output(out, window, cx);
+    }
+
+    pub(crate) fn handle_edge_bend_mouse_down(
+        &mut self,
+        edge_id: EdgeId,
+        window_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        let pos = self.geometry.to_view_point(window_pos);
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let out = self.controller.borrow_mut().on_edge_bend_pointer_down(
+            src,
+            &mut self.view.borrow_mut(),
+            edge_id,
             pos,
             &policy,
         );
@@ -1215,6 +1339,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
         let mut visible_node_specs = Vec::new();
         let mut edge_labels: Vec<(String, ViewPoint, bool)> = Vec::new();
         let mut reconnect_knobs: Vec<(EdgeId, EdgeEndpoint, ViewPoint)> = Vec::new();
+        let mut bend_handles: Vec<(EdgeId, ViewPoint, bool)> = Vec::new();
         let drag_presentation = {
             let src = self.source.read(cx);
             let policy = src.policy();
@@ -1272,22 +1397,36 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                     if !has_label && !selected {
                         continue;
                     }
-                    let dynamic_route = view.resolve_edge_if_moved(
-                        src,
-                        &facts,
-                        &pres.dragging_nodes,
-                        pres.drag_delta,
-                    );
+                    let active_bend = pres.bending_edge.filter(|b| b.edge == eid);
+                    let dynamic_route = if let Some(bend) = active_bend {
+                        view.resolve_edge_with_route(src, &facts, bend.route)
+                    } else {
+                        view.resolve_edge_if_moved(
+                            src,
+                            &facts,
+                            &pres.dragging_nodes,
+                            pres.drag_delta,
+                        )
+                    };
                     let Some(route) = dynamic_route.as_ref().or_else(|| view.edge_route(eid))
                     else {
                         continue;
                     };
+                    let effective_route = active_bend.map_or(facts.route, |b| b.route);
 
                     if let Some(label) = facts.label.as_deref().filter(|s| !s.is_empty())
                         && let Some(screen) =
                             viewport.screen_point_for_canvas(route.path.label.point)
                     {
                         edge_labels.push((label.to_owned(), screen, selected));
+                    }
+
+                    if selected
+                        && effective_route.supports_bend_handle()
+                        && let Some(screen) =
+                            viewport.screen_point_for_canvas(route.path.label.point)
+                    {
+                        bend_handles.push((eid, screen, effective_route.center().is_some()));
                     }
 
                     if selected
@@ -1527,6 +1666,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             render_resize_handles(resize_handle_specs, theme, cx.weak_entity());
         let reconnect_knob_elements =
             render_reconnect_knobs(reconnect_knobs, theme, cx.weak_entity());
+        let bend_handle_elements = render_edge_bend_handles(bend_handles, theme, cx.weak_entity());
         let rejection_badge = render_rejection_badge(&drag_presentation, viewport, theme);
 
         let scroll_weak = cx.weak_entity();
@@ -1579,7 +1719,8 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             .child(flush_barrier)
             .child(overlay)
             .children(resize_handle_elements)
-            .children(reconnect_knob_elements);
+            .children(reconnect_knob_elements)
+            .children(bend_handle_elements);
 
         if let Some(badge) = rejection_badge {
             root = root.child(badge);

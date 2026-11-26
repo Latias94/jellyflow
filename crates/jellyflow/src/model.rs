@@ -162,6 +162,51 @@ impl EdgeRoute {
             center: None,
         }
     }
+
+    /// Returns `true` for orthogonal and smooth-step routes that support an interactive midpoint
+    /// bend handle (`center`).
+    #[must_use]
+    pub const fn supports_bend_handle(self) -> bool {
+        matches!(self, Self::Orthogonal { .. } | Self::SmoothStep { .. })
+    }
+
+    /// Returns the explicit custom midpoint center, if set on an orthogonal or smooth-step route.
+    #[must_use]
+    pub const fn center(self) -> Option<CanvasPoint> {
+        match self {
+            Self::Orthogonal { center, .. } | Self::SmoothStep { center, .. } => center,
+            Self::Straight | Self::Bezier { .. } => None,
+        }
+    }
+
+    /// Returns a copy of this route with its optional midpoint `center` updated (no-op for
+    /// `Straight` and `Bezier`).
+    #[must_use]
+    pub const fn with_center(self, center: Option<CanvasPoint>) -> Self {
+        match self {
+            Self::Orthogonal {
+                offset,
+                step_position,
+                ..
+            } => Self::Orthogonal {
+                offset,
+                step_position,
+                center,
+            },
+            Self::SmoothStep {
+                offset,
+                step_position,
+                border_radius,
+                ..
+            } => Self::SmoothStep {
+                offset,
+                step_position,
+                border_radius,
+                center,
+            },
+            other => other,
+        }
+    }
 }
 
 impl Default for EdgeRoute {

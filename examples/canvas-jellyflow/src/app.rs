@@ -17,7 +17,7 @@ use open_gpui::{
 };
 use open_gpui_ui_components::prelude::{Sizable, Size};
 use open_gpui_ui_components::theme::{ThemeResolver, set_app_theme_mode};
-use open_gpui_ui_components::{Activation, Button, ButtonVariant, ThemeMode};
+use open_gpui_ui_components::{Activation, Button, ButtonVariant, TextInput, ThemeMode};
 
 use crate::nodes::{
     ShowcaseRegistry, ShowcaseStore, build_registry, edge_style_for_signal,
@@ -72,6 +72,8 @@ pub struct ShowcaseApp {
     canvas: Entity<GraphCanvas<ShowcaseStore>>,
     wire_drop: Option<WireDrop>,
     context_menu: Option<CanvasContextMenuEvent>,
+    palette_open: bool,
+    palette_query: String,
 }
 
 impl ShowcaseApp {
@@ -93,6 +95,8 @@ impl ShowcaseApp {
             canvas,
             wire_drop: None,
             context_menu: None,
+            palette_open: false,
+            palette_query: String::new(),
         }
     }
 
@@ -150,6 +154,7 @@ impl ShowcaseApp {
                     if let Some(app) = weak_wire.upgrade() {
                         app.update(cx, |this, cx| {
                             this.context_menu = None;
+                            this.palette_open = false;
                             this.wire_drop = Some(drop);
                             cx.notify();
                         });
@@ -159,6 +164,7 @@ impl ShowcaseApp {
                     if let Some(app) = weak_menu.upgrade() {
                         app.update(cx, |this, cx| {
                             this.wire_drop = None;
+                            this.palette_open = false;
                             this.context_menu = Some(event);
                             cx.notify();
                         });
@@ -174,6 +180,8 @@ impl ShowcaseApp {
         self.mode = mode;
         self.wire_drop = None;
         self.context_menu = None;
+        self.palette_open = false;
+        self.palette_query.clear();
         self.spawn_counter = 0;
         let next_store = match mode {
             DemoMode::Shader => shader_demo_store(&self.registry),
@@ -200,6 +208,36 @@ impl ShowcaseApp {
                 cx.notify();
             });
         }
+    }
+
+    fn spawn_kind_centered(&mut self, kind: &str, cx: &mut Context<Self>) {
+        if kind == "common.group" {
+            self.group_selected_or_spawn(None, cx);
+            return;
+        }
+        let vp = self.canvas.read(cx).viewport();
+        let offset = (self.spawn_counter % 8) as f32 * 28.0;
+        self.spawn_counter += 1;
+        let center_view = ViewPoint::new(420.0 + offset, 260.0 + offset);
+        let pos = vp
+            .canvas_point_at_screen(center_view)
+            .unwrap_or(CanvasPoint::new(260.0 + offset, 260.0 + offset));
+        if let Some((node, ports)) = instantiate_showcase_node(&self.registry, kind, pos) {
+            self.store.update(cx, |s, cx| {
+                let _ = s.add_node_with_ports(node, ports);
+                cx.notify();
+            });
+        }
+    }
+
+    fn toggle_palette(&mut self, cx: &mut Context<Self>) {
+        self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.wire_drop = None;
+            self.context_menu = None;
+            self.palette_query.clear();
+        }
+        cx.notify();
     }
 
     fn spawn_centered_node(&mut self, cx: &mut Context<Self>) {
@@ -484,6 +522,23 @@ impl ShowcaseApp {
                 "Node"
             }
             ContextMenuTarget::Edge(edge_id) => {
+                if self
+                    .store
+                    .read(cx)
+                    .graph()
+                    .edges
+                    .get(&edge_id)
+                    .is_some_and(|e| e.route.center().is_some())
+                {
+                    items.push((
+                        "Reset Edge Bend".into(),
+                        Box::new(move |this, cx| {
+                            this.canvas.update(cx, |c, cx| {
+                                c.reset_edge_bend(edge_id, cx);
+                            });
+                        }),
+                    ));
+                }
                 for (label, route) in [
                     ("Route: Bezier", EdgeRoute::bezier()),
                     ("Route: SmoothStep", EdgeRoute::smooth_step()),
@@ -576,6 +631,141 @@ impl ShowcaseApp {
             .child(menu)
             .into_any_element()
     }
+
+    fn render_command_palette(
+        &self,
+        graph_theme: GraphTheme,
+        cx: &Context<Self>,
+    ) -> open_gpui::AnyElement {
+        let weak = cx.weak_entity();
+        let needle = self.palette_query.trim().to_ascii_lowercase();
+        let prefix = match self.mode {
+            DemoMode::Shader => "shader.",
+            DemoMode::Workflow => "workflow.",
+        };
+
+        let mut existing: Vec<(NodeId, String)> = self
+            .store
+            .read(cx)
+            .graph()
+            .nodes
+            .values()
+            .filter_map(|n| {
+                let label = n.data.summary();
+                if needle.is_empty()
+                    || label.to_ascii_lowercase().contains(&needle)
+                    || n.kind.to_ascii_lowercase().contains(&needle)
+                {
+                    Some((n.id, label))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        existing.truncate(8);
+
+        let spawn_defs: Vec<(String, String)> = self
+            .registry
+            .search(&self.palette_query)
+            .into_iter()
+            .filter(|d| d.kind.starts_with(prefix) || d.kind == "common.group")
+            .take(6)
+            .map(|d| (d.kind.clone(), d.title.clone()))
+            .collect();
+
+        let query_weak = weak.clone();
+        let mut panel = div()
+            .w(px(340.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(graph_theme.node_header_bg)
+            .border_1()
+            .border_color(graph_theme.node_selected_border)
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                TextInput::new("palette-search", "Jump to node or spawn...")
+                    .value(self.palette_query.clone())
+                    .placeholder("Filter nodes or types (Esc to close)")
+                    .with_size(Size::Small)
+                    .on_change(move |next, _, cx| {
+                        if let Some(app) = query_weak.upgrade() {
+                            app.update(cx, |this, cx| {
+                                this.palette_query = next.clone();
+                                cx.notify();
+                            });
+                        }
+                    }),
+            );
+
+        if !existing.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(graph_theme.node_muted)
+                    .child("Jump to Node"),
+            );
+            for (idx, (nid, label)) in existing.into_iter().enumerate() {
+                panel = panel.child(
+                    Button::new(("jump-node", idx), label)
+                        .variant(ButtonVariant::Ghost)
+                        .with_size(Size::Small)
+                        .on_activate(on_btn(weak.clone(), move |this, cx| {
+                            this.palette_open = false;
+                            this.canvas.update(cx, |c, cx| {
+                                c.focus_node(nid, true, cx);
+                            });
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        if !spawn_defs.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(graph_theme.node_muted)
+                    .child("Add Node"),
+            );
+            for (idx, (kind, title)) in spawn_defs.into_iter().enumerate() {
+                panel = panel.child(
+                    Button::new(("spawn-def", idx), format!("+ {title}"))
+                        .variant(ButtonVariant::Ghost)
+                        .with_size(Size::Small)
+                        .on_activate(on_btn(weak.clone(), move |this, cx| {
+                            this.palette_open = false;
+                            this.spawn_kind_centered(&kind, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        let dismiss = weak;
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(36.0))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                if let Some(app) = dismiss.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.palette_open = false;
+                        cx.notify();
+                    });
+                }
+            })
+            .child(panel)
+            .into_any_element()
+    }
 }
 
 impl Render for ShowcaseApp {
@@ -630,6 +820,18 @@ impl Render for ShowcaseApp {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .child(
+                        Button::new("search-palette", "Search")
+                            .variant(if self.palette_open {
+                                ButtonVariant::Outline
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .with_size(Size::Small)
+                            .on_activate(on_btn(weak.clone(), |this, cx| {
+                                this.toggle_palette(cx);
+                            })),
+                    )
                     .child(
                         Button::new("add-node", "+ Node")
                             .variant(ButtonVariant::Outline)
@@ -730,7 +932,9 @@ impl Render for ShowcaseApp {
             .size_full()
             .child(self.canvas.clone());
 
-        if let Some(event) = self.context_menu {
+        if self.palette_open {
+            canvas_area = canvas_area.child(self.render_command_palette(graph_theme, cx));
+        } else if let Some(event) = self.context_menu {
             canvas_area =
                 canvas_area.child(self.render_context_menu(event, graph_theme, window, cx));
         } else if let Some(drop) = self.wire_drop {
@@ -821,11 +1025,19 @@ impl Render for ShowcaseApp {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.modifiers.secondary(cx) && ev.keystroke.key == "k" {
+                    this.toggle_palette(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key == "escape"
-                    && (this.wire_drop.is_some() || this.context_menu.is_some())
+                    && (this.wire_drop.is_some()
+                        || this.context_menu.is_some()
+                        || this.palette_open)
                 {
                     this.wire_drop = None;
                     this.context_menu = None;
+                    this.palette_open = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
