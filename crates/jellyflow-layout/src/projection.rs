@@ -1,266 +1,255 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use jellyflow_core::{CanvasPoint, CanvasSize, EdgeId, Graph, NodeId};
-
-use crate::engine::{
-    LayoutContext, LayoutCoordinateFrame, LayoutEdgeRoute, LayoutError, LayoutNodePosition,
-    LayoutPlacements, LayoutRequest, LayoutResult, PreparedLayoutEdge, PreparedLayoutInput,
-    PreparedLayoutNode, checked_canvas_point, node_rect_from_position, normalized_node_origin,
-    position_from_center, resolve_node_size, translate_point, union_bounds, validate_request,
+use jellyflow::{
+    CanvasPoint, CanvasRect, CanvasSize, EdgeId, GraphSource, NodeId, model::normalized_origin,
 };
 
-pub(crate) struct PreparedLayoutRun<'graph> {
-    input: PreparedLayoutInput<'graph>,
+use crate::{
+    LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutNodePosition, LayoutOptions, LayoutResult,
+    LayoutSpacing,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoordinateFrame {
+    NormalizeToMargin,
+    PreserveCanvasCoordinates,
 }
 
-impl<'graph> PreparedLayoutRun<'graph> {
-    pub(crate) fn prepare(
-        graph: &'graph Graph,
-        request: &LayoutRequest,
-        context: &LayoutContext,
-    ) -> Result<Self, LayoutError> {
-        validate_request(graph, request)?;
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedNode {
+    pub id: NodeId,
+    pub size: CanvasSize,
+    pub origin: (f32, f32),
+    pub current_center: CanvasPoint,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedEdge {
+    pub id: EdgeId,
+    pub source: NodeId,
+    pub target: NodeId,
+}
+
+pub(crate) struct PreparedInput {
+    pub direction: LayoutDirection,
+    pub spacing: LayoutSpacing,
+    pub margin: CanvasSize,
+    pub nodes: Vec<PreparedNode>,
+    pub edges: Vec<PreparedEdge>,
+    pub outgoing: BTreeMap<NodeId, Vec<NodeId>>,
+}
+
+impl PreparedInput {
+    pub fn has_pinned_nodes(&self) -> bool {
+        self.nodes.iter().any(|n| n.pinned)
+    }
+
+    pub fn outgoing(&self, node: NodeId) -> &[NodeId] {
+        self.outgoing.get(&node).map_or(&[], Vec::as_slice)
+    }
+}
+
+pub(crate) struct Placements {
+    pub nodes: BTreeMap<NodeId, CanvasPoint>,
+    pub edge_routes: Vec<LayoutEdgeRoute>,
+    pub frame: CoordinateFrame,
+}
+
+pub(crate) struct PreparedRun {
+    pub input: PreparedInput,
+}
+
+impl PreparedRun {
+    pub fn prepare(source: &dyn GraphSource, options: &LayoutOptions) -> Result<Self, LayoutError> {
+        if !options.default_node_size.is_positive_finite() {
+            return Err(LayoutError::InvalidOptions(
+                "default_node_size must be positive finite",
+            ));
+        }
+        if !options.margin.is_finite() || options.margin.width < 0.0 || options.margin.height < 0.0
+        {
+            return Err(LayoutError::InvalidOptions(
+                "margin must be non-negative finite",
+            ));
+        }
+        if !options.spacing.nodesep.is_finite()
+            || !options.spacing.ranksep.is_finite()
+            || !options.spacing.edgesep.is_finite()
+            || options.spacing.nodesep < 0.0
+            || options.spacing.ranksep < 0.0
+            || options.spacing.edgesep < 0.0
+        {
+            return Err(LayoutError::InvalidOptions(
+                "spacing must be non-negative finite",
+            ));
+        }
 
         let mut nodes = Vec::new();
-        let mut node_indices = BTreeMap::new();
-        let mut visible_nodes = BTreeSet::new();
+        let mut visible = BTreeSet::new();
+        let mut error = None;
 
-        for (id, node) in graph.nodes() {
-            if node.hidden || !request.scope.contains(*id) {
-                continue;
+        source.for_each_node(&mut |node| {
+            if error.is_some() || node.hidden {
+                return;
             }
-
-            let size = resolve_node_size(graph, request, context, *id)?;
-            let origin = normalized_node_origin(node.origin);
-            let current_center = center_from_position(node.pos, size, origin)
-                .ok_or(LayoutError::InvalidResultNodeGeometry(*id))?;
-            let index = nodes.len();
-            nodes.push(PreparedLayoutNode {
-                id: *id,
-                node,
+            if let Some(scope) = &options.scope
+                && !scope.contains(&node.id)
+            {
+                return;
+            }
+            let size = options
+                .node_sizes
+                .get(&node.id)
+                .copied()
+                .filter(|s| s.is_positive_finite())
+                .or_else(|| node.size.filter(|s| s.is_positive_finite()))
+                .unwrap_or(options.default_node_size);
+            let origin = normalized_origin(node.origin);
+            let Some(current_center) = checked_point(
+                f64::from(node.pos.x) + f64::from(size.width) * (0.5 - f64::from(origin.0)),
+                f64::from(node.pos.y) + f64::from(size.height) * (0.5 - f64::from(origin.1)),
+            ) else {
+                error = Some(LayoutError::InvalidNodeGeometry(node.id));
+                return;
+            };
+            visible.insert(node.id);
+            nodes.push(PreparedNode {
+                id: node.id,
                 size,
                 origin,
                 current_center,
-                pinned: context.pinned_nodes.contains(id),
+                pinned: options.pinned_nodes.contains(&node.id),
             });
-            node_indices.insert(*id, index);
-            visible_nodes.insert(*id);
+        });
+        if let Some(err) = error {
+            return Err(err);
         }
 
-        let (outgoing, visible_edges) = build_visible_edge_projection(graph, &visible_nodes)?;
-        let edges = visible_edges
-            .into_iter()
-            .map(|edge| PreparedLayoutEdge {
+        let mut outgoing: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut edges = Vec::new();
+        source.for_each_edge(&mut |edge| {
+            if edge.hidden {
+                return;
+            }
+            let (Some(src), Some(dst)) = (source.port(edge.from), source.port(edge.to)) else {
+                return;
+            };
+            if !visible.contains(&src.node) || !visible.contains(&dst.node) {
+                return;
+            }
+            outgoing.entry(src.node).or_default().push(dst.node);
+            edges.push(PreparedEdge {
                 id: edge.id,
-                source: edge.source,
-                target: edge.target,
-            })
-            .collect();
+                source: src.node,
+                target: dst.node,
+            });
+        });
+        for children in outgoing.values_mut() {
+            children.sort();
+            children.dedup();
+        }
 
         Ok(Self {
-            input: PreparedLayoutInput {
-                options: request.options,
+            input: PreparedInput {
+                direction: options.direction,
+                spacing: options.spacing,
+                margin: options.margin,
                 nodes,
-                node_indices,
                 edges,
                 outgoing,
             },
         })
     }
 
-    pub(crate) fn input(&self) -> &PreparedLayoutInput<'graph> {
-        &self.input
-    }
+    pub fn finish(self, placements: Placements) -> Result<LayoutResult, LayoutError> {
+        let mut nodes_out = Vec::with_capacity(self.input.nodes.len());
+        let mut bounds: Option<CanvasRect> = None;
 
-    pub(crate) fn finish(self, placements: LayoutPlacements) -> Result<LayoutResult, LayoutError> {
-        let mut centers = BTreeMap::new();
-        for placement in placements.nodes {
-            if self.input.node(placement.node).is_none() {
-                return Err(LayoutError::UnexpectedResultNode(placement.node));
+        for node in &self.input.nodes {
+            let center = placements
+                .nodes
+                .get(&node.id)
+                .copied()
+                .ok_or(LayoutError::MissingNodePosition(node.id))?;
+            if !center.is_finite() {
+                return Err(LayoutError::InvalidNodeGeometry(node.id));
             }
-            if !placement.center.is_finite() {
-                return Err(LayoutError::InvalidResultNodeGeometry(placement.node));
-            }
-            if centers.insert(placement.node, placement.center).is_some() {
-                return Err(LayoutError::DuplicateResultNode(placement.node));
-            }
-        }
-
-        for node in self.input.nodes() {
-            if !centers.contains_key(&node.id()) {
-                return Err(LayoutError::MissingNodePosition(node.id()));
-            }
-        }
-
-        let expected_edges = self
-            .input
-            .edges()
-            .iter()
-            .map(PreparedLayoutEdge::id)
-            .collect::<BTreeSet<_>>();
-        let mut routes = BTreeMap::new();
-        for route in placements.edge_routes {
-            if !expected_edges.contains(&route.edge)
-                || route.points.len() < 2
-                || !route.points.iter().all(|point| point.is_finite())
-            {
-                return Err(LayoutError::InvalidResultEdgeRoute(route.edge));
-            }
-            let edge = route.edge;
-            if routes.insert(edge, route).is_some() {
-                return Err(LayoutError::DuplicateResultEdgeRoute(edge));
-            }
-        }
-
-        let mut nodes = BTreeMap::new();
-        let mut bounds = None;
-        for node in self.input.nodes() {
-            let center = centers[&node.id()];
-            let pos = position_from_center(center, node.size(), node.origin())
-                .ok_or(LayoutError::InvalidResultNodeGeometry(node.id()))?;
-            let position = LayoutNodePosition {
-                node: node.id(),
+            let pos = checked_point(
+                f64::from(center.x) - f64::from(node.size.width) * (0.5 - f64::from(node.origin.0)),
+                f64::from(center.y)
+                    - f64::from(node.size.height) * (0.5 - f64::from(node.origin.1)),
+            )
+            .ok_or(LayoutError::InvalidNodeGeometry(node.id))?;
+            let rect = CanvasRect::new(
+                checked_point(
+                    f64::from(center.x) - f64::from(node.size.width) * 0.5,
+                    f64::from(center.y) - f64::from(node.size.height) * 0.5,
+                )
+                .ok_or(LayoutError::InvalidNodeGeometry(node.id))?,
+                node.size,
+            );
+            bounds = Some(match bounds {
+                Some(acc) => acc.union(rect).ok_or(LayoutError::InvalidBounds)?,
+                None => rect,
+            });
+            nodes_out.push(LayoutNodePosition {
+                node: node.id,
                 pos,
                 center,
-                size: node.size(),
-            };
-            let node_bounds = node_rect_from_position(&position)
-                .ok_or(LayoutError::InvalidResultNodeGeometry(node.id()))?;
-            bounds =
-                Some(union_bounds(bounds, node_bounds).ok_or(LayoutError::InvalidResultBounds)?);
-            nodes.insert(node.id(), position);
+                size: node.size,
+            });
         }
 
-        let shift = match (placements.coordinate_frame, bounds) {
-            (LayoutCoordinateFrame::NormalizeToMargin, Some(bounds)) => checked_canvas_point(
-                f64::from(self.input.options.margin.width) - f64::from(bounds.origin.x),
-                f64::from(self.input.options.margin.height) - f64::from(bounds.origin.y),
+        let shift = match (placements.frame, bounds) {
+            (CoordinateFrame::NormalizeToMargin, Some(b)) => checked_point(
+                f64::from(self.input.margin.width) - f64::from(b.origin.x),
+                f64::from(self.input.margin.height) - f64::from(b.origin.y),
             )
-            .ok_or(LayoutError::InvalidResultBounds)?,
+            .ok_or(LayoutError::InvalidBounds)?,
             _ => CanvasPoint::default(),
         };
 
+        let mut edge_routes = placements.edge_routes;
         if shift.x != 0.0 || shift.y != 0.0 {
-            for position in nodes.values_mut() {
-                position.pos = translate_point(position.pos, shift)
-                    .ok_or(LayoutError::InvalidResultNodeGeometry(position.node))?;
-                position.center = translate_point(position.center, shift)
-                    .ok_or(LayoutError::InvalidResultNodeGeometry(position.node))?;
+            for item in &mut nodes_out {
+                item.pos = item.pos.offset(shift);
+                item.center = item.center.offset(shift);
             }
-            for route in routes.values_mut() {
-                for point in &mut route.points {
-                    *point = translate_point(*point, shift)
-                        .ok_or(LayoutError::InvalidResultEdgeRoute(route.edge))?;
+            for route in &mut edge_routes {
+                for p in &mut route.points {
+                    *p = p.offset(shift);
                 }
             }
-        }
-
-        if (shift.x != 0.0 || shift.y != 0.0)
-            && let Some(current) = bounds.as_mut()
-        {
-            current.origin =
-                translate_point(current.origin, shift).ok_or(LayoutError::InvalidResultBounds)?;
+            if let Some(b) = bounds.as_mut() {
+                b.origin = b.origin.offset(shift);
+            }
         }
 
         Ok(LayoutResult {
-            nodes: self
-                .input
-                .nodes()
-                .filter_map(|node| nodes.get(&node.id()).copied())
-                .collect(),
-            edge_routes: self
-                .input
-                .edges()
-                .iter()
-                .filter_map(|edge| routes.remove(&edge.id()))
-                .collect(),
+            nodes: nodes_out,
+            edge_routes,
             bounds,
         })
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct VisibleLayoutEdge {
-    pub(crate) id: EdgeId,
-    pub(crate) source: NodeId,
-    pub(crate) target: NodeId,
-}
-
-pub(crate) type VisibleEdgeProjection = (BTreeMap<NodeId, Vec<NodeId>>, Vec<VisibleLayoutEdge>);
-
-/// A deterministic, breadth-first spanning forest of the visible graph.
-#[derive(Debug, Clone)]
 pub(crate) struct SpanningForestComponent {
-    pub(crate) root: NodeId,
-    pub(crate) children: BTreeMap<NodeId, Vec<NodeId>>,
-    pub(crate) depth: BTreeMap<NodeId, usize>,
-}
-
-pub(crate) fn build_visible_edge_projection(
-    graph: &Graph,
-    visible_nodes: &BTreeSet<NodeId>,
-) -> Result<VisibleEdgeProjection, LayoutError> {
-    let mut outgoing: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    let mut visible_edges = Vec::new();
-
-    for (edge_id, edge) in graph.edges() {
-        if edge.hidden {
-            continue;
-        }
-
-        let source_port = graph
-            .ports()
-            .get(&edge.from)
-            .ok_or(LayoutError::MissingSourcePort(*edge_id))?;
-        let target_port = graph
-            .ports()
-            .get(&edge.to)
-            .ok_or(LayoutError::MissingTargetPort(*edge_id))?;
-        if !graph.nodes().contains_key(&source_port.node) {
-            return Err(LayoutError::MissingSourceNode { edge: *edge_id });
-        }
-        if !graph.nodes().contains_key(&target_port.node) {
-            return Err(LayoutError::MissingTargetNode { edge: *edge_id });
-        }
-        if !visible_nodes.contains(&source_port.node) || !visible_nodes.contains(&target_port.node)
-        {
-            continue;
-        }
-
-        outgoing
-            .entry(source_port.node)
-            .or_default()
-            .push(target_port.node);
-        visible_edges.push(VisibleLayoutEdge {
-            id: *edge_id,
-            source: source_port.node,
-            target: target_port.node,
-        });
-    }
-
-    for children in outgoing.values_mut() {
-        children.sort();
-        children.dedup();
-    }
-
-    Ok((outgoing, visible_edges))
+    pub root: NodeId,
+    pub children: BTreeMap<NodeId, Vec<NodeId>>,
+    pub depth: BTreeMap<NodeId, usize>,
 }
 
 pub(crate) fn build_spanning_forest(
     visible_nodes: &BTreeSet<NodeId>,
     outgoing: &BTreeMap<NodeId, Vec<NodeId>>,
 ) -> Vec<SpanningForestComponent> {
-    let mut incoming = visible_nodes
-        .iter()
-        .copied()
-        .map(|node| (node, 0usize))
-        .collect::<BTreeMap<_, _>>();
-
-    for (source, children) in outgoing {
-        if !visible_nodes.contains(source) {
+    let mut incoming: BTreeMap<NodeId, usize> = visible_nodes.iter().map(|&n| (n, 0)).collect();
+    for (src, children) in outgoing {
+        if !visible_nodes.contains(src) {
             continue;
         }
-
         for child in children {
             if let Some(count) = incoming.get_mut(child) {
                 *count = count.saturating_add(1);
@@ -268,101 +257,82 @@ pub(crate) fn build_spanning_forest(
         }
     }
 
-    let mut roots = visible_nodes
+    let mut roots: Vec<NodeId> = visible_nodes
         .iter()
         .copied()
-        .filter(|node| incoming.get(node).copied() == Some(0))
-        .collect::<Vec<_>>();
-    let root_set = roots.iter().copied().collect::<BTreeSet<_>>();
+        .filter(|n| incoming.get(n).copied() == Some(0))
+        .collect();
+    let root_set: BTreeSet<NodeId> = roots.iter().copied().collect();
     roots.extend(
         visible_nodes
             .iter()
             .copied()
-            .filter(|node| !root_set.contains(node)),
+            .filter(|n| !root_set.contains(n)),
     );
 
     let mut visited = BTreeSet::new();
     let mut components = Vec::new();
-
     for root in roots {
         if !visited.insert(root) {
             continue;
         }
-
         let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-        let mut depth: BTreeMap<NodeId, usize> = BTreeMap::new();
-        let mut queue = VecDeque::new();
-
-        queue.push_back(root);
-        depth.insert(root, 0);
-
+        let mut depth: BTreeMap<NodeId, usize> = BTreeMap::from([(root, 0)]);
+        let mut queue = VecDeque::from([root]);
         while let Some(node) = queue.pop_front() {
-            let child_depth = depth.get(&node).copied().unwrap_or(0) + 1;
-            let Some(next_nodes) = outgoing.get(&node) else {
-                continue;
-            };
-
-            for child in next_nodes {
-                if !visible_nodes.contains(child) || !visited.insert(*child) {
-                    continue;
+            let next_depth = depth.get(&node).copied().unwrap_or(0) + 1;
+            if let Some(neighbors) = outgoing.get(&node) {
+                for &child in neighbors {
+                    if visible_nodes.contains(&child) && visited.insert(child) {
+                        children.entry(node).or_default().push(child);
+                        depth.insert(child, next_depth);
+                        queue.push_back(child);
+                    }
                 }
-
-                children.entry(node).or_default().push(*child);
-                depth.insert(*child, child_depth);
-                queue.push_back(*child);
             }
         }
-
         components.push(SpanningForestComponent {
             root,
             children,
             depth,
         });
     }
-
     components
-}
-
-pub(crate) fn center_from_position(
-    pos: CanvasPoint,
-    size: CanvasSize,
-    origin: (f32, f32),
-) -> Option<CanvasPoint> {
-    checked_canvas_point(
-        f64::from(pos.x) + f64::from(size.width) * (0.5 - f64::from(origin.0)),
-        f64::from(pos.y) + f64::from(size.height) * (0.5 - f64::from(origin.1)),
-    )
 }
 
 pub(crate) fn placements_from_centers(
     centers: BTreeMap<NodeId, CanvasPoint>,
-    visible_edges: &[PreparedLayoutEdge],
-    coordinate_frame: LayoutCoordinateFrame,
-) -> Result<LayoutPlacements, LayoutError> {
-    let edge_routes = visible_edges
+    edges: &[PreparedEdge],
+    frame: CoordinateFrame,
+) -> Result<Placements, LayoutError> {
+    let edge_routes = edges
         .iter()
         .map(|edge| {
             let source = centers
-                .get(&edge.source())
+                .get(&edge.source)
                 .copied()
-                .ok_or(LayoutError::MissingNodePosition(edge.source()))?;
+                .ok_or(LayoutError::MissingNodePosition(edge.source))?;
             let target = centers
-                .get(&edge.target())
+                .get(&edge.target)
                 .copied()
-                .ok_or(LayoutError::MissingNodePosition(edge.target()))?;
+                .ok_or(LayoutError::MissingNodePosition(edge.target))?;
             Ok(LayoutEdgeRoute {
-                edge: edge.id(),
+                edge: edge.id,
                 points: vec![source, target],
             })
         })
         .collect::<Result<Vec<_>, LayoutError>>()?;
-
-    Ok(LayoutPlacements {
-        nodes: centers
-            .into_iter()
-            .map(|(node, center)| crate::engine::LayoutNodePlacement { node, center })
-            .collect(),
+    Ok(Placements {
+        nodes: centers,
         edge_routes,
-        coordinate_frame,
+        frame,
     })
+}
+
+pub(crate) fn checked_f32(v: f64) -> Option<f32> {
+    (v.is_finite() && v >= f64::from(f32::MIN) && v <= f64::from(f32::MAX)).then_some(v as f32)
+}
+
+pub(crate) fn checked_point(x: f64, y: f64) -> Option<CanvasPoint> {
+    Some(CanvasPoint::new(checked_f32(x)?, checked_f32(y)?))
 }

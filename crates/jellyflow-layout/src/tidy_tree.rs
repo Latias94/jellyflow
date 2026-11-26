@@ -1,240 +1,129 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jellyflow_core::{CanvasPoint, CanvasSize, NodeId};
+use jellyflow::{CanvasPoint, CanvasSize, NodeId};
 
-use crate::engine::{
-    LayoutCoordinateFrame, LayoutDirection, LayoutEngine, LayoutError, LayoutOptions,
-    LayoutPlacements, PreparedLayoutEdge, PreparedLayoutInput,
+use crate::projection::{
+    CoordinateFrame, Placements, PreparedInput, SpanningForestComponent, build_spanning_forest,
+    placements_from_centers,
 };
-use crate::projection::{SpanningForestComponent, build_spanning_forest, placements_from_centers};
-
-/// Built-in tidy tree layout engine.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TidyTreeLayoutEngine;
-
-impl LayoutEngine for TidyTreeLayoutEngine {
-    fn place(&self, input: &PreparedLayoutInput<'_>) -> Result<LayoutPlacements, LayoutError> {
-        run_tidy_tree_layout(input)
-    }
-}
-
-fn run_tidy_tree_layout(input: &PreparedLayoutInput<'_>) -> Result<LayoutPlacements, LayoutError> {
-    let mut projection = TidyTreeProjection::new(input);
-    projection.layout(input.options())?;
-    projection.into_result()
-}
-
-struct TidyTreeProjection {
-    node_infos: BTreeMap<NodeId, TidyTreeNodeInfo>,
-    visible_edges: Vec<PreparedLayoutEdge>,
-    components: Vec<SpanningForestComponent>,
-    placements: BTreeMap<NodeId, CanvasPoint>,
-}
+use crate::{LayoutDirection, LayoutError};
 
 #[derive(Debug, Clone, Copy)]
-struct TidyTreeNodeInfo {
-    size: CanvasSize,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TreeCoordinates {
+struct TreeCoords {
     main: f32,
     depth: usize,
 }
 
-impl TidyTreeProjection {
-    fn new(input: &PreparedLayoutInput<'_>) -> Self {
-        let mut node_infos = BTreeMap::new();
-        let mut visible_nodes = BTreeSet::new();
-        let mut outgoing = BTreeMap::new();
-
-        for node in input.nodes() {
-            node_infos.insert(node.id(), TidyTreeNodeInfo { size: node.size() });
-            visible_nodes.insert(node.id());
-            if !input.outgoing(node.id()).is_empty() {
-                outgoing.insert(node.id(), input.outgoing(node.id()).to_vec());
-            }
-        }
-
-        let components = build_spanning_forest(&visible_nodes, &outgoing);
-
-        Self {
-            node_infos,
-            visible_edges: input.edges().to_vec(),
-            components,
-            placements: BTreeMap::new(),
-        }
+pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
+    if input.nodes.is_empty() {
+        return Ok(Placements {
+            nodes: BTreeMap::new(),
+            edge_routes: Vec::new(),
+            frame: CoordinateFrame::NormalizeToMargin,
+        });
     }
 
-    fn layout(&mut self, options: LayoutOptions) -> Result<(), LayoutError> {
-        if self.node_infos.is_empty() {
-            return Ok(());
+    let sizes: BTreeMap<NodeId, CanvasSize> = input.nodes.iter().map(|n| (n.id, n.size)).collect();
+    let visible: BTreeSet<NodeId> = sizes.keys().copied().collect();
+    let mut outgoing = BTreeMap::new();
+    for node in &input.nodes {
+        let out = input.outgoing(node.id);
+        if !out.is_empty() {
+            outgoing.insert(node.id, out.to_vec());
         }
+    }
+    let components = build_spanning_forest(&visible, &outgoing);
 
-        let profile = TidyTreeProfile::new(options, &self.node_infos);
-        let components = self.components.clone();
-        let mut component_offset = 0.0;
+    let max_width = sizes.values().map(|s| s.width).fold(0.0_f32, f32::max);
+    let max_height = sizes.values().map(|s| s.height).fold(0.0_f32, f32::max);
+    let sibling_gap = input.spacing.nodesep.max(0.0);
+    let layer_gap = input.spacing.ranksep.max(0.0);
+    let sibling_stride = (max_width + sibling_gap).max(1.0);
+    let layer_stride = (max_height + layer_gap).max(1.0);
+    let component_gap = (input.spacing.edgesep.max(sibling_gap) + max_width).max(1.0);
 
-        for component in &components {
-            let coordinates = compute_component_coordinates(component, &profile);
-            let component_size = component_main_span(&coordinates, &profile);
+    let mut placements = BTreeMap::new();
+    let mut component_offset = 0.0_f32;
 
-            for (node, coords) in coordinates {
-                if !self.node_infos.contains_key(&node) {
-                    continue;
-                }
-                let center = center_from_tree_coordinates(
-                    coords,
-                    component_offset,
-                    &profile,
-                    options.direction,
-                );
-                self.placements.insert(node, center);
-            }
-
-            component_offset += component_size + profile.component_gap;
+    for component in &components {
+        let coords = compute_component_coords(component, sibling_stride);
+        let mut min_main = f32::INFINITY;
+        let mut max_main = f32::NEG_INFINITY;
+        for c in coords.values() {
+            min_main = min_main.min(c.main);
+            max_main = max_main.max(c.main);
         }
+        let span = if min_main.is_finite() && max_main.is_finite() {
+            (max_main - min_main + max_width).max(max_width)
+        } else {
+            max_width
+        };
 
-        Ok(())
+        for (node, c) in coords {
+            let main = component_offset + c.main + max_width * 0.5;
+            let cross = c.depth as f32 * layer_stride + max_height * 0.5;
+            let center = match input.direction {
+                LayoutDirection::TopToBottom => CanvasPoint::new(main, cross),
+                LayoutDirection::BottomToTop => CanvasPoint::new(main, -cross),
+                LayoutDirection::LeftToRight => CanvasPoint::new(cross, main),
+                LayoutDirection::RightToLeft => CanvasPoint::new(-cross, main),
+            };
+            placements.insert(node, center);
+        }
+        component_offset += span + component_gap;
     }
 
-    fn into_result(self) -> Result<LayoutPlacements, LayoutError> {
-        placements_from_centers(
-            self.placements,
-            &self.visible_edges,
-            LayoutCoordinateFrame::NormalizeToMargin,
-        )
-    }
+    placements_from_centers(placements, &input.edges, CoordinateFrame::NormalizeToMargin)
 }
 
-struct TidyTreeProfile {
-    max_width: f32,
-    max_height: f32,
-    sibling_gap: f32,
-    layer_gap: f32,
-    component_gap: f32,
-}
-
-impl TidyTreeProfile {
-    fn new(options: LayoutOptions, node_infos: &BTreeMap<NodeId, TidyTreeNodeInfo>) -> Self {
-        let max_width = node_infos
-            .values()
-            .map(|info| info.size.width)
-            .fold(0.0, f32::max);
-        let max_height = node_infos
-            .values()
-            .map(|info| info.size.height)
-            .fold(0.0, f32::max);
-        let sibling_gap = options.spacing.nodesep.max(0.0);
-        let layer_gap = options.spacing.ranksep.max(0.0);
-        let component_gap = (options.spacing.edgesep.max(sibling_gap) + max_width).max(1.0);
-
-        Self {
-            max_width,
-            max_height,
-            sibling_gap,
-            layer_gap,
-            component_gap,
-        }
-    }
-
-    fn sibling_stride(&self) -> f32 {
-        (self.max_width + self.sibling_gap).max(1.0)
-    }
-
-    fn layer_stride(&self) -> f32 {
-        (self.max_height + self.layer_gap).max(1.0)
-    }
-}
-
-fn compute_component_coordinates(
+fn compute_component_coords(
     component: &SpanningForestComponent,
-    profile: &TidyTreeProfile,
-) -> BTreeMap<NodeId, TreeCoordinates> {
-    let mut coordinates: BTreeMap<NodeId, TreeCoordinates> = BTreeMap::new();
-    let mut next_leaf = 0.0;
-
+    sibling_stride: f32,
+) -> BTreeMap<NodeId, TreeCoords> {
+    let mut coords: BTreeMap<NodeId, TreeCoords> = BTreeMap::new();
+    let mut next_leaf = 0.0_f32;
     let mut stack = vec![(component.root, false)];
+
     while let Some((node, expanded)) = stack.pop() {
         if !expanded {
             stack.push((node, true));
             if let Some(children) = component.children.get(&node) {
-                for child in children.iter().rev() {
-                    stack.push((*child, false));
+                for &child in children.iter().rev() {
+                    stack.push((child, false));
                 }
             }
             continue;
         }
-
         let depth = component.depth.get(&node).copied().unwrap_or(0);
         let main = match component.children.get(&node) {
             Some(children) if !children.is_empty() => {
                 let first = children
                     .first()
-                    .and_then(|child| coordinates.get(child))
-                    .map(|coords| coords.main)
-                    .unwrap_or(next_leaf);
+                    .and_then(|c| coords.get(c))
+                    .map_or(next_leaf, |c| c.main);
                 let last = children
                     .last()
-                    .and_then(|child| coordinates.get(child))
-                    .map(|coords| coords.main)
-                    .unwrap_or(first);
+                    .and_then(|c| coords.get(c))
+                    .map_or(first, |c| c.main);
                 (first + last) * 0.5
             }
             _ => {
-                let main = next_leaf;
-                next_leaf += profile.sibling_stride();
-                main
+                let m = next_leaf;
+                next_leaf += sibling_stride;
+                m
             }
         };
-        coordinates.insert(node, TreeCoordinates { main, depth });
+        coords.insert(node, TreeCoords { main, depth });
     }
 
-    let min_main = coordinates
+    let min_main = coords
         .values()
-        .map(|coords| coords.main)
+        .map(|c| c.main)
         .fold(f32::INFINITY, f32::min);
     if min_main.is_finite() && min_main != 0.0 {
-        for coords in coordinates.values_mut() {
-            coords.main -= min_main;
+        for c in coords.values_mut() {
+            c.main -= min_main;
         }
     }
-
-    coordinates
-}
-
-fn component_main_span(
-    coordinates: &BTreeMap<NodeId, TreeCoordinates>,
-    profile: &TidyTreeProfile,
-) -> f32 {
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-
-    for coords in coordinates.values() {
-        min = min.min(coords.main);
-        max = max.max(coords.main);
-    }
-
-    if min.is_finite() && max.is_finite() {
-        (max - min + profile.max_width).max(profile.max_width)
-    } else {
-        profile.max_width
-    }
-}
-
-fn center_from_tree_coordinates(
-    coords: TreeCoordinates,
-    component_offset: f32,
-    profile: &TidyTreeProfile,
-    direction: LayoutDirection,
-) -> CanvasPoint {
-    let main = component_offset + coords.main + profile.max_width * 0.5;
-    let cross = coords.depth as f32 * profile.layer_stride() + profile.max_height * 0.5;
-
-    match direction {
-        LayoutDirection::TopToBottom => CanvasPoint { x: main, y: cross },
-        LayoutDirection::BottomToTop => CanvasPoint { x: main, y: -cross },
-        LayoutDirection::LeftToRight => CanvasPoint { x: cross, y: main },
-        LayoutDirection::RightToLeft => CanvasPoint { x: -cross, y: main },
-    }
+    coords
 }

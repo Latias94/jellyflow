@@ -13,16 +13,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "accesskit_consumer"
-version = "0.35.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53cf47daed85312e763fbf85ceca136e0d7abc68e0a7e12abe11f48172bc3b10"
-dependencies = [
- "accesskit",
- "hashbrown 0.16.1",
-]
-
-[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -36,18 +26,6 @@ name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
-name = "ahash"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
-dependencies = [
- "cfg-if",
- "once_cell",
- "version_check",
- "zerocopy",
-]
 
 [[package]]
 name = "aho-corasick"
@@ -84,12 +62,6 @@ checksum = "e5a7d05ea6aea7e9e64d25b9156ba2fee3fdd659e34e41063cd2fc7cd020d7f4"
 dependencies = [
  "cc",
 ]
-
-[[package]]
-name = "allocator-api2"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "android_system_properties"
@@ -133,15 +105,6 @@ name = "arbitrary"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
-
-[[package]]
-name = "archery"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e0a5f99dfebb87bb342d0f53bb92c81842e100bbb915223e38349580e5441d"
-dependencies = [
- "triomphe",
-]
 
 [[package]]
 name = "arg_enum_proc_macro"
@@ -400,20 +363,6 @@ name = "bytemuck"
 version = "1.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec"
-dependencies = [
- "bytemuck_derive",
-]
-
-[[package]]
-name = "bytemuck_derive"
-version = "1.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
 
 [[package]]
 name = "byteorder"
@@ -620,15 +569,6 @@ dependencies = [
  "core-graphics-types",
  "libc",
  "objc",
-]
-
-[[package]]
-name = "color"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ec7c5eb7a16992b1904d76c517d170ab353b0e0b3d5a0c81a8a0cd1037893cf"
-dependencies = [
- "bytemuck",
 ]
 
 [[package]]
@@ -929,8 +869,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.0",
- "block2",
- "libc",
  "objc2",
 ]
 
@@ -947,24 +885,24 @@ dependencies = [
 
 [[package]]
 name = "dugong"
-version = "0.8.0-alpha.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f37104ca9210b94a0a77531665d468d770caa1db34989edece81efb700344a47"
+checksum = "73de4e19150b777310ff33e630ca90d571835fd10758ed6a67f24ada9e371950"
 dependencies = [
  "dugong-graphlib",
- "rustc-hash 2.1.2",
+ "rustc-hash 2.1.3",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "dugong-graphlib"
-version = "0.8.0-alpha.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed7c1e853c28a06c5d6a0b48a538e5ec87817c608a40ab4bda44f820a8e28e71"
+checksum = "2d81b380d5c86820bef3734c11c5bcce887808e110f840cb18bc082784006534"
 dependencies = [
- "hashbrown 0.16.1",
- "rustc-hash 2.1.2",
+ "hashbrown",
+ "rustc-hash 2.1.3",
  "serde",
  "serde_json",
 ]
@@ -976,55 +914,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
-name = "ecolor"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a05fbfa222ffb51989d5ccf33e5f7aebfcf96c5023413856b0c3618a7f79896e"
-dependencies = [
- "emath",
-]
-
-[[package]]
-name = "egui"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42112be0ae157289312b92b3dfaf20e911b5a3c4c65d4aab0e7c47fbc0ce16e3"
-dependencies = [
- "accesskit",
- "ahash",
- "bitflags 2.13.0",
- "emath",
- "epaint",
- "log",
- "nohash-hasher",
- "profiling",
- "smallvec",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "egui_kittest"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cb65436bc6f214ecc8ef4d9056a9344f92e70e22c162dbc3d515913df0fd3c5"
-dependencies = [
- "egui",
- "kittest",
- "serde",
- "toml 1.1.2+spec-1.1.0",
-]
-
-[[package]]
 name = "either"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
-
-[[package]]
-name = "emath"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b53f0d33a479321da6b0caa71366c9f67e8a2c149762d90bdc0d16e601ee8ecb"
 
 [[package]]
 name = "enumn"
@@ -1036,33 +929,6 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
-
-[[package]]
-name = "epaint"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6675898a291ec212fc3df04f537d177fce8496120244590e6359dcaa4c25da79"
-dependencies = [
- "ahash",
- "ecolor",
- "emath",
- "epaint_default_fonts",
- "font-types",
- "log",
- "nohash-hasher",
- "parking_lot",
- "profiling",
- "self_cell",
- "skrifa",
- "smallvec",
- "vello_cpu",
-]
-
-[[package]]
-name = "epaint_default_fonts"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8970033a4282a7bcf899b38b5ed3a58b732fe093d03785d58648515d8d309da"
 
 [[package]]
 name = "equator"
@@ -1192,15 +1058,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fearless_simd"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fb2907d1f08b2b316b9223ced5b0e89d87028ba8deae9764741dba8ff7f3903"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1229,12 +1086,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
-name = "float_next_after"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bf7cc16383c4b8d58b9905a8509f02926ce3058053c056376248d958c9df1e8"
-
-[[package]]
 name = "flume"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1257,15 +1108,6 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
-
-[[package]]
-name = "font-types"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b38ad915f6dadd993ced50848a8291a543bd41ca62bc10740d5e64e2ab4cfd7"
-dependencies = [
- "bytemuck",
-]
 
 [[package]]
 name = "fontconfig-parser"
@@ -1533,20 +1375,12 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+dependencies = [
+ "equivalent",
+]
 
 [[package]]
 name = "heapless"
@@ -1825,7 +1659,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown",
  "serde",
  "serde_core",
 ]
@@ -1884,10 +1718,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jellyflow-core"
-version = "0.4.0"
+name = "jellyflow"
+version = "0.5.0"
 dependencies = [
- "rpds",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1895,61 +1728,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "jellyflow-egui"
-version = "0.4.0"
-dependencies = [
- "egui",
- "egui_kittest",
- "jellyflow-core",
- "jellyflow-runtime",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "jellyflow-layout"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
- "criterion",
  "dugong",
- "jellyflow-core",
- "jellyflow-runtime",
+ "jellyflow",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "jellyflow-open-gpui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
- "dispatch2",
- "futures-util",
- "jellyflow-core",
- "jellyflow-runtime",
- "lyon",
- "objc",
+ "jellyflow",
  "open-gpui",
  "open-gpui-ui-components",
- "raw-window-handle",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "jellyflow-runtime"
-version = "0.4.0"
-dependencies = [
- "jellyflow-core",
- "libc",
- "rpds",
  "serde",
  "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "windows-sys 0.61.2",
- "xattr",
 ]
 
 [[package]]
@@ -1971,16 +1768,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "kittest"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90ceaa75eb0036a32b6b9833962eb18137449e9817e2e586006471925b727fd5"
-dependencies = [
- "accesskit",
- "accesskit_consumer",
 ]
 
 [[package]]
@@ -2083,12 +1870,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "linebender_resource_handle"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
-
-[[package]]
 name = "link-section"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2147,26 +1928,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lyon"
-version = "1.0.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd0578bdecb7d6d88987b8b2b1e3a4e2f81df9d0ece1078623324a567904e7b7"
-dependencies = [
- "lyon_algorithms",
- "lyon_tessellation",
-]
-
-[[package]]
-name = "lyon_algorithms"
-version = "1.0.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8575c0d003ae459399623c4def180c63b77f343b1a7fee64f249b349e7699a31"
-dependencies = [
- "lyon_path",
- "num-traits",
-]
-
-[[package]]
 name = "lyon_geom"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2184,17 +1945,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c463f9c428b7fc5ec885dcd39ce4aa61e29111d0e33483f6f98c74e89d8621e"
 dependencies = [
  "lyon_geom",
- "num-traits",
-]
-
-[[package]]
-name = "lyon_tessellation"
-version = "1.0.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e43b7e44161571868f5c931d12583592c223c5583eef86b08aa02b7048a3552"
-dependencies = [
- "float_next_after",
- "lyon_path",
  "num-traits",
 ]
 
@@ -2292,12 +2042,6 @@ checksum = "418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003"
 dependencies = [
  "memchr",
 ]
-
-[[package]]
-name = "nohash-hasher"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nom"
@@ -2525,7 +2269,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "open-gpui"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2547,7 +2291,7 @@ dependencies = [
  "itertools 0.14.0",
  "libc",
  "log",
- "lyon",
+ "lyon_path",
  "num_cpus",
  "objc2-core-foundation",
  "objc2-core-video",
@@ -2585,6 +2329,7 @@ dependencies = [
  "strum",
  "taffy",
  "thiserror 2.0.18",
+ "tiny-skia-path",
  "ttf-parser",
  "unicode-segmentation",
  "url",
@@ -2598,7 +2343,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-bench-metrics"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "anyhow",
  "criterion",
@@ -2609,17 +2354,17 @@ dependencies = [
 [[package]]
 name = "open-gpui-collections"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "indexmap",
  "open-gpui-core-util",
- "rustc-hash 2.1.2",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]
 name = "open-gpui-command"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "open-gpui",
 ]
@@ -2627,7 +2372,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-core-util"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "anyhow",
  "log",
@@ -2637,7 +2382,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-form"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "serde",
  "serde_json",
@@ -2647,7 +2392,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-http-client"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2664,7 +2409,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-macros"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -2675,12 +2420,12 @@ dependencies = [
 [[package]]
 name = "open-gpui-motion"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 
 [[package]]
 name = "open-gpui-refineable"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "open-gpui-refineable-derive",
 ]
@@ -2688,7 +2433,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-refineable-derive"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2698,7 +2443,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-resource"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "serde",
  "serde_json",
@@ -2729,7 +2474,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-scheduler"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "async-task",
  "backtrace",
@@ -2744,7 +2489,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-shared-string"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "schemars",
  "serde",
@@ -2754,7 +2499,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-sum-tree"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "heapless",
  "open-gpui-tracing",
@@ -2765,7 +2510,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-tracing"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "open-gpui-tracing-macro",
  "tracing",
@@ -2774,12 +2519,12 @@ dependencies = [
 [[package]]
 name = "open-gpui-tracing-macro"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 
 [[package]]
 name = "open-gpui-ui-components"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "open-gpui",
  "open-gpui-command",
@@ -2798,7 +2543,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-ui-core"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "open-gpui-motion",
 ]
@@ -2806,7 +2551,7 @@ dependencies = [
 [[package]]
 name = "open-gpui-util-macros"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/open-gpui?rev=f75c10b2a9bf7b4dcb2c8c2aa446203997601369#f75c10b2a9bf7b4dcb2c8c2aa446203997601369"
+source = "git+https://github.com/Latias94/open-gpui?rev=37afec30fb6b4919e4e542e5eacf9d6822328987#37afec30fb6b4919e4e542e5eacf9d6822328987"
 dependencies = [
  "quote",
  "syn 2.0.117",
@@ -2880,19 +2625,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4500030c302e4af1d423f36f3b958d1aecb6c04184356ed5a833bf6b60435777"
 dependencies = [
  "rustc_version",
-]
-
-[[package]]
-name = "peniko"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "839c8299360d2e998bdb106dc0a6cd71dcc5f4df51df1b620361bf50e283cca6"
-dependencies = [
- "bytemuck",
- "color",
- "kurbo",
- "linebender_resource_handle",
- "smallvec",
 ]
 
 [[package]]
@@ -3425,16 +3157,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "read-fonts"
-version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b634fabf032fab15307ffd272149b622260f55974d9fad689292a5d33df02e5"
-dependencies = [
- "bytemuck",
- "font-types",
-]
-
-[[package]]
 name = "reborrow"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3540,17 +3262,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rpds"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e025feb26210bc196b908e72deb063b1b4000754304341cbc168a1e72c857ebc"
-dependencies = [
- "archery",
- "serde",
- "smallvec",
-]
-
-[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3564,9 +3275,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.2"
+version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94300abf3f1ae2e2b8ffb7b58043de3d399c73fa6f4b73826402a5c457614dbe"
+checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustc_version"
@@ -3693,12 +3404,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
-name = "self_cell"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b12e76d157a900eb52e81bc6e9f3069344290341720e9178cde2407113ac8d89"
-
-[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3706,9 +3411,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.228"
+version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
+checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -3716,22 +3421,22 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.228"
+version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.228"
+version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3756,10 +3461,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
@@ -3775,15 +3481,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "serde_spanned"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
-dependencies = [
- "serde_core",
 ]
 
 [[package]]
@@ -3844,16 +3541,6 @@ name = "siphasher"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
-
-[[package]]
-name = "skrifa"
-version = "0.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fbdfe3d2475fbd7ddd1f3e5cf8288a30eb3e5f95832829570cd88115a7434ac"
-dependencies = [
- "bytemuck",
- "read-fonts",
-]
 
 [[package]]
 name = "slab"
@@ -4090,7 +3777,7 @@ dependencies = [
  "cfg-expr",
  "heck",
  "pkg-config",
- "toml 0.8.23",
+ "toml",
  "version-compare",
 ]
 
@@ -4247,22 +3934,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
- "serde_spanned 0.6.9",
+ "serde_spanned",
  "toml_datetime 0.6.11",
  "toml_edit 0.22.27",
-]
-
-[[package]]
-name = "toml"
-version = "1.1.2+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81f3d15e84cbcd896376e6730314d59fb5a87f31e4b038454184435cd57defee"
-dependencies = [
- "serde_core",
- "serde_spanned 1.1.1",
- "toml_datetime 1.1.1+spec-1.1.0",
- "toml_parser",
- "winnow 1.0.3",
 ]
 
 [[package]]
@@ -4291,7 +3965,7 @@ checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
 dependencies = [
  "indexmap",
  "serde",
- "serde_spanned 0.6.9",
+ "serde_spanned",
  "toml_datetime 0.6.11",
  "winnow 0.7.15",
 ]
@@ -4347,12 +4021,6 @@ checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
 ]
-
-[[package]]
-name = "triomphe"
-version = "0.1.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b40688ea6389c8171614b25491f71d4a27946e0c7ce2da1c6de27e25abf1a0ae"
 
 [[package]]
 name = "ttf-parser"
@@ -4544,32 +4212,6 @@ dependencies = [
  "sval_json",
  "sval_ref",
  "sval_serde",
-]
-
-[[package]]
-name = "vello_common"
-version = "0.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bd1a4c633ce09e7d713df1a6e036644a125e15e0c169cfb5180ddf5836ca04b"
-dependencies = [
- "bytemuck",
- "fearless_simd",
- "hashbrown 0.16.1",
- "log",
- "peniko",
- "skrifa",
- "smallvec",
-]
-
-[[package]]
-name = "vello_cpu"
-version = "0.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0162bfe48aabf6a9fdcd401b628c7d9f260c2cbabb343c70a65feba6f7849edc"
-dependencies = [
- "bytemuck",
- "hashbrown 0.16.1",
- "vello_common",
 ]
 
 [[package]]
@@ -5150,16 +4792,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "xattr"
-version = "1.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
-dependencies = [
- "libc",
- "rustix 1.1.4",
-]
 
 [[package]]
 name = "xmlwriter"

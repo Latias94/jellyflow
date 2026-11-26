@@ -1,0 +1,18 @@
+[package]
+name = "jellyflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Headless Rust node-graph engine: portable graph model, store, geometry, routing, spatial index, and synchronous canvas interaction."
+keywords = ["graph", "node-graph", "flow", "headless"]
+categories = ["data-structures", "gui"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

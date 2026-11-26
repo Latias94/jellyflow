@@ -6,33 +6,16 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-documentation = "https://docs.rs/jellyflow-layout"
 readme = "README.md"
-description = "Optional headless graph layout adapters for Jellyflow."
+description = "Optional headless graph layout algorithms (DAG, tidy tree, radial mind-map, freeform) for Jellyflow."
 keywords = ["graph", "node-graph", "layout", "dagre", "headless"]
 categories = ["algorithms", "gui"]
 
 [dependencies]
 dugong.workspace = true
-jellyflow-core.workspace = true
+jellyflow.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
-[features]
-default = []
-benchmark-internals = []
-
 [dev-dependencies]
-criterion = "0.8.2"
-jellyflow-runtime.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
-
-[[bench]]
-name = "layout_engines"
-harness = false
-
-[lints.clippy]
-doc_lazy_continuation = "allow"
-new_without_default = "allow"

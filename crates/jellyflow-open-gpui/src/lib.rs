@@ -1,29 +1,22 @@
-//! Native retained Open GPUI adapter for Jellyflow.
+//! Idiomatic native Open GPUI node-graph canvas adapter for [`jellyflow`].
 //!
-//! The headless runtime owns graph and view facts. This crate owns retained
-//! Open GPUI entities, native input, measurement, lifecycle, and scene order.
+//! Renders real retained Open GPUI views as graph nodes, measures canonical node and port
+//! rectangles during `prepaint`, paints zero-lag edges underneath nodes on the very same frame
+//! using Open GPUI's native `PathBuilder`, and scales nodes smoothly via `SubtreeTransform`.
 
 #![deny(unsafe_code)]
 
-pub mod accessibility;
-pub mod activity;
-mod admitted_command;
-pub mod authoring;
-mod binding;
-pub mod chrome;
-mod command_journal;
-mod draft_store;
-pub mod host;
-pub mod interaction;
-mod managed_mutation;
-pub mod navigation;
-mod node_drag_handle;
-mod panic_sink;
-mod port_handle;
-pub mod presentation;
-pub mod registry;
-pub mod retained_field;
-pub mod scale_policy;
-mod semantic_zoom;
-pub mod size_policy;
+pub mod canvas;
+pub mod edge;
+mod layout_cache;
+pub mod node;
+pub mod port;
 pub mod theme;
+
+pub use canvas::{
+    CanvasDataSource, ContextMenuCallback, EdgeStyleResolver, GraphCanvas, WireDropCallback,
+};
+pub use edge::{EdgeMarker, EdgeStrokePattern, EdgeVisualStyle};
+pub use node::{NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef};
+pub use port::{PortHandle, PortShape, PortVisualState};
+pub use theme::{GraphTheme, InputBindings, InputPreset, WheelMode};

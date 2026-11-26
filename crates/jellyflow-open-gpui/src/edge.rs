@@ -1,0 +1,346 @@
+use std::collections::HashMap;
+
+use jellyflow::{
+    CanvasPoint, CanvasSize, EdgeId, EdgePath, EdgePathAnchor, PathCommand, ViewportTransform,
+};
+use open_gpui::{
+    Hsla, LineCap, LineJoin, Path, PathBuilder, PathStyle, Pixels, Point, StrokeOptions, point, px,
+};
+
+const MIN_GRID_SPACING_PX: f32 = 12.0;
+const MAJOR_GRID_INTERVAL: i64 = 5;
+const MAX_GRID_LINES_PER_AXIS: usize = 256;
+
+/// Stroke pattern for a rendered edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum EdgeStrokePattern {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+/// Optional endpoint marker drawn on an edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum EdgeMarker {
+    #[default]
+    None,
+    Arrow,
+    Circle,
+}
+
+/// Visual styling resolved for one edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeVisualStyle {
+    pub color: Hsla,
+    pub width: f32,
+    pub pattern: EdgeStrokePattern,
+    pub target_marker: EdgeMarker,
+}
+
+impl EdgeVisualStyle {
+    #[must_use]
+    pub const fn solid(color: Hsla, width: f32) -> Self {
+        Self {
+            color,
+            width,
+            pattern: EdgeStrokePattern::Solid,
+            target_marker: EdgeMarker::None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_pattern(mut self, pattern: EdgeStrokePattern) -> Self {
+        self.pattern = pattern;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_target_marker(mut self, marker: EdgeMarker) -> Self {
+        self.target_marker = marker;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EdgeCacheKey {
+    edge: EdgeId,
+    width_bits: u32,
+    pattern: EdgeStrokePattern,
+    src_x: u32,
+    src_y: u32,
+    dst_x: u32,
+    dst_y: u32,
+}
+
+/// Lightweight cache of built `open_gpui::Path` strokes (internally `Arc`-backed so cloning is O(1)).
+#[derive(Debug, Default)]
+pub(crate) struct EdgePathCache {
+    viewport_sig: (u32, u32, u32, u32, u32),
+    paths: HashMap<EdgeCacheKey, Path>,
+}
+
+impl EdgePathCache {
+    pub fn get_or_build(
+        &mut self,
+        edge: EdgeId,
+        path: &EdgePath,
+        style: EdgeVisualStyle,
+        transform: ViewportTransform,
+        scene_origin: Point<Pixels>,
+    ) -> Option<Path> {
+        let sig = (
+            transform.pan.x.to_bits(),
+            transform.pan.y.to_bits(),
+            transform.zoom.to_bits(),
+            scene_origin.x.as_f32().to_bits(),
+            scene_origin.y.as_f32().to_bits(),
+        );
+        if self.viewport_sig != sig || self.paths.len() > 4096 {
+            self.paths.clear();
+            self.viewport_sig = sig;
+        }
+        let (src, dst) = path_endpoints(path)?;
+        let key = EdgeCacheKey {
+            edge,
+            width_bits: style.width.to_bits(),
+            pattern: style.pattern,
+            src_x: src.x.to_bits(),
+            src_y: src.y.to_bits(),
+            dst_x: dst.x.to_bits(),
+            dst_y: dst.y.to_bits(),
+        };
+        if let Some(cached) = self.paths.get(&key) {
+            return Some(cached.clone());
+        }
+        let built = build_edge_stroke(path, style, transform, scene_origin)?;
+        self.paths.insert(key, built.clone());
+        Some(built)
+    }
+}
+
+/// Converts a headless [`EdgePath`] directly into an `open_gpui::Path` using Open GPUI's native
+/// analytic stroke builder (with round caps/joins and optional dash patterns).
+#[must_use]
+pub fn build_edge_stroke(
+    path: &EdgePath,
+    style: EdgeVisualStyle,
+    transform: ViewportTransform,
+    scene_origin: Point<Pixels>,
+) -> Option<Path> {
+    if path.commands.is_empty() || !style.width.is_finite() || style.width <= 0.0 {
+        return None;
+    }
+    let mut builder =
+        PathBuilder::stroke(px(style.width)).with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: style.width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        }));
+    builder = match style.pattern {
+        EdgeStrokePattern::Solid => builder,
+        EdgeStrokePattern::Dashed => builder.dash_array(&[px(7.0), px(5.0)]),
+        EdgeStrokePattern::Dotted => builder.dash_array(&[px(1.5), px(4.5)]),
+    };
+
+    for command in &path.commands {
+        match *command {
+            PathCommand::MoveTo(pt) => {
+                builder.move_to(project_point(pt, transform, scene_origin)?);
+            }
+            PathCommand::LineTo(pt) => {
+                builder.line_to(project_point(pt, transform, scene_origin)?);
+            }
+            PathCommand::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                let c1 = project_point(control1, transform, scene_origin)?;
+                let c2 = project_point(control2, transform, scene_origin)?;
+                let end = project_point(to, transform, scene_origin)?;
+                builder.cubic_bezier_to(end, c1, c2);
+            }
+        }
+    }
+    builder.build().ok()
+}
+
+/// Builds a filled endpoint marker (`Arrow` or `Circle`) at the target end of `path`.
+#[must_use]
+pub fn build_target_marker(
+    path: &EdgePath,
+    marker: EdgeMarker,
+    size_px: f32,
+    transform: ViewportTransform,
+    scene_origin: Point<Pixels>,
+) -> Option<Path> {
+    if marker == EdgeMarker::None {
+        return None;
+    }
+    let sample = path.sample(EdgePathAnchor::Target).ok()?;
+    let tip = project_point(sample.point, transform, scene_origin)?;
+    let tx = sample.tangent.x;
+    let ty = sample.tangent.y;
+    let len = tx.hypot(ty);
+    if !len.is_finite() || len <= f32::EPSILON {
+        return None;
+    }
+    let ux = tx / len;
+    let uy = ty / len;
+    let nx = -uy;
+    let ny = ux;
+
+    let mut builder = PathBuilder::fill();
+    match marker {
+        EdgeMarker::None => return None,
+        EdgeMarker::Arrow => {
+            let back = size_px;
+            let wing = size_px * 0.55;
+            let p1 = point(
+                px(tip.x.as_f32() - ux * back + nx * wing),
+                px(tip.y.as_f32() - uy * back + ny * wing),
+            );
+            let p2 = point(
+                px(tip.x.as_f32() - ux * back - nx * wing),
+                px(tip.y.as_f32() - uy * back - ny * wing),
+            );
+            builder.add_polygon(&[tip, p1, p2], true);
+        }
+        EdgeMarker::Circle => {
+            let r = size_px * 0.4;
+            let mut pts = Vec::with_capacity(12);
+            for i in 0..12 {
+                let angle = std::f32::consts::TAU * (i as f32 / 12.0);
+                pts.push(point(
+                    px(tip.x.as_f32() + r * angle.cos()),
+                    px(tip.y.as_f32() + r * angle.sin()),
+                ));
+            }
+            builder.add_polygon(&pts, true);
+        }
+    }
+    builder.build().ok()
+}
+
+/// Builds minor and major canvas background grid paths in window coordinates.
+#[must_use]
+pub fn build_grid_paths(
+    viewport_size: CanvasSize,
+    grid: CanvasSize,
+    transform: ViewportTransform,
+    scene_origin: Point<Pixels>,
+) -> (Option<Path>, Option<Path>) {
+    if !viewport_size.is_positive_finite() || !grid.is_positive_finite() || !transform.is_valid() {
+        return (None, None);
+    }
+    let ox = scene_origin.x.as_f32();
+    let oy = scene_origin.y.as_f32();
+    let mut minor = PathBuilder::stroke(px(1.0));
+    let mut major = PathBuilder::stroke(px(1.0));
+    let mut minor_n = 0_usize;
+    let mut major_n = 0_usize;
+
+    for (pos, is_major) in grid_axis_lines(
+        transform.pan.x,
+        grid.width,
+        transform.zoom,
+        viewport_size.width,
+    ) {
+        let (b, count) = if is_major {
+            (&mut major, &mut major_n)
+        } else {
+            (&mut minor, &mut minor_n)
+        };
+        b.move_to(point(px(ox + pos), px(oy)));
+        b.line_to(point(px(ox + pos), px(oy + viewport_size.height)));
+        *count += 1;
+    }
+    for (pos, is_major) in grid_axis_lines(
+        transform.pan.y,
+        grid.height,
+        transform.zoom,
+        viewport_size.height,
+    ) {
+        let (b, count) = if is_major {
+            (&mut major, &mut major_n)
+        } else {
+            (&mut minor, &mut minor_n)
+        };
+        b.move_to(point(px(ox), px(oy + pos)));
+        b.line_to(point(px(ox + viewport_size.width), px(oy + pos)));
+        *count += 1;
+    }
+
+    (
+        (minor_n > 0).then(|| minor.build().ok()).flatten(),
+        (major_n > 0).then(|| major.build().ok()).flatten(),
+    )
+}
+
+#[must_use]
+pub(crate) fn project_point(
+    canvas: CanvasPoint,
+    transform: ViewportTransform,
+    scene_origin: Point<Pixels>,
+) -> Option<Point<Pixels>> {
+    let view = transform.screen_point_for_canvas(canvas)?;
+    Some(point(
+        scene_origin.x + px(view.x),
+        scene_origin.y + px(view.y),
+    ))
+}
+
+fn grid_axis_lines(
+    pan_canvas: f32,
+    grid_canvas: f32,
+    zoom: f32,
+    extent_view: f32,
+) -> Vec<(f32, bool)> {
+    let spacing = grid_canvas * zoom;
+    if !spacing.is_finite() || spacing <= 0.0 || !extent_view.is_finite() {
+        return Vec::new();
+    }
+    let mut stride = 1_i64;
+    while spacing * (stride as f32) < MIN_GRID_SPACING_PX {
+        let Some(next) = stride.checked_mul(MAJOR_GRID_INTERVAL) else {
+            return Vec::new();
+        };
+        stride = next;
+    }
+    let first = (-pan_canvas / grid_canvas).ceil() as i64;
+    let rem = first.rem_euclid(stride);
+    let mut idx = if rem == 0 {
+        first
+    } else {
+        first.saturating_add(stride - rem)
+    };
+    let mut lines = Vec::new();
+    while lines.len() < MAX_GRID_LINES_PER_AXIS {
+        let pos = (idx as f32 * grid_canvas + pan_canvas) * zoom;
+        if !pos.is_finite() || pos > extent_view {
+            break;
+        }
+        if pos >= 0.0 {
+            lines.push((pos, idx.rem_euclid(MAJOR_GRID_INTERVAL) == 0));
+        }
+        let Some(next) = idx.checked_add(stride) else {
+            break;
+        };
+        idx = next;
+    }
+    lines
+}
+
+fn path_endpoints(path: &EdgePath) -> Option<(CanvasPoint, CanvasPoint)> {
+    let first = match path.commands.first()? {
+        PathCommand::MoveTo(p) | PathCommand::LineTo(p) => *p,
+        PathCommand::CubicTo { to, .. } => *to,
+    };
+    let last = match path.commands.last()? {
+        PathCommand::MoveTo(p) | PathCommand::LineTo(p) => *p,
+        PathCommand::CubicTo { to, .. } => *to,
+    };
+    Some((first, last))
+}
