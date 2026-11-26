@@ -25,6 +25,9 @@ pub struct PortVisualState {
     pub connected: bool,
     pub hovered: bool,
     pub candidate_valid: Option<bool>,
+    /// When a wire drag/click-connect is active, `Some(true)` for compatible targets,
+    /// `Some(false)` for incompatible ports, and `None` when idle or for the origin port.
+    pub compatible: Option<bool>,
 }
 
 pub(crate) type PortMouseDownHandler = Rc<dyn Fn(PortId, Point<Pixels>, &mut Window, &mut App)>;
@@ -156,14 +159,24 @@ pub fn port_marker(
     state: PortVisualState,
 ) -> AnyElement {
     let base_color = color_override.unwrap_or(theme.port_border);
+    let dimmed = state.candidate_valid.is_none() && state.compatible == Some(false);
     let border = match state.candidate_valid {
         Some(true) => theme.edge_preview_valid,
         Some(false) => theme.edge_preview_invalid,
         None if state.hovered => theme.port_hover,
+        None if dimmed => base_color.opacity(0.32),
         None => base_color,
     };
-    let fill = if state.connected || state.candidate_valid == Some(true) {
+    let fill = if state.candidate_valid == Some(true) {
+        theme.edge_preview_valid
+    } else if state.candidate_valid == Some(false) {
+        theme.edge_preview_invalid.opacity(0.28)
+    } else if state.connected {
         border
+    } else if state.compatible == Some(true) {
+        base_color.opacity(0.28)
+    } else if dimmed {
+        theme.port_bg.opacity(0.45)
     } else {
         theme.port_bg
     };

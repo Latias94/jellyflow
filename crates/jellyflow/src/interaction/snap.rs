@@ -1,0 +1,473 @@
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use crate::geometry::{
+    CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewRect, ViewSize,
+};
+use crate::ids::NodeId;
+use crate::model::HandlePosition;
+use crate::store::GraphSource;
+use crate::view::CanvasView;
+
+use super::{AlignmentAxis, AlignmentGuide, InteractionConfig, ResizeHandle};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct AlignmentSnapLocks {
+    pub x: Option<AxisSnapLock>,
+    pub y: Option<AxisSnapLock>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AxisSnapLock {
+    pub moving: NodeId,
+    pub candidate: NodeId,
+    pub moving_feature: usize,
+    pub candidate_feature: usize,
+}
+
+pub(super) fn auto_pan_velocity(
+    pointer: ViewPoint,
+    viewport: ViewSize,
+    config: InteractionConfig,
+) -> ViewDelta {
+    if !viewport.is_positive_finite() || config.auto_pan_band_px <= 0.0 {
+        return ViewDelta::default();
+    }
+    let band = config.auto_pan_band_px;
+    let speed = config.auto_pan_speed_px_per_sec;
+    let vx = if pointer.x < band {
+        ((band - pointer.x) / band).clamp(0.0, 1.0) * speed
+    } else if pointer.x > viewport.width - band {
+        -((pointer.x - (viewport.width - band)) / band).clamp(0.0, 1.0) * speed
+    } else {
+        0.0
+    };
+    let vy = if pointer.y < band {
+        ((band - pointer.y) / band).clamp(0.0, 1.0) * speed
+    } else if pointer.y > viewport.height - band {
+        -((pointer.y - (viewport.height - band)) / band).clamp(0.0, 1.0) * speed
+    } else {
+        0.0
+    };
+    ViewDelta::new(vx, vy)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
+    config: InteractionConfig,
+    source: &S,
+    view: &CanvasView,
+    viewport_size: ViewSize,
+    origins: &[(NodeId, CanvasPoint)],
+    raw_delta: CanvasPoint,
+    locks: AlignmentSnapLocks,
+) -> (CanvasPoint, Vec<AlignmentGuide>, AlignmentSnapLocks) {
+    let mut delta = raw_delta;
+    let mut guides = Vec::with_capacity(2);
+    let mut x_aligned = false;
+    let mut y_aligned = false;
+    let mut next_locks = AlignmentSnapLocks::default();
+
+    // 1. Evaluate alignment snap per axis against raw_delta FIRST so grid snap never prevents
+    // aligning to off-grid neighbor nodes.
+    if let Some(tol_px) = config
+        .alignment_snap_px
+        .filter(|&t| t.is_finite() && t > 0.0)
+    {
+        let acquire = tol_px / view.viewport.zoom;
+        let release = (tol_px * 1.5) / view.viewport.zoom;
+        let moving_set: BTreeSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
+        let moving: Vec<NodeFeatures> = origins
+            .iter()
+            .filter_map(|&(id, _)| node_features(source, view, id, raw_delta))
+            .collect();
+
+        if !moving.is_empty() {
+            let mut x_snap = locks
+                .x
+                .and_then(|lock| retained_axis_snap(source, view, &moving, lock, true, release));
+            let mut y_snap = locks
+                .y
+                .and_then(|lock| retained_axis_snap(source, view, &moving, lock, false, release));
+            let x_locked = x_snap.is_some();
+            let y_locked = y_snap.is_some();
+
+            let candidate_ids = visible_alignment_candidates(source, view, viewport_size);
+            for candidate_id in candidate_ids {
+                if moving_set.contains(&candidate_id) {
+                    continue;
+                }
+                let Some(bounds) = view.node_rect(source, candidate_id) else {
+                    continue;
+                };
+                let cx = axis_features(bounds.origin.x, bounds.size.width);
+                let cy = axis_features(bounds.origin.y, bounds.size.height);
+                for m in &moving {
+                    if !x_locked {
+                        x_snap = best_axis_snap(x_snap, m.node, candidate_id, m.x, cx, acquire);
+                    }
+                    if !y_locked {
+                        y_snap = best_axis_snap(y_snap, m.node, candidate_id, m.y, cy, acquire);
+                    }
+                }
+            }
+
+            if let Some(x) = x_snap {
+                delta.x += x.adjustment;
+                x_aligned = true;
+                guides.push(AlignmentGuide {
+                    axis: AlignmentAxis::Vertical,
+                    coordinate: x.coordinate,
+                });
+                next_locks.x = Some(x.lock());
+            }
+            if let Some(y) = y_snap {
+                delta.y += y.adjustment;
+                y_aligned = true;
+                guides.push(AlignmentGuide {
+                    axis: AlignmentAxis::Horizontal,
+                    coordinate: y.coordinate,
+                });
+                next_locks.y = Some(y.lock());
+            }
+        }
+    }
+
+    // 2. Apply grid snap to any axis that did not snap to an alignment guide.
+    if let Some(grid) = config.grid_snap
+        && grid.is_positive_finite()
+        && let Some((_, anchor)) = origins.first()
+    {
+        if !x_aligned {
+            let snapped_x = ((anchor.x + delta.x) / grid.width).round() * grid.width;
+            delta.x = snapped_x - anchor.x;
+        }
+        if !y_aligned {
+            let snapped_y = ((anchor.y + delta.y) / grid.height).round() * grid.height;
+            delta.y = snapped_y - anchor.y;
+        }
+    }
+
+    (delta, guides, next_locks)
+}
+
+/// Computes a resized node's canvas rectangle, origin-preserving position, and active neighbor
+/// alignment guides. Evaluates neighbor edge alignment first, falling back to `grid_snap` and
+/// clamping to `min_node_size`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
+    config: InteractionConfig,
+    source: &S,
+    view: &CanvasView,
+    viewport_size: ViewSize,
+    node: NodeId,
+    initial: CanvasRect,
+    origin: (f32, f32),
+    handle: ResizeHandle,
+    dx: f32,
+    dy: f32,
+) -> (CanvasRect, CanvasPoint, Vec<AlignmentGuide>) {
+    let min_w = if config.min_node_size.width.is_finite() && config.min_node_size.width > 1.0 {
+        config.min_node_size.width
+    } else {
+        120.0
+    };
+    let min_h = if config.min_node_size.height.is_finite() && config.min_node_size.height > 1.0 {
+        config.min_node_size.height
+    } else {
+        64.0
+    };
+
+    let mut left = initial.origin.x;
+    let mut top = initial.origin.y;
+    let mut right = initial.origin.x + initial.size.width;
+    let mut bottom = initial.origin.y + initial.size.height;
+
+    let moves_left = matches!(handle, ResizeHandle::TopLeft | ResizeHandle::BottomLeft);
+    let moves_right = matches!(
+        handle,
+        ResizeHandle::TopRight | ResizeHandle::BottomRight | ResizeHandle::Right
+    );
+    let moves_top = matches!(handle, ResizeHandle::TopLeft | ResizeHandle::TopRight);
+    let moves_bottom = matches!(
+        handle,
+        ResizeHandle::BottomLeft | ResizeHandle::BottomRight | ResizeHandle::Bottom
+    );
+
+    let raw_x = if moves_left {
+        Some(left + dx)
+    } else if moves_right {
+        Some(right + dx)
+    } else {
+        None
+    };
+    let raw_y = if moves_top {
+        Some(top + dy)
+    } else if moves_bottom {
+        Some(bottom + dy)
+    } else {
+        None
+    };
+
+    let mut snapped_x: Option<f32> = None;
+    let mut snapped_y: Option<f32> = None;
+    let mut guides = Vec::with_capacity(2);
+
+    if let Some(tol_px) = config
+        .alignment_snap_px
+        .filter(|&t| t.is_finite() && t > 0.0)
+    {
+        let tol = tol_px / view.viewport.zoom;
+        let candidate_ids = visible_alignment_candidates(source, view, viewport_size);
+        let mut best_x: Option<(f32, f32, NodeId)> = None;
+        let mut best_y: Option<(f32, f32, NodeId)> = None;
+
+        for candidate_id in candidate_ids {
+            if candidate_id == node {
+                continue;
+            }
+            let Some(bounds) = view.node_rect(source, candidate_id) else {
+                continue;
+            };
+            if let Some(edge_x) = raw_x {
+                for cv in axis_features(bounds.origin.x, bounds.size.width) {
+                    let valid_size = if moves_left {
+                        right - cv >= min_w
+                    } else {
+                        cv - left >= min_w
+                    };
+                    if !valid_size {
+                        continue;
+                    }
+                    let dist = (cv - edge_x).abs();
+                    if dist <= tol
+                        && best_x.is_none_or(|(bd, _, bid)| {
+                            dist.total_cmp(&bd).then_with(|| candidate_id.cmp(&bid))
+                                == Ordering::Less
+                        })
+                    {
+                        best_x = Some((dist, cv, candidate_id));
+                    }
+                }
+            }
+            if let Some(edge_y) = raw_y {
+                for cv in axis_features(bounds.origin.y, bounds.size.height) {
+                    let valid_size = if moves_top {
+                        bottom - cv >= min_h
+                    } else {
+                        cv - top >= min_h
+                    };
+                    if !valid_size {
+                        continue;
+                    }
+                    let dist = (cv - edge_y).abs();
+                    if dist <= tol
+                        && best_y.is_none_or(|(bd, _, bid)| {
+                            dist.total_cmp(&bd).then_with(|| candidate_id.cmp(&bid))
+                                == Ordering::Less
+                        })
+                    {
+                        best_y = Some((dist, cv, candidate_id));
+                    }
+                }
+            }
+        }
+
+        if let Some((_, coord, _)) = best_x {
+            snapped_x = Some(coord);
+            guides.push(AlignmentGuide {
+                axis: AlignmentAxis::Vertical,
+                coordinate: coord,
+            });
+        }
+        if let Some((_, coord, _)) = best_y {
+            snapped_y = Some(coord);
+            guides.push(AlignmentGuide {
+                axis: AlignmentAxis::Horizontal,
+                coordinate: coord,
+            });
+        }
+    }
+
+    let grid_x = |v: f32| match config.grid_snap {
+        Some(g) if g.is_positive_finite() => (v / g.width).round() * g.width,
+        _ => v,
+    };
+    let grid_y = |v: f32| match config.grid_snap {
+        Some(g) if g.is_positive_finite() => (v / g.height).round() * g.height,
+        _ => v,
+    };
+
+    if moves_left {
+        left = snapped_x
+            .unwrap_or_else(|| grid_x(left + dx))
+            .min(right - min_w);
+    } else if moves_right {
+        right = snapped_x
+            .unwrap_or_else(|| grid_x(right + dx))
+            .max(left + min_w);
+    }
+    if moves_top {
+        top = snapped_y
+            .unwrap_or_else(|| grid_y(top + dy))
+            .min(bottom - min_h);
+    } else if moves_bottom {
+        bottom = snapped_y
+            .unwrap_or_else(|| grid_y(bottom + dy))
+            .max(top + min_h);
+    }
+
+    let rect = CanvasRect::new(
+        CanvasPoint::new(left, top),
+        CanvasSize::new((right - left).max(min_w), (bottom - top).max(min_h)),
+    );
+    let pos = CanvasPoint::new(
+        rect.origin.x + rect.size.width * origin.0,
+        rect.origin.y + rect.size.height * origin.1,
+    );
+    (rect, pos, guides)
+}
+
+pub(super) const fn opposite_side(side: HandlePosition) -> HandlePosition {
+    match side {
+        HandlePosition::Left => HandlePosition::Right,
+        HandlePosition::Right => HandlePosition::Left,
+        HandlePosition::Top => HandlePosition::Bottom,
+        HandlePosition::Bottom => HandlePosition::Top,
+    }
+}
+
+fn visible_alignment_candidates<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    viewport_size: ViewSize,
+) -> Vec<NodeId> {
+    if viewport_size.is_positive_finite() {
+        view.visible_nodes(
+            source,
+            ViewRect::new(ViewPoint::default(), viewport_size),
+            200.0,
+        )
+    } else {
+        let mut all = Vec::new();
+        source.for_each_node(&mut |n| {
+            if !n.hidden {
+                all.push(n.id);
+            }
+        });
+        all
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NodeFeatures {
+    node: NodeId,
+    x: [f32; 3],
+    y: [f32; 3],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AxisSnap {
+    distance: f32,
+    adjustment: f32,
+    coordinate: f32,
+    moving: NodeId,
+    candidate: NodeId,
+    moving_feature: usize,
+    candidate_feature: usize,
+}
+
+impl AxisSnap {
+    fn lock(self) -> AxisSnapLock {
+        AxisSnapLock {
+            moving: self.moving,
+            candidate: self.candidate,
+            moving_feature: self.moving_feature,
+            candidate_feature: self.candidate_feature,
+        }
+    }
+
+    fn is_better_than(self, other: Self) -> bool {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.candidate.cmp(&other.candidate))
+            .then_with(|| self.moving.cmp(&other.moving))
+            .then_with(|| self.candidate_feature.cmp(&other.candidate_feature))
+            .then_with(|| self.moving_feature.cmp(&other.moving_feature))
+            == Ordering::Less
+    }
+}
+
+fn axis_features(origin: f32, extent: f32) -> [f32; 3] {
+    [origin, origin + extent * 0.5, origin + extent]
+}
+
+fn node_features<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    node: NodeId,
+    delta: CanvasPoint,
+) -> Option<NodeFeatures> {
+    let rect = view.node_rect(source, node)?;
+    Some(NodeFeatures {
+        node,
+        x: axis_features(rect.origin.x + delta.x, rect.size.width),
+        y: axis_features(rect.origin.y + delta.y, rect.size.height),
+    })
+}
+
+fn retained_axis_snap<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    moving: &[NodeFeatures],
+    lock: AxisSnapLock,
+    is_x: bool,
+    tolerance: f32,
+) -> Option<AxisSnap> {
+    let m = moving.iter().find(|n| n.node == lock.moving)?;
+    let c = node_features(source, view, lock.candidate, CanvasPoint::default())?;
+    let mv = *if is_x { &m.x } else { &m.y }.get(lock.moving_feature)?;
+    let cv = *if is_x { &c.x } else { &c.y }.get(lock.candidate_feature)?;
+    let adjustment = cv - mv;
+    (adjustment.abs() <= tolerance).then_some(AxisSnap {
+        distance: adjustment.abs(),
+        adjustment,
+        coordinate: cv,
+        moving: lock.moving,
+        candidate: lock.candidate,
+        moving_feature: lock.moving_feature,
+        candidate_feature: lock.candidate_feature,
+    })
+}
+
+fn best_axis_snap(
+    mut best: Option<AxisSnap>,
+    moving: NodeId,
+    candidate: NodeId,
+    moving_features: [f32; 3],
+    candidate_features: [f32; 3],
+    tolerance: f32,
+) -> Option<AxisSnap> {
+    for (mf, mv) in moving_features.into_iter().enumerate() {
+        for (cf, cv) in candidate_features.into_iter().enumerate() {
+            let adjustment = cv - mv;
+            let distance = adjustment.abs();
+            if distance > tolerance {
+                continue;
+            }
+            let incoming = AxisSnap {
+                distance,
+                adjustment,
+                coordinate: cv,
+                moving,
+                candidate,
+                moving_feature: mf,
+                candidate_feature: cf,
+            };
+            if best.is_none_or(|cur| incoming.is_better_than(cur)) {
+                best = Some(incoming);
+            }
+        }
+    }
+    best
+}

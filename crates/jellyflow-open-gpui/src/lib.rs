@@ -14,6 +14,7 @@ mod layout_cache;
 pub mod minimap;
 pub mod node;
 pub mod port;
+mod scene;
 pub mod theme;
 
 pub use canvas::{

@@ -893,3 +893,145 @@ fn subgraph_clipboard_copy_cascading_paste_and_single_undo() {
     assert_eq!(store.graph().nodes.len(), 4);
     assert_eq!(store.graph().edges.len(), 2);
 }
+
+#[test]
+fn resize_alignment_snap_emits_guides_and_snaps_edges_flush_to_neighbor() {
+    let mut graph: Graph = Graph::new();
+    let n1 = graph.add_node(
+        Node::new("box", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(200.0, 100.0)),
+    );
+    // Neighbor right edge sits at x = 320.0, bottom edge at y = 240.0
+    let _neighbor = graph.add_node(
+        Node::new("box", CanvasPoint::new(120.0, 140.0), ())
+            .with_size(CanvasSize::new(200.0, 100.0)),
+    );
+    let store = GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let policy = store.policy();
+    let vp_size = ViewSize::new(1000.0, 700.0);
+
+    let mut ctrl = CanvasController::new(InteractionConfig {
+        alignment_snap_px: Some(8.0),
+        ..InteractionConfig::default()
+    });
+    ctrl.on_resize_handle_pointer_down(
+        &store,
+        &mut view,
+        n1,
+        ResizeHandle::BottomRight,
+        ViewPoint::new(200.0, 100.0),
+        &policy,
+    );
+    // Drag near neighbor's right edge (320) and bottom edge (240) within 4px tolerance
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(317.0, 236.0),
+        vp_size,
+        &policy,
+        None,
+    );
+    let pres = ctrl.presentation(&store, &view);
+    let resize = pres.resizing_node.expect("active resize preview");
+    assert_eq!(resize.size, CanvasSize::new(320.0, 240.0));
+    assert!(pres.alignment_guides.iter().any(|g| {
+        g.axis == jellyflow::AlignmentAxis::Vertical && (g.coordinate - 320.0).abs() < 0.01
+    }));
+    assert!(pres.alignment_guides.iter().any(|g| {
+        g.axis == jellyflow::AlignmentAxis::Horizontal && (g.coordinate - 240.0).abs() < 0.01
+    }));
+}
+
+#[test]
+fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
+    let mut graph: Graph<(), (), &str> = Graph::new();
+    let n1 = graph.add_node(
+        Node::new("a", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(180.0, 80.0)),
+    );
+    let n2 = graph.add_node(
+        Node::new("b", CanvasPoint::new(300.0, 0.0), ()).with_size(CanvasSize::new(180.0, 80.0)),
+    );
+    let n1_in = graph.add_port(Port::with_data(n1, "in", PortDirection::In, "float"));
+    let n1_out = graph.add_port(Port::with_data(n1, "out", PortDirection::Out, "float"));
+    let n2_in_ok = graph.add_port(Port::with_data(n2, "in_ok", PortDirection::In, "float"));
+    let n2_in_bad = graph.add_port(Port::with_data(n2, "in_bad", PortDirection::In, "vec3"));
+    let n2_out = graph.add_port(Port::with_data(n2, "out", PortDirection::Out, "float"));
+
+    let mut store = GraphStore::new(graph)
+        .with_policy(GraphPolicy::default().with_cycles(false))
+        .with_connection_validator(|g, from, to| {
+            let a = g.ports[&from].data;
+            let b = g.ports[&to].data;
+            if a == b {
+                Ok(())
+            } else {
+                Err(format!("type mismatch: {a} -> {b}"))
+            }
+        });
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let policy = store.policy();
+    let validator = |a, b| store.validate_custom_connection(a, b);
+    let mut ctrl = CanvasController::default();
+
+    // Idle returns None for every port
+    assert_eq!(
+        ctrl.port_compatibility(&store, n2_in_ok, &policy, Some(&validator)),
+        None
+    );
+
+    // Start wire from n1_out
+    ctrl.on_port_pointer_down(
+        &store,
+        &mut view,
+        n1_out,
+        ViewPoint::new(180.0, 40.0),
+        &policy,
+        Some(&validator),
+    );
+    assert_eq!(
+        ctrl.port_compatibility(&store, n1_out, &policy, Some(&validator)),
+        None,
+        "origin port should return None"
+    );
+    assert_eq!(
+        ctrl.port_compatibility(&store, n1_in, &policy, Some(&validator)),
+        Some(false),
+        "self-loop must be incompatible"
+    );
+    assert_eq!(
+        ctrl.port_compatibility(&store, n2_out, &policy, Some(&validator)),
+        Some(false),
+        "same-direction Out->Out must be incompatible"
+    );
+    assert_eq!(
+        ctrl.port_compatibility(&store, n2_in_bad, &policy, Some(&validator)),
+        Some(false),
+        "custom type validator mismatch must be incompatible"
+    );
+    assert_eq!(
+        ctrl.port_compatibility(&store, n2_in_ok, &policy, Some(&validator)),
+        Some(true),
+        "matching float Out->In must be compatible"
+    );
+
+    // Connect n1 -> n2, then verify n2_out -> n1_in is rejected as a cycle!
+    ctrl.cancel();
+    store.connect(n1_out, n2_in_ok).unwrap();
+    view.sync_graph(&store);
+    let validator = |a, b| store.validate_custom_connection(a, b);
+    ctrl.on_port_pointer_down(
+        &store,
+        &mut view,
+        n2_out,
+        ViewPoint::new(480.0, 40.0),
+        &policy,
+        Some(&validator),
+    );
+    assert_eq!(
+        ctrl.port_compatibility(&store, n1_in, &policy, Some(&validator)),
+        Some(false),
+        "cycle-creating target must be incompatible"
+    );
+}

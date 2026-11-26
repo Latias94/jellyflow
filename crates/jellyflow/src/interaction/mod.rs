@@ -1,9 +1,10 @@
-use std::cmp::Ordering;
+mod snap;
+
 use std::collections::BTreeSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewSize};
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{EdgeEndpoint, HandlePosition, PortCapacity, PortDirection, normalized_origin};
+use crate::model::{EdgeEndpoint, PortCapacity, PortDirection, normalized_origin};
 use crate::policy::{
     ConnectionDecision, ConnectionMode, ConnectionRejection, ConnectionValidator, GraphPolicy,
     evaluate_connection,
@@ -12,6 +13,11 @@ use crate::routing::{EdgeEndpointPosition, EdgePath, EdgePosition, bezier_edge_p
 use crate::store::{GraphChange, GraphSource};
 use crate::view::{CanvasView, Selection, SelectionMode};
 use crate::viewport::{ViewportConstraints, pan_viewport, zoom_viewport};
+
+use self::snap::{
+    AlignmentSnapLocks, auto_pan_velocity, opposite_side, snap_drag_delta_with_config,
+    snap_resize_rect_with_config,
+};
 
 /// Configuration for the headless [`CanvasController`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,6 +131,7 @@ pub struct ConnectionPreview {
     pub from_node: NodeId,
     pub reconnecting_edge: Option<EdgeId>,
     pub target_port: Option<PortId>,
+    pub cursor_canvas: CanvasPoint,
     pub valid: Option<bool>,
     pub rejection: Option<ConnectionRejection>,
     pub path: Option<EdgePath>,
@@ -154,20 +161,6 @@ pub struct InteractionOutput {
     pub needs_redraw: bool,
     /// True while pointer is near viewport edge during active drag/marquee/wire-drag.
     pub needs_tick: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct AlignmentSnapLocks {
-    x: Option<AxisSnapLock>,
-    y: Option<AxisSnapLock>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AxisSnapLock {
-    moving: NodeId,
-    candidate: NodeId,
-    moving_feature: usize,
-    candidate_feature: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,6 +200,7 @@ enum InteractionMode {
         initial_pos: CanvasPoint,
         current_rect: CanvasRect,
         current_pos: CanvasPoint,
+        guides: Vec<AlignmentGuide>,
     },
     Panning {
         last_view: ViewPoint,
@@ -239,7 +233,7 @@ enum InteractionMode {
 
 /// Synchronous, renderer-neutral canvas interaction state machine.
 ///
-/// Handles node dragging (with grid + hysteresis alignment snap), panning, anchored zooming,
+/// Handles node dragging & resizing (with grid + alignment snap), panning, anchored zooming,
 /// marquee box selection, edge picking, wire drag/click-to-connect/reconnect, edge auto-panning,
 /// and keyboard shortcuts.
 #[derive(Debug, Clone)]
@@ -277,6 +271,42 @@ impl CanvasController {
     #[must_use]
     pub fn is_connecting(&self) -> bool {
         matches!(self.mode, InteractionMode::Connecting { .. })
+    }
+
+    /// Returns `(from_port, ignored_reconnecting_edge)` when a connection or reconnection gesture
+    /// is active.
+    #[must_use]
+    pub fn active_connection(&self) -> Option<(PortId, Option<EdgeId>)> {
+        match &self.mode {
+            InteractionMode::Connecting {
+                from_port,
+                reconnecting,
+                ..
+            } => Some((*from_port, reconnecting.map(|(eid, _)| eid))),
+            _ => None,
+        }
+    }
+
+    /// Evaluates whether `port_id` is a valid destination for the currently active connection wire.
+    ///
+    /// Returns `None` when idle or when `port_id` is the wire's own anchor port; `Some(true)` if
+    /// connecting to `port_id` is allowed; `Some(false)` if rejected by policy or validator.
+    #[must_use]
+    pub fn port_compatibility<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        port_id: PortId,
+        policy: &GraphPolicy,
+        validator: Option<ConnectionValidator<'_>>,
+    ) -> Option<bool> {
+        let (from_port, ignoring) = self.active_connection()?;
+        if from_port == port_id {
+            return None;
+        }
+        Some(
+            evaluate_connection(source, policy, from_port, port_id, ignoring, validator)
+                .is_allowed(),
+        )
     }
 
     /// True when the controller is actively capturing a held pointer gesture (drag/pan/marquee/
@@ -384,6 +414,7 @@ impl CanvasController {
             initial_pos: facts.pos,
             current_rect: initial_rect,
             current_pos: facts.pos,
+            guides: Vec::new(),
         };
         InteractionOutput {
             needs_redraw: true,
@@ -490,8 +521,6 @@ impl CanvasController {
                 }
                 SelectionMode::Toggle => {
                     if already_selected {
-                        // Defer deselecting until pointer-up without drag so Cmd/Ctrl+drag still
-                        // drags the selected group cleanly.
                         deferred_toggle_deselect = true;
                     } else {
                         view.selection.select_node(node, SelectionMode::Toggle);
@@ -593,7 +622,6 @@ impl CanvasController {
             return InteractionOutput::default();
         };
 
-        // If already armed in click-to-connect mode, clicking a second port commits (or cancels if same).
         if let InteractionMode::Connecting {
             from_port,
             phase: ConnectPhase::ClickArmed,
@@ -611,8 +639,6 @@ impl CanvasController {
             return finish_connection(source, policy, validator, from_port, port_id, reconnecting);
         }
 
-        // If pressing an occupied single-capacity port with a reconnectable edge,
-        // pull the existing wire off (works for single-capacity In or Out ports and Loose mode).
         let mut reconnecting = None;
         let mut anchor_port = port.clone();
         if port.capacity == PortCapacity::Single {
@@ -695,7 +721,6 @@ impl CanvasController {
             return InteractionOutput::default();
         }
 
-        // Check if clicking an edge first.
         if let Some(edge_id) = view.pick_edge(source, pos, self.config.edge_pick_radius_px)
             && let Some(edge) = source.edge(edge_id)
             && policy.edge_selectable(&edge)
@@ -723,7 +748,7 @@ impl CanvasController {
         InteractionOutput::default()
     }
 
-    /// Handles pointer movement across idle hover, node drag, pan, marquee, and wire drag.
+    /// Handles pointer movement across idle hover, node drag/resize, pan, marquee, and wire drag.
     #[allow(clippy::too_many_arguments)]
     pub fn on_pointer_move<S: GraphSource + ?Sized>(
         &mut self,
@@ -774,7 +799,6 @@ impl CanvasController {
                 }
                 let node_id = *node;
                 let start_canvas = *start_canvas;
-                // Put grabbed `node_id` first so multi-node grid snap anchors to the grabbed node.
                 let mut moving_ids = Vec::new();
                 if view.selection.nodes.contains(&node_id) {
                     moving_ids.push(node_id);
@@ -853,6 +877,7 @@ impl CanvasController {
             }
 
             InteractionMode::ResizingNode {
+                node,
                 handle,
                 start_canvas,
                 current_view,
@@ -860,22 +885,27 @@ impl CanvasController {
                 initial_origin,
                 current_rect,
                 current_pos,
+                guides,
                 ..
             } => {
                 *current_view = pos;
                 let dx = canvas_pos.x - start_canvas.x;
                 let dy = canvas_pos.y - start_canvas.y;
-                let (next_rect, next_pos) = compute_resized_rect(
+                let (next_rect, next_pos, next_guides) = snap_resize_rect_with_config(
+                    self.config,
+                    source,
+                    view,
+                    viewport_size,
+                    *node,
                     *initial_rect,
                     *initial_origin,
                     *handle,
                     dx,
                     dy,
-                    self.config.min_node_size,
-                    self.config.grid_snap,
                 );
                 *current_rect = next_rect;
                 *current_pos = next_pos;
+                *guides = next_guides;
                 InteractionOutput {
                     needs_redraw: true,
                     needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
@@ -1006,7 +1036,7 @@ impl CanvasController {
         }
     }
 
-    /// Handles pointer release, committing node drags, marquee, or connections.
+    /// Handles pointer release, committing node drags/resizes, marquee, or connections.
     pub fn on_pointer_up<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -1015,7 +1045,6 @@ impl CanvasController {
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
     ) -> InteractionOutput {
-        // ClickArmed does not have a button held; ignore stray mouse-ups until the next press.
         if matches!(
             self.mode,
             InteractionMode::Connecting {
@@ -1134,7 +1163,6 @@ impl CanvasController {
                 if matches!(phase, ConnectPhase::Pressed { dragged: false, .. })
                     && self.config.connect_on_click
                 {
-                    // Arm click-to-connect! Moving the cursor now keeps ClickArmed until next click.
                     self.mode = InteractionMode::Connecting {
                         from_port,
                         from_node,
@@ -1163,7 +1191,6 @@ impl CanvasController {
                     );
                 }
 
-                // Dropped onto empty canvas space: disconnect if reconnecting, or offer WireDrop!
                 let mut changes = Vec::new();
                 if let Some((edge_id, _)) = reconnecting {
                     changes.push(GraphChange::Disconnect(edge_id));
@@ -1374,8 +1401,8 @@ impl CanvasController {
         out
     }
 
-    /// Projects active interaction state into render-ready overlays (drag delta, guides, marquee,
-    /// preview wire, hover state).
+    /// Projects active interaction state into render-ready overlays (drag/resize preview, guides,
+    /// marquee, preview wire, hover state).
     #[must_use]
     pub fn presentation<S: GraphSource + ?Sized>(
         &self,
@@ -1402,6 +1429,7 @@ impl CanvasController {
                 node,
                 current_rect,
                 current_pos,
+                guides,
                 ..
             } => {
                 out.resizing_node = Some(NodeResizePreview {
@@ -1410,6 +1438,7 @@ impl CanvasController {
                     pos: *current_pos,
                     size: current_rect.size,
                 });
+                out.alignment_guides = guides.clone();
             }
             InteractionMode::Marquee {
                 start_canvas,
@@ -1433,6 +1462,9 @@ impl CanvasController {
                     Some((_, ConnectionDecision::Rejected(r))) => (Some(false), Some(r.clone())),
                     None => (None, None),
                 };
+                let cursor_canvas = target_port
+                    .and_then(|pid| view.port_anchor(source, pid))
+                    .map_or(*current_canvas, |a| a.point);
                 let path = view
                     .port_anchor(source, *from_port)
                     .and_then(|start_anchor| {
@@ -1460,6 +1492,7 @@ impl CanvasController {
                     from_node: *from_node,
                     reconnecting_edge: reconnecting.map(|(eid, _)| eid),
                     target_port,
+                    cursor_canvas,
                     valid,
                     rejection,
                     path,
@@ -1518,7 +1551,6 @@ fn resolve_connection_target<S: GraphSource + ?Sized>(
     let acquire = config.connection_acquire_radius_px.max(0.0);
     let release = config.connection_release_radius_px.max(acquire);
 
-    // Hysteresis: retain a previously VALID target if still inside release radius and still valid.
     if let Some(prev) = previous_valid_target
         && let Some(anchor) = view.port_anchor(source, prev)
         && let Some(screen) = view.viewport.screen_point_for_canvas(anchor.point)
@@ -1531,8 +1563,6 @@ fn resolve_connection_target<S: GraphSource + ?Sized>(
         }
     }
 
-    // Prefer the closest VALID target within acquire radius; fall back to closest rejected target
-    // so invalid ports cannot hijack snapping away from an adjacent valid port.
     let candidates = view.ports_near(source, pointer, acquire, |p| p.id != from_port);
     let mut first_rejected = None;
     for (pid, _) in candidates {
@@ -1593,339 +1623,5 @@ fn apply_marquee_selection<S: GraphSource + ?Sized>(
                 }
             }
         }
-    }
-}
-
-fn auto_pan_velocity(
-    pointer: ViewPoint,
-    viewport: ViewSize,
-    config: InteractionConfig,
-) -> ViewDelta {
-    if !viewport.is_positive_finite() || config.auto_pan_band_px <= 0.0 {
-        return ViewDelta::default();
-    }
-    let band = config.auto_pan_band_px;
-    let speed = config.auto_pan_speed_px_per_sec;
-    let vx = if pointer.x < band {
-        ((band - pointer.x) / band).clamp(0.0, 1.0) * speed
-    } else if pointer.x > viewport.width - band {
-        -((pointer.x - (viewport.width - band)) / band).clamp(0.0, 1.0) * speed
-    } else {
-        0.0
-    };
-    let vy = if pointer.y < band {
-        ((band - pointer.y) / band).clamp(0.0, 1.0) * speed
-    } else if pointer.y > viewport.height - band {
-        -((pointer.y - (viewport.height - band)) / band).clamp(0.0, 1.0) * speed
-    } else {
-        0.0
-    };
-    ViewDelta::new(vx, vy)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
-    config: InteractionConfig,
-    source: &S,
-    view: &CanvasView,
-    viewport_size: ViewSize,
-    origins: &[(NodeId, CanvasPoint)],
-    raw_delta: CanvasPoint,
-    locks: AlignmentSnapLocks,
-) -> (CanvasPoint, Vec<AlignmentGuide>, AlignmentSnapLocks) {
-    let mut delta = raw_delta;
-    let mut guides = Vec::with_capacity(2);
-    let mut x_aligned = false;
-    let mut y_aligned = false;
-    let mut next_locks = AlignmentSnapLocks::default();
-
-    // 1. Evaluate alignment snap per axis against raw_delta FIRST so grid snap never prevents
-    // aligning to off-grid neighbor nodes.
-    if let Some(tol_px) = config
-        .alignment_snap_px
-        .filter(|&t| t.is_finite() && t > 0.0)
-    {
-        let acquire = tol_px / view.viewport.zoom;
-        let release = (tol_px * 1.5) / view.viewport.zoom;
-        let moving_set: BTreeSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
-        let moving: Vec<NodeFeatures> = origins
-            .iter()
-            .filter_map(|&(id, _)| node_features(source, view, id, raw_delta))
-            .collect();
-
-        if !moving.is_empty() {
-            let mut x_snap = locks
-                .x
-                .and_then(|lock| retained_axis_snap(source, view, &moving, lock, true, release));
-            let mut y_snap = locks
-                .y
-                .and_then(|lock| retained_axis_snap(source, view, &moving, lock, false, release));
-            let x_locked = x_snap.is_some();
-            let y_locked = y_snap.is_some();
-
-            // Query only nearby/visible nodes when viewport_size is known (avoids O(M*N) full scans
-            // and phantom guides against nodes far offscreen).
-            let candidate_ids: Vec<NodeId> = if viewport_size.is_positive_finite() {
-                view.visible_nodes(
-                    source,
-                    crate::geometry::ViewRect::new(ViewPoint::default(), viewport_size),
-                    200.0,
-                )
-            } else {
-                let mut all = Vec::new();
-                source.for_each_node(&mut |n| {
-                    if !n.hidden {
-                        all.push(n.id);
-                    }
-                });
-                all
-            };
-
-            for candidate_id in candidate_ids {
-                if moving_set.contains(&candidate_id) {
-                    continue;
-                }
-                let Some(bounds) = view.node_rect(source, candidate_id) else {
-                    continue;
-                };
-                let cx = axis_features(bounds.origin.x, bounds.size.width);
-                let cy = axis_features(bounds.origin.y, bounds.size.height);
-                for m in &moving {
-                    if !x_locked {
-                        x_snap = best_axis_snap(x_snap, m.node, candidate_id, m.x, cx, acquire);
-                    }
-                    if !y_locked {
-                        y_snap = best_axis_snap(y_snap, m.node, candidate_id, m.y, cy, acquire);
-                    }
-                }
-            }
-
-            if let Some(x) = x_snap {
-                delta.x += x.adjustment;
-                x_aligned = true;
-                guides.push(AlignmentGuide {
-                    axis: AlignmentAxis::Vertical,
-                    coordinate: x.coordinate,
-                });
-                next_locks.x = Some(x.lock());
-            }
-            if let Some(y) = y_snap {
-                delta.y += y.adjustment;
-                y_aligned = true;
-                guides.push(AlignmentGuide {
-                    axis: AlignmentAxis::Horizontal,
-                    coordinate: y.coordinate,
-                });
-                next_locks.y = Some(y.lock());
-            }
-        }
-    }
-
-    // 2. Apply grid snap to any axis that did not snap to an alignment guide.
-    if let Some(grid) = config.grid_snap
-        && grid.is_positive_finite()
-        && let Some((_, anchor)) = origins.first()
-    {
-        if !x_aligned {
-            let snapped_x = ((anchor.x + delta.x) / grid.width).round() * grid.width;
-            delta.x = snapped_x - anchor.x;
-        }
-        if !y_aligned {
-            let snapped_y = ((anchor.y + delta.y) / grid.height).round() * grid.height;
-            delta.y = snapped_y - anchor.y;
-        }
-    }
-
-    (delta, guides, next_locks)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct NodeFeatures {
-    node: NodeId,
-    x: [f32; 3],
-    y: [f32; 3],
-}
-
-#[derive(Debug, Clone, Copy)]
-struct AxisSnap {
-    distance: f32,
-    adjustment: f32,
-    coordinate: f32,
-    moving: NodeId,
-    candidate: NodeId,
-    moving_feature: usize,
-    candidate_feature: usize,
-}
-
-impl AxisSnap {
-    fn lock(self) -> AxisSnapLock {
-        AxisSnapLock {
-            moving: self.moving,
-            candidate: self.candidate,
-            moving_feature: self.moving_feature,
-            candidate_feature: self.candidate_feature,
-        }
-    }
-
-    fn is_better_than(self, other: Self) -> bool {
-        self.distance
-            .total_cmp(&other.distance)
-            .then_with(|| self.candidate.cmp(&other.candidate))
-            .then_with(|| self.moving.cmp(&other.moving))
-            .then_with(|| self.candidate_feature.cmp(&other.candidate_feature))
-            .then_with(|| self.moving_feature.cmp(&other.moving_feature))
-            == Ordering::Less
-    }
-}
-
-fn axis_features(origin: f32, extent: f32) -> [f32; 3] {
-    [origin, origin + extent * 0.5, origin + extent]
-}
-
-fn node_features<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    node: NodeId,
-    delta: CanvasPoint,
-) -> Option<NodeFeatures> {
-    let rect = view.node_rect(source, node)?;
-    Some(NodeFeatures {
-        node,
-        x: axis_features(rect.origin.x + delta.x, rect.size.width),
-        y: axis_features(rect.origin.y + delta.y, rect.size.height),
-    })
-}
-
-fn retained_axis_snap<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    moving: &[NodeFeatures],
-    lock: AxisSnapLock,
-    is_x: bool,
-    tolerance: f32,
-) -> Option<AxisSnap> {
-    let m = moving.iter().find(|n| n.node == lock.moving)?;
-    let c = node_features(source, view, lock.candidate, CanvasPoint::default())?;
-    let mv = *if is_x { &m.x } else { &m.y }.get(lock.moving_feature)?;
-    let cv = *if is_x { &c.x } else { &c.y }.get(lock.candidate_feature)?;
-    let adjustment = cv - mv;
-    (adjustment.abs() <= tolerance).then_some(AxisSnap {
-        distance: adjustment.abs(),
-        adjustment,
-        coordinate: cv,
-        moving: lock.moving,
-        candidate: lock.candidate,
-        moving_feature: lock.moving_feature,
-        candidate_feature: lock.candidate_feature,
-    })
-}
-
-fn best_axis_snap(
-    mut best: Option<AxisSnap>,
-    moving: NodeId,
-    candidate: NodeId,
-    moving_features: [f32; 3],
-    candidate_features: [f32; 3],
-    tolerance: f32,
-) -> Option<AxisSnap> {
-    for (mf, mv) in moving_features.into_iter().enumerate() {
-        for (cf, cv) in candidate_features.into_iter().enumerate() {
-            let adjustment = cv - mv;
-            let distance = adjustment.abs();
-            if distance > tolerance {
-                continue;
-            }
-            let incoming = AxisSnap {
-                distance,
-                adjustment,
-                coordinate: cv,
-                moving,
-                candidate,
-                moving_feature: mf,
-                candidate_feature: cf,
-            };
-            if best.is_none_or(|cur| incoming.is_better_than(cur)) {
-                best = Some(incoming);
-            }
-        }
-    }
-    best
-}
-
-fn compute_resized_rect(
-    initial: CanvasRect,
-    origin: (f32, f32),
-    handle: ResizeHandle,
-    dx: f32,
-    dy: f32,
-    min_size: CanvasSize,
-    grid_snap: Option<CanvasSize>,
-) -> (CanvasRect, CanvasPoint) {
-    let min_w = if min_size.width.is_finite() && min_size.width > 1.0 {
-        min_size.width
-    } else {
-        120.0
-    };
-    let min_h = if min_size.height.is_finite() && min_size.height > 1.0 {
-        min_size.height
-    } else {
-        64.0
-    };
-    let mut left = initial.origin.x;
-    let mut top = initial.origin.y;
-    let mut right = initial.origin.x + initial.size.width;
-    let mut bottom = initial.origin.y + initial.size.height;
-
-    let snap_x = |v: f32| match grid_snap {
-        Some(g) if g.is_positive_finite() => (v / g.width).round() * g.width,
-        _ => v,
-    };
-    let snap_y = |v: f32| match grid_snap {
-        Some(g) if g.is_positive_finite() => (v / g.height).round() * g.height,
-        _ => v,
-    };
-
-    match handle {
-        ResizeHandle::TopLeft => {
-            left = snap_x(left + dx).min(right - min_w);
-            top = snap_y(top + dy).min(bottom - min_h);
-        }
-        ResizeHandle::TopRight => {
-            right = snap_x(right + dx).max(left + min_w);
-            top = snap_y(top + dy).min(bottom - min_h);
-        }
-        ResizeHandle::BottomLeft => {
-            left = snap_x(left + dx).min(right - min_w);
-            bottom = snap_y(bottom + dy).max(top + min_h);
-        }
-        ResizeHandle::BottomRight => {
-            right = snap_x(right + dx).max(left + min_w);
-            bottom = snap_y(bottom + dy).max(top + min_h);
-        }
-        ResizeHandle::Right => {
-            right = snap_x(right + dx).max(left + min_w);
-        }
-        ResizeHandle::Bottom => {
-            bottom = snap_y(bottom + dy).max(top + min_h);
-        }
-    }
-
-    let rect = CanvasRect::new(
-        CanvasPoint::new(left, top),
-        CanvasSize::new((right - left).max(min_w), (bottom - top).max(min_h)),
-    );
-    let pos = CanvasPoint::new(
-        rect.origin.x + rect.size.width * origin.0,
-        rect.origin.y + rect.size.height * origin.1,
-    );
-    (rect, pos)
-}
-
-const fn opposite_side(side: HandlePosition) -> HandlePosition {
-    match side {
-        HandlePosition::Left => HandlePosition::Right,
-        HandlePosition::Right => HandlePosition::Left,
-        HandlePosition::Top => HandlePosition::Bottom,
-        HandlePosition::Bottom => HandlePosition::Top,
     }
 }

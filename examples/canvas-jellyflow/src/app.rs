@@ -1,4 +1,4 @@
-use jellyflow::{CanvasPoint, PortDirection, ViewPoint, WireDrop};
+use jellyflow::{CanvasPoint, CanvasSize, PortDirection, ViewPoint, WireDrop};
 use jellyflow_layout::{LayoutDirection, LayoutOptions, layout_dag};
 use jellyflow_open_gpui::{
     CanvasControlsConfig, GraphCanvas, GraphTheme, InputPreset, MiniMapConfig, ThemeProvider,
@@ -55,6 +55,7 @@ impl DemoMode {
 pub struct ShowcaseApp {
     mode: DemoMode,
     dark_mode: bool,
+    snap_to_grid: bool,
     spawn_counter: usize,
     registry: ShowcaseRegistry,
     store: Entity<ShowcaseStore>,
@@ -74,6 +75,7 @@ impl ShowcaseApp {
         Self {
             mode,
             dark_mode: true,
+            snap_to_grid: false,
             spawn_counter: 0,
             registry,
             store,
@@ -100,6 +102,15 @@ impl ShowcaseApp {
             ThemeMode::Light
         };
         let _ = set_app_theme_mode(cx, mode);
+        cx.notify();
+    }
+
+    pub fn toggle_grid_snap(&mut self, cx: &mut Context<Self>) {
+        self.snap_to_grid = !self.snap_to_grid;
+        let grid = self.snap_to_grid.then_some(CanvasSize::new(24.0, 24.0));
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.set_grid_snap(grid, cx);
+        });
         cx.notify();
     }
 
@@ -146,6 +157,11 @@ impl ShowcaseApp {
         };
         self.store = cx.new(|_| next_store);
         self.canvas = Self::build_canvas(mode, self.store.clone(), self.registry.clone(), cx);
+        if self.snap_to_grid {
+            self.canvas.update(cx, |canvas, cx| {
+                canvas.set_grid_snap(Some(CanvasSize::new(24.0, 24.0)), cx);
+            });
+        }
         cx.notify();
     }
 
@@ -323,6 +339,25 @@ impl Render for ShowcaseApp {
                                     c.redo(cx);
                                 });
                             })),
+                    )
+                    .child(
+                        Button::new(
+                            "snap-toggle",
+                            if self.snap_to_grid {
+                                "Snap: 24px"
+                            } else {
+                                "Snap: Off"
+                            },
+                        )
+                        .variant(if self.snap_to_grid {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .with_size(Size::Small)
+                        .on_activate(on_btn(weak.clone(), |this, cx| {
+                            this.toggle_grid_snap(cx);
+                        })),
                     )
                     .child(
                         Button::new(

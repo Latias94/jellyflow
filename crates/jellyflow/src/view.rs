@@ -140,6 +140,8 @@ pub struct CanvasView {
     pub selection: Selection,
     pub draw_order: Vec<NodeId>,
     pub default_node_size: CanvasSize,
+    draw_rank: BTreeMap<NodeId, u64>,
+    next_draw_rank: u64,
     node_rects: BTreeMap<NodeId, CanvasRect>,
     measured_sizes: BTreeMap<NodeId, CanvasSize>,
     hidden_nodes: BTreeSet<NodeId>,
@@ -168,6 +170,8 @@ impl CanvasView {
             selection: Selection::default(),
             draw_order: Vec::new(),
             default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
+            draw_rank: BTreeMap::new(),
+            next_draw_rank: 0,
             node_rects: BTreeMap::new(),
             measured_sizes: BTreeMap::new(),
             hidden_nodes: BTreeSet::new(),
@@ -281,6 +285,7 @@ impl CanvasView {
                 self.draw_order.push(*id);
             }
         }
+        self.rebuild_draw_ranks();
 
         // Track live ports & prune removed ports
         for &node_id in &live_nodes {
@@ -501,13 +506,24 @@ impl CanvasView {
         {
             let id = self.draw_order.remove(pos);
             self.draw_order.push(id);
+            let rank = self.next_draw_rank;
+            self.next_draw_rank = self.next_draw_rank.saturating_add(1);
+            self.draw_rank.insert(id, rank);
             return true;
         }
         false
     }
 
+    fn rebuild_draw_ranks(&mut self) {
+        self.draw_rank.clear();
+        for (idx, &id) in self.draw_order.iter().enumerate() {
+            self.draw_rank.insert(id, idx as u64);
+        }
+        self.next_draw_rank = self.draw_order.len() as u64;
+    }
+
     /// Returns visible non-hidden node IDs intersecting `viewport` (expanded by `overscan_px`),
-    /// sorted in `draw_order` (back to front).
+    /// sorted in `draw_order` (back to front) in `O(k log k)` over spatially visible candidates.
     #[must_use]
     pub fn visible_nodes<S: GraphSource + ?Sized>(
         &self,
@@ -522,20 +538,17 @@ impl CanvasView {
             .expand((overscan_px.max(0.0)) / self.viewport.zoom)
             .unwrap_or(canvas_rect);
         let candidates = self.node_index.query_rect(query_rect);
-        let mut out = Vec::new();
-        for &node_id in &self.draw_order {
-            if !candidates.contains(&node_id) {
-                continue;
-            }
-            if source.node(node_id).is_some_and(|n| !n.hidden)
-                && self
-                    .node_rects
-                    .get(&node_id)
-                    .is_some_and(|r| r.intersects(query_rect))
-            {
-                out.push(node_id);
-            }
-        }
+        let mut out: Vec<NodeId> = candidates
+            .into_iter()
+            .filter(|&node_id| {
+                source.node(node_id).is_some_and(|n| !n.hidden)
+                    && self
+                        .node_rects
+                        .get(&node_id)
+                        .is_some_and(|r| r.intersects(query_rect))
+            })
+            .collect();
+        out.sort_by_key(|id| (self.draw_rank.get(id).copied().unwrap_or(u64::MAX), *id));
         out
     }
 
@@ -595,7 +608,7 @@ impl CanvasView {
             .collect()
     }
 
-    /// Returns the topmost visible node containing `view_point`.
+    /// Returns the topmost visible node containing `view_point` in `O(k)` over local spatial hits.
     #[must_use]
     pub fn pick_node<S: GraphSource + ?Sized>(
         &self,
@@ -605,20 +618,16 @@ impl CanvasView {
         let canvas_pt = view_point.to_canvas_point(self.viewport)?;
         let query = CanvasRect::new(canvas_pt, CanvasSize::new(1.0, 1.0));
         let candidates = self.node_index.query_rect(query);
-        for &node_id in self.draw_order.iter().rev() {
-            if !candidates.contains(&node_id) {
-                continue;
-            }
-            if source.node(node_id).is_some_and(|n| !n.hidden)
-                && self
-                    .node_rects
-                    .get(&node_id)
-                    .is_some_and(|r| r.contains_point(canvas_pt))
-            {
-                return Some(node_id);
-            }
-        }
-        None
+        candidates
+            .into_iter()
+            .filter(|&node_id| {
+                source.node(node_id).is_some_and(|n| !n.hidden)
+                    && self
+                        .node_rects
+                        .get(&node_id)
+                        .is_some_and(|r| r.contains_point(canvas_pt))
+            })
+            .max_by_key(|id| (self.draw_rank.get(id).copied().unwrap_or(0), *id))
     }
 
     /// Collects all visible ports within `radius_px` screen pixels of `view_point`, paired with
@@ -803,6 +812,34 @@ impl CanvasView {
         };
         self.viewport = next;
         true
+    }
+
+    /// Computes a live edge route ONLY when at least one endpoint node belongs to `moving_nodes`
+    /// and `delta` is non-zero. Returns `None` for stationary edges so renderers can hit cached
+    /// routes and GPU path caches in O(1) while dragging a subset of nodes.
+    #[must_use]
+    pub fn resolve_edge_if_moved<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        moving_nodes: &BTreeSet<NodeId>,
+        delta: CanvasPoint,
+    ) -> Option<CachedEdgeRoute> {
+        if moving_nodes.is_empty() || (delta.x == 0.0 && delta.y == 0.0) || edge.hidden {
+            return None;
+        }
+        let src_port = source.port(edge.from)?;
+        let dst_port = source.port(edge.to)?;
+        if !moving_nodes.contains(&src_port.node) && !moving_nodes.contains(&dst_port.node) {
+            return None;
+        }
+        self.resolve_edge_with_offset(source, edge, |nid| {
+            if moving_nodes.contains(&nid) {
+                delta
+            } else {
+                CanvasPoint::default()
+            }
+        })
     }
 
     /// Returns a freshly computed route for one edge (even if nodes are currently being dragged with

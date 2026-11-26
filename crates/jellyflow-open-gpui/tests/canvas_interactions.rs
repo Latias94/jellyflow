@@ -803,3 +803,173 @@ fn wave3_resize_handle_source_reconnect_clipboard_minimap_and_controls(cx: &mut 
     visual.run_until_parked();
     assert_eq!(visual.update(|_, cx| store.read(cx).graph().nodes.len()), 4);
 }
+
+#[open_gpui::test]
+fn wave4_port_compatibility_rejection_badge_zoom_shortcuts_and_minimap_drag(
+    cx: &mut TestAppContext,
+) {
+    let registry = demo_registry(false);
+    let mut graph = Graph::new();
+    let (_n1, _p1_in, p1_out) = spawn_demo_node(&mut graph, "Source", CanvasPoint::new(40.0, 80.0));
+    let (_n2, p2_in_ok, _p2_out) =
+        spawn_demo_node(&mut graph, "Compatible", CanvasPoint::new(360.0, 40.0));
+    let (_n3, p3_in_bad, _p3_out) =
+        spawn_demo_node(&mut graph, "Incompatible", CanvasPoint::new(360.0, 220.0));
+
+    let store = cx.new(|_| {
+        GraphStore::new(graph)
+            .with_policy(GraphPolicy::default().with_resizable(true))
+            .with_connection_validator(move |_, _from, to| {
+                if to == p3_in_bad {
+                    Err("signal mismatch: Float -> Vec3".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+    });
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx)
+            .with_minimap(MiniMapConfig::default())
+            .with_controls(CanvasControlsConfig::default())
+            .with_grid_snap(Some(CanvasSize::new(24.0, 24.0)))
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let canvas_entity = win.entity(&visual).unwrap();
+
+    // Grid snap getter/setter roundtrip
+    assert_eq!(
+        visual.update(|_, cx| canvas_entity.read(cx).grid_snap()),
+        Some(CanvasSize::new(24.0, 24.0))
+    );
+    visual.update(|_, cx| {
+        canvas_entity.update(cx, |c, cx| c.set_grid_snap(None, cx));
+    });
+    assert_eq!(
+        visual.update(|_, cx| canvas_entity.read(cx).grid_snap()),
+        None
+    );
+
+    // 1. Live port compatibility + invalid rejection badge during wire drag
+    let (p1_pt, p3_pt) = visual.update(|_, cx| {
+        let canvas = canvas_entity.read(cx);
+        let src = store.read(cx);
+        canvas.with_view(|v| {
+            (
+                v.port_anchor(src, p1_out).unwrap().point,
+                v.port_anchor(src, p3_in_bad).unwrap().point,
+            )
+        })
+    });
+    visual.simulate_mouse_down(
+        point(px(p1_pt.x), px(p1_pt.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_move(
+        point(px(p3_pt.x), px(p3_pt.y)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+
+    let (src_state, ok_state, bad_state) = visual.update(|_, cx| {
+        let canvas = canvas_entity.read(cx);
+        (
+            canvas.port_visual_state(p1_out, cx),
+            canvas.port_visual_state(p2_in_ok, cx),
+            canvas.port_visual_state(p3_in_bad, cx),
+        )
+    });
+    assert_eq!(src_state.compatible, None);
+    assert_eq!(ok_state.compatible, Some(true));
+    assert_eq!(bad_state.compatible, Some(false));
+    assert_eq!(bad_state.candidate_valid, Some(false));
+
+    // Release on invalid port does not create an edge and resets compatibility state
+    visual.simulate_mouse_up(
+        point(px(p3_pt.x), px(p3_pt.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(visual.update(|_, cx| store.read(cx).graph().edges.is_empty()));
+    assert_eq!(
+        visual.update(|_, cx| canvas_entity
+            .read(cx)
+            .port_visual_state(p2_in_ok, cx)
+            .compatible),
+        None
+    );
+
+    // 2. Keyboard zoom shortcuts (Cmd/Ctrl + =, -, 0)
+    visual.simulate_keystrokes("secondary-=");
+    visual.run_until_parked();
+    let zoomed_in = visual.update(|_, cx| canvas_entity.read(cx).viewport().zoom);
+    assert!(
+        zoomed_in > 1.15,
+        "secondary-= should zoom in when canvas is focused, got {zoomed_in}"
+    );
+    visual.simulate_keystrokes("secondary--");
+    visual.run_until_parked();
+    let zoomed_back = visual.update(|_, cx| canvas_entity.read(cx).viewport().zoom);
+    assert!(
+        (zoomed_back - 1.0).abs() < 0.02,
+        "secondary-- should zoom back out near 1.0, got {zoomed_back}"
+    );
+    visual.simulate_keystrokes("secondary-= secondary-=");
+    visual.run_until_parked();
+    assert!(visual.update(|_, cx| canvas_entity.read(cx).viewport().zoom > 1.3));
+    visual.simulate_keystrokes("secondary-0");
+    visual.run_until_parked();
+    let reset_zoom = visual.update(|_, cx| canvas_entity.read(cx).viewport().zoom);
+    assert!(
+        (reset_zoom - 1.0).abs() < 0.01,
+        "secondary-0 should reset zoom to 1.0, got {reset_zoom}"
+    );
+
+    // 3. MiniMap click-and-drag pans viewport monotonically without projection runaway
+    let before_pan = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    // MiniMap default is BottomRight 184x122 with 12px margin inside 1000x700 -> x in [804, 988], y in [566, 688]
+    visual.simulate_mouse_down(
+        point(px(830.0), px(600.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let pan_start = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    visual.simulate_mouse_move(
+        point(px(910.0), px(630.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let pan_mid = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    visual.simulate_mouse_move(
+        point(px(950.0), px(650.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let pan_end = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    visual.simulate_mouse_up(
+        point(px(950.0), px(650.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+
+    assert_ne!(before_pan, pan_end);
+    // Moving right/down in minimap moves camera right/down in world -> pan.x and pan.y decrease monotonically!
+    assert!(
+        pan_mid.x < pan_start.x && pan_end.x < pan_mid.x,
+        "expected monotonic pan.x decrease during minimap right-drag: start={pan_start:?} mid={pan_mid:?} end={pan_end:?}"
+    );
+    assert!(
+        pan_mid.y < pan_start.y && pan_end.y < pan_mid.y,
+        "expected monotonic pan.y decrease during minimap down-drag: start={pan_start:?} mid={pan_mid:?} end={pan_end:?}"
+    );
+}

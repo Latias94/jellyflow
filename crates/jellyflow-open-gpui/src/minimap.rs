@@ -1,16 +1,17 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, CanvasView, ViewPoint, ViewRect};
 use open_gpui::{
     AnyElement, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, HitboxBehavior,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollWheelIntent, Styled, WeakEntity, Window, canvas,
-    div, fill, outline, point, px, size,
+    ParentElement, PathBuilder, Pixels, Point, Render, ScrollWheelIntent, Styled, WeakEntity,
+    Window, canvas, div, fill, outline, point, px, size,
 };
 
 use crate::canvas::{CanvasDataSource, GraphCanvas};
 use crate::layout_cache::SceneGeometryBridge;
+use crate::scene::FrameSceneState;
 use crate::theme::GraphTheme;
 
 /// Corner placement for floating canvas HUD overlays (`MiniMap`, `CanvasControls`).
@@ -32,6 +33,8 @@ pub struct MiniMapConfig {
     pub padding_px: f32,
     /// When `true`, clicking or dragging inside the minimap pans the hosting canvas viewport.
     pub interactive: bool,
+    /// When `true`, draws a lightweight batched edge overview behind node blocks.
+    pub show_edges: bool,
 }
 
 impl Default for MiniMapConfig {
@@ -42,6 +45,7 @@ impl Default for MiniMapConfig {
             margin_px: 12.0,
             padding_px: 10.0,
             interactive: true,
+            show_edges: true,
         }
     }
 }
@@ -64,13 +68,26 @@ impl MiniMapConfig {
         self.interactive = interactive;
         self
     }
+
+    #[must_use]
+    pub const fn with_edges(mut self, show_edges: bool) -> Self {
+        self.show_edges = show_edges;
+        self
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct MiniMapDragState {
+    active: bool,
+    locked_proj: Option<MiniMapProjection>,
+    grab_offset: CanvasPoint,
 }
 
 /// Standalone Open GPUI MiniMap view that mirrors and pans an existing `GraphCanvas<S>`.
 pub struct MiniMap<S: CanvasDataSource + 'static> {
     canvas: WeakEntity<GraphCanvas<S>>,
     config: MiniMapConfig,
-    dragging: Rc<Cell<bool>>,
+    drag_state: Rc<RefCell<MiniMapDragState>>,
 }
 
 impl<S: CanvasDataSource + 'static> MiniMap<S> {
@@ -79,7 +96,7 @@ impl<S: CanvasDataSource + 'static> MiniMap<S> {
         Self {
             canvas,
             config,
-            dragging: Rc::new(Cell::new(false)),
+            drag_state: Rc::new(RefCell::new(MiniMapDragState::default())),
         }
     }
 }
@@ -93,11 +110,12 @@ impl<S: CanvasDataSource + 'static> Render for MiniMap<S> {
         render_minimap_panel(
             canvas_ref.source().clone(),
             canvas_ref.shared_view(),
+            canvas_ref.shared_frame_scene(),
             canvas_ref.geometry_bridge(),
             self.canvas.clone(),
             canvas_ref.theme(),
             self.config,
-            Rc::clone(&self.dragging),
+            Rc::clone(&self.drag_state),
         )
     }
 }
@@ -133,6 +151,13 @@ impl MiniMapProjection {
         })
     }
 
+    fn project_point(&self, pt: CanvasPoint) -> Point<Pixels> {
+        point(
+            px(self.offset_x + (pt.x - self.world.origin.x) * self.scale),
+            px(self.offset_y + (pt.y - self.world.origin.y) * self.scale),
+        )
+    }
+
     fn project_rect(&self, rect: CanvasRect) -> Bounds<Pixels> {
         let x = self.offset_x + (rect.origin.x - self.world.origin.x) * self.scale;
         let y = self.offset_y + (rect.origin.y - self.world.origin.y) * self.scale;
@@ -149,61 +174,64 @@ impl MiniMapProjection {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_minimap_overlay<S: CanvasDataSource + 'static>(
     source: open_gpui::Entity<S>,
     view: Rc<RefCell<CanvasView>>,
+    frame_scene: Rc<RefCell<FrameSceneState>>,
     geometry: SceneGeometryBridge,
     canvas_weak: WeakEntity<GraphCanvas<S>>,
     theme: GraphTheme,
     config: MiniMapConfig,
-    dragging: Rc<Cell<bool>>,
+    drag_state: Rc<RefCell<MiniMapDragState>>,
 ) -> AnyElement {
-    let panel = render_minimap_panel(source, view, geometry, canvas_weak, theme, config, dragging);
+    let panel = render_minimap_panel(
+        source,
+        view,
+        frame_scene,
+        geometry,
+        canvas_weak,
+        theme,
+        config,
+        drag_state,
+    );
     position_in_corner(panel, config.corner, config.margin_px)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_minimap_panel<S: CanvasDataSource + 'static>(
     source: open_gpui::Entity<S>,
     view: Rc<RefCell<CanvasView>>,
+    frame_scene: Rc<RefCell<FrameSceneState>>,
     geometry: SceneGeometryBridge,
     canvas_weak: WeakEntity<GraphCanvas<S>>,
     theme: GraphTheme,
     config: MiniMapConfig,
-    dragging: Rc<Cell<bool>>,
+    drag_state: Rc<RefCell<MiniMapDragState>>,
 ) -> AnyElement {
     let w = config.size.width.max(80.0);
     let h = config.size.height.max(60.0);
     let pad = config.padding_px.max(4.0);
     let interactive = config.interactive;
+    let show_edges = config.show_edges;
 
     let map = canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |bounds, hitbox, window, cx| {
             let src = source.read(cx);
             let view_ref = view.borrow();
+            let pres = frame_scene.borrow().presentation.clone();
             let vp_size = geometry.viewport_size();
             let visible_canvas = if vp_size.is_positive_finite() {
                 ViewRect::new(ViewPoint::default(), vp_size).to_canvas_rect(view_ref.viewport)
             } else {
                 None
             };
-            let content = view_ref.content_bounds(src, false);
-            let combined = match (content, visible_canvas) {
-                (Some(a), Some(b)) => a.union(b).unwrap_or(a),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => CanvasRect::new(
-                    CanvasPoint::new(-200.0, -150.0),
-                    CanvasSize::new(400.0, 300.0),
-                ),
-            };
-            let world = combined.expand(60.0).unwrap_or(combined);
-            let Some(proj) = MiniMapProjection::build(world, bounds, pad) else {
-                return;
-            };
 
-            // Paint all visible nodes
-            let mut node_quads = Vec::new();
+            // Collect live node rects (reflecting active drag delta and live resize preview).
+            let mut live_nodes: Vec<(CanvasRect, bool)> =
+                Vec::with_capacity(view_ref.draw_order.len());
+            let mut content: Option<CanvasRect> = None;
             for &nid in &view_ref.draw_order {
                 let Some(facts) = src.node(nid) else {
                     continue;
@@ -211,24 +239,106 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                 if facts.hidden {
                     continue;
                 }
-                let Some(rect) = view_ref.node_rect(src, nid) else {
+                let Some(mut rect) = view_ref.node_rect(src, nid) else {
                     continue;
                 };
+                if let Some(resize) = pres.resizing_node
+                    && resize.node == nid
+                {
+                    rect = resize.rect;
+                } else if pres.dragging_nodes.contains(&nid) {
+                    rect = CanvasRect::new(rect.origin.offset(pres.drag_delta), rect.size);
+                }
+                content = Some(match content {
+                    Some(acc) => acc.union(rect).unwrap_or(acc),
+                    None => rect,
+                });
                 let selected = view_ref.selection.nodes.contains(&nid);
-                let color = if selected {
-                    theme.node_selected_border
-                } else {
-                    theme.node_border
-                };
-                node_quads.push((proj.project_rect(rect), color));
+                live_nodes.push((rect, selected));
             }
+
+            // Reuse the drag-start projection while actively dragging so the world never runs
+            // away underneath the cursor when panning past content bounds.
+            let active_locked_proj = {
+                let state = drag_state.borrow();
+                if state.active {
+                    state.locked_proj
+                } else {
+                    None
+                }
+            };
+            let proj = if let Some(locked) = active_locked_proj {
+                locked
+            } else {
+                let combined = match (content, visible_canvas) {
+                    (Some(a), Some(b)) => a.union(b).unwrap_or(a),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => CanvasRect::new(
+                        CanvasPoint::new(-200.0, -150.0),
+                        CanvasSize::new(400.0, 300.0),
+                    ),
+                };
+                let world = combined.expand(60.0).unwrap_or(combined);
+                let Some(built) = MiniMapProjection::build(world, bounds, pad) else {
+                    return;
+                };
+                built
+            };
+
+            // Optional lightweight batched edge overview (1 single stroke path).
+            let edge_path = if show_edges {
+                let mut builder = PathBuilder::stroke(px(1.0));
+                let mut count = 0_usize;
+                src.for_each_edge(&mut |edge| {
+                    if edge.hidden {
+                        return;
+                    }
+                    let (Some(sp), Some(dp)) = (src.port(edge.from), src.port(edge.to)) else {
+                        return;
+                    };
+                    let (Some(mut a), Some(mut b)) = (
+                        view_ref.port_anchor(src, edge.from).map(|p| p.point),
+                        view_ref.port_anchor(src, edge.to).map(|p| p.point),
+                    ) else {
+                        return;
+                    };
+                    if pres.dragging_nodes.contains(&sp.node) {
+                        a = a.offset(pres.drag_delta);
+                    }
+                    if pres.dragging_nodes.contains(&dp.node) {
+                        b = b.offset(pres.drag_delta);
+                    }
+                    builder.move_to(proj.project_point(a));
+                    builder.line_to(proj.project_point(b));
+                    count += 1;
+                });
+                (count > 0).then(|| builder.build().ok()).flatten()
+            } else {
+                None
+            };
             drop(view_ref);
 
-            for (rect_bounds, color) in node_quads {
-                window.paint_quad(fill(rect_bounds, color));
+            if let Some(path) = edge_path {
+                window.paint_path(path, theme.edge_default.opacity(0.45));
             }
 
-            // Paint current viewport indicator
+            // Paint all visible nodes with crisp fill + border contrast.
+            for (rect, selected) in live_nodes {
+                let rect_bounds = proj.project_rect(rect);
+                let (fill_color, border_color) = if selected {
+                    (
+                        theme.node_selected_border.opacity(0.35),
+                        theme.node_selected_border,
+                    )
+                } else {
+                    (theme.node_bg, theme.node_border)
+                };
+                window.paint_quad(fill(rect_bounds, fill_color));
+                window.paint_quad(outline(rect_bounds, border_color, BorderStyle::Solid));
+            }
+
+            // Paint current viewport indicator.
             if let Some(vp_canvas) = visible_canvas {
                 let vp_bounds = proj.project_rect(vp_canvas);
                 window.paint_quad(fill(vp_bounds, theme.marquee_fill));
@@ -236,7 +346,7 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
             }
 
             if interactive {
-                let down_drag = Rc::clone(&dragging);
+                let down_drag = Rc::clone(&drag_state);
                 let down_canvas = canvas_weak.clone();
                 let down_hitbox = hitbox.clone();
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
@@ -245,22 +355,45 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                         && down_hitbox.is_mouse_event_target(window)
                     {
                         cx.stop_propagation();
-                        down_drag.set(true);
-                        let target = proj.unproject_point(ev.position);
-                        if let Some(canvas_entity) = down_canvas.upgrade() {
+                        let clicked = proj.unproject_point(ev.position);
+                        let grab_offset = if let Some(vp) = visible_canvas
+                            && vp.contains_point(clicked)
+                        {
+                            let vp_center = CanvasPoint::new(
+                                vp.origin.x + vp.size.width * 0.5,
+                                vp.origin.y + vp.size.height * 0.5,
+                            );
+                            CanvasPoint::new(vp_center.x - clicked.x, vp_center.y - clicked.y)
+                        } else {
+                            CanvasPoint::default()
+                        };
+                        *down_drag.borrow_mut() = MiniMapDragState {
+                            active: true,
+                            locked_proj: Some(proj),
+                            grab_offset,
+                        };
+                        if grab_offset == CanvasPoint::default()
+                            && let Some(canvas_entity) = down_canvas.upgrade()
+                        {
                             canvas_entity.update(cx, |c, cx| {
-                                c.center_on_canvas_point(target, cx);
+                                c.center_on_canvas_point(clicked, cx);
                             });
                         }
                     }
                 });
 
-                let move_drag = Rc::clone(&dragging);
+                let move_drag = Rc::clone(&drag_state);
                 let move_canvas = canvas_weak.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
-                    if phase == DispatchPhase::Capture && move_drag.get() {
+                    let state = *move_drag.borrow();
+                    if phase == DispatchPhase::Capture
+                        && state.active
+                        && let Some(locked) = state.locked_proj
+                    {
                         cx.stop_propagation();
-                        let target = proj.unproject_point(ev.position);
+                        let target = locked
+                            .unproject_point(ev.position)
+                            .offset(state.grab_offset);
                         if let Some(canvas_entity) = move_canvas.upgrade() {
                             canvas_entity.update(cx, |c, cx| {
                                 c.center_on_canvas_point(target, cx);
@@ -269,11 +402,15 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                     }
                 });
 
-                let up_drag = Rc::clone(&dragging);
+                let up_drag = Rc::clone(&drag_state);
+                let up_canvas = canvas_weak.clone();
                 window.on_mouse_event(move |_ev: &MouseUpEvent, phase, _window, cx| {
-                    if phase == DispatchPhase::Capture && up_drag.get() {
-                        up_drag.set(false);
+                    if phase == DispatchPhase::Capture && up_drag.borrow().active {
+                        *up_drag.borrow_mut() = MiniMapDragState::default();
                         cx.stop_propagation();
+                        if let Some(canvas_entity) = up_canvas.upgrade() {
+                            canvas_entity.update(cx, |_, cx| cx.notify());
+                        }
                     }
                 });
             }
