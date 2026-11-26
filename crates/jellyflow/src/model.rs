@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
@@ -171,9 +170,9 @@ impl Default for EdgeRoute {
     }
 }
 
-/// A real graph port belonging to a node.
+/// A real graph port belonging to a node, with generic application metadata `P`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Port {
+pub struct Port<P = ()> {
     pub id: PortId,
     pub node: NodeId,
     /// Stable node-local key (e.g. `"a"`, `"result"`, `"branch_0"`).
@@ -182,14 +181,25 @@ pub struct Port {
     pub capacity: PortCapacity,
     #[serde(default)]
     pub side: Option<HandlePosition>,
-    /// Optional application-owned port metadata (type tags, default value, UI hints).
-    #[serde(default)]
-    pub data: Value,
+    /// Application-owned port metadata (type tags, default value, UI hints).
+    pub data: P,
 }
 
-impl Port {
+impl<P: Default> Port<P> {
     #[must_use]
     pub fn new(node: NodeId, key: impl Into<String>, direction: PortDirection) -> Self {
+        Self::with_data(node, key, direction, P::default())
+    }
+}
+
+impl<P> Port<P> {
+    #[must_use]
+    pub fn with_data(
+        node: NodeId,
+        key: impl Into<String>,
+        direction: PortDirection,
+        data: P,
+    ) -> Self {
         Self {
             id: PortId::new(),
             node,
@@ -197,7 +207,7 @@ impl Port {
             direction,
             capacity: PortCapacity::default_for_direction(direction),
             side: None,
-            data: Value::Null,
+            data,
         }
     }
 
@@ -220,12 +230,6 @@ impl Port {
     }
 
     #[must_use]
-    pub fn with_data(mut self, data: Value) -> Self {
-        self.data = data;
-        self
-    }
-
-    #[must_use]
     pub fn resolved_side(&self) -> HandlePosition {
         self.side
             .unwrap_or_else(|| HandlePosition::fallback_for_direction(self.direction))
@@ -234,7 +238,7 @@ impl Port {
 
 /// A graph node with generic application payload `N`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Node<N = Value> {
+pub struct Node<N = ()> {
     pub id: NodeId,
     /// Open application-defined kind identifier (e.g. `"shader.multiply"`, `"workflow.llm"`).
     pub kind: String,
@@ -245,13 +249,8 @@ pub struct Node<N = Value> {
     /// Normalized anchor origin in `[0.0, 1.0]` (`(0.0, 0.0)` = top-left).
     #[serde(default)]
     pub origin: (f32, f32),
-    /// Optional parent node for subflows/grouping.
-    #[serde(default)]
-    pub parent: Option<NodeId>,
     #[serde(default)]
     pub hidden: bool,
-    #[serde(default)]
-    pub collapsed: bool,
     #[serde(default)]
     pub draggable: Option<bool>,
     #[serde(default)]
@@ -270,9 +269,7 @@ impl<N> Node<N> {
             pos,
             size: None,
             origin: (0.0, 0.0),
-            parent: None,
             hidden: false,
-            collapsed: false,
             draggable: None,
             selectable: None,
             deletable: None,
@@ -293,8 +290,8 @@ impl<N> Node<N> {
     }
 
     #[must_use]
-    pub const fn with_parent(mut self, parent: NodeId) -> Self {
-        self.parent = Some(parent);
+    pub const fn with_origin(mut self, origin: (f32, f32)) -> Self {
+        self.origin = origin;
         self
     }
 
@@ -315,7 +312,7 @@ impl<N> Node<N> {
 
 /// A directed edge connecting two real graph ports, with generic payload `E`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Edge<E = Value> {
+pub struct Edge<E = ()> {
     pub id: EdgeId,
     pub from: PortId,
     pub to: PortId,
@@ -336,10 +333,10 @@ pub struct Edge<E = Value> {
     pub data: E,
 }
 
-impl Edge<Value> {
+impl<E: Default> Edge<E> {
     #[must_use]
     pub fn new(from: PortId, to: PortId) -> Self {
-        Self::with_data(from, to, Value::Null)
+        Self::with_data(from, to, E::default())
     }
 }
 
@@ -380,22 +377,22 @@ impl<E> Edge<E> {
     }
 }
 
-/// Portable, serializable node-graph document.
+/// Portable, serializable node-graph document with typed node, edge, and port payloads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Graph<N = Value, E = Value> {
+pub struct Graph<N = (), E = (), P = ()> {
     pub id: GraphId,
     pub nodes: BTreeMap<NodeId, Node<N>>,
-    pub ports: BTreeMap<PortId, Port>,
+    pub ports: BTreeMap<PortId, Port<P>>,
     pub edges: BTreeMap<EdgeId, Edge<E>>,
 }
 
-impl<N, E> Default for Graph<N, E> {
+impl<N, E, P> Default for Graph<N, E, P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<N, E> Graph<N, E> {
+impl<N, E, P> Graph<N, E, P> {
     #[must_use]
     pub fn new() -> Self {
         Self::with_id(GraphId::new())
@@ -419,7 +416,7 @@ impl<N, E> Graph<N, E> {
     }
 
     /// Inserts or replaces a port and returns its ID.
-    pub fn add_port(&mut self, port: Port) -> PortId {
+    pub fn add_port(&mut self, port: Port<P>) -> PortId {
         let id = port.id;
         self.ports.insert(id, port);
         id
@@ -444,16 +441,11 @@ impl<N, E> Graph<N, E> {
         self.ports.retain(|pid, _| !port_ids.contains(pid));
         self.edges
             .retain(|_, edge| !port_ids.contains(&edge.from) && !port_ids.contains(&edge.to));
-        for node in self.nodes.values_mut() {
-            if node.parent == Some(id) {
-                node.parent = None;
-            }
-        }
         Some(removed)
     }
 
     /// Removes a port and any edges connected to it.
-    pub fn remove_port(&mut self, id: PortId) -> Option<Port> {
+    pub fn remove_port(&mut self, id: PortId) -> Option<Port<P>> {
         let removed = self.ports.remove(&id)?;
         self.edges
             .retain(|_, edge| edge.from != id && edge.to != id);
@@ -466,13 +458,13 @@ impl<N, E> Graph<N, E> {
     }
 
     /// Iterates all ports owned by a node.
-    pub fn node_ports(&self, node: NodeId) -> impl Iterator<Item = &Port> {
+    pub fn node_ports(&self, node: NodeId) -> impl Iterator<Item = &Port<P>> {
         self.ports.values().filter(move |port| port.node == node)
     }
 
     /// Looks up a node's port by its node-local string key.
     #[must_use]
-    pub fn find_port(&self, node: NodeId, key: &str) -> Option<&Port> {
+    pub fn find_port(&self, node: NodeId, key: &str) -> Option<&Port<P>> {
         self.ports
             .values()
             .find(|port| port.node == node && port.key == key)
@@ -497,25 +489,8 @@ impl<N, E> Graph<N, E> {
             {
                 errors.push(GraphValidationError::InvalidNodeSize(id));
             }
-            if !node.origin.0.is_finite() || !node.origin.1.is_finite() {
+            if !valid_origin(node.origin) {
                 errors.push(GraphValidationError::InvalidNodeOrigin(id));
-            }
-            if let Some(parent) = node.parent {
-                if parent == id {
-                    errors.push(GraphValidationError::ParentCycle(id));
-                } else if !self.nodes.contains_key(&parent) {
-                    errors.push(GraphValidationError::MissingParent { node: id, parent });
-                } else {
-                    let mut seen = BTreeSet::from([id]);
-                    let mut cursor = Some(parent);
-                    while let Some(curr) = cursor {
-                        if !seen.insert(curr) {
-                            errors.push(GraphValidationError::ParentCycle(id));
-                            break;
-                        }
-                        cursor = self.nodes.get(&curr).and_then(|n| n.parent);
-                    }
-                }
             }
         }
 
@@ -586,12 +561,8 @@ pub enum GraphValidationError {
     NonFiniteNodePosition(NodeId),
     #[error("node {0} has non-positive or non-finite size")]
     InvalidNodeSize(NodeId),
-    #[error("node {0} has non-finite origin")]
+    #[error("node {0} has invalid origin outside [0.0, 1.0]")]
     InvalidNodeOrigin(NodeId),
-    #[error("node {node} references missing parent {parent}")]
-    MissingParent { node: NodeId, parent: NodeId },
-    #[error("node {0} participates in a parent cycle")]
-    ParentCycle(NodeId),
     #[error("port map key {key} does not match embedded port id {embedded}")]
     PortIdMismatch { key: PortId, embedded: PortId },
     #[error("port {port} references missing owner node {node}")]
@@ -608,6 +579,14 @@ pub enum GraphValidationError {
     MissingEdgeTarget { edge: EdgeId, port: PortId },
     #[error("edge {0} has invalid interaction width")]
     InvalidEdgeInteractionWidth(EdgeId),
+}
+
+#[must_use]
+pub fn valid_origin(origin: (f32, f32)) -> bool {
+    origin.0.is_finite()
+        && origin.1.is_finite()
+        && (0.0..=1.0).contains(&origin.0)
+        && (0.0..=1.0).contains(&origin.1)
 }
 
 #[must_use]

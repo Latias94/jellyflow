@@ -6,12 +6,13 @@ const SPATIAL_BASE_CELL_SIZE: f32 = 256.0;
 const MAX_SPATIAL_CELL_LEVEL: u8 = 32;
 const MAX_INSERT_CELLS: i64 = 16;
 const MAX_QUERY_CELLS_PER_LEVEL: i64 = 64;
+const MAX_SAFE_CELL_COORD: f64 = 4_503_599_627_370_496.0; // 2^52 (exact integer range in f64)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SpatialCell {
     level: u8,
-    x: i32,
-    y: i32,
+    x: i64,
+    y: i64,
 }
 
 /// Multi-level hierarchical spatial hash grid for fast synchronous 2D bounding-box queries.
@@ -80,6 +81,11 @@ impl<K: Copy + Ord> HierarchicalSpatialIndex<K> {
     }
 
     #[must_use]
+    pub fn contains(&self, key: K) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -115,8 +121,8 @@ fn bounded_cells_for_rect(bounds: CanvasRect, max_cells: i64) -> Option<Vec<Spat
     }
     for level in 0..=MAX_SPATIAL_CELL_LEVEL {
         if let Some((min_x, min_y, max_x, max_y)) = cell_bounds(bounds, level, max_cells) {
-            let width = i64::from(max_x) - i64::from(min_x) + 1;
-            let height = i64::from(max_y) - i64::from(min_y) + 1;
+            let width = i128::from(max_x) - i128::from(min_x) + 1;
+            let height = i128::from(max_y) - i128::from(min_y) + 1;
             let mut cells = Vec::with_capacity((width * height) as usize);
             for y in min_y..=max_y {
                 for x in min_x..=max_x {
@@ -129,19 +135,28 @@ fn bounded_cells_for_rect(bounds: CanvasRect, max_cells: i64) -> Option<Vec<Spat
     None
 }
 
-fn cell_bounds(bounds: CanvasRect, level: u8, limit: i64) -> Option<(i32, i32, i32, i32)> {
+fn checked_cell_index(value: f64, cell_size: f64) -> Option<i64> {
+    let q = (value / cell_size).floor();
+    (q.is_finite() && q.abs() <= MAX_SAFE_CELL_COORD).then_some(q as i64)
+}
+
+fn cell_bounds(bounds: CanvasRect, level: u8, limit: i64) -> Option<(i64, i64, i64, i64)> {
     if limit <= 0 || !bounds.is_finite() {
         return None;
     }
     let cell_size = f64::from(SPATIAL_BASE_CELL_SIZE) * 16.0_f64.powi(i32::from(level));
-    let min_x = (f64::from(bounds.origin.x) / cell_size).floor() as i32;
-    let min_y = (f64::from(bounds.origin.y) / cell_size).floor() as i32;
-    let max_x = ((f64::from(bounds.origin.x) + f64::from(bounds.size.width.max(0.0))) / cell_size)
-        .floor() as i32;
-    let max_y = ((f64::from(bounds.origin.y) + f64::from(bounds.size.height.max(0.0))) / cell_size)
-        .floor() as i32;
-    let width = i64::from(max_x) - i64::from(min_x) + 1;
-    let height = i64::from(max_y) - i64::from(min_y) + 1;
-    (width > 0 && height > 0 && i128::from(width) * i128::from(height) <= i128::from(limit))
+    let min_x = checked_cell_index(f64::from(bounds.origin.x), cell_size)?;
+    let min_y = checked_cell_index(f64::from(bounds.origin.y), cell_size)?;
+    let max_x = checked_cell_index(
+        f64::from(bounds.origin.x) + f64::from(bounds.size.width.max(0.0)),
+        cell_size,
+    )?;
+    let max_y = checked_cell_index(
+        f64::from(bounds.origin.y) + f64::from(bounds.size.height.max(0.0)),
+        cell_size,
+    )?;
+    let width = i128::from(max_x) - i128::from(min_x) + 1;
+    let height = i128::from(max_y) - i128::from(min_y) + 1;
+    (width > 0 && height > 0 && width * height <= i128::from(limit))
         .then_some((min_x, min_y, max_x, max_y))
 }

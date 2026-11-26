@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::HandlePosition;
 use crate::viewport::ViewportTransform;
 
 /// A 2D point in canvas space.
@@ -114,11 +113,10 @@ impl CanvasRect {
     #[must_use]
     pub fn center(self) -> Option<CanvasPoint> {
         let max = self.checked_max()?;
-        let center = CanvasPoint::new(
-            (f64::from(self.origin.x) + f64::from(max.x)) as f32 * 0.5,
-            (f64::from(self.origin.y) + f64::from(max.y)) as f32 * 0.5,
-        );
-        center.is_finite().then_some(center)
+        Some(CanvasPoint::new(
+            representable_f32((f64::from(self.origin.x) + f64::from(max.x)) * 0.5)?,
+            representable_f32((f64::from(self.origin.y) + f64::from(max.y)) * 0.5)?,
+        ))
     }
 
     #[must_use]
@@ -297,31 +295,6 @@ impl ViewRect {
         };
         rect.is_positive_finite().then_some(rect)
     }
-}
-
-/// Returns the midpoint of one side of a valid view-space rectangle.
-#[must_use]
-pub fn side_anchor(bounds: ViewRect, outward: HandlePosition) -> Option<ViewPoint> {
-    if !bounds.is_positive_finite() {
-        return None;
-    }
-    let point = match outward {
-        HandlePosition::Top => {
-            ViewPoint::new(bounds.origin.x + bounds.size.width * 0.5, bounds.origin.y)
-        }
-        HandlePosition::Right => ViewPoint::new(
-            bounds.origin.x + bounds.size.width,
-            bounds.origin.y + bounds.size.height * 0.5,
-        ),
-        HandlePosition::Bottom => ViewPoint::new(
-            bounds.origin.x + bounds.size.width * 0.5,
-            bounds.origin.y + bounds.size.height,
-        ),
-        HandlePosition::Left => {
-            ViewPoint::new(bounds.origin.x, bounds.origin.y + bounds.size.height * 0.5)
-        }
-    };
-    point.is_finite().then_some(point)
 }
 
 fn representable_f32(value: f64) -> Option<f32> {

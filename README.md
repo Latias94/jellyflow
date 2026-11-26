@@ -3,49 +3,50 @@
 Headless Rust node-graph engine and native [Open GPUI](https://github.com/Latias94/open-gpui) canvas adapter.
 
 ```text
-Graph / GraphSource -> CanvasView + CanvasController -> jellyflow-open-gpui (or any UI adapter)
+Graph / GraphSource -> CanvasView + CanvasController -> GraphCanvas<S> (or any UI adapter)
 ```
 
 ## Workspace
 
 | Crate | Role |
 | --- | --- |
-| `jellyflow` | Portable generic `Graph<N, E>`, synchronous `GraphStore` + undo/redo, `GraphSource` / `GraphChange` controlled-or-uncontrolled contract, `CanvasView` ephemeral layout & route cache, spatial grid, edge routing & hit testing, and synchronous `CanvasController`. |
+| `jellyflow` | Portable generic `Graph<N, E, P>`, synchronous `GraphStore` with incremental adjacency index + delta undo/redo + atomic transactions, `GraphSource` / `GraphChange` controlled-or-uncontrolled contract, `CanvasView` ephemeral layout & route cache, spatial grid, edge routing & hit testing, and synchronous `CanvasController`. |
 | `jellyflow-layout` | Optional headless layout algorithms (`Dag` via `dugong`, `TidyTree`, `RadialMindMap`, `Freeform`). |
-| `jellyflow-open-gpui` | Native retained Open GPUI canvas (`GraphCanvas`), single-place `NodeDef` registration, typed `NodeContext`, declarative `PortHandle`, same-frame zero-lag `PathBuilder` edge rendering, and smooth `SubtreeTransform` zoom. |
+| `jellyflow-open-gpui` | Strongly typed native retained Open GPUI canvas (`GraphCanvas<S>`), zero-JSON `NodeContext<S>`, single-place `NodeDef<S>` registration, zoom-invariant `PortHandle`, pre-paint flushed zero-lag `PathBuilder` edges with `EdgeAboveNodes`, smooth `SubtreeTransform` zoom + pinch, and dynamic `ThemeProvider`. |
 
-`jellyflow` and `jellyflow-layout` contain zero `unsafe` code and zero UI framework dependencies.
+`jellyflow` and `jellyflow-layout` contain zero `unsafe` code, zero UI framework dependencies, and zero mandatory `serde_json` dependency (`json` feature is opt-in).
 
 ## Quickstart (Headless)
 
 ```rust
 use jellyflow::{CanvasPoint, Graph, GraphStore, Node, Port, PortDirection};
-use serde_json::json;
 
-let mut graph: Graph = Graph::new();
-let a = graph.add_node(Node::new("math.const", CanvasPoint::new(0.0, 0.0), json!({ "v": 2.0 })));
-let b = graph.add_node(Node::new("math.mul", CanvasPoint::new(300.0, 0.0), json!({ "factor": 1.5 })));
+#[derive(Clone, Debug, PartialEq)]
+struct MulNode { factor: f32 }
+
+let mut graph: Graph<MulNode> = Graph::new();
+let a = graph.add_node(Node::new("math.const", CanvasPoint::new(0.0, 0.0), MulNode { factor: 2.0 }));
+let b = graph.add_node(Node::new("math.mul", CanvasPoint::new(300.0, 0.0), MulNode { factor: 1.5 }));
 let out = graph.add_port(Port::new(a, "out", PortDirection::Out));
 let inp = graph.add_port(Port::new(b, "in", PortDirection::In));
 
 let mut store = GraphStore::new(graph);
 store.connect(out, inp)?;
-let json = store.to_json_pretty()?;
-let restored: GraphStore = GraphStore::from_json(&json)?;
-assert_eq!(restored.graph().edges.len(), 1);
+assert_eq!(store.graph().edges.len(), 1);
+assert!(store.undo());
+assert!(store.graph().edges.is_empty());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Custom Open GPUI Node (~45 Lines)
+## Strongly Typed Open GPUI Node (~35 Lines, Zero JSON)
 
-Register semantics, metadata, default typed data, ports, and the Open GPUI view in one `NodeDef`:
+Parameterize `GraphCanvas<S>`, `NodeRegistry<S>`, and `NodeContext<S>` directly on your typed `GraphStore<MyNode, MyEdge, MyPort>` or external domain `Entity<MyProject>`:
 
 ```rust,ignore
-#[derive(Clone, Serialize, Deserialize)]
-struct MultiplyData { factor: f32 }
+type AppStore = GraphStore<MyNode, (), SignalType>;
 
 registry.register(
-    NodeDef::new("shader.multiply", "Multiply", MultiplyData { factor: 1.5 }, |ctx, _, cx| {
+    NodeDef::new("shader.multiply", "Multiply", |ctx, _, cx| {
         cx.new(|_| MultiplyNode { ctx })
     })
     .input("a", "A")
@@ -55,14 +56,15 @@ registry.register(
 ```
 
 Inside `Render`:
-- Read typed data: `ctx.data::<MultiplyData>(cx)`
-- Edit synchronously (with undo coalescing): `ctx.update_data_coalesced::<MultiplyData>(cx, "factor", |d| d.factor = v)`
-- Render a self-measuring port with a `>= 22px` hit target: `ctx.port("a", cx)`
+- Borrow typed data with zero cloning: `ctx.node_data(cx)`
+- Edit synchronously (with coalesced delta undo): `ctx.update_node_data_coalesced(cx, "factor", |d| ...)`
+- Batch multi-op edits into 1 undo step: `ctx.transaction(cx, |tx| { ... })`
+- Render a self-measuring zoom-invariant port handle: `ctx.port("a", cx)`
 
 ## Run the Flagship Example
 
 ```sh
-# Shader Graph mode (typed ports, cycle prevention, Blueprint input preset)
+# Shader Graph mode (typed SignalType ports, cycle prevention, Blueprint input preset)
 cargo run --manifest-path examples/canvas-jellyflow/Cargo.toml
 
 # Dify-style Workflow mode (live TextInput, Select, dynamic Condition branches, Dify preset)
@@ -74,7 +76,7 @@ cargo run --manifest-path examples/canvas-jellyflow/Cargo.toml -- --workflow
 ```sh
 cargo fmt --all --check
 cargo nextest run --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo nextest run --manifest-path examples/canvas-jellyflow/Cargo.toml --all-features --locked
 cargo clippy --manifest-path examples/canvas-jellyflow/Cargo.toml --all-targets --all-features --locked -- -D warnings
 ```

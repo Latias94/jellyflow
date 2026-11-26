@@ -166,11 +166,13 @@ pub enum LayoutError {
     UnresolvedOverlap(NodeId),
     #[error("layout produced non-finite bounds")]
     InvalidBounds,
+    #[error("layout algorithm failed: {0}")]
+    AlgorithmFailed(String),
 }
 
 /// Runs `algorithm` on `source` with `options`.
-pub fn layout(
-    source: &dyn GraphSource,
+pub fn layout<S: GraphSource + ?Sized>(
+    source: &S,
     algorithm: LayoutAlgorithm,
     options: &LayoutOptions,
 ) -> Result<LayoutResult, LayoutError> {
@@ -184,29 +186,29 @@ pub fn layout(
     run.finish(placements)
 }
 
-pub fn layout_dag(
-    source: &dyn GraphSource,
+pub fn layout_dag<S: GraphSource + ?Sized>(
+    source: &S,
     options: &LayoutOptions,
 ) -> Result<LayoutResult, LayoutError> {
     layout(source, LayoutAlgorithm::Dag, options)
 }
 
-pub fn layout_tidy_tree(
-    source: &dyn GraphSource,
+pub fn layout_tidy_tree<S: GraphSource + ?Sized>(
+    source: &S,
     options: &LayoutOptions,
 ) -> Result<LayoutResult, LayoutError> {
     layout(source, LayoutAlgorithm::TidyTree, options)
 }
 
-pub fn layout_mind_map(
-    source: &dyn GraphSource,
+pub fn layout_mind_map<S: GraphSource + ?Sized>(
+    source: &S,
     options: &LayoutOptions,
 ) -> Result<LayoutResult, LayoutError> {
     layout(source, LayoutAlgorithm::RadialMindMap, options)
 }
 
-pub fn layout_freeform(
-    source: &dyn GraphSource,
+pub fn layout_freeform<S: GraphSource + ?Sized>(
+    source: &S,
     options: &LayoutOptions,
 ) -> Result<LayoutResult, LayoutError> {
     layout(source, LayoutAlgorithm::Freeform, options)

@@ -150,7 +150,6 @@ impl EdgePath {
         options: EdgeFlattenOptions,
     ) -> Result<EdgePathSample, EdgePathSampleError> {
         let progress = anchor.progress()?;
-        let flattened = flatten_edge_path(self, options)?;
         let first_point = self
             .commands
             .first()
@@ -162,6 +161,22 @@ impl EdgePath {
             .map(command_endpoint)
             .ok_or(EdgePathSampleError::EmptyPath)?;
 
+        // Short-circuit exact endpoints without flattening or allocating segments.
+        if progress <= 0.0 {
+            return Ok(EdgePathSample {
+                point: first_point,
+                tangent: source_tangent(self).unwrap_or(DEFAULT_TANGENT),
+            });
+        }
+        if progress >= 1.0 {
+            return Ok(EdgePathSample {
+                point: last_point,
+                tangent: target_tangent(self).unwrap_or(DEFAULT_TANGENT),
+            });
+        }
+
+        let flattened = flatten_edge_path(self, options)?;
+
         let total_length: f64 = flattened
             .segments
             .iter()
@@ -169,11 +184,7 @@ impl EdgePath {
             .sum();
         if total_length <= f64::EPSILON {
             return Ok(EdgePathSample {
-                point: if progress >= 1.0 {
-                    last_point
-                } else {
-                    first_point
-                },
+                point: first_point,
                 tangent: endpoint_tangent(self, progress).unwrap_or(DEFAULT_TANGENT),
             });
         }
@@ -768,11 +779,10 @@ fn plan_orthogonal_route(
             coord(target_gap, axis),
             coord(source_gap, axis.opposite()),
         );
-        let mut bend = match axis {
-            Axis::X if coord(source_dir, axis) == route_dir => tgt_axis_src_cross,
-            Axis::X => src_axis_tgt_cross,
-            Axis::Y if coord(source_dir, axis) == route_dir => src_axis_tgt_cross,
-            Axis::Y => tgt_axis_src_cross,
+        let mut bend = if coord(source_dir, axis) == route_dir {
+            tgt_axis_src_cross
+        } else {
+            src_axis_tgt_cross
         };
 
         if source.position == target.position {
@@ -811,10 +821,7 @@ fn plan_orthogonal_route(
                 || (coord(source_dir, axis) != 1.0
                     && ((!same_dir && sc < tc) || (same_dir && sc > tc)));
             if flip {
-                bend = match axis {
-                    Axis::X => src_axis_tgt_cross,
-                    Axis::Y => tgt_axis_src_cross,
-                };
+                bend = src_axis_tgt_cross;
             }
         }
 
@@ -991,13 +998,13 @@ fn flatten_cubic(
 ) -> Result<(), EdgePathFlattenError> {
     let flatness = distance_to_segment(curve.control1, curve.start, curve.end)?
         .max(distance_to_segment(curve.control2, curve.start, curve.end)?);
-    if flatness <= options.max_error {
+    // Gracefully emit the chord when flat enough, at max depth, or when segment budget is tight
+    // so long or zoomed-in curves never silently fail hit-testing.
+    if flatness <= options.max_error
+        || depth >= options.max_depth
+        || segments.len() + 1 >= options.max_segments
+    {
         return push_segment(segments, curve.start, curve.end, options.max_segments);
-    }
-    if depth >= options.max_depth {
-        return Err(EdgePathFlattenError::DepthLimitExceeded {
-            max_depth: options.max_depth,
-        });
     }
     let a = midpoint(curve.start, curve.control1)?;
     let b = midpoint(curve.control1, curve.control2)?;

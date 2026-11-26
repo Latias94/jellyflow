@@ -1,37 +1,59 @@
 use jellyflow::{
-    CanvasPoint, Graph, GraphPolicy, GraphStore, HandlePosition, Port, PortCapacity, PortDirection,
+    CanvasPoint, Edge, EdgeId, Graph, GraphPolicy, GraphStore, HandlePosition, Node, NodeId, Port,
+    PortCapacity, PortDirection,
 };
-use jellyflow_open_gpui::{NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef, PortShape};
+use jellyflow_open_gpui::{
+    EdgeMarker, EdgeVisualStyle, NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef, PortShape,
+};
 use open_gpui::prelude::FluentBuilder;
 use open_gpui::{
-    AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, hsla, px,
+    AppContext, Context, Hsla, IntoElement, ParentElement, Render, Styled, Window, div, hsla, px,
 };
 use open_gpui_ui_components::listbox::ListboxOption;
 use open_gpui_ui_components::prelude::{Sizable, Size};
 use open_gpui_ui_components::{Button, ButtonVariant, NumberInput, Select, TextInput};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
-const FLOAT_COLOR: open_gpui::Hsla = hsla(0.54, 0.85, 0.62, 1.0);
-const EXEC_COLOR: open_gpui::Hsla = hsla(0.11, 0.90, 0.62, 1.0);
-const AI_COLOR: open_gpui::Hsla = hsla(0.75, 0.78, 0.68, 1.0);
+pub const FLOAT_COLOR: Hsla = hsla(0.54, 0.85, 0.62, 1.0);
+pub const EXEC_COLOR: Hsla = hsla(0.11, 0.90, 0.62, 1.0);
+pub const AI_COLOR: Hsla = hsla(0.75, 0.78, 0.68, 1.0);
 
-// ---------------------------------------------------------------------------
-// 1. Shader Graph Nodes (~40-55 LOC each!)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FloatConstData {
-    pub value: f32,
+/// Strongly typed port signal metadata (zero JSON!).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignalType {
+    #[default]
+    Float,
+    Exec,
 }
 
+/// Strongly typed node payload union for both Shader Graph and Workflow demos (zero JSON!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ShowcaseNodeData {
+    FloatConst { value: f32 },
+    Multiply { factor: f32 },
+    SurfaceOutput { channel: String },
+    Start { trigger: String },
+    Llm { prompt: String, model: String },
+    Condition { next_branch: usize },
+}
+
+pub type ShowcaseStore = GraphStore<ShowcaseNodeData, (), SignalType>;
+pub type ShowcaseRegistry = NodeRegistry<ShowcaseStore>;
+
+// ---------------------------------------------------------------------------
+// 1. Shader Graph Nodes (~35-55 LOC each, zero per-frame JSON!)
+// ---------------------------------------------------------------------------
+
 struct FloatConstNode {
-    ctx: NodeContext,
+    ctx: NodeContext<ShowcaseStore>,
 }
 
 impl Render for FloatConstNode {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let value = self.ctx.data::<FloatConstData>(cx).map_or(1.0, |d| d.value);
+        let value = match self.ctx.node_data(cx) {
+            Some(ShowcaseNodeData::FloatConst { value }) => *value,
+            _ => 1.0,
+        };
         let ctx = self.ctx.clone();
         NodeCard::new("Float")
             .badge("SHADER")
@@ -52,8 +74,10 @@ impl Render for FloatConstNode {
                             .with_size(Size::Small)
                             .on_change(move |ev, _, cx| {
                                 let next = ev.value();
-                                ctx.update_data_coalesced::<FloatConstData>(cx, "val", |d| {
-                                    d.value = next;
+                                ctx.update_node_data_coalesced(cx, "val", |d| {
+                                    if let ShowcaseNodeData::FloatConst { value } = d {
+                                        *value = next;
+                                    }
                                 });
                             }),
                     )
@@ -63,19 +87,17 @@ impl Render for FloatConstNode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MultiplyData {
-    pub factor: f32,
-}
-
 struct MultiplyNode {
-    ctx: NodeContext,
+    ctx: NodeContext<ShowcaseStore>,
     preview_open: bool,
 }
 
 impl Render for MultiplyNode {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let factor = self.ctx.data::<MultiplyData>(cx).map_or(1.0, |d| d.factor);
+        let factor = match self.ctx.node_data(cx) {
+            Some(ShowcaseNodeData::Multiply { factor }) => *factor,
+            _ => 1.0,
+        };
         let a_connected = self.ctx.is_port_connected("a", cx);
         let ctx = self.ctx.clone();
         let node_salt = self.ctx.node_id().as_u128() as u64;
@@ -118,8 +140,10 @@ impl Render for MultiplyNode {
                                 .with_size(Size::Small)
                                 .on_change(move |ev, _, cx| {
                                     let next = ev.value();
-                                    ctx.update_data_coalesced::<MultiplyData>(cx, "factor", |d| {
-                                        d.factor = next;
+                                    ctx.update_node_data_coalesced(cx, "factor", |d| {
+                                        if let ShowcaseNodeData::Multiply { factor } = d {
+                                            *factor = next;
+                                        }
                                     });
                                 }),
                         )
@@ -135,13 +159,8 @@ impl Render for MultiplyNode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OutputData {
-    pub channel: String,
-}
-
 struct OutputNode {
-    ctx: NodeContext,
+    ctx: NodeContext<ShowcaseStore>,
 }
 
 impl Render for OutputNode {
@@ -162,24 +181,20 @@ impl Render for OutputNode {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Dify-Style Workflow Nodes (~40-80 LOC each!)
+// 2. Dify-Style Workflow Nodes (~35-75 LOC each)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StartData {
-    pub trigger: String,
-}
-
 struct StartNode {
-    ctx: NodeContext,
+    ctx: NodeContext<ShowcaseStore>,
 }
 
 impl Render for StartNode {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let trigger = self
-            .ctx
-            .data::<StartData>(cx)
-            .map_or_else(|| "User Message".into(), |d| d.trigger);
+        let theme = self.ctx.theme(cx);
+        let trigger = match self.ctx.node_data(cx) {
+            Some(ShowcaseNodeData::Start { trigger }) => trigger.clone(),
+            _ => "User Message".into(),
+        };
         NodeCard::new("Start")
             .badge("TRIGGER")
             .accent(EXEC_COLOR)
@@ -189,29 +204,23 @@ impl Render for StartNode {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().child(trigger))
+                    .child(div().text_xs().text_color(theme.node_text).child(trigger))
                     .child(self.ctx.port("next", cx)),
             )
             .build(&self.ctx, cx)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LlmData {
-    pub prompt: String,
-    pub model: String,
-}
-
 struct LlmNode {
-    ctx: NodeContext,
+    ctx: NodeContext<ShowcaseStore>,
 }
 
 impl Render for LlmNode {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let data = self.ctx.data::<LlmData>(cx).unwrap_or(LlmData {
-            prompt: String::new(),
-            model: "gpt-4.1".into(),
-        });
+        let (prompt, model) = match self.ctx.node_data(cx) {
+            Some(ShowcaseNodeData::Llm { prompt, model }) => (prompt.clone(), model.clone()),
+            _ => (String::new(), "gpt-4.1".into()),
+        };
         let salt = self.ctx.node_id().as_u128() as u64;
         let prompt_ctx = self.ctx.clone();
         let model_ctx = self.ctx.clone();
@@ -230,39 +239,39 @@ impl Render for LlmNode {
             )
             .row(
                 TextInput::new(("prompt", salt), "Prompt")
-                    .value(data.prompt)
+                    .value(prompt)
                     .placeholder("Summarize the input...")
                     .with_size(Size::Small)
                     .on_change(move |next, _, cx| {
-                        prompt_ctx.update_data_coalesced::<LlmData>(cx, "prompt", |d| {
-                            d.prompt = next.clone();
+                        prompt_ctx.update_node_data_coalesced(cx, "prompt", |d| {
+                            if let ShowcaseNodeData::Llm { prompt, .. } = d {
+                                *prompt = next.clone();
+                            }
                         });
                     }),
             )
             .row(
                 Select::new(("model", salt), "Model")
-                    .selected(Some(data.model))
-                    .full_width(true)
+                    .selected(Some(model))
                     .with_size(Size::Small)
                     .option(ListboxOption::new("gpt-4.1", "GPT-4.1"))
                     .option(ListboxOption::new("claude-sonnet", "Claude Sonnet"))
                     .option(ListboxOption::new("gemini-2.5-pro", "Gemini 2.5 Pro"))
                     .on_select(move |sel, _, cx| {
                         let next = sel.value().to_owned();
-                        model_ctx.update_data::<LlmData>(cx, |d| d.model = next.clone());
+                        model_ctx.update_node_data(cx, |d| {
+                            if let ShowcaseNodeData::Llm { model, .. } = d {
+                                *model = next;
+                            }
+                        });
                     }),
             )
             .build(&self.ctx, cx)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConditionData {
-    pub next_branch: usize,
-}
-
 struct ConditionNode {
-    ctx: NodeContext,
+    ctx: NodeContext<ShowcaseStore>,
 }
 
 impl Render for ConditionNode {
@@ -285,15 +294,27 @@ impl Render for ConditionNode {
                     .variant(ButtonVariant::Ghost)
                     .with_size(Size::XSmall)
                     .on_activate(move |_, _, cx| {
-                        let idx = add_ctx
-                            .data::<ConditionData>(cx)
-                            .map_or(1, |d| d.next_branch);
-                        add_ctx.update_data::<ConditionData>(cx, |d| d.next_branch += 1);
-                        let port =
-                            Port::new(add_ctx.node_id(), format!("case_{idx}"), PortDirection::Out)
-                                .with_side(HandlePosition::Right)
-                                .with_data(json!({ "type": "exec" }));
-                        add_ctx.add_port(port, cx);
+                        let node_id = add_ctx.node_id();
+                        // Atomic transaction: increments branch counter + adds real port in ONE undo step!
+                        let _ = add_ctx.transaction(cx, |tx| {
+                            let idx = tx.update_node_data(node_id, |d| match d {
+                                ShowcaseNodeData::Condition { next_branch } => {
+                                    let current = *next_branch;
+                                    *next_branch += 1;
+                                    current
+                                }
+                                _ => 1,
+                            })?;
+                            let port = Port::with_data(
+                                node_id,
+                                format!("case_{idx}"),
+                                PortDirection::Out,
+                                SignalType::Exec,
+                            )
+                            .with_side(HandlePosition::Right);
+                            tx.add_port(port)?;
+                            Ok(())
+                        });
                     }),
             )
             .row(self.ctx.port("in", cx));
@@ -334,206 +355,263 @@ impl Render for ConditionNode {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Registry & Demo Graph Builders
+// Unified Registry, Typed Instantiation & Typed Edge Styling
 // ---------------------------------------------------------------------------
 
-pub fn build_registry() -> NodeRegistry {
+pub fn build_registry() -> ShowcaseRegistry {
     let mut reg = NodeRegistry::new();
 
     reg.register(
-        NodeDef::new(
-            "shader.const",
-            "Float",
-            FloatConstData { value: 2.0 },
-            |ctx, _, cx| cx.new(|_| FloatConstNode { ctx }),
-        )
+        NodeDef::new("shader.const", "Float", |ctx, _, cx| {
+            cx.new(|_| FloatConstNode { ctx })
+        })
         .category(["Shader", "Input"])
-        .port(
-            PortDef::output("value", "Value")
-                .with_color(FLOAT_COLOR)
-                .with_data(json!({ "type": "float" })),
-        ),
+        .port(PortDef::output("value", "Value").with_color(FLOAT_COLOR)),
     );
 
     reg.register(
-        NodeDef::new(
-            "shader.multiply",
-            "Multiply",
-            MultiplyData { factor: 1.5 },
-            |ctx, _, cx| {
-                cx.new(|_| MultiplyNode {
-                    ctx,
-                    preview_open: true,
-                })
-            },
-        )
+        NodeDef::new("shader.multiply", "Multiply", |ctx, _, cx| {
+            cx.new(|_| MultiplyNode {
+                ctx,
+                preview_open: true,
+            })
+        })
         .category(["Shader", "Math"])
-        .port(
-            PortDef::input("a", "A")
-                .with_color(FLOAT_COLOR)
-                .with_data(json!({ "type": "float" })),
-        )
-        .port(
-            PortDef::input("b", "B")
-                .with_color(FLOAT_COLOR)
-                .with_data(json!({ "type": "float" })),
-        )
-        .port(
-            PortDef::output("result", "Result")
-                .with_color(FLOAT_COLOR)
-                .with_data(json!({ "type": "float" })),
-        ),
+        .port(PortDef::input("a", "A").with_color(FLOAT_COLOR))
+        .port(PortDef::input("b", "B").with_color(FLOAT_COLOR))
+        .port(PortDef::output("result", "Result").with_color(FLOAT_COLOR)),
     );
 
     reg.register(
-        NodeDef::new(
-            "shader.output",
-            "Surface Output",
-            OutputData {
-                channel: "roughness".into(),
-            },
-            |ctx, _, cx| cx.new(|_| OutputNode { ctx }),
-        )
+        NodeDef::new("shader.output", "Surface Output", |ctx, _, cx| {
+            cx.new(|_| OutputNode { ctx })
+        })
         .category(["Shader", "Output"])
-        .port(
-            PortDef::input("surface", "Surface")
-                .with_color(FLOAT_COLOR)
-                .with_data(json!({ "type": "float" })),
-        ),
+        .port(PortDef::input("surface", "Surface").with_color(FLOAT_COLOR)),
     );
 
     reg.register(
-        NodeDef::new(
-            "workflow.start",
-            "Start",
-            StartData {
-                trigger: "User Prompt".into(),
-            },
-            |ctx, _, cx| cx.new(|_| StartNode { ctx }),
-        )
+        NodeDef::new("workflow.start", "Start", |ctx, _, cx| {
+            cx.new(|_| StartNode { ctx })
+        })
         .category(["Workflow", "Flow"])
         .port(
             PortDef::output("next", "Next")
                 .with_shape(PortShape::Diamond)
-                .with_color(EXEC_COLOR)
-                .with_data(json!({ "type": "exec" })),
+                .with_color(EXEC_COLOR),
         ),
     );
 
     reg.register(
-        NodeDef::new(
-            "workflow.llm",
-            "LLM",
-            LlmData {
-                prompt: "Classify the user request into Billing or Technical.".into(),
-                model: "gpt-4.1".into(),
-            },
-            |ctx, _, cx| cx.new(|_| LlmNode { ctx }),
-        )
+        NodeDef::new("workflow.llm", "LLM", |ctx, _, cx| {
+            cx.new(|_| LlmNode { ctx })
+        })
         .category(["Workflow", "AI"])
         .port(
             PortDef::input("in", "In")
                 .with_capacity(PortCapacity::Multi)
                 .with_shape(PortShape::Diamond)
-                .with_color(EXEC_COLOR)
-                .with_data(json!({ "type": "exec" })),
+                .with_color(EXEC_COLOR),
         )
         .port(
             PortDef::output("out", "Success")
                 .with_shape(PortShape::Diamond)
-                .with_color(EXEC_COLOR)
-                .with_data(json!({ "type": "exec" })),
+                .with_color(EXEC_COLOR),
         ),
     );
 
     reg.register(
-        NodeDef::new(
-            "workflow.condition",
-            "Condition",
-            ConditionData { next_branch: 2 },
-            |ctx, _, cx| cx.new(|_| ConditionNode { ctx }),
-        )
+        NodeDef::new("workflow.condition", "Condition", |ctx, _, cx| {
+            cx.new(|_| ConditionNode { ctx })
+        })
         .category(["Workflow", "Flow"])
         .port(
             PortDef::input("in", "In")
                 .with_capacity(PortCapacity::Multi)
                 .with_shape(PortShape::Diamond)
-                .with_color(EXEC_COLOR)
-                .with_data(json!({ "type": "exec" })),
+                .with_color(EXEC_COLOR),
         )
         .port(
             PortDef::output("case_1", "Case 1")
                 .with_shape(PortShape::Diamond)
-                .with_color(EXEC_COLOR)
-                .with_data(json!({ "type": "exec" })),
+                .with_color(EXEC_COLOR),
         )
         .port(
             PortDef::output("else", "Else")
                 .with_shape(PortShape::Diamond)
-                .with_color(EXEC_COLOR)
-                .with_data(json!({ "type": "exec" })),
+                .with_color(EXEC_COLOR),
         ),
     );
 
     reg
 }
 
-pub fn shader_demo_store(registry: &NodeRegistry) -> GraphStore {
+/// Instantiates a strongly typed `(Node<ShowcaseNodeData>, Vec<Port<SignalType>>)` for `kind`.
+#[must_use]
+pub fn instantiate_showcase_node(
+    registry: &ShowcaseRegistry,
+    kind: &str,
+    pos: CanvasPoint,
+) -> Option<(Node<ShowcaseNodeData>, Vec<Port<SignalType>>)> {
+    let def = registry.get(kind)?;
+    let (data, signal) = match kind {
+        "shader.const" => (
+            ShowcaseNodeData::FloatConst { value: 2.0 },
+            SignalType::Float,
+        ),
+        "shader.multiply" => (
+            ShowcaseNodeData::Multiply { factor: 1.5 },
+            SignalType::Float,
+        ),
+        "shader.output" => (
+            ShowcaseNodeData::SurfaceOutput {
+                channel: "roughness".into(),
+            },
+            SignalType::Float,
+        ),
+        "workflow.start" => (
+            ShowcaseNodeData::Start {
+                trigger: "User Prompt".into(),
+            },
+            SignalType::Exec,
+        ),
+        "workflow.llm" => (
+            ShowcaseNodeData::Llm {
+                prompt: "Classify the user request into Billing or Technical.".into(),
+                model: "gpt-4.1".into(),
+            },
+            SignalType::Exec,
+        ),
+        "workflow.condition" => (
+            ShowcaseNodeData::Condition { next_branch: 2 },
+            SignalType::Exec,
+        ),
+        _ => return None,
+    };
+    let mut node = Node::new(def.kind.clone(), pos, data);
+    node.size = def.default_size;
+    let node_id = node.id;
+    let ports = def
+        .ports
+        .iter()
+        .map(|p| p.to_port_with_data(node_id, signal))
+        .collect();
+    Some((node, ports))
+}
+
+fn spawn_into_graph(
+    registry: &ShowcaseRegistry,
+    graph: &mut Graph<ShowcaseNodeData, (), SignalType>,
+    kind: &str,
+    pos: CanvasPoint,
+) -> NodeId {
+    let (node, ports) = instantiate_showcase_node(registry, kind, pos).expect("registered kind");
+    let id = graph.add_node(node);
+    for port in ports {
+        graph.add_port(port);
+    }
+    id
+}
+
+/// Typed edge style resolver reading `Port<SignalType>::data` directly (zero JSON!).
+pub fn edge_style_for_signal(
+    edge_id: EdgeId,
+    store: &ShowcaseStore,
+    selected: bool,
+    hovered: bool,
+) -> EdgeVisualStyle {
+    let signal = store
+        .graph()
+        .edges
+        .get(&edge_id)
+        .and_then(|e| store.graph().ports.get(&e.from))
+        .map(|p| p.data)
+        .unwrap_or(SignalType::Float);
+    let base = match signal {
+        SignalType::Float => FLOAT_COLOR,
+        SignalType::Exec => EXEC_COLOR,
+    };
+    let color = if selected {
+        hsla(base.h, 0.95, 0.72, 1.0)
+    } else if hovered {
+        hsla(base.h, 0.90, 0.68, 1.0)
+    } else {
+        base.opacity(0.85)
+    };
+    let width = if selected || hovered { 3.0 } else { 2.25 };
+    EdgeVisualStyle::solid(color, width).with_target_marker(EdgeMarker::Arrow)
+}
+
+pub fn shader_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
     let mut graph = Graph::new();
-    let c1 = registry
-        .spawn_into(&mut graph, "shader.const", CanvasPoint::new(40.0, 120.0))
-        .unwrap();
-    let mul = registry
-        .spawn_into(&mut graph, "shader.multiply", CanvasPoint::new(340.0, 90.0))
-        .unwrap();
-    let out = registry
-        .spawn_into(&mut graph, "shader.output", CanvasPoint::new(690.0, 110.0))
-        .unwrap();
+    let c1 = spawn_into_graph(
+        registry,
+        &mut graph,
+        "shader.const",
+        CanvasPoint::new(40.0, 120.0),
+    );
+    let mul = spawn_into_graph(
+        registry,
+        &mut graph,
+        "shader.multiply",
+        CanvasPoint::new(340.0, 90.0),
+    );
+    let out = spawn_into_graph(
+        registry,
+        &mut graph,
+        "shader.output",
+        CanvasPoint::new(690.0, 110.0),
+    );
 
     let p_c1 = graph.find_port(c1, "value").unwrap().id;
     let p_b = graph.find_port(mul, "b").unwrap().id;
     let p_res = graph.find_port(mul, "result").unwrap().id;
     let p_out = graph.find_port(out, "surface").unwrap().id;
 
-    let mut store = GraphStore::new(graph)
+    graph.add_edge(Edge::new(p_c1, p_b).with_label("float"));
+    graph.add_edge(Edge::new(p_res, p_out).with_label("surface"));
+
+    GraphStore::new(graph)
         .with_policy(GraphPolicy::default().with_cycles(false))
         .with_connection_validator(|g, from, to| {
-            let t_from = g.ports.get(&from).and_then(|p| p.data.get("type"));
-            let t_to = g.ports.get(&to).and_then(|p| p.data.get("type"));
+            let t_from = g.ports.get(&from).map(|p| p.data);
+            let t_to = g.ports.get(&to).map(|p| p.data);
             if t_from == t_to {
                 Ok(())
             } else {
-                Err("incompatible port types".into())
+                Err("incompatible signal types".into())
             }
-        });
-    let _ = store.connect(p_c1, p_b);
-    let _ = store.connect(p_res, p_out);
-    store
+        })
 }
 
-pub fn workflow_demo_store(registry: &NodeRegistry) -> GraphStore {
+pub fn workflow_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
     let mut graph = Graph::new();
-    let start = registry
-        .spawn_into(&mut graph, "workflow.start", CanvasPoint::new(40.0, 140.0))
-        .unwrap();
-    let llm = registry
-        .spawn_into(&mut graph, "workflow.llm", CanvasPoint::new(330.0, 100.0))
-        .unwrap();
-    let cond = registry
-        .spawn_into(
-            &mut graph,
-            "workflow.condition",
-            CanvasPoint::new(700.0, 100.0),
-        )
-        .unwrap();
+    let start = spawn_into_graph(
+        registry,
+        &mut graph,
+        "workflow.start",
+        CanvasPoint::new(40.0, 140.0),
+    );
+    let llm = spawn_into_graph(
+        registry,
+        &mut graph,
+        "workflow.llm",
+        CanvasPoint::new(330.0, 100.0),
+    );
+    let cond = spawn_into_graph(
+        registry,
+        &mut graph,
+        "workflow.condition",
+        CanvasPoint::new(700.0, 100.0),
+    );
 
     let p_start = graph.find_port(start, "next").unwrap().id;
     let p_llm_in = graph.find_port(llm, "in").unwrap().id;
     let p_llm_out = graph.find_port(llm, "out").unwrap().id;
     let p_cond_in = graph.find_port(cond, "in").unwrap().id;
 
-    let mut store = GraphStore::new(graph);
-    let _ = store.connect(p_start, p_llm_in);
-    let _ = store.connect(p_llm_out, p_cond_in);
-    store
+    graph.add_edge(Edge::new(p_start, p_llm_in).with_label("prompt"));
+    graph.add_edge(Edge::new(p_llm_out, p_cond_in).with_label("result"));
+
+    GraphStore::new(graph)
 }

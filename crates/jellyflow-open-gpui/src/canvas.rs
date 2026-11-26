@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Instant;
@@ -5,89 +6,61 @@ use std::time::Instant;
 use jellyflow::{
     AlignmentAxis, CanvasController, CanvasKeyAction, CanvasPoint, CanvasPressAction, CanvasSize,
     CanvasView, EdgeId, GraphChange, GraphPolicy, GraphSource, GraphStore, HandlePosition,
-    InteractionConfig, NodeId, Port, PortDirection, PortId, Selection, ViewDelta, ViewPoint,
-    ViewRect, ViewportTransform, WireDrop,
+    InteractionConfig, InteractionPresentation, NodeId, PortId, Selection, ViewDelta, ViewPoint,
+    ViewRect, ViewportTransform, WireDrop, model::normalized_origin,
 };
 use open_gpui::{
-    AnyElement, AnyView, App, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, PointerCaptureHandle, Render, ScrollDelta, ScrollWheelIntent,
-    Size, Styled, SubtreeClipExt, SubtreeTransform, SubtreeTransformExt, SubtreeTransformOrigin,
-    Window, canvas, div, fill, outline, point, px, size,
+    AnyElement, AnyView, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity,
+    FocusHandle, Focusable, GlobalElementId, HitboxBehavior, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId, Modifiers, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Path, PinchEvent, Pixels, Point,
+    PointerCancelEvent, PointerCaptureHandle, Render, ScrollDelta, ScrollWheelIntent, Size, Styled,
+    Subscription, SubtreeClipExt, SubtreeTransform, SubtreeTransformExt, SubtreeTransformOrigin,
+    TargetedEvent, Window, canvas, div, fill, outline, point, px, size,
 };
-use serde_json::Value;
 
 use crate::edge::{
-    EdgeMarker, EdgePathCache, EdgeStrokePattern, EdgeVisualStyle, build_edge_stroke,
-    build_grid_paths, build_target_marker, project_point,
+    EdgeMarker, EdgePathCache, EdgeStrokePattern, EdgeVisualStyle, GridPathCache,
+    build_edge_stroke, build_target_marker, project_point, scaled_marker_size,
 };
 use crate::layout_cache::SceneGeometryBridge;
 use crate::node::{NodeContext, NodeFrameElement, NodeRegistry, NodeSelectHandler};
 use crate::port::PortVisualState;
-use crate::theme::{GraphTheme, InputBindings, InputPreset, WheelMode};
+use crate::theme::{GraphTheme, InputBindings, InputPreset, ThemeProvider, WheelMode};
 
-/// Unified data-source trait implemented by [`GraphStore`] (uncontrolled mode) OR directly by an
-/// application's external domain model (controlled mode).
+/// Minimal, strongly typed data-source trait implemented by [`GraphStore<N, E, P>`] (uncontrolled
+/// mode) OR directly by any external application domain model (controlled mode).
 pub trait CanvasDataSource: GraphSource {
-    fn node_data(&self, id: NodeId) -> Option<&Value>;
     fn policy(&self) -> GraphPolicy;
-    fn validate_connection(&self, from: PortId, to: PortId) -> Result<(), String>;
+
+    /// Optional custom domain connection validator (evaluated AFTER structural policy and cycle
+    /// checks). Return `Ok(())` to allow or `Err(reason)` to reject.
+    fn validate_custom_connection(&self, _from: PortId, _to: PortId) -> Result<(), String> {
+        Ok(())
+    }
+
     fn apply_changes(&mut self, changes: &[GraphChange]);
-    fn update_node_data(
-        &mut self,
-        node: NodeId,
-        coalesce_key: Option<&str>,
-        f: &mut dyn FnMut(&mut Value),
-    );
-    fn add_port(&mut self, port: Port);
-    fn remove_port(&mut self, port: PortId);
+
     fn undo(&mut self) -> bool {
         false
     }
+
     fn redo(&mut self) -> bool {
         false
     }
 }
 
-impl CanvasDataSource for GraphStore<Value, Value> {
-    fn node_data(&self, id: NodeId) -> Option<&Value> {
-        self.graph().nodes.get(&id).map(|n| &n.data)
-    }
-
+impl<N: Clone, E: Clone + Default, P: Clone> CanvasDataSource for GraphStore<N, E, P> {
     fn policy(&self) -> GraphPolicy {
         GraphStore::policy(self)
     }
 
-    fn validate_connection(&self, from: PortId, to: PortId) -> Result<(), String> {
-        match self.evaluate_connection(from, to, None) {
-            jellyflow::ConnectionDecision::Allowed { .. } => Ok(()),
-            jellyflow::ConnectionDecision::Rejected(reason) => Err(reason.to_string()),
-        }
+    fn validate_custom_connection(&self, from: PortId, to: PortId) -> Result<(), String> {
+        GraphStore::validate_custom_connection(self, from, to)
     }
 
     fn apply_changes(&mut self, changes: &[GraphChange]) {
         let _ = GraphStore::apply_changes(self, changes);
-    }
-
-    fn update_node_data(
-        &mut self,
-        node: NodeId,
-        coalesce_key: Option<&str>,
-        f: &mut dyn FnMut(&mut Value),
-    ) {
-        if let Some(key) = coalesce_key {
-            let _ = self.update_node_data_coalesced(node, key, f);
-        } else {
-            let _ = GraphStore::update_node_data(self, node, f);
-        }
-    }
-
-    fn add_port(&mut self, port: Port) {
-        let _ = GraphStore::add_port(self, port);
-    }
-
-    fn remove_port(&mut self, port: PortId) {
-        let _ = GraphStore::remove_port(self, port);
     }
 
     fn undo(&mut self) -> bool {
@@ -99,73 +72,169 @@ impl CanvasDataSource for GraphStore<Value, Value> {
     }
 }
 
-trait ErasedBackend {
-    fn read_with(&self, cx: &App, f: &mut dyn FnMut(&dyn CanvasDataSource));
-    fn update_with(&self, cx: &mut App, f: &mut dyn FnMut(&mut dyn CanvasDataSource));
+/// Target hit by a canvas context-menu invocation (right-click).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuTarget {
+    Background,
+    Node(NodeId),
+    Edge(EdgeId),
+    Port(PortId),
 }
 
-struct EntityBackend<T: CanvasDataSource + 'static> {
-    entity: Entity<T>,
-}
-
-impl<T: CanvasDataSource + 'static> ErasedBackend for EntityBackend<T> {
-    fn read_with(&self, cx: &App, f: &mut dyn FnMut(&dyn CanvasDataSource)) {
-        let guard = self.entity.read(cx);
-        f(guard);
-    }
-
-    fn update_with(&self, cx: &mut App, f: &mut dyn FnMut(&mut dyn CanvasDataSource)) {
-        self.entity.update(cx, |data, cx| {
-            f(data);
-            cx.notify();
-        });
-    }
+/// Rich context-menu payload emitted on canvas right-click.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasContextMenuEvent {
+    pub target: ContextMenuTarget,
+    pub canvas_pos: CanvasPoint,
+    pub view_pos: ViewPoint,
 }
 
 pub type WireDropCallback = Rc<dyn Fn(WireDrop, &mut Window, &mut App)>;
-pub type ContextMenuCallback = Rc<dyn Fn(CanvasPoint, ViewPoint, &mut Window, &mut App)>;
-pub type EdgeStyleResolver = Rc<dyn Fn(EdgeId, &dyn GraphSource, bool, bool) -> EdgeVisualStyle>;
+pub type ContextMenuCallback = Rc<dyn Fn(CanvasContextMenuEvent, &mut Window, &mut App)>;
+pub type EdgeStyleResolver<S> = Rc<dyn Fn(EdgeId, &S, bool, bool) -> EdgeVisualStyle>;
 
-/// Idiomatic retained Open GPUI node-graph canvas view.
+#[derive(Default)]
+struct FrameSceneState {
+    presentation: InteractionPresentation,
+    elevated_edges: Vec<(Path, Option<Path>, Hsla)>,
+}
+
+/// Post-nodes prepaint barrier element that flushes measured node/port bounds into `CanvasView`
+/// during `prepaint` (right after all nodes finish prepainting and BEFORE `paint` begins).
 ///
-/// Works identically over an owned [`GraphStore`] (uncontrolled) or any external domain `Entity<T>`
-/// implementing [`CanvasDataSource`] (controlled).
-pub struct GraphCanvas {
-    backend: Box<dyn ErasedBackend>,
-    view: CanvasView,
-    controller: CanvasController,
-    registry: Rc<NodeRegistry>,
-    theme: GraphTheme,
+/// This completely eliminates `entity.update` inside `paint`, avoids mid-paint `flush_effects()`,
+/// and guarantees both `underlay` and `overlay` paint from the exact same post-flush geometry.
+struct GeometryFlushElement<S: CanvasDataSource + 'static> {
+    source: Entity<S>,
+    view: Rc<RefCell<CanvasView>>,
+    controller: Rc<RefCell<CanvasController>>,
+    bridge: SceneGeometryBridge,
+    frame_scene: Rc<RefCell<FrameSceneState>>,
+    fit_on_first_frame: Rc<Cell<bool>>,
+    canvas_weak: open_gpui::WeakEntity<GraphCanvas<S>>,
+}
+
+impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (
+            window.request_layout(open_gpui::Style::default(), [], cx),
+            (),
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let src = self.source.read(cx);
+        let mut view = self.view.borrow_mut();
+        let (flushed, origin_size_changed) = self.bridge.flush_into_view(src, &mut view);
+        let pres = self.controller.borrow().presentation(src, &view);
+        {
+            let mut scene = self.frame_scene.borrow_mut();
+            scene.presentation = pres;
+            scene.elevated_edges.clear();
+        }
+        drop(view);
+
+        if self.fit_on_first_frame.get() && flushed {
+            self.fit_on_first_frame.set(false);
+            let weak = self.canvas_weak.clone();
+            window.on_next_frame(move |_, cx| {
+                if let Some(e) = weak.upgrade() {
+                    e.update(cx, |this, cx| {
+                        this.fit_view(false, cx);
+                    });
+                }
+            });
+        } else if origin_size_changed {
+            // A node with non-zero origin changed measured size on this frame; schedule one
+            // follow-up frame so its top-left offset aligns to the exact measured dimensions.
+            let weak = self.canvas_weak.clone();
+            window.on_next_frame(move |_, cx| {
+                if let Some(e) = weak.upgrade() {
+                    e.update(cx, |_, cx| cx.notify());
+                }
+            });
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
+/// Idiomatic retained Open GPUI node-graph canvas view parameterized directly on data source `S`.
+///
+/// Works with zero JSON overhead over `GraphStore<N, E, P>` (uncontrolled) OR any custom external
+/// domain `Entity<S>` implementing [`CanvasDataSource`] (controlled).
+pub struct GraphCanvas<S: CanvasDataSource + 'static = GraphStore> {
+    source: Entity<S>,
+    view: Rc<RefCell<CanvasView>>,
+    controller: Rc<RefCell<CanvasController>>,
+    registry: Rc<NodeRegistry<S>>,
+    theme_provider: ThemeProvider,
+    resolved_theme: GraphTheme,
     input: InputBindings,
     mounted_nodes: HashMap<NodeId, (String, AnyView)>,
+    last_synced_revision: Option<u64>,
     geometry: SceneGeometryBridge,
+    frame_scene: Rc<RefCell<FrameSceneState>>,
     focus_handle: FocusHandle,
+    blur_subscription: Option<Subscription>,
     pointer_capture: Option<PointerCaptureHandle>,
     space_held: bool,
     auto_pan_active: bool,
     last_tick: Option<Instant>,
-    fit_on_first_frame: bool,
+    fit_on_first_frame: Rc<Cell<bool>>,
     overview_zoom_threshold: Option<f32>,
-    edge_cache: Rc<std::cell::RefCell<EdgePathCache>>,
+    edge_cache: Rc<RefCell<EdgePathCache>>,
+    grid_cache: Rc<RefCell<GridPathCache>>,
     on_wire_drop: Option<WireDropCallback>,
     on_context_menu: Option<ContextMenuCallback>,
-    edge_style: Option<EdgeStyleResolver>,
+    edge_style: Option<EdgeStyleResolver<S>>,
 }
 
-impl Focusable for GraphCanvas {
+impl<S: CanvasDataSource + 'static> Focusable for GraphCanvas<S> {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl GraphCanvas {
-    /// Creates a canvas backed by any `Entity<T: CanvasDataSource>` (such as `Entity<GraphStore>`).
+impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
+    /// Creates a canvas backed directly by `Entity<S>`.
     #[must_use]
-    pub fn new<T: CanvasDataSource + 'static>(
-        source: Entity<T>,
-        registry: NodeRegistry,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(source: Entity<S>, registry: NodeRegistry<S>, cx: &mut Context<Self>) -> Self {
         cx.observe(&source, |this, _, cx| {
             this.sync_from_source(cx);
             cx.notify();
@@ -173,7 +242,9 @@ impl GraphCanvas {
         .detach();
 
         let mut view = CanvasView::new();
-        view.sync_graph(source.read(cx));
+        let src_ref = source.read(cx);
+        view.sync_graph(src_ref);
+        let initial_rev = src_ref.revision();
 
         let input = InputBindings::default();
         let config = InteractionConfig {
@@ -182,22 +253,27 @@ impl GraphCanvas {
         };
 
         Self {
-            backend: Box::new(EntityBackend { entity: source }),
-            view,
-            controller: CanvasController::new(config),
+            source,
+            view: Rc::new(RefCell::new(view)),
+            controller: Rc::new(RefCell::new(CanvasController::new(config))),
             registry: Rc::new(registry),
-            theme: GraphTheme::default(),
+            theme_provider: ThemeProvider::default(),
+            resolved_theme: GraphTheme::default(),
             input,
             mounted_nodes: HashMap::new(),
+            last_synced_revision: initial_rev,
             geometry: SceneGeometryBridge::default(),
+            frame_scene: Rc::new(RefCell::new(FrameSceneState::default())),
             focus_handle: cx.focus_handle(),
+            blur_subscription: None,
             pointer_capture: None,
             space_held: false,
             auto_pan_active: false,
             last_tick: None,
-            fit_on_first_frame: false,
+            fit_on_first_frame: Rc::new(Cell::new(false)),
             overview_zoom_threshold: None,
-            edge_cache: Rc::new(std::cell::RefCell::new(EdgePathCache::default())),
+            edge_cache: Rc::new(RefCell::new(EdgePathCache::default())),
+            grid_cache: Rc::new(RefCell::new(GridPathCache::default())),
             on_wire_drop: None,
             on_context_menu: None,
             edge_style: None,
@@ -206,26 +282,33 @@ impl GraphCanvas {
 
     #[must_use]
     pub fn with_theme(mut self, theme: GraphTheme) -> Self {
-        self.theme = theme;
+        self.theme_provider = ThemeProvider::fixed(theme);
+        self.resolved_theme = theme;
+        self
+    }
+
+    #[must_use]
+    pub fn with_theme_provider(mut self, provider: ThemeProvider) -> Self {
+        self.theme_provider = provider;
         self
     }
 
     #[must_use]
     pub fn with_input_preset(mut self, preset: InputPreset) -> Self {
         self.input = InputBindings::for_preset(preset);
-        self.controller.config.connect_on_click = self.input.connect_on_click;
+        self.controller.borrow_mut().config.connect_on_click = self.input.connect_on_click;
         self
     }
 
     #[must_use]
-    pub fn with_interaction_config(mut self, config: InteractionConfig) -> Self {
-        self.controller.config = config;
+    pub fn with_interaction_config(self, config: InteractionConfig) -> Self {
+        self.controller.borrow_mut().config = config;
         self
     }
 
     #[must_use]
-    pub fn with_fit_on_first_frame(mut self, fit: bool) -> Self {
-        self.fit_on_first_frame = fit;
+    pub fn with_fit_on_first_frame(self, fit: bool) -> Self {
+        self.fit_on_first_frame.set(fit);
         self
     }
 
@@ -248,7 +331,7 @@ impl GraphCanvas {
     #[must_use]
     pub fn with_on_context_menu(
         mut self,
-        callback: impl Fn(CanvasPoint, ViewPoint, &mut Window, &mut App) + 'static,
+        callback: impl Fn(CanvasContextMenuEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_context_menu = Some(Rc::new(callback));
         self
@@ -257,40 +340,50 @@ impl GraphCanvas {
     #[must_use]
     pub fn with_edge_style_resolver(
         mut self,
-        resolver: impl Fn(EdgeId, &dyn GraphSource, bool, bool) -> EdgeVisualStyle + 'static,
+        resolver: impl Fn(EdgeId, &S, bool, bool) -> EdgeVisualStyle + 'static,
     ) -> Self {
         self.edge_style = Some(Rc::new(resolver));
         self
     }
 
     #[must_use]
-    pub fn theme(&self) -> &GraphTheme {
-        &self.theme
+    pub fn source(&self) -> &Entity<S> {
+        &self.source
     }
 
     #[must_use]
-    pub fn registry(&self) -> &NodeRegistry {
+    pub fn theme(&self) -> GraphTheme {
+        self.resolved_theme
+    }
+
+    #[must_use]
+    pub fn registry(&self) -> &NodeRegistry<S> {
         &self.registry
     }
 
-    #[must_use]
-    pub fn view(&self) -> &CanvasView {
-        &self.view
+    /// Borrows the ephemeral [`CanvasView`] synchronously.
+    pub fn with_view<R>(&self, f: impl FnOnce(&CanvasView) -> R) -> R {
+        f(&self.view.borrow())
     }
 
     #[must_use]
-    pub fn selection(&self) -> &Selection {
-        &self.view.selection
+    pub fn selection(&self) -> Selection {
+        self.view.borrow().selection.clone()
+    }
+
+    #[must_use]
+    pub fn is_node_selected(&self, node: NodeId) -> bool {
+        self.view.borrow().selection.nodes.contains(&node)
     }
 
     #[must_use]
     pub fn viewport(&self) -> ViewportTransform {
-        self.view.viewport
+        self.view.borrow().viewport
     }
 
     #[must_use]
     pub fn measured_node_sizes(&self) -> BTreeMap<NodeId, CanvasSize> {
-        self.view.measured_node_sizes()
+        self.view.borrow().measured_node_sizes()
     }
 
     #[must_use]
@@ -300,7 +393,7 @@ impl GraphCanvas {
 
     pub fn set_viewport(&mut self, viewport: ViewportTransform, cx: &mut Context<Self>) {
         if viewport.is_valid() {
-            self.view.viewport = viewport;
+            self.view.borrow_mut().viewport = viewport;
             cx.notify();
         }
     }
@@ -311,14 +404,19 @@ impl GraphCanvas {
         if !size.is_positive_finite() {
             return false;
         }
-        let mut fitted = false;
-        let view = &mut self.view;
         let padding = self.input.fit_view_padding_px;
-        let min_zoom = self.controller.config.min_zoom;
-        let max_zoom = self.controller.config.max_zoom;
-        self.backend.read_with(cx, &mut |src| {
-            fitted = view.fit_view(src, size, padding, min_zoom, max_zoom, only_selected);
-        });
+        let (min_zoom, max_zoom) = {
+            let c = self.controller.borrow();
+            (c.config.min_zoom, c.config.max_zoom)
+        };
+        let fitted = self.view.borrow_mut().fit_view(
+            self.source.read(cx),
+            size,
+            padding,
+            min_zoom,
+            max_zoom,
+            only_selected,
+        );
         if fitted {
             cx.notify();
         }
@@ -332,19 +430,25 @@ impl GraphCanvas {
         } else {
             ViewPoint::default()
         };
-        let target = self.view.viewport.zoom * factor;
+        let mut view = self.view.borrow_mut();
+        let target = view.viewport.zoom * factor;
         let out = self
             .controller
-            .on_wheel_zoom(&mut self.view, center, target);
+            .borrow()
+            .on_wheel_zoom(&mut view, center, target);
+        drop(view);
         if out.needs_redraw {
             cx.notify();
         }
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut changed = false;
-        self.backend.update_with(cx, &mut |src| {
-            changed = src.undo();
+        let changed = self.source.update(cx, |src, cx| {
+            let ok = src.undo();
+            if ok {
+                cx.notify();
+            }
+            ok
         });
         if changed {
             self.sync_from_source(cx);
@@ -354,9 +458,12 @@ impl GraphCanvas {
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut changed = false;
-        self.backend.update_with(cx, &mut |src| {
-            changed = src.redo();
+        let changed = self.source.update(cx, |src, cx| {
+            let ok = src.redo();
+            if ok {
+                cx.notify();
+            }
+            ok
         });
         if changed {
             self.sync_from_source(cx);
@@ -369,8 +476,9 @@ impl GraphCanvas {
         if changes.is_empty() {
             return;
         }
-        self.backend.update_with(cx, &mut |src| {
+        self.source.update(cx, |src, cx| {
             src.apply_changes(changes);
+            cx.notify();
         });
         self.sync_from_source(cx);
         cx.notify();
@@ -384,105 +492,13 @@ impl GraphCanvas {
         self.geometry.clone()
     }
 
-    pub(crate) fn read_node_data_cloned(&self, id: NodeId, cx: &App) -> Option<Value> {
-        let mut out = None;
-        self.backend.read_with(cx, &mut |src| {
-            out = src.node_data(id).cloned();
-        });
-        out
-    }
-
-    pub(crate) fn update_node_data(
-        &mut self,
-        node: NodeId,
-        coalesce_key: Option<&str>,
-        cx: &mut Context<Self>,
-        f: &mut dyn FnMut(&mut Value),
-    ) {
-        self.backend.update_with(cx, &mut |src| {
-            src.update_node_data(node, coalesce_key, f);
-        });
-        self.sync_from_source(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn add_port(&mut self, port: Port, cx: &mut Context<Self>) {
-        self.backend.update_with(cx, &mut |src| {
-            src.add_port(port.clone());
-        });
-        self.sync_from_source(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn remove_port(&mut self, port: PortId, cx: &mut Context<Self>) {
-        self.backend.update_with(cx, &mut |src| {
-            src.remove_port(port);
-        });
-        self.sync_from_source(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn is_port_key_connected(&self, node: NodeId, key: &str, cx: &App) -> bool {
-        let mut connected = false;
-        self.backend.read_with(cx, &mut |src| {
-            let mut found = None;
-            src.for_each_node_port(node, &mut |p| {
-                if p.key == key {
-                    found = Some(p.id);
-                }
-            });
-            if let Some(pid) = found {
-                connected = src.is_port_connected(pid);
-            }
-        });
-        connected
-    }
-
-    pub(crate) fn find_port(
-        &self,
-        node: NodeId,
-        key: &str,
-        cx: &App,
-    ) -> Option<(PortId, PortDirection, HandlePosition)> {
-        let mut found = None;
-        self.backend.read_with(cx, &mut |src| {
-            src.for_each_node_port(node, &mut |p| {
-                if p.key == key {
-                    found = Some((p.id, p.direction, p.resolved_side()));
-                }
-            });
-        });
-        found
-    }
-
-    pub(crate) fn node_ports_summary(
-        &self,
-        node: NodeId,
-        cx: &App,
-    ) -> Vec<(PortId, String, PortDirection)> {
-        let mut out = Vec::new();
-        self.backend.read_with(cx, &mut |src| {
-            src.for_each_node_port(node, &mut |p| {
-                out.push((p.id, p.key.to_owned(), p.direction));
-            });
-        });
-        out
-    }
-
     pub(crate) fn port_visual_state(&self, port_id: PortId, cx: &App) -> PortVisualState {
-        let mut connected = false;
-        let mut candidate_valid = None;
-        let mut hovered = false;
-        self.backend.read_with(cx, &mut |src| {
-            connected = src.is_port_connected(port_id);
-            let pres = self.controller.presentation(src, &self.view);
-            hovered = pres.hovered_port == Some(port_id);
-            if let Some(preview) = pres.connection_preview
-                && preview.target_port == Some(port_id)
-            {
-                candidate_valid = preview.valid;
-            }
-        });
+        let connected = self.source.read(cx).is_port_connected(port_id);
+        let ctrl = self.controller.borrow();
+        let hovered = ctrl.hovered_port() == Some(port_id);
+        let candidate_valid = ctrl
+            .connection_preview_target()
+            .and_then(|(pid, valid)| (pid == port_id).then_some(valid));
         PortVisualState {
             connected,
             hovered,
@@ -491,10 +507,33 @@ impl GraphCanvas {
     }
 
     // -----------------------------------------------------------------------
-    // Pointer, wheel & keyboard handlers
+    // Pointer, wheel, pinch & keyboard handlers
     // -----------------------------------------------------------------------
 
-    pub(crate) fn handle_node_mouse_down(
+    /// Selects and raises a node when clicking its body/content without stealing focus from inner
+    /// inputs and without initiating a card drag.
+    pub(crate) fn handle_node_select_only(
+        &mut self,
+        node_id: NodeId,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = self.input.selection_mode(modifiers, cx);
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let out = self.controller.borrow_mut().select_node_only(
+            src,
+            &mut self.view.borrow_mut(),
+            node_id,
+            mode,
+            &policy,
+        );
+        self.finish_interaction_output(out, window, cx);
+    }
+
+    /// Selects, raises, focuses the canvas, and arms node dragging when pressing a `drag_handle`.
+    pub(crate) fn handle_node_drag_mouse_down(
         &mut self,
         node_id: NodeId,
         window_pos: Point<Pixels>,
@@ -506,19 +545,22 @@ impl GraphCanvas {
         let pos = self.geometry.to_view_point(window_pos);
         let mode = self.input.selection_mode(modifiers, cx);
 
-        let mut out = None;
-        let view = &mut self.view;
-        let controller = &mut self.controller;
-        self.backend.read_with(cx, &mut |src| {
-            let policy = src.policy();
-            out = Some(controller.on_node_pointer_down(src, view, node_id, pos, mode, &policy));
-        });
-        if let Some(handle) = &self.pointer_capture {
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let out = self.controller.borrow_mut().on_node_pointer_down(
+            src,
+            &mut self.view.borrow_mut(),
+            node_id,
+            pos,
+            mode,
+            &policy,
+        );
+        if self.controller.borrow().is_pointer_captured()
+            && let Some(handle) = &self.pointer_capture
+        {
             let _ = window.capture_pointer(handle, MouseButton::Left);
         }
-        if let Some(out) = out {
-            self.finish_interaction_output(out, window, cx);
-        }
+        self.finish_interaction_output(out, window, cx);
     }
 
     pub(crate) fn handle_port_mouse_down(
@@ -531,27 +573,23 @@ impl GraphCanvas {
         self.focus_handle.focus(window, cx);
         let pos = self.geometry.to_view_point(window_pos);
 
-        let mut out = None;
-        let view = &mut self.view;
-        let controller = &mut self.controller;
-        self.backend.read_with(cx, &mut |src| {
-            let policy = src.policy();
-            let validator = |a: PortId, b: PortId| src.validate_connection(a, b);
-            out = Some(controller.on_port_pointer_down(
-                src,
-                view,
-                port_id,
-                pos,
-                &policy,
-                Some(&validator),
-            ));
-        });
-        if let Some(handle) = &self.pointer_capture {
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let validator = |a: PortId, b: PortId| src.validate_custom_connection(a, b);
+        let out = self.controller.borrow_mut().on_port_pointer_down(
+            src,
+            &mut self.view.borrow_mut(),
+            port_id,
+            pos,
+            &policy,
+            Some(&validator),
+        );
+        if self.controller.borrow().is_pointer_captured()
+            && let Some(handle) = &self.pointer_capture
+        {
             let _ = window.capture_pointer(handle, MouseButton::Left);
         }
-        if let Some(out) = out {
-            self.finish_interaction_output(out, window, cx);
-        }
+        self.finish_interaction_output(out, window, cx);
     }
 
     fn handle_canvas_mouse_down(
@@ -569,10 +607,39 @@ impl GraphCanvas {
             MouseButton::Middle if self.input.middle_button_pan => Some(CanvasPressAction::Pan),
             MouseButton::Right if self.input.right_button_pan => Some(CanvasPressAction::Pan),
             MouseButton::Right => {
-                if let Some(cb) = self.on_context_menu.clone()
-                    && let Some(canvas_pos) = pos.to_canvas_point(self.view.viewport)
-                {
-                    cb(canvas_pos, pos, window, cx);
+                if let Some(cb) = self.on_context_menu.clone() {
+                    let (target, canvas_pos) = {
+                        let src = self.source.read(cx);
+                        let mut view = self.view.borrow_mut();
+                        let cfg = self.controller.borrow().config;
+                        let target = if let Some(pid) = view.pick_port(
+                            src,
+                            pos,
+                            cfg.connection_acquire_radius_px * 0.75,
+                            |_| true,
+                        ) {
+                            ContextMenuTarget::Port(pid)
+                        } else if let Some(nid) = view.pick_node(src, pos) {
+                            ContextMenuTarget::Node(nid)
+                        } else if let Some(eid) = view.pick_edge(src, pos, cfg.edge_pick_radius_px)
+                        {
+                            ContextMenuTarget::Edge(eid)
+                        } else {
+                            ContextMenuTarget::Background
+                        };
+                        (target, pos.to_canvas_point(view.viewport))
+                    };
+                    if let Some(canvas_pos) = canvas_pos {
+                        cb(
+                            CanvasContextMenuEvent {
+                                target,
+                                canvas_pos,
+                                view_pos: pos,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 return;
             }
@@ -587,19 +654,22 @@ impl GraphCanvas {
         };
 
         let mode = self.input.selection_mode(modifiers, cx);
-        let mut out = None;
-        let view = &mut self.view;
-        let controller = &mut self.controller;
-        self.backend.read_with(cx, &mut |src| {
-            let policy = src.policy();
-            out = Some(controller.on_canvas_pointer_down(src, view, pos, action, mode, &policy));
-        });
-        if let Some(handle) = &self.pointer_capture {
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let out = self.controller.borrow_mut().on_canvas_pointer_down(
+            src,
+            &mut self.view.borrow_mut(),
+            pos,
+            action,
+            mode,
+            &policy,
+        );
+        if self.controller.borrow().is_pointer_captured()
+            && let Some(handle) = &self.pointer_capture
+        {
             let _ = window.capture_pointer(handle, button);
         }
-        if let Some(out) = out {
-            self.finish_interaction_output(out, window, cx);
-        }
+        self.finish_interaction_output(out, window, cx);
     }
 
     fn handle_pointer_move(
@@ -610,24 +680,18 @@ impl GraphCanvas {
     ) {
         let pos = self.geometry.to_view_point(window_pos);
         let vp_size = self.geometry.viewport_size();
-        let mut out = None;
-        let view = &mut self.view;
-        let controller = &mut self.controller;
-        self.backend.read_with(cx, &mut |src| {
-            let policy = src.policy();
-            let validator = |a: PortId, b: PortId| src.validate_connection(a, b);
-            out = Some(controller.on_pointer_move(
-                src,
-                view,
-                pos,
-                vp_size,
-                &policy,
-                Some(&validator),
-            ));
-        });
-        if let Some(out) = out {
-            self.finish_interaction_output(out, window, cx);
-        }
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let validator = |a: PortId, b: PortId| src.validate_custom_connection(a, b);
+        let out = self.controller.borrow_mut().on_pointer_move(
+            src,
+            &mut self.view.borrow_mut(),
+            pos,
+            vp_size,
+            &policy,
+            Some(&validator),
+        );
+        self.finish_interaction_output(out, window, cx);
     }
 
     fn handle_pointer_up(
@@ -642,20 +706,33 @@ impl GraphCanvas {
         self.auto_pan_active = false;
         self.last_tick = None;
 
-        if self.controller.is_idle() {
+        if self.controller.borrow().is_idle() {
             return;
         }
         let pos = self.geometry.to_view_point(window_pos);
-        let mut out = None;
-        let view = &mut self.view;
-        let controller = &mut self.controller;
-        self.backend.read_with(cx, &mut |src| {
-            let policy = src.policy();
-            let validator = |a: PortId, b: PortId| src.validate_connection(a, b);
-            out = Some(controller.on_pointer_up(src, view, pos, &policy, Some(&validator)));
-        });
-        if let Some(out) = out {
-            self.finish_interaction_output(out, window, cx);
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let validator = |a: PortId, b: PortId| src.validate_custom_connection(a, b);
+        let out = self.controller.borrow_mut().on_pointer_up(
+            src,
+            &mut self.view.borrow_mut(),
+            pos,
+            &policy,
+            Some(&validator),
+        );
+        self.finish_interaction_output(out, window, cx);
+    }
+
+    fn handle_pointer_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.pointer_capture {
+            let _ = window.release_pointer(handle);
+        }
+        self.space_held = false;
+        self.auto_pan_active = false;
+        self.last_tick = None;
+        let out = self.controller.borrow_mut().cancel();
+        if out.needs_redraw {
+            cx.notify();
         }
     }
 
@@ -664,19 +741,27 @@ impl GraphCanvas {
         delta: ScrollDelta,
         position: Point<Pixels>,
         modifiers: Modifiers,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> ScrollWheelIntent {
+        // Respect inner scroll containers (e.g. ScrollArea inside a node calls window.prevent_default()).
+        if window.default_prevented() {
+            return ScrollWheelIntent::allow_default();
+        }
         let px_delta = delta.pixel_delta(px(20.0));
         let should_zoom = match self.input.wheel {
             WheelMode::Zoom => !modifiers.shift,
             WheelMode::Pan => modifiers.secondary(cx) || modifiers.control,
         };
+        let mut view = self.view.borrow_mut();
         let out = if should_zoom {
             let anchor = self.geometry.to_view_point(position);
-            let factor = (-px_delta.y.as_f32() * self.input.wheel_zoom_sensitivity).exp();
-            let target = self.view.viewport.zoom * factor;
+            // Positive delta.y = wheel UP = zoom IN; negative delta.y = wheel DOWN = zoom OUT.
+            let factor = (px_delta.y.as_f32() * self.input.wheel_zoom_sensitivity).exp();
+            let target = view.viewport.zoom * factor;
             self.controller
-                .on_wheel_zoom(&mut self.view, anchor, target)
+                .borrow()
+                .on_wheel_zoom(&mut view, anchor, target)
         } else {
             let dx = if modifiers.shift && px_delta.x.as_f32().abs() < 0.01 {
                 px_delta.y.as_f32()
@@ -689,12 +774,34 @@ impl GraphCanvas {
                 px_delta.y.as_f32()
             };
             self.controller
-                .on_wheel_pan(&mut self.view, ViewDelta::new(dx, dy))
+                .borrow()
+                .on_wheel_pan(&mut view, ViewDelta::new(dx, dy))
         };
+        drop(view);
         if out.needs_redraw {
             cx.notify();
         }
         ScrollWheelIntent::handled().stop_propagation()
+    }
+
+    fn handle_pinch(&mut self, event: &TargetedEvent<PinchEvent>, cx: &mut Context<Self>) {
+        let win_ev = event.window_event();
+        if !win_ev.delta.is_finite() || win_ev.delta.abs() <= f32::EPSILON {
+            return;
+        }
+        let anchor = self.geometry.to_view_point(win_ev.position);
+        let factor = (1.0 + win_ev.delta).clamp(0.25, 4.0);
+        let mut view = self.view.borrow_mut();
+        let target = view.viewport.zoom * factor;
+        let out = self
+            .controller
+            .borrow()
+            .on_wheel_zoom(&mut view, anchor, target);
+        drop(view);
+        if out.needs_redraw {
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     fn handle_key_down(
@@ -757,17 +864,14 @@ impl GraphCanvas {
             return;
         };
 
-        let mut out = None;
-        let view = &mut self.view;
-        let controller = &mut self.controller;
-        self.backend.read_with(cx, &mut |src| {
-            let policy = src.policy();
-            out = Some(controller.on_key(src, view, action, &policy));
-        });
-        if let Some(out) = out {
-            cx.stop_propagation();
-            self.finish_interaction_output(out, window, cx);
-        }
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let out =
+            self.controller
+                .borrow_mut()
+                .on_key(src, &mut self.view.borrow_mut(), action, &policy);
+        cx.stop_propagation();
+        self.finish_interaction_output(out, window, cx);
     }
 
     fn handle_key_up(&mut self, event: &KeyUpEvent) {
@@ -783,8 +887,9 @@ impl GraphCanvas {
         cx: &mut Context<Self>,
     ) {
         if !out.changes.is_empty() {
-            self.backend.update_with(cx, &mut |src| {
+            self.source.update(cx, |src, cx| {
                 src.apply_changes(&out.changes);
+                cx.notify();
             });
             self.sync_from_source(cx);
         }
@@ -807,7 +912,7 @@ impl GraphCanvas {
     }
 
     fn advance_auto_pan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.auto_pan_active || self.controller.is_idle() {
+        if !self.auto_pan_active || !self.controller.borrow().is_pointer_captured() {
             self.auto_pan_active = false;
             self.last_tick = None;
             return;
@@ -819,35 +924,40 @@ impl GraphCanvas {
             .clamp(0.001, 0.05);
         self.last_tick = Some(now);
         let vp_size = self.geometry.viewport_size();
-        let mut out = None;
-        let view = &mut self.view;
-        let controller = &mut self.controller;
-        self.backend.read_with(cx, &mut |src| {
-            let policy = src.policy();
-            let validator = |a: PortId, b: PortId| src.validate_connection(a, b);
-            out = Some(controller.on_tick(src, view, dt, vp_size, &policy, Some(&validator)));
-        });
-        if let Some(out) = out {
-            if out.needs_tick {
-                cx.on_next_frame(window, Self::advance_auto_pan);
-            } else {
-                self.auto_pan_active = false;
-                self.last_tick = None;
-            }
-            if out.needs_redraw {
-                cx.notify();
-            }
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let validator = |a: PortId, b: PortId| src.validate_custom_connection(a, b);
+        let out = self.controller.borrow_mut().on_tick(
+            src,
+            &mut self.view.borrow_mut(),
+            dt,
+            vp_size,
+            &policy,
+            Some(&validator),
+        );
+        if out.needs_tick {
+            cx.on_next_frame(window, Self::advance_auto_pan);
+        } else {
+            self.auto_pan_active = false;
+            self.last_tick = None;
+        }
+        if out.needs_redraw {
+            cx.notify();
         }
     }
 
     fn sync_from_source(&mut self, cx: &App) {
-        let view = &mut self.view;
+        let src = self.source.read(cx);
+        let rev = src.revision();
+        if rev.is_some() && self.last_synced_revision == rev {
+            return;
+        }
+        self.last_synced_revision = rev;
+        self.view.borrow_mut().sync_graph(src);
+
         let mut live_nodes: HashMap<NodeId, String> = HashMap::new();
-        self.backend.read_with(cx, &mut |src| {
-            view.sync_graph(src);
-            src.for_each_node(&mut |node| {
-                live_nodes.insert(node.id, node.kind.to_owned());
-            });
+        src.for_each_node(&mut |node| {
+            live_nodes.insert(node.id, node.kind.into_owned());
         });
         self.mounted_nodes
             .retain(|id, (kind, _)| live_nodes.get(id).is_some_and(|k| k == kind));
@@ -866,7 +976,12 @@ impl GraphCanvas {
             return Some(view.clone());
         }
         let def = self.registry.get(kind)?;
-        let node_ctx = NodeContext::new(node_id, kind.to_owned(), cx.weak_entity());
+        let node_ctx = NodeContext::new(
+            node_id,
+            kind.to_owned(),
+            self.source.clone(),
+            cx.weak_entity(),
+        );
         let view = def.create_view(node_ctx, window, cx);
         self.mounted_nodes
             .insert(node_id, (kind.to_owned(), view.clone()));
@@ -874,69 +989,131 @@ impl GraphCanvas {
     }
 }
 
-impl Render for GraphCanvas {
+impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pointer_capture.is_none() {
             self.pointer_capture = Some(window.new_pointer_capture_handle());
         }
+        if self.blur_subscription.is_none() {
+            let focus = self.focus_handle.clone();
+            self.blur_subscription = Some(cx.on_blur(&focus, window, |this, _, _| {
+                this.space_held = false;
+            }));
+        }
+
+        // Resolve theme dynamically (supports Fixed, SystemAppearance, and UI ThemeResolver).
+        let theme = self.theme_provider.resolve(window, cx);
+        self.resolved_theme = theme;
+
         self.sync_from_source(cx);
 
-        let viewport = self.view.viewport;
+        let viewport = self.view.borrow().viewport;
         self.geometry.begin_frame(viewport);
 
-        // Snapshot render facts synchronously from backend
-        let mut visible_node_specs = Vec::new();
-        let mut presentation = Default::default();
         let vp_size = self.geometry.viewport_size();
         let has_bounds = vp_size.is_positive_finite();
 
-        self.backend.read_with(cx, &mut |src| {
-            presentation = self.controller.presentation(src, &self.view);
+        // Snapshot visible node specs & edge labels synchronously from source.
+        let mut visible_node_specs = Vec::new();
+        let mut edge_labels: Vec<(String, jellyflow::ViewPoint, bool)> = Vec::new();
+        let drag_presentation = {
+            let src = self.source.read(cx);
+            let mut view = self.view.borrow_mut();
+            let pres = self.controller.borrow().presentation(src, &view);
             let visible_ids: Vec<NodeId> = if has_bounds {
-                self.view
-                    .visible_nodes(src, ViewRect::new(ViewPoint::default(), vp_size), 128.0)
+                view.visible_nodes(src, ViewRect::new(ViewPoint::default(), vp_size), 128.0)
             } else {
-                self.view.draw_order.clone()
+                view.draw_order.clone()
             };
             for id in visible_ids {
                 if let Some(node) = src.node(id)
                     && !node.hidden
                 {
+                    let known_size = node
+                        .size
+                        .or_else(|| view.node_size(id))
+                        .unwrap_or(view.default_node_size);
                     visible_node_specs.push((
                         id,
-                        node.kind.to_owned(),
+                        node.kind.into_owned(),
                         node.pos,
                         node.origin,
                         node.size,
+                        known_size,
                     ));
                 }
             }
-        });
+
+            // Collect labeled visible edges (Edge::label pills).
+            if has_bounds {
+                let dragging_opt =
+                    (!pres.dragging_nodes.is_empty()).then_some(&pres.dragging_nodes);
+                let edge_ids = view.visible_edge_ids(
+                    src,
+                    ViewRect::new(ViewPoint::default(), vp_size),
+                    dragging_opt,
+                );
+                for eid in edge_ids {
+                    let Some(facts) = src.edge(eid) else {
+                        continue;
+                    };
+                    let Some(label) = facts.label.as_deref().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let route_pt = if !pres.dragging_nodes.is_empty() {
+                        view.resolve_edge_with_offset(src, &facts, |nid| {
+                            if pres.dragging_nodes.contains(&nid) {
+                                pres.drag_delta
+                            } else {
+                                CanvasPoint::default()
+                            }
+                        })
+                        .map(|r| r.path.label.point)
+                    } else {
+                        view.edge_route(eid).map(|r| r.path.label.point)
+                    };
+                    if let Some(pt) = route_pt
+                        && let Some(screen) = viewport.screen_point_for_canvas(pt)
+                    {
+                        let selected = view.selection.edges.contains(&eid);
+                        edge_labels.push((label.to_owned(), screen, selected));
+                    }
+                }
+            }
+            pres
+        };
 
         let overview_mode = self
             .overview_zoom_threshold
             .is_some_and(|threshold| viewport.zoom < threshold);
 
-        // Build mounted node elements
+        // NodeFrameElement callback: select & raise WITHOUT stealing focus or starting drag.
         let select_weak = cx.weak_entity();
-        let on_node_select: NodeSelectHandler = Rc::new(move |node_id, pos, mods, window, cx| {
+        let on_node_select: NodeSelectHandler = Rc::new(move |node_id, _pos, mods, window, cx| {
             if let Some(canvas) = select_weak.upgrade() {
                 canvas.update(cx, |this, cx| {
-                    this.handle_node_mouse_down(node_id, pos, mods, window, cx);
+                    this.handle_node_select_only(node_id, mods, window, cx);
                 });
             }
         });
 
         let mut node_elements: Vec<AnyElement> = Vec::with_capacity(visible_node_specs.len());
-        for (node_id, kind, pos, origin, explicit_size) in visible_node_specs {
-            let drag_offset = if presentation.dragging_nodes.contains(&node_id) {
-                presentation.drag_delta
+        for (node_id, kind, pos, origin, explicit_size, known_size) in visible_node_specs {
+            let drag_offset = if drag_presentation.dragging_nodes.contains(&node_id) {
+                drag_presentation.drag_delta
             } else {
                 CanvasPoint::default()
             };
             let display_pos = pos.offset(drag_offset);
+            let orig = normalized_origin(origin);
+            // Offset visual top-left by `-size * origin` so `Node::origin != (0, 0)` aligns
+            // identically with CanvasView rects, ports, wires, and guides.
+            let top_left = CanvasPoint::new(
+                display_pos.x - known_size.width * orig.0,
+                display_pos.y - known_size.height * orig.1,
+            );
             let screen = viewport
-                .screen_point_for_canvas(display_pos)
+                .screen_point_for_canvas(top_left)
                 .unwrap_or_default();
 
             let inner: AnyElement = if overview_mode {
@@ -944,26 +1121,40 @@ impl Render for GraphCanvas {
                     .registry
                     .get(&kind)
                     .map_or(kind.as_str(), |d| d.title.as_str());
-                let selected = self.view.selection.nodes.contains(&node_id);
-                let sz = explicit_size
-                    .or_else(|| self.view.measured_node_sizes().get(&node_id).copied())
-                    .unwrap_or(self.view.default_node_size);
+                let selected = self.is_node_selected(node_id);
+                let drag_weak = cx.weak_entity();
                 div()
-                    .w(px(sz.width))
-                    .h(px(sz.height))
-                    .rounded(px(self.theme.node_radius))
-                    .bg(self.theme.node_header_bg)
+                    .w(px(known_size.width))
+                    .h(px(known_size.height))
+                    .rounded(px(theme.node_radius))
+                    .bg(theme.node_header_bg)
                     .border_2()
                     .border_color(if selected {
-                        self.theme.node_selected_border
+                        theme.node_selected_border
                     } else {
-                        self.theme.node_border
+                        theme.node_border
                     })
                     .flex()
                     .items_center()
                     .justify_center()
+                    .cursor_grab()
                     .text_sm()
-                    .text_color(self.theme.node_title)
+                    .text_color(theme.node_title)
+                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                        let win_ev = ev.window_event();
+                        if let Some(canvas) = drag_weak.upgrade() {
+                            cx.stop_propagation();
+                            canvas.update(cx, |c, cx| {
+                                c.handle_node_drag_mouse_down(
+                                    node_id,
+                                    win_ev.position,
+                                    win_ev.modifiers,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    })
                     .child(title.to_owned())
                     .into_any_element()
             } else if let Some(view) = self.ensure_mounted_node(node_id, &kind, window, cx) {
@@ -971,12 +1162,12 @@ impl Render for GraphCanvas {
             } else {
                 div()
                     .p(px(10.0))
-                    .rounded(px(self.theme.node_radius))
-                    .bg(self.theme.node_bg)
+                    .rounded(px(theme.node_radius))
+                    .bg(theme.node_bg)
                     .border_1()
-                    .border_color(self.theme.edge_preview_invalid)
+                    .border_color(theme.edge_preview_invalid)
                     .text_xs()
-                    .text_color(self.theme.node_title)
+                    .text_color(theme.node_title)
                     .child(format!("Unregistered node: {kind}"))
                     .into_any_element()
             };
@@ -985,6 +1176,7 @@ impl Render for GraphCanvas {
                 node_id,
                 pos,
                 origin,
+                overview_mode,
                 self.geometry.clone(),
                 Rc::clone(&on_node_select),
                 inner,
@@ -1024,154 +1216,186 @@ impl Render for GraphCanvas {
             node_elements.push(positioned);
         }
 
-        // Underlying canvas element: prepaints BEFORE nodes (recording scene_bounds), then paints
-        // AFTER ALL nodes have finished prepainting (flushing fresh bounds -> zero-lag edges!).
-        let edge_canvas_entity = cx.weak_entity();
+        // Edge label pills rendered above resting edges and nodes.
+        let label_elements: Vec<AnyElement> = edge_labels
+            .into_iter()
+            .map(|(text, screen, selected)| {
+                div()
+                    .absolute()
+                    .left(px(screen.x))
+                    .top(px(screen.y - 10.0))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(999.0))
+                    .bg(theme.edge_label_bg)
+                    .border_1()
+                    .border_color(if selected {
+                        theme.edge_selected
+                    } else {
+                        theme.edge_label_border
+                    })
+                    .text_xs()
+                    .text_color(theme.edge_label_text)
+                    .child(text)
+                    .into_any_element()
+            })
+            .collect();
+
+        // 1. Underlay canvas: records ElementGeometry in prepaint; paints cached grid + resting
+        // edges in paint (ZERO entity.update in paint!). Selected/hovered edges are elevated into
+        // `frame_scene.elevated_edges` so `overlay` draws them cleanly above nodes (`EdgeAboveNodes`).
+        let underlay_source = self.source.clone();
+        let underlay_view = Rc::clone(&self.view);
+        let underlay_scene = Rc::clone(&self.frame_scene);
         let bridge_pre = self.geometry.clone();
-        let bridge_paint = self.geometry.clone();
-        let theme = self.theme;
         let edge_cache = Rc::clone(&self.edge_cache);
+        let grid_cache = Rc::clone(&self.grid_cache);
         let edge_style_resolver = self.edge_style.clone();
 
         let underlay = canvas(
-            move |bounds, _window, _cx| {
-                bridge_pre.set_scene_bounds(bounds);
+            move |bounds, window, _cx| {
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                bridge_pre.set_scene_geometry(bounds, hitbox.geometry());
                 bounds
             },
             move |bounds, _, window, cx| {
-                // 1. Background grid
+                let vp_transform = underlay_view.borrow().viewport;
+
+                // 1a. Cached background grid
                 if let Some(grid) = theme.grid_size {
                     let vp =
                         CanvasSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
-                    if let Some(canvas_entity) = edge_canvas_entity.upgrade() {
-                        let vp_transform = canvas_entity.read(cx).view.viewport;
-                        let (minor, major) =
-                            build_grid_paths(vp, grid, vp_transform, bounds.origin);
-                        if let Some(path) = minor {
-                            window.paint_path(path, theme.grid_minor);
-                        }
-                        if let Some(path) = major {
-                            window.paint_path(path, theme.grid_major);
-                        }
+                    let (minor, major) =
+                        grid_cache
+                            .borrow_mut()
+                            .get_or_build(vp, grid, vp_transform, bounds.origin);
+                    if let Some(path) = minor {
+                        window.paint_path(path, theme.grid_minor);
+                    }
+                    if let Some(path) = major {
+                        window.paint_path(path, theme.grid_major);
                     }
                 }
 
-                // 2. Flush this frame's prepainted node/port geometry and paint all visible edges!
-                let Some(canvas_entity) = edge_canvas_entity.upgrade() else {
-                    return;
-                };
+                // 1b. Paint resting edges and collect selected/hovered edges for EdgeAboveNodes
+                let src = underlay_source.read(cx);
+                let mut view = underlay_view.borrow_mut();
+                let mut scene = underlay_scene.borrow_mut();
+                scene.elevated_edges.clear();
+                let pres = scene.presentation.clone();
 
-                // Flush measurements and gather routes in one synchronous borrow
-                let mut edges_to_paint = Vec::new();
-                let mut should_fit = false;
-                let mut vp_transform = ViewportTransform::default();
+                let view_rect = ViewRect::new(
+                    ViewPoint::default(),
+                    jellyflow::ViewSize::new(
+                        bounds.size.width.as_f32(),
+                        bounds.size.height.as_f32(),
+                    ),
+                );
+                let dragging_active = !pres.dragging_nodes.is_empty();
+                let dragging_opt = dragging_active.then_some(&pres.dragging_nodes);
+                let hidden_reconnecting = pres
+                    .connection_preview
+                    .as_ref()
+                    .and_then(|p| p.reconnecting_edge);
 
-                canvas_entity.update(cx, |this, cx| {
-                    vp_transform = this.view.viewport;
-                    let view = &mut this.view;
-                    let controller = &this.controller;
-                    let bridge = &bridge_paint;
-                    let resolver = &edge_style_resolver;
-                    let mut cache = edge_cache.borrow_mut();
+                let edge_ids = view.visible_edge_ids(src, view_rect, dragging_opt);
+                let mut cache = edge_cache.borrow_mut();
+                let mut resting_to_paint = Vec::with_capacity(edge_ids.len());
 
-                    this.backend.read_with(cx, &mut |src| {
-                        let flushed = bridge.flush_into_view(src, view);
-                        if this.fit_on_first_frame && flushed {
-                            should_fit = true;
-                        }
-                        let pres = controller.presentation(src, view);
-                        let view_rect = ViewRect::new(
-                            ViewPoint::default(),
-                            jellyflow::ViewSize::new(
-                                bounds.size.width.as_f32(),
-                                bounds.size.height.as_f32(),
-                            ),
-                        );
-
-                        let dragging_active = !pres.dragging_nodes.is_empty();
-                        let hidden_reconnecting = pres
-                            .connection_preview
-                            .as_ref()
-                            .and_then(|p| p.reconnecting_edge);
-
-                        let routes = view.visible_edges(src, view_rect);
-                        for mut route in routes {
-                            if Some(route.edge) == hidden_reconnecting {
-                                continue;
-                            }
-                            if dragging_active
-                                && let Some(edge_facts) = src.edge(route.edge)
-                                && let Some(updated) =
-                                    view.resolve_edge_with_offset(src, edge_facts, |nid| {
-                                        if pres.dragging_nodes.contains(&nid) {
-                                            pres.drag_delta
-                                        } else {
-                                            CanvasPoint::default()
-                                        }
-                                    })
-                            {
-                                route = updated;
-                            }
-
-                            let selected = view.selection.edges.contains(&route.edge);
-                            let hovered = pres.hovered_edge == Some(route.edge);
-                            let style = if let Some(resolve) = resolver {
-                                resolve(route.edge, src, selected, hovered)
+                for edge_id in edge_ids {
+                    if Some(edge_id) == hidden_reconnecting {
+                        continue;
+                    }
+                    let Some(edge_facts) = src.edge(edge_id) else {
+                        continue;
+                    };
+                    let dynamic_route = if dragging_active {
+                        view.resolve_edge_with_offset(src, &edge_facts, |nid| {
+                            if pres.dragging_nodes.contains(&nid) {
+                                pres.drag_delta
                             } else {
-                                let color = if selected {
-                                    theme.edge_selected
-                                } else if hovered {
-                                    theme.edge_hover
-                                } else {
-                                    theme.edge_default
-                                };
-                                let width = if selected || hovered {
-                                    theme.edge_width + 0.75
-                                } else {
-                                    theme.edge_width
-                                };
-                                EdgeVisualStyle::solid(color, width)
-                                    .with_target_marker(EdgeMarker::Arrow)
-                            };
+                                CanvasPoint::default()
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let Some(route) = dynamic_route.as_ref().or_else(|| view.edge_route(edge_id))
+                    else {
+                        continue;
+                    };
 
-                            let stroke = if dragging_active {
-                                build_edge_stroke(&route.path, style, vp_transform, bounds.origin)
-                            } else {
-                                cache.get_or_build(
-                                    route.edge,
+                    let selected = view.selection.edges.contains(&edge_id);
+                    let hovered = pres.hovered_edge == Some(edge_id);
+                    let elevate = selected || hovered;
+
+                    let style = if let Some(resolve) = &edge_style_resolver {
+                        resolve(edge_id, src, selected, hovered)
+                    } else {
+                        let color = if selected {
+                            theme.edge_selected
+                        } else if hovered {
+                            theme.edge_hover
+                        } else {
+                            theme.edge_default
+                        };
+                        let width = if elevate {
+                            theme.edge_width + 0.75
+                        } else {
+                            theme.edge_width
+                        };
+                        EdgeVisualStyle::solid(color, width).with_target_marker(EdgeMarker::Arrow)
+                    };
+
+                    // For resting edges painted behind opaque node cards, back the arrowhead off
+                    // to the outer node border when the port sits inside card padding so arrows
+                    // are never occluded by the card background.
+                    let backoff_px = if elevate {
+                        0.0
+                    } else {
+                        target_border_backoff_px(src, &view, edge_facts.to, vp_transform.zoom)
+                    };
+
+                    let built = if dragging_active {
+                        build_edge_stroke(&route.path, style, vp_transform, bounds.origin).map(
+                            |stroke| {
+                                let marker = build_target_marker(
                                     &route.path,
-                                    style,
+                                    style.target_marker,
+                                    scaled_marker_size(style.width, vp_transform.zoom),
+                                    backoff_px,
                                     vp_transform,
                                     bounds.origin,
-                                )
-                            };
-                            let marker = build_target_marker(
-                                &route.path,
-                                style.target_marker,
-                                style.width * 3.8,
-                                vp_transform,
-                                bounds.origin,
-                            );
-                            if let Some(stroke_path) = stroke {
-                                edges_to_paint.push((stroke_path, marker, style.color));
-                            }
+                                );
+                                (stroke, marker)
+                            },
+                        )
+                    } else {
+                        cache.get_or_build(
+                            edge_id,
+                            &route.path,
+                            style,
+                            backoff_px,
+                            vp_transform,
+                            bounds.origin,
+                        )
+                    };
+
+                    if let Some((stroke_path, marker_path)) = built {
+                        if elevate {
+                            scene
+                                .elevated_edges
+                                .push((stroke_path, marker_path, style.color));
+                        } else {
+                            resting_to_paint.push((stroke_path, marker_path, style.color));
                         }
-                    });
-
-                    if should_fit {
-                        this.fit_on_first_frame = false;
-                        let fit_entity = cx.weak_entity();
-                        window.on_next_frame(move |_, cx| {
-                            if let Some(e) = fit_entity.upgrade() {
-                                e.update(cx, |this, cx| {
-                                    this.fit_view(false, cx);
-                                });
-                            }
-                        });
                     }
-                });
+                }
+                drop(cache);
+                drop(scene);
+                drop(view);
 
-                for (stroke_path, marker_path, color) in edges_to_paint {
+                for (stroke_path, marker_path, color) in resting_to_paint {
                     window.paint_path(stroke_path, color);
                     if let Some(marker) = marker_path {
                         window.paint_path(marker, color);
@@ -1183,47 +1407,95 @@ impl Render for GraphCanvas {
         .absolute()
         .inset_0();
 
-        // Overlay canvas: paints ABOVE nodes (alignment guides, marquee rect, active preview wire)
-        // AND registers global window mouse-move / mouse-up listeners for smooth dragging outside bounds.
+        // 2. Post-nodes prepaint barrier: flushes all measured node/port rects into CanvasView and
+        // computes fresh post-flush presentation BEFORE paint begins.
+        let flush_barrier = GeometryFlushElement {
+            source: self.source.clone(),
+            view: Rc::clone(&self.view),
+            controller: Rc::clone(&self.controller),
+            bridge: self.geometry.clone(),
+            frame_scene: Rc::clone(&self.frame_scene),
+            fit_on_first_frame: Rc::clone(&self.fit_on_first_frame),
+            canvas_weak: cx.weak_entity(),
+        };
+
+        // 3. Overlay canvas: paints EdgeAboveNodes (selected/hovered edges), post-flush alignment
+        // guides, marquee rect, and connection preview wire, AND registers Capture-phase active
+        // drag + hitbox-gated Bubble hover + PointerCancel listeners.
         let overlay_entity = cx.weak_entity();
-        let overlay_presentation = presentation.clone();
-        let overlay_theme = self.theme;
-        let overlay_vp = viewport;
+        let overlay_controller = Rc::clone(&self.controller);
+        let overlay_scene = Rc::clone(&self.frame_scene);
+        let overlay_view = Rc::clone(&self.view);
 
         let overlay = canvas(
-            |bounds, _, _| bounds,
-            move |bounds, _, window, _cx| {
-                // Register global window mouse listeners for move/up so dragging never stalls outside canvas
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _cx| {
+                // Capture-phase active drag/connect + hitbox-gated Bubble hover (never bleeds
+                // hover events through open Select/menu popups!).
                 let move_entity = overlay_entity.clone();
+                let move_ctrl = Rc::clone(&overlay_controller);
+                let move_hitbox = hitbox.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                    if phase.bubble()
-                        && let Some(entity) = move_entity.upgrade()
-                    {
+                    let is_active = !move_ctrl.borrow().is_idle();
+                    let should_handle = if is_active {
+                        phase == DispatchPhase::Capture
+                    } else {
+                        phase == DispatchPhase::Bubble && move_hitbox.is_mouse_event_target(window)
+                    };
+                    if should_handle && let Some(entity) = move_entity.upgrade() {
+                        if is_active && move_ctrl.borrow().is_pointer_captured() {
+                            cx.stop_propagation();
+                        }
                         entity.update(cx, |this, cx| {
-                            if !this.controller.is_idle() || bounds.contains(&ev.position) {
-                                this.handle_pointer_move(ev.position, window, cx);
-                            }
+                            this.handle_pointer_move(ev.position, window, cx);
                         });
                     }
                 });
+
                 let up_entity = overlay_entity.clone();
+                let up_ctrl = Rc::clone(&overlay_controller);
                 window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                    if phase.bubble()
+                    let captured = up_ctrl.borrow().is_pointer_captured();
+                    if captured
+                        && phase == DispatchPhase::Capture
                         && let Some(entity) = up_entity.upgrade()
                     {
+                        cx.stop_propagation();
                         entity.update(cx, |this, cx| {
                             this.handle_pointer_up(ev.position, window, cx);
                         });
                     }
                 });
 
-                // Alignment guides
-                for guide in &overlay_presentation.alignment_guides {
+                let cancel_entity = overlay_entity.clone();
+                window.on_pointer_cancel(move |_ev: &PointerCancelEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && let Some(entity) = cancel_entity.upgrade()
+                    {
+                        entity.update(cx, |this, cx| {
+                            this.handle_pointer_cancel(window, cx);
+                        });
+                    }
+                });
+
+                let vp = overlay_view.borrow().viewport;
+                let scene = overlay_scene.borrow();
+
+                // EdgeAboveNodes: selected & hovered edges cleanly above nodes
+                for (stroke_path, marker_path, color) in &scene.elevated_edges {
+                    window.paint_path(stroke_path.clone(), *color);
+                    if let Some(marker) = marker_path {
+                        window.paint_path(marker.clone(), *color);
+                    }
+                }
+
+                // Post-flush alignment guides (zero 1-frame lag)
+                for guide in &scene.presentation.alignment_guides {
                     match guide.axis {
                         AlignmentAxis::Vertical => {
                             if let Some(pt) = project_point(
                                 CanvasPoint::new(guide.coordinate, 0.0),
-                                overlay_vp,
+                                vp,
                                 bounds.origin,
                             ) {
                                 window.paint_quad(fill(
@@ -1231,14 +1503,14 @@ impl Render for GraphCanvas {
                                         point(pt.x, bounds.origin.y),
                                         size(px(1.0), bounds.size.height),
                                     ),
-                                    overlay_theme.guide_line,
+                                    theme.guide_line,
                                 ));
                             }
                         }
                         AlignmentAxis::Horizontal => {
                             if let Some(pt) = project_point(
                                 CanvasPoint::new(0.0, guide.coordinate),
-                                overlay_vp,
+                                vp,
                                 bounds.origin,
                             ) {
                                 window.paint_quad(fill(
@@ -1246,7 +1518,7 @@ impl Render for GraphCanvas {
                                         point(bounds.origin.x, pt.y),
                                         size(bounds.size.width, px(1.0)),
                                     ),
-                                    overlay_theme.guide_line,
+                                    theme.guide_line,
                                 ));
                             }
                         }
@@ -1254,41 +1526,34 @@ impl Render for GraphCanvas {
                 }
 
                 // Marquee selection box
-                if let Some(rect) = overlay_presentation.marquee_rect
+                if let Some(rect) = scene.presentation.marquee_rect
                     && let Some(max) = rect.checked_max()
                     && let (Some(tl), Some(br)) = (
-                        project_point(rect.origin, overlay_vp, bounds.origin),
-                        project_point(max, overlay_vp, bounds.origin),
+                        project_point(rect.origin, vp, bounds.origin),
+                        project_point(max, vp, bounds.origin),
                     )
                 {
                     let marquee_bounds = Bounds::from_corners(tl, br);
-                    window.paint_quad(fill(marquee_bounds, overlay_theme.marquee_fill));
+                    window.paint_quad(fill(marquee_bounds, theme.marquee_fill));
                     window.paint_quad(outline(
                         marquee_bounds,
-                        overlay_theme.marquee_border,
+                        theme.marquee_border,
                         open_gpui::BorderStyle::Solid,
                     ));
                 }
 
-                // Active connection preview wire
-                if let Some(preview) = &overlay_presentation.connection_preview
+                // Active connection preview wire (post-flush anchors, zero 1-frame lag)
+                if let Some(preview) = &scene.presentation.connection_preview
                     && let Some(path) = &preview.path
                 {
                     let (color, pattern) = match preview.valid {
-                        Some(true) => (overlay_theme.edge_preview_valid, EdgeStrokePattern::Solid),
-                        Some(false) => (
-                            overlay_theme.edge_preview_invalid,
-                            EdgeStrokePattern::Dashed,
-                        ),
-                        None => (
-                            overlay_theme.edge_preview_neutral,
-                            EdgeStrokePattern::Dashed,
-                        ),
+                        Some(true) => (theme.edge_preview_valid, EdgeStrokePattern::Solid),
+                        Some(false) => (theme.edge_preview_invalid, EdgeStrokePattern::Dashed),
+                        None => (theme.edge_preview_neutral, EdgeStrokePattern::Dashed),
                     };
-                    let style = EdgeVisualStyle::solid(color, overlay_theme.edge_width + 0.5)
-                        .with_pattern(pattern);
-                    if let Some(stroke) = build_edge_stroke(path, style, overlay_vp, bounds.origin)
-                    {
+                    let style =
+                        EdgeVisualStyle::solid(color, theme.edge_width + 0.5).with_pattern(pattern);
+                    if let Some(stroke) = build_edge_stroke(path, style, vp, bounds.origin) {
                         window.paint_path(stroke, color);
                     }
                 }
@@ -1303,10 +1568,10 @@ impl Render for GraphCanvas {
             .id("jellyflow-canvas")
             .relative()
             .size_full()
-            .bg(self.theme.background)
+            .bg(theme.background)
             .track_focus(&self.focus_handle)
             .on_any_mouse_down(cx.listener(
-                |this, ev: &open_gpui::TargetedEvent<open_gpui::MouseDownEvent>, window, cx| {
+                |this, ev: &TargetedEvent<open_gpui::MouseDownEvent>, window, cx| {
                     let win_ev = ev.window_event();
                     this.handle_canvas_mouse_down(
                         win_ev.button,
@@ -1317,20 +1582,33 @@ impl Render for GraphCanvas {
                     );
                 },
             ))
-            .on_scroll(move |ev, _window, cx| {
+            .on_scroll(move |ev, window, cx| {
                 let win_ev = ev.window_event();
                 if let Some(canvas) = scroll_weak.upgrade() {
                     canvas.update(cx, |this, cx| {
-                        this.handle_scroll(win_ev.delta, win_ev.position, win_ev.modifiers, cx)
+                        this.handle_scroll(
+                            win_ev.delta,
+                            win_ev.position,
+                            win_ev.modifiers,
+                            window,
+                            cx,
+                        )
                     })
                 } else {
                     ScrollWheelIntent::allow_default()
                 }
             })
+            .on_pinch(
+                cx.listener(|this, ev: &TargetedEvent<PinchEvent>, _window, cx| {
+                    this.handle_pinch(ev, cx);
+                }),
+            )
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(|this, ev, _, _| this.handle_key_up(ev)))
             .child(underlay)
             .children(node_elements)
+            .children(label_elements)
+            .child(flush_barrier)
             .child(overlay);
 
         if let Some(handle) = &self.pointer_capture {
@@ -1338,5 +1616,35 @@ impl Render for GraphCanvas {
         }
 
         root.clip_to_border_box()
+    }
+}
+
+/// Computes how many screen pixels an incoming target marker should back off along the edge
+/// tangent so it clears the opaque border of a node card when the port handle sits inset inside
+/// card padding. Returns `0.0` for border-docked or overhanging ports.
+fn target_border_backoff_px<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    target_port: PortId,
+    zoom: f32,
+) -> f32 {
+    let Some(geom) = view.port_geometry(target_port) else {
+        return 0.0;
+    };
+    let Some(node_rect) = view.node_rect(source, geom.node) else {
+        return 0.0;
+    };
+    let r = geom.rect_in_node;
+    let inset_canvas = match geom.anchor.position {
+        HandlePosition::Left => r.origin.x.max(0.0),
+        HandlePosition::Right => (node_rect.size.width - (r.origin.x + r.size.width)).max(0.0),
+        HandlePosition::Top => r.origin.y.max(0.0),
+        HandlePosition::Bottom => (node_rect.size.height - (r.origin.y + r.size.height)).max(0.0),
+    };
+    // Add 1.5px so the arrowhead tip touches the crisp outer border cleanly.
+    if inset_canvas > 0.5 {
+        inset_canvas * zoom + 1.5
+    } else {
+        0.0
     }
 }

@@ -11,8 +11,15 @@ description = "Headless Rust node-graph engine: portable graph model, store, geo
 keywords = ["graph", "node-graph", "flow", "headless"]
 categories = ["data-structures", "gui"]
 
+[features]
+default = []
+json = ["dep:serde_json"]
+
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

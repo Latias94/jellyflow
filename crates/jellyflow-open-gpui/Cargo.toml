@@ -11,11 +11,14 @@ description = "Idiomatic native Open GPUI node-graph canvas adapter for Jellyflo
 keywords = ["gpui", "graph", "node-graph", "canvas"]
 categories = ["gui", "visualization"]
 
+[features]
+default = []
+ui-components = ["dep:open_gpui_ui_components"]
+
 [dependencies]
 jellyflow.workspace = true
 open_gpui.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+open_gpui_ui_components = { workspace = true, optional = true }
 
 [dev-dependencies]
 open_gpui = { workspace = true, features = ["test-support"] }

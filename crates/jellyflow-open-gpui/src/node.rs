@@ -2,24 +2,21 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use jellyflow::{
-    CanvasPoint, CanvasSize, Graph, HandlePosition, Node, NodeId, Port, PortCapacity,
-    PortDirection, PortId,
+    CanvasPoint, CanvasSize, GraphStore, GraphTransaction, HandlePosition, NodeId, Port,
+    PortCapacity, PortDirection, PortId, StoreError,
 };
 use open_gpui::{
-    AnyElement, AnyView, App, Bounds, Element, ElementId, GlobalElementId, Hsla,
+    AnyElement, AnyView, App, Bounds, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Point, Render, Styled, WeakEntity, Window, div, px,
 };
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 
-use crate::canvas::GraphCanvas;
+use crate::canvas::{CanvasDataSource, GraphCanvas};
 use crate::layout_cache::SceneGeometryBridge;
 use crate::port::{PortHandle, PortShape, labeled_port_row, port_marker};
 use crate::theme::GraphTheme;
 
-/// Declarative definition of one port on a [`NodeDef`].
+/// Declarative UI/port specification on a [`NodeDef`].
 #[derive(Debug, Clone)]
 pub struct PortDef {
     pub key: String,
@@ -29,7 +26,6 @@ pub struct PortDef {
     pub side: HandlePosition,
     pub shape: PortShape,
     pub color: Option<Hsla>,
-    pub data: Value,
 }
 
 impl PortDef {
@@ -43,7 +39,6 @@ impl PortDef {
             side: HandlePosition::Left,
             shape: PortShape::Circle,
             color: None,
-            data: Value::Null,
         }
     }
 
@@ -57,7 +52,6 @@ impl PortDef {
             side: HandlePosition::Right,
             shape: PortShape::Circle,
             color: None,
-            data: Value::Null,
         }
     }
 
@@ -85,39 +79,56 @@ impl PortDef {
         self
     }
 
+    /// Instantiates a real [`Port`] with `P::default()` metadata.
     #[must_use]
-    pub fn with_data(mut self, data: Value) -> Self {
-        self.data = data;
-        self
+    pub fn to_port<P: Default>(&self, node: NodeId) -> Port<P> {
+        self.to_port_with_data(node, P::default())
+    }
+
+    /// Instantiates a real [`Port`] with typed metadata `data`.
+    #[must_use]
+    pub fn to_port_with_data<P>(&self, node: NodeId, data: P) -> Port<P> {
+        Port::with_data(node, self.key.clone(), self.direction, data)
+            .with_capacity(self.capacity)
+            .with_side(self.side)
     }
 }
 
-pub type NodeViewFactory = Rc<dyn Fn(NodeContext, &mut Window, &mut App) -> AnyView>;
+pub type NodeViewFactory<S> = Rc<dyn Fn(NodeContext<S>, &mut Window, &mut App) -> AnyView>;
 
-/// Single-place node registration combining graph semantics, discovery metadata, default typed
-/// data, default ports, and the Open GPUI retained view factory.
-#[derive(Clone)]
-pub struct NodeDef {
+/// Single-place node registration combining graph kind, discovery metadata, declarative port
+/// metadata, and the retained Open GPUI view factory parameterized on data source `S`.
+pub struct NodeDef<S: CanvasDataSource + 'static = GraphStore> {
     pub kind: String,
     pub title: String,
     pub category: Vec<String>,
     pub default_size: Option<CanvasSize>,
     pub ports: Vec<PortDef>,
-    default_data: Rc<dyn Fn() -> Value>,
-    view_factory: NodeViewFactory,
+    view_factory: NodeViewFactory<S>,
 }
 
-impl NodeDef {
-    /// Creates a node definition with typed default data `D: Serialize`.
+impl<S: CanvasDataSource + 'static> Clone for NodeDef<S> {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind.clone(),
+            title: self.title.clone(),
+            category: self.category.clone(),
+            default_size: self.default_size,
+            ports: self.ports.clone(),
+            view_factory: Rc::clone(&self.view_factory),
+        }
+    }
+}
+
+impl<S: CanvasDataSource + 'static> NodeDef<S> {
+    /// Creates a node definition for any view `V: Render + 'static` backed by source `S`.
     #[must_use]
-    pub fn new<D, V>(
+    pub fn new<V>(
         kind: impl Into<String>,
         title: impl Into<String>,
-        default_data: D,
-        view_factory: impl Fn(NodeContext, &mut Window, &mut App) -> open_gpui::Entity<V> + 'static,
+        view_factory: impl Fn(NodeContext<S>, &mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Self
     where
-        D: Clone + Serialize + 'static,
         V: Render + 'static,
     {
         Self {
@@ -126,9 +137,6 @@ impl NodeDef {
             category: Vec::new(),
             default_size: None,
             ports: Vec::new(),
-            default_data: Rc::new(move || {
-                serde_json::to_value(default_data.clone()).unwrap_or(Value::Null)
-            }),
             view_factory: Rc::new(move |ctx, window, cx| {
                 AnyView::from(view_factory(ctx, window, cx))
             }),
@@ -168,28 +176,9 @@ impl NodeDef {
         self.ports.iter().find(|p| p.key == key)
     }
 
-    /// Instantiates a fresh `(Node<Value>, Vec<Port>)` at `pos` with this definition's defaults.
-    #[must_use]
-    pub fn instantiate(&self, pos: CanvasPoint) -> (Node<Value>, Vec<Port>) {
-        let mut node = Node::new(self.kind.clone(), pos, (self.default_data)());
-        node.size = self.default_size;
-        let node_id = node.id;
-        let ports = self
-            .ports
-            .iter()
-            .map(|p| {
-                Port::new(node_id, p.key.clone(), p.direction)
-                    .with_capacity(p.capacity)
-                    .with_side(p.side)
-                    .with_data(p.data.clone())
-            })
-            .collect();
-        (node, ports)
-    }
-
     pub(crate) fn create_view(
         &self,
-        ctx: NodeContext,
+        ctx: NodeContext<S>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyView {
@@ -197,60 +186,81 @@ impl NodeDef {
     }
 }
 
-/// Registry mapping node `kind` strings to their unified [`NodeDef`].
-#[derive(Default, Clone)]
-pub struct NodeRegistry {
-    defs: BTreeMap<String, NodeDef>,
+/// Registry mapping node `kind` strings to their unified [`NodeDef<S>`].
+pub struct NodeRegistry<S: CanvasDataSource + 'static = GraphStore> {
+    defs: BTreeMap<String, NodeDef<S>>,
 }
 
-impl NodeRegistry {
+impl<S: CanvasDataSource + 'static> Default for NodeRegistry<S> {
+    fn default() -> Self {
+        Self {
+            defs: BTreeMap::new(),
+        }
+    }
+}
+
+impl<S: CanvasDataSource + 'static> Clone for NodeRegistry<S> {
+    fn clone(&self) -> Self {
+        Self {
+            defs: self.defs.clone(),
+        }
+    }
+}
+
+impl<S: CanvasDataSource + 'static> NodeRegistry<S> {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn register(&mut self, def: NodeDef) -> &mut Self {
+    pub fn register(&mut self, def: NodeDef<S>) -> &mut Self {
         self.defs.insert(def.kind.clone(), def);
         self
     }
 
     #[must_use]
-    pub fn get(&self, kind: &str) -> Option<&NodeDef> {
+    pub fn get(&self, kind: &str) -> Option<&NodeDef<S>> {
         self.defs.get(kind)
     }
 
-    pub fn defs(&self) -> impl Iterator<Item = &NodeDef> {
+    pub fn defs(&self) -> impl Iterator<Item = &NodeDef<S>> {
         self.defs.values()
     }
+}
 
-    /// Convenience helper to instantiate a registered kind directly into a [`Graph`].
-    pub fn spawn_into(&self, graph: &mut Graph, kind: &str, pos: CanvasPoint) -> Option<NodeId> {
-        let def = self.defs.get(kind)?;
-        let (node, ports) = def.instantiate(pos);
-        let id = graph.add_node(node);
-        for port in ports {
-            graph.add_port(port);
+/// Strongly typed, zero-copy handle passed into every custom Open GPUI node view.
+///
+/// Reads and mutates `Entity<S>` directly with zero JSON serialization, queries live port
+/// connection state, and renders declarative [`NodeContext::port`] handles.
+pub struct NodeContext<S: CanvasDataSource + 'static = GraphStore> {
+    node_id: NodeId,
+    kind: String,
+    source: Entity<S>,
+    canvas: WeakEntity<GraphCanvas<S>>,
+}
+
+impl<S: CanvasDataSource + 'static> Clone for NodeContext<S> {
+    fn clone(&self) -> Self {
+        Self {
+            node_id: self.node_id,
+            kind: self.kind.clone(),
+            source: self.source.clone(),
+            canvas: self.canvas.clone(),
         }
-        Some(id)
     }
 }
 
-/// Ergonomic handle passed into every custom Open GPUI node view.
-///
-/// Gives synchronous typed reads/writes, port connection queries, dynamic port CRUD, and one-line
-/// declarative [`NodeContext::port`] rendering.
-#[derive(Clone)]
-pub struct NodeContext {
-    node_id: NodeId,
-    kind: String,
-    canvas: WeakEntity<GraphCanvas>,
-}
-
-impl NodeContext {
-    pub(crate) fn new(node_id: NodeId, kind: String, canvas: WeakEntity<GraphCanvas>) -> Self {
+impl<S: CanvasDataSource + 'static> NodeContext<S> {
+    pub(crate) fn new(
+        node_id: NodeId,
+        kind: String,
+        source: Entity<S>,
+        canvas: WeakEntity<GraphCanvas<S>>,
+    ) -> Self {
         Self {
             node_id,
             kind,
+            source,
             canvas,
         }
     }
@@ -265,107 +275,56 @@ impl NodeContext {
         &self.kind
     }
 
-    /// Reads and deserializes this node's typed data `D`.
+    /// Returns the underlying strongly typed data-source entity directly.
     #[must_use]
-    pub fn data<D: DeserializeOwned>(&self, cx: &App) -> Option<D> {
-        let raw = self.raw_data(cx)?;
-        serde_json::from_value(raw).ok()
+    pub fn source(&self) -> &Entity<S> {
+        &self.source
     }
 
-    /// Reads this node's raw JSON data.
-    #[must_use]
-    pub fn raw_data(&self, cx: &App) -> Option<Value> {
-        let canvas = self.canvas.upgrade()?;
-        canvas.read(cx).read_node_data_cloned(self.node_id, cx)
+    /// Reads the strongly typed data source `S` synchronously with zero copying.
+    pub fn read_source<R>(&self, cx: &App, f: impl FnOnce(&S) -> R) -> R {
+        f(self.source.read(cx))
     }
 
-    /// Synchronously mutates this node's typed data `D` as one undoable step.
-    pub fn update_data<D: Serialize + DeserializeOwned>(
-        &self,
-        cx: &mut App,
-        mut f: impl FnMut(&mut D),
-    ) {
-        self.update_data_inner(cx, None, &mut f);
-    }
-
-    /// Synchronously mutates this node's typed data `D` while coalescing consecutive edits sharing
-    /// `coalesce_key` (ideal for text inputs and number sliders).
-    pub fn update_data_coalesced<D: Serialize + DeserializeOwned>(
-        &self,
-        cx: &mut App,
-        coalesce_key: &str,
-        mut f: impl FnMut(&mut D),
-    ) {
-        self.update_data_inner(cx, Some(coalesce_key), &mut f);
-    }
-
-    fn update_data_inner<D: Serialize + DeserializeOwned>(
-        &self,
-        cx: &mut App,
-        coalesce_key: Option<&str>,
-        f: &mut dyn FnMut(&mut D),
-    ) {
-        let Some(canvas) = self.canvas.upgrade() else {
-            return;
-        };
-        let node_id = self.node_id;
-        canvas.update(cx, |canvas, cx| {
-            canvas.update_node_data(node_id, coalesce_key, cx, &mut |raw| {
-                if let Ok(mut typed) = serde_json::from_value::<D>(raw.clone()) {
-                    f(&mut typed);
-                    if let Ok(next) = serde_json::to_value(&typed) {
-                        *raw = next;
-                    }
-                }
-            });
-        });
+    /// Mutates the strongly typed data source `S` synchronously and notifies observers.
+    pub fn update_source<R>(&self, cx: &mut App, f: impl FnOnce(&mut S) -> R) -> R {
+        self.source.update(cx, |src, cx| {
+            let out = f(src);
+            cx.notify();
+            out
+        })
     }
 
     /// Returns whether the node's port with local `key` currently has at least one edge.
     #[must_use]
     pub fn is_port_connected(&self, key: &str, cx: &App) -> bool {
-        let Some(canvas) = self.canvas.upgrade() else {
-            return false;
-        };
-        canvas.read(cx).is_port_key_connected(self.node_id, key, cx)
+        let src = self.source.read(cx);
+        let mut found = None;
+        src.for_each_node_port(self.node_id, &mut |p| {
+            if p.key.as_ref() == key {
+                found = Some(p.id);
+            }
+        });
+        found.is_some_and(|pid| src.is_port_connected(pid))
     }
 
     /// Returns whether this node is currently selected.
     #[must_use]
     pub fn is_selected(&self, cx: &App) -> bool {
-        let Some(canvas) = self.canvas.upgrade() else {
-            return false;
-        };
-        canvas
-            .read(cx)
-            .view()
-            .selection
-            .nodes
-            .contains(&self.node_id)
+        self.canvas
+            .upgrade()
+            .is_some_and(|c| c.read(cx).is_node_selected(self.node_id))
     }
 
     /// Returns all real ports currently attached to this node `(PortId, key, direction)`.
     #[must_use]
     pub fn ports(&self, cx: &App) -> Vec<(PortId, String, PortDirection)> {
-        let Some(canvas) = self.canvas.upgrade() else {
-            return Vec::new();
-        };
-        canvas.read(cx).node_ports_summary(self.node_id, cx)
-    }
-
-    /// Dynamically adds a real port to this node (e.g. a new Condition branch or Blueprint pin).
-    pub fn add_port(&self, mut port: Port, cx: &mut App) {
-        port.node = self.node_id;
-        if let Some(canvas) = self.canvas.upgrade() {
-            canvas.update(cx, |canvas, cx| canvas.add_port(port, cx));
-        }
-    }
-
-    /// Dynamically removes a real port (and its incident edges) from this node.
-    pub fn remove_port(&self, port_id: PortId, cx: &mut App) {
-        if let Some(canvas) = self.canvas.upgrade() {
-            canvas.update(cx, |canvas, cx| canvas.remove_port(port_id, cx));
-        }
+        let src = self.source.read(cx);
+        let mut out = Vec::new();
+        src.for_each_node_port(self.node_id, &mut |p| {
+            out.push((p.id, p.key.into_owned(), p.direction));
+        });
+        out
     }
 
     /// Returns the active [`GraphTheme`] of the hosting canvas.
@@ -373,7 +332,7 @@ impl NodeContext {
     pub fn theme(&self, cx: &App) -> GraphTheme {
         self.canvas
             .upgrade()
-            .map_or_else(GraphTheme::default, |c| *c.read(cx).theme())
+            .map_or_else(GraphTheme::default, |c| c.read(cx).theme())
     }
 
     /// One-line declarative port widget looking up metadata from [`NodeDef`] by `key`.
@@ -382,10 +341,17 @@ impl NodeContext {
         let Some(canvas) = self.canvas.upgrade() else {
             return div().into_any_element();
         };
-        let canvas_ref = canvas.read(cx);
-        let Some((port_id, direction, side)) = canvas_ref.find_port(self.node_id, key, cx) else {
+        let src = self.source.read(cx);
+        let mut found = None;
+        src.for_each_node_port(self.node_id, &mut |p| {
+            if p.key.as_ref() == key {
+                found = Some((p.id, p.direction, p.resolved_side()));
+            }
+        });
+        let Some((port_id, direction, side)) = found else {
             return div().into_any_element();
         };
+        let canvas_ref = canvas.read(cx);
         let def = canvas_ref
             .registry()
             .get(&self.kind)
@@ -438,7 +404,7 @@ impl NodeContext {
             return div().into_any_element();
         };
         let canvas_ref = canvas.read(cx);
-        let theme = *canvas_ref.theme();
+        let theme = canvas_ref.theme();
         let state = canvas_ref.port_visual_state(port_id, cx);
         let marker = port_marker(&theme, color, shape, state);
         let handle = PortHandle::new(
@@ -468,7 +434,7 @@ impl NodeContext {
             return div().into_any_element();
         };
         let canvas_ref = canvas.read(cx);
-        let theme = *canvas_ref.theme();
+        let theme = canvas_ref.theme();
         let state = canvas_ref.port_visual_state(port_id, cx);
         let marker = port_marker(&theme, color, shape, state);
         let handle = PortHandle::new(
@@ -499,7 +465,7 @@ impl NodeContext {
                 if let Some(canvas) = weak.upgrade() {
                     cx.stop_propagation();
                     canvas.update(cx, |c, cx| {
-                        c.handle_node_mouse_down(
+                        c.handle_node_drag_mouse_down(
                             node_id,
                             win_ev.position,
                             win_ev.modifiers,
@@ -511,6 +477,67 @@ impl NodeContext {
             })
             .child(child)
             .into_any_element()
+    }
+}
+
+/// Zero-copy typed convenience methods when the canvas is backed by [`GraphStore<N, E, P>`].
+impl<N, E, P> NodeContext<GraphStore<N, E, P>>
+where
+    N: Clone + 'static,
+    E: Clone + Default + 'static,
+    P: Clone + 'static,
+{
+    /// Borrows this node's strongly typed payload `&N` directly without cloning or serialization.
+    #[must_use]
+    pub fn node_data<'a>(&self, cx: &'a App) -> Option<&'a N> {
+        self.source
+            .read(cx)
+            .graph()
+            .nodes
+            .get(&self.node_id)
+            .map(|n| &n.data)
+    }
+
+    /// Mutates this node's typed payload `N` as one undoable step.
+    pub fn update_node_data<R>(&self, cx: &mut App, f: impl FnOnce(&mut N) -> R) -> Option<R> {
+        let node_id = self.node_id;
+        self.update_source(cx, |store| store.update_node_data(node_id, f).ok())
+    }
+
+    /// Mutates this node's typed payload `N` while coalescing consecutive edits with the same key.
+    pub fn update_node_data_coalesced<R>(
+        &self,
+        cx: &mut App,
+        coalesce_key: impl Into<String>,
+        f: impl FnOnce(&mut N) -> R,
+    ) -> Option<R> {
+        let node_id = self.node_id;
+        self.update_source(cx, |store| {
+            store
+                .update_node_data_coalesced(node_id, coalesce_key, f)
+                .ok()
+        })
+    }
+
+    /// Executes an atomic multi-op transaction (e.g. mutating node data + adding a dynamic port)
+    /// as one single undo step.
+    pub fn transaction<R>(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        self.update_source(cx, |store| store.transaction(f))
+    }
+
+    /// Dynamically adds a real port to this node.
+    pub fn add_port(&self, mut port: Port<P>, cx: &mut App) {
+        port.node = self.node_id;
+        let _ = self.update_source(cx, |store| store.add_port(port));
+    }
+
+    /// Dynamically removes a real port (and its incident edges) from this node.
+    pub fn remove_port(&self, port_id: PortId, cx: &mut App) {
+        let _ = self.update_source(cx, |store| store.remove_port(port_id));
     }
 }
 
@@ -576,8 +603,15 @@ impl NodeCard {
     }
 
     /// Finishes the card using `ctx` for theme, selection border, and header drag handle.
+    ///
+    /// Clicking anywhere inside the body or footer bubbles to `NodeFrameElement` (which selects
+    /// and raises the node without stealing focus from inner inputs or starting a card drag).
     #[must_use]
-    pub fn build(self, ctx: &NodeContext, cx: &App) -> AnyElement {
+    pub fn build<S: CanvasDataSource + 'static>(
+        self,
+        ctx: &NodeContext<S>,
+        cx: &App,
+    ) -> AnyElement {
         let theme = ctx.theme(cx);
         let selected = ctx.is_selected(cx);
         let border_color = if selected {
@@ -624,13 +658,7 @@ impl NodeCard {
             );
         }
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
-            // Keep interactive widgets inside body from starting a canvas pan/marquee if clicked
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let mut body = div().flex().flex_col().gap(px(8.0)).p(px(10.0));
         for row in self.rows {
             body = body.child(row);
         }
@@ -669,11 +697,13 @@ pub(crate) type NodeSelectHandler =
     Rc<dyn Fn(NodeId, Point<Pixels>, open_gpui::Modifiers, &mut Window, &mut App)>;
 
 /// Thin wrapper element placed around every mounted node view inside `GraphCanvas` to record
-/// canonical post-layout bounds into [`SceneGeometryBridge`] during `prepaint`.
+/// canonical post-layout bounds into [`SceneGeometryBridge`] during `prepaint` and select/raise
+/// the node on left-click without stealing focus from inner inputs or starting a card drag.
 pub(crate) struct NodeFrameElement {
     node: NodeId,
     canonical_pos: CanvasPoint,
     origin: (f32, f32),
+    overview_mode: bool,
     bridge: SceneGeometryBridge,
     on_select: NodeSelectHandler,
     child: Option<AnyElement>,
@@ -684,6 +714,7 @@ impl NodeFrameElement {
         node: NodeId,
         canonical_pos: CanvasPoint,
         origin: (f32, f32),
+        overview_mode: bool,
         bridge: SceneGeometryBridge,
         on_select: NodeSelectHandler,
         child: impl IntoElement,
@@ -692,6 +723,7 @@ impl NodeFrameElement {
             node,
             canonical_pos,
             origin,
+            overview_mode,
             bridge,
             on_select,
             child: Some(child.into_any_element()),
@@ -732,9 +764,14 @@ impl Element for NodeFrameElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        // Record node BEFORE prepainting children so child PortHandles can attach to this node!
-        self.bridge
-            .record_node(self.node, self.canonical_pos, self.origin, bounds);
+        // Record node BEFORE prepainting children so child PortHandles attach to this node.
+        self.bridge.record_node(
+            self.node,
+            self.canonical_pos,
+            self.origin,
+            bounds,
+            self.overview_mode,
+        );
         let hitbox = window.insert_hitbox(bounds, open_gpui::HitboxBehavior::Normal);
         child.prepaint(window, cx);
         hitbox

@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod ids;
 pub mod interaction;
 pub mod model;
+pub mod policy;
 pub mod routing;
 pub mod spatial;
 pub mod store;
@@ -27,6 +28,10 @@ pub use model::{
     Edge, EdgeEndpoint, EdgeReconnectable, EdgeRoute, Graph, GraphValidationError, HandlePosition,
     Node, Port, PortCapacity, PortDirection,
 };
+pub use policy::{
+    ConnectionDecision, ConnectionMode, ConnectionRejection, ConnectionValidator, GraphPolicy,
+    evaluate_connection,
+};
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, EdgeEndpointPosition, EdgeFlattenOptions, EdgeHitTestOptions,
     EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSegment, EdgePosition,
@@ -36,13 +41,13 @@ pub use routing::{
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
-    ChangeSummary, ConnectionDecision, ConnectionMode, ConnectionRejection, ConnectionValidator,
-    EdgeFacts, GraphChange, GraphPolicy, GraphSource, GraphStore, NodeFacts, PortFacts, StoreError,
+    ChangeSummary, EdgeFacts, GraphChange, GraphSource, GraphStore, GraphTransaction, NodeFacts,
+    PortFacts, StoreError,
 };
 pub use view::{
     CachedEdgeRoute, CanvasView, MeasuredPort, PortGeometry, Selection, SelectionMode, ViewState,
 };
 pub use viewport::{
-    ViewportConstraints, ViewportTransform, constrain_viewport, fit_viewport, pan_viewport,
-    zoom_viewport,
+    TranslateExtent, ViewportConstraints, ViewportTransform, constrain_viewport, fit_viewport,
+    pan_viewport, zoom_viewport,
 };

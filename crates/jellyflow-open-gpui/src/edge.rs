@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use jellyflow::{
     CanvasPoint, CanvasSize, EdgeId, EdgePath, EdgePathAnchor, PathCommand, ViewportTransform,
@@ -67,28 +69,30 @@ struct EdgeCacheKey {
     edge: EdgeId,
     width_bits: u32,
     pattern: EdgeStrokePattern,
-    src_x: u32,
-    src_y: u32,
-    dst_x: u32,
-    dst_y: u32,
+    marker: EdgeMarker,
+    marker_backoff_bits: u32,
+    path_hash: u64,
 }
 
-/// Lightweight cache of built `open_gpui::Path` strokes (internally `Arc`-backed so cloning is O(1)).
+/// Lightweight cache of built `open_gpui::Path` strokes and target markers (internally
+/// `Arc`-backed so cloning is O(1)).
 #[derive(Debug, Default)]
 pub(crate) struct EdgePathCache {
     viewport_sig: (u32, u32, u32, u32, u32),
-    paths: HashMap<EdgeCacheKey, Path>,
+    paths: HashMap<EdgeCacheKey, (Path, Option<Path>)>,
 }
 
 impl EdgePathCache {
+    #[allow(clippy::too_many_arguments)]
     pub fn get_or_build(
         &mut self,
         edge: EdgeId,
         path: &EdgePath,
         style: EdgeVisualStyle,
+        marker_backoff_px: f32,
         transform: ViewportTransform,
         scene_origin: Point<Pixels>,
-    ) -> Option<Path> {
+    ) -> Option<(Path, Option<Path>)> {
         let sig = (
             transform.pan.x.to_bits(),
             transform.pan.y.to_bits(),
@@ -100,23 +104,72 @@ impl EdgePathCache {
             self.paths.clear();
             self.viewport_sig = sig;
         }
-        let (src, dst) = path_endpoints(path)?;
         let key = EdgeCacheKey {
             edge,
             width_bits: style.width.to_bits(),
             pattern: style.pattern,
-            src_x: src.x.to_bits(),
-            src_y: src.y.to_bits(),
-            dst_x: dst.x.to_bits(),
-            dst_y: dst.y.to_bits(),
+            marker: style.target_marker,
+            marker_backoff_bits: marker_backoff_px.to_bits(),
+            path_hash: hash_edge_path(path),
         };
         if let Some(cached) = self.paths.get(&key) {
             return Some(cached.clone());
         }
-        let built = build_edge_stroke(path, style, transform, scene_origin)?;
-        self.paths.insert(key, built.clone());
-        Some(built)
+        let stroke = build_edge_stroke(path, style, transform, scene_origin)?;
+        let marker_size = scaled_marker_size(style.width, transform.zoom);
+        let marker = build_target_marker(
+            path,
+            style.target_marker,
+            marker_size,
+            marker_backoff_px,
+            transform,
+            scene_origin,
+        );
+        self.paths.insert(key, (stroke.clone(), marker.clone()));
+        Some((stroke, marker))
     }
+}
+
+/// Cached background grid paths rebuilt only when viewport size, grid spacing, or camera changes.
+#[derive(Debug, Default)]
+pub(crate) struct GridPathCache {
+    key: Option<[u32; 9]>,
+    minor: Option<Path>,
+    major: Option<Path>,
+}
+
+impl GridPathCache {
+    pub fn get_or_build(
+        &mut self,
+        viewport_size: CanvasSize,
+        grid: CanvasSize,
+        transform: ViewportTransform,
+        scene_origin: Point<Pixels>,
+    ) -> (Option<Path>, Option<Path>) {
+        let key = [
+            viewport_size.width.to_bits(),
+            viewport_size.height.to_bits(),
+            grid.width.to_bits(),
+            grid.height.to_bits(),
+            transform.pan.x.to_bits(),
+            transform.pan.y.to_bits(),
+            transform.zoom.to_bits(),
+            scene_origin.x.as_f32().to_bits(),
+            scene_origin.y.as_f32().to_bits(),
+        ];
+        if self.key != Some(key) {
+            let (minor, major) = build_grid_paths(viewport_size, grid, transform, scene_origin);
+            self.minor = minor;
+            self.major = major;
+            self.key = Some(key);
+        }
+        (self.minor.clone(), self.major.clone())
+    }
+}
+
+#[must_use]
+pub(crate) fn scaled_marker_size(stroke_width: f32, zoom: f32) -> f32 {
+    stroke_width * 3.8 * zoom.clamp(0.45, 1.35)
 }
 
 /// Converts a headless [`EdgePath`] directly into an `open_gpui::Path` using Open GPUI's native
@@ -167,12 +220,15 @@ pub fn build_edge_stroke(
     builder.build().ok()
 }
 
-/// Builds a filled endpoint marker (`Arrow` or `Circle`) at the target end of `path`.
+/// Builds a filled endpoint marker (`Arrow` or `Circle`) at the target end of `path`, optionally
+/// backed off by `backoff_px` screen pixels along the incoming tangent so markers clear opaque
+/// node borders when ports sit inside card padding.
 #[must_use]
 pub fn build_target_marker(
     path: &EdgePath,
     marker: EdgeMarker,
     size_px: f32,
+    backoff_px: f32,
     transform: ViewportTransform,
     scene_origin: Point<Pixels>,
 ) -> Option<Path> {
@@ -180,7 +236,7 @@ pub fn build_target_marker(
         return None;
     }
     let sample = path.sample(EdgePathAnchor::Target).ok()?;
-    let tip = project_point(sample.point, transform, scene_origin)?;
+    let raw_tip = project_point(sample.point, transform, scene_origin)?;
     let tx = sample.tangent.x;
     let ty = sample.tangent.y;
     let len = tx.hypot(ty);
@@ -191,6 +247,11 @@ pub fn build_target_marker(
     let uy = ty / len;
     let nx = -uy;
     let ny = ux;
+    let backoff = backoff_px.max(0.0);
+    let tip = point(
+        px(raw_tip.x.as_f32() - ux * backoff),
+        px(raw_tip.y.as_f32() - uy * backoff),
+    );
 
     let mut builder = PathBuilder::fill();
     match marker {
@@ -309,6 +370,7 @@ fn grid_axis_lines(
         };
         stride = next;
     }
+    let major_step = stride.saturating_mul(MAJOR_GRID_INTERVAL);
     let first = (-pan_canvas / grid_canvas).ceil() as i64;
     let rem = first.rem_euclid(stride);
     let mut idx = if rem == 0 {
@@ -323,7 +385,7 @@ fn grid_axis_lines(
             break;
         }
         if pos >= 0.0 {
-            lines.push((pos, idx.rem_euclid(MAJOR_GRID_INTERVAL) == 0));
+            lines.push((pos, idx.rem_euclid(major_step) == 0));
         }
         let Some(next) = idx.checked_add(stride) else {
             break;
@@ -333,14 +395,35 @@ fn grid_axis_lines(
     lines
 }
 
-fn path_endpoints(path: &EdgePath) -> Option<(CanvasPoint, CanvasPoint)> {
-    let first = match path.commands.first()? {
-        PathCommand::MoveTo(p) | PathCommand::LineTo(p) => *p,
-        PathCommand::CubicTo { to, .. } => *to,
-    };
-    let last = match path.commands.last()? {
-        PathCommand::MoveTo(p) | PathCommand::LineTo(p) => *p,
-        PathCommand::CubicTo { to, .. } => *to,
-    };
-    Some((first, last))
+fn hash_edge_path(path: &EdgePath) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    path.commands.len().hash(&mut hasher);
+    for command in &path.commands {
+        match *command {
+            PathCommand::MoveTo(p) => {
+                0_u8.hash(&mut hasher);
+                p.x.to_bits().hash(&mut hasher);
+                p.y.to_bits().hash(&mut hasher);
+            }
+            PathCommand::LineTo(p) => {
+                1_u8.hash(&mut hasher);
+                p.x.to_bits().hash(&mut hasher);
+                p.y.to_bits().hash(&mut hasher);
+            }
+            PathCommand::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                2_u8.hash(&mut hasher);
+                control1.x.to_bits().hash(&mut hasher);
+                control1.y.to_bits().hash(&mut hasher);
+                control2.x.to_bits().hash(&mut hasher);
+                control2.y.to_bits().hash(&mut hasher);
+                to.x.to_bits().hash(&mut hasher);
+                to.y.to_bits().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }

@@ -44,10 +44,6 @@ impl PreparedInput {
     pub fn has_pinned_nodes(&self) -> bool {
         self.nodes.iter().any(|n| n.pinned)
     }
-
-    pub fn outgoing(&self, node: NodeId) -> &[NodeId] {
-        self.outgoing.get(&node).map_or(&[], Vec::as_slice)
-    }
 }
 
 pub(crate) struct Placements {
@@ -61,7 +57,10 @@ pub(crate) struct PreparedRun {
 }
 
 impl PreparedRun {
-    pub fn prepare(source: &dyn GraphSource, options: &LayoutOptions) -> Result<Self, LayoutError> {
+    pub fn prepare<S: GraphSource + ?Sized>(
+        source: &S,
+        options: &LayoutOptions,
+    ) -> Result<Self, LayoutError> {
         if !options.default_node_size.is_positive_finite() {
             return Err(LayoutError::InvalidOptions(
                 "default_node_size must be positive finite",
@@ -98,12 +97,18 @@ impl PreparedRun {
             {
                 return;
             }
-            let size = options
-                .node_sizes
-                .get(&node.id)
-                .copied()
+            // Match CanvasView precedence: explicit authored node.size wins, else measured size,
+            // else default_node_size.
+            let size = node
+                .size
                 .filter(|s| s.is_positive_finite())
-                .or_else(|| node.size.filter(|s| s.is_positive_finite()))
+                .or_else(|| {
+                    options
+                        .node_sizes
+                        .get(&node.id)
+                        .copied()
+                        .filter(|s| s.is_positive_finite())
+                })
                 .unwrap_or(options.default_node_size);
             let origin = normalized_origin(node.origin);
             let Some(current_center) = checked_point(
@@ -213,16 +218,32 @@ impl PreparedRun {
         let mut edge_routes = placements.edge_routes;
         if shift.x != 0.0 || shift.y != 0.0 {
             for item in &mut nodes_out {
-                item.pos = item.pos.offset(shift);
-                item.center = item.center.offset(shift);
+                item.pos = checked_point(
+                    f64::from(item.pos.x) + f64::from(shift.x),
+                    f64::from(item.pos.y) + f64::from(shift.y),
+                )
+                .ok_or(LayoutError::InvalidBounds)?;
+                item.center = checked_point(
+                    f64::from(item.center.x) + f64::from(shift.x),
+                    f64::from(item.center.y) + f64::from(shift.y),
+                )
+                .ok_or(LayoutError::InvalidBounds)?;
             }
             for route in &mut edge_routes {
                 for p in &mut route.points {
-                    *p = p.offset(shift);
+                    *p = checked_point(
+                        f64::from(p.x) + f64::from(shift.x),
+                        f64::from(p.y) + f64::from(shift.y),
+                    )
+                    .ok_or(LayoutError::InvalidBounds)?;
                 }
             }
             if let Some(b) = bounds.as_mut() {
-                b.origin = b.origin.offset(shift);
+                b.origin = checked_point(
+                    f64::from(b.origin.x) + f64::from(shift.x),
+                    f64::from(b.origin.y) + f64::from(shift.y),
+                )
+                .ok_or(LayoutError::InvalidBounds)?;
             }
         }
 
@@ -241,12 +262,10 @@ pub(crate) struct SpanningForestComponent {
     pub depth: BTreeMap<NodeId, usize>,
 }
 
-pub(crate) fn build_spanning_forest(
-    visible_nodes: &BTreeSet<NodeId>,
-    outgoing: &BTreeMap<NodeId, Vec<NodeId>>,
-) -> Vec<SpanningForestComponent> {
+pub(crate) fn build_spanning_forest(input: &PreparedInput) -> Vec<SpanningForestComponent> {
+    let visible_nodes: BTreeSet<NodeId> = input.nodes.iter().map(|n| n.id).collect();
     let mut incoming: BTreeMap<NodeId, usize> = visible_nodes.iter().map(|&n| (n, 0)).collect();
-    for (src, children) in outgoing {
+    for (src, children) in &input.outgoing {
         if !visible_nodes.contains(src) {
             continue;
         }
@@ -281,7 +300,7 @@ pub(crate) fn build_spanning_forest(
         let mut queue = VecDeque::from([root]);
         while let Some(node) = queue.pop_front() {
             let next_depth = depth.get(&node).copied().unwrap_or(0) + 1;
-            if let Some(neighbors) = outgoing.get(&node) {
+            if let Some(neighbors) = input.outgoing.get(&node) {
                 for &child in neighbors {
                     if visible_nodes.contains(&child) && visited.insert(child) {
                         children.entry(node).or_default().push(child);

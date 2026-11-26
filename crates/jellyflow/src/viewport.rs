@@ -60,30 +60,34 @@ impl ViewportTransform {
     }
 }
 
+/// Complete translate-extent constraint pairing a viewport size with canvas bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TranslateExtent {
+    pub viewport_size: ViewSize,
+    pub extent: CanvasRect,
+}
+
 /// Optional pan constraints for a viewport transform.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct ViewportConstraints {
-    pub viewport_size: Option<ViewSize>,
-    pub translate_extent: Option<CanvasRect>,
+    pub translate_extent: Option<TranslateExtent>,
 }
 
 impl ViewportConstraints {
     #[must_use]
     pub const fn unconstrained() -> Self {
         Self {
-            viewport_size: None,
             translate_extent: None,
         }
     }
 
     #[must_use]
-    pub const fn with_translate_extent(
-        viewport_size: ViewSize,
-        translate_extent: CanvasRect,
-    ) -> Self {
+    pub const fn with_translate_extent(viewport_size: ViewSize, extent: CanvasRect) -> Self {
         Self {
-            viewport_size: Some(viewport_size),
-            translate_extent: Some(translate_extent),
+            translate_extent: Some(TranslateExtent {
+                viewport_size,
+                extent,
+            }),
         }
     }
 }
@@ -151,15 +155,18 @@ pub fn constrain_viewport(
     if !transform.is_valid() {
         return None;
     }
-    let Some(extent) = constraints.translate_extent else {
+    let Some(TranslateExtent {
+        viewport_size,
+        extent,
+    }) = constraints.translate_extent
+    else {
         return Some(transform);
     };
-    let viewport = constraints.viewport_size?;
-    if !viewport.is_positive_finite() || !extent.is_positive_finite() {
+    if !viewport_size.is_positive_finite() || !extent.is_positive_finite() {
         return None;
     }
-    let visible_width = viewport.width / transform.zoom;
-    let visible_height = viewport.height / transform.zoom;
+    let visible_width = viewport_size.width / transform.zoom;
+    let visible_height = viewport_size.height / transform.zoom;
     let max = extent.checked_max()?;
     ViewportTransform::new(
         CanvasPoint {

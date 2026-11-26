@@ -61,7 +61,7 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
         edge_keys.push((edge.id, src.clone(), dst.clone(), name));
     }
 
-    dugong::layout(&mut projected).map_err(|_| LayoutError::InvalidBounds)?;
+    dugong::layout(&mut projected).map_err(|err| LayoutError::AlgorithmFailed(err.to_string()))?;
 
     let mut nodes = BTreeMap::new();
     for (id, key) in &node_keys {

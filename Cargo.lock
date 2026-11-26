@@ -1734,7 +1734,6 @@ dependencies = [
  "dugong",
  "jellyflow",
  "serde",
- "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -1745,8 +1744,6 @@ dependencies = [
  "jellyflow",
  "open-gpui",
  "open-gpui-ui-components",
- "serde",
- "serde_json",
 ]
 
 [[package]]

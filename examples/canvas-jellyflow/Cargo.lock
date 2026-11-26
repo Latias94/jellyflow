@@ -2658,7 +2658,6 @@ name = "jellyflow"
 version = "0.5.0"
 dependencies = [
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -2679,8 +2678,7 @@ version = "0.5.0"
 dependencies = [
  "jellyflow",
  "open-gpui",
- "serde",
- "serde_json",
+ "open-gpui-ui-components",
 ]
 
 [[package]]
@@ -3891,7 +3889,6 @@ dependencies = [
  "open-gpui-platform",
  "open-gpui-ui-components",
  "serde",
- "serde_json",
 ]
 
 [[package]]

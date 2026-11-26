@@ -1,11 +1,45 @@
 use std::collections::BTreeMap;
 
-use jellyflow::{CanvasPoint, CanvasSize, Graph, GraphStore, Node, Port, PortDirection};
-use jellyflow_layout::{
-    LayoutAlgorithm, LayoutDirection, LayoutOptions, layout, layout_dag, layout_freeform,
-    layout_mind_map, layout_tidy_tree,
+use jellyflow::{
+    CanvasPoint, CanvasRect, CanvasSize, Graph, GraphStore, Node, Port, PortDirection,
 };
-use serde_json::json;
+use jellyflow_layout::{
+    LayoutAlgorithm, LayoutDirection, LayoutOptions, LayoutResult, LayoutSpacing, layout,
+    layout_dag, layout_freeform, layout_mind_map, layout_tidy_tree,
+};
+
+fn assert_no_pairwise_overlap(res: &LayoutResult, label: &str) {
+    let rects: Vec<(jellyflow::NodeId, CanvasRect)> = res
+        .nodes
+        .iter()
+        .map(|n| {
+            let rect = CanvasRect::new(
+                CanvasPoint::new(
+                    n.center.x - n.size.width * 0.5,
+                    n.center.y - n.size.height * 0.5,
+                ),
+                n.size,
+            );
+            (n.node, rect)
+        })
+        .collect();
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let (id_a, a) = rects[i];
+            let (id_b, b) = rects[j];
+            let a_max = a.checked_max().unwrap();
+            let b_max = b.checked_max().unwrap();
+            let overlaps = a.origin.x < b_max.x - 1e-3
+                && a_max.x > b.origin.x + 1e-3
+                && a.origin.y < b_max.y - 1e-3
+                && a_max.y > b.origin.y + 1e-3;
+            assert!(
+                !overlaps,
+                "{label}: nodes {id_a} ({a:?}) and {id_b} ({b:?}) overlap!"
+            );
+        }
+    }
+}
 
 fn sample_dag() -> (
     GraphStore,
@@ -14,9 +48,9 @@ fn sample_dag() -> (
     jellyflow::NodeId,
 ) {
     let mut g: Graph = Graph::new();
-    let a = g.add_node(Node::new("a", CanvasPoint::new(0.0, 0.0), json!({})));
-    let b = g.add_node(Node::new("b", CanvasPoint::new(0.0, 0.0), json!({})));
-    let c = g.add_node(Node::new("c", CanvasPoint::new(0.0, 0.0), json!({})));
+    let a = g.add_node(Node::new("a", CanvasPoint::new(0.0, 0.0), ()));
+    let b = g.add_node(Node::new("b", CanvasPoint::new(0.0, 0.0), ()));
+    let c = g.add_node(Node::new("c", CanvasPoint::new(0.0, 0.0), ()));
     let ao = g.add_port(Port::new(a, "out", PortDirection::Out));
     let bi = g.add_port(Port::new(b, "in", PortDirection::In));
     let ci = g.add_port(Port::new(c, "in", PortDirection::In));
@@ -27,12 +61,13 @@ fn sample_dag() -> (
 }
 
 #[test]
-fn all_four_algorithms_produce_valid_non_overlapping_placements() {
+fn all_four_algorithms_and_directions_produce_non_overlapping_placements() {
     let (mut store, a, b, c) = sample_dag();
+    // Wide aspect ratio cards (260x80) specifically stress LR/RL axis handling!
     let sizes = BTreeMap::from([
-        (a, CanvasSize::new(200.0, 90.0)),
-        (b, CanvasSize::new(240.0, 140.0)),
-        (c, CanvasSize::new(240.0, 140.0)),
+        (a, CanvasSize::new(260.0, 80.0)),
+        (b, CanvasSize::new(260.0, 80.0)),
+        (c, CanvasSize::new(260.0, 80.0)),
     ]);
 
     for algo in [
@@ -41,33 +76,41 @@ fn all_four_algorithms_produce_valid_non_overlapping_placements() {
         LayoutAlgorithm::RadialMindMap,
         LayoutAlgorithm::Freeform,
     ] {
-        let res = layout(
-            &store,
-            algo,
-            &LayoutOptions::default()
-                .with_direction(LayoutDirection::LeftToRight)
-                .with_node_sizes(sizes.clone()),
-        )
-        .expect("layout succeeds");
-        assert_eq!(res.nodes.len(), 3);
-        assert!(res.bounds.is_some());
-
-        // Committing layout positions does not mutate explicit document sizes!
-        store.apply_changes(&[res.into_move_change()]).unwrap();
-        assert_eq!(store.graph().nodes[&a].size, None);
+        for dir in [
+            LayoutDirection::LeftToRight,
+            LayoutDirection::RightToLeft,
+            LayoutDirection::TopToBottom,
+            LayoutDirection::BottomToTop,
+        ] {
+            let res = layout(
+                &store,
+                algo,
+                &LayoutOptions::default()
+                    .with_direction(dir)
+                    .with_node_sizes(sizes.clone()),
+            )
+            .expect("layout succeeds");
+            assert_eq!(res.nodes.len(), 3);
+            assert!(res.bounds.is_some());
+            assert_no_pairwise_overlap(&res, &format!("{algo:?}/{dir:?}"));
+        }
     }
 
+    // Committing layout positions does not mutate explicit document sizes!
     let dag = layout_dag(
         &store,
-        &LayoutOptions::default().with_node_sizes(sizes.clone()),
+        &LayoutOptions::default()
+            .with_direction(LayoutDirection::LeftToRight)
+            .with_node_sizes(sizes.clone()),
     )
     .unwrap();
+    store.apply_changes(&[dag.into_move_change()]).unwrap();
+    assert_eq!(store.graph().nodes[&a].size, None);
     let pos_a = dag.nodes.iter().find(|n| n.node == a).unwrap().pos;
     let pos_b = dag.nodes.iter().find(|n| n.node == b).unwrap().pos;
     assert!(pos_b.x > pos_a.x);
 
-    let _ = layout_tidy_tree(&store, &LayoutOptions::default()).unwrap();
-    let _ = layout_mind_map(&store, &LayoutOptions::default().with_pinned_nodes([a])).unwrap();
+    // Pinned node stays fixed in freeform and mind_map
     let free = layout_freeform(
         &store,
         &LayoutOptions::default()
@@ -75,6 +118,66 @@ fn all_four_algorithms_produce_valid_non_overlapping_placements() {
             .with_pinned_nodes([a]),
     )
     .unwrap();
+    assert_no_pairwise_overlap(&free, "freeform-pinned");
     let pinned_pos = free.nodes.iter().find(|n| n.node == a).unwrap().pos;
     assert_eq!(pinned_pos, store.graph().nodes[&a].pos);
+}
+
+#[test]
+fn mind_map_dense_fanout_and_multi_component_trees_never_overlap() {
+    let mut g: Graph = Graph::new();
+    // Component 1: root with 12 children (stresses ring circumference)
+    let root1 = g.add_node(Node::new("root", CanvasPoint::default(), ()));
+    let r1_out = g.add_port(Port::new(root1, "out", PortDirection::Out));
+    for i in 0..12 {
+        let child = g.add_node(Node::new(format!("c{i}"), CanvasPoint::default(), ()));
+        let ci = g.add_port(Port::new(child, "in", PortDirection::In));
+        g.add_edge(jellyflow::Edge::new(r1_out, ci));
+    }
+    // Component 2: deep chain of depth 5 (stresses O(depth) ring radii & component separation)
+    let mut prev = g.add_node(Node::new("chain0", CanvasPoint::default(), ()));
+    for d in 1..=5 {
+        let po = g.add_port(Port::new(prev, format!("out{d}"), PortDirection::Out));
+        let next = g.add_node(Node::new(format!("chain{d}"), CanvasPoint::default(), ()));
+        let ni = g.add_port(Port::new(next, "in", PortDirection::In));
+        g.add_edge(jellyflow::Edge::new(po, ni));
+        prev = next;
+    }
+
+    let store = GraphStore::new(g);
+    let res = layout_mind_map(&store, &LayoutOptions::default()).expect("mind map succeeds");
+    assert_eq!(res.nodes.len(), 19);
+    assert_no_pairwise_overlap(&res, "mind_map dense + multi-component");
+
+    // Also verify tidy_tree on multi-component wide forest
+    let tidy = layout_tidy_tree(
+        &store,
+        &LayoutOptions::default().with_direction(LayoutDirection::LeftToRight),
+    )
+    .expect("tidy tree succeeds");
+    assert_no_pairwise_overlap(&tidy, "tidy_tree multi-component LR");
+}
+
+#[test]
+fn freeform_preserves_bt_rl_order_and_handles_small_spacing() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(Node::new("a", CanvasPoint::new(100.0, 100.0), ()));
+    let b = g.add_node(Node::new("b", CanvasPoint::new(100.0, 200.0), ()));
+    let store = GraphStore::new(g);
+
+    let opts = LayoutOptions::default()
+        .with_direction(LayoutDirection::BottomToTop)
+        .with_spacing(LayoutSpacing {
+            nodesep: 8.0,
+            ranksep: 40.0,
+            edgesep: 12.0,
+        });
+    let res = layout_freeform(&store, &opts).expect("freeform BT");
+    assert_no_pairwise_overlap(&res, "freeform BT");
+    let ya = res.nodes.iter().find(|n| n.node == a).unwrap().center.y;
+    let yb = res.nodes.iter().find(|n| n.node == b).unwrap().center.y;
+    assert!(
+        ya < yb,
+        "BottomToTop should keep `a` above `b` (ya={ya}, yb={yb})"
+    );
 }

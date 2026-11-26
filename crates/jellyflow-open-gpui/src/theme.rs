@@ -1,5 +1,7 @@
+use std::rc::Rc;
+
 use jellyflow::{CanvasSize, SelectionMode};
-use open_gpui::{App, Hsla, Modifiers, hsla};
+use open_gpui::{App, Hsla, Modifiers, Window, WindowAppearance, hsla};
 
 /// Visual palette and screen-space metrics for [`crate::GraphCanvas`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,6 +22,9 @@ pub struct GraphTheme {
     pub edge_preview_neutral: Hsla,
     pub edge_preview_valid: Hsla,
     pub edge_preview_invalid: Hsla,
+    pub edge_label_bg: Hsla,
+    pub edge_label_border: Hsla,
+    pub edge_label_text: Hsla,
     pub port_bg: Hsla,
     pub port_border: Hsla,
     pub port_connected: Hsla,
@@ -55,6 +60,9 @@ impl GraphTheme {
             edge_preview_neutral: hsla(0.58, 0.75, 0.68, 0.90),
             edge_preview_valid: hsla(0.40, 0.78, 0.56, 1.0),
             edge_preview_invalid: hsla(0.0, 0.82, 0.62, 1.0),
+            edge_label_bg: hsla(0.62, 0.16, 0.16, 0.96),
+            edge_label_border: hsla(0.62, 0.14, 0.30, 1.0),
+            edge_label_text: hsla(0.60, 0.10, 0.90, 1.0),
             port_bg: hsla(0.62, 0.15, 0.16, 1.0),
             port_border: hsla(0.58, 0.65, 0.64, 1.0),
             port_connected: hsla(0.58, 0.85, 0.64, 1.0),
@@ -90,6 +98,9 @@ impl GraphTheme {
             edge_preview_neutral: hsla(0.59, 0.75, 0.48, 0.90),
             edge_preview_valid: hsla(0.40, 0.70, 0.40, 1.0),
             edge_preview_invalid: hsla(0.0, 0.78, 0.52, 1.0),
+            edge_label_bg: hsla(0.0, 0.0, 1.0, 0.96),
+            edge_label_border: hsla(0.60, 0.14, 0.78, 1.0),
+            edge_label_text: hsla(0.62, 0.16, 0.20, 1.0),
             port_bg: hsla(0.0, 0.0, 1.0, 1.0),
             port_border: hsla(0.59, 0.65, 0.48, 1.0),
             port_connected: hsla(0.59, 0.82, 0.48, 1.0),
@@ -104,11 +115,87 @@ impl GraphTheme {
             port_hit_diameter: 22.0,
         }
     }
+
+    /// Resolves a matching dark or light palette from an Open GPUI [`WindowAppearance`].
+    #[must_use]
+    pub const fn for_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark(),
+        }
+    }
+
+    /// Resolves a matching canvas palette from an `open-gpui-ui-components` [`ThemeSnapshot`].
+    #[cfg(feature = "ui-components")]
+    #[must_use]
+    pub fn from_ui_theme(snapshot: &open_gpui_ui_components::theme::ThemeSnapshot) -> Self {
+        match snapshot.mode() {
+            open_gpui_ui_components::ThemeMode::Light => Self::light(),
+            open_gpui_ui_components::ThemeMode::Dark => Self::dark(),
+            open_gpui_ui_components::ThemeMode::HighContrast => {
+                let mut theme = Self::dark();
+                theme.background = hsla(0.0, 0.0, 0.04, 1.0);
+                theme.node_bg = hsla(0.0, 0.0, 0.08, 1.0);
+                theme.node_border = hsla(0.0, 0.0, 0.65, 1.0);
+                theme.edge_default = hsla(0.0, 0.0, 0.82, 1.0);
+                theme
+            }
+        }
+    }
 }
 
 impl Default for GraphTheme {
     fn default() -> Self {
         Self::dark()
+    }
+}
+
+/// Dynamic theme callback resolved synchronously during `render`.
+pub type ThemeResolverFn = Rc<dyn Fn(&Window, &App) -> GraphTheme>;
+
+/// Strategy for resolving the active [`GraphTheme`] on each render pass.
+#[derive(Clone)]
+pub enum ThemeProvider {
+    /// Always use a fixed theme.
+    Fixed(Box<GraphTheme>),
+    /// Automatically track `window.appearance()` (Light / Dark).
+    SystemAppearance,
+    /// Custom render-time resolver (e.g. syncing with an app's theme system).
+    Dynamic(ThemeResolverFn),
+}
+
+impl Default for ThemeProvider {
+    fn default() -> Self {
+        Self::fixed(GraphTheme::default())
+    }
+}
+
+impl ThemeProvider {
+    /// Creates a fixed theme provider.
+    #[must_use]
+    pub fn fixed(theme: GraphTheme) -> Self {
+        Self::Fixed(Box::new(theme))
+    }
+
+    /// Resolves the active [`GraphTheme`] synchronously during `render`.
+    #[must_use]
+    pub fn resolve(&self, window: &Window, cx: &App) -> GraphTheme {
+        match self {
+            Self::Fixed(theme) => **theme,
+            Self::SystemAppearance => GraphTheme::for_appearance(window.appearance()),
+            Self::Dynamic(resolver) => resolver(window, cx),
+        }
+    }
+
+    /// Tracks `open-gpui-ui-components`'s [`ThemeResolver::current_snapshot`] automatically on
+    /// every render pass so canvas chrome stays synchronized with Dark/Light/HighContrast widgets.
+    #[cfg(feature = "ui-components")]
+    #[must_use]
+    pub fn ui_components() -> Self {
+        Self::Dynamic(Rc::new(|window, cx| {
+            let snap = open_gpui_ui_components::theme::ThemeResolver::current_snapshot(window, cx);
+            GraphTheme::from_ui_theme(&snap)
+        }))
     }
 }
 
@@ -118,9 +205,9 @@ pub enum InputPreset {
     /// Wheel zooms, middle-button or Space+left pans, click-to-connect enabled.
     #[default]
     Mouse,
-    /// Two-axis wheel/trackpad pans, Cmd/Ctrl+wheel or pinch zooms.
+    /// Two-axis wheel/trackpad pans, Cmd/Ctrl+wheel or trackpad pinch zooms.
     Trackpad,
-    /// Dify-style trackpad/wheel pan, middle-button pan, Space+left pan.
+    /// Dify-style trackpad/wheel pan, middle-button pan, Space+left pan, pinch zooms.
     Dify,
     /// Blueprint/Shader Graph style: wheel zooms, middle or right button pans.
     Blueprint,

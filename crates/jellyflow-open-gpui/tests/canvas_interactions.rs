@@ -1,81 +1,110 @@
-use std::rc::Rc;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jellyflow::{
-    CanvasPoint, EdgeFacts, EdgeId, Graph, GraphChange, GraphPolicy, GraphSource, GraphStore,
-    NodeFacts, NodeId, Port, PortFacts, PortId,
+    CanvasPoint, CanvasSize, Edge, EdgeFacts, EdgeId, Graph, GraphChange, GraphPolicy, GraphSource,
+    GraphStore, Node, NodeFacts, NodeId, PortDirection, PortFacts, PortId, ViewportTransform,
 };
 use jellyflow_open_gpui::{
-    CanvasDataSource, GraphCanvas, InputPreset, NodeCard, NodeContext, NodeDef, NodeRegistry,
+    CanvasContextMenuEvent, CanvasDataSource, ContextMenuTarget, GraphCanvas, InputPreset,
+    NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef,
 };
 use open_gpui::{
-    AppContext, Context, IntoElement, Modifiers, MouseButton, ParentElement, Render, Styled,
-    TestAppContext, Window, div, point, px, size,
+    AppContext, Context, IntoElement, Modifiers, MouseButton, ParentElement, PinchEvent, Render,
+    ScrollDelta, ScrollEvent, Styled, TestAppContext, TouchPhase, Window, div, point, px, size,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use open_gpui_ui_components::gpui_adapter::init_text_input;
+use open_gpui_ui_components::prelude::{Sizable, Size};
+use open_gpui_ui_components::theme::set_app_theme_mode;
+use open_gpui_ui_components::{TextInput, ThemeMode};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct DemoData {
     label: String,
-    value: f32,
+    text: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PortKind {
+    #[default]
+    Signal,
+}
+
+type DemoStore = GraphStore<DemoData, (), PortKind>;
+
 struct DemoNode {
-    ctx: NodeContext,
+    ctx: NodeContext<DemoStore>,
+    with_input: bool,
 }
 
 impl Render for DemoNode {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let data = self.ctx.data::<DemoData>(cx).unwrap_or(DemoData {
-            label: "Node".into(),
-            value: 0.0,
-        });
-        NodeCard::new(data.label)
-            .width(200.0)
-            .row(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(self.ctx.port("in", cx))
-                    .child(self.ctx.port("out", cx)),
-            )
-            .build(&self.ctx, cx)
+        let (label, text) = self.ctx.node_data(cx).map_or_else(
+            || ("Node".into(), String::new()),
+            |d| (d.label.clone(), d.text.clone()),
+        );
+        let mut card = NodeCard::new(label).width(200.0).row(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(self.ctx.port("in", cx))
+                .child(self.ctx.port("out", cx)),
+        );
+        if self.with_input {
+            let ctx = self.ctx.clone();
+            let salt = self.ctx.node_id().as_u128() as u64;
+            card = card.row(
+                TextInput::new(("demo-input", salt), "Text")
+                    .value(text)
+                    .with_size(Size::Small)
+                    .on_change(move |next, _, cx| {
+                        ctx.update_node_data_coalesced(cx, "text", |d| d.text = next.clone());
+                    }),
+            );
+        }
+        card.build(&self.ctx, cx)
     }
 }
 
-fn demo_registry() -> NodeRegistry {
+fn demo_registry(with_input: bool) -> NodeRegistry<DemoStore> {
     let mut reg = NodeRegistry::new();
     reg.register(
-        NodeDef::new(
-            "demo.node",
-            "Demo",
-            DemoData {
-                label: "Demo".into(),
-                value: 1.0,
-            },
-            |ctx, _, cx| cx.new(|_| DemoNode { ctx }),
-        )
+        NodeDef::new("demo.node", "Demo", move |ctx, _, cx| {
+            cx.new(|_| DemoNode { ctx, with_input })
+        })
         .input("in", "In")
         .output("out", "Out"),
     );
     reg
 }
 
+fn spawn_demo_node(
+    graph: &mut Graph<DemoData, (), PortKind>,
+    label: &str,
+    pos: CanvasPoint,
+) -> (NodeId, PortId, PortId) {
+    let nid = graph.add_node(Node::new(
+        "demo.node",
+        pos,
+        DemoData {
+            label: label.into(),
+            text: "hello".into(),
+        },
+    ));
+    let p_in = graph.add_port(PortDef::input("in", "In").to_port(nid));
+    let p_out = graph.add_port(PortDef::output("out", "Out").to_port(nid));
+    (nid, p_in, p_out)
+}
+
 #[open_gpui::test]
-fn canvas_mounts_measures_drags_and_connects_ports(cx: &mut TestAppContext) {
-    let registry = demo_registry();
+fn typed_store_mounts_measures_drags_connects_and_selects_body(cx: &mut TestAppContext) {
+    let registry = demo_registry(false);
     let mut graph = Graph::new();
-    let n1 = registry
-        .spawn_into(&mut graph, "demo.node", CanvasPoint::new(40.0, 60.0))
-        .unwrap();
-    let n2 = registry
-        .spawn_into(&mut graph, "demo.node", CanvasPoint::new(360.0, 60.0))
-        .unwrap();
-    let p1_out = graph.find_port(n1, "out").unwrap().id;
-    let p2_in = graph.find_port(n2, "in").unwrap().id;
+    let (n1, _p1_in, p1_out) = spawn_demo_node(&mut graph, "First", CanvasPoint::new(40.0, 60.0));
+    let (n2, p2_in, _p2_out) = spawn_demo_node(&mut graph, "Second", CanvasPoint::new(360.0, 60.0));
 
     let store = cx.new(|_| GraphStore::new(graph));
     let store_clone = store.clone();
@@ -88,28 +117,73 @@ fn canvas_mounts_measures_drags_and_connects_ports(cx: &mut TestAppContext) {
     visual.run_until_parked();
     let canvas_entity = win.entity(&visual).unwrap();
 
-    // After first render + paint, both nodes are mounted and measured!
-    let (mounted, p1_anchor, p2_anchor) = visual.update(|_, cx| {
+    // 1. Both nodes mounted & measured with zero JSON overhead
+    let (mounted, p1_anchor, p2_anchor, n2_rect) = visual.update(|_, cx| {
         let canvas = canvas_entity.read(cx);
-        let mounted = canvas.mounted_node_count();
         let store_ref = store.read(cx);
-        let a1 = canvas.view().port_anchor(store_ref, p1_out);
-        let a2 = canvas.view().port_anchor(store_ref, p2_in);
-        (mounted, a1, a2)
+        let (a1, a2, r2) = canvas.with_view(|v| {
+            (
+                v.port_anchor(store_ref, p1_out),
+                v.port_anchor(store_ref, p2_in),
+                v.node_rect(store_ref, n2),
+            )
+        });
+        (canvas.mounted_node_count(), a1, a2, r2)
     });
     assert_eq!(mounted, 2);
     let a1 = p1_anchor.expect("p1 measured");
     let a2 = p2_anchor.expect("p2 measured");
+    let r2 = n2_rect.expect("n2 measured");
 
-    // Drag wire from p1_out to p2_in -> creates a real edge!
+    // 2. Clicking NodeCard BODY selects & raises n2 WITHOUT dragging it!
+    let body_pt = point(
+        px(r2.origin.x + r2.size.width * 0.5),
+        px(r2.origin.y + r2.size.height - 8.0),
+    );
+    visual.simulate_mouse_down(body_pt, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        point(body_pt.x + px(40.0), body_pt.y + px(20.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(body_pt.x + px(40.0), body_pt.y + px(20.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let (n2_selected, n2_pos) = visual.update(|_, cx| {
+        (
+            canvas_entity.read(cx).is_node_selected(n2),
+            store.read(cx).graph().nodes[&n2].pos,
+        )
+    });
+    assert!(n2_selected, "clicking NodeCard body must select the node");
+    assert_eq!(
+        n2_pos,
+        CanvasPoint::new(360.0, 60.0),
+        "dragging on NodeCard body must NOT drag the card"
+    );
+
+    // 3. Click-to-connect: click p1_out, move across canvas, click p2_in -> creates edge!
     visual.simulate_mouse_down(
+        point(px(a1.point.x), px(a1.point.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
         point(px(a1.point.x), px(a1.point.y)),
         MouseButton::Left,
         Modifiers::none(),
     );
     visual.simulate_mouse_move(
         point(px(a2.point.x), px(a2.point.y)),
-        Some(MouseButton::Left),
+        None,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_down(
+        point(px(a2.point.x), px(a2.point.y)),
+        MouseButton::Left,
         Modifiers::none(),
     );
     visual.simulate_mouse_up(
@@ -118,11 +192,13 @@ fn canvas_mounts_measures_drags_and_connects_ports(cx: &mut TestAppContext) {
         Modifiers::none(),
     );
     visual.run_until_parked();
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().edges.len()),
+        1,
+        "click-to-connect across canvas must create an edge"
+    );
 
-    let edge_count = visual.update(|_, cx| store.read(cx).graph().edges.len());
-    assert_eq!(edge_count, 1, "dragging wire between ports creates an edge");
-
-    // Drag node 1 header by (+50, +30)
+    // 4. Drag node 1 header by (+50, +30)
     visual.simulate_mouse_down(
         point(px(100.0), px(72.0)),
         MouseButton::Left,
@@ -139,98 +215,399 @@ fn canvas_mounts_measures_drags_and_connects_ports(cx: &mut TestAppContext) {
         Modifiers::none(),
     );
     visual.run_until_parked();
-
     let pos_after = visual.update(|_, cx| store.read(cx).graph().nodes[&n1].pos);
     assert!((pos_after.x - 90.0).abs() < 2.0, "got {pos_after:?}");
     assert!((pos_after.y - 90.0).abs() < 2.0, "got {pos_after:?}");
 }
 
-/// Minimal controlled external domain proving zero-ceremony external ownership.
-struct ExternalDomain {
-    inner: GraphStore,
-    changes_received: Arc<AtomicUsize>,
-}
-
-impl GraphSource for ExternalDomain {
-    fn revision(&self) -> u64 {
-        self.inner.revision()
-    }
-    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
-        self.inner.node(id)
-    }
-    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
-        self.inner.for_each_node(f);
-    }
-    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
-        self.inner.port(id)
-    }
-    fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
-        self.inner.for_each_node_port(node, f);
-    }
-    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
-        self.inner.edge(id)
-    }
-    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
-        self.inner.for_each_edge(f);
-    }
-    fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {
-        self.inner.for_each_port_edge(port, f);
-    }
-    fn for_each_node_edge(&self, node: NodeId, f: &mut dyn FnMut(EdgeId)) {
-        self.inner.for_each_node_edge(node, f);
-    }
-}
-
-impl CanvasDataSource for ExternalDomain {
-    fn node_data(&self, id: NodeId) -> Option<&Value> {
-        self.inner.node_data(id)
-    }
-    fn policy(&self) -> GraphPolicy {
-        self.inner.policy()
-    }
-    fn validate_connection(&self, from: PortId, to: PortId) -> Result<(), String> {
-        self.inner.validate_connection(from, to)
-    }
-    fn apply_changes(&mut self, changes: &[GraphChange]) {
-        self.changes_received
-            .fetch_add(changes.len(), Ordering::SeqCst);
-        let _ = self.inner.apply_changes(changes);
-    }
-    fn update_node_data(
-        &mut self,
-        node: NodeId,
-        coalesce_key: Option<&str>,
-        f: &mut dyn FnMut(&mut Value),
-    ) {
-        CanvasDataSource::update_node_data(&mut self.inner, node, coalesce_key, f);
-    }
-    fn add_port(&mut self, port: Port) {
-        CanvasDataSource::add_port(&mut self.inner, port);
-    }
-    fn remove_port(&mut self, port: PortId) {
-        CanvasDataSource::remove_port(&mut self.inner, port);
-    }
-}
-
 #[open_gpui::test]
-fn controlled_external_domain_receives_changes_directly(cx: &mut TestAppContext) {
-    let registry = demo_registry();
+fn wheel_direction_pinch_zoom_drag_at_zoom_and_origin_alignment(cx: &mut TestAppContext) {
+    let registry = demo_registry(false);
     let mut graph = Graph::new();
-    let n1 = registry
-        .spawn_into(&mut graph, "demo.node", CanvasPoint::new(50.0, 50.0))
-        .unwrap();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let domain = cx.new(|_| ExternalDomain {
-        inner: GraphStore::new(graph),
-        changes_received: Arc::clone(&counter),
-    });
+    // Node with centered origin (0.5, 0.5) at canvas (300, 200)!
+    let n1 = graph.add_node(
+        Node::new(
+            "demo.node",
+            CanvasPoint::new(300.0, 200.0),
+            DemoData {
+                label: "Centered".into(),
+                text: String::new(),
+            },
+        )
+        .with_origin((0.5, 0.5)),
+    );
+    let _p_in = graph.add_port(PortDef::input("in", "In").to_port(n1));
+    let _p_out = graph.add_port(PortDef::output("out", "Out").to_port(n1));
 
-    let win = cx.open_window(size(px(800.0), px(600.0)), move |_window, cx| {
-        GraphCanvas::new(domain, registry, cx)
+    let store = cx.new(|_| GraphStore::new(graph));
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx).with_input_preset(InputPreset::Mouse)
     });
     let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
     visual.run_until_parked();
     let canvas_entity = win.entity(&visual).unwrap();
+
+    // 1. Verify centered origin rect: top-left must be at (300 - W/2, 200 - H/2)
+    let rect = visual.update(|_, cx| {
+        let canvas = canvas_entity.read(cx);
+        canvas
+            .with_view(|v| v.node_rect(store.read(cx), n1))
+            .unwrap()
+    });
+    assert!((rect.origin.x - (300.0 - rect.size.width * 0.5)).abs() < 1.5);
+    assert!((rect.origin.y - (200.0 - rect.size.height * 0.5)).abs() < 1.5);
+
+    // Dragging the centered node's header at its visual top-left + (width/2, 12) must move it!
+    let header_pt = point(
+        px(rect.origin.x + rect.size.width * 0.5),
+        px(rect.origin.y + 12.0),
+    );
+    visual.simulate_mouse_down(header_pt, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        point(header_pt.x + px(40.0), header_pt.y + px(25.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(header_pt.x + px(40.0), header_pt.y + px(25.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let moved_pos = visual.update(|_, cx| store.read(cx).graph().nodes[&n1].pos);
+    assert!(
+        (moved_pos.x - 340.0).abs() < 2.0 && (moved_pos.y - 225.0).abs() < 2.0,
+        "origin=(0.5, 0.5) node header hit-test & drag must align visually (got {moved_pos:?})"
+    );
+
+    // 2. Scroll wheel UP (+delta.y) must zoom IN!
+    let zoom_before = visual.update(|_, cx| canvas_entity.read(cx).viewport().zoom);
+    visual.simulate_event(ScrollEvent {
+        position: point(px(500.0), px(350.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(60.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    let zoom_after_wheel = visual.update(|_, cx| canvas_entity.read(cx).viewport().zoom);
+    assert!(
+        zoom_after_wheel > zoom_before,
+        "wheel UP (+delta.y) must zoom IN (before={zoom_before}, after={zoom_after_wheel})"
+    );
+
+    // 3. Trackpad PinchEvent (+delta) must zoom IN anchored at cursor!
+    let pinch_anchor = point(px(400.0), px(300.0));
+    let canvas_pt_before = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .viewport()
+            .canvas_point_at_screen(jellyflow::ViewPoint::new(400.0, 300.0))
+            .unwrap()
+    });
+    visual.simulate_event(PinchEvent {
+        position: pinch_anchor,
+        delta: 0.25,
+        modifiers: Modifiers::none(),
+        phase: TouchPhase::Moved,
+    });
+    visual.run_until_parked();
+    let (zoom_after_pinch, canvas_pt_after) = visual.update(|_, cx| {
+        let vp = canvas_entity.read(cx).viewport();
+        (
+            vp.zoom,
+            vp.canvas_point_at_screen(jellyflow::ViewPoint::new(400.0, 300.0))
+                .unwrap(),
+        )
+    });
+    assert!(zoom_after_pinch > zoom_after_wheel);
+    assert!((canvas_pt_after.x - canvas_pt_before.x).abs() < 1.0);
+    assert!((canvas_pt_after.y - canvas_pt_before.y).abs() < 1.0);
+
+    // 4. Dragging at zoom != 1.0 tracks 1:1 in screen pixels!
+    visual.update(|_, cx| {
+        canvas_entity.update(cx, |c, cx| {
+            c.set_viewport(
+                ViewportTransform::new(CanvasPoint::default(), 0.5).unwrap(),
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    let rect_zoomed = visual.update(|_, cx| {
+        let canvas = canvas_entity.read(cx);
+        canvas
+            .with_view(|v| v.node_rect(store.read(cx), n1))
+            .unwrap()
+    });
+    let screen_header = point(
+        px((rect_zoomed.origin.x + rect_zoomed.size.width * 0.5) * 0.5),
+        px((rect_zoomed.origin.y + 12.0) * 0.5),
+    );
+    let pos_before_zdrag = visual.update(|_, cx| store.read(cx).graph().nodes[&n1].pos);
+    visual.simulate_mouse_down(screen_header, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        point(screen_header.x + px(20.0), screen_header.y + px(10.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(screen_header.x + px(20.0), screen_header.y + px(10.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let pos_after_zdrag = visual.update(|_, cx| store.read(cx).graph().nodes[&n1].pos);
+    // +20px screen at 0.5x zoom = +40 canvas units; +10px = +20 canvas units!
+    assert!(
+        (pos_after_zdrag.x - (pos_before_zdrag.x + 40.0)).abs() < 2.0
+            && (pos_after_zdrag.y - (pos_before_zdrag.y + 20.0)).abs() < 2.0,
+        "drag at 0.5x zoom failed: before={pos_before_zdrag:?} after={pos_after_zdrag:?}"
+    );
+}
+
+#[open_gpui::test]
+fn text_input_focus_isolation_and_overview_mode_port_preservation(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.init_colors();
+        init_text_input(cx);
+        set_app_theme_mode(cx, ThemeMode::Dark).unwrap();
+    });
+
+    let registry = demo_registry(true);
+    let mut graph = Graph::new();
+    let (_n1, _p1_in, p1_out) =
+        spawn_demo_node(&mut graph, "Editable", CanvasPoint::new(40.0, 60.0));
+    let (_n2, p2_in, _p2_out) =
+        spawn_demo_node(&mut graph, "Target", CanvasPoint::new(360.0, 60.0));
+    graph.add_edge(Edge::new(p1_out, p2_in).with_label("exec"));
+
+    let store = cx.new(|_| GraphStore::new(graph));
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx).with_overview_zoom_threshold(Some(0.6))
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let canvas_entity = win.entity(&visual).unwrap();
+
+    // Enter overview mode (zoom = 0.4 < 0.6) and drag n1 -> port anchor MUST move with n1!
+    let port_before = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .with_view(|v| v.port_anchor(store.read(cx), p1_out).unwrap().point)
+    });
+    visual.update(|_, cx| {
+        canvas_entity.update(cx, |c, cx| {
+            c.set_viewport(
+                ViewportTransform::new(CanvasPoint::default(), 0.4).unwrap(),
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+
+    let overview_center = point(px((40.0 + 100.0) * 0.4), px((60.0 + 40.0) * 0.4));
+    visual.simulate_mouse_down(overview_center, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        point(overview_center.x + px(40.0), overview_center.y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(overview_center.x + px(40.0), overview_center.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+
+    let port_after = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .with_view(|v| v.port_anchor(store.read(cx), p1_out).unwrap().point)
+    });
+    assert!(
+        (port_after.x - (port_before.x + 100.0)).abs() < 3.0,
+        "overview mode must preserve & reproject ports on drag (before={port_before:?}, after={port_after:?})"
+    );
+}
+
+/// Zero-ceremony strongly typed custom external domain (NO GraphStore, NO serde_json::Value,
+/// NO manual edge reverse indices — relies on GraphSource's default O(E) helpers!).
+struct DialogueProject {
+    revision: u64,
+    lines: BTreeMap<NodeId, (CanvasPoint, String)>,
+    ports: BTreeMap<PortId, (NodeId, String, PortDirection)>,
+    links: BTreeMap<EdgeId, (PortId, PortId)>,
+    changes_received: Arc<AtomicUsize>,
+}
+
+impl GraphSource for DialogueProject {
+    fn revision(&self) -> Option<u64> {
+        Some(self.revision)
+    }
+    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+        let (pos, _) = self.lines.get(&id)?;
+        Some(NodeFacts {
+            id,
+            kind: Cow::Borrowed("dialogue.line"),
+            pos: *pos,
+            size: Some(CanvasSize::new(180.0, 80.0)),
+            origin: (0.0, 0.0),
+            hidden: false,
+            draggable: None,
+            selectable: None,
+            deletable: None,
+        })
+    }
+    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+        for &id in self.lines.keys() {
+            if let Some(facts) = self.node(id) {
+                f(facts);
+            }
+        }
+    }
+    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
+        let (node, key, direction) = self.ports.get(&id)?;
+        Some(PortFacts {
+            id,
+            node: *node,
+            key: Cow::Borrowed(key),
+            direction: *direction,
+            capacity: jellyflow::PortCapacity::default_for_direction(*direction),
+            side: None,
+        })
+    }
+    fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
+        for (&id, (owner, _, _)) in &self.ports {
+            if *owner == node
+                && let Some(p) = self.port(id)
+            {
+                f(p);
+            }
+        }
+    }
+    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
+        let &(from, to) = self.links.get(&id)?;
+        Some(EdgeFacts {
+            id,
+            from,
+            to,
+            route: jellyflow::EdgeRoute::bezier(),
+            label: None,
+            hidden: false,
+            selectable: None,
+            deletable: None,
+            reconnectable: None,
+            interaction_width: None,
+        })
+    }
+    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
+        for &id in self.links.keys() {
+            if let Some(e) = self.edge(id) {
+                f(e);
+            }
+        }
+    }
+}
+
+impl CanvasDataSource for DialogueProject {
+    fn policy(&self) -> GraphPolicy {
+        GraphPolicy::default()
+    }
+    fn apply_changes(&mut self, changes: &[GraphChange]) {
+        self.changes_received
+            .fetch_add(changes.len(), Ordering::SeqCst);
+        for change in changes {
+            if let GraphChange::MoveNodes(moves) = change {
+                for &(id, pos) in moves {
+                    if let Some(entry) = self.lines.get_mut(&id) {
+                        entry.0 = pos;
+                    }
+                }
+            }
+        }
+        self.revision += 1;
+    }
+}
+
+struct DialogueNodeView {
+    ctx: NodeContext<DialogueProject>,
+}
+
+impl Render for DialogueNodeView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let line = self.ctx.read_source(cx, |proj| {
+            proj.lines
+                .get(&self.ctx.node_id())
+                .map_or_else(String::new, |(_, text)| text.clone())
+        });
+        NodeCard::new("Dialogue")
+            .width(180.0)
+            .row(div().text_xs().child(line))
+            .build(&self.ctx, cx)
+    }
+}
+
+#[open_gpui::test]
+fn typed_external_domain_and_context_menu_targets_work_with_zero_json(cx: &mut TestAppContext) {
+    let n1 = NodeId::new();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let domain = cx.new(|_| DialogueProject {
+        revision: 0,
+        lines: BTreeMap::from([(n1, (CanvasPoint::new(50.0, 50.0), "Welcome hero!".into()))]),
+        ports: BTreeMap::new(),
+        links: BTreeMap::new(),
+        changes_received: Arc::clone(&counter),
+    });
+
+    let mut reg = NodeRegistry::<DialogueProject>::new();
+    reg.register(NodeDef::new("dialogue.line", "Dialogue", |ctx, _, cx| {
+        cx.new(|_| DialogueNodeView { ctx })
+    }));
+
+    let last_target = Arc::new(std::sync::Mutex::new(None::<ContextMenuTarget>));
+    let target_cb = Arc::clone(&last_target);
+
+    let win = cx.open_window(size(px(800.0), px(600.0)), move |_window, cx| {
+        GraphCanvas::new(domain, reg, cx).with_on_context_menu(
+            move |ev: CanvasContextMenuEvent, _, _| {
+                *target_cb.lock().unwrap() = Some(ev.target);
+            },
+        )
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let canvas_entity = win.entity(&visual).unwrap();
+
+    // Right-click on the node -> ContextMenuTarget::Node(n1)
+    visual.simulate_mouse_down(
+        point(px(100.0), px(80.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        *last_target.lock().unwrap(),
+        Some(ContextMenuTarget::Node(n1))
+    );
+
+    // Right-click on empty background -> ContextMenuTarget::Background
+    visual.simulate_mouse_down(
+        point(px(600.0), px(500.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        *last_target.lock().unwrap(),
+        Some(ContextMenuTarget::Background)
+    );
 
     visual.update(|_, cx| {
         canvas_entity.update(cx, |canvas, cx| {
@@ -244,5 +621,4 @@ fn controlled_external_domain_receives_changes_directly(cx: &mut TestAppContext)
         });
     });
     assert_eq!(counter.load(Ordering::SeqCst), 1);
-    let _ = Rc::new(());
 }

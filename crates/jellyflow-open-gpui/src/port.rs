@@ -30,9 +30,8 @@ pub struct PortVisualState {
 pub(crate) type PortMouseDownHandler = Rc<dyn Fn(PortId, Point<Pixels>, &mut Window, &mut App)>;
 
 /// Single-element declarative port handle that measures itself into [`SceneGeometryBridge`],
-/// provides a forgiving `>= 22px` hit target, and initiates or completes wire connections on press.
-///
-/// Note: `open-gpui` provides a blanket `IntoElement` for all `Element` types.
+/// provides a zoom-invariant forgiving screen-space hit target, and initiates or completes wire
+/// connections on press.
 pub struct PortHandle {
     node: NodeId,
     port: PortId,
@@ -103,9 +102,12 @@ impl Element for PortHandle {
         self.bridge
             .record_port(self.node, self.port, bounds, self.side);
 
-        // Expand interactive hit area to at least `hit_diameter` centered on the marker.
-        let w = bounds.size.width.max(px(self.hit_diameter));
-        let h = bounds.size.height.max(px(self.hit_diameter));
+        // Expand interactive hit area inversely by viewport zoom so the hit target stays roughly
+        // `hit_diameter` screen pixels across zoom levels without ballooning onto adjacent inputs.
+        let zoom = self.bridge.zoom().max(0.05);
+        let target_layout = (self.hit_diameter / zoom).clamp(12.0, 56.0);
+        let w = bounds.size.width.max(px(target_layout));
+        let h = bounds.size.height.max(px(target_layout));
         let hit_bounds = Bounds::new(
             point(
                 bounds.origin.x - (w - bounds.size.width) * 0.5,

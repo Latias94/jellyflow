@@ -3,12 +3,13 @@ use std::collections::BTreeSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewSize};
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{EdgeEndpoint, HandlePosition, PortDirection};
-use crate::routing::{EdgeEndpointPosition, EdgePath, EdgePosition, bezier_edge_path};
-use crate::store::{
-    ConnectionDecision, ConnectionRejection, ConnectionValidator, GraphChange, GraphPolicy,
-    GraphSource, evaluate_connection,
+use crate::model::{EdgeEndpoint, HandlePosition, PortCapacity, PortDirection};
+use crate::policy::{
+    ConnectionDecision, ConnectionMode, ConnectionRejection, ConnectionValidator, GraphPolicy,
+    evaluate_connection,
 };
+use crate::routing::{EdgeEndpointPosition, EdgePath, EdgePosition, bezier_edge_path};
+use crate::store::{GraphChange, GraphSource};
 use crate::view::{CanvasView, Selection, SelectionMode};
 use crate::viewport::{ViewportConstraints, pan_viewport, zoom_viewport};
 
@@ -128,7 +129,7 @@ pub struct InteractionOutput {
     pub dropped_wire: Option<WireDrop>,
     /// True if visual state (selection, drag preview, viewport, hover) changed.
     pub needs_redraw: bool,
-    /// True while pointer is near viewport edge during drag/marquee/connect and needs tick frames.
+    /// True while pointer is near viewport edge during active drag/marquee/wire-drag.
     pub needs_tick: bool,
 }
 
@@ -146,6 +147,15 @@ struct AxisSnapLock {
     candidate_feature: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ConnectPhase {
+    Pressed {
+        start_view: ViewPoint,
+        dragged: bool,
+    },
+    ClickArmed,
+}
+
 #[derive(Debug, Clone)]
 enum InteractionMode {
     Idle,
@@ -154,6 +164,7 @@ enum InteractionMode {
         start_view: ViewPoint,
         start_canvas: CanvasPoint,
         selection_mode: SelectionMode,
+        deferred_toggle_deselect: bool,
     },
     DraggingNodes {
         origins: Vec<(NodeId, CanvasPoint)>,
@@ -183,10 +194,10 @@ enum InteractionMode {
         from_port: PortId,
         from_node: NodeId,
         from_direction: PortDirection,
-        start_view: ViewPoint,
+        reverse_preview: bool,
+        phase: ConnectPhase,
         current_view: ViewPoint,
         current_canvas: CanvasPoint,
-        has_dragged: bool,
         reconnecting: Option<(EdgeId, EdgeEndpoint)>,
         snapped_target: Option<(PortId, ConnectionDecision)>,
     },
@@ -234,6 +245,64 @@ impl CanvasController {
         matches!(self.mode, InteractionMode::Connecting { .. })
     }
 
+    /// True when the controller is actively capturing a held pointer gesture (drag/pan/marquee/
+    /// pressed wire). False when idle or waiting in `ClickArmed` click-to-connect mode.
+    #[must_use]
+    pub fn is_pointer_captured(&self) -> bool {
+        !matches!(
+            self.mode,
+            InteractionMode::Idle
+                | InteractionMode::Connecting {
+                    phase: ConnectPhase::ClickArmed,
+                    ..
+                }
+        )
+    }
+
+    #[must_use]
+    pub fn hovered_port(&self) -> Option<PortId> {
+        self.hovered_port
+    }
+
+    #[must_use]
+    pub fn hovered_edge(&self) -> Option<EdgeId> {
+        self.hovered_edge
+    }
+
+    /// O(1) lookup of the currently snapped connection target and whether it is valid.
+    #[must_use]
+    pub fn connection_preview_target(&self) -> Option<(PortId, bool)> {
+        match &self.mode {
+            InteractionMode::Connecting {
+                snapped_target: Some((pid, decision)),
+                ..
+            } => Some((*pid, decision.is_allowed())),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_dragging_nodes(&self) -> bool {
+        matches!(self.mode, InteractionMode::DraggingNodes { .. })
+    }
+
+    #[must_use]
+    pub fn drag_delta(&self) -> CanvasPoint {
+        match &self.mode {
+            InteractionMode::DraggingNodes { delta, .. } => *delta,
+            _ => CanvasPoint::default(),
+        }
+    }
+
+    /// Clears transient hover state when the pointer leaves the canvas.
+    pub fn on_pointer_leave(&mut self) -> InteractionOutput {
+        let changed = self.hovered_port.take().is_some() || self.hovered_edge.take().is_some();
+        InteractionOutput {
+            needs_redraw: changed,
+            ..InteractionOutput::default()
+        }
+    }
+
     pub fn cancel(&mut self) -> InteractionOutput {
         if matches!(self.mode, InteractionMode::Idle) {
             return InteractionOutput::default();
@@ -245,39 +314,108 @@ impl CanvasController {
         }
     }
 
-    /// Handles pointer press on a node card or its explicit drag handle.
-    pub fn on_node_pointer_down(
+    /// Selects and raises `node` without starting a drag gesture (ideal for clicks on a node body
+    /// or inner widget where the user is interacting with controls, not dragging the card).
+    pub fn select_node_only<S: GraphSource + ?Sized>(
         &mut self,
-        source: &dyn GraphSource,
+        source: &S,
+        view: &mut CanvasView,
+        node: NodeId,
+        selection_mode: SelectionMode,
+        policy: &GraphPolicy,
+    ) -> InteractionOutput {
+        let mut needs_redraw = !self.is_idle();
+        self.mode = InteractionMode::Idle;
+        let Some(facts) = source.node(node) else {
+            return InteractionOutput {
+                needs_redraw,
+                ..InteractionOutput::default()
+            };
+        };
+        if policy.node_selectable(&facts) {
+            let already_selected = view.selection.nodes.contains(&node);
+            if selection_mode != SelectionMode::Replace
+                || !already_selected
+                || view.selection.nodes.len() > 1
+                || !view.selection.edges.is_empty()
+            {
+                view.selection.select_node(node, selection_mode);
+                needs_redraw = true;
+            }
+            if view.bring_to_front(node) {
+                needs_redraw = true;
+            }
+        }
+        InteractionOutput {
+            needs_redraw,
+            ..InteractionOutput::default()
+        }
+    }
+
+    /// Handles pointer press on a node card's drag handle (selects, raises, and arms drag).
+    pub fn on_node_pointer_down<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
         view: &mut CanvasView,
         node: NodeId,
         pos: ViewPoint,
         selection_mode: SelectionMode,
         policy: &GraphPolicy,
     ) -> InteractionOutput {
+        let was_active = !self.is_idle();
         let Some(facts) = source.node(node) else {
-            return InteractionOutput::default();
+            self.mode = InteractionMode::Idle;
+            return InteractionOutput {
+                needs_redraw: was_active,
+                ..InteractionOutput::default()
+            };
         };
         let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
             return InteractionOutput::default();
         };
 
-        let mut needs_redraw = false;
-        if policy.node_selectable(facts) {
+        let mut needs_redraw = was_active;
+        let mut deferred_toggle_deselect = false;
+        if policy.node_selectable(&facts) {
             let already_selected = view.selection.nodes.contains(&node);
-            if selection_mode != SelectionMode::Replace || !already_selected {
-                view.selection.select_node(node, selection_mode);
+            match selection_mode {
+                SelectionMode::Replace => {
+                    if !already_selected {
+                        view.selection.select_node(node, SelectionMode::Replace);
+                        needs_redraw = true;
+                    }
+                }
+                SelectionMode::Add => {
+                    if !already_selected {
+                        view.selection.select_node(node, SelectionMode::Add);
+                        needs_redraw = true;
+                    }
+                }
+                SelectionMode::Toggle => {
+                    if already_selected {
+                        // Defer deselecting until pointer-up without drag so Cmd/Ctrl+drag still
+                        // drags the selected group cleanly.
+                        deferred_toggle_deselect = true;
+                    } else {
+                        view.selection.select_node(node, SelectionMode::Toggle);
+                        needs_redraw = true;
+                    }
+                }
+            }
+            if view.bring_to_front(node) {
                 needs_redraw = true;
             }
-            view.bring_to_front(node);
         }
 
-        if policy.node_draggable(facts) {
+        if policy.node_draggable(&facts) {
+            self.hovered_port = None;
+            self.hovered_edge = None;
             self.mode = InteractionMode::PendingNodeDrag {
                 node,
                 start_view: pos,
                 start_canvas,
                 selection_mode,
+                deferred_toggle_deselect,
             };
         } else {
             self.mode = InteractionMode::Idle;
@@ -289,12 +427,62 @@ impl CanvasController {
         }
     }
 
-    /// Handles pointer press on a port handle (starting a new wire, completing click-to-connect,
-    /// or detaching/reconnecting an existing edge on a single-capacity input port).
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_port_pointer_down(
+    /// Directly begins reconnecting one endpoint of `edge_id` (useful for floating endpoint handles
+    /// on selected edges, including `EdgeEndpoint::Source` and `PortCapacity::Multi` ports).
+    pub fn begin_edge_reconnect<S: GraphSource + ?Sized>(
         &mut self,
-        source: &dyn GraphSource,
+        source: &S,
+        view: &CanvasView,
+        edge_id: EdgeId,
+        endpoint: EdgeEndpoint,
+        pos: ViewPoint,
+        policy: &GraphPolicy,
+    ) -> InteractionOutput {
+        let Some(edge) = source.edge(edge_id) else {
+            return InteractionOutput::default();
+        };
+        if !policy.edge_reconnectable(&edge, endpoint) {
+            return InteractionOutput::default();
+        }
+        let anchor_id = match endpoint {
+            EdgeEndpoint::Target => edge.from,
+            EdgeEndpoint::Source => edge.to,
+        };
+        let Some(anchor_port) = source.port(anchor_id) else {
+            return InteractionOutput::default();
+        };
+        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
+            return InteractionOutput::default();
+        };
+        self.hovered_port = None;
+        self.hovered_edge = None;
+        let reverse_preview = endpoint == EdgeEndpoint::Source;
+        self.mode = InteractionMode::Connecting {
+            from_port: anchor_port.id,
+            from_node: anchor_port.node,
+            from_direction: anchor_port.direction,
+            reverse_preview,
+            phase: ConnectPhase::Pressed {
+                start_view: pos,
+                dragged: true,
+            },
+            current_view: pos,
+            current_canvas: start_canvas,
+            reconnecting: Some((edge_id, endpoint)),
+            snapped_target: None,
+        };
+        InteractionOutput {
+            needs_redraw: true,
+            ..InteractionOutput::default()
+        }
+    }
+
+    /// Handles pointer press on a port handle (starting a new wire, completing click-to-connect,
+    /// or detaching/reconnecting an existing edge on a single-capacity port).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_port_pointer_down<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
         view: &mut CanvasView,
         port_id: PortId,
         pos: ViewPoint,
@@ -308,10 +496,10 @@ impl CanvasController {
             return InteractionOutput::default();
         };
 
-        // If already in click-to-connect mode, clicking a second port attempts to commit.
+        // If already armed in click-to-connect mode, clicking a second port commits (or cancels if same).
         if let InteractionMode::Connecting {
             from_port,
-            has_dragged: false,
+            phase: ConnectPhase::ClickArmed,
             reconnecting,
             ..
         } = self.mode
@@ -326,32 +514,55 @@ impl CanvasController {
             return finish_connection(source, policy, validator, from_port, port_id, reconnecting);
         }
 
-        // If pressing an occupied single-capacity input port with a reconnectable edge,
-        // pull the existing wire off (classic Blender/Rete UX!).
+        // If pressing an occupied single-capacity port with a reconnectable edge,
+        // pull the existing wire off (works for single-capacity In or Out ports and Loose mode).
         let mut reconnecting = None;
-        let mut anchor_port = port;
-        if port.direction == PortDirection::In {
+        let mut anchor_port = port.clone();
+        if port.capacity == PortCapacity::Single {
             let mut incident = Vec::new();
             source.for_each_port_edge(port_id, &mut |eid| incident.push(eid));
             if incident.len() == 1
                 && let Some(edge) = source.edge(incident[0])
-                && edge.to == port_id
-                && policy.edge_reconnectable(edge, EdgeEndpoint::Target)
-                && let Some(other) = source.port(edge.from)
             {
-                reconnecting = Some((edge.id, EdgeEndpoint::Target));
-                anchor_port = other;
+                let endpoint = if edge.to == port_id {
+                    Some((EdgeEndpoint::Target, edge.from))
+                } else if edge.from == port_id {
+                    Some((EdgeEndpoint::Source, edge.to))
+                } else {
+                    None
+                };
+                if let Some((ep, other_id)) = endpoint
+                    && policy.edge_reconnectable(&edge, ep)
+                    && let Some(other) = source.port(other_id)
+                {
+                    reconnecting = Some((edge.id, ep));
+                    anchor_port = other;
+                }
             }
         }
 
+        let reverse_preview = match reconnecting {
+            Some((_, EdgeEndpoint::Source)) => true,
+            Some((_, EdgeEndpoint::Target)) => false,
+            None => {
+                policy.connection_mode == ConnectionMode::Strict
+                    && anchor_port.direction == PortDirection::In
+            }
+        };
+
+        self.hovered_port = None;
+        self.hovered_edge = None;
         self.mode = InteractionMode::Connecting {
             from_port: anchor_port.id,
             from_node: anchor_port.node,
             from_direction: anchor_port.direction,
-            start_view: pos,
+            reverse_preview,
+            phase: ConnectPhase::Pressed {
+                start_view: pos,
+                dragged: false,
+            },
             current_view: pos,
             current_canvas: start_canvas,
-            has_dragged: false,
             reconnecting,
             snapped_target: None,
         };
@@ -363,9 +574,9 @@ impl CanvasController {
     }
 
     /// Handles pointer press on empty canvas background (checking edge pick before pan/marquee).
-    pub fn on_canvas_pointer_down(
+    pub fn on_canvas_pointer_down<S: GraphSource + ?Sized>(
         &mut self,
-        source: &dyn GraphSource,
+        source: &S,
         view: &mut CanvasView,
         pos: ViewPoint,
         action: CanvasPressAction,
@@ -381,17 +592,16 @@ impl CanvasController {
         }
 
         if action == CanvasPressAction::Pan {
+            self.hovered_port = None;
+            self.hovered_edge = None;
             self.mode = InteractionMode::Panning { last_view: pos };
-            return InteractionOutput {
-                needs_redraw: false,
-                ..InteractionOutput::default()
-            };
+            return InteractionOutput::default();
         }
 
         // Check if clicking an edge first.
         if let Some(edge_id) = view.pick_edge(source, pos, self.config.edge_pick_radius_px)
             && let Some(edge) = source.edge(edge_id)
-            && policy.edge_selectable(edge)
+            && policy.edge_selectable(&edge)
         {
             view.selection.select_edge(edge_id, selection_mode);
             self.mode = InteractionMode::Idle;
@@ -405,6 +615,8 @@ impl CanvasController {
             return InteractionOutput::default();
         };
         let baseline = view.selection.clone();
+        self.hovered_port = None;
+        self.hovered_edge = None;
         self.mode = InteractionMode::PendingMarquee {
             start_view: pos,
             start_canvas,
@@ -416,9 +628,9 @@ impl CanvasController {
 
     /// Handles pointer movement across idle hover, node drag, pan, marquee, and wire drag.
     #[allow(clippy::too_many_arguments)]
-    pub fn on_pointer_move(
+    pub fn on_pointer_move<S: GraphSource + ?Sized>(
         &mut self,
-        source: &dyn GraphSource,
+        source: &S,
         view: &mut CanvasView,
         pos: ViewPoint,
         viewport_size: ViewSize,
@@ -465,12 +677,19 @@ impl CanvasController {
                 }
                 let node_id = *node;
                 let start_canvas = *start_canvas;
-                let mut moving_ids: Vec<NodeId> = if view.selection.nodes.contains(&node_id) {
-                    view.selection.nodes.iter().copied().collect()
+                // Put grabbed `node_id` first so multi-node grid snap anchors to the grabbed node.
+                let mut moving_ids = Vec::new();
+                if view.selection.nodes.contains(&node_id) {
+                    moving_ids.push(node_id);
+                    for &id in &view.selection.nodes {
+                        if id != node_id {
+                            moving_ids.push(id);
+                        }
+                    }
                 } else {
-                    vec![node_id]
-                };
-                moving_ids.retain(|&id| source.node(id).is_some_and(|n| policy.node_draggable(n)));
+                    moving_ids.push(node_id);
+                }
+                moving_ids.retain(|&id| source.node(id).is_some_and(|n| policy.node_draggable(&n)));
                 let origins: Vec<(NodeId, CanvasPoint)> = moving_ids
                     .into_iter()
                     .filter_map(|id| source.node(id).map(|n| (id, n.pos)))
@@ -481,9 +700,11 @@ impl CanvasController {
                 }
                 let raw_delta =
                     CanvasPoint::new(canvas_pos.x - start_canvas.x, canvas_pos.y - start_canvas.y);
-                let (delta, guides, locks) = self.snap_drag_delta(
+                let (delta, guides, locks) = snap_drag_delta_with_config(
+                    self.config,
                     source,
                     view,
+                    viewport_size,
                     &origins,
                     raw_delta,
                     AlignmentSnapLocks::default(),
@@ -514,13 +735,13 @@ impl CanvasController {
                 *current_view = pos;
                 let raw_delta =
                     CanvasPoint::new(canvas_pos.x - start_canvas.x, canvas_pos.y - start_canvas.y);
-                let origins_clone = origins.clone();
                 let prev_locks = *locks;
                 let (snapped, next_guides, next_locks) = snap_drag_delta_with_config(
                     self.config,
                     source,
                     view,
-                    &origins_clone,
+                    viewport_size,
+                    origins,
                     raw_delta,
                     prev_locks,
                 );
@@ -537,7 +758,9 @@ impl CanvasController {
             InteractionMode::Panning { last_view } => {
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
-                if let Some(next) = pan_viewport(view.viewport, delta, self.constraints) {
+                if let Some(next) = pan_viewport(view.viewport, delta, self.constraints)
+                    && next != view.viewport
+                {
                     view.viewport = next;
                     return InteractionOutput {
                         needs_redraw: true,
@@ -610,38 +833,45 @@ impl CanvasController {
 
             InteractionMode::Connecting {
                 from_port,
-                start_view,
+                phase,
                 current_view,
                 current_canvas,
-                has_dragged,
                 reconnecting,
                 snapped_target,
                 ..
             } => {
                 *current_view = pos;
                 *current_canvas = canvas_pos;
-                if !*has_dragged
+                if let ConnectPhase::Pressed {
+                    start_view,
+                    dragged,
+                } = phase
+                    && !*dragged
                     && start_view.distance_to(pos) >= self.config.connection_drag_threshold_px
                 {
-                    *has_dragged = true;
+                    *dragged = true;
                 }
                 let from_id = *from_port;
                 let ignoring_edge = reconnecting.map(|(eid, _)| eid);
-                let prev_target = snapped_target.as_ref().map(|(pid, _)| *pid);
+                let prev_valid_target = snapped_target
+                    .as_ref()
+                    .and_then(|(pid, decision)| decision.is_allowed().then_some(*pid));
                 *snapped_target = resolve_connection_target(
                     source,
                     view,
                     pos,
                     from_id,
-                    prev_target,
+                    prev_valid_target,
                     ignoring_edge,
                     policy,
                     validator,
                     self.config,
                 );
+                let allow_auto_pan = matches!(phase, ConnectPhase::Pressed { .. });
                 InteractionOutput {
                     needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
+                    needs_tick: allow_auto_pan
+                        && !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
                     ..InteractionOutput::default()
                 }
             }
@@ -649,14 +879,25 @@ impl CanvasController {
     }
 
     /// Handles pointer release, committing node drags, marquee, or connections.
-    pub fn on_pointer_up(
+    pub fn on_pointer_up<S: GraphSource + ?Sized>(
         &mut self,
-        source: &dyn GraphSource,
+        source: &S,
         view: &mut CanvasView,
         pos: ViewPoint,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
     ) -> InteractionOutput {
+        // ClickArmed does not have a button held; ignore stray mouse-ups until the next press.
+        if matches!(
+            self.mode,
+            InteractionMode::Connecting {
+                phase: ConnectPhase::ClickArmed,
+                ..
+            }
+        ) {
+            return InteractionOutput::default();
+        }
+
         let mode = std::mem::replace(&mut self.mode, InteractionMode::Idle);
         match mode {
             InteractionMode::Idle | InteractionMode::Panning { .. } => InteractionOutput::default(),
@@ -664,11 +905,25 @@ impl CanvasController {
             InteractionMode::PendingNodeDrag {
                 node,
                 selection_mode,
+                deferred_toggle_deselect,
                 ..
             } => {
+                if deferred_toggle_deselect
+                    && source
+                        .node(node)
+                        .is_some_and(|n| policy.node_selectable(&n))
+                {
+                    view.selection.select_node(node, SelectionMode::Toggle);
+                    return InteractionOutput {
+                        needs_redraw: true,
+                        ..InteractionOutput::default()
+                    };
+                }
                 if selection_mode == SelectionMode::Replace
-                    && view.selection.nodes.len() > 1
-                    && source.node(node).is_some_and(|n| policy.node_selectable(n))
+                    && (view.selection.nodes.len() > 1 || !view.selection.edges.is_empty())
+                    && source
+                        .node(node)
+                        .is_some_and(|n| policy.node_selectable(&n))
                 {
                     view.selection.select_node(node, SelectionMode::Replace);
                     return InteractionOutput {
@@ -717,22 +972,24 @@ impl CanvasController {
                 from_port,
                 from_node,
                 from_direction,
-                has_dragged,
+                reverse_preview,
+                phase,
                 reconnecting,
                 snapped_target,
-                start_view,
                 ..
             } => {
-                if !has_dragged && self.config.connect_on_click {
-                    // Stay armed for click-to-connect!
+                if matches!(phase, ConnectPhase::Pressed { dragged: false, .. })
+                    && self.config.connect_on_click
+                {
+                    // Arm click-to-connect! Moving the cursor now keeps ClickArmed until next click.
                     self.mode = InteractionMode::Connecting {
                         from_port,
                         from_node,
                         from_direction,
-                        start_view,
+                        reverse_preview,
+                        phase: ConnectPhase::ClickArmed,
                         current_view: pos,
                         current_canvas: pos.to_canvas_point(view.viewport).unwrap_or_default(),
-                        has_dragged: false,
                         reconnecting,
                         snapped_target,
                     };
@@ -782,7 +1039,9 @@ impl CanvasController {
 
     /// Pans the viewport by a screen-pixel delta (wheel/trackpad pan).
     pub fn on_wheel_pan(&self, view: &mut CanvasView, delta: ViewDelta) -> InteractionOutput {
-        if let Some(next) = pan_viewport(view.viewport, delta, self.constraints) {
+        if let Some(next) = pan_viewport(view.viewport, delta, self.constraints)
+            && next != view.viewport
+        {
             view.viewport = next;
             return InteractionOutput {
                 needs_redraw: true,
@@ -806,7 +1065,8 @@ impl CanvasController {
             self.config.min_zoom,
             self.config.max_zoom,
             self.constraints,
-        ) {
+        ) && next != view.viewport
+        {
             view.viewport = next;
             return InteractionOutput {
                 needs_redraw: true,
@@ -817,9 +1077,9 @@ impl CanvasController {
     }
 
     /// Handles semantic keyboard actions (`Escape`, `DeleteSelection`, `SelectAll`, `Nudge`).
-    pub fn on_key(
+    pub fn on_key<S: GraphSource + ?Sized>(
         &mut self,
-        source: &dyn GraphSource,
+        source: &S,
         view: &mut CanvasView,
         action: CanvasKeyAction,
         policy: &GraphPolicy,
@@ -847,14 +1107,14 @@ impl CanvasController {
                     .nodes
                     .iter()
                     .copied()
-                    .filter(|&id| source.node(id).is_some_and(|n| policy.node_deletable(n)))
+                    .filter(|&id| source.node(id).is_some_and(|n| policy.node_deletable(&n)))
                     .collect();
                 let edges: Vec<EdgeId> = view
                     .selection
                     .edges
                     .iter()
                     .copied()
-                    .filter(|&id| source.edge(id).is_some_and(|e| policy.edge_deletable(e)))
+                    .filter(|&id| source.edge(id).is_some_and(|e| policy.edge_deletable(&e)))
                     .collect();
                 if nodes.is_empty() && edges.is_empty() {
                     return InteractionOutput::default();
@@ -868,7 +1128,12 @@ impl CanvasController {
             CanvasKeyAction::SelectAll => {
                 let mut changed = false;
                 source.for_each_node(&mut |node| {
-                    if policy.node_selectable(node) && view.selection.nodes.insert(node.id) {
+                    if policy.node_selectable(&node) && view.selection.nodes.insert(node.id) {
+                        changed = true;
+                    }
+                });
+                source.for_each_edge(&mut |edge| {
+                    if policy.edge_selectable(&edge) && view.selection.edges.insert(edge.id) {
                         changed = true;
                     }
                 });
@@ -881,7 +1146,14 @@ impl CanvasController {
                 if view.selection.nodes.is_empty() || (dx == 0 && dy == 0) {
                     return InteractionOutput::default();
                 }
-                let step = self.config.nudge_step_canvas * if fast { 5.0 } else { 1.0 };
+                let base_step = if self.config.nudge_step_canvas.is_finite()
+                    && self.config.nudge_step_canvas > 0.0
+                {
+                    self.config.nudge_step_canvas
+                } else {
+                    10.0
+                };
+                let step = base_step * if fast { 5.0 } else { 1.0 };
                 let delta = CanvasPoint::new(f32::from(dx) * step, f32::from(dy) * step);
                 let moves: Vec<(NodeId, CanvasPoint)> = view
                     .selection
@@ -891,7 +1163,7 @@ impl CanvasController {
                     .filter_map(|id| {
                         let node = source.node(id)?;
                         policy
-                            .node_draggable(node)
+                            .node_draggable(&node)
                             .then_some((id, node.pos.offset(delta)))
                     })
                     .collect();
@@ -907,10 +1179,10 @@ impl CanvasController {
         }
     }
 
-    /// Advances viewport auto-panning when dragging near the edge of the canvas.
-    pub fn on_tick(
+    /// Advances viewport auto-panning when actively dragging near the edge of the canvas.
+    pub fn on_tick<S: GraphSource + ?Sized>(
         &mut self,
-        source: &dyn GraphSource,
+        source: &S,
         view: &mut CanvasView,
         dt_secs: f32,
         viewport_size: ViewSize,
@@ -923,7 +1195,11 @@ impl CanvasController {
         let pointer = match &self.mode {
             InteractionMode::DraggingNodes { current_view, .. }
             | InteractionMode::Marquee { current_view, .. }
-            | InteractionMode::Connecting { current_view, .. } => *current_view,
+            | InteractionMode::Connecting {
+                current_view,
+                phase: ConnectPhase::Pressed { .. },
+                ..
+            } => *current_view,
             _ => return InteractionOutput::default(),
         };
         let velocity = auto_pan_velocity(pointer, viewport_size, self.config);
@@ -934,6 +1210,9 @@ impl CanvasController {
         let Some(next_vp) = pan_viewport(view.viewport, step, self.constraints) else {
             return InteractionOutput::default();
         };
+        if next_vp == view.viewport {
+            return InteractionOutput::default();
+        }
         view.viewport = next_vp;
         let mut out = self.on_pointer_move(source, view, pointer, viewport_size, policy, validator);
         out.needs_redraw = true;
@@ -944,9 +1223,9 @@ impl CanvasController {
     /// Projects active interaction state into render-ready overlays (drag delta, guides, marquee,
     /// preview wire, hover state).
     #[must_use]
-    pub fn presentation(
+    pub fn presentation<S: GraphSource + ?Sized>(
         &self,
-        source: &dyn GraphSource,
+        source: &S,
         view: &CanvasView,
     ) -> InteractionPresentation {
         let mut out = InteractionPresentation {
@@ -975,7 +1254,7 @@ impl CanvasController {
             InteractionMode::Connecting {
                 from_port,
                 from_node,
-                from_direction,
+                reverse_preview,
                 current_canvas,
                 reconnecting,
                 snapped_target,
@@ -996,15 +1275,16 @@ impl CanvasController {
                                 point: *current_canvas,
                                 position: opposite_side(start_anchor.position),
                             });
-                        let endpoints = match from_direction {
-                            PortDirection::Out => EdgePosition {
-                                source: start_anchor,
-                                target: end_anchor,
-                            },
-                            PortDirection::In => EdgePosition {
+                        let endpoints = if *reverse_preview {
+                            EdgePosition {
                                 source: end_anchor,
                                 target: start_anchor,
-                            },
+                            }
+                        } else {
+                            EdgePosition {
+                                source: start_anchor,
+                                target: end_anchor,
+                            }
                         };
                         bezier_edge_path(endpoints.source, endpoints.target, 0.25)
                     });
@@ -1022,21 +1302,10 @@ impl CanvasController {
         }
         out
     }
-
-    fn snap_drag_delta(
-        &self,
-        source: &dyn GraphSource,
-        view: &CanvasView,
-        origins: &[(NodeId, CanvasPoint)],
-        raw_delta: CanvasPoint,
-        locks: AlignmentSnapLocks,
-    ) -> (CanvasPoint, Vec<AlignmentGuide>, AlignmentSnapLocks) {
-        snap_drag_delta_with_config(self.config, source, view, origins, raw_delta, locks)
-    }
 }
 
-fn finish_connection(
-    source: &dyn GraphSource,
+fn finish_connection<S: GraphSource + ?Sized>(
+    source: &S,
     policy: &GraphPolicy,
     validator: Option<ConnectionValidator<'_>>,
     from_port: PortId,
@@ -1068,37 +1337,52 @@ fn finish_connection(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_connection_target(
-    source: &dyn GraphSource,
+fn resolve_connection_target<S: GraphSource + ?Sized>(
+    source: &S,
     view: &CanvasView,
     pointer: ViewPoint,
     from_port: PortId,
-    previous_target: Option<PortId>,
+    previous_valid_target: Option<PortId>,
     ignoring_edge: Option<EdgeId>,
     policy: &GraphPolicy,
     validator: Option<ConnectionValidator<'_>>,
     config: InteractionConfig,
 ) -> Option<(PortId, ConnectionDecision)> {
-    // Hysteresis: retain previous target if still inside release radius.
-    if let Some(prev) = previous_target
+    let acquire = config.connection_acquire_radius_px.max(0.0);
+    let release = config.connection_release_radius_px.max(acquire);
+
+    // Hysteresis: retain a previously VALID target if still inside release radius and still valid.
+    if let Some(prev) = previous_valid_target
         && let Some(anchor) = view.port_anchor(source, prev)
         && let Some(screen) = view.viewport.screen_point_for_canvas(anchor.point)
-        && screen.distance_to(pointer) <= config.connection_release_radius_px
+        && screen.distance_to(pointer) <= release
     {
         let decision =
             evaluate_connection(source, policy, from_port, prev, ignoring_edge, validator);
-        return Some((prev, decision));
+        if decision.is_allowed() {
+            return Some((prev, decision));
+        }
     }
 
-    let picked = view.pick_port(source, pointer, config.connection_acquire_radius_px, |p| {
-        p.id != from_port
-    })?;
-    let decision = evaluate_connection(source, policy, from_port, picked, ignoring_edge, validator);
-    Some((picked, decision))
+    // Prefer the closest VALID target within acquire radius; fall back to closest rejected target
+    // so invalid ports cannot hijack snapping away from an adjacent valid port.
+    let candidates = view.ports_near(source, pointer, acquire, |p| p.id != from_port);
+    let mut first_rejected = None;
+    for (pid, _) in candidates {
+        let decision =
+            evaluate_connection(source, policy, from_port, pid, ignoring_edge, validator);
+        if decision.is_allowed() {
+            return Some((pid, decision));
+        }
+        if first_rejected.is_none() {
+            first_rejected = Some((pid, decision));
+        }
+    }
+    first_rejected
 }
 
-fn apply_marquee_selection(
-    source: &dyn GraphSource,
+fn apply_marquee_selection<S: GraphSource + ?Sized>(
+    source: &S,
     view: &mut CanvasView,
     policy: &GraphPolicy,
     start: CanvasPoint,
@@ -1112,22 +1396,33 @@ fn apply_marquee_selection(
     let hit_nodes: BTreeSet<NodeId> = view
         .nodes_in_rect(source, rect)
         .into_iter()
-        .filter(|&id| source.node(id).is_some_and(|n| policy.node_selectable(n)))
+        .filter(|&id| source.node(id).is_some_and(|n| policy.node_selectable(&n)))
+        .collect();
+    let hit_edges: BTreeSet<EdgeId> = view
+        .edges_in_rect(source, rect)
+        .into_iter()
+        .filter(|&id| source.edge(id).is_some_and(|e| policy.edge_selectable(&e)))
         .collect();
     match mode {
         SelectionMode::Replace => {
             view.selection.nodes = hit_nodes;
-            view.selection.edges.clear();
+            view.selection.edges = hit_edges;
         }
         SelectionMode::Add => {
             view.selection = baseline.clone();
             view.selection.nodes.extend(hit_nodes);
+            view.selection.edges.extend(hit_edges);
         }
         SelectionMode::Toggle => {
             view.selection = baseline.clone();
             for id in hit_nodes {
                 if !view.selection.nodes.remove(&id) {
                     view.selection.nodes.insert(id);
+                }
+            }
+            for id in hit_edges {
+                if !view.selection.edges.remove(&id) {
+                    view.selection.edges.insert(id);
                 }
             }
         }
@@ -1161,92 +1456,120 @@ fn auto_pan_velocity(
     ViewDelta::new(vx, vy)
 }
 
-fn snap_drag_delta_with_config(
+#[allow(clippy::too_many_arguments)]
+fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     config: InteractionConfig,
-    source: &dyn GraphSource,
+    source: &S,
     view: &CanvasView,
+    viewport_size: ViewSize,
     origins: &[(NodeId, CanvasPoint)],
-    mut delta: CanvasPoint,
+    raw_delta: CanvasPoint,
     locks: AlignmentSnapLocks,
 ) -> (CanvasPoint, Vec<AlignmentGuide>, AlignmentSnapLocks) {
+    let mut delta = raw_delta;
+    let mut guides = Vec::with_capacity(2);
+    let mut x_aligned = false;
+    let mut y_aligned = false;
+    let mut next_locks = AlignmentSnapLocks::default();
+
+    // 1. Evaluate alignment snap per axis against raw_delta FIRST so grid snap never prevents
+    // aligning to off-grid neighbor nodes.
+    if let Some(tol_px) = config
+        .alignment_snap_px
+        .filter(|&t| t.is_finite() && t > 0.0)
+    {
+        let acquire = tol_px / view.viewport.zoom;
+        let release = (tol_px * 1.5) / view.viewport.zoom;
+        let moving_set: BTreeSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
+        let moving: Vec<NodeFeatures> = origins
+            .iter()
+            .filter_map(|&(id, _)| node_features(source, view, id, raw_delta))
+            .collect();
+
+        if !moving.is_empty() {
+            let mut x_snap = locks
+                .x
+                .and_then(|lock| retained_axis_snap(source, view, &moving, lock, true, release));
+            let mut y_snap = locks
+                .y
+                .and_then(|lock| retained_axis_snap(source, view, &moving, lock, false, release));
+            let x_locked = x_snap.is_some();
+            let y_locked = y_snap.is_some();
+
+            // Query only nearby/visible nodes when viewport_size is known (avoids O(M*N) full scans
+            // and phantom guides against nodes far offscreen).
+            let candidate_ids: Vec<NodeId> = if viewport_size.is_positive_finite() {
+                view.visible_nodes(
+                    source,
+                    crate::geometry::ViewRect::new(ViewPoint::default(), viewport_size),
+                    200.0,
+                )
+            } else {
+                let mut all = Vec::new();
+                source.for_each_node(&mut |n| {
+                    if !n.hidden {
+                        all.push(n.id);
+                    }
+                });
+                all
+            };
+
+            for candidate_id in candidate_ids {
+                if moving_set.contains(&candidate_id) {
+                    continue;
+                }
+                let Some(bounds) = view.node_rect(source, candidate_id) else {
+                    continue;
+                };
+                let cx = axis_features(bounds.origin.x, bounds.size.width);
+                let cy = axis_features(bounds.origin.y, bounds.size.height);
+                for m in &moving {
+                    if !x_locked {
+                        x_snap = best_axis_snap(x_snap, m.node, candidate_id, m.x, cx, acquire);
+                    }
+                    if !y_locked {
+                        y_snap = best_axis_snap(y_snap, m.node, candidate_id, m.y, cy, acquire);
+                    }
+                }
+            }
+
+            if let Some(x) = x_snap {
+                delta.x += x.adjustment;
+                x_aligned = true;
+                guides.push(AlignmentGuide {
+                    axis: AlignmentAxis::Vertical,
+                    coordinate: x.coordinate,
+                });
+                next_locks.x = Some(x.lock());
+            }
+            if let Some(y) = y_snap {
+                delta.y += y.adjustment;
+                y_aligned = true;
+                guides.push(AlignmentGuide {
+                    axis: AlignmentAxis::Horizontal,
+                    coordinate: y.coordinate,
+                });
+                next_locks.y = Some(y.lock());
+            }
+        }
+    }
+
+    // 2. Apply grid snap to any axis that did not snap to an alignment guide.
     if let Some(grid) = config.grid_snap
         && grid.is_positive_finite()
         && let Some((_, anchor)) = origins.first()
     {
-        let snapped_x = ((anchor.x + delta.x) / grid.width).round() * grid.width;
-        let snapped_y = ((anchor.y + delta.y) / grid.height).round() * grid.height;
-        delta = CanvasPoint::new(snapped_x - anchor.x, snapped_y - anchor.y);
-    }
-
-    let Some(tol_px) = config
-        .alignment_snap_px
-        .filter(|&t| t.is_finite() && t > 0.0)
-    else {
-        return (delta, Vec::new(), AlignmentSnapLocks::default());
-    };
-    let acquire = tol_px / view.viewport.zoom;
-    let release = (tol_px * 1.5) / view.viewport.zoom;
-
-    let moving_set: BTreeSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
-    let moving: Vec<NodeFeatures> = origins
-        .iter()
-        .filter_map(|&(id, _)| node_features(source, view, id, delta))
-        .collect();
-    if moving.is_empty() {
-        return (delta, Vec::new(), AlignmentSnapLocks::default());
-    }
-
-    let mut x_snap = locks
-        .x
-        .and_then(|lock| retained_axis_snap(source, view, &moving, lock, true, release));
-    let mut y_snap = locks
-        .y
-        .and_then(|lock| retained_axis_snap(source, view, &moving, lock, false, release));
-    let x_locked = x_snap.is_some();
-    let y_locked = y_snap.is_some();
-
-    source.for_each_node(&mut |candidate| {
-        if candidate.hidden || moving_set.contains(&candidate.id) {
-            return;
+        if !x_aligned {
+            let snapped_x = ((anchor.x + delta.x) / grid.width).round() * grid.width;
+            delta.x = snapped_x - anchor.x;
         }
-        let Some(bounds) = view.node_rect(source, candidate.id) else {
-            return;
-        };
-        let cx = axis_features(bounds.origin.x, bounds.size.width);
-        let cy = axis_features(bounds.origin.y, bounds.size.height);
-        for m in &moving {
-            if !x_locked {
-                x_snap = best_axis_snap(x_snap, m.node, candidate.id, m.x, cx, acquire);
-            }
-            if !y_locked {
-                y_snap = best_axis_snap(y_snap, m.node, candidate.id, m.y, cy, acquire);
-            }
+        if !y_aligned {
+            let snapped_y = ((anchor.y + delta.y) / grid.height).round() * grid.height;
+            delta.y = snapped_y - anchor.y;
         }
-    });
+    }
 
-    let mut guides = Vec::with_capacity(2);
-    if let Some(x) = x_snap {
-        delta.x += x.adjustment;
-        guides.push(AlignmentGuide {
-            axis: AlignmentAxis::Vertical,
-            coordinate: x.coordinate,
-        });
-    }
-    if let Some(y) = y_snap {
-        delta.y += y.adjustment;
-        guides.push(AlignmentGuide {
-            axis: AlignmentAxis::Horizontal,
-            coordinate: y.coordinate,
-        });
-    }
-    (
-        delta,
-        guides,
-        AlignmentSnapLocks {
-            x: x_snap.map(AxisSnap::lock),
-            y: y_snap.map(AxisSnap::lock),
-        },
-    )
+    (delta, guides, next_locks)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1292,8 +1615,8 @@ fn axis_features(origin: f32, extent: f32) -> [f32; 3] {
     [origin, origin + extent * 0.5, origin + extent]
 }
 
-fn node_features(
-    source: &dyn GraphSource,
+fn node_features<S: GraphSource + ?Sized>(
+    source: &S,
     view: &CanvasView,
     node: NodeId,
     delta: CanvasPoint,
@@ -1306,8 +1629,8 @@ fn node_features(
     })
 }
 
-fn retained_axis_snap(
-    source: &dyn GraphSource,
+fn retained_axis_snap<S: GraphSource + ?Sized>(
+    source: &S,
     view: &CanvasView,
     moving: &[NodeFeatures],
     lock: AxisSnapLock,

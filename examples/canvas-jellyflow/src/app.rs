@@ -1,14 +1,19 @@
-use jellyflow::{CanvasPoint, GraphStore, PortDirection, WireDrop};
+use jellyflow::{CanvasPoint, PortDirection, ViewPoint, WireDrop};
 use jellyflow_layout::{LayoutDirection, LayoutOptions, layout_dag};
-use jellyflow_open_gpui::{GraphCanvas, GraphTheme, InputPreset, NodeRegistry};
+use jellyflow_open_gpui::{GraphCanvas, GraphTheme, InputPreset, ThemeProvider};
 use open_gpui::{
-    App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, Styled, WeakEntity, Window, WindowBounds, WindowOptions, div, hsla, px,
-    size,
+    App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Render, Styled, WeakEntity, Window, WindowBounds, WindowOptions,
+    div, px, size,
 };
 use open_gpui_ui_components::prelude::{Sizable, Size};
-use open_gpui_ui_components::theme::set_app_theme_mode;
+use open_gpui_ui_components::theme::{ThemeResolver, set_app_theme_mode};
 use open_gpui_ui_components::{Activation, Button, ButtonVariant, ThemeMode};
+
+use crate::nodes::{
+    ShowcaseRegistry, ShowcaseStore, build_registry, edge_style_for_signal,
+    instantiate_showcase_node, shader_demo_store, workflow_demo_store,
+};
 
 fn on_btn<T: 'static>(
     weak: WeakEntity<T>,
@@ -20,8 +25,6 @@ fn on_btn<T: 'static>(
         }
     }
 }
-
-use crate::nodes::{build_registry, shader_demo_store, workflow_demo_store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoMode {
@@ -46,12 +49,14 @@ impl DemoMode {
     }
 }
 
-/// Complete interactive showcase shell: toolbar + canvas + dropped-wire quick-spawn popup.
+/// Complete interactive showcase shell: toolbar + strongly typed canvas + dropped-wire quick-spawn.
 pub struct ShowcaseApp {
     mode: DemoMode,
-    registry: NodeRegistry,
-    store: Entity<GraphStore>,
-    canvas: Entity<GraphCanvas>,
+    dark_mode: bool,
+    spawn_counter: usize,
+    registry: ShowcaseRegistry,
+    store: Entity<ShowcaseStore>,
+    canvas: Entity<GraphCanvas<ShowcaseStore>>,
     wire_drop: Option<WireDrop>,
 }
 
@@ -66,6 +71,8 @@ impl ShowcaseApp {
         let canvas = Self::build_canvas(mode, store.clone(), registry.clone(), cx);
         Self {
             mode,
+            dark_mode: true,
+            spawn_counter: 0,
             registry,
             store,
             canvas,
@@ -74,21 +81,32 @@ impl ShowcaseApp {
     }
 
     #[must_use]
-    pub fn canvas(&self) -> &Entity<GraphCanvas> {
+    pub fn canvas(&self) -> &Entity<GraphCanvas<ShowcaseStore>> {
         &self.canvas
     }
 
     #[must_use]
-    pub fn store(&self) -> &Entity<GraphStore> {
+    pub fn store(&self) -> &Entity<ShowcaseStore> {
         &self.store
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.dark_mode = !self.dark_mode;
+        let mode = if self.dark_mode {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let _ = set_app_theme_mode(cx, mode);
+        cx.notify();
     }
 
     fn build_canvas(
         mode: DemoMode,
-        store: Entity<GraphStore>,
-        registry: NodeRegistry,
+        store: Entity<ShowcaseStore>,
+        registry: ShowcaseRegistry,
         cx: &mut Context<Self>,
-    ) -> Entity<GraphCanvas> {
+    ) -> Entity<GraphCanvas<ShowcaseStore>> {
         let weak_app = cx.weak_entity();
         let preset = match mode {
             DemoMode::Shader => InputPreset::Blueprint,
@@ -96,9 +114,10 @@ impl ShowcaseApp {
         };
         cx.new(|cx| {
             GraphCanvas::new(store, registry, cx)
-                .with_theme(GraphTheme::dark())
+                .with_theme_provider(ThemeProvider::ui_components())
                 .with_input_preset(preset)
                 .with_fit_on_first_frame(true)
+                .with_edge_style_resolver(edge_style_for_signal)
                 .with_on_wire_drop(move |drop, _, cx| {
                     if let Some(app) = weak_app.upgrade() {
                         app.update(cx, |this, cx| {
@@ -116,6 +135,7 @@ impl ShowcaseApp {
         }
         self.mode = mode;
         self.wire_drop = None;
+        self.spawn_counter = 0;
         let next_store = match mode {
             DemoMode::Shader => shader_demo_store(&self.registry),
             DemoMode::Workflow => workflow_demo_store(&self.registry),
@@ -125,24 +145,59 @@ impl ShowcaseApp {
         cx.notify();
     }
 
+    fn spawn_centered_node(&mut self, cx: &mut Context<Self>) {
+        let kind = match self.mode {
+            DemoMode::Shader => "shader.multiply",
+            DemoMode::Workflow => "workflow.llm",
+        };
+        let vp = self.canvas.read(cx).viewport();
+        let offset = (self.spawn_counter % 8) as f32 * 28.0;
+        self.spawn_counter += 1;
+        let center_view = ViewPoint::new(420.0 + offset, 260.0 + offset);
+        let pos = vp
+            .canvas_point_at_screen(center_view)
+            .unwrap_or(CanvasPoint::new(260.0 + offset, 260.0 + offset));
+        if let Some((node, ports)) = instantiate_showcase_node(&self.registry, kind, pos) {
+            self.store.update(cx, |s, cx| {
+                let _ = s.add_node_with_ports(node, ports);
+                cx.notify();
+            });
+        }
+    }
+
+    fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        let selected: Vec<_> = self.canvas.read(cx).selection().nodes.into_iter().collect();
+        if selected.is_empty() {
+            return;
+        }
+        self.store.update(cx, |s, cx| {
+            let _ = s.duplicate_nodes(selected, CanvasPoint::new(40.0, 40.0));
+            cx.notify();
+        });
+    }
+
     fn spawn_from_wire(&mut self, kind: &str, cx: &mut Context<Self>) {
         let Some(drop) = self.wire_drop.take() else {
             return;
         };
-        let Some(def) = self.registry.get(kind) else {
+        let Some((node, ports)) = instantiate_showcase_node(&self.registry, kind, drop.canvas_pos)
+        else {
             return;
         };
-        let (node, ports) = def.instantiate(drop.canvas_pos);
         let compatible_port = ports
             .iter()
             .find(|p| p.direction != drop.from_direction)
             .map(|p| p.id);
 
+        // Single atomic transaction -> 1 undo step removes both node and wire!
         self.store.update(cx, |store, cx| {
-            store.add_node_with_ports(node, ports);
-            if let Some(target_port) = compatible_port {
-                let _ = store.connect(drop.from_port, target_port);
-            }
+            let _ = store.transaction(|tx| {
+                tx.add_node_with_ports(node, ports)?;
+                if let Some(target_port) = compatible_port {
+                    let _ = tx.connect(drop.from_port, target_port);
+                }
+                Ok(())
+            });
             cx.notify();
         });
         cx.notify();
@@ -165,9 +220,11 @@ impl ShowcaseApp {
 }
 
 impl Render for ShowcaseApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar_bg = hsla(0.62, 0.16, 0.13, 1.0);
-        let border = hsla(0.62, 0.12, 0.24, 1.0);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = ThemeResolver::current_snapshot(window, cx);
+        let graph_theme = GraphTheme::from_ui_theme(&snap);
+        let bar_bg = graph_theme.node_header_bg;
+        let border = graph_theme.node_border;
         let weak = cx.weak_entity();
 
         let toolbar = div()
@@ -219,18 +276,15 @@ impl Render for ShowcaseApp {
                             .variant(ButtonVariant::Outline)
                             .with_size(Size::Small)
                             .on_activate(on_btn(weak.clone(), |this, cx| {
-                                let kind = match this.mode {
-                                    DemoMode::Shader => "shader.multiply",
-                                    DemoMode::Workflow => "workflow.llm",
-                                };
-                                if let Some(def) = this.registry.get(kind) {
-                                    let (node, ports) =
-                                        def.instantiate(CanvasPoint::new(260.0, 260.0));
-                                    this.store.update(cx, |s, cx| {
-                                        s.add_node_with_ports(node, ports);
-                                        cx.notify();
-                                    });
-                                }
+                                this.spawn_centered_node(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("duplicate-node", "Duplicate")
+                            .variant(ButtonVariant::Ghost)
+                            .with_size(Size::Small)
+                            .on_activate(on_btn(weak.clone(), |this, cx| {
+                                this.duplicate_selected(cx);
                             })),
                     )
                     .child(
@@ -270,6 +324,17 @@ impl Render for ShowcaseApp {
                                     c.redo(cx);
                                 });
                             })),
+                    )
+                    .child(
+                        Button::new(
+                            "theme-toggle",
+                            if self.dark_mode { "Light" } else { "Dark" },
+                        )
+                        .variant(ButtonVariant::Ghost)
+                        .with_size(Size::Small)
+                        .on_activate(on_btn(weak.clone(), |this, cx| {
+                            this.toggle_theme(cx);
+                        })),
                     ),
             );
 
@@ -294,29 +359,35 @@ impl Render for ShowcaseApp {
                 .map(|d| (d.kind.clone(), d.title.clone()))
                 .collect();
 
+            let win_size = window.viewport_size();
+            let max_left = (win_size.width.as_f32() - 210.0).max(12.0);
+            let max_top = (win_size.height.as_f32() - 240.0).max(12.0);
+            let left = drop.view_pos.x.clamp(12.0, max_left);
+            let top = drop.view_pos.y.clamp(12.0, max_top);
+
+            let dismiss_weak = weak.clone();
             let mut menu = div()
                 .absolute()
-                .left(px(drop.view_pos.x.max(12.0)))
-                .top(px(drop.view_pos.y.max(12.0)))
-                .w(px(190.0))
+                .left(px(left))
+                .top(px(top))
+                .w(px(196.0))
                 .p(px(8.0))
                 .rounded(px(8.0))
                 .bg(bar_bg)
                 .border_1()
                 .border_color(border)
+                .occlude()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(hsla(0.60, 0.10, 0.65, 1.0))
-                        .child(match drop.from_direction {
-                            PortDirection::Out => "Connect to new node:",
-                            PortDirection::In => "Create source node:",
-                        }),
-                );
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(div().text_xs().text_color(graph_theme.node_muted).child(
+                    match drop.from_direction {
+                        PortDirection::Out => "Connect to new node:",
+                        PortDirection::In => "Create source node:",
+                    },
+                ));
 
             for (idx, (kind, title)) in candidates.into_iter().enumerate() {
                 let spawn_kind = kind.clone();
@@ -338,13 +409,36 @@ impl Render for ShowcaseApp {
                         cx.notify();
                     })),
             );
-            canvas_area = canvas_area.child(menu);
+
+            // Transparent click-outside backdrop so clicking anywhere dismisses the popup.
+            let backdrop = div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(app) = dismiss_weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            this.wire_drop = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(menu);
+
+            canvas_area = canvas_area.child(backdrop);
         }
 
         div()
             .size_full()
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.wire_drop.is_some() {
+                    this.wire_drop = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(toolbar)
             .child(canvas_area)
     }
