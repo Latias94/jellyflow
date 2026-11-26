@@ -8,8 +8,8 @@ use jellyflow::{
     GraphStore, Node, NodeFacts, NodeId, PortDirection, PortFacts, PortId, ViewportTransform,
 };
 use jellyflow_open_gpui::{
-    CanvasContextMenuEvent, CanvasDataSource, ContextMenuTarget, GraphCanvas, InputPreset,
-    NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef,
+    CanvasContextMenuEvent, CanvasControlsConfig, CanvasDataSource, ContextMenuTarget, GraphCanvas,
+    InputPreset, MiniMapConfig, NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef,
 };
 use open_gpui::{
     AppContext, Context, IntoElement, Modifiers, MouseButton, ParentElement, PinchEvent, Render,
@@ -463,6 +463,7 @@ impl GraphSource for DialogueProject {
             draggable: None,
             selectable: None,
             deletable: None,
+            resizable: None,
         })
     }
     fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
@@ -621,4 +622,184 @@ fn typed_external_domain_and_context_menu_targets_work_with_zero_json(cx: &mut T
         });
     });
     assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[open_gpui::test]
+fn wave3_resize_handle_source_reconnect_clipboard_minimap_and_controls(cx: &mut TestAppContext) {
+    let registry = demo_registry(false);
+    let mut graph = Graph::new();
+    let (n1, _p1_in, p1_out) = spawn_demo_node(&mut graph, "SourceA", CanvasPoint::new(40.0, 60.0));
+    let (n2, p2_in, _p2_out) = spawn_demo_node(&mut graph, "Target", CanvasPoint::new(360.0, 60.0));
+    let (_n3, _p3_in, p3_out) =
+        spawn_demo_node(&mut graph, "SourceB", CanvasPoint::new(40.0, 260.0));
+    let edge_id = graph.add_edge(Edge::new(p1_out, p2_in).with_label("sig"));
+
+    let store =
+        cx.new(|_| GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true)));
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx)
+            .with_minimap(MiniMapConfig::default())
+            .with_controls(CanvasControlsConfig::default())
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let canvas_entity = win.entity(&visual).unwrap();
+
+    // 1. Select n1 and drag its BottomRight corner resize handle by (+60, +40)
+    let r1 = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .with_view(|v| v.node_rect(store.read(cx), n1).unwrap())
+    });
+    visual.simulate_mouse_down(
+        point(px(r1.origin.x + 20.0), px(r1.origin.y + 12.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(r1.origin.x + 20.0), px(r1.origin.y + 12.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(visual.update(|_, cx| canvas_entity.read(cx).is_node_selected(n1)));
+
+    let br_handle = point(
+        px(r1.origin.x + r1.size.width),
+        px(r1.origin.y + r1.size.height),
+    );
+    visual.simulate_mouse_down(br_handle, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        point(br_handle.x + px(60.0), br_handle.y + px(40.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(br_handle.x + px(60.0), br_handle.y + px(40.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+
+    let resized = visual.update(|_, cx| store.read(cx).graph().nodes[&n1].size);
+    let resized_sz = resized.expect("node should have explicit size after resize");
+    assert!(
+        (resized_sz.width - (r1.size.width + 60.0)).abs() < 3.0
+            && (resized_sz.height - (r1.size.height + 40.0)).abs() < 3.0,
+        "expected resized node ~({},{}) got {resized_sz:?}",
+        r1.size.width + 60.0,
+        r1.size.height + 40.0
+    );
+
+    // Undo reverts resize cleanly in 1 step
+    assert!(visual.update(|_, cx| canvas_entity.update(cx, |c, cx| c.undo(cx))));
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().nodes[&n1].size),
+        None
+    );
+
+    // 2. Select edge and drag its floating SOURCE reconnect knob onto n3's output port!
+    let (edge_mid, src_knob, p3_anchor) = visual.update(|_, cx| {
+        let canvas = canvas_entity.read(cx);
+        let src_ref = store.read(cx);
+        canvas.with_view(|v| {
+            let route = v.edge_route(edge_id).unwrap();
+            let mid = route
+                .path
+                .sample(jellyflow::EdgePathAnchor::Center)
+                .unwrap()
+                .point;
+            let src_s = route
+                .path
+                .sample(jellyflow::EdgePathAnchor::Source)
+                .unwrap();
+            let knob = CanvasPoint::new(
+                route.endpoints.source.point.x + src_s.tangent.x * 14.0,
+                route.endpoints.source.point.y + src_s.tangent.y * 14.0,
+            );
+            let p3 = v.port_anchor(src_ref, p3_out).unwrap().point;
+            (mid, knob, p3)
+        })
+    });
+    // Click edge midpoint to select edge
+    visual.simulate_mouse_down(
+        point(px(edge_mid.x), px(edge_mid.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(edge_mid.x), px(edge_mid.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(visual.update(|_, cx| canvas_entity.read(cx).selection().edges.contains(&edge_id)));
+
+    // Drag Source reconnect knob from n1 to n3's output port!
+    visual.simulate_mouse_down(
+        point(px(src_knob.x), px(src_knob.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_move(
+        point(px(p3_anchor.x), px(p3_anchor.y)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(p3_anchor.x), px(p3_anchor.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let reconnected_from = visual.update(|_, cx| store.read(cx).graph().edges[&edge_id].from);
+    assert_eq!(
+        reconnected_from, p3_out,
+        "dragging selected edge's Source knob must reconnect edge.from while preserving EdgeId"
+    );
+
+    // 3. Copy + Paste + Duplicate on GraphCanvas select newly pasted nodes
+    visual.update(|_, cx| {
+        canvas_entity.update(cx, |c, cx| {
+            c.with_view(|_| {});
+            c.center_on_canvas_point(CanvasPoint::new(200.0, 150.0), cx);
+            c.zoom_by(1.5, cx);
+        });
+    });
+    assert!(visual.update(|_, cx| (canvas_entity.read(cx).viewport().zoom - 1.5).abs() < 0.01));
+    visual.update(|_, cx| {
+        canvas_entity.update(cx, |c, cx| c.reset_zoom(cx));
+    });
+    assert!(visual.update(|_, cx| (canvas_entity.read(cx).viewport().zoom - 1.0).abs() < 0.01));
+
+    // Select n2 via body click, copy, and paste!
+    let r2 = visual.update(|_, cx| {
+        let canvas = canvas_entity.read(cx);
+        let vp = canvas.viewport();
+        let rect = canvas.with_view(|v| v.node_rect(store.read(cx), n2).unwrap());
+        vp.screen_point_for_canvas(CanvasPoint::new(
+            rect.origin.x + rect.size.width * 0.5,
+            rect.origin.y + rect.size.height - 8.0,
+        ))
+        .unwrap()
+    });
+    visual.simulate_mouse_down(
+        point(px(r2.x), px(r2.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(r2.x), px(r2.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(visual.update(|_, cx| canvas_entity.update(cx, |c, cx| c.copy_selection(cx))));
+    assert!(visual.update(|_, cx| canvas_entity.update(cx, |c, cx| c.paste(cx))));
+    visual.run_until_parked();
+    assert_eq!(visual.update(|_, cx| store.read(cx).graph().nodes.len()), 4);
 }

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewSize};
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{EdgeEndpoint, HandlePosition, PortCapacity, PortDirection};
+use crate::model::{EdgeEndpoint, HandlePosition, PortCapacity, PortDirection, normalized_origin};
 use crate::policy::{
     ConnectionDecision, ConnectionMode, ConnectionRejection, ConnectionValidator, GraphPolicy,
     evaluate_connection,
@@ -29,6 +29,7 @@ pub struct InteractionConfig {
     pub min_zoom: f32,
     pub max_zoom: f32,
     pub nudge_step_canvas: f32,
+    pub min_node_size: CanvasSize,
     pub connect_on_click: bool,
 }
 
@@ -48,9 +49,30 @@ impl Default for InteractionConfig {
             min_zoom: 0.1,
             max_zoom: 4.0,
             nudge_step_canvas: 10.0,
+            min_node_size: CanvasSize::new(120.0, 64.0),
             connect_on_click: true,
         }
     }
+}
+
+/// Interactive resize handle corner or edge on a selected resizable node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResizeHandle {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Right,
+    Bottom,
+}
+
+/// Live preview geometry for an actively resized node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeResizePreview {
+    pub node: NodeId,
+    pub rect: CanvasRect,
+    pub pos: CanvasPoint,
+    pub size: CanvasSize,
 }
 
 /// Action initiated when pressing on empty canvas background.
@@ -113,6 +135,7 @@ pub struct ConnectionPreview {
 pub struct InteractionPresentation {
     pub dragging_nodes: BTreeSet<NodeId>,
     pub drag_delta: CanvasPoint,
+    pub resizing_node: Option<NodeResizePreview>,
     pub alignment_guides: Vec<AlignmentGuide>,
     pub marquee_rect: Option<CanvasRect>,
     pub connection_preview: Option<ConnectionPreview>,
@@ -173,6 +196,17 @@ enum InteractionMode {
         delta: CanvasPoint,
         guides: Vec<AlignmentGuide>,
         locks: AlignmentSnapLocks,
+    },
+    ResizingNode {
+        node: NodeId,
+        handle: ResizeHandle,
+        start_canvas: CanvasPoint,
+        current_view: ViewPoint,
+        initial_rect: CanvasRect,
+        initial_origin: (f32, f32),
+        initial_pos: CanvasPoint,
+        current_rect: CanvasRect,
+        current_pos: CanvasPoint,
     },
     Panning {
         last_view: ViewPoint,
@@ -291,6 +325,69 @@ impl CanvasController {
         match &self.mode {
             InteractionMode::DraggingNodes { delta, .. } => *delta,
             _ => CanvasPoint::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn resizing_node(&self) -> Option<NodeResizePreview> {
+        match &self.mode {
+            InteractionMode::ResizingNode {
+                node,
+                current_rect,
+                current_pos,
+                ..
+            } => Some(NodeResizePreview {
+                node: *node,
+                rect: *current_rect,
+                pos: *current_pos,
+                size: current_rect.size,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Starts an interactive node resize from one of its corner or edge handles.
+    pub fn on_resize_handle_pointer_down<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &mut CanvasView,
+        node: NodeId,
+        handle: ResizeHandle,
+        pos: ViewPoint,
+        policy: &GraphPolicy,
+    ) -> InteractionOutput {
+        let Some(facts) = source.node(node) else {
+            return InteractionOutput::default();
+        };
+        if !policy.node_resizable(&facts) {
+            return InteractionOutput::default();
+        }
+        let Some(initial_rect) = view.node_rect(source, node) else {
+            return InteractionOutput::default();
+        };
+        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
+            return InteractionOutput::default();
+        };
+        if policy.node_selectable(&facts) && !view.selection.nodes.contains(&node) {
+            view.selection.select_node(node, SelectionMode::Replace);
+        }
+        view.bring_to_front(node);
+        self.hovered_port = None;
+        self.hovered_edge = None;
+        self.mode = InteractionMode::ResizingNode {
+            node,
+            handle,
+            start_canvas,
+            current_view: pos,
+            initial_rect,
+            initial_origin: normalized_origin(facts.origin),
+            initial_pos: facts.pos,
+            current_rect: initial_rect,
+            current_pos: facts.pos,
+        };
+        InteractionOutput {
+            needs_redraw: true,
+            ..InteractionOutput::default()
         }
     }
 
@@ -755,6 +852,37 @@ impl CanvasController {
                 }
             }
 
+            InteractionMode::ResizingNode {
+                handle,
+                start_canvas,
+                current_view,
+                initial_rect,
+                initial_origin,
+                current_rect,
+                current_pos,
+                ..
+            } => {
+                *current_view = pos;
+                let dx = canvas_pos.x - start_canvas.x;
+                let dy = canvas_pos.y - start_canvas.y;
+                let (next_rect, next_pos) = compute_resized_rect(
+                    *initial_rect,
+                    *initial_origin,
+                    *handle,
+                    dx,
+                    dy,
+                    self.config.min_node_size,
+                    self.config.grid_snap,
+                );
+                *current_rect = next_rect;
+                *current_pos = next_pos;
+                InteractionOutput {
+                    needs_redraw: true,
+                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
+                    ..InteractionOutput::default()
+                }
+            }
+
             InteractionMode::Panning { last_view } => {
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
@@ -947,6 +1075,31 @@ impl CanvasController {
                     .collect();
                 InteractionOutput {
                     changes: vec![GraphChange::MoveNodes(moves)],
+                    needs_redraw: true,
+                    ..InteractionOutput::default()
+                }
+            }
+
+            InteractionMode::ResizingNode {
+                node,
+                initial_rect,
+                initial_pos,
+                current_rect,
+                current_pos,
+                ..
+            } => {
+                let mut changes = Vec::new();
+                if current_pos != initial_pos {
+                    changes.push(GraphChange::MoveNodes(vec![(node, current_pos)]));
+                }
+                if current_rect.size != initial_rect.size {
+                    changes.push(GraphChange::ResizeNode {
+                        node,
+                        size: Some(current_rect.size),
+                    });
+                }
+                InteractionOutput {
+                    changes,
                     needs_redraw: true,
                     ..InteractionOutput::default()
                 }
@@ -1194,6 +1347,7 @@ impl CanvasController {
         }
         let pointer = match &self.mode {
             InteractionMode::DraggingNodes { current_view, .. }
+            | InteractionMode::ResizingNode { current_view, .. }
             | InteractionMode::Marquee { current_view, .. }
             | InteractionMode::Connecting {
                 current_view,
@@ -1243,6 +1397,19 @@ impl CanvasController {
                 out.dragging_nodes = origins.iter().map(|(id, _)| *id).collect();
                 out.drag_delta = *delta;
                 out.alignment_guides = guides.clone();
+            }
+            InteractionMode::ResizingNode {
+                node,
+                current_rect,
+                current_pos,
+                ..
+            } => {
+                out.resizing_node = Some(NodeResizePreview {
+                    node: *node,
+                    rect: *current_rect,
+                    pos: *current_pos,
+                    size: current_rect.size,
+                });
             }
             InteractionMode::Marquee {
                 start_canvas,
@@ -1683,6 +1850,75 @@ fn best_axis_snap(
         }
     }
     best
+}
+
+fn compute_resized_rect(
+    initial: CanvasRect,
+    origin: (f32, f32),
+    handle: ResizeHandle,
+    dx: f32,
+    dy: f32,
+    min_size: CanvasSize,
+    grid_snap: Option<CanvasSize>,
+) -> (CanvasRect, CanvasPoint) {
+    let min_w = if min_size.width.is_finite() && min_size.width > 1.0 {
+        min_size.width
+    } else {
+        120.0
+    };
+    let min_h = if min_size.height.is_finite() && min_size.height > 1.0 {
+        min_size.height
+    } else {
+        64.0
+    };
+    let mut left = initial.origin.x;
+    let mut top = initial.origin.y;
+    let mut right = initial.origin.x + initial.size.width;
+    let mut bottom = initial.origin.y + initial.size.height;
+
+    let snap_x = |v: f32| match grid_snap {
+        Some(g) if g.is_positive_finite() => (v / g.width).round() * g.width,
+        _ => v,
+    };
+    let snap_y = |v: f32| match grid_snap {
+        Some(g) if g.is_positive_finite() => (v / g.height).round() * g.height,
+        _ => v,
+    };
+
+    match handle {
+        ResizeHandle::TopLeft => {
+            left = snap_x(left + dx).min(right - min_w);
+            top = snap_y(top + dy).min(bottom - min_h);
+        }
+        ResizeHandle::TopRight => {
+            right = snap_x(right + dx).max(left + min_w);
+            top = snap_y(top + dy).min(bottom - min_h);
+        }
+        ResizeHandle::BottomLeft => {
+            left = snap_x(left + dx).min(right - min_w);
+            bottom = snap_y(bottom + dy).max(top + min_h);
+        }
+        ResizeHandle::BottomRight => {
+            right = snap_x(right + dx).max(left + min_w);
+            bottom = snap_y(bottom + dy).max(top + min_h);
+        }
+        ResizeHandle::Right => {
+            right = snap_x(right + dx).max(left + min_w);
+        }
+        ResizeHandle::Bottom => {
+            bottom = snap_y(bottom + dy).max(top + min_h);
+        }
+    }
+
+    let rect = CanvasRect::new(
+        CanvasPoint::new(left, top),
+        CanvasSize::new((right - left).max(min_w), (bottom - top).max(min_h)),
+    );
+    let pos = CanvasPoint::new(
+        rect.origin.x + rect.size.width * origin.0,
+        rect.origin.y + rect.size.height * origin.1,
+    );
+    (rect, pos)
 }
 
 const fn opposite_side(side: HandlePosition) -> HandlePosition {

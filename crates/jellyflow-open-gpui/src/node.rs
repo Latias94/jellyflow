@@ -327,6 +327,14 @@ impl<S: CanvasDataSource + 'static> NodeContext<S> {
         out
     }
 
+    /// Returns the active explicit or live-resizing size for this node, if any.
+    #[must_use]
+    pub fn explicit_size(&self, cx: &App) -> Option<CanvasSize> {
+        self.canvas
+            .upgrade()
+            .and_then(|c| c.read(cx).active_node_size(self.node_id, cx))
+    }
+
     /// Returns the active [`GraphTheme`] of the hosting canvas.
     #[must_use]
     pub fn theme(&self, cx: &App) -> GraphTheme {
@@ -658,7 +666,7 @@ impl NodeCard {
             );
         }
 
-        let mut body = div().flex().flex_col().gap(px(8.0)).p(px(10.0));
+        let mut body = div().flex().flex_col().flex_1().gap(px(8.0)).p(px(10.0));
         for row in self.rows {
             body = body.child(row);
         }
@@ -674,7 +682,9 @@ impl NodeCard {
             .child(ctx.drag_handle(header, cx))
             .child(body);
 
-        if let Some(width) = self.width {
+        if let Some(sz) = ctx.explicit_size(cx) {
+            card = card.w(px(sz.width)).h(px(sz.height));
+        } else if let Some(width) = self.width {
             card = card.w(px(width));
         }
         if let Some(footer) = self.footer {

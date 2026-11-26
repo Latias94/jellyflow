@@ -1,6 +1,8 @@
 use jellyflow::{CanvasPoint, PortDirection, ViewPoint, WireDrop};
 use jellyflow_layout::{LayoutDirection, LayoutOptions, layout_dag};
-use jellyflow_open_gpui::{GraphCanvas, GraphTheme, InputPreset, ThemeProvider};
+use jellyflow_open_gpui::{
+    CanvasControlsConfig, GraphCanvas, GraphTheme, InputPreset, MiniMapConfig, ThemeProvider,
+};
 use open_gpui::{
     App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Render, Styled, WeakEntity, Window, WindowBounds, WindowOptions,
@@ -117,6 +119,8 @@ impl ShowcaseApp {
                 .with_theme_provider(ThemeProvider::ui_components())
                 .with_input_preset(preset)
                 .with_fit_on_first_frame(true)
+                .with_minimap(MiniMapConfig::default())
+                .with_controls(CanvasControlsConfig::default())
                 .with_edge_style_resolver(edge_style_for_signal)
                 .with_on_wire_drop(move |drop, _, cx| {
                     if let Some(app) = weak_app.upgrade() {
@@ -166,13 +170,8 @@ impl ShowcaseApp {
     }
 
     fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
-        let selected: Vec<_> = self.canvas.read(cx).selection().nodes.into_iter().collect();
-        if selected.is_empty() {
-            return;
-        }
-        self.store.update(cx, |s, cx| {
-            let _ = s.duplicate_nodes(selected, CanvasPoint::new(40.0, 40.0));
-            cx.notify();
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.duplicate_selection(cx);
         });
     }
 

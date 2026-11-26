@@ -27,6 +27,7 @@ pub struct GraphPolicy {
     pub default_draggable: bool,
     pub default_selectable: bool,
     pub default_deletable: bool,
+    pub default_resizable: bool,
     pub default_reconnectable: EdgeReconnectable,
 }
 
@@ -40,6 +41,7 @@ impl Default for GraphPolicy {
             default_draggable: true,
             default_selectable: true,
             default_deletable: true,
+            default_resizable: false,
             default_reconnectable: EdgeReconnectable::Both,
         }
     }
@@ -59,6 +61,12 @@ impl GraphPolicy {
     }
 
     #[must_use]
+    pub const fn with_resizable(mut self, resizable: bool) -> Self {
+        self.default_resizable = resizable;
+        self
+    }
+
+    #[must_use]
     pub fn node_draggable(&self, node: &NodeFacts<'_>) -> bool {
         !node.hidden && node.draggable.unwrap_or(self.default_draggable)
     }
@@ -71,6 +79,11 @@ impl GraphPolicy {
     #[must_use]
     pub fn node_deletable(&self, node: &NodeFacts<'_>) -> bool {
         !node.hidden && node.deletable.unwrap_or(self.default_deletable)
+    }
+
+    #[must_use]
+    pub fn node_resizable(&self, node: &NodeFacts<'_>) -> bool {
+        !node.hidden && node.resizable.unwrap_or(self.default_resizable)
     }
 
     #[must_use]

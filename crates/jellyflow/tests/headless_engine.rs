@@ -5,9 +5,10 @@ use jellyflow::{
     CanvasView, ConnectionDecision, ConnectionMode, ConnectionRejection, Edge, EdgeEndpoint,
     EdgeHitTestOptions, EdgePathAnchor, EdgeReconnectable, EdgeRoute, Graph, GraphChange,
     GraphPolicy, GraphStore, HandlePosition, HierarchicalSpatialIndex, InteractionConfig,
-    MeasuredPort, Node, Port, PortCapacity, PortDirection, SelectionMode, StoreError, ViewPoint,
-    ViewRect, ViewSize, ViewportConstraints, ViewportTransform, edge_path_contains_point,
-    edge_path_distance, orthogonal_edge_path, resolve_edge_path, zoom_viewport,
+    MeasuredPort, Node, Port, PortCapacity, PortDirection, ResizeHandle, SelectionMode, StoreError,
+    ViewPoint, ViewRect, ViewSize, ViewportConstraints, ViewportTransform,
+    edge_path_contains_point, edge_path_distance, orthogonal_edge_path, resolve_edge_path,
+    zoom_viewport,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -778,4 +779,117 @@ fn canvas_view_and_controller_handle_drag_snap_connect_marquee_and_delete() {
     assert!(view.selection.is_empty());
 
     let _ = Edge::<()>::new(p1, p2);
+}
+
+#[test]
+fn node_resize_handles_clamping_top_left_origin_and_single_undo() {
+    let (mut store, n1, _p1, _n2, _p2) = two_node_store();
+    store.set_policy(GraphPolicy::default().with_resizable(true));
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let policy = store.policy();
+    let vp_size = ViewSize::new(1000.0, 700.0);
+
+    let mut ctrl = CanvasController::new(InteractionConfig {
+        min_node_size: CanvasSize::new(120.0, 64.0),
+        ..InteractionConfig::default()
+    });
+
+    // 1. Resize TopLeft corner inward by (+40, +20) -> opposite bottom-right (200, 100) stays pinned!
+    ctrl.on_resize_handle_pointer_down(
+        &store,
+        &mut view,
+        n1,
+        ResizeHandle::TopLeft,
+        ViewPoint::new(0.0, 0.0),
+        &policy,
+    );
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(40.0, 20.0),
+        vp_size,
+        &policy,
+        None,
+    );
+    let preview = ctrl.resizing_node().expect("active resize preview");
+    assert_eq!(preview.size, CanvasSize::new(160.0, 80.0));
+    assert_eq!(preview.pos, CanvasPoint::new(40.0, 20.0));
+
+    let up_out = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(40.0, 20.0), &policy, None);
+    store.apply_changes(&up_out.changes).unwrap();
+    assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(40.0, 20.0));
+    assert_eq!(
+        store.graph().nodes[&n1].size,
+        Some(CanvasSize::new(160.0, 80.0))
+    );
+
+    // Move + Resize committed atomically -> ONE undo reverts both!
+    assert!(store.undo());
+    assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(0.0, 0.0));
+    assert_eq!(
+        store.graph().nodes[&n1].size,
+        Some(CanvasSize::new(200.0, 100.0))
+    );
+
+    // 2. Clamping to min_node_size when shrinking past minimum
+    ctrl.on_resize_handle_pointer_down(
+        &store,
+        &mut view,
+        n1,
+        ResizeHandle::BottomRight,
+        ViewPoint::new(200.0, 100.0),
+        &policy,
+    );
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(20.0, 10.0),
+        vp_size,
+        &policy,
+        None,
+    );
+    let clamped = ctrl.resizing_node().unwrap();
+    assert_eq!(clamped.size, CanvasSize::new(120.0, 64.0));
+}
+
+#[test]
+fn subgraph_clipboard_copy_cascading_paste_and_single_undo() {
+    let (mut store, n1, p1, n2, p2) = two_node_store();
+    store.connect(p1, p2).unwrap();
+
+    assert!(store.copy_to_clipboard([n1, n2]));
+    assert!(store.has_clipboard());
+
+    let (nodes_a, edges_a) = store
+        .paste_from_clipboard(CanvasPoint::new(30.0, 20.0))
+        .unwrap();
+    assert_eq!(nodes_a.len(), 2);
+    assert_eq!(edges_a.len(), 1);
+    assert_eq!(store.graph().nodes.len(), 4);
+    assert_eq!(store.graph().edges.len(), 2);
+
+    // Second paste cascades by 2x offset!
+    let (nodes_b, edges_b) = store
+        .paste_from_clipboard(CanvasPoint::new(30.0, 20.0))
+        .unwrap();
+    assert_eq!(nodes_b.len(), 2);
+    assert_eq!(edges_b.len(), 1);
+    assert_eq!(store.graph().nodes.len(), 6);
+
+    let min_x_a = nodes_a
+        .iter()
+        .map(|id| store.graph().nodes[id].pos.x)
+        .fold(f32::INFINITY, f32::min);
+    let min_x_b = nodes_b
+        .iter()
+        .map(|id| store.graph().nodes[id].pos.x)
+        .fold(f32::INFINITY, f32::min);
+    assert!((min_x_a - 30.0).abs() < 0.01);
+    assert!((min_x_b - 60.0).abs() < 0.01);
+
+    // Single undo removes entire pasted subgraph
+    assert!(store.undo());
+    assert_eq!(store.graph().nodes.len(), 4);
+    assert_eq!(store.graph().edges.len(), 2);
 }

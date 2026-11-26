@@ -25,6 +25,7 @@ pub struct NodeFacts<'a> {
     pub draggable: Option<bool>,
     pub selectable: Option<bool>,
     pub deletable: Option<bool>,
+    pub resizable: Option<bool>,
 }
 
 /// Read-only projection of one port.
@@ -117,6 +118,7 @@ fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
         draggable: node.draggable,
         selectable: node.selectable,
         deletable: node.deletable,
+        resizable: node.resizable,
     }
 }
 
@@ -374,6 +376,34 @@ struct UndoEntry<N, E, P> {
     coalesce_key: Option<String>,
 }
 
+/// Portable snapshot of a copied subgraph (nodes, their ports, and internal edges).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphClipboard<N = (), E = (), P = ()> {
+    pub nodes: Vec<Node<N>>,
+    pub ports: Vec<Port<P>>,
+    pub edges: Vec<Edge<E>>,
+    #[serde(default)]
+    pub paste_count: u32,
+}
+
+impl<N, E, P> Default for GraphClipboard<N, E, P> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            ports: Vec::new(),
+            edges: Vec::new(),
+            paste_count: 0,
+        }
+    }
+}
+
+impl<N, E, P> GraphClipboard<N, E, P> {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
 /// Owned, synchronous, undo-capable graph store (uncontrolled mode).
 pub struct GraphStore<N = (), E = (), P = ()> {
     graph: Graph<N, E, P>,
@@ -384,6 +414,7 @@ pub struct GraphStore<N = (), E = (), P = ()> {
     revision: u64,
     undo_stack: VecDeque<UndoEntry<N, E, P>>,
     redo_stack: Vec<UndoEntry<N, E, P>>,
+    clipboard: Option<GraphClipboard<N, E, P>>,
     max_history: usize,
 }
 
@@ -406,6 +437,7 @@ impl<N, E, P> GraphStore<N, E, P> {
             revision: 0,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            clipboard: None,
             max_history: 100,
         }
     }
@@ -459,6 +491,11 @@ impl<N, E, P> GraphStore<N, E, P> {
     #[must_use]
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_clipboard(&self) -> bool {
+        self.clipboard.as_ref().is_some_and(|c| !c.is_empty())
     }
 
     /// Breaks coalescing on the latest undo entry so the next gesture starts a fresh undo group.
@@ -711,32 +748,78 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         summary
     }
 
-    /// Duplicates `nodes` (along with their ports and internal edges between them) shifted by
-    /// `offset` as a single atomic undo step. Returns `(new_node_ids, new_edge_ids)`.
-    pub fn duplicate_nodes(
-        &mut self,
+    /// Captures a standalone [`GraphClipboard`] snapshot of `nodes`, their ports, and all internal
+    /// edges connecting them.
+    #[must_use]
+    pub fn copy_subgraph(
+        &self,
         nodes: impl IntoIterator<Item = NodeId>,
-        offset: CanvasPoint,
-    ) -> Result<(Vec<NodeId>, Vec<EdgeId>), StoreError> {
-        if !offset.is_finite() {
-            return Err(StoreError::InvalidGeometry);
-        }
+    ) -> GraphClipboard<N, E, P> {
         let source_nodes: BTreeSet<NodeId> = nodes
             .into_iter()
             .filter(|id| self.graph.nodes.contains_key(id))
             .collect();
         if source_nodes.is_empty() {
+            return GraphClipboard::default();
+        }
+        let mut copied_nodes = Vec::with_capacity(source_nodes.len());
+        let mut copied_ports = Vec::new();
+        let mut port_ids = BTreeSet::new();
+        for &nid in &source_nodes {
+            if let Some(node) = self.graph.nodes.get(&nid) {
+                copied_nodes.push(node.clone());
+            }
+            if let Some(pids) = self.index.node_ports.get(&nid) {
+                for &pid in pids {
+                    if let Some(port) = self.graph.ports.get(&pid) {
+                        port_ids.insert(pid);
+                        copied_ports.push(port.clone());
+                    }
+                }
+            }
+        }
+        let copied_edges: Vec<Edge<E>> = self
+            .graph
+            .edges
+            .values()
+            .filter(|e| port_ids.contains(&e.from) && port_ids.contains(&e.to))
+            .cloned()
+            .collect();
+        GraphClipboard {
+            nodes: copied_nodes,
+            ports: copied_ports,
+            edges: copied_edges,
+            paste_count: 0,
+        }
+    }
+
+    /// Pastes a [`GraphClipboard`] into this store with fresh IDs, cascading by
+    /// `step_offset * (paste_count + 1)`, as one single atomic undo step.
+    pub fn paste_subgraph(
+        &mut self,
+        clipboard: &mut GraphClipboard<N, E, P>,
+        step_offset: CanvasPoint,
+    ) -> Result<(Vec<NodeId>, Vec<EdgeId>), StoreError> {
+        if !step_offset.is_finite() {
+            return Err(StoreError::InvalidGeometry);
+        }
+        if clipboard.is_empty() {
             return Ok((Vec::new(), Vec::new()));
+        }
+        let step = (clipboard.paste_count.saturating_add(1)) as f32;
+        let offset = CanvasPoint::new(step_offset.x * step, step_offset.y * step);
+        if !offset.is_finite() {
+            return Err(StoreError::InvalidGeometry);
         }
 
         let mut node_map: BTreeMap<NodeId, NodeId> = BTreeMap::new();
         let mut port_map: BTreeMap<PortId, PortId> = BTreeMap::new();
-        let mut new_nodes = Vec::with_capacity(source_nodes.len());
-        let mut new_ports = Vec::new();
-        let mut new_edges = Vec::new();
+        let mut new_nodes = Vec::with_capacity(clipboard.nodes.len());
+        let mut new_ports = Vec::with_capacity(clipboard.ports.len());
+        let mut new_edges = Vec::with_capacity(clipboard.edges.len());
 
-        for &old_nid in &source_nodes {
-            let mut cloned = self.graph.nodes[&old_nid].clone();
+        for src_node in &clipboard.nodes {
+            let mut cloned = src_node.clone();
             let next_pos = cloned.pos.offset(offset);
             if !next_pos.is_finite() {
                 return Err(StoreError::InvalidGeometry);
@@ -744,28 +827,25 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             let new_nid = NodeId::new();
             cloned.id = new_nid;
             cloned.pos = next_pos;
-            node_map.insert(old_nid, new_nid);
+            node_map.insert(src_node.id, new_nid);
             new_nodes.push(cloned);
-
-            if let Some(pids) = self.index.node_ports.get(&old_nid) {
-                for &old_pid in pids {
-                    if let Some(port) = self.graph.ports.get(&old_pid) {
-                        let mut p = port.clone();
-                        let new_pid = PortId::new();
-                        p.id = new_pid;
-                        p.node = new_nid;
-                        port_map.insert(old_pid, new_pid);
-                        new_ports.push(p);
-                    }
-                }
-            }
         }
-
-        for edge in self.graph.edges.values() {
+        for src_port in &clipboard.ports {
+            let Some(&new_owner) = node_map.get(&src_port.node) else {
+                continue;
+            };
+            let mut cloned = src_port.clone();
+            let new_pid = PortId::new();
+            cloned.id = new_pid;
+            cloned.node = new_owner;
+            port_map.insert(src_port.id, new_pid);
+            new_ports.push(cloned);
+        }
+        for src_edge in &clipboard.edges {
             if let (Some(&new_from), Some(&new_to)) =
-                (port_map.get(&edge.from), port_map.get(&edge.to))
+                (port_map.get(&src_edge.from), port_map.get(&src_edge.to))
             {
-                let mut cloned = edge.clone();
+                let mut cloned = src_edge.clone();
                 cloned.id = EdgeId::new();
                 cloned.from = new_from;
                 cloned.to = new_to;
@@ -783,7 +863,42 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         self.apply_redo_op(&op);
         self.push_undo_op(op, None);
         self.bump_revision();
+        clipboard.paste_count = clipboard.paste_count.saturating_add(1);
         Ok((new_node_ids, new_edge_ids))
+    }
+
+    /// Copies `nodes` (and their ports + internal edges) into this store's internal clipboard.
+    pub fn copy_to_clipboard(&mut self, nodes: impl IntoIterator<Item = NodeId>) -> bool {
+        let clip = self.copy_subgraph(nodes);
+        if clip.is_empty() {
+            return false;
+        }
+        self.clipboard = Some(clip);
+        true
+    }
+
+    /// Pastes from this store's internal clipboard shifted by `step_offset * paste_count`.
+    pub fn paste_from_clipboard(
+        &mut self,
+        step_offset: CanvasPoint,
+    ) -> Result<(Vec<NodeId>, Vec<EdgeId>), StoreError> {
+        let Some(mut clip) = self.clipboard.take() else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let result = self.paste_subgraph(&mut clip, step_offset);
+        self.clipboard = Some(clip);
+        result
+    }
+
+    /// Duplicates `nodes` (along with their ports and internal edges between them) shifted by
+    /// `offset` as a single atomic undo step. Returns `(new_node_ids, new_edge_ids)`.
+    pub fn duplicate_nodes(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        offset: CanvasPoint,
+    ) -> Result<(Vec<NodeId>, Vec<EdgeId>), StoreError> {
+        let mut clip = self.copy_subgraph(nodes);
+        self.paste_subgraph(&mut clip, offset)
     }
 
     /// Reverts the most recent undoable step.

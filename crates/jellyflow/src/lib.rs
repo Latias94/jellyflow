@@ -22,7 +22,8 @@ pub use geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, Vi
 pub use ids::{EdgeId, GraphId, NodeId, PortId};
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasController, CanvasKeyAction, CanvasPressAction,
-    ConnectionPreview, InteractionConfig, InteractionOutput, InteractionPresentation, WireDrop,
+    ConnectionPreview, InteractionConfig, InteractionOutput, InteractionPresentation,
+    NodeResizePreview, ResizeHandle, WireDrop,
 };
 pub use model::{
     Edge, EdgeEndpoint, EdgeReconnectable, EdgeRoute, Graph, GraphValidationError, HandlePosition,
@@ -41,8 +42,8 @@ pub use routing::{
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
-    ChangeSummary, EdgeFacts, GraphChange, GraphSource, GraphStore, GraphTransaction, NodeFacts,
-    PortFacts, StoreError,
+    ChangeSummary, EdgeFacts, GraphChange, GraphClipboard, GraphSource, GraphStore,
+    GraphTransaction, NodeFacts, PortFacts, StoreError,
 };
 pub use view::{
     CachedEdgeRoute, CanvasView, MeasuredPort, PortGeometry, Selection, SelectionMode, ViewState,

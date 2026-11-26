@@ -5,13 +5,14 @@ use std::time::Instant;
 
 use jellyflow::{
     AlignmentAxis, CanvasController, CanvasKeyAction, CanvasPoint, CanvasPressAction, CanvasSize,
-    CanvasView, EdgeId, GraphChange, GraphPolicy, GraphSource, GraphStore, HandlePosition,
-    InteractionConfig, InteractionPresentation, NodeId, PortId, Selection, ViewDelta, ViewPoint,
-    ViewRect, ViewportTransform, WireDrop, model::normalized_origin,
+    CanvasView, EdgeEndpoint, EdgeId, EdgePathAnchor, GraphChange, GraphPolicy, GraphSource,
+    GraphStore, HandlePosition, InteractionConfig, InteractionPresentation, NodeId, PortId,
+    ResizeHandle, Selection, ViewDelta, ViewPoint, ViewRect, ViewportTransform, WireDrop,
+    constrain_viewport, model::normalized_origin,
 };
 use open_gpui::{
-    AnyElement, AnyView, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity,
-    FocusHandle, Focusable, GlobalElementId, HitboxBehavior, Hsla, InspectorElementId,
+    AnyElement, AnyView, App, Bounds, Context, CursorStyle, DispatchPhase, Element, ElementId,
+    Entity, FocusHandle, Focusable, GlobalElementId, HitboxBehavior, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId, Modifiers, MouseButton,
     MouseMoveEvent, MouseUpEvent, ParentElement, Path, PinchEvent, Pixels, Point,
     PointerCancelEvent, PointerCaptureHandle, Render, ScrollDelta, ScrollWheelIntent, Size, Styled,
@@ -19,11 +20,13 @@ use open_gpui::{
     TargetedEvent, Window, canvas, div, fill, outline, point, px, size,
 };
 
+use crate::controls::{CanvasControlsConfig, render_controls_overlay};
 use crate::edge::{
     EdgeMarker, EdgePathCache, EdgeStrokePattern, EdgeVisualStyle, GridPathCache,
     build_edge_stroke, build_target_marker, project_point, scaled_marker_size,
 };
 use crate::layout_cache::SceneGeometryBridge;
+use crate::minimap::{MiniMapConfig, render_minimap_overlay};
 use crate::node::{NodeContext, NodeFrameElement, NodeRegistry, NodeSelectHandler};
 use crate::port::PortVisualState;
 use crate::theme::{GraphTheme, InputBindings, InputPreset, ThemeProvider, WheelMode};
@@ -48,6 +51,25 @@ pub trait CanvasDataSource: GraphSource {
     fn redo(&mut self) -> bool {
         false
     }
+
+    /// Optional hook for `Cmd/Ctrl+C` subgraph copy.
+    fn copy_selection(&mut self, _nodes: &[NodeId]) -> bool {
+        false
+    }
+
+    /// Optional hook for `Cmd/Ctrl+V` subgraph paste, returning `(new_nodes, new_edges)`.
+    fn paste_clipboard(&mut self, _offset: CanvasPoint) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
+        None
+    }
+
+    /// Optional hook for `Cmd/Ctrl+D` subgraph duplication, returning `(new_nodes, new_edges)`.
+    fn duplicate_selection(
+        &mut self,
+        _nodes: &[NodeId],
+        _offset: CanvasPoint,
+    ) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
+        None
+    }
 }
 
 impl<N: Clone, E: Clone + Default, P: Clone> CanvasDataSource for GraphStore<N, E, P> {
@@ -69,6 +91,22 @@ impl<N: Clone, E: Clone + Default, P: Clone> CanvasDataSource for GraphStore<N, 
 
     fn redo(&mut self) -> bool {
         GraphStore::redo(self)
+    }
+
+    fn copy_selection(&mut self, nodes: &[NodeId]) -> bool {
+        GraphStore::copy_to_clipboard(self, nodes.iter().copied())
+    }
+
+    fn paste_clipboard(&mut self, offset: CanvasPoint) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
+        GraphStore::paste_from_clipboard(self, offset).ok()
+    }
+
+    fn duplicate_selection(
+        &mut self,
+        nodes: &[NodeId],
+        offset: CanvasPoint,
+    ) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
+        GraphStore::duplicate_nodes(self, nodes.iter().copied(), offset).ok()
     }
 }
 
@@ -218,6 +256,9 @@ pub struct GraphCanvas<S: CanvasDataSource + 'static = GraphStore> {
     last_tick: Option<Instant>,
     fit_on_first_frame: Rc<Cell<bool>>,
     overview_zoom_threshold: Option<f32>,
+    minimap: Option<MiniMapConfig>,
+    minimap_dragging: Rc<Cell<bool>>,
+    controls: Option<CanvasControlsConfig>,
     edge_cache: Rc<RefCell<EdgePathCache>>,
     grid_cache: Rc<RefCell<GridPathCache>>,
     on_wire_drop: Option<WireDropCallback>,
@@ -272,6 +313,9 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             last_tick: None,
             fit_on_first_frame: Rc::new(Cell::new(false)),
             overview_zoom_threshold: None,
+            minimap: None,
+            minimap_dragging: Rc::new(Cell::new(false)),
+            controls: None,
             edge_cache: Rc::new(RefCell::new(EdgePathCache::default())),
             grid_cache: Rc::new(RefCell::new(GridPathCache::default())),
             on_wire_drop: None,
@@ -316,6 +360,20 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
     #[must_use]
     pub fn with_overview_zoom_threshold(mut self, threshold: Option<f32>) -> Self {
         self.overview_zoom_threshold = threshold;
+        self
+    }
+
+    /// Enables the built-in interactive floating [`crate::MiniMap`] HUD overlay.
+    #[must_use]
+    pub fn with_minimap(mut self, config: MiniMapConfig) -> Self {
+        self.minimap = Some(config);
+        self
+    }
+
+    /// Enables the built-in floating [`crate::CanvasControls`] zoom/reset/fit HUD overlay.
+    #[must_use]
+    pub fn with_controls(mut self, config: CanvasControlsConfig) -> Self {
+        self.controls = Some(config);
         self
     }
 
@@ -442,6 +500,114 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         }
     }
 
+    /// Resets zoom to `1.0` while keeping the canvas viewport center pinned.
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        let size = self.geometry.viewport_size();
+        let center = if size.is_positive_finite() {
+            ViewPoint::new(size.width * 0.5, size.height * 0.5)
+        } else {
+            ViewPoint::default()
+        };
+        let mut view = self.view.borrow_mut();
+        let out = self
+            .controller
+            .borrow()
+            .on_wheel_zoom(&mut view, center, 1.0);
+        drop(view);
+        if out.needs_redraw {
+            cx.notify();
+        }
+    }
+
+    /// Pans the viewport so `canvas_point` sits at the center of the canvas viewport.
+    pub fn center_on_canvas_point(&mut self, canvas_point: CanvasPoint, cx: &mut Context<Self>) {
+        if !canvas_point.is_finite() {
+            return;
+        }
+        let size = self.geometry.viewport_size();
+        if !size.is_positive_finite() {
+            return;
+        }
+        let constraints = self.controller.borrow().constraints;
+        let mut view = self.view.borrow_mut();
+        let zoom = view.viewport.zoom;
+        let Some(candidate) = ViewportTransform::new(
+            CanvasPoint::new(
+                size.width * 0.5 / zoom - canvas_point.x,
+                size.height * 0.5 / zoom - canvas_point.y,
+            ),
+            zoom,
+        ) else {
+            return;
+        };
+        if let Some(next) = constrain_viewport(candidate, constraints)
+            && next != view.viewport
+        {
+            view.viewport = next;
+            drop(view);
+            cx.notify();
+        }
+    }
+
+    /// Copies the currently selected nodes (and internal edges) via `CanvasDataSource`.
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let nodes: Vec<NodeId> = self.view.borrow().selection.nodes.iter().copied().collect();
+        if nodes.is_empty() {
+            return false;
+        }
+        self.source.update(cx, |src, _| src.copy_selection(&nodes))
+    }
+
+    /// Pastes the clipboard subgraph shifted by `offset` and selects the newly inserted elements.
+    pub fn paste(&mut self, cx: &mut Context<Self>) -> bool {
+        let created = self.source.update(cx, |src, cx| {
+            let res = src.paste_clipboard(CanvasPoint::new(36.0, 36.0));
+            if res.as_ref().is_some_and(|(n, _)| !n.is_empty()) {
+                cx.notify();
+            }
+            res
+        });
+        self.select_created_subgraph(created, cx)
+    }
+
+    /// Duplicates the currently selected nodes (and internal edges) and selects the new copies.
+    pub fn duplicate_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let nodes: Vec<NodeId> = self.view.borrow().selection.nodes.iter().copied().collect();
+        if nodes.is_empty() {
+            return false;
+        }
+        let created = self.source.update(cx, |src, cx| {
+            let res = src.duplicate_selection(&nodes, CanvasPoint::new(36.0, 36.0));
+            if res.as_ref().is_some_and(|(n, _)| !n.is_empty()) {
+                cx.notify();
+            }
+            res
+        });
+        self.select_created_subgraph(created, cx)
+    }
+
+    fn select_created_subgraph(
+        &mut self,
+        created: Option<(Vec<NodeId>, Vec<EdgeId>)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((new_nodes, new_edges)) = created else {
+            return false;
+        };
+        if new_nodes.is_empty() {
+            return false;
+        }
+        self.sync_from_source(cx);
+        {
+            let mut view = self.view.borrow_mut();
+            view.selection.clear();
+            view.selection.nodes.extend(new_nodes);
+            view.selection.edges.extend(new_edges);
+        }
+        cx.notify();
+        true
+    }
+
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
         let changed = self.source.update(cx, |src, cx| {
             let ok = src.undo();
@@ -490,6 +656,19 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
 
     pub(crate) fn geometry_bridge(&self) -> SceneGeometryBridge {
         self.geometry.clone()
+    }
+
+    pub(crate) fn shared_view(&self) -> Rc<RefCell<CanvasView>> {
+        Rc::clone(&self.view)
+    }
+
+    pub(crate) fn active_node_size(&self, node: NodeId, cx: &App) -> Option<CanvasSize> {
+        if let Some(preview) = self.controller.borrow().resizing_node()
+            && preview.node == node
+        {
+            return Some(preview.size);
+        }
+        self.source.read(cx).node(node).and_then(|n| n.size)
     }
 
     pub(crate) fn port_visual_state(&self, port_id: PortId, cx: &App) -> PortVisualState {
@@ -723,6 +902,62 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         self.finish_interaction_output(out, window, cx);
     }
 
+    fn handle_resize_handle_mouse_down(
+        &mut self,
+        node_id: NodeId,
+        handle: ResizeHandle,
+        window_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        let pos = self.geometry.to_view_point(window_pos);
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let out = self.controller.borrow_mut().on_resize_handle_pointer_down(
+            src,
+            &mut self.view.borrow_mut(),
+            node_id,
+            handle,
+            pos,
+            &policy,
+        );
+        if self.controller.borrow().is_pointer_captured()
+            && let Some(capture) = &self.pointer_capture
+        {
+            let _ = window.capture_pointer(capture, MouseButton::Left);
+        }
+        self.finish_interaction_output(out, window, cx);
+    }
+
+    fn handle_edge_reconnect_mouse_down(
+        &mut self,
+        edge_id: EdgeId,
+        endpoint: EdgeEndpoint,
+        window_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        let pos = self.geometry.to_view_point(window_pos);
+        let src = self.source.read(cx);
+        let policy = src.policy();
+        let out = self.controller.borrow_mut().begin_edge_reconnect(
+            src,
+            &self.view.borrow(),
+            edge_id,
+            endpoint,
+            pos,
+            &policy,
+        );
+        if self.controller.borrow().is_pointer_captured()
+            && let Some(capture) = &self.pointer_capture
+        {
+            let _ = window.capture_pointer(capture, MouseButton::Left);
+        }
+        self.finish_interaction_output(out, window, cx);
+    }
+
     fn handle_pointer_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = &self.pointer_capture {
             let _ = window.release_pointer(handle);
@@ -832,6 +1067,24 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         if mods.secondary(cx) && key == "y" {
             self.redo(cx);
             cx.stop_propagation();
+            return;
+        }
+        if mods.secondary(cx) && key == "c" {
+            if self.copy_selection(cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if mods.secondary(cx) && key == "v" {
+            if self.paste(cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if mods.secondary(cx) && key == "d" {
+            if self.duplicate_selection(cx) {
+                cx.stop_propagation();
+            }
             return;
         }
         let action = match key {
@@ -1013,11 +1266,13 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
         let vp_size = self.geometry.viewport_size();
         let has_bounds = vp_size.is_positive_finite();
 
-        // Snapshot visible node specs & edge labels synchronously from source.
+        // Snapshot visible node specs, edge labels, and selected-edge reconnect handles synchronously.
         let mut visible_node_specs = Vec::new();
         let mut edge_labels: Vec<(String, jellyflow::ViewPoint, bool)> = Vec::new();
+        let mut reconnect_knobs: Vec<(EdgeId, EdgeEndpoint, jellyflow::ViewPoint)> = Vec::new();
         let drag_presentation = {
             let src = self.source.read(cx);
+            let policy = src.policy();
             let mut view = self.view.borrow_mut();
             let pres = self.controller.borrow().presentation(src, &view);
             let visible_ids: Vec<NodeId> = if has_bounds {
@@ -1033,6 +1288,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                         .size
                         .or_else(|| view.node_size(id))
                         .unwrap_or(view.default_node_size);
+                    let resizable = policy.node_resizable(&node);
                     visible_node_specs.push((
                         id,
                         node.kind.into_owned(),
@@ -1040,11 +1296,17 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                         node.origin,
                         node.size,
                         known_size,
+                        resizable,
                     ));
                 }
             }
 
-            // Collect labeled visible edges (Edge::label pills).
+            let hidden_reconnecting = pres
+                .connection_preview
+                .as_ref()
+                .and_then(|p| p.reconnecting_edge);
+
+            // Collect labeled visible edges and floating reconnect knobs for selected edges.
             if has_bounds {
                 let dragging_opt =
                     (!pres.dragging_nodes.is_empty()).then_some(&pres.dragging_nodes);
@@ -1054,13 +1316,18 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                     dragging_opt,
                 );
                 for eid in edge_ids {
+                    if Some(eid) == hidden_reconnecting {
+                        continue;
+                    }
                     let Some(facts) = src.edge(eid) else {
                         continue;
                     };
-                    let Some(label) = facts.label.as_deref().filter(|s| !s.is_empty()) else {
+                    let selected = view.selection.edges.contains(&eid);
+                    let has_label = facts.label.as_deref().is_some_and(|s| !s.is_empty());
+                    if !has_label && !selected {
                         continue;
-                    };
-                    let route_pt = if !pres.dragging_nodes.is_empty() {
+                    }
+                    let dynamic_route = if !pres.dragging_nodes.is_empty() {
                         view.resolve_edge_with_offset(src, &facts, |nid| {
                             if pres.dragging_nodes.contains(&nid) {
                                 pres.drag_delta
@@ -1068,15 +1335,50 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                                 CanvasPoint::default()
                             }
                         })
-                        .map(|r| r.path.label.point)
                     } else {
-                        view.edge_route(eid).map(|r| r.path.label.point)
+                        None
                     };
-                    if let Some(pt) = route_pt
-                        && let Some(screen) = viewport.screen_point_for_canvas(pt)
+                    let Some(route) = dynamic_route.as_ref().or_else(|| view.edge_route(eid))
+                    else {
+                        continue;
+                    };
+
+                    if let Some(label) = facts.label.as_deref().filter(|s| !s.is_empty())
+                        && let Some(screen) =
+                            viewport.screen_point_for_canvas(route.path.label.point)
                     {
-                        let selected = view.selection.edges.contains(&eid);
                         edge_labels.push((label.to_owned(), screen, selected));
+                    }
+
+                    if selected
+                        && let (Some(src_screen), Some(dst_screen)) = (
+                            viewport.screen_point_for_canvas(route.endpoints.source.point),
+                            viewport.screen_point_for_canvas(route.endpoints.target.point),
+                        )
+                    {
+                        let inset = if src_screen.distance_to(dst_screen) > 48.0 {
+                            14.0
+                        } else {
+                            0.0
+                        };
+                        if policy.edge_reconnectable(&facts, EdgeEndpoint::Source)
+                            && let Ok(sample) = route.path.sample(EdgePathAnchor::Source)
+                        {
+                            let knob_pos = ViewPoint::new(
+                                src_screen.x + sample.tangent.x * inset,
+                                src_screen.y + sample.tangent.y * inset,
+                            );
+                            reconnect_knobs.push((eid, EdgeEndpoint::Source, knob_pos));
+                        }
+                        if policy.edge_reconnectable(&facts, EdgeEndpoint::Target)
+                            && let Ok(sample) = route.path.sample(EdgePathAnchor::Target)
+                        {
+                            let knob_pos = ViewPoint::new(
+                                dst_screen.x - sample.tangent.x * inset,
+                                dst_screen.y - sample.tangent.y * inset,
+                            );
+                            reconnect_knobs.push((eid, EdgeEndpoint::Target, knob_pos));
+                        }
                     }
                 }
             }
@@ -1098,34 +1400,41 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
         });
 
         let mut node_elements: Vec<AnyElement> = Vec::with_capacity(visible_node_specs.len());
-        for (node_id, kind, pos, origin, explicit_size, known_size) in visible_node_specs {
+        for (node_id, kind, pos, origin, explicit_size, known_size, resizable) in visible_node_specs
+        {
+            let live_resize = drag_presentation
+                .resizing_node
+                .filter(|r| r.node == node_id);
             let drag_offset = if drag_presentation.dragging_nodes.contains(&node_id) {
                 drag_presentation.drag_delta
             } else {
                 CanvasPoint::default()
             };
-            let display_pos = pos.offset(drag_offset);
+            let display_pos = live_resize.map_or_else(|| pos.offset(drag_offset), |r| r.pos);
+            let effective_explicit_size = live_resize.map(|r| r.size).or(explicit_size);
+            let effective_known_size = live_resize.map_or(known_size, |r| r.size);
+            let canonical_frame_pos = live_resize.map_or(pos, |r| r.pos);
             let orig = normalized_origin(origin);
             // Offset visual top-left by `-size * origin` so `Node::origin != (0, 0)` aligns
             // identically with CanvasView rects, ports, wires, and guides.
             let top_left = CanvasPoint::new(
-                display_pos.x - known_size.width * orig.0,
-                display_pos.y - known_size.height * orig.1,
+                display_pos.x - effective_known_size.width * orig.0,
+                display_pos.y - effective_known_size.height * orig.1,
             );
             let screen = viewport
                 .screen_point_for_canvas(top_left)
                 .unwrap_or_default();
+            let selected = self.is_node_selected(node_id);
 
             let inner: AnyElement = if overview_mode {
                 let title = self
                     .registry
                     .get(&kind)
                     .map_or(kind.as_str(), |d| d.title.as_str());
-                let selected = self.is_node_selected(node_id);
                 let drag_weak = cx.weak_entity();
                 div()
-                    .w(px(known_size.width))
-                    .h(px(known_size.height))
+                    .w(px(effective_known_size.width))
+                    .h(px(effective_known_size.height))
                     .rounded(px(theme.node_radius))
                     .bg(theme.node_header_bg)
                     .border_2()
@@ -1172,17 +1481,32 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                     .into_any_element()
             };
 
-            let mut framed = div().child(NodeFrameElement::new(
+            let mut framed = div().relative().child(NodeFrameElement::new(
                 node_id,
-                pos,
+                canonical_frame_pos,
                 origin,
                 overview_mode,
                 self.geometry.clone(),
                 Rc::clone(&on_node_select),
                 inner,
             ));
-            if let Some(sz) = explicit_size {
+            if let Some(sz) = effective_explicit_size {
                 framed = framed.w(px(sz.width)).h(px(sz.height));
+            }
+            if selected && resizable && !overview_mode {
+                for handle in [
+                    ResizeHandle::TopLeft,
+                    ResizeHandle::TopRight,
+                    ResizeHandle::BottomLeft,
+                    ResizeHandle::BottomRight,
+                ] {
+                    framed = framed.child(render_resize_handle(
+                        node_id,
+                        handle,
+                        theme,
+                        cx.weak_entity(),
+                    ));
+                }
             }
 
             let positioned = if (viewport.zoom - 1.0).abs() > 1e-4 {
@@ -1563,6 +1887,47 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
         .absolute()
         .inset_0();
 
+        // Floating reconnect grab knobs on selected edges (enables Source & Multi-port reconnect).
+        let reconnect_knob_elements: Vec<AnyElement> = reconnect_knobs
+            .into_iter()
+            .map(|(edge_id, endpoint, screen)| {
+                let knob_weak = cx.weak_entity();
+                div()
+                    .absolute()
+                    .left(px(screen.x - 8.0))
+                    .top(px(screen.y - 8.0))
+                    .size(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::OpenHand)
+                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                        let win_ev = ev.window_event();
+                        cx.stop_propagation();
+                        if let Some(canvas) = knob_weak.upgrade() {
+                            canvas.update(cx, |this, cx| {
+                                this.handle_edge_reconnect_mouse_down(
+                                    edge_id,
+                                    endpoint,
+                                    win_ev.position,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+                    .child(
+                        div()
+                            .size(px(10.0))
+                            .rounded(px(999.0))
+                            .bg(theme.node_bg)
+                            .border_2()
+                            .border_color(theme.edge_selected),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
         let scroll_weak = cx.weak_entity();
         let mut root = div()
             .id("jellyflow-canvas")
@@ -1609,7 +1974,29 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             .children(node_elements)
             .children(label_elements)
             .child(flush_barrier)
-            .child(overlay);
+            .child(overlay)
+            .children(reconnect_knob_elements);
+
+        if let Some(minimap_cfg) = self.minimap {
+            root = root.child(render_minimap_overlay(
+                self.source.clone(),
+                Rc::clone(&self.view),
+                self.geometry.clone(),
+                cx.weak_entity(),
+                theme,
+                minimap_cfg,
+                Rc::clone(&self.minimap_dragging),
+            ));
+        }
+
+        if let Some(controls_cfg) = self.controls {
+            root = root.child(render_controls_overlay(
+                cx.weak_entity(),
+                viewport.zoom,
+                theme,
+                controls_cfg,
+            ));
+        }
 
         if let Some(handle) = &self.pointer_capture {
             root = root.track_pointer_capture(handle);
@@ -1617,6 +2004,60 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
 
         root.clip_to_border_box()
     }
+}
+
+fn render_resize_handle<S: CanvasDataSource + 'static>(
+    node_id: NodeId,
+    handle: ResizeHandle,
+    theme: GraphTheme,
+    canvas_weak: open_gpui::WeakEntity<GraphCanvas<S>>,
+) -> AnyElement {
+    let cursor = match handle {
+        ResizeHandle::TopLeft | ResizeHandle::BottomRight => CursorStyle::ResizeUpRightDownLeft,
+        ResizeHandle::TopRight | ResizeHandle::BottomLeft => CursorStyle::ResizeUpLeftDownRight,
+        ResizeHandle::Right => CursorStyle::ResizeLeftRight,
+        ResizeHandle::Bottom => CursorStyle::ResizeUpDown,
+    };
+    let mut hit = div()
+        .absolute()
+        .size(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(cursor)
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            let win_ev = ev.window_event();
+            cx.stop_propagation();
+            if let Some(canvas) = canvas_weak.upgrade() {
+                canvas.update(cx, |this, cx| {
+                    this.handle_resize_handle_mouse_down(
+                        node_id,
+                        handle,
+                        win_ev.position,
+                        window,
+                        cx,
+                    );
+                });
+            }
+        })
+        .child(
+            div()
+                .size(px(8.0))
+                .rounded(px(2.0))
+                .bg(theme.node_bg)
+                .border_2()
+                .border_color(theme.node_selected_border),
+        );
+
+    hit = match handle {
+        ResizeHandle::TopLeft => hit.left(px(-6.0)).top(px(-6.0)),
+        ResizeHandle::TopRight => hit.right(px(-6.0)).top(px(-6.0)),
+        ResizeHandle::BottomLeft => hit.left(px(-6.0)).bottom(px(-6.0)),
+        ResizeHandle::BottomRight => hit.right(px(-6.0)).bottom(px(-6.0)),
+        ResizeHandle::Right => hit.right(px(-6.0)).top(px(0.0)),
+        ResizeHandle::Bottom => hit.bottom(px(-6.0)).left(px(0.0)),
+    };
+    hit.into_any_element()
 }
 
 /// Computes how many screen pixels an incoming target marker should back off along the edge

@@ -257,6 +257,8 @@ pub struct Node<N = ()> {
     pub selectable: Option<bool>,
     #[serde(default)]
     pub deletable: Option<bool>,
+    #[serde(default)]
+    pub resizable: Option<bool>,
     pub data: N,
 }
 
@@ -273,6 +275,7 @@ impl<N> Node<N> {
             draggable: None,
             selectable: None,
             deletable: None,
+            resizable: None,
             data,
         }
     }
@@ -292,6 +295,12 @@ impl<N> Node<N> {
     #[must_use]
     pub const fn with_origin(mut self, origin: (f32, f32)) -> Self {
         self.origin = origin;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_resizable(mut self, resizable: bool) -> Self {
+        self.resizable = Some(resizable);
         self
     }
 

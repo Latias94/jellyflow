@@ -572,7 +572,11 @@ pub fn shader_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
     graph.add_edge(Edge::new(p_res, p_out).with_label("surface"));
 
     GraphStore::new(graph)
-        .with_policy(GraphPolicy::default().with_cycles(false))
+        .with_policy(
+            GraphPolicy::default()
+                .with_cycles(false)
+                .with_resizable(true),
+        )
         .with_connection_validator(|g, from, to| {
             let t_from = g.ports.get(&from).map(|p| p.data);
             let t_to = g.ports.get(&to).map(|p| p.data);
@@ -613,5 +617,5 @@ pub fn workflow_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
     graph.add_edge(Edge::new(p_start, p_llm_in).with_label("prompt"));
     graph.add_edge(Edge::new(p_llm_out, p_cond_in).with_label("result"));
 
-    GraphStore::new(graph)
+    GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true))
 }
