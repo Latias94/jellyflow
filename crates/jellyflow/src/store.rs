@@ -26,6 +26,8 @@ pub struct NodeFacts<'a> {
     pub selectable: Option<bool>,
     pub deletable: Option<bool>,
     pub resizable: Option<bool>,
+    pub z_index: i32,
+    pub group: bool,
 }
 
 /// Read-only projection of one port.
@@ -119,6 +121,8 @@ fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
         selectable: node.selectable,
         deletable: node.deletable,
         resizable: node.resizable,
+        z_index: node.z_index,
+        group: node.group,
     }
 }
 
@@ -203,6 +207,10 @@ pub enum GraphChange {
         to: PortId,
     },
     Disconnect(EdgeId),
+    SetEdgeRoute {
+        edge: EdgeId,
+        route: EdgeRoute,
+    },
     Delete {
         nodes: Vec<NodeId>,
         edges: Vec<EdgeId>,
@@ -359,6 +367,11 @@ enum UndoOp<N, E, P> {
         removed: Vec<Edge<E>>,
     },
     RemoveEdge(Edge<E>),
+    SetEdgeRoute {
+        edge: EdgeId,
+        before: EdgeRoute,
+        after: EdgeRoute,
+    },
     Delete {
         nodes: Vec<Node<N>>,
         ports: Vec<Port<P>>,
@@ -732,6 +745,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         self.push_undo_op(op, None);
         self.bump_revision();
         Ok(removed)
+    }
+
+    /// Updates an edge's visual routing style (`Bezier`, `SmoothStep`, `Orthogonal`, `Straight`)
+    /// as one undoable step.
+    pub fn set_edge_route(
+        &mut self,
+        edge_id: EdgeId,
+        route: EdgeRoute,
+    ) -> Result<bool, StoreError> {
+        let Some(op) = self.exec_set_edge_route(edge_id, route)? else {
+            return Ok(false);
+        };
+        self.push_undo_op(op, None);
+        self.bump_revision();
+        Ok(true)
     }
 
     /// Deletes a set of nodes and edges (respecting policy deletability) in one undo step.
@@ -1194,6 +1222,30 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok((edge, op))
     }
 
+    fn exec_set_edge_route(
+        &mut self,
+        edge_id: EdgeId,
+        route: EdgeRoute,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        let current = self
+            .graph
+            .edges
+            .get(&edge_id)
+            .ok_or(StoreError::MissingEdge(edge_id))?
+            .route;
+        if current == route {
+            return Ok(None);
+        }
+        if let Some(edge) = self.graph.edges.get_mut(&edge_id) {
+            edge.route = route;
+        }
+        Ok(Some(UndoOp::SetEdgeRoute {
+            edge: edge_id,
+            before: current,
+            after: route,
+        }))
+    }
+
     fn exec_delete(
         &mut self,
         nodes: impl IntoIterator<Item = NodeId>,
@@ -1364,6 +1416,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::RemoveEdge(edge) => {
                 self.remove_edge_raw(edge.id);
             }
+            UndoOp::SetEdgeRoute { edge, after, .. } => {
+                if let Some(e) = self.graph.edges.get_mut(edge) {
+                    e.route = *after;
+                }
+            }
             UndoOp::Delete {
                 nodes,
                 ports,
@@ -1470,6 +1527,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             }
             UndoOp::RemoveEdge(edge) => {
                 self.insert_edge_raw(edge.clone());
+            }
+            UndoOp::SetEdgeRoute { edge, before, .. } => {
+                if let Some(e) = self.graph.edges.get_mut(edge) {
+                    e.route = *before;
+                }
             }
             UndoOp::Delete {
                 nodes,
@@ -1632,6 +1694,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(removed)
     }
 
+    pub fn set_edge_route(
+        &mut self,
+        edge_id: EdgeId,
+        route: EdgeRoute,
+    ) -> Result<bool, StoreError> {
+        if let Some(op) = self.store.exec_set_edge_route(edge_id, route)? {
+            self.ops.push(op);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn delete(
         &mut self,
         nodes: impl IntoIterator<Item = NodeId>,
@@ -1692,6 +1766,11 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
                         tx.disconnect(*edge)?;
                         total.changed = true;
                         total.removed_edges.push(*edge);
+                    }
+                    GraphChange::SetEdgeRoute { edge, route } => {
+                        if tx.set_edge_route(*edge, *route)? {
+                            total.changed = true;
+                        }
                     }
                     GraphChange::Delete { nodes, edges } => {
                         let sub = tx.delete(nodes.iter().copied(), edges.iter().copied());

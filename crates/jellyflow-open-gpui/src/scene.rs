@@ -132,19 +132,12 @@ impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
     }
 }
 
-/// Renders the underlay canvas: records `ElementGeometry` in `prepaint`, paints cached grid and
-/// resting edges in `paint`, and elevates selected/hovered edges into `frame_scene.elevated_edges`.
-///
-/// Stationary edges stay hot in `EdgePathCache` even while a subset of nodes is actively dragged.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_underlay<S: CanvasDataSource + 'static>(
-    source: Entity<S>,
+/// Renders the background grid layer and records `ElementGeometry` during `prepaint`.
+/// Placed behind backdrop (`z_index < 0`) group frames and resting edges.
+pub(crate) fn render_grid_layer(
     view: Rc<RefCell<CanvasView>>,
-    frame_scene: Rc<RefCell<FrameSceneState>>,
     bridge: SceneGeometryBridge,
-    edge_cache: Rc<RefCell<EdgePathCache>>,
     grid_cache: Rc<RefCell<GridPathCache>>,
-    edge_style_resolver: Option<EdgeStyleResolver<S>>,
     theme: GraphTheme,
 ) -> AnyElement {
     canvas(
@@ -153,10 +146,8 @@ pub(crate) fn render_underlay<S: CanvasDataSource + 'static>(
             bridge.set_scene_geometry(bounds, hitbox.geometry());
             bounds
         },
-        move |bounds, _, window, cx| {
+        move |bounds, _, window, _cx| {
             let vp_transform = view.borrow().viewport;
-
-            // 1a. Cached background grid
             if let Some(grid) = theme.grid_size {
                 let vp = CanvasSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
                 let (minor, major) =
@@ -170,8 +161,31 @@ pub(crate) fn render_underlay<S: CanvasDataSource + 'static>(
                     window.paint_path(path, theme.grid_major);
                 }
             }
+        },
+    )
+    .size_full()
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
 
-            // 1b. Paint resting edges and collect selected/hovered edges for EdgeAboveNodes
+/// Renders resting edges between backdrop (`z_index < 0`) group frames and foreground (`z_index >= 0`)
+/// nodes, elevating selected/hovered edges into `frame_scene.elevated_edges`.
+///
+/// Stationary edges stay hot in `EdgePathCache` even while a subset of nodes is actively dragged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_edge_layer<S: CanvasDataSource + 'static>(
+    source: Entity<S>,
+    view: Rc<RefCell<CanvasView>>,
+    frame_scene: Rc<RefCell<FrameSceneState>>,
+    edge_cache: Rc<RefCell<EdgePathCache>>,
+    edge_style_resolver: Option<EdgeStyleResolver<S>>,
+    theme: GraphTheme,
+) -> AnyElement {
+    canvas(
+        |bounds, _, _| bounds,
+        move |bounds, _, window, cx| {
+            let vp_transform = view.borrow().viewport;
             let src = source.read(cx);
             let mut view_mut = view.borrow_mut();
             let mut scene = frame_scene.borrow_mut();

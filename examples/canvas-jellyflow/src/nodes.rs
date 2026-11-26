@@ -1,9 +1,10 @@
 use jellyflow::{
-    CanvasPoint, Edge, EdgeId, Graph, GraphPolicy, GraphStore, HandlePosition, Node, NodeId, Port,
-    PortCapacity, PortDirection,
+    CanvasPoint, CanvasRect, CanvasSize, Edge, EdgeId, Graph, GraphPolicy, GraphStore,
+    HandlePosition, Node, NodeId, Port, PortCapacity, PortDirection,
 };
 use jellyflow_open_gpui::{
-    EdgeMarker, EdgeVisualStyle, NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef, PortShape,
+    EdgeMarker, EdgeVisualStyle, GroupFrame, NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef,
+    PortShape,
 };
 use open_gpui::prelude::FluentBuilder;
 use open_gpui::{
@@ -35,6 +36,7 @@ pub enum ShowcaseNodeData {
     Start { trigger: String },
     Llm { prompt: String, model: String },
     Condition { next_branch: usize },
+    Group { title: String, accent_hue: f32 },
 }
 
 pub type ShowcaseStore = GraphStore<ShowcaseNodeData, (), SignalType>;
@@ -354,6 +356,40 @@ impl Render for ConditionNode {
     }
 }
 
+struct GroupBoxNode {
+    ctx: NodeContext<ShowcaseStore>,
+}
+
+impl Render for GroupBoxNode {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, hue) = match self.ctx.node_data(cx) {
+            Some(ShowcaseNodeData::Group { title, accent_hue }) => (title.clone(), *accent_hue),
+            _ => ("Group".to_owned(), 0.58),
+        };
+        GroupFrame::new(title)
+            .badge("GROUP")
+            .accent(hsla(hue, 0.72, 0.58, 1.0))
+            .build(&self.ctx, cx)
+    }
+}
+
+/// Creates a backdrop resizable spatial group frame wrapping `bounds`.
+#[must_use]
+pub fn make_group_frame(
+    bounds: CanvasRect,
+    title: impl Into<String>,
+    accent_hue: f32,
+) -> Node<ShowcaseNodeData> {
+    Node::group_frame(
+        "common.group",
+        bounds,
+        ShowcaseNodeData::Group {
+            title: title.into(),
+            accent_hue,
+        },
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Unified Registry, Typed Instantiation & Typed Edge Styling
 // ---------------------------------------------------------------------------
@@ -441,6 +477,13 @@ pub fn build_registry() -> ShowcaseRegistry {
                 .with_shape(PortShape::Diamond)
                 .with_color(EXEC_COLOR),
         ),
+    );
+
+    reg.register(
+        NodeDef::new("common.group", "Group Frame", |ctx, _, cx| {
+            cx.new(|_| GroupBoxNode { ctx })
+        })
+        .category(["Layout"]),
     );
 
     reg
@@ -544,6 +587,11 @@ pub fn edge_style_for_signal(
 
 pub fn shader_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
     let mut graph = Graph::new();
+    graph.add_node(make_group_frame(
+        CanvasRect::new(CanvasPoint::new(16.0, 44.0), CanvasSize::new(612.0, 224.0)),
+        "Float Math Stage (Alt+Drag detaches frame)",
+        0.54,
+    ));
     let c1 = spawn_into_graph(
         registry,
         &mut graph,
@@ -590,6 +638,11 @@ pub fn shader_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
 
 pub fn workflow_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
     let mut graph = Graph::new();
+    graph.add_node(make_group_frame(
+        CanvasRect::new(CanvasPoint::new(304.0, 52.0), CanvasSize::new(664.0, 290.0)),
+        "AI Routing Stage (Alt+Drag detaches frame)",
+        0.75,
+    ));
     let start = spawn_into_graph(
         registry,
         &mut graph,

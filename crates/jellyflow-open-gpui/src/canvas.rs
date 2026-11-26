@@ -24,8 +24,9 @@ use crate::minimap::{MiniMapConfig, MiniMapDragState, render_minimap_overlay};
 use crate::node::{NodeContext, NodeFrameElement, NodeRegistry, NodeSelectHandler};
 use crate::port::PortVisualState;
 use crate::scene::{
-    FrameSceneState, GeometryFlushElement, render_edge_labels, render_overlay,
-    render_reconnect_knobs, render_rejection_badge, render_resize_handles, render_underlay,
+    FrameSceneState, GeometryFlushElement, render_edge_labels, render_edge_layer,
+    render_grid_layer, render_overlay, render_reconnect_knobs, render_rejection_badge,
+    render_resize_handles,
 };
 use crate::theme::{GraphTheme, InputBindings, InputPreset, ThemeProvider, WheelMode};
 
@@ -650,14 +651,19 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
 
         let src = self.source.read(cx);
         let policy = src.policy();
-        let out = self.controller.borrow_mut().on_node_pointer_down(
-            src,
-            &mut self.view.borrow_mut(),
-            node_id,
-            pos,
-            mode,
-            &policy,
-        );
+        let carry_members = self.controller.borrow().config.group_carry_members && !modifiers.alt;
+        let out = self
+            .controller
+            .borrow_mut()
+            .on_node_pointer_down_with_carry(
+                src,
+                &mut self.view.borrow_mut(),
+                node_id,
+                pos,
+                mode,
+                &policy,
+                carry_members,
+            );
         if self.controller.borrow().is_pointer_captured()
             && let Some(handle) = &self.pointer_capture
         {
@@ -1236,6 +1242,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                         node.size,
                         known_size,
                         resizable,
+                        node.z_index,
                     ));
                 }
             }
@@ -1331,9 +1338,12 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             }
         });
 
-        let mut node_elements: Vec<AnyElement> = Vec::with_capacity(visible_node_specs.len());
+        let mut backdrop_node_elements: Vec<AnyElement> = Vec::new();
+        let mut foreground_node_elements: Vec<AnyElement> =
+            Vec::with_capacity(visible_node_specs.len());
         let mut resize_handle_specs: Vec<(NodeId, ResizeHandle, ViewPoint)> = Vec::new();
-        for (node_id, kind, pos, origin, explicit_size, known_size, resizable) in visible_node_specs
+        for (node_id, kind, pos, origin, explicit_size, known_size, resizable, z_index) in
+            visible_node_specs
         {
             let live_resize = drag_presentation
                 .resizing_node
@@ -1475,16 +1485,24 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                     .child(framed)
                     .into_any_element()
             };
-            node_elements.push(positioned);
+            if z_index < 0 {
+                backdrop_node_elements.push(positioned);
+            } else {
+                foreground_node_elements.push(positioned);
+            }
         }
 
-        let underlay = render_underlay(
+        let grid_layer = render_grid_layer(
+            Rc::clone(&self.view),
+            self.geometry.clone(),
+            Rc::clone(&self.grid_cache),
+            theme,
+        );
+        let edge_layer = render_edge_layer(
             self.source.clone(),
             Rc::clone(&self.view),
             Rc::clone(&self.frame_scene),
-            self.geometry.clone(),
             Rc::clone(&self.edge_cache),
-            Rc::clone(&self.grid_cache),
             self.edge_style.clone(),
             theme,
         );
@@ -1553,8 +1571,10 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(|this, ev, _, _| this.handle_key_up(ev)))
-            .child(underlay)
-            .children(node_elements)
+            .child(grid_layer)
+            .children(backdrop_node_elements)
+            .child(edge_layer)
+            .children(foreground_node_elements)
             .children(label_elements)
             .child(flush_barrier)
             .child(overlay)

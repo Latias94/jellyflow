@@ -1035,3 +1035,135 @@ fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
         "cycle-creating target must be incompatible"
     );
 }
+
+#[test]
+fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
+    let mut graph: Graph = Graph::new();
+    let group_id = graph.add_node(Node::group_frame(
+        "group",
+        CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(360.0, 220.0)),
+        (),
+    ));
+    let inner_id = graph.add_node(
+        Node::new("op", CanvasPoint::new(40.0, 60.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+    );
+    let outer_id = graph.add_node(
+        Node::new("op", CanvasPoint::new(500.0, 60.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+    );
+    let p_out = graph.add_port(Port::new(inner_id, "out", PortDirection::Out));
+    let p_in = graph.add_port(Port::new(outer_id, "in", PortDirection::In));
+    let edge_id = graph.add_edge(Edge::new(p_out, p_in));
+
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let policy = store.policy();
+    let vp_rect = ViewRect::new(ViewPoint::default(), ViewSize::new(1000.0, 700.0));
+
+    // 1. Even after bringing backdrop group_id to front, inner_id (z=0) stays strictly above group_id (z=-1)!
+    view.bring_to_front(group_id);
+    let vis = view.visible_nodes(&store, vp_rect, 0.0);
+    assert_eq!(vis.first(), Some(&group_id));
+    assert_eq!(
+        view.pick_node(&store, ViewPoint::new(80.0, 90.0)),
+        Some(inner_id),
+        "higher z_index inner node must win pick_node over backdrop group frame"
+    );
+    assert_eq!(
+        view.pick_node(&store, ViewPoint::new(320.0, 180.0)),
+        Some(group_id),
+        "empty interior of group frame still picks the group frame"
+    );
+    assert_eq!(view.nodes_contained_in(&store, group_id), vec![inner_id]);
+
+    // 2. Dragging group_id carries inner_id atomically (1 Undo reverts both!), outer_id untouched
+    let mut ctrl = CanvasController::new(InteractionConfig {
+        alignment_snap_px: None,
+        ..InteractionConfig::default()
+    });
+    ctrl.on_node_pointer_down(
+        &store,
+        &mut view,
+        group_id,
+        ViewPoint::new(20.0, 12.0),
+        SelectionMode::Replace,
+        &policy,
+    );
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(70.0, 42.0),
+        vp_rect.size,
+        &policy,
+        None,
+    );
+    let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(70.0, 42.0), &policy, None);
+    store.apply_changes(&up.changes).unwrap();
+    view.sync_graph(&store);
+    assert_eq!(
+        store.graph().nodes[&group_id].pos,
+        CanvasPoint::new(50.0, 30.0)
+    );
+    assert_eq!(
+        store.graph().nodes[&inner_id].pos,
+        CanvasPoint::new(90.0, 90.0)
+    );
+    assert_eq!(
+        store.graph().nodes[&outer_id].pos,
+        CanvasPoint::new(500.0, 60.0)
+    );
+
+    assert!(store.undo());
+    view.sync_graph(&store);
+    assert_eq!(
+        store.graph().nodes[&group_id].pos,
+        CanvasPoint::new(0.0, 0.0)
+    );
+    assert_eq!(
+        store.graph().nodes[&inner_id].pos,
+        CanvasPoint::new(40.0, 60.0)
+    );
+
+    // 3. Alt-detached drag (`carry_group_members = false`) moves ONLY the group frame!
+    ctrl.on_node_pointer_down_with_carry(
+        &store,
+        &mut view,
+        group_id,
+        ViewPoint::new(20.0, 12.0),
+        SelectionMode::Replace,
+        &policy,
+        false,
+    );
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(45.0, 22.0),
+        vp_rect.size,
+        &policy,
+        None,
+    );
+    let up_alt = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(45.0, 22.0), &policy, None);
+    store.apply_changes(&up_alt.changes).unwrap();
+    assert_eq!(
+        store.graph().nodes[&group_id].pos,
+        CanvasPoint::new(25.0, 10.0)
+    );
+    assert_eq!(
+        store.graph().nodes[&inner_id].pos,
+        CanvasPoint::new(40.0, 60.0)
+    );
+
+    // 4. GraphChange::SetEdgeRoute updates route atomically and undoes in 1 step
+    store
+        .apply_changes(&[GraphChange::SetEdgeRoute {
+            edge: edge_id,
+            route: EdgeRoute::smooth_step(),
+        }])
+        .unwrap();
+    assert_eq!(
+        store.graph().edges[&edge_id].route,
+        EdgeRoute::smooth_step()
+    );
+    assert!(store.undo());
+    assert_eq!(store.graph().edges[&edge_id].route, EdgeRoute::bezier());
+}

@@ -4,7 +4,8 @@ use jellyflow::{
     CanvasPoint, CanvasRect, CanvasSize, Graph, GraphStore, Node, Port, PortDirection,
 };
 use jellyflow_layout::{
-    LayoutAlgorithm, LayoutDirection, LayoutOptions, LayoutResult, LayoutSpacing, layout,
+    DistributeAxis, GroupPadding, LayoutAlgorithm, LayoutDirection, LayoutOptions, LayoutResult,
+    LayoutSpacing, NodeAlignment, align_nodes, distribute_nodes, group_bounds_for_nodes, layout,
     layout_dag, layout_freeform, layout_mind_map, layout_tidy_tree,
 };
 
@@ -180,4 +181,70 @@ fn freeform_preserves_bt_rl_order_and_handles_small_spacing() {
         ya < yb,
         "BottomToTop should keep `a` above `b` (ya={ya}, yb={yb})"
     );
+}
+
+#[test]
+fn align_distribute_group_bounds_and_auto_layout_skips_group_frames() {
+    let mut g: Graph = Graph::new();
+    let group_id = g.add_node(Node::group_frame(
+        "group",
+        CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(600.0, 300.0)),
+        (),
+    ));
+    let a = g.add_node(
+        Node::new("a", CanvasPoint::new(100.0, 50.0), ()).with_size(CanvasSize::new(100.0, 60.0)),
+    );
+    // Centered origin (0.5, 0.5): center at (260, 130) -> top-left at (210, 100)
+    let b = g.add_node(
+        Node::new("b", CanvasPoint::new(260.0, 130.0), ())
+            .with_size(CanvasSize::new(100.0, 60.0))
+            .with_origin((0.5, 0.5)),
+    );
+    let c = g.add_node(
+        Node::new("c", CanvasPoint::new(400.0, 90.0), ()).with_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let ao = g.add_port(Port::new(a, "out", PortDirection::Out));
+    let bi = g.add_port(Port::new(b, "in", PortDirection::In));
+    g.add_edge(jellyflow::Edge::new(ao, bi));
+
+    let mut store = GraphStore::new(g);
+    let sizes = BTreeMap::new();
+    let fallback = CanvasSize::new(200.0, 100.0);
+
+    // 1. Align Top aligns all top edges to y = 50 (preserving b's centered origin -> pos.y = 80!)
+    let align_change = align_nodes(&store, [a, b, c], NodeAlignment::Top, &sizes, fallback)
+        .expect("alignment change");
+    store.apply_changes(&[align_change]).unwrap();
+    assert!((store.graph().nodes[&a].pos.y - 50.0).abs() < 0.01);
+    assert!((store.graph().nodes[&b].pos.y - 80.0).abs() < 0.01);
+    assert!((store.graph().nodes[&c].pos.y - 50.0).abs() < 0.01);
+
+    // 2. Distribute Horizontally places b evenly between a (left=100..200) and c (left=400..500) -> b left=250, pos.x=300
+    let dist_change = distribute_nodes(
+        &store,
+        [a, b, c],
+        DistributeAxis::Horizontal,
+        &sizes,
+        fallback,
+    )
+    .expect("distribute change");
+    store.apply_changes(&[dist_change]).unwrap();
+    assert!((store.graph().nodes[&b].pos.x - 300.0).abs() < 0.01);
+
+    // 3. group_bounds_for_nodes wraps [a, b, c] with exact asymmetric padding
+    let bounds = group_bounds_for_nodes(
+        &store,
+        [a, b, c],
+        &sizes,
+        fallback,
+        GroupPadding::new(40.0, 20.0, 20.0, 20.0),
+    )
+    .expect("group bounds");
+    assert_eq!(bounds.origin, CanvasPoint::new(80.0, 10.0));
+    assert_eq!(bounds.size, CanvasSize::new(440.0, 120.0));
+
+    // 4. Whole-graph auto-layout skips backdrop group frames automatically!
+    let dag = layout_dag(&store, &LayoutOptions::default()).expect("dag layout");
+    assert_eq!(dag.nodes.len(), 3);
+    assert!(dag.nodes.iter().all(|n| n.node != group_id));
 }

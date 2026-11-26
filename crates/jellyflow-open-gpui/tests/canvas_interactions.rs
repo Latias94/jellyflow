@@ -464,6 +464,8 @@ impl GraphSource for DialogueProject {
             selectable: None,
             deletable: None,
             resizable: None,
+            z_index: 0,
+            group: false,
         })
     }
     fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
@@ -971,5 +973,139 @@ fn wave4_port_compatibility_rejection_badge_zoom_shortcuts_and_minimap_drag(
     assert!(
         pan_mid.y < pan_start.y && pan_end.y < pan_mid.y,
         "expected monotonic pan.y decrease during minimap down-drag: start={pan_start:?} mid={pan_mid:?} end={pan_end:?}"
+    );
+}
+
+#[open_gpui::test]
+fn wave5_group_frame_backdrop_drag_alt_detach_and_edge_route_change(cx: &mut TestAppContext) {
+    let mut registry = demo_registry(false);
+    registry.register(NodeDef::new("demo.group", "Group", |ctx, _, cx| {
+        cx.new(|_| GroupView { ctx })
+    }));
+
+    struct GroupView {
+        ctx: NodeContext<DemoStore>,
+    }
+    impl Render for GroupView {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let title = self
+                .ctx
+                .node_data(cx)
+                .map_or_else(|| "Group".to_owned(), |d| d.label.clone());
+            jellyflow_open_gpui::GroupFrame::new(title).build(&self.ctx, cx)
+        }
+    }
+
+    let mut graph = Graph::new();
+    let group_id = graph.add_node(Node::group_frame(
+        "demo.group",
+        jellyflow::CanvasRect::new(CanvasPoint::new(20.0, 20.0), CanvasSize::new(300.0, 220.0)),
+        DemoData {
+            label: "Stage 1".to_owned(),
+            text: String::new(),
+        },
+    ));
+    let (inner_id, _p1_in, p1_out) =
+        spawn_demo_node(&mut graph, "Inner", CanvasPoint::new(60.0, 80.0));
+    let (_outer_id, p2_in, _p2_out) =
+        spawn_demo_node(&mut graph, "Outer", CanvasPoint::new(420.0, 80.0));
+    let edge_id = graph.add_edge(Edge::new(p1_out, p2_in));
+
+    let store =
+        cx.new(|_| GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true)));
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx)
+            .with_minimap(MiniMapConfig::default())
+            .with_interaction_config(jellyflow::InteractionConfig {
+                alignment_snap_px: None,
+                ..Default::default()
+            })
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let canvas_entity = win.entity(&visual).unwrap();
+
+    // 1. Drag group header by (+50, +30) -> moves BOTH group frame and contained inner node!
+    visual.simulate_mouse_down(
+        point(px(60.0), px(34.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_move(
+        point(px(110.0), px(64.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(110.0), px(64.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+
+    let (group_pos, inner_pos) = visual.update(|_, cx| {
+        let g = store.read(cx).graph();
+        (g.nodes[&group_id].pos, g.nodes[&inner_id].pos)
+    });
+    assert!((group_pos.x - 70.0).abs() < 1.0 && (group_pos.y - 50.0).abs() < 1.0);
+    assert!((inner_pos.x - 110.0).abs() < 1.0 && (inner_pos.y - 110.0).abs() < 1.0);
+
+    // 1 Undo restores both group frame and inner node
+    assert!(visual.update(|_, cx| canvas_entity.update(cx, |c, cx| c.undo(cx))));
+    visual.run_until_parked();
+    let (group_pos, inner_pos) = visual.update(|_, cx| {
+        let g = store.read(cx).graph();
+        (g.nodes[&group_id].pos, g.nodes[&inner_id].pos)
+    });
+    assert!((group_pos.x - 20.0).abs() < 1.0 && (inner_pos.x - 60.0).abs() < 1.0);
+
+    // 2. Alt+Drag group header moves ONLY the group frame while inner node stays put!
+    visual.simulate_mouse_down(
+        point(px(60.0), px(34.0)),
+        MouseButton::Left,
+        Modifiers::alt(),
+    );
+    visual.simulate_mouse_move(
+        point(px(90.0), px(44.0)),
+        Some(MouseButton::Left),
+        Modifiers::alt(),
+    );
+    visual.simulate_mouse_up(
+        point(px(90.0), px(44.0)),
+        MouseButton::Left,
+        Modifiers::alt(),
+    );
+    visual.run_until_parked();
+    let (group_pos, inner_pos) = visual.update(|_, cx| {
+        let g = store.read(cx).graph();
+        (g.nodes[&group_id].pos, g.nodes[&inner_id].pos)
+    });
+    assert!((group_pos.x - 50.0).abs() < 1.0 && (group_pos.y - 30.0).abs() < 1.0);
+    assert!((inner_pos.x - 60.0).abs() < 1.0 && (inner_pos.y - 80.0).abs() < 1.0);
+
+    // 3. GraphChange::SetEdgeRoute switches edge route cleanly and undoes in 1 step
+    visual.update(|_, cx| {
+        canvas_entity.update(cx, |c, cx| {
+            c.apply_changes(
+                &[GraphChange::SetEdgeRoute {
+                    edge: edge_id,
+                    route: jellyflow::EdgeRoute::orthogonal(),
+                }],
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().edges[&edge_id].route),
+        jellyflow::EdgeRoute::orthogonal()
+    );
+    assert!(visual.update(|_, cx| canvas_entity.update(cx, |c, cx| c.undo(cx))));
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().edges[&edge_id].route),
+        jellyflow::EdgeRoute::bezier()
     );
 }

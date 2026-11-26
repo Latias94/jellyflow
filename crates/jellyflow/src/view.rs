@@ -141,6 +141,7 @@ pub struct CanvasView {
     pub draw_order: Vec<NodeId>,
     pub default_node_size: CanvasSize,
     draw_rank: BTreeMap<NodeId, u64>,
+    node_z_index: BTreeMap<NodeId, i32>,
     next_draw_rank: u64,
     node_rects: BTreeMap<NodeId, CanvasRect>,
     measured_sizes: BTreeMap<NodeId, CanvasSize>,
@@ -171,6 +172,7 @@ impl CanvasView {
             draw_order: Vec::new(),
             default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
             draw_rank: BTreeMap::new(),
+            node_z_index: BTreeMap::new(),
             next_draw_rank: 0,
             node_rects: BTreeMap::new(),
             measured_sizes: BTreeMap::new(),
@@ -223,6 +225,7 @@ impl CanvasView {
 
         source.for_each_node(&mut |node| {
             live_nodes.insert(node.id);
+            self.node_z_index.insert(node.id, node.z_index);
             let expected_size = node
                 .size
                 .or_else(|| self.measured_sizes.get(&node.id).copied())
@@ -268,6 +271,7 @@ impl CanvasView {
             self.node_rects.remove(&id);
             self.measured_sizes.remove(&id);
             self.hidden_nodes.remove(&id);
+            self.node_z_index.remove(&id);
             self.node_index.remove(id);
             if let Some(ports) = self.node_ports.remove(&id) {
                 for pid in ports {
@@ -548,7 +552,56 @@ impl CanvasView {
                         .is_some_and(|r| r.intersects(query_rect))
             })
             .collect();
-        out.sort_by_key(|id| (self.draw_rank.get(id).copied().unwrap_or(u64::MAX), *id));
+        out.sort_by_key(|id| {
+            (
+                self.node_z_index.get(id).copied().unwrap_or(0),
+                self.draw_rank.get(id).copied().unwrap_or(u64::MAX),
+                *id,
+            )
+        });
+        out
+    }
+
+    /// Returns all visible non-hidden nodes with strictly higher `z_index` whose bounding-box
+    /// center lies inside `container`'s canvas rectangle (used for spatial group/comment frame
+    /// dragging without parent-coordinate complexity).
+    #[must_use]
+    pub fn nodes_contained_in<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        container: NodeId,
+    ) -> Vec<NodeId> {
+        let Some(container_facts) = source.node(container) else {
+            return Vec::new();
+        };
+        let Some(container_rect) = self.node_rect(source, container) else {
+            return Vec::new();
+        };
+        let candidates = self.node_index.query_rect(container_rect);
+        let mut out: Vec<NodeId> = candidates
+            .into_iter()
+            .filter(|&id| {
+                if id == container {
+                    return false;
+                }
+                let Some(facts) = source.node(id) else {
+                    return false;
+                };
+                if facts.hidden || facts.z_index <= container_facts.z_index {
+                    return false;
+                }
+                self.node_rect(source, id)
+                    .and_then(CanvasRect::center)
+                    .is_some_and(|center| container_rect.contains_point(center))
+            })
+            .collect();
+        out.sort_by_key(|id| {
+            (
+                self.node_z_index.get(id).copied().unwrap_or(0),
+                self.draw_rank.get(id).copied().unwrap_or(u64::MAX),
+                *id,
+            )
+        });
         out
     }
 
@@ -627,7 +680,13 @@ impl CanvasView {
                         .get(&node_id)
                         .is_some_and(|r| r.contains_point(canvas_pt))
             })
-            .max_by_key(|id| (self.draw_rank.get(id).copied().unwrap_or(0), *id))
+            .max_by_key(|id| {
+                (
+                    self.node_z_index.get(id).copied().unwrap_or(0),
+                    self.draw_rank.get(id).copied().unwrap_or(0),
+                    *id,
+                )
+            })
     }
 
     /// Collects all visible ports within `radius_px` screen pixels of `view_point`, paired with

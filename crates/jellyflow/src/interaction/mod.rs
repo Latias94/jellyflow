@@ -37,6 +37,8 @@ pub struct InteractionConfig {
     pub nudge_step_canvas: f32,
     pub min_node_size: CanvasSize,
     pub connect_on_click: bool,
+    /// When `true`, dragging a `Node::group` frame also carries contained nodes with higher `z_index`.
+    pub group_carry_members: bool,
 }
 
 impl Default for InteractionConfig {
@@ -57,6 +59,7 @@ impl Default for InteractionConfig {
             nudge_step_canvas: 10.0,
             min_node_size: CanvasSize::new(120.0, 64.0),
             connect_on_click: true,
+            group_carry_members: true,
         }
     }
 }
@@ -181,6 +184,7 @@ enum InteractionMode {
         start_canvas: CanvasPoint,
         selection_mode: SelectionMode,
         deferred_toggle_deselect: bool,
+        carry_group_members: bool,
     },
     DraggingNodes {
         origins: Vec<(NodeId, CanvasPoint)>,
@@ -490,6 +494,31 @@ impl CanvasController {
         selection_mode: SelectionMode,
         policy: &GraphPolicy,
     ) -> InteractionOutput {
+        self.on_node_pointer_down_with_carry(
+            source,
+            view,
+            node,
+            pos,
+            selection_mode,
+            policy,
+            self.config.group_carry_members,
+        )
+    }
+
+    /// Handles pointer press on a node card's drag handle with explicit control over whether
+    /// dragging a `Node::group` frame carries contained higher-`z_index` nodes (pass `false`
+    /// when `Alt`/`Option` is held to move the frame independently).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_node_pointer_down_with_carry<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &mut CanvasView,
+        node: NodeId,
+        pos: ViewPoint,
+        selection_mode: SelectionMode,
+        policy: &GraphPolicy,
+        carry_group_members: bool,
+    ) -> InteractionOutput {
         let was_active = !self.is_idle();
         let Some(facts) = source.node(node) else {
             self.mode = InteractionMode::Idle;
@@ -542,6 +571,7 @@ impl CanvasController {
                 start_canvas,
                 selection_mode,
                 deferred_toggle_deselect,
+                carry_group_members,
             };
         } else {
             self.mode = InteractionMode::Idle;
@@ -792,6 +822,7 @@ impl CanvasController {
                 node,
                 start_view,
                 start_canvas,
+                carry_group_members,
                 ..
             } => {
                 if start_view.distance_to(pos) < self.config.node_drag_threshold_px {
@@ -799,6 +830,7 @@ impl CanvasController {
                 }
                 let node_id = *node;
                 let start_canvas = *start_canvas;
+                let carry_members = *carry_group_members;
                 let mut moving_ids = Vec::new();
                 if view.selection.nodes.contains(&node_id) {
                     moving_ids.push(node_id);
@@ -811,6 +843,23 @@ impl CanvasController {
                     moving_ids.push(node_id);
                 }
                 moving_ids.retain(|&id| source.node(id).is_some_and(|n| policy.node_draggable(&n)));
+                if carry_members {
+                    let mut seen: BTreeSet<NodeId> = moving_ids.iter().copied().collect();
+                    let seeds = moving_ids.clone();
+                    for seed in seeds {
+                        if source.node(seed).is_some_and(|n| n.group) {
+                            for child in view.nodes_contained_in(source, seed) {
+                                if seen.insert(child)
+                                    && source
+                                        .node(child)
+                                        .is_some_and(|n| policy.node_draggable(&n))
+                                {
+                                    moving_ids.push(child);
+                                }
+                            }
+                        }
+                    }
+                }
                 let origins: Vec<(NodeId, CanvasPoint)> = moving_ids
                     .into_iter()
                     .filter_map(|id| source.node(id).map(|n| (id, n.pos)))

@@ -259,6 +259,14 @@ pub struct Node<N = ()> {
     pub deletable: Option<bool>,
     #[serde(default)]
     pub resizable: Option<bool>,
+    /// Layer band (`< 0` = backdrop group/comment frames rendered behind resting edges and normal
+    /// nodes; `0` = standard nodes; `> 0` = foreground annotations).
+    #[serde(default)]
+    pub z_index: i32,
+    /// Marks this node as a spatial group/comment frame: dragging it carries draggable nodes with
+    /// strictly higher `z_index` whose centers lie inside its bounds.
+    #[serde(default)]
+    pub group: bool,
     pub data: N,
 }
 
@@ -276,8 +284,20 @@ impl<N> Node<N> {
             selectable: None,
             deletable: None,
             resizable: None,
+            z_index: 0,
+            group: false,
             data,
         }
+    }
+
+    /// Creates a resizable backdrop group/comment frame spanning `bounds` at `z_index = -1`.
+    #[must_use]
+    pub fn group_frame(kind: impl Into<String>, bounds: CanvasRect, data: N) -> Self {
+        Self::new(kind, bounds.origin, data)
+            .with_size(bounds.size)
+            .with_z_index(-1)
+            .with_resizable(true)
+            .with_group(true)
     }
 
     #[must_use]
@@ -301,6 +321,18 @@ impl<N> Node<N> {
     #[must_use]
     pub const fn with_resizable(mut self, resizable: bool) -> Self {
         self.resizable = Some(resizable);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_z_index(mut self, z_index: i32) -> Self {
+        self.z_index = z_index;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_group(mut self, group: bool) -> Self {
+        self.group = group;
         self
     }
 

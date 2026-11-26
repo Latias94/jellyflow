@@ -228,7 +228,8 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                 None
             };
 
-            // Collect live node rects (reflecting active drag delta and live resize preview).
+            // Collect live node rects partitioned into backdrop group frames and foreground nodes.
+            let mut backdrop_groups: Vec<(CanvasRect, bool)> = Vec::new();
             let mut live_nodes: Vec<(CanvasRect, bool)> =
                 Vec::with_capacity(view_ref.draw_order.len());
             let mut content: Option<CanvasRect> = None;
@@ -254,7 +255,11 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                     None => rect,
                 });
                 let selected = view_ref.selection.nodes.contains(&nid);
-                live_nodes.push((rect, selected));
+                if facts.z_index < 0 || facts.group {
+                    backdrop_groups.push((rect, selected));
+                } else {
+                    live_nodes.push((rect, selected));
+                }
             }
 
             // Reuse the drag-start projection while actively dragging so the world never runs
@@ -318,6 +323,24 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                 None
             };
             drop(view_ref);
+
+            // Paint backdrop group frames underneath edges and normal nodes.
+            for (rect, selected) in backdrop_groups {
+                let rect_bounds = proj.project_rect(rect);
+                let (fill_color, border_color) = if selected {
+                    (
+                        theme.node_selected_border.opacity(0.16),
+                        theme.node_selected_border,
+                    )
+                } else {
+                    (
+                        theme.node_header_bg.opacity(0.45),
+                        theme.node_border.opacity(0.75),
+                    )
+                };
+                window.paint_quad(fill(rect_bounds, fill_color));
+                window.paint_quad(outline(rect_bounds, border_color, BorderStyle::Solid));
+            }
 
             if let Some(path) = edge_path {
                 window.paint_path(path, theme.edge_default.opacity(0.45));

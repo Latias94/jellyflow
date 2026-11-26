@@ -92,9 +92,13 @@ impl PreparedRun {
             if error.is_some() || node.hidden {
                 return;
             }
-            if let Some(scope) = &options.scope
-                && !scope.contains(&node.id)
-            {
+            if let Some(scope) = &options.scope {
+                if !scope.contains(&node.id) {
+                    return;
+                }
+            } else if node.group {
+                // Skip decorative/backdrop group frames during whole-graph auto-layout unless
+                // explicitly requested via `options.scope`.
                 return;
             }
             // Match CanvasView precedence: explicit authored node.size wins, else measured size,

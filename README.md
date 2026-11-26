@@ -11,8 +11,8 @@ Graph / GraphSource -> CanvasView + CanvasController -> GraphCanvas<S> (or any U
 | Crate | Role |
 | --- | --- |
 | `jellyflow` | Portable generic `Graph<N, E, P>`, synchronous `GraphStore` with incremental adjacency index + delta undo/redo + atomic transactions, `GraphSource` / `GraphChange` controlled-or-uncontrolled contract, `CanvasView` ephemeral layout & route cache, spatial grid, edge routing & hit testing, and synchronous `CanvasController`. |
-| `jellyflow-layout` | Optional headless layout algorithms (`Dag` via `dugong`, `TidyTree`, `RadialMindMap`, `Freeform`). |
-| `jellyflow-open-gpui` | Strongly typed native retained Open GPUI canvas (`GraphCanvas<S>`), zero-JSON `NodeContext<S>`, single-place `NodeDef<S>` registration, zoom-invariant `PortHandle` with live compatibility highlighting, pre-paint flushed zero-lag `PathBuilder` edges with `EdgeAboveNodes` + rejection badges, edge labels, zoom-invariant 4-corner resize handles (with alignment snap), selected-edge reconnect knobs, `Cmd/Ctrl+C/V/D/0/+/-` shortcuts, built-in `MiniMap` + `CanvasControls`, smooth `SubtreeTransform` zoom + pinch, and dynamic `ThemeProvider`. |
+| `jellyflow-layout` | Optional headless layout algorithms (`Dag` via `dugong`, `TidyTree`, `RadialMindMap`, `Freeform`) plus `align_nodes`, `distribute_nodes`, and `group_bounds_for_nodes`. |
+| `jellyflow-open-gpui` | Strongly typed native retained Open GPUI canvas (`GraphCanvas<S>`), zero-JSON `NodeContext<S>`, single-place `NodeDef<S>` registration, `NodeCard` + backdrop `GroupFrame` (`z_index < 0` with spatial drag & Alt-detach), zoom-invariant `PortHandle` with live compatibility highlighting, layered zero-lag `PathBuilder` edges with `EdgeAboveNodes` + rejection badges, zoom-invariant 4-corner resize handles, selected-edge reconnect knobs, `Cmd/Ctrl+C/V/D/0/+/-` shortcuts, built-in `MiniMap` + `CanvasControls`, smooth `SubtreeTransform` zoom + pinch, and dynamic `ThemeProvider`. |
 
 `jellyflow` and `jellyflow-layout` contain zero `unsafe` code, zero UI framework dependencies, and zero mandatory `serde_json` dependency (`json` feature is opt-in).
 

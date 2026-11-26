@@ -5,11 +5,17 @@
 
 #![deny(unsafe_code)]
 
+mod align;
 mod dugong;
 mod freeform;
 mod mind_map;
 mod projection;
 mod tidy_tree;
+
+pub use align::{
+    DistributeAxis, GroupPadding, NodeAlignment, align_nodes, distribute_nodes,
+    group_bounds_for_nodes,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
