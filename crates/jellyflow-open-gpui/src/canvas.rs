@@ -7,7 +7,8 @@ use jellyflow::{
     CanvasController, CanvasKeyAction, CanvasPoint, CanvasPressAction, CanvasSize, CanvasView,
     EdgeEndpoint, EdgeId, EdgePathAnchor, GraphChange, GraphPolicy, GraphSource, GraphStore,
     InteractionConfig, NodeId, PortId, ResizeHandle, Selection, ViewDelta, ViewPoint, ViewRect,
-    ViewportTransform, WireDrop, constrain_viewport, model::normalized_origin,
+    ViewSize, ViewportConstraints, ViewportTransform, WireDrop, constrain_viewport,
+    model::normalized_origin,
 };
 use open_gpui::{
     AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -30,7 +31,7 @@ use crate::scene::{
 };
 use crate::theme::{GraphTheme, InputBindings, InputPreset, ThemeProvider, WheelMode};
 
-/// Minimal, strongly typed data-source trait implemented by [`GraphStore<N, E, P>`] (uncontrolled
+/// Minimal, strongly typed data-source trait implemented by [`GraphStore`] (uncontrolled
 /// mode) OR directly by any external application domain model (controlled mode).
 pub trait CanvasDataSource: GraphSource {
     fn policy(&self) -> GraphPolicy;
@@ -148,7 +149,10 @@ pub struct GraphCanvas<S: CanvasDataSource + 'static = GraphStore> {
     frame_scene: Rc<RefCell<FrameSceneState>>,
     focus_handle: FocusHandle,
     blur_subscription: Option<Subscription>,
+    appearance_subscription: Option<Subscription>,
     pointer_capture: Option<PointerCaptureHandle>,
+    captured_button: Rc<Cell<Option<MouseButton>>>,
+    pending_right_click: Rc<Cell<Option<ViewPoint>>>,
     space_held: bool,
     auto_pan_active: bool,
     last_tick: Option<Instant>,
@@ -156,6 +160,7 @@ pub struct GraphCanvas<S: CanvasDataSource + 'static = GraphStore> {
     overview_zoom_threshold: Option<f32>,
     minimap: Option<MiniMapConfig>,
     minimap_drag: Rc<RefCell<MiniMapDragState>>,
+    minimap_capture: Option<PointerCaptureHandle>,
     controls: Option<CanvasControlsConfig>,
     edge_cache: Rc<RefCell<EdgePathCache>>,
     grid_cache: Rc<RefCell<GridPathCache>>,
@@ -205,7 +210,10 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             frame_scene: Rc::new(RefCell::new(FrameSceneState::default())),
             focus_handle: cx.focus_handle(),
             blur_subscription: None,
+            appearance_subscription: None,
             pointer_capture: None,
+            captured_button: Rc::new(Cell::new(None)),
+            pending_right_click: Rc::new(Cell::new(None)),
             space_held: false,
             auto_pan_active: false,
             last_tick: None,
@@ -213,6 +221,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             overview_zoom_threshold: None,
             minimap: None,
             minimap_drag: Rc::new(RefCell::new(MiniMapDragState::default())),
+            minimap_capture: None,
             controls: None,
             edge_cache: Rc::new(RefCell::new(EdgePathCache::default())),
             grid_cache: Rc::new(RefCell::new(GridPathCache::default())),
@@ -242,9 +251,24 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         self
     }
 
+    /// Configures custom native input bindings directly (synchronizing `connect_on_click`).
+    #[must_use]
+    pub fn with_input_bindings(mut self, bindings: InputBindings) -> Self {
+        self.input = bindings;
+        self.controller.borrow_mut().config.connect_on_click = self.input.connect_on_click;
+        self
+    }
+
     #[must_use]
     pub fn with_interaction_config(self, config: InteractionConfig) -> Self {
         self.controller.borrow_mut().config = config;
+        self
+    }
+
+    /// Configures pan/zoom world bounds enforced on interactive pan, zoom, and camera centering.
+    #[must_use]
+    pub fn with_viewport_constraints(self, constraints: ViewportConstraints) -> Self {
+        self.controller.borrow_mut().constraints = constraints;
         self
     }
 
@@ -317,6 +341,18 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
     #[must_use]
     pub fn theme(&self) -> GraphTheme {
         self.resolved_theme
+    }
+
+    /// Resolves the live [`GraphTheme`] synchronously for sibling HUDs (`MiniMap`, `CanvasControls`).
+    #[must_use]
+    pub fn resolve_theme(&self, window: &Window, cx: &App) -> GraphTheme {
+        self.theme_provider.resolve(window, cx)
+    }
+
+    /// Returns the measured canvas viewport size in logical pixels (`0x0` before Frame 1 prepaint).
+    #[must_use]
+    pub fn viewport_size(&self) -> ViewSize {
+        self.geometry.viewport_size()
     }
 
     #[must_use]
@@ -397,26 +433,16 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
     }
 
     pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let size = self.geometry.viewport_size();
-        let center = if size.is_positive_finite() {
-            ViewPoint::new(size.width * 0.5, size.height * 0.5)
-        } else {
-            ViewPoint::default()
-        };
-        let mut view = self.view.borrow_mut();
-        let target = view.viewport.zoom * factor;
-        let out = self
-            .controller
-            .borrow()
-            .on_wheel_zoom(&mut view, center, target);
-        drop(view);
-        if out.needs_redraw {
-            cx.notify();
-        }
+        let target = self.view.borrow().viewport.zoom * factor;
+        self.zoom_to(target, cx);
     }
 
     /// Resets zoom to `1.0` while keeping the canvas viewport center pinned.
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.zoom_to(1.0, cx);
+    }
+
+    fn zoom_to(&mut self, target_zoom: f32, cx: &mut Context<Self>) {
         let size = self.geometry.viewport_size();
         let center = if size.is_positive_finite() {
             ViewPoint::new(size.width * 0.5, size.height * 0.5)
@@ -427,7 +453,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         let out = self
             .controller
             .borrow()
-            .on_wheel_zoom(&mut view, center, 1.0);
+            .on_wheel_zoom(&mut view, center, target_zoom);
         drop(view);
         if out.needs_redraw {
             cx.notify();
@@ -715,6 +741,66 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
     // Pointer, wheel, pinch & keyboard handlers
     // -----------------------------------------------------------------------
 
+    fn capture_pointer(&self, button: MouseButton, window: &mut Window) {
+        self.captured_button.set(Some(button));
+        if let Some(handle) = &self.pointer_capture {
+            let _ = window.capture_pointer(handle, button);
+        }
+    }
+
+    fn release_pointer(&self, window: &mut Window) {
+        self.captured_button.set(None);
+        if let Some(handle) = &self.pointer_capture {
+            let _ = window.release_pointer(handle);
+        }
+    }
+
+    fn emit_context_menu(&self, pos: ViewPoint, window: &mut Window, cx: &mut App) {
+        let Some(cb) = self.on_context_menu.clone() else {
+            return;
+        };
+        let (target, canvas_pos) = {
+            let src = self.source.read(cx);
+            let mut view = self.view.borrow_mut();
+            let cfg = self.controller.borrow().config;
+            // Match exact visual layer order:
+            // Port -> Foreground node (z >= 0) -> Edge -> Backdrop node (z < 0) -> Background.
+            let target = if let Some(pid) =
+                view.pick_port(src, pos, cfg.connection_acquire_radius_px * 0.75, |_| true)
+            {
+                ContextMenuTarget::Port(pid)
+            } else if let Some(nid) = view.pick_foreground_node(src, pos) {
+                ContextMenuTarget::Node(nid)
+            } else if let Some(eid) = view.pick_edge(src, pos, cfg.edge_pick_radius_px) {
+                ContextMenuTarget::Edge(eid)
+            } else if let Some(nid) = view.pick_backdrop_node(src, pos) {
+                ContextMenuTarget::Node(nid)
+            } else {
+                ContextMenuTarget::Background
+            };
+            (target, pos.to_canvas_point(view.viewport))
+        };
+        if let Some(canvas_pos) = canvas_pos {
+            let event = CanvasContextMenuEvent {
+                target,
+                canvas_pos,
+                view_pos: pos,
+            };
+            // Defer outside `GraphCanvas`'s entity update lease so user callbacks can safely
+            // read or mutate `GraphCanvas` without re-entrant borrow panics.
+            window.defer(cx, move |window, cx| {
+                cb(event, window, cx);
+            });
+        }
+    }
+
+    pub(crate) fn handle_pointer_leave(&mut self, cx: &mut Context<Self>) {
+        let out = self.controller.borrow_mut().on_pointer_leave();
+        if out.needs_redraw {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn handle_node_select_only(
         &mut self,
         node_id: NodeId,
@@ -722,6 +808,11 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let child_has_focus =
+            self.focus_handle.contains_focused(window, cx) && !self.focus_handle.is_focused(window);
+        if !child_has_focus {
+            self.focus_handle.focus(window, cx);
+        }
         let mode = self.input.selection_mode(modifiers, cx);
         let src = self.source.read(cx);
         let policy = src.policy();
@@ -762,10 +853,8 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                 &policy,
                 carry_members,
             );
-        if self.controller.borrow().is_pointer_captured()
-            && let Some(handle) = &self.pointer_capture
-        {
-            let _ = window.capture_pointer(handle, MouseButton::Left);
+        if self.controller.borrow().is_pointer_captured() {
+            self.capture_pointer(MouseButton::Left, window);
         }
         self.finish_interaction_output(out, window, cx);
     }
@@ -791,10 +880,8 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             &policy,
             Some(&validator),
         );
-        if self.controller.borrow().is_pointer_captured()
-            && let Some(handle) = &self.pointer_capture
-        {
-            let _ = window.capture_pointer(handle, MouseButton::Left);
+        if self.controller.borrow().is_pointer_captured() {
+            self.capture_pointer(MouseButton::Left, window);
         }
         self.finish_interaction_output(out, window, cx);
     }
@@ -819,10 +906,8 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             pos,
             &policy,
         );
-        if self.controller.borrow().is_pointer_captured()
-            && let Some(capture) = &self.pointer_capture
-        {
-            let _ = window.capture_pointer(capture, MouseButton::Left);
+        if self.controller.borrow().is_pointer_captured() {
+            self.capture_pointer(MouseButton::Left, window);
         }
         self.finish_interaction_output(out, window, cx);
     }
@@ -847,10 +932,8 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             pos,
             &policy,
         );
-        if self.controller.borrow().is_pointer_captured()
-            && let Some(capture) = &self.pointer_capture
-        {
-            let _ = window.capture_pointer(capture, MouseButton::Left);
+        if self.controller.borrow().is_pointer_captured() {
+            self.capture_pointer(MouseButton::Left, window);
         }
         self.finish_interaction_output(out, window, cx);
     }
@@ -873,10 +956,8 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             pos,
             &policy,
         );
-        if self.controller.borrow().is_pointer_captured()
-            && let Some(capture) = &self.pointer_capture
-        {
-            let _ = window.capture_pointer(capture, MouseButton::Left);
+        if self.controller.borrow().is_pointer_captured() {
+            self.capture_pointer(MouseButton::Left, window);
         }
         self.finish_interaction_output(out, window, cx);
     }
@@ -888,6 +969,23 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         let pos = self.geometry.to_view_point(window_pos);
+        if let Some(start_view) = self.pending_right_click.get() {
+            let threshold = self.controller.borrow().config.canvas_drag_threshold_px;
+            if start_view.distance_to(pos) < threshold {
+                return;
+            }
+            self.pending_right_click.set(None);
+            let src = self.source.read(cx);
+            let policy = src.policy();
+            let _ = self.controller.borrow_mut().on_canvas_pointer_down(
+                src,
+                &mut self.view.borrow_mut(),
+                start_view,
+                CanvasPressAction::Pan,
+                jellyflow::SelectionMode::Replace,
+                &policy,
+            );
+        }
         let vp_size = self.geometry.viewport_size();
         let src = self.source.read(cx);
         let policy = src.policy();
@@ -905,13 +1003,19 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
 
     pub(crate) fn handle_pointer_up(
         &mut self,
+        button: MouseButton,
         window_pos: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(handle) = &self.pointer_capture {
-            let _ = window.release_pointer(handle);
+        if button == MouseButton::Right
+            && let Some(start_view) = self.pending_right_click.take()
+        {
+            self.release_pointer(window);
+            self.emit_context_menu(start_view, window, cx);
+            return;
         }
+        self.release_pointer(window);
         self.auto_pan_active = false;
         self.last_tick = None;
 
@@ -933,9 +1037,8 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
     }
 
     pub(crate) fn handle_pointer_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = &self.pointer_capture {
-            let _ = window.release_pointer(handle);
-        }
+        self.pending_right_click.set(None);
+        self.release_pointer(window);
         self.space_held = false;
         self.auto_pan_active = false;
         self.last_tick = None;
@@ -958,42 +1061,18 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
 
         let action = match button {
             MouseButton::Middle if self.input.middle_button_pan => Some(CanvasPressAction::Pan),
-            MouseButton::Right if self.input.right_button_pan => Some(CanvasPressAction::Pan),
-            MouseButton::Right => {
-                if let Some(cb) = self.on_context_menu.clone() {
-                    let (target, canvas_pos) = {
-                        let src = self.source.read(cx);
-                        let mut view = self.view.borrow_mut();
-                        let cfg = self.controller.borrow().config;
-                        let target = if let Some(pid) = view.pick_port(
-                            src,
-                            pos,
-                            cfg.connection_acquire_radius_px * 0.75,
-                            |_| true,
-                        ) {
-                            ContextMenuTarget::Port(pid)
-                        } else if let Some(nid) = view.pick_node(src, pos) {
-                            ContextMenuTarget::Node(nid)
-                        } else if let Some(eid) = view.pick_edge(src, pos, cfg.edge_pick_radius_px)
-                        {
-                            ContextMenuTarget::Edge(eid)
-                        } else {
-                            ContextMenuTarget::Background
-                        };
-                        (target, pos.to_canvas_point(view.viewport))
-                    };
-                    if let Some(canvas_pos) = canvas_pos {
-                        cb(
-                            CanvasContextMenuEvent {
-                                target,
-                                canvas_pos,
-                                view_pos: pos,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
+            MouseButton::Right if self.input.right_button_pan => {
+                if self.on_context_menu.is_some() {
+                    // Blueprint-style right-button pan vs zero-drag right-click context menu:
+                    // arm right-click and promote to Pan once cursor exceeds drag threshold.
+                    self.pending_right_click.set(Some(pos));
+                    self.capture_pointer(MouseButton::Right, window);
+                    return;
                 }
+                Some(CanvasPressAction::Pan)
+            }
+            MouseButton::Right => {
+                self.emit_context_menu(pos, window, cx);
                 return;
             }
             MouseButton::Left if self.space_held && self.input.space_left_pan => {
@@ -1017,10 +1096,8 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             mode,
             &policy,
         );
-        if self.controller.borrow().is_pointer_captured()
-            && let Some(handle) = &self.pointer_capture
-        {
-            let _ = window.capture_pointer(handle, button);
+        if self.controller.borrow().is_pointer_captured() {
+            self.capture_pointer(button, window);
         }
         self.finish_interaction_output(out, window, cx);
     }
@@ -1158,26 +1235,27 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                 _ => {}
             }
         }
+        let no_cmd_mods = !mods.secondary(cx) && !mods.control && !mods.alt;
         let action = match key {
             "escape" => Some(CanvasKeyAction::Escape),
-            "backspace" | "delete" => Some(CanvasKeyAction::DeleteSelection),
+            "backspace" | "delete" if no_cmd_mods => Some(CanvasKeyAction::DeleteSelection),
             "a" if mods.secondary(cx) => Some(CanvasKeyAction::SelectAll),
-            "left" => Some(CanvasKeyAction::Nudge {
+            "left" if no_cmd_mods => Some(CanvasKeyAction::Nudge {
                 dx: -1,
                 dy: 0,
                 fast: mods.shift,
             }),
-            "right" => Some(CanvasKeyAction::Nudge {
+            "right" if no_cmd_mods => Some(CanvasKeyAction::Nudge {
                 dx: 1,
                 dy: 0,
                 fast: mods.shift,
             }),
-            "up" => Some(CanvasKeyAction::Nudge {
+            "up" if no_cmd_mods => Some(CanvasKeyAction::Nudge {
                 dx: 0,
                 dy: -1,
                 fast: mods.shift,
             }),
-            "down" => Some(CanvasKeyAction::Nudge {
+            "down" if no_cmd_mods => Some(CanvasKeyAction::Nudge {
                 dx: 0,
                 dy: 1,
                 fast: mods.shift,
@@ -1194,7 +1272,9 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             self.controller
                 .borrow_mut()
                 .on_key(src, &mut self.view.borrow_mut(), action, &policy);
-        cx.stop_propagation();
+        if out.needs_redraw || !out.changes.is_empty() {
+            cx.stop_propagation();
+        }
         self.finish_interaction_output(out, window, cx);
     }
 
@@ -1210,6 +1290,11 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.controller.borrow().is_pointer_captured()
+            && self.pending_right_click.get().is_none()
+        {
+            self.release_pointer(window);
+        }
         if !out.changes.is_empty() {
             self.source.update(cx, |src, cx| {
                 src.apply_changes(&out.changes);
@@ -1220,7 +1305,11 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         if let Some(drop) = out.dropped_wire
             && let Some(cb) = self.on_wire_drop.clone()
         {
-            cb(drop, window, cx);
+            // Defer outside `GraphCanvas`'s entity update lease so user callbacks can safely
+            // read or mutate `GraphCanvas` without re-entrant borrow panics.
+            window.defer(cx, move |window, cx| {
+                cb(drop, window, cx);
+            });
         }
         if out.needs_tick && !self.auto_pan_active {
             self.auto_pan_active = true;
@@ -1279,12 +1368,13 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         self.last_synced_revision = rev;
         self.view.borrow_mut().sync_graph(src);
 
-        let mut live_nodes: HashMap<NodeId, String> = HashMap::new();
-        src.for_each_node(&mut |node| {
-            live_nodes.insert(node.id, node.kind.into_owned());
+        self.mounted_nodes.retain(|&id, (kind, _)| {
+            src.node(id)
+                .is_some_and(|n| n.kind.as_ref() == kind.as_str())
         });
-        self.mounted_nodes
-            .retain(|id, (kind, _)| live_nodes.get(id).is_some_and(|k| k == kind));
+        self.edge_cache
+            .borrow_mut()
+            .retain_edges(|id| src.edge(*id).is_some());
     }
 
     fn ensure_mounted_node(
@@ -1318,14 +1408,21 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
         if self.pointer_capture.is_none() {
             self.pointer_capture = Some(window.new_pointer_capture_handle());
         }
+        if self.minimap.is_some() && self.minimap_capture.is_none() {
+            self.minimap_capture = Some(window.new_pointer_capture_handle());
+        }
         if self.blur_subscription.is_none() {
             let focus = self.focus_handle.clone();
             self.blur_subscription = Some(cx.on_blur(&focus, window, |this, _, _| {
                 this.space_held = false;
             }));
         }
+        if self.appearance_subscription.is_none() {
+            self.appearance_subscription =
+                Some(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
+        }
 
-        let theme = self.theme_provider.resolve(window, cx);
+        let theme = self.theme_provider.resolve_in_render(window, cx);
         self.resolved_theme = theme;
 
         self.sync_from_source(cx);
@@ -1333,11 +1430,17 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
         let viewport = self.view.borrow().viewport;
         self.geometry.begin_frame(viewport);
 
-        let vp_size = self.geometry.viewport_size();
-        let has_bounds = vp_size.is_positive_finite();
+        let measured_vp_size = self.geometry.viewport_size();
+        let cull_vp_size = if measured_vp_size.is_positive_finite() {
+            measured_vp_size
+        } else {
+            let win_sz = window.viewport_size();
+            ViewSize::new(win_sz.width.as_f32(), win_sz.height.as_f32())
+        };
+        let can_cull = cull_vp_size.is_positive_finite();
 
         let mut visible_node_specs = Vec::new();
-        let mut edge_labels: Vec<(String, ViewPoint, bool)> = Vec::new();
+        let mut edge_labels: Vec<(String, ViewPoint, bool, bool)> = Vec::new();
         let mut reconnect_knobs: Vec<(EdgeId, EdgeEndpoint, ViewPoint)> = Vec::new();
         let mut bend_handles: Vec<(EdgeId, ViewPoint, bool)> = Vec::new();
         let drag_presentation = {
@@ -1345,8 +1448,12 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             let policy = src.policy();
             let mut view = self.view.borrow_mut();
             let pres = self.controller.borrow().presentation(src, &view);
-            let visible_ids: Vec<NodeId> = if has_bounds {
-                view.visible_nodes(src, ViewRect::new(ViewPoint::default(), vp_size), 128.0)
+            let visible_ids: Vec<NodeId> = if can_cull {
+                view.visible_nodes(
+                    src,
+                    ViewRect::new(ViewPoint::default(), cull_vp_size),
+                    128.0,
+                )
             } else {
                 view.draw_order.clone()
             };
@@ -1377,12 +1484,12 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                 .as_ref()
                 .and_then(|p| p.reconnecting_edge);
 
-            if has_bounds {
+            if can_cull {
                 let dragging_opt =
                     (!pres.dragging_nodes.is_empty()).then_some(&pres.dragging_nodes);
                 let edge_ids = view.visible_edge_ids(
                     src,
-                    ViewRect::new(ViewPoint::default(), vp_size),
+                    ViewRect::new(ViewPoint::default(), cull_vp_size),
                     dragging_opt,
                 );
                 for eid in edge_ids {
@@ -1413,16 +1520,16 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                         continue;
                     };
                     let effective_route = active_bend.map_or(facts.route, |b| b.route);
+                    let has_bend_handle = selected && effective_route.supports_bend_handle();
 
                     if let Some(label) = facts.label.as_deref().filter(|s| !s.is_empty())
                         && let Some(screen) =
                             viewport.screen_point_for_canvas(route.path.label.point)
                     {
-                        edge_labels.push((label.to_owned(), screen, selected));
+                        edge_labels.push((label.to_owned(), screen, selected, has_bend_handle));
                     }
 
-                    if selected
-                        && effective_route.supports_bend_handle()
+                    if has_bend_handle
                         && let Some(screen) =
                             viewport.screen_point_for_canvas(route.path.label.point)
                     {
@@ -1566,6 +1673,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                 canonical_frame_pos,
                 origin,
                 overview_mode,
+                z_index < 0,
                 self.geometry.clone(),
                 Rc::clone(&on_node_select),
                 inner,
@@ -1574,26 +1682,29 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                 framed = framed.w(px(sz.width)).h(px(sz.height));
             }
 
-            // Collect zoom-invariant screen-space corner handles for selected resizable nodes.
+            // Collect zoom-invariant screen-space corner handles for selected resizable nodes
+            // when the projected card is large enough that handles don't collide over the node.
             if selected && resizable && !overview_mode {
                 let sw = effective_known_size.width * viewport.zoom;
                 let sh = effective_known_size.height * viewport.zoom;
-                resize_handle_specs.push((node_id, ResizeHandle::TopLeft, screen));
-                resize_handle_specs.push((
-                    node_id,
-                    ResizeHandle::TopRight,
-                    ViewPoint::new(screen.x + sw, screen.y),
-                ));
-                resize_handle_specs.push((
-                    node_id,
-                    ResizeHandle::BottomLeft,
-                    ViewPoint::new(screen.x, screen.y + sh),
-                ));
-                resize_handle_specs.push((
-                    node_id,
-                    ResizeHandle::BottomRight,
-                    ViewPoint::new(screen.x + sw, screen.y + sh),
-                ));
+                if sw >= 28.0 && sh >= 28.0 {
+                    resize_handle_specs.push((node_id, ResizeHandle::TopLeft, screen));
+                    resize_handle_specs.push((
+                        node_id,
+                        ResizeHandle::TopRight,
+                        ViewPoint::new(screen.x + sw, screen.y),
+                    ));
+                    resize_handle_specs.push((
+                        node_id,
+                        ResizeHandle::BottomLeft,
+                        ViewPoint::new(screen.x, screen.y + sh),
+                    ));
+                    resize_handle_specs.push((
+                        node_id,
+                        ResizeHandle::BottomRight,
+                        ViewPoint::new(screen.x + sw, screen.y + sh),
+                    ));
+                }
             }
 
             let positioned = if (viewport.zoom - 1.0).abs() > 1e-4 {
@@ -1645,6 +1756,8 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             self.edge_style.clone(),
             theme,
         );
+        let has_edge_chrome =
+            !edge_labels.is_empty() || !reconnect_knobs.is_empty() || !bend_handles.is_empty();
         let flush_barrier = GeometryFlushElement {
             source: self.source.clone(),
             view: Rc::clone(&self.view),
@@ -1652,11 +1765,14 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             bridge: self.geometry.clone(),
             frame_scene: Rc::clone(&self.frame_scene),
             fit_on_first_frame: Rc::clone(&self.fit_on_first_frame),
+            has_edge_chrome,
             canvas_weak: cx.weak_entity(),
         };
         let overlay = render_overlay(
             cx.weak_entity(),
             Rc::clone(&self.controller),
+            Rc::clone(&self.captured_button),
+            Rc::clone(&self.pending_right_click),
             Rc::clone(&self.frame_scene),
             Rc::clone(&self.view),
             theme,
@@ -1676,6 +1792,24 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             .size_full()
             .bg(theme.background)
             .track_focus(&self.focus_handle)
+            .capture_any_mouse_down(cx.listener(
+                |this, ev: &TargetedEvent<open_gpui::MouseDownEvent>, window, cx| {
+                    let win_ev = ev.window_event();
+                    if win_ev.button == MouseButton::Left
+                        && this.space_held
+                        && this.input.space_left_pan
+                    {
+                        cx.stop_propagation();
+                        this.handle_canvas_mouse_down(
+                            win_ev.button,
+                            win_ev.position,
+                            win_ev.modifiers,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ))
             .on_any_mouse_down(cx.listener(
                 |this, ev: &TargetedEvent<open_gpui::MouseDownEvent>, window, cx| {
                     let win_ev = ev.window_event();
@@ -1736,6 +1870,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                 theme,
                 minimap_cfg,
                 Rc::clone(&self.minimap_drag),
+                self.minimap_capture,
             ));
         }
 

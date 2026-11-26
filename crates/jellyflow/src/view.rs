@@ -145,6 +145,7 @@ pub struct CanvasView {
     next_draw_rank: u64,
     node_rects: BTreeMap<NodeId, CanvasRect>,
     measured_sizes: BTreeMap<NodeId, CanvasSize>,
+    explicit_size_nodes: BTreeSet<NodeId>,
     hidden_nodes: BTreeSet<NodeId>,
     node_ports: BTreeMap<NodeId, Vec<PortId>>,
     port_geometry: BTreeMap<PortId, PortGeometry>,
@@ -176,6 +177,7 @@ impl CanvasView {
             next_draw_rank: 0,
             node_rects: BTreeMap::new(),
             measured_sizes: BTreeMap::new(),
+            explicit_size_nodes: BTreeSet::new(),
             hidden_nodes: BTreeSet::new(),
             node_ports: BTreeMap::new(),
             port_geometry: BTreeMap::new(),
@@ -226,15 +228,25 @@ impl CanvasView {
         source.for_each_node(&mut |node| {
             live_nodes.insert(node.id);
             self.node_z_index.insert(node.id, node.z_index);
+            if node.size.is_some() {
+                self.explicit_size_nodes.insert(node.id);
+            } else if self.explicit_size_nodes.remove(&node.id) {
+                // Node switched from explicit sizing back to auto-sizing: drop stale measured
+                // dimensions so routes & layout fall back cleanly until the next measurement pass.
+                self.measured_sizes.remove(&node.id);
+            }
             let expected_size = node
                 .size
                 .or_else(|| self.measured_sizes.get(&node.id).copied())
                 .unwrap_or(self.default_node_size);
             let rect = node_rect_from_facts(&node, expected_size);
-            let moved = self
-                .node_rects
-                .get(&node.id)
-                .is_none_or(|prev| !rects_close(*prev, rect, SYNC_GEOMETRY_EPSILON));
+            let prev_rect = self.node_rects.get(&node.id).copied();
+            let size_changed = prev_rect.is_some_and(|prev| {
+                (prev.size.width - rect.size.width).abs() >= SYNC_GEOMETRY_EPSILON
+                    || (prev.size.height - rect.size.height).abs() >= SYNC_GEOMETRY_EPSILON
+            });
+            let moved =
+                prev_rect.is_none_or(|prev| !rects_close(prev, rect, SYNC_GEOMETRY_EPSILON));
             let was_hidden = self.hidden_nodes.contains(&node.id);
             let visibility_changed = was_hidden != node.hidden;
 
@@ -250,7 +262,16 @@ impl CanvasView {
 
             if moved {
                 self.node_rects.insert(node.id, rect);
-                self.reproject_node_ports(node.id, rect);
+                if size_changed {
+                    // Dimensions changed: old node-local port offsets are stale until re-measured.
+                    if let Some(ports) = self.node_ports.remove(&node.id) {
+                        for pid in ports {
+                            self.port_geometry.remove(&pid);
+                        }
+                    }
+                } else {
+                    self.reproject_node_ports(node.id, rect);
+                }
             }
 
             if moved || visibility_changed {
@@ -270,6 +291,7 @@ impl CanvasView {
         for id in dead_nodes {
             self.node_rects.remove(&id);
             self.measured_sizes.remove(&id);
+            self.explicit_size_nodes.remove(&id);
             self.hidden_nodes.remove(&id);
             self.node_z_index.remove(&id);
             self.node_index.remove(id);
@@ -279,27 +301,41 @@ impl CanvasView {
                 }
             }
         }
-        self.selection.nodes.retain(|id| live_nodes.contains(id));
+        self.selection
+            .nodes
+            .retain(|id| live_nodes.contains(id) && !self.hidden_nodes.contains(id));
 
-        // Keep existing draw_order for surviving nodes, append new ones deterministically
-        self.draw_order.retain(|id| live_nodes.contains(id));
-        let in_order: BTreeSet<NodeId> = self.draw_order.iter().copied().collect();
+        // Keep existing draw_order (deduplicated) for surviving nodes, append new ones deterministically
+        let mut seen_order = BTreeSet::new();
+        self.draw_order
+            .retain(|id| live_nodes.contains(id) && seen_order.insert(*id));
         for id in &live_nodes {
-            if !in_order.contains(id) {
+            if seen_order.insert(*id) {
                 self.draw_order.push(*id);
             }
         }
         self.rebuild_draw_ranks();
 
-        // Track live ports & prune removed ports
+        // Track live ports, prune removed ports, and drop cached anchors whose side changed
         for &node_id in &live_nodes {
             source.for_each_node_port(node_id, &mut |port| {
                 live_ports.insert(port.id);
+                let resolved_side = port.resolved_side();
+                if self
+                    .port_geometry
+                    .get(&port.id)
+                    .is_some_and(|geom| geom.anchor.position != resolved_side)
+                {
+                    self.port_geometry.remove(&port.id);
+                    source.for_each_port_edge(port.id, &mut |edge_id| {
+                        self.dirty_edges.insert(edge_id);
+                    });
+                }
             });
         }
         self.port_geometry.retain(|pid, _| live_ports.contains(pid));
         for ports in self.node_ports.values_mut() {
-            ports.retain(|pid| live_ports.contains(pid));
+            ports.retain(|pid| live_ports.contains(pid) && self.port_geometry.contains_key(pid));
         }
 
         // Track live edges and detect reconnect / route / side / visibility changes
@@ -330,7 +366,7 @@ impl CanvasView {
                 dst_side: dst_port.as_ref().map(PortFacts::resolved_side),
             };
             let changed = self.edge_fingerprints.get(&edge.id) != Some(&fp);
-            if changed || !self.routes.contains_key(&edge.id) && !fp.hidden {
+            if changed || (!self.routes.contains_key(&edge.id) && !fp.hidden) {
                 self.edge_fingerprints.insert(edge.id, fp);
                 self.dirty_edges.insert(edge.id);
             }
@@ -349,7 +385,9 @@ impl CanvasView {
             self.edge_index.remove(id);
             self.dirty_edges.remove(&id);
         }
-        self.selection.edges.retain(|id| live_edges.contains(id));
+        self.selection.edges.retain(|id| {
+            live_edges.contains(id) && self.edge_fingerprints.get(id).is_some_and(|fp| !fp.hidden)
+        });
     }
 
     /// Records measured node bounds and optional node-local port rects from a UI framework layout
@@ -366,7 +404,13 @@ impl CanvasView {
         if !bounds.is_positive_finite() {
             return false;
         }
-        let is_hidden = source.node(node).is_some_and(|n| n.hidden);
+        let Some(facts) = source.node(node) else {
+            return false;
+        };
+        let is_hidden = facts.hidden;
+        if facts.size.is_some() {
+            self.explicit_size_nodes.insert(node);
+        }
         // Always record measured size even if it matches the default fallback size.
         self.measured_sizes.insert(node, bounds.size);
 
@@ -668,13 +712,44 @@ impl CanvasView {
         source: &S,
         view_point: ViewPoint,
     ) -> Option<NodeId> {
+        self.pick_node_filtered(source, view_point, |_| true)
+    }
+
+    /// Returns the topmost visible foreground node (`z_index >= 0`) containing `view_point`.
+    /// Foreground nodes paint above resting edges.
+    #[must_use]
+    pub fn pick_foreground_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+    ) -> Option<NodeId> {
+        self.pick_node_filtered(source, view_point, |n| n.z_index >= 0)
+    }
+
+    /// Returns the topmost visible backdrop node (`z_index < 0`, such as group/comment frames)
+    /// containing `view_point`. Backdrop nodes paint below resting edges.
+    #[must_use]
+    pub fn pick_backdrop_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+    ) -> Option<NodeId> {
+        self.pick_node_filtered(source, view_point, |n| n.z_index < 0)
+    }
+
+    fn pick_node_filtered<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+        mut pred: impl FnMut(&NodeFacts<'_>) -> bool,
+    ) -> Option<NodeId> {
         let canvas_pt = view_point.to_canvas_point(self.viewport)?;
-        let query = CanvasRect::new(canvas_pt, CanvasSize::new(1.0, 1.0));
+        let query = CanvasRect::new(canvas_pt, CanvasSize::new(0.0, 0.0));
         let candidates = self.node_index.query_rect(query);
         candidates
             .into_iter()
             .filter(|&node_id| {
-                source.node(node_id).is_some_and(|n| !n.hidden)
+                source.node(node_id).is_some_and(|n| !n.hidden && pred(&n))
                     && self
                         .node_rects
                         .get(&node_id)
@@ -683,7 +758,7 @@ impl CanvasView {
             .max_by_key(|id| {
                 (
                     self.node_z_index.get(id).copied().unwrap_or(0),
-                    self.draw_rank.get(id).copied().unwrap_or(0),
+                    self.draw_rank.get(id).copied().unwrap_or(u64::MAX),
                     *id,
                 )
             })
@@ -822,7 +897,10 @@ impl CanvasView {
             .into_iter()
             .filter(|&id| {
                 self.routes.get(&id).is_some_and(|route| {
-                    route.bounds.intersects(rect) && edge_touches_rect(&route.path, rect)
+                    route.bounds.intersects(rect)
+                        && (rect.contains_point(route.endpoints.source.point)
+                            || rect.contains_point(route.endpoints.target.point)
+                            || edge_touches_rect(&route.path, rect))
                 })
             })
             .collect()
@@ -836,11 +914,25 @@ impl CanvasView {
         only_selected: bool,
     ) -> Option<CanvasRect> {
         let mut union: Option<CanvasRect> = None;
+        if only_selected {
+            for &id in &self.selection.nodes {
+                let Some(node) = source.node(id) else {
+                    continue;
+                };
+                if node.hidden {
+                    continue;
+                }
+                if let Some(rect) = self.node_rect(source, id) {
+                    union = Some(match union {
+                        Some(acc) => acc.union(rect).unwrap_or(acc),
+                        None => rect,
+                    });
+                }
+            }
+            return union;
+        }
         source.for_each_node(&mut |node| {
             if node.hidden {
-                return;
-            }
-            if only_selected && !self.selection.nodes.contains(&node.id) {
                 return;
             }
             if let Some(rect) = self.node_rect(source, node.id) {
@@ -991,15 +1083,25 @@ impl CanvasView {
         {
             return None;
         }
+        let src_delta = drag_offset(src_port.node);
+        let dst_delta = drag_offset(dst_port.node);
         let mut src_anchor = self.port_anchor(source, edge.from)?;
         let mut dst_anchor = self.port_anchor(source, edge.to)?;
-        src_anchor.point = src_anchor.point.offset(drag_offset(src_port.node));
-        dst_anchor.point = dst_anchor.point.offset(drag_offset(dst_port.node));
+        src_anchor.point = src_anchor.point.offset(src_delta);
+        dst_anchor.point = dst_anchor.point.offset(dst_delta);
         let endpoints = EdgePosition {
             source: src_anchor,
             target: dst_anchor,
         };
-        let path = resolve_edge_path(edge.route, endpoints)?;
+        let route = if src_delta == dst_delta && (src_delta.x != 0.0 || src_delta.y != 0.0) {
+            match edge.route.center() {
+                Some(center) => edge.route.with_center(Some(center.offset(src_delta))),
+                None => edge.route,
+            }
+        } else {
+            edge.route
+        };
+        let path = resolve_edge_path(route, endpoints)?;
         let bounds = path.conservative_bounds()?;
         Some(CachedEdgeRoute {
             edge: edge.id,

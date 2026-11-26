@@ -150,11 +150,15 @@ impl EdgePath {
         options: EdgeFlattenOptions,
     ) -> Result<EdgePathSample, EdgePathSampleError> {
         let progress = anchor.progress()?;
-        let first_point = self
-            .commands
-            .first()
-            .map(command_endpoint)
-            .ok_or(EdgePathSampleError::EmptyPath)?;
+        let Some(first_cmd) = self.commands.first() else {
+            return Err(EdgePathSampleError::EmptyPath);
+        };
+        if !matches!(first_cmd, PathCommand::MoveTo(_)) || !self.is_finite() {
+            return Err(EdgePathSampleError::Flatten(
+                EdgePathFlattenError::InvalidGeometry,
+            ));
+        }
+        let first_point = command_endpoint(first_cmd);
         let last_point = self
             .commands
             .last()
@@ -416,7 +420,7 @@ impl EdgeFlattenOptions {
             return None;
         }
         self.max_error /= zoom;
-        Some(self)
+        (self.max_error.is_finite() && self.max_error > 0.0).then_some(self)
     }
 }
 
@@ -454,6 +458,9 @@ impl EdgeHitTestOptions {
             return None;
         }
         self.interaction_width /= zoom;
+        if !self.interaction_width.is_finite() || self.interaction_width <= 0.0 {
+            return None;
+        }
         self.flatten = self.flatten.for_zoom(zoom)?;
         Some(self)
     }
@@ -518,6 +525,13 @@ pub fn flatten_edge_path(
     let mut segments = Vec::new();
     let mut bounds = PathBounds::default();
 
+    let total_draw_cmds = path
+        .commands
+        .iter()
+        .filter(|c| !matches!(c, PathCommand::MoveTo(_)))
+        .count();
+    let mut drawn_so_far = 0_usize;
+
     for command in &path.commands {
         match *command {
             PathCommand::MoveTo(to) => {
@@ -527,6 +541,7 @@ pub fn flatten_edge_path(
             PathCommand::LineTo(to) => {
                 let from = current.ok_or(EdgePathFlattenError::InvalidGeometry)?;
                 bounds.include(to)?;
+                drawn_so_far += 1;
                 push_segment(&mut segments, from, to, options.max_segments)?;
                 current = Some(to);
             }
@@ -539,6 +554,13 @@ pub fn flatten_edge_path(
                 bounds.include(control1)?;
                 bounds.include(control2)?;
                 bounds.include(to)?;
+                drawn_so_far += 1;
+                let reserved_after = total_draw_cmds.saturating_sub(drawn_so_far);
+                let budget = options
+                    .max_segments
+                    .saturating_sub(segments.len())
+                    .saturating_sub(reserved_after)
+                    .max(1);
                 flatten_cubic(
                     &mut segments,
                     Cubic {
@@ -548,6 +570,7 @@ pub fn flatten_edge_path(
                         end: to,
                     },
                     0,
+                    budget,
                     options,
                 )?;
                 current = Some(to);
@@ -827,32 +850,66 @@ fn plan_orthogonal_route(
 
         let adj_src = add_checked(source_gap, source_gap_offset)?;
         let adj_tgt = add_checked(target_gap, target_gap_offset)?;
-        bend = if bend == src_axis_tgt_cross {
-            point_from_axes(axis, coord(adj_src, axis), coord(adj_tgt, axis.opposite()))
+        if let Some(custom) = center {
+            if source.position == target.position {
+                let along = coord(custom, axis);
+                intermediate.push(point_from_axes(
+                    axis,
+                    along,
+                    coord(adj_src, axis.opposite()),
+                ));
+                intermediate.push(point_from_axes(
+                    axis,
+                    along,
+                    coord(adj_tgt, axis.opposite()),
+                ));
+                label_point = point_from_axes(
+                    axis,
+                    along,
+                    0.5 * (coord(adj_src, axis.opposite()) + coord(adj_tgt, axis.opposite())),
+                );
+            } else {
+                intermediate.push(point_from_axes(
+                    axis,
+                    coord(custom, axis),
+                    coord(adj_src, axis.opposite()),
+                ));
+                intermediate.push(custom);
+                intermediate.push(point_from_axes(
+                    axis,
+                    coord(adj_tgt, axis),
+                    coord(custom, axis.opposite()),
+                ));
+                label_point = custom;
+            }
         } else {
-            point_from_axes(axis, coord(adj_tgt, axis), coord(adj_src, axis.opposite()))
-        };
-        intermediate.push(bend);
+            bend = if bend == src_axis_tgt_cross {
+                point_from_axes(axis, coord(adj_src, axis), coord(adj_tgt, axis.opposite()))
+            } else {
+                point_from_axes(axis, coord(adj_tgt, axis), coord(adj_src, axis.opposite()))
+            };
+            intermediate.push(bend);
 
-        let axis_dist = (coord(adj_src, axis) - coord(bend, axis))
-            .abs()
-            .max((coord(adj_tgt, axis) - coord(bend, axis)).abs());
-        let cross_dist = (coord(adj_src, axis.opposite()) - coord(bend, axis.opposite()))
-            .abs()
-            .max((coord(adj_tgt, axis.opposite()) - coord(bend, axis.opposite())).abs());
-        label_point = if axis_dist >= cross_dist {
-            point_from_axes(
-                axis,
-                0.5 * (coord(adj_src, axis) + coord(adj_tgt, axis)),
-                coord(bend, axis.opposite()),
-            )
-        } else {
-            point_from_axes(
-                axis,
-                coord(bend, axis),
-                0.5 * (coord(adj_src, axis.opposite()) + coord(adj_tgt, axis.opposite())),
-            )
-        };
+            let axis_dist = (coord(adj_src, axis) - coord(bend, axis))
+                .abs()
+                .max((coord(adj_tgt, axis) - coord(bend, axis)).abs());
+            let cross_dist = (coord(adj_src, axis.opposite()) - coord(bend, axis.opposite()))
+                .abs()
+                .max((coord(adj_tgt, axis.opposite()) - coord(bend, axis.opposite())).abs());
+            label_point = if axis_dist >= cross_dist {
+                point_from_axes(
+                    axis,
+                    0.5 * (coord(adj_src, axis) + coord(adj_tgt, axis)),
+                    coord(bend, axis.opposite()),
+                )
+            } else {
+                point_from_axes(
+                    axis,
+                    coord(bend, axis),
+                    0.5 * (coord(adj_src, axis.opposite()) + coord(adj_tgt, axis.opposite())),
+                )
+            };
+        }
     }
 
     let adj_src = add_checked(source_gap, source_gap_offset)?;
@@ -994,16 +1051,14 @@ fn flatten_cubic(
     segments: &mut Vec<EdgePathSegment>,
     curve: Cubic,
     depth: u8,
+    budget: usize,
     options: EdgeFlattenOptions,
 ) -> Result<(), EdgePathFlattenError> {
     let flatness = distance_to_segment(curve.control1, curve.start, curve.end)?
         .max(distance_to_segment(curve.control2, curve.start, curve.end)?);
-    // Gracefully emit the chord when flat enough, at max depth, or when segment budget is tight
-    // so long or zoomed-in curves never silently fail hit-testing.
-    if flatness <= options.max_error
-        || depth >= options.max_depth
-        || segments.len() + 1 >= options.max_segments
-    {
+    // Gracefully emit the chord when flat enough, at max depth, or when segment budget is 1 so
+    // left recursion can never starve right siblings and break hit-testing.
+    if flatness <= options.max_error || depth >= options.max_depth || budget <= 1 {
         return push_segment(segments, curve.start, curve.end, options.max_segments);
     }
     let a = midpoint(curve.start, curve.control1)?;
@@ -1012,6 +1067,8 @@ fn flatten_cubic(
     let d = midpoint(a, b)?;
     let e = midpoint(b, c)?;
     let mid = midpoint(d, e)?;
+    let left_budget = (budget / 2).max(1);
+    let before = segments.len();
     flatten_cubic(
         segments,
         Cubic {
@@ -1021,8 +1078,11 @@ fn flatten_cubic(
             end: mid,
         },
         depth + 1,
+        left_budget,
         options,
     )?;
+    let used = segments.len().saturating_sub(before);
+    let right_budget = budget.saturating_sub(used).max(1);
     flatten_cubic(
         segments,
         Cubic {
@@ -1032,6 +1092,7 @@ fn flatten_cubic(
             end: curve.end,
         },
         depth + 1,
+        right_budget,
         options,
     )
 }

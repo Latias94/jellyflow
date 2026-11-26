@@ -248,6 +248,9 @@ impl PreparedRun {
                     f64::from(b.origin.y) + f64::from(shift.y),
                 )
                 .ok_or(LayoutError::InvalidBounds)?;
+                if !b.is_positive_finite() {
+                    return Err(LayoutError::InvalidBounds);
+                }
             }
         }
 
@@ -274,6 +277,9 @@ pub(crate) fn build_spanning_forest(input: &PreparedInput) -> Vec<SpanningForest
             continue;
         }
         for child in children {
+            if child == src {
+                continue;
+            }
             if let Some(count) = incoming.get_mut(child) {
                 *count = count.saturating_add(1);
             }

@@ -23,6 +23,7 @@ struct Component {
     demand: BTreeMap<NodeId, f32>,
     ring_radii: Vec<f32>,
     outer_radius: f32,
+    has_pinned: bool,
 }
 
 struct Frame {
@@ -69,9 +70,11 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
         .map(|c| {
             let max_depth = c.depth.values().copied().max().unwrap_or(0);
             let demand = subtree_demand(&c, &infos);
+            let has_pinned = c
+                .depth
+                .keys()
+                .any(|nid| infos.get(nid).is_some_and(|i| i.pinned));
 
-            // Compute non-overlapping cumulative ring radii from root (O(depth) growth, not O(depth^2))
-            // scaled up per depth when many siblings crowd a ring.
             let mut depth_arc_sum = vec![0.0_f32; max_depth + 1];
             let mut depth_max_diag = vec![0.0_f32; max_depth + 1];
             for (&nid, &d) in &c.depth {
@@ -80,14 +83,47 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
                     depth_max_diag[d] = depth_max_diag[d].max(info.diag);
                 }
             }
+
+            // Compute required radius from ACTUAL allocated sector widths so asymmetric subtrees
+            // with dense leaf fanout never overlap along a narrow sector arc.
+            let mut depth_sector_radius = vec![0.0_f32; max_depth + 1];
+            let mut span_stack = vec![(c.root, TAU, 0_usize)];
+            while let Some((nid, span, depth)) = span_stack.pop() {
+                if depth > 0
+                    && let Some(info) = infos.get(&nid)
+                {
+                    let eff_span = span.max(1e-3);
+                    // Chord spacing `2 * r * sin(span / 2) >= diag + gap` for small/medium sectors.
+                    let chord_denom = if eff_span < PI {
+                        2.0 * (eff_span * 0.5).sin().max(1e-3)
+                    } else {
+                        eff_span
+                    };
+                    let required = ((info.diag + gap) / chord_denom) * 1.08;
+                    depth_sector_radius[depth] = depth_sector_radius[depth].max(required);
+                }
+                if let Some(children) = c.children.get(&nid)
+                    && !children.is_empty()
+                {
+                    let total: f32 = children
+                        .iter()
+                        .map(|ch| demand.get(ch).copied().unwrap_or(1.0))
+                        .sum::<f32>()
+                        .max(1.0);
+                    for &child in children {
+                        let d = demand.get(&child).copied().unwrap_or(1.0);
+                        span_stack.push((child, span * (d / total), depth + 1));
+                    }
+                }
+            }
+
             let mut ring_radii = vec![0.0_f32; max_depth + 1];
             for d in 1..=max_depth {
                 let radial_clearance =
                     (depth_max_diag[d - 1] + depth_max_diag[d]) * 0.5 + rank_gap.max(gap);
                 let step_radius = ring_radii[d - 1] + radial_clearance.max(min_ring_step * 0.5);
-                // Circumference needed so every node on ring `d` fits without touching neighbors.
                 let circum_radius = (depth_arc_sum[d] / TAU) * 1.15;
-                ring_radii[d] = step_radius.max(circum_radius);
+                ring_radii[d] = step_radius.max(circum_radius).max(depth_sector_radius[d]);
             }
             let outer_radius = ring_radii.last().copied().unwrap_or(0.0) + max_diag * 0.5;
             Component {
@@ -96,6 +132,7 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
                 demand,
                 ring_radii,
                 outer_radius,
+                has_pinned,
             }
         })
         .collect();
@@ -107,18 +144,49 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
         LayoutDirection::RightToLeft => PI,
     };
 
+    let comp_gap = input.spacing.edgesep.max(gap);
+    // Reserve horizontal bands occupied by pinned-root components so unpinned components never
+    // get placed on top of them.
+    let mut occupied_x: Vec<(f32, f32)> = components
+        .iter()
+        .filter(|c| infos.get(&c.root).is_some_and(|i| i.pinned))
+        .map(|c| {
+            let center = infos[&c.root].current_center;
+            (
+                center.x - c.outer_radius - comp_gap,
+                center.x + c.outer_radius + comp_gap,
+            )
+        })
+        .collect();
+    occupied_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+
     let mut placements = BTreeMap::new();
     let mut cursor_x = 0.0_f32;
-    let comp_gap = input.spacing.edgesep.max(gap);
 
     for comp in &components {
         let root_center = if infos.get(&comp.root).is_some_and(|i| i.pinned) {
             infos[&comp.root].current_center
         } else if components.len() == 1 {
-            CanvasPoint::default()
+            if comp.has_pinned {
+                infos[&comp.root].current_center
+            } else {
+                CanvasPoint::default()
+            }
         } else {
-            let cx = cursor_x + comp.outer_radius;
-            cursor_x += comp.outer_radius * 2.0 + comp_gap;
+            let mut left = cursor_x;
+            loop {
+                let right = left + comp.outer_radius * 2.0;
+                if let Some(&(_, occ_max)) = occupied_x
+                    .iter()
+                    .find(|&&(occ_min, occ_max)| left < occ_max && right > occ_min)
+                {
+                    left = occ_max;
+                } else {
+                    break;
+                }
+            }
+            let cx = left + comp.outer_radius;
+            cursor_x = left + comp.outer_radius * 2.0 + comp_gap;
             CanvasPoint::new(cx, 0.0)
         };
 
@@ -162,7 +230,6 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
             let span = frame.end_angle - frame.start_angle;
             let mut cursor = frame.start_angle;
             let next_origin = if info.pinned {
-                // Shift subtree origin so pinned parent stays anchored to its own position.
                 CanvasPoint::new(
                     frame.origin.x + (final_center.x - computed_center.x),
                     frame.origin.y + (final_center.y - computed_center.y),

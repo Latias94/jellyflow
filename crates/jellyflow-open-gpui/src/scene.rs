@@ -9,8 +9,9 @@ use jellyflow::{
 use open_gpui::{
     AnyElement, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, Entity,
     GlobalElementId, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, IntoElement,
-    LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Path, Pixels,
-    PointerCancelEvent, Styled, WeakEntity, Window, canvas, div, fill, outline, point, px, size,
+    LayoutId, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Path,
+    Pixels, PointerCancelEvent, Styled, WeakEntity, Window, canvas, div, fill, outline, point, px,
+    size,
 };
 
 use crate::canvas::{CanvasDataSource, EdgeStyleResolver, GraphCanvas};
@@ -40,6 +41,7 @@ pub(crate) struct GeometryFlushElement<S: CanvasDataSource + 'static> {
     pub bridge: SceneGeometryBridge,
     pub frame_scene: Rc<RefCell<FrameSceneState>>,
     pub fit_on_first_frame: Rc<Cell<bool>>,
+    pub has_edge_chrome: bool,
     pub canvas_weak: WeakEntity<GraphCanvas<S>>,
 }
 
@@ -87,6 +89,7 @@ impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
             .map(|id| (id, view.node_size(id)))
             .collect();
         let (flushed, origin_size_changed) = self.bridge.flush_into_view(src, &mut view);
+        let bounds_initialized = self.bridge.take_scene_bounds_initialized();
         let selected_size_changed = selected_prev
             .into_iter()
             .any(|(id, prev)| view.node_size(id) != prev);
@@ -98,7 +101,7 @@ impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
         }
         drop(view);
 
-        if self.fit_on_first_frame.get() && flushed {
+        if self.fit_on_first_frame.get() && (flushed || bounds_initialized) {
             self.fit_on_first_frame.set(false);
             let weak = self.canvas_weak.clone();
             window.on_next_frame(move |_, cx| {
@@ -108,8 +111,13 @@ impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
                     });
                 }
             });
-        } else if origin_size_changed || selected_size_changed {
-            // Re-align non-zero origin nodes or screen-space resize handles after measured size changes.
+        } else if bounds_initialized
+            || origin_size_changed
+            || selected_size_changed
+            || (flushed && self.has_edge_chrome)
+        {
+            // Schedule 1 follow-up frame when scene bounds initialize on Frame 1 or measured
+            // sizes settle so labels, handles, non-zero origins, and culling reflect exact bounds.
             let weak = self.canvas_weak.clone();
             window.on_next_frame(move |_, cx| {
                 if let Some(e) = weak.upgrade() {
@@ -318,10 +326,13 @@ pub(crate) fn render_edge_layer<S: CanvasDataSource + 'static>(
 
 /// Renders the overlay canvas: paints `EdgeAboveNodes`, post-flush alignment guides (drag &
 /// resize), marquee selection box, active connection preview wire with arrowhead, and registers
-/// Capture-phase active drag + hitbox-gated Bubble hover + PointerCancel listeners.
+/// Capture-phase active drag + hitbox-gated Bubble hover + MouseExit + PointerCancel listeners.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
     canvas_weak: WeakEntity<GraphCanvas<S>>,
     controller: Rc<RefCell<CanvasController>>,
+    captured_button: Rc<Cell<Option<MouseButton>>>,
+    pending_right_click: Rc<Cell<Option<ViewPoint>>>,
     frame_scene: Rc<RefCell<FrameSceneState>>,
     view: Rc<RefCell<CanvasView>>,
     theme: GraphTheme,
@@ -331,35 +342,71 @@ pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
         move |bounds, hitbox, window, _cx| {
             let move_entity = canvas_weak.clone();
             let move_ctrl = Rc::clone(&controller);
+            let move_pending_right = Rc::clone(&pending_right_click);
             let move_hitbox = hitbox.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                let is_active = !move_ctrl.borrow().is_idle();
-                let should_handle = if is_active {
-                    phase == DispatchPhase::Capture
-                } else {
-                    phase == DispatchPhase::Bubble && move_hitbox.is_mouse_event_target(window)
-                };
-                if should_handle && let Some(entity) = move_entity.upgrade() {
-                    if is_active && move_ctrl.borrow().is_pointer_captured() {
-                        cx.stop_propagation();
+                let is_active = !move_ctrl.borrow().is_idle() || move_pending_right.get().is_some();
+                if is_active {
+                    if phase == DispatchPhase::Capture
+                        && let Some(entity) = move_entity.upgrade()
+                    {
+                        if move_ctrl.borrow().is_pointer_captured()
+                            || move_pending_right.get().is_some()
+                        {
+                            cx.stop_propagation();
+                        }
+                        entity.update(cx, |this, cx| {
+                            this.handle_pointer_move(ev.position, window, cx);
+                        });
                     }
+                } else if phase == DispatchPhase::Bubble {
+                    if move_hitbox.is_mouse_event_target(window) {
+                        if let Some(entity) = move_entity.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.handle_pointer_move(ev.position, window, cx);
+                            });
+                        }
+                    } else if (move_ctrl.borrow().hovered_port().is_some()
+                        || move_ctrl.borrow().hovered_edge().is_some())
+                        && let Some(entity) = move_entity.upgrade()
+                    {
+                        entity.update(cx, |this, cx| {
+                            this.handle_pointer_leave(cx);
+                        });
+                    }
+                }
+            });
+
+            let exit_entity = canvas_weak.clone();
+            let exit_ctrl = Rc::clone(&controller);
+            window.on_mouse_event(move |_ev: &MouseExitEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && (exit_ctrl.borrow().hovered_port().is_some()
+                        || exit_ctrl.borrow().hovered_edge().is_some())
+                    && let Some(entity) = exit_entity.upgrade()
+                {
                     entity.update(cx, |this, cx| {
-                        this.handle_pointer_move(ev.position, window, cx);
+                        this.handle_pointer_leave(cx);
                     });
                 }
             });
 
             let up_entity = canvas_weak.clone();
             let up_ctrl = Rc::clone(&controller);
+            let up_btn = Rc::clone(&captured_button);
+            let up_pending_right = Rc::clone(&pending_right_click);
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                let captured = up_ctrl.borrow().is_pointer_captured();
+                let captured =
+                    up_ctrl.borrow().is_pointer_captured() || up_pending_right.get().is_some();
+                let matches_button = up_btn.get().is_none_or(|b| b == ev.button);
                 if captured
+                    && matches_button
                     && phase == DispatchPhase::Capture
                     && let Some(entity) = up_entity.upgrade()
                 {
                     cx.stop_propagation();
                     entity.update(cx, |this, cx| {
-                        this.handle_pointer_up(ev.position, window, cx);
+                        this.handle_pointer_up(ev.button, ev.position, window, cx);
                     });
                 }
             });
@@ -473,18 +520,19 @@ pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
     .into_any_element()
 }
 
-/// Renders pill badges at edge midpoints.
+/// Renders pill badges at edge midpoints (offset upward when a bend handle occupies the midpoint).
 pub(crate) fn render_edge_labels(
-    labels: Vec<(String, ViewPoint, bool)>,
+    labels: Vec<(String, ViewPoint, bool, bool)>,
     theme: GraphTheme,
 ) -> Vec<AnyElement> {
     labels
         .into_iter()
-        .map(|(text, screen, selected)| {
+        .map(|(text, screen, selected, has_bend_handle)| {
+            let y_offset = if has_bend_handle { 28.0 } else { 10.0 };
             div()
                 .absolute()
                 .left(px(screen.x))
-                .top(px(screen.y - 10.0))
+                .top(px(screen.y - y_offset))
                 .px(px(6.0))
                 .py(px(1.5))
                 .rounded(px(999.0))

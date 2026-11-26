@@ -13,6 +13,7 @@ use open_gpui::{Bounds, ElementGeometry, Pixels, Point};
 #[derive(Debug, Default)]
 struct FrameGeometryState {
     scene_bounds: Option<Bounds<Pixels>>,
+    had_scene_bounds: bool,
     scene_geometry: Option<ElementGeometry>,
     viewport: ViewportTransform,
     nodes: BTreeMap<NodeId, PendingNodeMeasurement>,
@@ -46,6 +47,18 @@ impl SceneGeometryBridge {
         let mut state = self.inner.borrow_mut();
         state.scene_bounds = Some(bounds);
         state.scene_geometry = Some(geometry);
+    }
+
+    /// Returns `true` once when `scene_bounds` transitions from `None` to `Some`, allowing Frame 1
+    /// to schedule a single follow-up render with exact viewport bounds (labels, handles, culling).
+    pub fn take_scene_bounds_initialized(&self) -> bool {
+        let mut state = self.inner.borrow_mut();
+        if state.scene_bounds.is_some() && !state.had_scene_bounds {
+            state.had_scene_bounds = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn zoom(&self) -> f32 {

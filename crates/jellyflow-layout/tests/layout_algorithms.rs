@@ -248,3 +248,146 @@ fn align_distribute_group_bounds_and_auto_layout_skips_group_frames() {
     assert_eq!(dag.nodes.len(), 3);
     assert!(dag.nodes.iter().all(|n| n.node != group_id));
 }
+
+#[test]
+fn wave7_self_loops_asymmetric_mind_map_and_pinned_components() {
+    // 1. Self-loops must not break spanning forest construction in tidy_tree or mind_map
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(Node::new("a", CanvasPoint::new(0.0, 0.0), ()));
+    let b = g.add_node(Node::new("b", CanvasPoint::new(0.0, 0.0), ()));
+    let ao = g.add_port(Port::new(a, "out", PortDirection::Out));
+    let ai = g.add_port(Port::new(a, "in", PortDirection::In));
+    let bi = g.add_port(Port::new(b, "in", PortDirection::In));
+    g.add_edge(jellyflow::Edge::new(ao, ai)); // self-loop!
+    g.add_edge(jellyflow::Edge::new(ao, bi));
+    let store = GraphStore::new(g);
+    let tidy = layout_tidy_tree(&store, &LayoutOptions::default()).expect("tidy with self-loop");
+    assert_eq!(tidy.nodes.len(), 2);
+    assert_no_pairwise_overlap(&tidy, "tidy_tree self-loop");
+    let radial = layout_mind_map(&store, &LayoutOptions::default()).expect("mind_map self-loop");
+    assert_eq!(radial.nodes.len(), 2);
+    assert_no_pairwise_overlap(&radial, "mind_map self-loop");
+
+    // 2. Asymmetric fanout mind_map (heavy subtree + tiny siblings) must not overlap
+    let mut asym: Graph = Graph::new();
+    let root = asym.add_node(Node::new("root", CanvasPoint::default(), ()));
+    let r_out = asym.add_port(Port::new(root, "out", PortDirection::Out));
+    let heavy = asym.add_node(Node::new("heavy", CanvasPoint::default(), ()));
+    let heavy_in = asym.add_port(Port::new(heavy, "in", PortDirection::In));
+    let heavy_out = asym.add_port(Port::new(heavy, "out", PortDirection::Out));
+    asym.add_edge(jellyflow::Edge::new(r_out, heavy_in));
+    for i in 0..8 {
+        let leaf = asym.add_node(Node::new(format!("g{i}"), CanvasPoint::default(), ()));
+        let li = asym.add_port(Port::new(leaf, "in", PortDirection::In));
+        asym.add_edge(jellyflow::Edge::new(heavy_out, li));
+    }
+    for i in 0..2 {
+        let sib = asym.add_node(Node::new(format!("s{i}"), CanvasPoint::default(), ()));
+        let si = asym.add_port(Port::new(sib, "in", PortDirection::In));
+        asym.add_edge(jellyflow::Edge::new(r_out, si));
+    }
+    let asym_store = GraphStore::new(asym);
+    let asym_res = layout_mind_map(&asym_store, &LayoutOptions::default()).expect("asymmetric");
+    assert_eq!(asym_res.nodes.len(), 12);
+    assert_no_pairwise_overlap(&asym_res, "mind_map asymmetric fanout");
+
+    // 3. Multi-component mind_map with pinned root never collides with unpinned component
+    let mut multi: Graph = Graph::new();
+    let pinned_root = multi.add_node(Node::new("pr", CanvasPoint::new(100.0, 100.0), ()));
+    let pro = multi.add_port(Port::new(pinned_root, "out", PortDirection::Out));
+    for i in 0..3 {
+        let ch = multi.add_node(Node::new(format!("pc{i}"), CanvasPoint::default(), ()));
+        let ci = multi.add_port(Port::new(ch, "in", PortDirection::In));
+        multi.add_edge(jellyflow::Edge::new(pro, ci));
+    }
+    let free_root = multi.add_node(Node::new("fr", CanvasPoint::new(100.0, 100.0), ()));
+    let fro = multi.add_port(Port::new(free_root, "out", PortDirection::Out));
+    for i in 0..3 {
+        let ch = multi.add_node(Node::new(format!("fc{i}"), CanvasPoint::default(), ()));
+        let ci = multi.add_port(Port::new(ch, "in", PortDirection::In));
+        multi.add_edge(jellyflow::Edge::new(fro, ci));
+    }
+    let multi_store = GraphStore::new(multi);
+    let multi_res = layout_mind_map(
+        &multi_store,
+        &LayoutOptions::default().with_pinned_nodes([pinned_root]),
+    )
+    .expect("pinned multi-component mind_map");
+    assert_no_pairwise_overlap(&multi_res, "mind_map pinned + unpinned components");
+}
+
+#[test]
+fn wave7_distribute_varying_sizes_vertical_axis_group_padding_and_freeform_stack() {
+    let mut g: Graph = Graph::new();
+    let top = g.add_node(
+        Node::new("top", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(100.0, 40.0)),
+    );
+    let mid = g.add_node(
+        Node::new("mid", CanvasPoint::new(0.0, 60.0), ()).with_size(CanvasSize::new(100.0, 120.0)),
+    );
+    let bot = g.add_node(
+        Node::new("bot", CanvasPoint::new(0.0, 300.0), ()).with_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(g);
+    let empty_sizes = BTreeMap::new();
+    let fallback = CanvasSize::new(100.0, 60.0);
+
+    // Total span: 0..360 = 360. Heights: 40 + 120 + 60 = 220. Remaining gap = 140 -> 70 each!
+    // Expected mid top = 40 + 70 = 110.
+    let change = distribute_nodes(
+        &store,
+        [top, mid, bot],
+        DistributeAxis::Vertical,
+        &empty_sizes,
+        fallback,
+    )
+    .expect("vertical distribute");
+    store.apply_changes(&[change]).unwrap();
+    assert!((store.graph().nodes[&top].pos.y - 0.0).abs() < 0.01);
+    assert!((store.graph().nodes[&mid].pos.y - 110.0).abs() < 0.01);
+    assert!((store.graph().nodes[&bot].pos.y - 300.0).abs() < 0.01);
+
+    // Invalid GroupPadding (NaN / negative) rejected cleanly
+    assert_eq!(
+        group_bounds_for_nodes(
+            &store,
+            [top, mid],
+            &empty_sizes,
+            fallback,
+            GroupPadding::new(f32::NAN, 10.0, 10.0, 10.0),
+        ),
+        None
+    );
+    assert_eq!(
+        group_bounds_for_nodes(
+            &store,
+            [top, mid],
+            &empty_sizes,
+            fallback,
+            GroupPadding::new(-5.0, 10.0, 10.0, 10.0),
+        ),
+        None
+    );
+
+    // 64 stacked nodes in freeform resolve non-overlapping cleanly and preserve canvas coordinates
+    let mut stack: Graph = Graph::new();
+    for i in 0..64 {
+        stack.add_node(
+            Node::new(format!("n{i}"), CanvasPoint::new(500.0, 300.0), ())
+                .with_size(CanvasSize::new(140.0, 70.0)),
+        );
+    }
+    let stack_store = GraphStore::new(stack);
+    let free = layout_freeform(&stack_store, &LayoutOptions::default()).expect("freeform 64");
+    assert_eq!(free.nodes.len(), 64);
+    assert_no_pairwise_overlap(&free, "freeform 64 stacked nodes");
+    let min_x = free
+        .nodes
+        .iter()
+        .map(|n| n.pos.x)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_x >= 499.0,
+        "freeform must preserve canvas coordinate anchor around (500, 300), got min_x={min_x}"
+    );
+}

@@ -179,6 +179,40 @@ impl EdgeRoute {
         }
     }
 
+    /// Returns `true` when all numeric parameters of this route are finite and within valid ranges.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Straight => true,
+            Self::Bezier { curvature } => curvature.is_finite() && curvature >= 0.0,
+            Self::Orthogonal {
+                offset,
+                step_position,
+                center,
+            } => {
+                offset.is_finite()
+                    && offset >= 0.0
+                    && step_position.is_finite()
+                    && (0.0..=1.0).contains(&step_position)
+                    && center.is_none_or(CanvasPoint::is_finite)
+            }
+            Self::SmoothStep {
+                offset,
+                step_position,
+                border_radius,
+                center,
+            } => {
+                offset.is_finite()
+                    && offset >= 0.0
+                    && step_position.is_finite()
+                    && (0.0..=1.0).contains(&step_position)
+                    && border_radius.is_finite()
+                    && border_radius >= 0.0
+                    && center.is_none_or(CanvasPoint::is_finite)
+            }
+        }
+    }
+
     /// Returns a copy of this route with its optional midpoint `center` updated (no-op for
     /// `Straight` and `Bezier`).
     #[must_use]
@@ -628,6 +662,9 @@ impl<N, E, P> Graph<N, E, P> {
             {
                 errors.push(GraphValidationError::InvalidEdgeInteractionWidth(id));
             }
+            if !edge.route.is_valid() {
+                errors.push(GraphValidationError::InvalidEdgeRoute(id));
+            }
         }
 
         if errors.is_empty() {
@@ -665,6 +702,8 @@ pub enum GraphValidationError {
     MissingEdgeTarget { edge: EdgeId, port: PortId },
     #[error("edge {0} has invalid interaction width")]
     InvalidEdgeInteractionWidth(EdgeId),
+    #[error("edge {0} has invalid route parameters")]
+    InvalidEdgeRoute(EdgeId),
 }
 
 #[must_use]

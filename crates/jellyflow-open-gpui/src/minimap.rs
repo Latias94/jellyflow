@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, CanvasView, ViewPoint, ViewRect};
+use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphStore, ViewPoint, ViewRect};
 use open_gpui::{
     AnyElement, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, HitboxBehavior,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathBuilder, Pixels, Point, Render, ScrollWheelIntent, Styled, WeakEntity,
-    Window, canvas, div, fill, outline, point, px, size,
+    ParentElement, PathBuilder, Pixels, Point, PointerCancelEvent, PointerCaptureHandle, Render,
+    ScrollWheelIntent, Styled, Subscription, WeakEntity, Window, canvas, div, fill, outline, point,
+    px, size,
 };
 
 use crate::canvas::{CanvasDataSource, GraphCanvas};
@@ -84,10 +85,12 @@ pub(crate) struct MiniMapDragState {
 }
 
 /// Standalone Open GPUI MiniMap view that mirrors and pans an existing `GraphCanvas<S>`.
-pub struct MiniMap<S: CanvasDataSource + 'static> {
+pub struct MiniMap<S: CanvasDataSource + 'static = GraphStore> {
     canvas: WeakEntity<GraphCanvas<S>>,
     config: MiniMapConfig,
     drag_state: Rc<RefCell<MiniMapDragState>>,
+    canvas_sub: Option<Subscription>,
+    pointer_capture: Option<PointerCaptureHandle>,
 }
 
 impl<S: CanvasDataSource + 'static> MiniMap<S> {
@@ -97,25 +100,35 @@ impl<S: CanvasDataSource + 'static> MiniMap<S> {
             canvas,
             config,
             drag_state: Rc::new(RefCell::new(MiniMapDragState::default())),
+            canvas_sub: None,
+            pointer_capture: None,
         }
     }
 }
 
 impl<S: CanvasDataSource + 'static> Render for MiniMap<S> {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(canvas_entity) = self.canvas.upgrade() else {
             return div().into_any_element();
         };
+        if self.canvas_sub.is_none() {
+            self.canvas_sub = Some(cx.observe(&canvas_entity, |_, _, cx| cx.notify()));
+        }
+        if self.pointer_capture.is_none() {
+            self.pointer_capture = Some(window.new_pointer_capture_handle());
+        }
         let canvas_ref = canvas_entity.read(cx);
+        let theme = canvas_ref.resolve_theme(window, cx);
         render_minimap_panel(
             canvas_ref.source().clone(),
             canvas_ref.shared_view(),
             canvas_ref.shared_frame_scene(),
             canvas_ref.geometry_bridge(),
             self.canvas.clone(),
-            canvas_ref.theme(),
+            theme,
             self.config,
             Rc::clone(&self.drag_state),
+            self.pointer_capture,
         )
     }
 }
@@ -184,6 +197,7 @@ pub(crate) fn render_minimap_overlay<S: CanvasDataSource + 'static>(
     theme: GraphTheme,
     config: MiniMapConfig,
     drag_state: Rc<RefCell<MiniMapDragState>>,
+    pointer_capture: Option<PointerCaptureHandle>,
 ) -> AnyElement {
     let panel = render_minimap_panel(
         source,
@@ -194,6 +208,7 @@ pub(crate) fn render_minimap_overlay<S: CanvasDataSource + 'static>(
         theme,
         config,
         drag_state,
+        pointer_capture,
     );
     position_in_corner(panel, config.corner, config.margin_px)
 }
@@ -208,12 +223,14 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
     theme: GraphTheme,
     config: MiniMapConfig,
     drag_state: Rc<RefCell<MiniMapDragState>>,
+    pointer_capture: Option<PointerCaptureHandle>,
 ) -> AnyElement {
     let w = config.size.width.max(80.0);
     let h = config.size.height.max(60.0);
     let pad = config.padding_px.max(4.0);
     let interactive = config.interactive;
     let show_edges = config.show_edges;
+    let map_capture = pointer_capture;
 
     let map = canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -292,16 +309,25 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
             };
 
             // Optional lightweight batched edge overview (1 single stroke path).
+            let hidden_reconnecting = pres
+                .connection_preview
+                .as_ref()
+                .and_then(|p| p.reconnecting_edge);
             let edge_path = if show_edges {
                 let mut builder = PathBuilder::stroke(px(1.0));
                 let mut count = 0_usize;
                 src.for_each_edge(&mut |edge| {
-                    if edge.hidden {
+                    if edge.hidden || Some(edge.id) == hidden_reconnecting {
                         return;
                     }
                     let (Some(sp), Some(dp)) = (src.port(edge.from), src.port(edge.to)) else {
                         return;
                     };
+                    if src.node(sp.node).is_none_or(|n| n.hidden)
+                        || src.node(dp.node).is_none_or(|n| n.hidden)
+                    {
+                        return;
+                    }
                     let (Some(mut a), Some(mut b)) = (
                         view_ref.port_anchor(src, edge.from).map(|p| p.point),
                         view_ref.port_anchor(src, edge.to).map(|p| p.point),
@@ -339,7 +365,9 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                     )
                 };
                 window.paint_quad(fill(rect_bounds, fill_color));
-                window.paint_quad(outline(rect_bounds, border_color, BorderStyle::Solid));
+                if rect_bounds.size.width >= px(4.0) && rect_bounds.size.height >= px(4.0) {
+                    window.paint_quad(outline(rect_bounds, border_color, BorderStyle::Solid));
+                }
             }
 
             if let Some(path) = edge_path {
@@ -358,7 +386,9 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                     (theme.node_bg, theme.node_border)
                 };
                 window.paint_quad(fill(rect_bounds, fill_color));
-                window.paint_quad(outline(rect_bounds, border_color, BorderStyle::Solid));
+                if rect_bounds.size.width >= px(4.0) && rect_bounds.size.height >= px(4.0) {
+                    window.paint_quad(outline(rect_bounds, border_color, BorderStyle::Solid));
+                }
             }
 
             // Paint current viewport indicator.
@@ -372,12 +402,16 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                 let down_drag = Rc::clone(&drag_state);
                 let down_canvas = canvas_weak.clone();
                 let down_hitbox = hitbox.clone();
+                let down_capture = map_capture;
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && ev.button == MouseButton::Left
                         && down_hitbox.is_mouse_event_target(window)
                     {
                         cx.stop_propagation();
+                        if let Some(cap) = &down_capture {
+                            let _ = window.capture_pointer(cap, MouseButton::Left);
+                        }
                         let clicked = proj.unproject_point(ev.position);
                         let grab_offset = if let Some(vp) = visible_canvas
                             && vp.contains_point(clicked)
@@ -407,31 +441,60 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
 
                 let move_drag = Rc::clone(&drag_state);
                 let move_canvas = canvas_weak.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                let move_capture = map_capture;
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                     let state = *move_drag.borrow();
-                    if phase == DispatchPhase::Capture
-                        && state.active
-                        && let Some(locked) = state.locked_proj
-                    {
-                        cx.stop_propagation();
-                        let target = locked
-                            .unproject_point(ev.position)
-                            .offset(state.grab_offset);
-                        if let Some(canvas_entity) = move_canvas.upgrade() {
-                            canvas_entity.update(cx, |c, cx| {
-                                c.center_on_canvas_point(target, cx);
-                            });
+                    if phase == DispatchPhase::Capture && state.active {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            *move_drag.borrow_mut() = MiniMapDragState::default();
+                            if let Some(cap) = &move_capture {
+                                let _ = window.release_pointer(cap);
+                            }
+                            return;
+                        }
+                        if let Some(locked) = state.locked_proj {
+                            cx.stop_propagation();
+                            let target = locked
+                                .unproject_point(ev.position)
+                                .offset(state.grab_offset);
+                            if let Some(canvas_entity) = move_canvas.upgrade() {
+                                canvas_entity.update(cx, |c, cx| {
+                                    c.center_on_canvas_point(target, cx);
+                                });
+                            }
                         }
                     }
                 });
 
                 let up_drag = Rc::clone(&drag_state);
                 let up_canvas = canvas_weak.clone();
-                window.on_mouse_event(move |_ev: &MouseUpEvent, phase, _window, cx| {
-                    if phase == DispatchPhase::Capture && up_drag.borrow().active {
+                let up_capture = map_capture;
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && ev.button == MouseButton::Left
+                        && up_drag.borrow().active
+                    {
                         *up_drag.borrow_mut() = MiniMapDragState::default();
+                        if let Some(cap) = &up_capture {
+                            let _ = window.release_pointer(cap);
+                        }
                         cx.stop_propagation();
                         if let Some(canvas_entity) = up_canvas.upgrade() {
+                            canvas_entity.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                });
+
+                let cancel_drag = Rc::clone(&drag_state);
+                let cancel_canvas = canvas_weak.clone();
+                let cancel_capture = map_capture;
+                window.on_pointer_cancel(move |_ev: &PointerCancelEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && cancel_drag.borrow().active {
+                        *cancel_drag.borrow_mut() = MiniMapDragState::default();
+                        if let Some(cap) = &cancel_capture {
+                            let _ = window.release_pointer(cap);
+                        }
+                        if let Some(canvas_entity) = cancel_canvas.upgrade() {
                             canvas_entity.update(cx, |_, cx| cx.notify());
                         }
                     }
@@ -441,7 +504,7 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
     )
     .size_full();
 
-    div()
+    let mut panel = div()
         .w(px(w))
         .h(px(h))
         .rounded(px(8.0))
@@ -458,8 +521,15 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         .on_scroll(|_, _, _| ScrollWheelIntent::handled().stop_propagation())
-        .child(map)
-        .into_any_element()
+        .child(map);
+
+    if !interactive {
+        panel = panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    if let Some(cap) = &pointer_capture {
+        panel = panel.track_pointer_capture(cap);
+    }
+    panel.into_any_element()
 }
 
 pub(crate) fn position_in_corner(

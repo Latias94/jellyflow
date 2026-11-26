@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, NodeId};
+use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, HierarchicalSpatialIndex, NodeId};
 
 use crate::projection::{
     CoordinateFrame, Placements, PreparedInput, checked_f32, checked_point, placements_from_centers,
@@ -20,7 +20,7 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
         return Ok(Placements {
             nodes: BTreeMap::new(),
             edge_routes: Vec::new(),
-            frame: CoordinateFrame::NormalizeToMargin,
+            frame: CoordinateFrame::PreserveCanvasCoordinates,
         });
     }
 
@@ -44,22 +44,31 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
     order.sort_by(|a, b| compare_nodes(&infos, *a, *b, input.direction));
 
     let mut placements: BTreeMap<NodeId, CanvasPoint> = BTreeMap::new();
+    let mut placed_rects: BTreeMap<NodeId, CanvasRect> = BTreeMap::new();
+    let mut spatial: HierarchicalSpatialIndex<NodeId> = HierarchicalSpatialIndex::default();
+
     for node in order {
         let info = infos[&node];
         let center = if info.pinned {
             info.current_center
         } else {
-            resolve_center(node, info, &infos, &placements, gap, input.direction)?
+            resolve_center(node, info, &placed_rects, &spatial, gap, input.direction)?
         };
+        let rect =
+            rect_from_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
+        let expanded = rect
+            .expand(gap)
+            .ok_or(LayoutError::InvalidNodeGeometry(node))?;
         placements.insert(node, center);
+        placed_rects.insert(node, rect);
+        spatial.upsert(node, expanded);
     }
 
-    let frame = if input.has_pinned_nodes() {
-        CoordinateFrame::PreserveCanvasCoordinates
-    } else {
-        CoordinateFrame::NormalizeToMargin
-    };
-    placements_from_centers(placements, &input.edges, frame)
+    placements_from_centers(
+        placements,
+        &input.edges,
+        CoordinateFrame::PreserveCanvasCoordinates,
+    )
 }
 
 fn compare_nodes(
@@ -99,33 +108,46 @@ fn compare_nodes(
 fn resolve_center(
     node: NodeId,
     info: NodeInfo,
-    infos: &BTreeMap<NodeId, NodeInfo>,
-    placements: &BTreeMap<NodeId, CanvasPoint>,
+    placed_rects: &BTreeMap<NodeId, CanvasRect>,
+    spatial: &HierarchicalSpatialIndex<NodeId>,
     gap: f32,
     direction: LayoutDirection,
 ) -> Result<CanvasPoint, LayoutError> {
     let mut center = info.current_center;
-    let max_shifts = placements.len() * 2 + 2;
+    let max_shifts = placed_rects.len() * 2 + 2;
     for attempt in 0..=max_shifts {
         let rect =
             rect_from_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
-        let mut collision = None;
-        for (&placed_id, &placed_center) in placements {
-            let other = rect_from_center(placed_center, infos[&placed_id].size)
-                .ok_or(LayoutError::InvalidNodeGeometry(placed_id))?;
+        let candidates = spatial.query_rect(rect);
+
+        // Jump past the FARTHEST colliding rect along `direction` so stacked nodes resolve in
+        // near-linear time instead of stepping one colliding neighbor per pass.
+        let mut farthest_shift: Option<CanvasPoint> = None;
+        for placed_id in candidates {
+            let Some(&other) = placed_rects.get(&placed_id) else {
+                continue;
+            };
             if overlaps_with_gap(rect, other, gap).ok_or(LayoutError::InvalidNodeGeometry(node))? {
-                collision = Some(other);
-                break;
+                let candidate_next = shift_out(center, info.size, other, direction, gap)
+                    .ok_or(LayoutError::InvalidNodeGeometry(node))?;
+                let is_farther = farthest_shift.is_none_or(|cur| match direction {
+                    LayoutDirection::TopToBottom => candidate_next.y > cur.y,
+                    LayoutDirection::BottomToTop => candidate_next.y < cur.y,
+                    LayoutDirection::LeftToRight => candidate_next.x > cur.x,
+                    LayoutDirection::RightToLeft => candidate_next.x < cur.x,
+                });
+                if is_farther {
+                    farthest_shift = Some(candidate_next);
+                }
             }
         }
-        let Some(other) = collision else {
+        let Some(next_center) = farthest_shift else {
             return Ok(center);
         };
         if attempt == max_shifts {
             return Err(LayoutError::UnresolvedOverlap(node));
         }
-        center = shift_out(center, info.size, other, direction, gap)
-            .ok_or(LayoutError::InvalidNodeGeometry(node))?;
+        center = next_center;
     }
     Err(LayoutError::UnresolvedOverlap(node))
 }
@@ -181,7 +203,6 @@ fn shift_out(
         }
     };
 
-    // Guard against 1-ULP f32 rounding leaving the shifted edge 1 ULP inside `expanded`.
     for _ in 0..4 {
         let rect = rect_from_center(next, size)?;
         if !overlaps_with_gap(rect, other, gap)? {

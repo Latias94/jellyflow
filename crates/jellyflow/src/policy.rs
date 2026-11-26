@@ -159,6 +159,28 @@ pub fn evaluate_connection<S: GraphSource + ?Sized>(
     ignoring_edge: Option<EdgeId>,
     custom_validator: Option<ConnectionValidator<'_>>,
 ) -> ConnectionDecision {
+    evaluate_connection_with_cycle_check(
+        source,
+        policy,
+        a,
+        b,
+        ignoring_edge,
+        custom_validator,
+        |from_node, to_node, replaced_edges| {
+            creates_cycle(source, from_node, to_node, ignoring_edge, replaced_edges)
+        },
+    )
+}
+
+pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
+    source: &S,
+    policy: &GraphPolicy,
+    a: PortId,
+    b: PortId,
+    ignoring_edge: Option<EdgeId>,
+    custom_validator: Option<ConnectionValidator<'_>>,
+    cycle_check: impl FnOnce(NodeId, NodeId, &BTreeSet<EdgeId>) -> bool,
+) -> ConnectionDecision {
     if a == b {
         return ConnectionDecision::Rejected(ConnectionRejection::SamePort);
     }
@@ -221,9 +243,7 @@ pub fn evaluate_connection<S: GraphSource + ?Sized>(
         }
     }
 
-    if !policy.allow_cycles
-        && creates_cycle(source, from.node, to.node, ignoring_edge, &replaced_edges)
-    {
+    if !policy.allow_cycles && cycle_check(from.node, to.node, &replaced_edges) {
         return ConnectionDecision::Rejected(ConnectionRejection::CycleDetected);
     }
 
@@ -240,7 +260,7 @@ pub fn evaluate_connection<S: GraphSource + ?Sized>(
     }
 }
 
-fn creates_cycle<S: GraphSource + ?Sized>(
+pub(crate) fn creates_cycle<S: GraphSource + ?Sized>(
     source: &S,
     from_node: NodeId,
     to_node: NodeId,

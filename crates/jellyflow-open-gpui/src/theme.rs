@@ -125,7 +125,7 @@ impl GraphTheme {
         }
     }
 
-    /// Resolves a matching canvas palette from an `open-gpui-ui-components` [`ThemeSnapshot`].
+    /// Resolves a matching canvas palette from an `open-gpui-ui-components` `ThemeSnapshot`.
     #[cfg(feature = "ui-components")]
     #[must_use]
     pub fn from_ui_theme(snapshot: &open_gpui_ui_components::theme::ThemeSnapshot) -> Self {
@@ -160,6 +160,9 @@ pub enum ThemeProvider {
     Fixed(Box<GraphTheme>),
     /// Automatically track `window.appearance()` (Light / Dark).
     SystemAppearance,
+    /// Tracks `open-gpui-ui-components`'s active theme and installs the per-window theme observer.
+    #[cfg(feature = "ui-components")]
+    UiComponents,
     /// Custom render-time resolver (e.g. syncing with an app's theme system).
     Dynamic(ThemeResolverFn),
 }
@@ -177,25 +180,42 @@ impl ThemeProvider {
         Self::Fixed(Box::new(theme))
     }
 
-    /// Resolves the active [`GraphTheme`] synchronously during `render`.
+    /// Resolves the active [`GraphTheme`] synchronously during `render` without mutating window state.
     #[must_use]
     pub fn resolve(&self, window: &Window, cx: &App) -> GraphTheme {
         match self {
             Self::Fixed(theme) => **theme,
             Self::SystemAppearance => GraphTheme::for_appearance(window.appearance()),
+            #[cfg(feature = "ui-components")]
+            Self::UiComponents => {
+                let snap =
+                    open_gpui_ui_components::theme::ThemeResolver::current_snapshot(window, cx);
+                GraphTheme::from_ui_theme(&snap)
+            }
             Self::Dynamic(resolver) => resolver(window, cx),
         }
     }
 
-    /// Tracks `open-gpui-ui-components`'s [`ThemeResolver::current_snapshot`] automatically on
-    /// every render pass so canvas chrome stays synchronized with Dark/Light/HighContrast widgets.
+    /// Resolves the active [`GraphTheme`] during `GraphCanvas::render`, installing any framework
+    /// window theme observer required for automatic redraws on global app-theme changes.
+    #[must_use]
+    pub(crate) fn resolve_in_render(&self, window: &mut Window, cx: &mut App) -> GraphTheme {
+        match self {
+            #[cfg(feature = "ui-components")]
+            Self::UiComponents => {
+                let ctx = open_gpui_ui_components::theme::ThemeResolver::current(window, cx);
+                GraphTheme::from_ui_theme(ctx.snapshot())
+            }
+            _ => self.resolve(window, cx),
+        }
+    }
+
+    /// Tracks `open-gpui-ui-components`'s `ThemeResolver` automatically on every render pass so
+    /// canvas chrome stays synchronized with Dark/Light/HighContrast theme switches.
     #[cfg(feature = "ui-components")]
     #[must_use]
     pub fn ui_components() -> Self {
-        Self::Dynamic(Rc::new(|window, cx| {
-            let snap = open_gpui_ui_components::theme::ThemeResolver::current_snapshot(window, cx);
-            GraphTheme::from_ui_theme(&snap)
-        }))
+        Self::UiComponents
     }
 }
 

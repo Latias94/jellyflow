@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use jellyflow::{
     CanvasPoint, CanvasRect, CanvasSize, GraphChange, GraphSource, NodeId, model::normalized_origin,
 };
+use serde::{Deserialize, Serialize};
 
 /// Edge or center alignment target for [`align_nodes`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodeAlignment {
     Left,
     HorizontalCenter,
@@ -16,14 +18,15 @@ pub enum NodeAlignment {
 }
 
 /// Distribution axis for [`distribute_nodes`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DistributeAxis {
     Horizontal,
     Vertical,
 }
 
 /// Asymmetric padding around contained nodes when computing a group/comment frame rectangle.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GroupPadding {
     pub top: f32,
     pub right: f32,
@@ -52,6 +55,18 @@ impl GroupPadding {
             left,
         }
     }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.top.is_finite()
+            && self.top >= 0.0
+            && self.right.is_finite()
+            && self.right >= 0.0
+            && self.bottom.is_finite()
+            && self.bottom >= 0.0
+            && self.left.is_finite()
+            && self.left >= 0.0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +75,16 @@ struct ResolvedNodeBox {
     pos: CanvasPoint,
     origin: (f32, f32),
     rect: CanvasRect,
+}
+
+impl ResolvedNodeBox {
+    fn center_x(self) -> f32 {
+        self.rect.origin.x + self.rect.size.width * 0.5
+    }
+
+    fn center_y(self) -> f32 {
+        self.rect.origin.y + self.rect.size.height * 0.5
+    }
 }
 
 fn resolve_boxes<S: GraphSource + ?Sized>(
@@ -167,6 +192,9 @@ pub fn align_nodes<S: GraphSource + ?Sized>(
             next_left + b.rect.size.width * b.origin.0,
             next_top + b.rect.size.height * b.origin.1,
         );
+        if !next_pos.is_finite() {
+            return None;
+        }
         if (next_pos.x - b.pos.x).abs() > 1e-3 || (next_pos.y - b.pos.y).abs() > 1e-3 {
             changed = true;
             moves.push((b.id, next_pos));
@@ -176,8 +204,8 @@ pub fn align_nodes<S: GraphSource + ?Sized>(
     changed.then_some(GraphChange::MoveNodes(moves))
 }
 
-/// Evenly distributes spacing between three or more nodes along `axis` (keeping the two outermost
-/// nodes pinned), returning an origin-preserving [`GraphChange::MoveNodes`] edit.
+/// Evenly distributes spacing between three or more nodes along `axis` (ordered by box center,
+/// keeping the outermost two nodes pinned), returning an origin-preserving [`GraphChange::MoveNodes`].
 #[must_use]
 pub fn distribute_nodes<S: GraphSource + ?Sized>(
     source: &S,
@@ -194,22 +222,36 @@ pub fn distribute_nodes<S: GraphSource + ?Sized>(
     match axis {
         DistributeAxis::Horizontal => {
             boxes.sort_by(|a, b| {
-                a.rect
-                    .origin
-                    .x
-                    .total_cmp(&b.rect.origin.x)
+                a.center_x()
+                    .total_cmp(&b.center_x())
+                    .then_with(|| a.rect.origin.x.total_cmp(&b.rect.origin.x))
                     .then_with(|| a.id.cmp(&b.id))
             });
             let first = boxes.first()?;
             let last = boxes.last()?;
-            let span = (last.rect.origin.x + last.rect.size.width) - first.rect.origin.x;
+            let min_start = boxes
+                .iter()
+                .map(|b| b.rect.origin.x)
+                .fold(f32::INFINITY, f32::min);
+            let max_end = boxes
+                .iter()
+                .map(|b| b.rect.origin.x + b.rect.size.width)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let span = max_end - min_start;
             let total_w: f32 = boxes.iter().map(|b| b.rect.size.width).sum();
             let gap = (span - total_w) / (boxes.len() - 1) as f32;
+            if !gap.is_finite() {
+                return None;
+            }
 
+            let _ = last;
             let mut cursor = first.rect.origin.x + first.rect.size.width + gap;
             let mut moves = Vec::new();
             for b in &boxes[1..boxes.len() - 1] {
                 let next_pos = CanvasPoint::new(cursor + b.rect.size.width * b.origin.0, b.pos.y);
+                if !next_pos.is_finite() {
+                    return None;
+                }
                 if (next_pos.x - b.pos.x).abs() > 1e-3 {
                     moves.push((b.id, next_pos));
                 }
@@ -219,22 +261,34 @@ pub fn distribute_nodes<S: GraphSource + ?Sized>(
         }
         DistributeAxis::Vertical => {
             boxes.sort_by(|a, b| {
-                a.rect
-                    .origin
-                    .y
-                    .total_cmp(&b.rect.origin.y)
+                a.center_y()
+                    .total_cmp(&b.center_y())
+                    .then_with(|| a.rect.origin.y.total_cmp(&b.rect.origin.y))
                     .then_with(|| a.id.cmp(&b.id))
             });
             let first = boxes.first()?;
-            let last = boxes.last()?;
-            let span = (last.rect.origin.y + last.rect.size.height) - first.rect.origin.y;
+            let min_start = boxes
+                .iter()
+                .map(|b| b.rect.origin.y)
+                .fold(f32::INFINITY, f32::min);
+            let max_end = boxes
+                .iter()
+                .map(|b| b.rect.origin.y + b.rect.size.height)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let span = max_end - min_start;
             let total_h: f32 = boxes.iter().map(|b| b.rect.size.height).sum();
             let gap = (span - total_h) / (boxes.len() - 1) as f32;
+            if !gap.is_finite() {
+                return None;
+            }
 
             let mut cursor = first.rect.origin.y + first.rect.size.height + gap;
             let mut moves = Vec::new();
             for b in &boxes[1..boxes.len() - 1] {
                 let next_pos = CanvasPoint::new(b.pos.x, cursor + b.rect.size.height * b.origin.1);
+                if !next_pos.is_finite() {
+                    return None;
+                }
                 if (next_pos.y - b.pos.y).abs() > 1e-3 {
                     moves.push((b.id, next_pos));
                 }
@@ -246,7 +300,7 @@ pub fn distribute_nodes<S: GraphSource + ?Sized>(
 }
 
 /// Computes a padded canvas rectangle wrapping `nodes` (ideal for creating a `Node::group_frame`
-/// around a selection).
+/// around a selection). Returns `None` if `padding` is non-finite/negative or no valid nodes exist.
 #[must_use]
 pub fn group_bounds_for_nodes<S: GraphSource + ?Sized>(
     source: &S,
@@ -255,6 +309,9 @@ pub fn group_bounds_for_nodes<S: GraphSource + ?Sized>(
     default_size: CanvasSize,
     padding: GroupPadding,
 ) -> Option<CanvasRect> {
+    if !padding.is_valid() {
+        return None;
+    }
     let boxes = resolve_boxes(source, nodes, node_sizes, default_size);
     let mut union: Option<CanvasRect> = None;
     for b in boxes {
@@ -264,15 +321,11 @@ pub fn group_bounds_for_nodes<S: GraphSource + ?Sized>(
         });
     }
     let inner = union?;
-    let top = padding.top.max(0.0);
-    let right = padding.right.max(0.0);
-    let bottom = padding.bottom.max(0.0);
-    let left = padding.left.max(0.0);
     let rect = CanvasRect::new(
-        CanvasPoint::new(inner.origin.x - left, inner.origin.y - top),
+        CanvasPoint::new(inner.origin.x - padding.left, inner.origin.y - padding.top),
         CanvasSize::new(
-            inner.size.width + left + right,
-            inner.size.height + top + bottom,
+            inner.size.width + padding.left + padding.right,
+            inner.size.height + padding.top + padding.bottom,
         ),
     );
     rect.is_positive_finite().then_some(rect)

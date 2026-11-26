@@ -600,6 +600,32 @@ pub fn edge_style_for_signal(
     EdgeVisualStyle::solid(color, width).with_target_marker(EdgeMarker::Arrow)
 }
 
+fn signal_type_validator(
+    g: &Graph<ShowcaseNodeData, (), SignalType>,
+    from: jellyflow::PortId,
+    to: jellyflow::PortId,
+) -> Result<(), String> {
+    let t_from = g.ports.get(&from).map(|p| p.data);
+    let t_to = g.ports.get(&to).map(|p| p.data);
+    if t_from == t_to {
+        Ok(())
+    } else {
+        Err("incompatible signal types".into())
+    }
+}
+
+/// Returns the signal type emitted/accepted by a showcase node `kind`.
+#[must_use]
+pub fn signal_type_for_kind(kind: &str) -> Option<SignalType> {
+    if kind.starts_with("shader.") {
+        Some(SignalType::Float)
+    } else if kind.starts_with("workflow.") {
+        Some(SignalType::Exec)
+    } else {
+        None
+    }
+}
+
 pub fn shader_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
     let mut graph = Graph::new();
     graph.add_node(make_group_frame(
@@ -640,15 +666,7 @@ pub fn shader_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
                 .with_cycles(false)
                 .with_resizable(true),
         )
-        .with_connection_validator(|g, from, to| {
-            let t_from = g.ports.get(&from).map(|p| p.data);
-            let t_to = g.ports.get(&to).map(|p| p.data);
-            if t_from == t_to {
-                Ok(())
-            } else {
-                Err("incompatible signal types".into())
-            }
-        })
+        .with_connection_validator(signal_type_validator)
 }
 
 pub fn workflow_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
@@ -693,5 +711,7 @@ pub fn workflow_demo_store(registry: &ShowcaseRegistry) -> ShowcaseStore {
             .with_label("result"),
     );
 
-    GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true))
+    GraphStore::new(graph)
+        .with_policy(GraphPolicy::default().with_resizable(true))
+        .with_connection_validator(signal_type_validator)
 }

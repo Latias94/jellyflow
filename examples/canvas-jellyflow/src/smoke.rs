@@ -50,7 +50,6 @@ fn main() -> ExitCode {
                 });
                 if ready {
                     passed_probe.set(true);
-                    eprintln!("real-window smoke passed ({mode:?})");
                     cx.update(|cx| cx.quit());
                     return;
                 }

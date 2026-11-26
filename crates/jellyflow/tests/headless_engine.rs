@@ -5,10 +5,10 @@ use jellyflow::{
     CanvasView, ConnectionDecision, ConnectionMode, ConnectionRejection, Edge, EdgeEndpoint,
     EdgeHitTestOptions, EdgePathAnchor, EdgeReconnectable, EdgeRoute, Graph, GraphChange,
     GraphPolicy, GraphStore, HandlePosition, HierarchicalSpatialIndex, InteractionConfig,
-    MeasuredPort, Node, Port, PortCapacity, PortDirection, ResizeHandle, SelectionMode, StoreError,
-    ViewPoint, ViewRect, ViewSize, ViewportConstraints, ViewportTransform,
-    edge_path_contains_point, edge_path_distance, orthogonal_edge_path, resolve_edge_path,
-    zoom_viewport,
+    MeasuredPort, Node, NodeId, Port, PortCapacity, PortDirection, PortId, ResizeHandle,
+    SelectionMode, StoreError, ViewPoint, ViewRect, ViewSize, ViewportConstraints,
+    ViewportTransform, edge_path_contains_point, edge_path_distance, orthogonal_edge_path,
+    resolve_edge_path, zoom_viewport,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1246,4 +1246,483 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
     let n3_center = view.node_rect(&store, n3).unwrap().center().unwrap();
     let screen_n3 = view.viewport.screen_point_for_canvas(n3_center).unwrap();
     assert!((screen_n3.x - 500.0).abs() < 2.0 && (screen_n3.y - 350.0).abs() < 2.0);
+}
+
+#[test]
+fn wave7_view_size_reset_dead_node_port_side_hidden_selection_and_spatial_desktop() {
+    let (mut store, n1, p1, n2, p2) = two_node_store();
+    let (edge_id, _) = store.connect(p1, p2).unwrap();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+
+    // 1. Explicit size -> measured_sizes -> ResizeNode(None) drops stale measured size!
+    let explicit_bounds =
+        CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(200.0, 100.0));
+    let _ = view.set_node_geometry(&store, n1, explicit_bounds, Some(&[]));
+    assert_eq!(view.node_size(n1), Some(CanvasSize::new(200.0, 100.0)));
+    store
+        .apply_changes(&[GraphChange::ResizeNode {
+            node: n1,
+            size: None,
+        }])
+        .unwrap();
+    view.sync_graph(&store);
+    assert_eq!(
+        view.node_size(n1),
+        None,
+        "resetting Node::size from Some to None must drop stale measured_sizes"
+    );
+    assert_eq!(
+        view.node_rect(&store, n1).unwrap().size,
+        view.default_node_size
+    );
+
+    // 2. set_node_geometry on a dead/unknown NodeId is ignored without polluting measured_sizes
+    let ghost = NodeId::new();
+    assert!(!view.set_node_geometry(&store, ghost, explicit_bounds, Some(&[])));
+    assert_eq!(view.node_size(ghost), None);
+
+    // 3. Changing Port::side invalidates stale port_geometry and refreshes anchor side
+    let measured_port = MeasuredPort {
+        id: p1,
+        rect_in_node: CanvasRect::new(CanvasPoint::new(190.0, 44.0), CanvasSize::new(12.0, 12.0)),
+        side: HandlePosition::Right,
+    };
+    view.set_node_geometry(
+        &store,
+        n1,
+        CanvasRect::new(CanvasPoint::new(0.0, 0.0), view.default_node_size),
+        Some(&[measured_port]),
+    );
+    assert_eq!(
+        view.port_anchor(&store, p1).unwrap().position,
+        HandlePosition::Right
+    );
+    store
+        .mutate(|g| {
+            g.ports.get_mut(&p1).unwrap().side = Some(HandlePosition::Bottom);
+        })
+        .unwrap();
+    view.sync_graph(&store);
+    assert_eq!(view.port_geometry(p1), None);
+    assert_eq!(
+        view.port_anchor(&store, p1).unwrap().position,
+        HandlePosition::Bottom
+    );
+
+    // 4. Hiding a selected node prunes both that node and its effectively-hidden edge from selection
+    view.selection.nodes.insert(n1);
+    view.selection.nodes.insert(n2);
+    view.selection.edges.insert(edge_id);
+    store
+        .mutate(|g| {
+            g.nodes.get_mut(&n1).unwrap().hidden = true;
+        })
+        .unwrap();
+    view.sync_graph(&store);
+    assert!(!view.selection.nodes.contains(&n1));
+    assert!(view.selection.nodes.contains(&n2));
+    assert!(
+        !view.selection.edges.contains(&edge_id),
+        "effectively hidden edge must be pruned from selection"
+    );
+
+    // 5. DuplicateNode and DuplicatePort are rejected cleanly
+    let dup_node = Node::new(
+        "dup",
+        CanvasPoint::default(),
+        MathNode {
+            factor: 1.0,
+            label: "Dup".into(),
+        },
+    )
+    .with_id(n2);
+    assert!(matches!(
+        store.add_node_with_ports(dup_node, []),
+        Err(StoreError::DuplicateNode(id)) if id == n2
+    ));
+    let mut dup_port = Port::with_data(n2, "fresh_key", PortDirection::Out, SignalKind::Float);
+    dup_port.id = p2;
+    assert!(matches!(
+        store.add_port(dup_port),
+        Err(StoreError::DuplicatePort(id)) if id == p2
+    ));
+
+    // 6. Desktop 2560x1440 at 0.5x zoom (5120x2880 canvas rect) stays spatially selective (no O(N) fallback)
+    let mut index = jellyflow::HierarchicalSpatialIndex::default();
+    let local_id = NodeId::new();
+    let far_id = NodeId::new();
+    index.upsert(
+        local_id,
+        CanvasRect::new(
+            CanvasPoint::new(500.0, 500.0),
+            CanvasSize::new(220.0, 120.0),
+        ),
+    );
+    index.upsert(
+        far_id,
+        CanvasRect::new(
+            CanvasPoint::new(25_000.0, 25_000.0),
+            CanvasSize::new(220.0, 120.0),
+        ),
+    );
+    let desktop_half_zoom =
+        CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(5120.0, 2880.0));
+    let hits = index.query_rect(desktop_half_zoom);
+    assert!(hits.contains(&local_id));
+    assert!(
+        !hits.contains(&far_id),
+        "desktop 2560x1440 @ 0.5x zoom must not collapse spatial query into O(N) full-level dump"
+    );
+}
+
+#[test]
+fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
+    let mut graph: Graph = Graph::new();
+    let outer_group = graph.add_node(
+        Node::group_frame(
+            "group",
+            CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(700.0, 400.0)),
+            (),
+        )
+        .with_z_index(-2),
+    );
+    let inner_group = graph.add_node(
+        Node::group_frame(
+            "group",
+            CanvasRect::new(CanvasPoint::new(20.0, 40.0), CanvasSize::new(620.0, 320.0)),
+            (),
+        )
+        .with_z_index(-1),
+    );
+    let n1 = graph.add_node(
+        Node::new("a", CanvasPoint::new(40.0, 80.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+    );
+    let n2 = graph.add_node(
+        Node::new("b", CanvasPoint::new(420.0, 160.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+    );
+    let p1 = graph.add_port(Port::new(n1, "out", PortDirection::Out));
+    let p2 = graph.add_port(Port::new(n2, "in", PortDirection::In));
+    let bent_center = CanvasPoint::new(300.0, 190.0);
+    let edge_id = graph.add_edge(
+        Edge::new(p1, p2).with_route(EdgeRoute::smooth_step().with_center(Some(bent_center))),
+    );
+
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let policy = store.policy();
+    let vp_size = ViewSize::new(1000.0, 700.0);
+    let mut ctrl = CanvasController::new(InteractionConfig {
+        alignment_snap_px: None,
+        nudge_step_canvas: 10.0,
+        ..InteractionConfig::default()
+    });
+
+    // 1. Live drag preview & commit of outer_group transitively carries inner_group, n1, n2 AND translates bent edge center!
+    ctrl.on_node_pointer_down(
+        &store,
+        &mut view,
+        outer_group,
+        ViewPoint::new(10.0, 10.0),
+        SelectionMode::Replace,
+        &policy,
+    );
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(60.0, 40.0),
+        vp_size,
+        &policy,
+        None,
+    );
+    let pres = ctrl.presentation(&store, &view);
+    assert!(pres.dragging_nodes.contains(&outer_group));
+    assert!(pres.dragging_nodes.contains(&inner_group));
+    assert!(pres.dragging_nodes.contains(&n1));
+    assert!(pres.dragging_nodes.contains(&n2));
+    let facts = jellyflow::GraphSource::edge(&store, edge_id).unwrap();
+    let live = view
+        .resolve_edge_if_moved(&store, &facts, &pres.dragging_nodes, pres.drag_delta)
+        .expect("live shifted route");
+    assert!(
+        (live.path.label.point.x - (bent_center.x + 50.0)).abs() < 1.0,
+        "live preview must translate bent center"
+    );
+
+    let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(60.0, 40.0), &policy, None);
+    store.apply_changes(&up.changes).unwrap();
+    view.sync_graph(&store);
+    assert_eq!(
+        store.graph().nodes[&n1].pos,
+        CanvasPoint::new(90.0, 110.0),
+        "transitive nested group drag must carry leaf nodes"
+    );
+    assert_eq!(
+        store.graph().edges[&edge_id].route.center(),
+        Some(CanvasPoint::new(350.0, 220.0)),
+        "dragging both endpoints must translate EdgeRoute::center"
+    );
+
+    // 2. Keyboard Nudge on outer_group also carries members and translates bent edge center
+    let nudge_out = ctrl.on_key(
+        &store,
+        &mut view,
+        CanvasKeyAction::Nudge {
+            dx: 1,
+            dy: 0,
+            fast: false,
+        },
+        &policy,
+    );
+    store.apply_changes(&nudge_out.changes).unwrap();
+    view.sync_graph(&store);
+    assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(100.0, 110.0));
+    assert_eq!(
+        store.graph().edges[&edge_id].route.center(),
+        Some(CanvasPoint::new(360.0, 220.0))
+    );
+
+    // 3. Subgraph copy + paste translates bent edge center by paste offset
+    assert!(store.copy_to_clipboard([n1, n2]));
+    let (_, pasted_edges) = store
+        .paste_from_clipboard(CanvasPoint::new(40.0, 25.0))
+        .unwrap();
+    assert_eq!(pasted_edges.len(), 1);
+    assert_eq!(
+        store.graph().edges[&pasted_edges[0]].route.center(),
+        Some(CanvasPoint::new(400.0, 245.0))
+    );
+
+    // 4. Same-side and perpendicular Orthogonal edges honor custom center
+    let same_side = jellyflow::resolve_edge_path(
+        EdgeRoute::orthogonal().with_center(Some(CanvasPoint::new(310.0, 120.0))),
+        jellyflow::EdgePosition {
+            source: jellyflow::EdgeEndpointPosition {
+                point: CanvasPoint::new(100.0, 60.0),
+                position: HandlePosition::Right,
+            },
+            target: jellyflow::EdgeEndpointPosition {
+                point: CanvasPoint::new(100.0, 180.0),
+                position: HandlePosition::Right,
+            },
+        },
+    )
+    .expect("same-side bent orthogonal path");
+    assert!((same_side.label.point.x - 310.0).abs() < 0.5);
+
+    let perp = jellyflow::resolve_edge_path(
+        EdgeRoute::orthogonal().with_center(Some(CanvasPoint::new(260.0, 140.0))),
+        jellyflow::EdgePosition {
+            source: jellyflow::EdgeEndpointPosition {
+                point: CanvasPoint::new(100.0, 60.0),
+                position: HandlePosition::Right,
+            },
+            target: jellyflow::EdgeEndpointPosition {
+                point: CanvasPoint::new(400.0, 220.0),
+                position: HandlePosition::Top,
+            },
+        },
+    )
+    .expect("perpendicular bent orthogonal path");
+    assert!((perp.label.point.x - 260.0).abs() < 0.5);
+
+    // 5. High-zoom long cubic bezier flattens cleanly without hitting SegmentLimitExceeded
+    let long_bezier = jellyflow::resolve_edge_path(
+        EdgeRoute::bezier(),
+        jellyflow::EdgePosition {
+            source: jellyflow::EdgeEndpointPosition {
+                point: CanvasPoint::new(0.0, 0.0),
+                position: HandlePosition::Right,
+            },
+            target: jellyflow::EdgeEndpointPosition {
+                point: CanvasPoint::new(6000.0, 4500.0),
+                position: HandlePosition::Left,
+            },
+        },
+    )
+    .expect("long bezier");
+    let opts = jellyflow::EdgeFlattenOptions::default()
+        .for_zoom(4.0)
+        .expect("zoom flatten opts");
+    let flattened = jellyflow::flatten_edge_path(&long_bezier, opts)
+        .expect("budget-splitting flattener must not fail at 4x zoom");
+    assert!(!flattened.segments.is_empty());
+}
+
+#[test]
+fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(140.0, 60.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(240.0, 0.0), ()).with_size(CanvasSize::new(140.0, 60.0)),
+    );
+    let c = graph.add_node(
+        Node::new("c", CanvasPoint::new(480.0, 0.0), ()).with_size(CanvasSize::new(140.0, 60.0)),
+    );
+    let pa = graph.add_port(Port::new(a, "p", PortDirection::Out));
+    let pb_in = graph.add_port(Port::new(b, "in", PortDirection::In));
+    let pb_out = graph.add_port(Port::new(b, "out", PortDirection::Out));
+    let pc = graph.add_port(Port::new(c, "p", PortDirection::In));
+    let e_ab = graph.add_edge(Edge::new(pa, pb_in));
+    let e_bc = graph.add_edge(Edge::new(pb_out, pc));
+
+    let policy = GraphPolicy::default()
+        .with_connection_mode(ConnectionMode::Loose)
+        .with_cycles(false);
+    let store = GraphStore::new(graph).with_policy(policy);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let vp_size = ViewSize::new(1000.0, 700.0);
+
+    // 1. Loose + !allow_cycles + EdgeEndpoint::Source reconnect checks direction (new_source -> anchor_target)
+    let mut ctrl = CanvasController::default();
+    ctrl.begin_edge_reconnect(
+        &store,
+        &view,
+        e_ab,
+        EdgeEndpoint::Source,
+        ViewPoint::new(140.0, 30.0),
+        &policy,
+    );
+    let validator = |from: PortId, to: PortId| {
+        if to == pb_in && from == pc {
+            return Err("should fail cycle first".into());
+        }
+        Ok(())
+    };
+    assert_eq!(
+        ctrl.port_compatibility(&store, pc, &policy, Some(&validator)),
+        Some(false),
+        "reconnecting Source of A->B onto C creates C->B->C cycle and must be rejected"
+    );
+    ctrl.cancel();
+
+    ctrl.begin_edge_reconnect(
+        &store,
+        &view,
+        e_bc,
+        EdgeEndpoint::Source,
+        ViewPoint::new(380.0, 30.0),
+        &policy,
+    );
+    let recorder = std::cell::Cell::new(None);
+    let record_validator = |from: PortId, to: PortId| {
+        recorder.set(Some((from, to)));
+        Ok(())
+    };
+    assert_eq!(
+        ctrl.port_compatibility(&store, pa, &policy, Some(&record_validator)),
+        Some(true),
+        "reconnecting Source of B->C onto A yields acyclic A->C"
+    );
+    let seen_pair = recorder.get();
+    assert_eq!(
+        seen_pair,
+        Some((pa, pc)),
+        "validator must receive (new_source, anchor_target) in Loose Source reconnect"
+    );
+    ctrl.cancel();
+
+    // 2. connect_on_click: false (Blueprint mode) zero-drag click cancels cleanly without disconnecting or firing WireDrop
+    let mut bp_ctrl = CanvasController::new(InteractionConfig {
+        connect_on_click: false,
+        ..InteractionConfig::default()
+    });
+    bp_ctrl.on_port_pointer_down(
+        &store,
+        &mut view,
+        pb_in,
+        ViewPoint::new(240.0, 30.0),
+        &policy,
+        None,
+    );
+    let click_up = bp_ctrl.on_pointer_up(
+        &store,
+        &mut view,
+        ViewPoint::new(240.0, 30.0),
+        &policy,
+        None,
+    );
+    assert!(
+        click_up.changes.is_empty(),
+        "zero-drag click must not disconnect edge"
+    );
+    assert!(
+        click_up.dropped_wire.is_none(),
+        "zero-drag click must not emit WireDrop"
+    );
+    assert!(bp_ctrl.is_idle());
+
+    // 3. Auto-panning via on_tick near right viewport edge shifts pan left
+    ctrl.on_node_pointer_down(
+        &store,
+        &mut view,
+        a,
+        ViewPoint::new(40.0, 20.0),
+        SelectionMode::Replace,
+        &policy,
+    );
+    let move_out = ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(995.0, 350.0),
+        vp_size,
+        &policy,
+        None,
+    );
+    assert!(move_out.needs_tick);
+    let pan_before = view.viewport.pan.x;
+    let tick_out = ctrl.on_tick(&store, &mut view, 0.05, vp_size, &policy, None);
+    assert!(tick_out.needs_redraw);
+    assert!(view.viewport.pan.x < pan_before);
+    // Invalid dt_secs is a clean no-op
+    let bad_tick = ctrl.on_tick(&store, &mut view, f32::NAN, vp_size, &policy, None);
+    assert!(!bad_tick.needs_redraw);
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn wave7_json_roundtrip_and_invalid_route_validation() {
+    let mut graph: Graph = Graph::new();
+    let g_id = graph.add_node(Node::group_frame(
+        "group",
+        CanvasRect::new(CanvasPoint::new(10.0, 20.0), CanvasSize::new(400.0, 220.0)),
+        (),
+    ));
+    let n1 = graph.add_node(Node::new("a", CanvasPoint::new(30.0, 60.0), ()));
+    let n2 = graph.add_node(Node::new("b", CanvasPoint::new(260.0, 60.0), ()));
+    let p1 = graph.add_port(Port::new(n1, "out", PortDirection::Out));
+    let p2 = graph.add_port(Port::new(n2, "in", PortDirection::In));
+    let eid = graph.add_edge(
+        Edge::new(p1, p2)
+            .with_route(EdgeRoute::smooth_step().with_center(Some(CanvasPoint::new(150.0, 90.0)))),
+    );
+
+    let store = GraphStore::new(graph);
+    let json = store.to_json_pretty().expect("serialize json");
+    let loaded: GraphStore = GraphStore::from_json(&json).expect("deserialize json");
+    assert_eq!(loaded.graph().nodes.len(), 3);
+    assert!(loaded.graph().nodes[&g_id].group);
+    assert_eq!(loaded.graph().nodes[&g_id].z_index, -1);
+    assert_eq!(
+        loaded.graph().edges[&eid].route.center(),
+        Some(CanvasPoint::new(150.0, 90.0))
+    );
+
+    // Negative CanvasRect dimensions fail is_finite()
+    assert!(!CanvasRect::new(CanvasPoint::default(), CanvasSize::new(-10.0, 20.0)).is_finite());
+
+    // Non-finite EdgeRoute::center fails Graph::validate
+    let mut bad_graph = loaded.graph().clone();
+    bad_graph.edges.get_mut(&eid).unwrap().route =
+        EdgeRoute::smooth_step().with_center(Some(CanvasPoint::new(f32::NAN, 0.0)));
+    let errs = bad_graph.validate().unwrap_err();
+    assert!(
+        errs.iter().any(
+            |e| matches!(e, jellyflow::GraphValidationError::InvalidEdgeRoute(id) if *id == eid)
+        )
+    );
 }

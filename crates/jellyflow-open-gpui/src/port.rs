@@ -3,8 +3,9 @@ use std::rc::Rc;
 use jellyflow::{HandlePosition, NodeId, PortDirection, PortId};
 use open_gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Point, Styled, Window, div, point, px, size,
+    InspectorElementId, IntoElement, LayoutId, LineJoin, MouseButton, MouseDownEvent,
+    ParentElement, PathBuilder, PathStyle, Pixels, Point, StrokeOptions, Styled, Window, canvas,
+    div, point, px, size,
 };
 
 use crate::layout_cache::SceneGeometryBridge;
@@ -32,7 +33,7 @@ pub struct PortVisualState {
 
 pub(crate) type PortMouseDownHandler = Rc<dyn Fn(PortId, Point<Pixels>, &mut Window, &mut App)>;
 
-/// Single-element declarative port handle that measures itself into [`SceneGeometryBridge`],
+/// Single-element declarative port handle that measures itself into the frame geometry bridge,
 /// provides a zoom-invariant forgiving screen-space hit target, and initiates or completes wire
 /// connections on press.
 pub struct PortHandle {
@@ -73,7 +74,8 @@ impl Element for PortHandle {
     type PrepaintState = Hitbox;
 
     fn id(&self) -> Option<ElementId> {
-        Some(ElementId::from(self.port.as_u128() as u64))
+        let raw = self.port.as_u128();
+        Some(ElementId::from((raw as u64) ^ ((raw >> 64) as u64)))
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -105,10 +107,10 @@ impl Element for PortHandle {
         self.bridge
             .record_port(self.node, self.port, bounds, self.side);
 
-        // Expand interactive hit area inversely by viewport zoom so the hit target stays roughly
-        // `hit_diameter` screen pixels across zoom levels without ballooning onto adjacent inputs.
+        // Expand interactive hit area inversely by viewport zoom so the hit target stays forgiving
+        // across zoom levels without ballooning onto adjacent node inputs.
         let zoom = self.bridge.zoom().max(0.05);
-        let target_layout = (self.hit_diameter / zoom).clamp(12.0, 56.0);
+        let target_layout = (self.hit_diameter / zoom).clamp(12.0, 28.0);
         let w = bounds.size.width.max(px(target_layout));
         let h = bounds.size.height.max(px(target_layout));
         let hit_bounds = Bounds::new(
@@ -150,7 +152,7 @@ impl Element for PortHandle {
     }
 }
 
-/// Renders the default visual dot/square marker for a port handle.
+/// Renders the default visual dot/square/diamond marker for a port handle.
 #[must_use]
 pub fn port_marker(
     theme: &GraphTheme,
@@ -159,12 +161,14 @@ pub fn port_marker(
     state: PortVisualState,
 ) -> AnyElement {
     let base_color = color_override.unwrap_or(theme.port_border);
+    let connected_color = color_override.unwrap_or(theme.port_connected);
     let dimmed = state.candidate_valid.is_none() && state.compatible == Some(false);
     let border = match state.candidate_valid {
         Some(true) => theme.edge_preview_valid,
         Some(false) => theme.edge_preview_invalid,
         None if state.hovered => theme.port_hover,
         None if dimmed => base_color.opacity(0.32),
+        None if state.connected => connected_color,
         None => base_color,
     };
     let fill = if state.candidate_valid == Some(true) {
@@ -172,7 +176,7 @@ pub fn port_marker(
     } else if state.candidate_valid == Some(false) {
         theme.edge_preview_invalid.opacity(0.28)
     } else if state.connected {
-        border
+        connected_color
     } else if state.compatible == Some(true) {
         base_color.opacity(0.28)
     } else if dimmed {
@@ -181,10 +185,49 @@ pub fn port_marker(
         theme.port_bg
     };
     let diameter = theme.port_diameter;
+
+    if shape == PortShape::Diamond {
+        return canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, _| {
+                let cx = bounds.origin.x + bounds.size.width * 0.5;
+                let cy = bounds.origin.y + bounds.size.height * 0.5;
+                let rx = (bounds.size.width * 0.5 - px(1.0)).max(px(2.0));
+                let ry = (bounds.size.height * 0.5 - px(1.0)).max(px(2.0));
+                let top = point(cx, cy - ry);
+                let right = point(cx + rx, cy);
+                let bottom = point(cx, cy + ry);
+                let left = point(cx - rx, cy);
+
+                let mut fill_builder = PathBuilder::fill();
+                fill_builder.add_polygon(&[top, right, bottom, left], true);
+                if let Ok(path) = fill_builder.build() {
+                    window.paint_path(path, fill);
+                }
+
+                let mut stroke_builder =
+                    PathBuilder::stroke(px(1.75)).with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: 1.75,
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    }));
+                stroke_builder.move_to(top);
+                stroke_builder.line_to(right);
+                stroke_builder.line_to(bottom);
+                stroke_builder.line_to(left);
+                stroke_builder.line_to(top);
+                if let Ok(path) = stroke_builder.build() {
+                    window.paint_path(path, border);
+                }
+            },
+        )
+        .size(px(diameter))
+        .into_any_element();
+    }
+
     let radius = match shape {
         PortShape::Circle => diameter * 0.5,
-        PortShape::Square => 2.5,
-        PortShape::Diamond => 2.0,
+        PortShape::Square | PortShape::Diamond => 2.5,
     };
 
     div()

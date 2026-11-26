@@ -1,16 +1,16 @@
 mod snap;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewSize};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{EdgeEndpoint, EdgeRoute, PortCapacity, PortDirection, normalized_origin};
 use crate::policy::{
     ConnectionDecision, ConnectionMode, ConnectionRejection, ConnectionValidator, GraphPolicy,
-    evaluate_connection,
+    creates_cycle, evaluate_connection_with_cycle_check,
 };
 use crate::routing::{EdgeEndpointPosition, EdgePath, EdgePosition, bezier_edge_path};
-use crate::store::{GraphChange, GraphSource};
+use crate::store::{EdgeFacts, GraphChange, GraphSource};
 use crate::view::{CanvasView, Selection, SelectionMode};
 use crate::viewport::{ViewportConstraints, pan_viewport, zoom_viewport};
 
@@ -185,6 +185,13 @@ enum ConnectPhase {
 }
 
 #[derive(Debug, Clone)]
+struct CycleReachCache {
+    revision: Option<u64>,
+    ancestors: BTreeSet<NodeId>,
+    descendants: BTreeSet<NodeId>,
+}
+
+#[derive(Debug, Clone)]
 enum InteractionMode {
     Idle,
     PendingNodeDrag {
@@ -248,6 +255,7 @@ enum InteractionMode {
         current_canvas: CanvasPoint,
         reconnecting: Option<(EdgeId, EdgeEndpoint)>,
         snapped_target: Option<(PortId, ConnectionDecision)>,
+        cycle_cache: Option<CycleReachCache>,
     },
 }
 
@@ -319,13 +327,31 @@ impl CanvasController {
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
     ) -> Option<bool> {
-        let (from_port, ignoring) = self.active_connection()?;
-        if from_port == port_id {
+        let InteractionMode::Connecting {
+            from_port,
+            from_node,
+            reconnecting,
+            cycle_cache,
+            ..
+        } = &self.mode
+        else {
+            return None;
+        };
+        if *from_port == port_id {
             return None;
         }
         Some(
-            evaluate_connection(source, policy, from_port, port_id, ignoring, validator)
-                .is_allowed(),
+            evaluate_connection_for_gesture(
+                source,
+                policy,
+                *from_port,
+                *from_node,
+                port_id,
+                *reconnecting,
+                cycle_cache.as_ref(),
+                validator,
+            )
+            .is_allowed(),
         )
     }
 
@@ -425,7 +451,7 @@ impl CanvasController {
         let Some(edge) = source.edge(edge_id) else {
             return InteractionOutput::default();
         };
-        if edge.hidden || !edge.route.supports_bend_handle() {
+        if !edge_effectively_visible(source, &edge) || !edge.route.supports_bend_handle() {
             return InteractionOutput::default();
         }
         let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
@@ -671,7 +697,7 @@ impl CanvasController {
         let Some(edge) = source.edge(edge_id) else {
             return InteractionOutput::default();
         };
-        if !policy.edge_reconnectable(&edge, endpoint) {
+        if !edge_effectively_visible(source, &edge) || !policy.edge_reconnectable(&edge, endpoint) {
             return InteractionOutput::default();
         }
         let anchor_id = match endpoint {
@@ -687,6 +713,7 @@ impl CanvasController {
         self.hovered_port = None;
         self.hovered_edge = None;
         let reverse_preview = endpoint == EdgeEndpoint::Source;
+        let cycle_cache = build_cycle_reach_cache(source, anchor_port.node, policy, Some(edge_id));
         self.mode = InteractionMode::Connecting {
             from_port: anchor_port.id,
             from_node: anchor_port.node,
@@ -700,6 +727,7 @@ impl CanvasController {
             current_canvas: start_canvas,
             reconnecting: Some((edge_id, endpoint)),
             snapped_target: None,
+            cycle_cache,
         };
         InteractionOutput {
             needs_redraw: true,
@@ -731,8 +759,10 @@ impl CanvasController {
             phase: ConnectPhase::ClickArmed,
             reconnecting,
             ..
-        } = self.mode
+        } = &self.mode
         {
+            let from_port = *from_port;
+            let reconnecting = *reconnecting;
             self.mode = InteractionMode::Idle;
             if from_port == port_id {
                 return InteractionOutput {
@@ -759,6 +789,7 @@ impl CanvasController {
                     None
                 };
                 if let Some((ep, other_id)) = endpoint
+                    && edge_effectively_visible(source, &edge)
                     && policy.edge_reconnectable(&edge, ep)
                     && let Some(other) = source.port(other_id)
                 {
@@ -779,6 +810,12 @@ impl CanvasController {
 
         self.hovered_port = None;
         self.hovered_edge = None;
+        let cycle_cache = build_cycle_reach_cache(
+            source,
+            anchor_port.node,
+            policy,
+            reconnecting.map(|(eid, _)| eid),
+        );
         self.mode = InteractionMode::Connecting {
             from_port: anchor_port.id,
             from_node: anchor_port.node,
@@ -792,6 +829,7 @@ impl CanvasController {
             current_canvas: start_canvas,
             reconnecting,
             snapped_target: None,
+            cycle_cache,
         };
 
         InteractionOutput {
@@ -819,14 +857,21 @@ impl CanvasController {
         }
 
         if action == CanvasPressAction::Pan {
-            self.hovered_port = None;
-            self.hovered_edge = None;
+            if !pos.is_finite() {
+                return InteractionOutput::default();
+            }
+            let had_hover =
+                self.hovered_port.take().is_some() || self.hovered_edge.take().is_some();
             self.mode = InteractionMode::Panning { last_view: pos };
-            return InteractionOutput::default();
+            return InteractionOutput {
+                needs_redraw: had_hover,
+                ..InteractionOutput::default()
+            };
         }
 
         if let Some(edge_id) = view.pick_edge(source, pos, self.config.edge_pick_radius_px)
             && let Some(edge) = source.edge(edge_id)
+            && edge_effectively_visible(source, &edge)
             && policy.edge_selectable(&edge)
         {
             view.selection.select_edge(edge_id, selection_mode);
@@ -841,15 +886,17 @@ impl CanvasController {
             return InteractionOutput::default();
         };
         let baseline = view.selection.clone();
-        self.hovered_port = None;
-        self.hovered_edge = None;
+        let had_hover = self.hovered_port.take().is_some() || self.hovered_edge.take().is_some();
         self.mode = InteractionMode::PendingMarquee {
             start_view: pos,
             start_canvas,
             selection_mode,
             baseline,
         };
-        InteractionOutput::default()
+        InteractionOutput {
+            needs_redraw: had_hover,
+            ..InteractionOutput::default()
+        }
     }
 
     /// Handles pointer movement across idle hover, node drag/resize, pan, marquee, and wire drag.
@@ -878,11 +925,12 @@ impl CanvasController {
                     self.config.connection_acquire_radius_px * 0.7,
                     |_| true,
                 );
-                let next_edge = if next_port.is_none() && view.pick_node(source, pos).is_none() {
-                    view.pick_edge(source, pos, self.config.edge_pick_radius_px)
-                } else {
-                    None
-                };
+                let next_edge =
+                    if next_port.is_none() && view.pick_foreground_node(source, pos).is_none() {
+                        view.pick_edge(source, pos, self.config.edge_pick_radius_px)
+                    } else {
+                        None
+                    };
                 let changed = self.hovered_port != next_port || self.hovered_edge != next_edge;
                 self.hovered_port = next_port;
                 self.hovered_edge = next_edge;
@@ -918,21 +966,7 @@ impl CanvasController {
                 }
                 moving_ids.retain(|&id| source.node(id).is_some_and(|n| policy.node_draggable(&n)));
                 if carry_members {
-                    let mut seen: BTreeSet<NodeId> = moving_ids.iter().copied().collect();
-                    let seeds = moving_ids.clone();
-                    for seed in seeds {
-                        if source.node(seed).is_some_and(|n| n.group) {
-                            for child in view.nodes_contained_in(source, seed) {
-                                if seen.insert(child)
-                                    && source
-                                        .node(child)
-                                        .is_some_and(|n| policy.node_draggable(&n))
-                                {
-                                    moving_ids.push(child);
-                                }
-                            }
-                        }
-                    }
+                    expand_group_carry(source, view, policy, &mut moving_ids);
                 }
                 let origins: Vec<(NodeId, CanvasPoint)> = moving_ids
                     .into_iter()
@@ -1138,11 +1172,13 @@ impl CanvasController {
 
             InteractionMode::Connecting {
                 from_port,
+                from_node,
                 phase,
                 current_view,
                 current_canvas,
                 reconnecting,
                 snapped_target,
+                cycle_cache,
                 ..
             } => {
                 *current_view = pos;
@@ -1157,7 +1193,8 @@ impl CanvasController {
                     *dragged = true;
                 }
                 let from_id = *from_port;
-                let ignoring_edge = reconnecting.map(|(eid, _)| eid);
+                let anchor_node = *from_node;
+                let reconn = *reconnecting;
                 let prev_valid_target = snapped_target
                     .as_ref()
                     .and_then(|(pid, decision)| decision.is_allowed().then_some(*pid));
@@ -1166,8 +1203,10 @@ impl CanvasController {
                     view,
                     pos,
                     from_id,
+                    anchor_node,
                     prev_valid_target,
-                    ignoring_edge,
+                    reconn,
+                    cycle_cache.as_ref(),
                     policy,
                     validator,
                     self.config,
@@ -1245,12 +1284,22 @@ impl CanvasController {
                         ..InteractionOutput::default()
                     };
                 }
-                let moves = origins
+                let moves: Vec<(NodeId, CanvasPoint)> = origins
                     .into_iter()
+                    .filter(|&(id, _)| source.node(id).is_some())
                     .map(|(id, orig)| (id, orig.offset(delta)))
                     .collect();
+                if moves.is_empty() {
+                    return InteractionOutput {
+                        needs_redraw: true,
+                        ..InteractionOutput::default()
+                    };
+                }
+                let moved_set: BTreeSet<NodeId> = moves.iter().map(|(id, _)| *id).collect();
+                let mut changes = vec![GraphChange::MoveNodes(moves)];
+                changes.extend(shifted_bent_edge_changes(source, &moved_set, delta));
                 InteractionOutput {
-                    changes: vec![GraphChange::MoveNodes(moves)],
+                    changes,
                     needs_redraw: true,
                     ..InteractionOutput::default()
                 }
@@ -1265,14 +1314,16 @@ impl CanvasController {
                 ..
             } => {
                 let mut changes = Vec::new();
-                if current_pos != initial_pos {
-                    changes.push(GraphChange::MoveNodes(vec![(node, current_pos)]));
-                }
-                if current_rect.size != initial_rect.size {
-                    changes.push(GraphChange::ResizeNode {
-                        node,
-                        size: Some(current_rect.size),
-                    });
+                if source.node(node).is_some() {
+                    if current_pos != initial_pos {
+                        changes.push(GraphChange::MoveNodes(vec![(node, current_pos)]));
+                    }
+                    if current_rect.size != initial_rect.size {
+                        changes.push(GraphChange::ResizeNode {
+                            node,
+                            size: Some(current_rect.size),
+                        });
+                    }
                 }
                 InteractionOutput {
                     changes,
@@ -1288,7 +1339,10 @@ impl CanvasController {
                 ..
             } => {
                 let mut changes = Vec::new();
-                if current_route != initial_route {
+                if current_route != initial_route
+                    && current_route.is_valid()
+                    && source.edge(edge).is_some()
+                {
                     changes.push(GraphChange::SetEdgeRoute {
                         edge,
                         route: current_route,
@@ -1301,7 +1355,23 @@ impl CanvasController {
                 }
             }
 
-            InteractionMode::PendingMarquee { selection_mode, .. } => {
+            InteractionMode::PendingMarquee {
+                start_view,
+                selection_mode,
+                ..
+            } => {
+                if let Some(backdrop_id) = view.pick_backdrop_node(source, start_view)
+                    && source
+                        .node(backdrop_id)
+                        .is_some_and(|n| policy.node_selectable(&n))
+                {
+                    view.selection.select_node(backdrop_id, selection_mode);
+                    view.bring_to_front(backdrop_id);
+                    return InteractionOutput {
+                        needs_redraw: true,
+                        ..InteractionOutput::default()
+                    };
+                }
                 if selection_mode == SelectionMode::Replace && !view.selection.is_empty() {
                     view.selection.clear();
                     return InteractionOutput {
@@ -1325,22 +1395,24 @@ impl CanvasController {
                 phase,
                 reconnecting,
                 snapped_target,
+                cycle_cache,
                 ..
             } => {
-                if matches!(phase, ConnectPhase::Pressed { dragged: false, .. })
-                    && self.config.connect_on_click
-                {
-                    self.mode = InteractionMode::Connecting {
-                        from_port,
-                        from_node,
-                        from_direction,
-                        reverse_preview,
-                        phase: ConnectPhase::ClickArmed,
-                        current_view: pos,
-                        current_canvas: pos.to_canvas_point(view.viewport).unwrap_or_default(),
-                        reconnecting,
-                        snapped_target,
-                    };
+                if matches!(phase, ConnectPhase::Pressed { dragged: false, .. }) {
+                    if self.config.connect_on_click {
+                        self.mode = InteractionMode::Connecting {
+                            from_port,
+                            from_node,
+                            from_direction,
+                            reverse_preview,
+                            phase: ConnectPhase::ClickArmed,
+                            current_view: pos,
+                            current_canvas: pos.to_canvas_point(view.viewport).unwrap_or_default(),
+                            reconnecting,
+                            snapped_target,
+                            cycle_cache,
+                        };
+                    }
                     return InteractionOutput {
                         needs_redraw: true,
                         ..InteractionOutput::default()
@@ -1359,10 +1431,14 @@ impl CanvasController {
                 }
 
                 let mut changes = Vec::new();
-                if let Some((edge_id, _)) = reconnecting {
+                if let Some((edge_id, _)) = reconnecting
+                    && source
+                        .edge(edge_id)
+                        .is_some_and(|e| policy.edge_deletable(&e))
+                {
                     changes.push(GraphChange::Disconnect(edge_id));
                 }
-                let dropped_wire = if reconnecting.is_none() {
+                let dropped_wire = if reconnecting.is_none() && source.port(from_port).is_some() {
                     pos.to_canvas_point(view.viewport)
                         .map(|canvas_pos| WireDrop {
                             from_port,
@@ -1446,8 +1522,13 @@ impl CanvasController {
                 InteractionOutput::default()
             }
             CanvasKeyAction::DeleteSelection => {
+                let canceled = !self.is_idle();
+                self.mode = InteractionMode::Idle;
                 if view.selection.is_empty() {
-                    return InteractionOutput::default();
+                    return InteractionOutput {
+                        needs_redraw: canceled,
+                        ..InteractionOutput::default()
+                    };
                 }
                 let nodes: Vec<NodeId> = view
                     .selection
@@ -1461,10 +1542,17 @@ impl CanvasController {
                     .edges
                     .iter()
                     .copied()
-                    .filter(|&id| source.edge(id).is_some_and(|e| policy.edge_deletable(&e)))
+                    .filter(|&id| {
+                        source.edge(id).is_some_and(|e| {
+                            edge_effectively_visible(source, &e) && policy.edge_deletable(&e)
+                        })
+                    })
                     .collect();
                 if nodes.is_empty() && edges.is_empty() {
-                    return InteractionOutput::default();
+                    return InteractionOutput {
+                        needs_redraw: canceled,
+                        ..InteractionOutput::default()
+                    };
                 }
                 InteractionOutput {
                     changes: vec![GraphChange::Delete { nodes, edges }],
@@ -1480,7 +1568,10 @@ impl CanvasController {
                     }
                 });
                 source.for_each_edge(&mut |edge| {
-                    if policy.edge_selectable(&edge) && view.selection.edges.insert(edge.id) {
+                    if edge_effectively_visible(source, &edge)
+                        && policy.edge_selectable(&edge)
+                        && view.selection.edges.insert(edge.id)
+                    {
                         changed = true;
                     }
                 });
@@ -1490,7 +1581,7 @@ impl CanvasController {
                 }
             }
             CanvasKeyAction::Nudge { dx, dy, fast } => {
-                if view.selection.nodes.is_empty() || (dx == 0 && dy == 0) {
+                if !self.is_idle() || view.selection.nodes.is_empty() || (dx == 0 && dy == 0) {
                     return InteractionOutput::default();
                 }
                 let base_step = if self.config.nudge_step_canvas.is_finite()
@@ -1502,23 +1593,28 @@ impl CanvasController {
                 };
                 let step = base_step * if fast { 5.0 } else { 1.0 };
                 let delta = CanvasPoint::new(f32::from(dx) * step, f32::from(dy) * step);
-                let moves: Vec<(NodeId, CanvasPoint)> = view
+                let mut moving_ids: Vec<NodeId> = view
                     .selection
                     .nodes
                     .iter()
                     .copied()
-                    .filter_map(|id| {
-                        let node = source.node(id)?;
-                        policy
-                            .node_draggable(&node)
-                            .then_some((id, node.pos.offset(delta)))
-                    })
+                    .filter(|&id| source.node(id).is_some_and(|n| policy.node_draggable(&n)))
+                    .collect();
+                if self.config.group_carry_members {
+                    expand_group_carry(source, view, policy, &mut moving_ids);
+                }
+                let moves: Vec<(NodeId, CanvasPoint)> = moving_ids
+                    .into_iter()
+                    .filter_map(|id| source.node(id).map(|node| (id, node.pos.offset(delta))))
                     .collect();
                 if moves.is_empty() {
                     return InteractionOutput::default();
                 }
+                let moved_set: BTreeSet<NodeId> = moves.iter().map(|(id, _)| *id).collect();
+                let mut changes = vec![GraphChange::MoveNodes(moves)];
+                changes.extend(shifted_bent_edge_changes(source, &moved_set, delta));
                 InteractionOutput {
-                    changes: vec![GraphChange::MoveNodes(moves)],
+                    changes,
                     needs_redraw: true,
                     ..InteractionOutput::default()
                 }
@@ -1684,6 +1780,197 @@ impl CanvasController {
     }
 }
 
+const fn ordered_connection_pair(
+    anchor_port: PortId,
+    target_port: PortId,
+    reconnecting: Option<(EdgeId, EdgeEndpoint)>,
+) -> (PortId, PortId) {
+    match reconnecting {
+        Some((_, EdgeEndpoint::Source)) => (target_port, anchor_port),
+        _ => (anchor_port, target_port),
+    }
+}
+
+fn edge_effectively_visible<S: GraphSource + ?Sized>(source: &S, edge: &EdgeFacts<'_>) -> bool {
+    !edge.hidden
+        && source
+            .port(edge.from)
+            .and_then(|p| source.node(p.node))
+            .is_some_and(|n| !n.hidden)
+        && source
+            .port(edge.to)
+            .and_then(|p| source.node(p.node))
+            .is_some_and(|n| !n.hidden)
+}
+
+fn expand_group_carry<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    policy: &GraphPolicy,
+    moving_ids: &mut Vec<NodeId>,
+) {
+    let mut seen: BTreeSet<NodeId> = moving_ids.iter().copied().collect();
+    let mut queue: VecDeque<NodeId> = moving_ids.iter().copied().collect();
+    while let Some(seed) = queue.pop_front() {
+        if source.node(seed).is_some_and(|n| n.group) {
+            for child in view.nodes_contained_in(source, seed) {
+                if seen.insert(child)
+                    && source
+                        .node(child)
+                        .is_some_and(|n| policy.node_draggable(&n))
+                {
+                    moving_ids.push(child);
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+}
+
+fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
+    source: &S,
+    moved_nodes: &BTreeSet<NodeId>,
+    delta: CanvasPoint,
+) -> Vec<GraphChange> {
+    if moved_nodes.is_empty() || (delta.x == 0.0 && delta.y == 0.0) {
+        return Vec::new();
+    }
+    let mut candidate_edges = BTreeSet::new();
+    for &nid in moved_nodes {
+        source.for_each_node_edge(nid, &mut |eid| {
+            candidate_edges.insert(eid);
+        });
+    }
+    let mut changes = Vec::new();
+    for eid in candidate_edges {
+        let Some(edge) = source.edge(eid) else {
+            continue;
+        };
+        let Some(center) = edge.route.center() else {
+            continue;
+        };
+        let (Some(src_port), Some(dst_port)) = (source.port(edge.from), source.port(edge.to))
+        else {
+            continue;
+        };
+        if moved_nodes.contains(&src_port.node) && moved_nodes.contains(&dst_port.node) {
+            let shifted = center.offset(delta);
+            if shifted.is_finite() {
+                changes.push(GraphChange::SetEdgeRoute {
+                    edge: eid,
+                    route: edge.route.with_center(Some(shifted)),
+                });
+            }
+        }
+    }
+    changes
+}
+
+fn build_cycle_reach_cache<S: GraphSource + ?Sized>(
+    source: &S,
+    from_node: NodeId,
+    policy: &GraphPolicy,
+    ignoring_edge: Option<EdgeId>,
+) -> Option<CycleReachCache> {
+    if policy.allow_cycles {
+        return None;
+    }
+    let revision = source.revision()?;
+    let mut descendants = BTreeSet::from([from_node]);
+    let mut stack = vec![from_node];
+    while let Some(cur) = stack.pop() {
+        let mut next = Vec::new();
+        source.for_each_node_edge(cur, &mut |eid| {
+            if Some(eid) == ignoring_edge {
+                return;
+            }
+            let Some(edge) = source.edge(eid) else {
+                return;
+            };
+            let (Some(src), Some(dst)) = (source.port(edge.from), source.port(edge.to)) else {
+                return;
+            };
+            if src.node == cur {
+                next.push(dst.node);
+            }
+        });
+        for node in next {
+            if descendants.insert(node) {
+                stack.push(node);
+            }
+        }
+    }
+
+    let mut ancestors = BTreeSet::from([from_node]);
+    stack.push(from_node);
+    while let Some(cur) = stack.pop() {
+        let mut prev = Vec::new();
+        source.for_each_node_edge(cur, &mut |eid| {
+            if Some(eid) == ignoring_edge {
+                return;
+            }
+            let Some(edge) = source.edge(eid) else {
+                return;
+            };
+            let (Some(src), Some(dst)) = (source.port(edge.from), source.port(edge.to)) else {
+                return;
+            };
+            if dst.node == cur {
+                prev.push(src.node);
+            }
+        });
+        for node in prev {
+            if ancestors.insert(node) {
+                stack.push(node);
+            }
+        }
+    }
+
+    Some(CycleReachCache {
+        revision: Some(revision),
+        ancestors,
+        descendants,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
+    source: &S,
+    policy: &GraphPolicy,
+    anchor_port: PortId,
+    anchor_node: NodeId,
+    target_port: PortId,
+    reconnecting: Option<(EdgeId, EdgeEndpoint)>,
+    cycle_cache: Option<&CycleReachCache>,
+    validator: Option<ConnectionValidator<'_>>,
+) -> ConnectionDecision {
+    let ignoring = reconnecting.map(|(eid, _)| eid);
+    let (a, b) = ordered_connection_pair(anchor_port, target_port, reconnecting);
+    evaluate_connection_with_cycle_check(
+        source,
+        policy,
+        a,
+        b,
+        ignoring,
+        validator,
+        |from_node, to_node, replaced| {
+            if replaced.is_empty()
+                && let Some(cache) = cycle_cache
+                && cache.revision.is_some()
+                && cache.revision == source.revision()
+            {
+                if from_node == anchor_node {
+                    return cache.ancestors.contains(&to_node);
+                }
+                if to_node == anchor_node {
+                    return cache.descendants.contains(&from_node);
+                }
+            }
+            creates_cycle(source, from_node, to_node, ignoring, replaced)
+        },
+    )
+}
+
 fn finish_connection<S: GraphSource + ?Sized>(
     source: &S,
     policy: &GraphPolicy,
@@ -1692,8 +1979,19 @@ fn finish_connection<S: GraphSource + ?Sized>(
     target_port: PortId,
     reconnecting: Option<(EdgeId, EdgeEndpoint)>,
 ) -> InteractionOutput {
-    let ignoring = reconnecting.map(|(eid, _)| eid);
-    match evaluate_connection(source, policy, from_port, target_port, ignoring, validator) {
+    let anchor_node = source
+        .port(from_port)
+        .map_or(NodeId::from_u128(0), |p| p.node);
+    match evaluate_connection_for_gesture(
+        source,
+        policy,
+        from_port,
+        anchor_node,
+        target_port,
+        reconnecting,
+        None,
+        validator,
+    ) {
         ConnectionDecision::Allowed { from, to, .. } => {
             let change = match reconnecting {
                 Some((edge, endpoint)) => GraphChange::Reconnect {
@@ -1722,8 +2020,10 @@ fn resolve_connection_target<S: GraphSource + ?Sized>(
     view: &CanvasView,
     pointer: ViewPoint,
     from_port: PortId,
+    from_node: NodeId,
     previous_valid_target: Option<PortId>,
-    ignoring_edge: Option<EdgeId>,
+    reconnecting: Option<(EdgeId, EdgeEndpoint)>,
+    cycle_cache: Option<&CycleReachCache>,
     policy: &GraphPolicy,
     validator: Option<ConnectionValidator<'_>>,
     config: InteractionConfig,
@@ -1736,8 +2036,16 @@ fn resolve_connection_target<S: GraphSource + ?Sized>(
         && let Some(screen) = view.viewport.screen_point_for_canvas(anchor.point)
         && screen.distance_to(pointer) <= release
     {
-        let decision =
-            evaluate_connection(source, policy, from_port, prev, ignoring_edge, validator);
+        let decision = evaluate_connection_for_gesture(
+            source,
+            policy,
+            from_port,
+            from_node,
+            prev,
+            reconnecting,
+            cycle_cache,
+            validator,
+        );
         if decision.is_allowed() {
             return Some((prev, decision));
         }
@@ -1746,8 +2054,16 @@ fn resolve_connection_target<S: GraphSource + ?Sized>(
     let candidates = view.ports_near(source, pointer, acquire, |p| p.id != from_port);
     let mut first_rejected = None;
     for (pid, _) in candidates {
-        let decision =
-            evaluate_connection(source, policy, from_port, pid, ignoring_edge, validator);
+        let decision = evaluate_connection_for_gesture(
+            source,
+            policy,
+            from_port,
+            from_node,
+            pid,
+            reconnecting,
+            cycle_cache,
+            validator,
+        );
         if decision.is_allowed() {
             return Some((pid, decision));
         }

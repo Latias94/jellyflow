@@ -186,7 +186,7 @@ impl<S: CanvasDataSource + 'static> NodeDef<S> {
     }
 }
 
-/// Registry mapping node `kind` strings to their unified [`NodeDef<S>`].
+/// Registry mapping node `kind` strings to their unified [`NodeDef`].
 pub struct NodeRegistry<S: CanvasDataSource + 'static = GraphStore> {
     defs: BTreeMap<String, NodeDef<S>>,
 }
@@ -393,10 +393,10 @@ impl<S: CanvasDataSource + 'static> NodeContext<S> {
         let mut found = None;
         src.for_each_node_port(self.node_id, &mut |p| {
             if p.key.as_ref() == key {
-                found = Some((p.id, p.direction, p.resolved_side()));
+                found = Some((p.id, p.direction, p.side, p.resolved_side()));
             }
         });
-        let Some((port_id, direction, side)) = found else {
+        let Some((port_id, direction, explicit_side, resolved_side)) = found else {
             return div().into_any_element();
         };
         let canvas_ref = canvas.read(cx);
@@ -407,7 +407,10 @@ impl<S: CanvasDataSource + 'static> NodeContext<S> {
         let label = def.map_or(key, |d| d.label.as_str());
         let color = def.and_then(|d| d.color);
         let shape = def.map_or(PortShape::Circle, |d| d.shape);
-        let side = def.map_or(side, |d| d.side);
+        // Explicit Port::side from the authoritative graph model wins over PortDef default side.
+        let side = explicit_side
+            .or_else(|| def.map(|d| d.side))
+            .unwrap_or(resolved_side);
         self.render_port_element(port_id, direction, label, side, shape, color, cx)
     }
 
@@ -528,7 +531,7 @@ impl<S: CanvasDataSource + 'static> NodeContext<S> {
     }
 }
 
-/// Zero-copy typed convenience methods when the canvas is backed by [`GraphStore<N, E, P>`].
+/// Zero-copy typed convenience methods when the canvas is backed by [`GraphStore`].
 impl<N, E, P> NodeContext<GraphStore<N, E, P>>
 where
     N: Clone + 'static,
@@ -866,17 +869,20 @@ pub(crate) struct NodeFrameElement {
     canonical_pos: CanvasPoint,
     origin: (f32, f32),
     overview_mode: bool,
+    is_backdrop: bool,
     bridge: SceneGeometryBridge,
     on_select: NodeSelectHandler,
     child: Option<AnyElement>,
 }
 
 impl NodeFrameElement {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         node: NodeId,
         canonical_pos: CanvasPoint,
         origin: (f32, f32),
         overview_mode: bool,
+        is_backdrop: bool,
         bridge: SceneGeometryBridge,
         on_select: NodeSelectHandler,
         child: impl IntoElement,
@@ -886,6 +892,7 @@ impl NodeFrameElement {
             canonical_pos,
             origin,
             overview_mode,
+            is_backdrop,
             bridge,
             on_select,
             child: Some(child.into_any_element()),
@@ -898,7 +905,8 @@ impl Element for NodeFrameElement {
     type PrepaintState = open_gpui::Hitbox;
 
     fn id(&self) -> Option<ElementId> {
-        Some(ElementId::from(self.node.as_u128() as u64))
+        let raw = self.node.as_u128();
+        Some(ElementId::from((raw as u64) ^ ((raw >> 64) as u64)))
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -949,20 +957,25 @@ impl Element for NodeFrameElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let node = self.node;
-        let hitbox = hitbox.clone();
-        let on_select = Rc::clone(&self.on_select);
-        window.on_mouse_event(
-            move |event: &MouseDownEvent, phase, window: &mut Window, cx: &mut App| {
-                if phase.bubble()
-                    && event.button == MouseButton::Left
-                    && hitbox.is_mouse_event_target(window)
-                {
-                    cx.stop_propagation();
-                    on_select(node, event.position, event.modifiers, window, cx);
-                }
-            },
-        );
+        // Backdrop group/comment frames (z_index < 0) paint underneath resting edges, so let
+        // empty-interior left clicks bubble through to the canvas (for edge picking, marquee
+        // selection inside groups, and zero-drag backdrop selection on release).
+        if !self.is_backdrop {
+            let node = self.node;
+            let hitbox = hitbox.clone();
+            let on_select = Rc::clone(&self.on_select);
+            window.on_mouse_event(
+                move |event: &MouseDownEvent, phase, window: &mut Window, cx: &mut App| {
+                    if phase.bubble()
+                        && event.button == MouseButton::Left
+                        && hitbox.is_mouse_event_target(window)
+                    {
+                        cx.stop_propagation();
+                        on_select(node, event.position, event.modifiers, window, cx);
+                    }
+                },
+            );
+        }
         child.paint(window, cx);
     }
 }

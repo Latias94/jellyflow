@@ -102,7 +102,7 @@ impl CanvasRect {
 
     #[must_use]
     pub fn is_finite(self) -> bool {
-        self.checked_max().is_some()
+        self.size.width >= 0.0 && self.size.height >= 0.0 && self.checked_max().is_some()
     }
 
     #[must_use]
@@ -278,7 +278,10 @@ impl ViewRect {
 
     #[must_use]
     pub fn is_positive_finite(self) -> bool {
-        self.origin.is_finite() && self.size.is_positive_finite()
+        self.origin.is_finite()
+            && self.size.is_positive_finite()
+            && (self.origin.x + self.size.width).is_finite()
+            && (self.origin.y + self.size.height).is_finite()
     }
 
     #[must_use]

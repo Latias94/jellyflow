@@ -75,8 +75,12 @@ cargo run --manifest-path examples/canvas-jellyflow/Cargo.toml -- --workflow
 
 ```sh
 cargo fmt --all --check
-cargo nextest run --workspace --locked
+cargo fmt --manifest-path examples/canvas-jellyflow/Cargo.toml --check
+cargo nextest run --workspace --all-features --locked
+cargo test --workspace --doc --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
 cargo nextest run --manifest-path examples/canvas-jellyflow/Cargo.toml --all-features --locked
 cargo clippy --manifest-path examples/canvas-jellyflow/Cargo.toml --all-targets --all-features --locked -- -D warnings
 ```

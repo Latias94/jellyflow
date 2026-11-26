@@ -1241,3 +1241,432 @@ fn wave6_edge_bend_drag_reset_focus_node_and_registry_search(cx: &mut TestAppCon
     );
     assert!((screen_n2.x - 500.0).abs() < 2.0 && (screen_n2.y - 350.0).abs() < 2.0);
 }
+
+#[open_gpui::test]
+fn wave7_reentrant_callbacks_blueprint_right_click_vs_pan_and_space_pan_on_node(
+    cx: &mut TestAppContext,
+) {
+    let registry = demo_registry(false);
+    let mut graph = Graph::new();
+    let (n1, _p1_in, p1_out) = spawn_demo_node(&mut graph, "Shader", CanvasPoint::new(80.0, 80.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+
+    let ctx_hits = Arc::new(AtomicUsize::new(0));
+    let wire_hits = Arc::new(AtomicUsize::new(0));
+    let ctx_hits_cb = Arc::clone(&ctx_hits);
+    let wire_hits_cb = Arc::clone(&wire_hits);
+    let canvas_slot: Arc<std::sync::Mutex<Option<open_gpui::WeakEntity<GraphCanvas<DemoStore>>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let ctx_slot = Arc::clone(&canvas_slot);
+    let wire_slot = Arc::clone(&canvas_slot);
+
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx)
+            .with_input_preset(InputPreset::Blueprint)
+            .with_on_context_menu(move |_ev, _, cx| {
+                // Re-entrantly reading AND mutating GraphCanvas must NOT panic!
+                if let Some(c) = ctx_slot.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
+                    let _ = c.read(cx).viewport();
+                    c.update(cx, |this, cx| this.set_grid_snap(None, cx));
+                }
+                ctx_hits_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .with_on_wire_drop(move |_drop, _, cx| {
+                if let Some(c) = wire_slot.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
+                    let _ = c.read(cx).viewport();
+                    c.update(cx, |this, cx| this.set_grid_snap(None, cx));
+                }
+                wire_hits_cb.fetch_add(1, Ordering::SeqCst);
+            })
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let canvas_entity = win.entity(&visual).unwrap();
+    *canvas_slot.lock().unwrap() = Some(canvas_entity.downgrade());
+
+    // 1. Blueprint zero-drag right-click emits on_context_menu (with re-entrant canvas update!)
+    visual.simulate_mouse_down(
+        point(px(600.0), px(400.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(600.0), px(400.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_eq!(ctx_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Blueprint right-button drag pans viewport WITHOUT emitting on_context_menu!
+    let pan_before = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    visual.simulate_mouse_down(
+        point(px(600.0), px(400.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_move(
+        point(px(680.0), px(450.0)),
+        Some(MouseButton::Right),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(680.0), px(450.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let pan_after = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    assert_eq!(
+        ctx_hits.load(Ordering::SeqCst),
+        1,
+        "right-drag pan must NOT emit context menu"
+    );
+    assert!(
+        (pan_after.x - pan_before.x - 80.0).abs() < 2.0
+            && (pan_after.y - pan_before.y - 50.0).abs() < 2.0,
+        "right-drag must pan viewport (before={pan_before:?}, after={pan_after:?})"
+    );
+
+    // Reset viewport back to (0, 0) for predictable screen coordinates
+    visual.update(|_, cx| {
+        canvas_entity.update(cx, |c, cx| {
+            c.set_viewport(ViewportTransform::default(), cx);
+        });
+    });
+    visual.run_until_parked();
+
+    // 3. Re-entrant on_wire_drop callback when dragging wire to empty canvas
+    let p1_pt = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .with_view(|v| v.port_anchor(store.read(cx), p1_out).unwrap().point)
+    });
+    visual.simulate_mouse_down(
+        point(px(p1_pt.x), px(p1_pt.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_move(
+        point(px(p1_pt.x + 120.0), px(p1_pt.y + 80.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(p1_pt.x + 120.0), px(p1_pt.y + 80.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_eq!(wire_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Space + Left drag starting ON node header pans viewport without moving the node!
+    let node_pos_before = visual.update(|_, cx| store.read(cx).graph().nodes[&n1].pos);
+    let pan_before_space = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    visual.simulate_event(open_gpui::KeyDownEvent {
+        keystroke: open_gpui::Keystroke::parse("space").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_mouse_down(
+        point(px(140.0), px(92.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_move(
+        point(px(210.0), px(132.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(210.0), px(132.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_event(open_gpui::KeyUpEvent {
+        keystroke: open_gpui::Keystroke::parse("space").unwrap(),
+    });
+    visual.run_until_parked();
+    let node_pos_after = visual.update(|_, cx| store.read(cx).graph().nodes[&n1].pos);
+    let pan_after_space = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    assert_eq!(
+        node_pos_after, node_pos_before,
+        "Space+Left starting on node header must NOT drag node"
+    );
+    assert!(
+        (pan_after_space.x - pan_before_space.x - 70.0).abs() < 2.0,
+        "Space+Left starting on node header must pan canvas"
+    );
+}
+
+#[open_gpui::test]
+fn wave7_backdrop_group_edge_click_marquee_context_menu_and_text_input_typing(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        cx.init_colors();
+        init_text_input(cx);
+        set_app_theme_mode(cx, ThemeMode::Dark).unwrap();
+    });
+
+    let mut registry = demo_registry(true);
+    registry.register(NodeDef::new("demo.group", "Group", |ctx, _, cx| {
+        cx.new(|_| GroupBackdrop { ctx })
+    }));
+    struct GroupBackdrop {
+        ctx: NodeContext<DemoStore>,
+    }
+    impl Render for GroupBackdrop {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            jellyflow_open_gpui::GroupFrame::new("Container").build(&self.ctx, cx)
+        }
+    }
+
+    let mut graph = Graph::new();
+    let group_id = graph.add_node(Node::group_frame(
+        "demo.group",
+        jellyflow::CanvasRect::new(CanvasPoint::new(20.0, 20.0), CanvasSize::new(660.0, 320.0)),
+        DemoData {
+            label: "Container".into(),
+            text: String::new(),
+        },
+    ));
+    let (n1, _p1_in, p1_out) = spawn_demo_node(&mut graph, "Alpha", CanvasPoint::new(50.0, 80.0));
+    let (n2, p2_in, _p2_out) = spawn_demo_node(&mut graph, "Beta", CanvasPoint::new(430.0, 80.0));
+    let edge_id = graph.add_edge(Edge::new(p1_out, p2_in).with_label("flow"));
+
+    let store = cx.new(|_| GraphStore::new(graph));
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+    let last_target = Arc::new(std::sync::Mutex::new(None::<ContextMenuTarget>));
+    let target_cb = Arc::clone(&last_target);
+
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx).with_on_context_menu(move |ev, _, _| {
+            *target_cb.lock().unwrap() = Some(ev.target);
+        })
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let canvas_entity = win.entity(&visual).unwrap();
+
+    // 1. Clicking edge midpoint INSIDE GroupFrame selects the edge!
+    let mid = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .with_view(|v| v.edge_route(edge_id).unwrap().path.label.point)
+    });
+    visual.simulate_mouse_down(
+        point(px(mid.x), px(mid.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(mid.x), px(mid.y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(
+        visual.update(|_, cx| canvas_entity.read(cx).selection().edges.contains(&edge_id)),
+        "clicking an edge inside a backdrop GroupFrame must select the edge"
+    );
+
+    // 2. Right-clicking edge inside GroupFrame targets Edge, while empty group interior targets Group!
+    visual.simulate_mouse_down(
+        point(px(mid.x), px(mid.y)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        *last_target.lock().unwrap(),
+        Some(ContextMenuTarget::Edge(edge_id))
+    );
+    visual.simulate_mouse_down(
+        point(px(340.0), px(280.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        *last_target.lock().unwrap(),
+        Some(ContextMenuTarget::Node(group_id))
+    );
+
+    // 3. Zero-drag left-click on empty interior of GroupFrame selects group_id
+    visual.simulate_mouse_down(
+        point(px(340.0), px(280.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(px(340.0), px(280.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(visual.update(|_, cx| canvas_entity.read(cx).is_node_selected(group_id)));
+
+    // 4. Dragging a marquee INSIDE GroupFrame selects n2!
+    let r2 = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .with_view(|v| v.node_rect(store.read(cx), n2).unwrap())
+    });
+    visual.simulate_mouse_down(
+        point(px(400.0), px(65.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_move(
+        point(
+            px(r2.origin.x + r2.size.width + 10.0),
+            px(r2.origin.y + r2.size.height + 10.0),
+        ),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(
+            px(r2.origin.x + r2.size.width + 10.0),
+            px(r2.origin.y + r2.size.height + 10.0),
+        ),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(
+        visual.update(|_, cx| canvas_entity.read(cx).is_node_selected(n2)),
+        "marquee drag starting inside GroupFrame must select nodes"
+    );
+
+    // 5. Real TextInput typing + Backspace inside DemoNode edits text WITHOUT deleting the node!
+    let r1 = visual.update(|_, cx| {
+        canvas_entity
+            .read(cx)
+            .with_view(|v| v.node_rect(store.read(cx), n1).unwrap())
+    });
+    let input_pt = point(
+        px(r1.origin.x + r1.size.width * 0.5),
+        px(r1.origin.y + r1.size.height - 20.0),
+    );
+    visual.simulate_mouse_down(input_pt, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(input_pt, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_keystrokes("backspace");
+    visual.run_until_parked();
+    let (node_exists, text_after) = visual.update(|_, cx| {
+        let g = store.read(cx).graph();
+        (g.nodes.contains_key(&n1), g.nodes[&n1].data.text.clone())
+    });
+    assert!(
+        node_exists,
+        "Backspace inside focused TextInput must NOT delete the node"
+    );
+    assert_ne!(
+        text_after, "hello",
+        "Backspace inside focused TextInput must edit the text input value"
+    );
+}
+
+#[cfg(feature = "ui-components")]
+#[open_gpui::test]
+fn wave7_standalone_huds_reactivity_and_ui_component_theme_modes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.init_colors();
+        init_text_input(cx);
+        set_app_theme_mode(cx, ThemeMode::Dark).unwrap();
+    });
+
+    let registry = demo_registry(false);
+    let mut graph = Graph::new();
+    let (_n1, _p1_in, p1_out) = spawn_demo_node(&mut graph, "A", CanvasPoint::new(40.0, 60.0));
+    let (_n2, p2_in, _p2_out) = spawn_demo_node(&mut graph, "B", CanvasPoint::new(340.0, 60.0));
+    graph.add_edge(Edge::new(p1_out, p2_in).with_label("sig"));
+    let store = cx.new(|_| GraphStore::new(graph));
+
+    struct Shell {
+        canvas: open_gpui::Entity<GraphCanvas<DemoStore>>,
+        minimap: open_gpui::Entity<jellyflow_open_gpui::MiniMap<DemoStore>>,
+        controls: open_gpui::Entity<jellyflow_open_gpui::CanvasControls<DemoStore>>,
+    }
+    impl Render for Shell {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(self.canvas.clone())
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(12.0))
+                        .bottom(px(12.0))
+                        .child(self.controls.clone()),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(12.0))
+                        .bottom(px(12.0))
+                        .child(self.minimap.clone()),
+                )
+        }
+    }
+
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        let canvas = cx.new(|cx| {
+            GraphCanvas::new(store_clone, reg_clone, cx)
+                .with_theme_provider(jellyflow_open_gpui::ThemeProvider::ui_components())
+        });
+        let minimap = cx.new(|_| {
+            jellyflow_open_gpui::MiniMap::new(canvas.downgrade(), MiniMapConfig::default())
+        });
+        let controls = cx.new(|_| {
+            jellyflow_open_gpui::CanvasControls::new(
+                canvas.downgrade(),
+                CanvasControlsConfig::default(),
+            )
+        });
+        Shell {
+            canvas,
+            minimap,
+            controls,
+        }
+    });
+    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
+    visual.run_until_parked();
+    let shell = win.entity(&visual).unwrap();
+
+    // Verify viewport_size measured and Dark/Light/HighContrast themes resolve distinctly
+    let (vp_sz, dark_bg) = visual.update(|_, cx| {
+        let c = shell.read(cx).canvas.read(cx);
+        (c.viewport_size(), c.theme().background)
+    });
+    assert!(vp_sz.is_positive_finite());
+    assert_eq!(dark_bg, jellyflow_open_gpui::GraphTheme::dark().background);
+
+    visual.update(|_, cx| {
+        set_app_theme_mode(cx, ThemeMode::Light).unwrap();
+        let canvas = shell.read(cx).canvas.clone();
+        canvas.update(cx, |c, cx| c.zoom_by(1.25, cx));
+    });
+    visual.run_until_parked();
+    let light_bg = visual.update(|_, cx| shell.read(cx).canvas.read(cx).theme().background);
+    assert_eq!(
+        light_bg,
+        jellyflow_open_gpui::GraphTheme::light().background
+    );
+
+    visual.update(|_, cx| {
+        set_app_theme_mode(cx, ThemeMode::HighContrast).unwrap();
+    });
+    visual.run_until_parked();
+    let hc_bg = visual.update(|_, cx| shell.read(cx).canvas.read(cx).theme().background);
+    assert_ne!(hc_bg, dark_bg);
+    assert_ne!(hc_bg, light_bg);
+}

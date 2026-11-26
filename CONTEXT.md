@@ -12,16 +12,21 @@ High-signal architecture & verification map for agents working in this repositor
 ## Key Architectural Invariants
 
 1. **Synchronous `&self`/`&mut self` core**: No `Rc<RefCell>` in headless crates, no async paginated spatial queries, no cross-frame feedback tokens.
-2. **Ephemeral measurements**: Measured node sizes and port rects live strictly in `CanvasView`, never written back to persistent `Node::size` or undo history.
+2. **Ephemeral measurements**: Measured node sizes and port rects live strictly in `CanvasView`, never written back to persistent `Node::size` or undo history (transitioning `Node::size` from `Some` to `None` drops stale measured size cleanly).
 3. **Zero-JSON strongly typed Controlled / Uncontrolled mode**: `GraphCanvas<S>` runs directly over `Entity<S: CanvasDataSource>` — any `GraphStore<N, E, P>` works out of the box, and external domains implement `GraphSource + CanvasDataSource` directly without `serde_json::Value` mirrors.
-4. **Headless cleanliness**: `jellyflow` and `jellyflow-layout` must never pull in `open-gpui` or any windowing/platform crate.
+4. **Re-entrancy-safe callbacks & layered picking**: `on_context_menu` and `on_wire_drop` dispatch via `window.defer` outside `GraphCanvas`'s entity update lease; idle hover, click, and context-menu picking follow exact paint order (`Port -> Foreground node (z >= 0) -> Edge -> Backdrop node (z < 0) -> Background`).
+5. **Headless cleanliness**: `jellyflow` and `jellyflow-layout` must never pull in `open-gpui` or any windowing/platform crate (`uuid` uses `["v4", "serde", "js"]` without `sha1_smol`).
 
 ## Verification Gates
 
 ```sh
 cargo fmt --all --check
+cargo fmt --manifest-path examples/canvas-jellyflow/Cargo.toml --check
 cargo nextest run --workspace --all-features --locked
+cargo test --workspace --doc --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
 cargo nextest run --manifest-path examples/canvas-jellyflow/Cargo.toml --all-features --locked
 cargo clippy --manifest-path examples/canvas-jellyflow/Cargo.toml --all-targets --all-features --locked -- -D warnings
 cargo build --manifest-path examples/canvas-jellyflow/Cargo.toml --bin open-gpui-real-window-smoke --locked --features real-window-smoke

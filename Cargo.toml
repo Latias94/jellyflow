@@ -23,7 +23,7 @@ open_gpui_ui_components = { package = "open-gpui-ui-components", git = "https://
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-uuid = { version = "1", features = ["v4", "v5", "serde", "js"] }
+uuid = { version = "1", features = ["v4", "serde", "js"] }
 
 [profile.dev]
 opt-level = 1

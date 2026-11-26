@@ -66,7 +66,6 @@ impl EdgeVisualStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct EdgeCacheKey {
-    edge: EdgeId,
     width_bits: u32,
     pattern: EdgeStrokePattern,
     marker: EdgeMarker,
@@ -75,11 +74,12 @@ struct EdgeCacheKey {
 }
 
 /// Lightweight cache of built `open_gpui::Path` strokes and target markers (internally
-/// `Arc`-backed so cloning is O(1)).
+/// `Arc`-backed so cloning is O(1)), keyed by [`EdgeId`] so edits overwrite in place without
+/// mid-frame thrashing on large graphs.
 #[derive(Debug, Default)]
 pub(crate) struct EdgePathCache {
     viewport_sig: (u32, u32, u32, u32, u32),
-    paths: HashMap<EdgeCacheKey, (Path, Option<Path>)>,
+    paths: HashMap<EdgeId, (EdgeCacheKey, Path, Option<Path>)>,
 }
 
 impl EdgePathCache {
@@ -100,20 +100,21 @@ impl EdgePathCache {
             scene_origin.x.as_f32().to_bits(),
             scene_origin.y.as_f32().to_bits(),
         );
-        if self.viewport_sig != sig || self.paths.len() > 4096 {
+        if self.viewport_sig != sig {
             self.paths.clear();
             self.viewport_sig = sig;
         }
         let key = EdgeCacheKey {
-            edge,
             width_bits: style.width.to_bits(),
             pattern: style.pattern,
             marker: style.target_marker,
             marker_backoff_bits: marker_backoff_px.to_bits(),
             path_hash: hash_edge_path(path),
         };
-        if let Some(cached) = self.paths.get(&key) {
-            return Some(cached.clone());
+        if let Some((cached_key, stroke, marker)) = self.paths.get(&edge)
+            && *cached_key == key
+        {
+            return Some((stroke.clone(), marker.clone()));
         }
         let stroke = build_edge_stroke(path, style, transform, scene_origin)?;
         let marker_size = scaled_marker_size(style.width, transform.zoom);
@@ -125,8 +126,13 @@ impl EdgePathCache {
             transform,
             scene_origin,
         );
-        self.paths.insert(key, (stroke.clone(), marker.clone()));
+        self.paths
+            .insert(edge, (key, stroke.clone(), marker.clone()));
         Some((stroke, marker))
+    }
+
+    pub fn retain_edges(&mut self, keep: impl Fn(&EdgeId) -> bool) {
+        self.paths.retain(|id, _| keep(id));
     }
 }
 
@@ -232,7 +238,11 @@ pub fn build_target_marker(
     transform: ViewportTransform,
     scene_origin: Point<Pixels>,
 ) -> Option<Path> {
-    if marker == EdgeMarker::None {
+    if marker == EdgeMarker::None
+        || !size_px.is_finite()
+        || size_px <= 0.0
+        || !backoff_px.is_finite()
+    {
         return None;
     }
     let sample = path.sample(EdgePathAnchor::Target).ok()?;

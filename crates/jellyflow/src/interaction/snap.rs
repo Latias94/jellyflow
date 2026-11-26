@@ -30,10 +30,21 @@ pub(super) fn auto_pan_velocity(
     viewport: ViewSize,
     config: InteractionConfig,
 ) -> ViewDelta {
-    if !viewport.is_positive_finite() || config.auto_pan_band_px <= 0.0 {
+    if !pointer.is_finite()
+        || !viewport.is_positive_finite()
+        || !config.auto_pan_band_px.is_finite()
+        || config.auto_pan_band_px <= 0.0
+        || !config.auto_pan_speed_px_per_sec.is_finite()
+        || config.auto_pan_speed_px_per_sec <= 0.0
+    {
         return ViewDelta::default();
     }
-    let band = config.auto_pan_band_px;
+    let band = config
+        .auto_pan_band_px
+        .min(viewport.width.min(viewport.height) * 0.5);
+    if band <= 0.0 {
+        return ViewDelta::default();
+    }
     let speed = config.auto_pan_speed_px_per_sec;
     let vx = if pointer.x < band {
         ((band - pointer.x) / band).clamp(0.0, 1.0) * speed
@@ -69,7 +80,8 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     let mut next_locks = AlignmentSnapLocks::default();
 
     // 1. Evaluate alignment snap per axis against raw_delta FIRST so grid snap never prevents
-    // aligning to off-grid neighbor nodes.
+    // aligning to off-grid neighbor nodes. For multi-node drags, align the selection's union
+    // bounding box (O(C) instead of O(M * C)).
     if let Some(tol_px) = config
         .alignment_snap_px
         .filter(|&t| t.is_finite() && t > 0.0)
@@ -77,18 +89,32 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
         let acquire = tol_px / view.viewport.zoom;
         let release = (tol_px * 1.5) / view.viewport.zoom;
         let moving_set: BTreeSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
-        let moving: Vec<NodeFeatures> = origins
-            .iter()
-            .filter_map(|&(id, _)| node_features(source, view, id, raw_delta))
-            .collect();
+        let moving: Option<NodeFeatures> = if origins.len() == 1 {
+            node_features(source, view, origins[0].0, raw_delta)
+        } else {
+            let mut union: Option<CanvasRect> = None;
+            for &(id, _) in origins {
+                if let Some(rect) = view.node_rect(source, id) {
+                    union = Some(match union {
+                        Some(acc) => acc.union(rect).unwrap_or(acc),
+                        None => rect,
+                    });
+                }
+            }
+            union.map(|rect| NodeFeatures {
+                node: origins[0].0,
+                x: axis_features(rect.origin.x + raw_delta.x, rect.size.width),
+                y: axis_features(rect.origin.y + raw_delta.y, rect.size.height),
+            })
+        };
 
-        if !moving.is_empty() {
+        if let Some(moving) = moving {
             let mut x_snap = locks
                 .x
-                .and_then(|lock| retained_axis_snap(source, view, &moving, lock, true, release));
+                .and_then(|lock| retained_axis_snap(source, view, moving, lock, true, release));
             let mut y_snap = locks
                 .y
-                .and_then(|lock| retained_axis_snap(source, view, &moving, lock, false, release));
+                .and_then(|lock| retained_axis_snap(source, view, moving, lock, false, release));
             let x_locked = x_snap.is_some();
             let y_locked = y_snap.is_some();
 
@@ -102,13 +128,13 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
                 };
                 let cx = axis_features(bounds.origin.x, bounds.size.width);
                 let cy = axis_features(bounds.origin.y, bounds.size.height);
-                for m in &moving {
-                    if !x_locked {
-                        x_snap = best_axis_snap(x_snap, m.node, candidate_id, m.x, cx, acquire);
-                    }
-                    if !y_locked {
-                        y_snap = best_axis_snap(y_snap, m.node, candidate_id, m.y, cy, acquire);
-                    }
+                if !x_locked {
+                    x_snap =
+                        best_axis_snap(x_snap, moving.node, candidate_id, moving.x, cx, acquire);
+                }
+                if !y_locked {
+                    y_snap =
+                        best_axis_snap(y_snap, moving.node, candidate_id, moving.y, cy, acquire);
                 }
             }
 
@@ -317,10 +343,17 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
             .max(top + min_h);
     }
 
-    let rect = CanvasRect::new(
-        CanvasPoint::new(left, top),
-        CanvasSize::new((right - left).max(min_w), (bottom - top).max(min_h)),
-    );
+    let width = if moves_left || moves_right {
+        (right - left).max(min_w)
+    } else {
+        (right - left).max(1.0)
+    };
+    let height = if moves_top || moves_bottom {
+        (bottom - top).max(min_h)
+    } else {
+        (bottom - top).max(1.0)
+    };
+    let rect = CanvasRect::new(CanvasPoint::new(left, top), CanvasSize::new(width, height));
     let pos = CanvasPoint::new(
         rect.origin.x + rect.size.width * origin.0,
         rect.origin.y + rect.size.height * origin.1,
@@ -419,14 +452,19 @@ fn node_features<S: GraphSource + ?Sized>(
 fn retained_axis_snap<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
-    moving: &[NodeFeatures],
+    moving: NodeFeatures,
     lock: AxisSnapLock,
     is_x: bool,
     tolerance: f32,
 ) -> Option<AxisSnap> {
-    let m = moving.iter().find(|n| n.node == lock.moving)?;
+    if moving.node != lock.moving {
+        return None;
+    }
+    if !source.node(lock.candidate).is_some_and(|n| !n.hidden) {
+        return None;
+    }
     let c = node_features(source, view, lock.candidate, CanvasPoint::default())?;
-    let mv = *if is_x { &m.x } else { &m.y }.get(lock.moving_feature)?;
+    let mv = *if is_x { &moving.x } else { &moving.y }.get(lock.moving_feature)?;
     let cv = *if is_x { &c.x } else { &c.y }.get(lock.candidate_feature)?;
     let adjustment = cv - mv;
     (adjustment.abs() <= tolerance).then_some(AxisSnap {

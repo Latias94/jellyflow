@@ -235,6 +235,10 @@ pub enum StoreError {
     MissingPort(PortId),
     #[error("missing edge {0}")]
     MissingEdge(EdgeId),
+    #[error("node {0} already exists")]
+    DuplicateNode(NodeId),
+    #[error("port {0} already exists")]
+    DuplicatePort(PortId),
     #[error("invalid non-finite or non-positive geometry")]
     InvalidGeometry,
     #[error("edge {edge} cannot be reconnected at {endpoint:?} under current policy")]
@@ -806,10 +810,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 }
             }
         }
-        let copied_edges: Vec<Edge<E>> = self
-            .graph
-            .edges
-            .values()
+        let mut candidate_edges = BTreeSet::new();
+        for &nid in &source_nodes {
+            if let Some(eids) = self.index.node_edges.get(&nid) {
+                candidate_edges.extend(eids.iter().copied());
+            }
+        }
+        let copied_edges: Vec<Edge<E>> = candidate_edges
+            .into_iter()
+            .filter_map(|eid| self.graph.edges.get(&eid))
             .filter(|e| port_ids.contains(&e.from) && port_ids.contains(&e.to))
             .cloned()
             .collect();
@@ -846,7 +855,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         let mut new_ports = Vec::with_capacity(clipboard.ports.len());
         let mut new_edges = Vec::with_capacity(clipboard.edges.len());
 
+        let mut seen_port_keys: BTreeSet<(NodeId, String)> = BTreeSet::new();
         for src_node in &clipboard.nodes {
+            if node_map.contains_key(&src_node.id)
+                || !src_node.pos.is_finite()
+                || !valid_origin(src_node.origin)
+                || src_node.size.is_some_and(|s| !s.is_positive_finite())
+            {
+                return Err(StoreError::InvalidGeometry);
+            }
             let mut cloned = src_node.clone();
             let next_pos = cloned.pos.offset(offset);
             if !next_pos.is_finite() {
@@ -862,6 +879,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             let Some(&new_owner) = node_map.get(&src_port.node) else {
                 continue;
             };
+            if port_map.contains_key(&src_port.id)
+                || src_port.key.trim().is_empty()
+                || !seen_port_keys.insert((new_owner, src_port.key.clone()))
+            {
+                return Err(StoreError::InvalidGeometry);
+            }
             let mut cloned = src_port.clone();
             let new_pid = PortId::new();
             cloned.id = new_pid;
@@ -873,7 +896,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             if let (Some(&new_from), Some(&new_to)) =
                 (port_map.get(&src_edge.from), port_map.get(&src_edge.to))
             {
+                if !src_edge.route.is_valid()
+                    || src_edge
+                        .interaction_width
+                        .is_some_and(|w| !w.is_finite() || w <= 0.0)
+                {
+                    return Err(StoreError::InvalidGeometry);
+                }
                 let mut cloned = src_edge.clone();
+                if let Some(center) = cloned.route.center() {
+                    let next_center = center.offset(offset);
+                    if !next_center.is_finite() {
+                        return Err(StoreError::InvalidGeometry);
+                    }
+                    cloned.route = cloned.route.with_center(Some(next_center));
+                }
                 cloned.id = EdgeId::new();
                 cloned.from = new_from;
                 cloned.to = new_to;
@@ -905,7 +942,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         true
     }
 
-    /// Pastes from this store's internal clipboard shifted by `step_offset * paste_count`.
+    /// Pastes from this store's internal clipboard shifted by `step_offset * (paste_count + 1)`.
     pub fn paste_from_clipboard(
         &mut self,
         step_offset: CanvasPoint,
@@ -973,10 +1010,17 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             return Err(StoreError::InvalidGeometry);
         }
         let id = node.id;
+        if self.graph.nodes.contains_key(&id) {
+            return Err(StoreError::DuplicateNode(id));
+        }
         let mut seen_keys = BTreeSet::new();
+        let mut seen_port_ids = BTreeSet::new();
         let mut prepared_ports = Vec::new();
         for mut port in ports {
             port.node = id;
+            if self.graph.ports.contains_key(&port.id) || !seen_port_ids.insert(port.id) {
+                return Err(StoreError::DuplicatePort(port.id));
+            }
             if port.key.trim().is_empty() {
                 return Err(StoreError::Validation(
                     1,
@@ -1008,13 +1052,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if !self.graph.nodes.contains_key(&port.node) {
             return Err(StoreError::MissingNode(port.node));
         }
+        if self.graph.ports.contains_key(&port.id) {
+            return Err(StoreError::DuplicatePort(port.id));
+        }
         if port.key.trim().is_empty() {
             return Err(StoreError::Validation(
                 1,
                 vec![GraphValidationError::EmptyPortKey(port.id)],
             ));
         }
-        if self.graph.find_port(port.node, &port.key).is_some() {
+        let duplicate_key = self.index.node_ports.get(&port.node).is_some_and(|pids| {
+            pids.iter()
+                .filter_map(|pid| self.graph.ports.get(pid))
+                .any(|p| p.key == port.key)
+        });
+        if duplicate_key {
             return Err(StoreError::Validation(
                 1,
                 vec![GraphValidationError::DuplicatePortKey {
@@ -1227,6 +1279,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         edge_id: EdgeId,
         route: EdgeRoute,
     ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        if !route.is_valid() {
+            return Err(StoreError::InvalidGeometry);
+        }
         let current = self
             .graph
             .edges

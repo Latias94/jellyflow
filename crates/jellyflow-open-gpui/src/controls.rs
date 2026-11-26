@@ -1,6 +1,7 @@
+use jellyflow::GraphStore;
 use open_gpui::{
     AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, ScrollWheelIntent, Styled, WeakEntity, Window, div, px,
+    Render, ScrollWheelIntent, Styled, Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::canvas::{CanvasDataSource, GraphCanvas};
@@ -40,28 +41,37 @@ impl CanvasControlsConfig {
 }
 
 /// Standalone Open GPUI zoom/reset/fit controls bar bound to a `GraphCanvas<S>`.
-pub struct CanvasControls<S: CanvasDataSource + 'static> {
+pub struct CanvasControls<S: CanvasDataSource + 'static = GraphStore> {
     canvas: WeakEntity<GraphCanvas<S>>,
     config: CanvasControlsConfig,
+    canvas_sub: Option<Subscription>,
 }
 
 impl<S: CanvasDataSource + 'static> CanvasControls<S> {
     #[must_use]
     pub fn new(canvas: WeakEntity<GraphCanvas<S>>, config: CanvasControlsConfig) -> Self {
-        Self { canvas, config }
+        Self {
+            canvas,
+            config,
+            canvas_sub: None,
+        }
     }
 }
 
 impl<S: CanvasDataSource + 'static> Render for CanvasControls<S> {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(canvas_entity) = self.canvas.upgrade() else {
             return div().into_any_element();
         };
+        if self.canvas_sub.is_none() {
+            self.canvas_sub = Some(cx.observe(&canvas_entity, |_, _, cx| cx.notify()));
+        }
         let canvas_ref = canvas_entity.read(cx);
+        let theme = canvas_ref.resolve_theme(window, cx);
         render_controls_bar(
             self.canvas.clone(),
             canvas_ref.viewport().zoom,
-            canvas_ref.theme(),
+            theme,
             self.config,
         )
     }
