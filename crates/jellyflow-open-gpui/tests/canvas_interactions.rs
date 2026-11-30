@@ -9,11 +9,13 @@ use jellyflow::{
 };
 use jellyflow_open_gpui::{
     CanvasContextMenuEvent, CanvasControlsConfig, CanvasDataSource, ContextMenuTarget, GraphCanvas,
-    InputPreset, MiniMapConfig, NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef,
+    GraphTheme, InputBindings, InputPreset, MiniMapConfig, NodeCard, NodeContext, NodeDef,
+    NodeRegistry, PortDef,
 };
 use open_gpui::{
-    AppContext, Context, IntoElement, Modifiers, MouseButton, ParentElement, PinchEvent, Render,
-    ScrollDelta, ScrollEvent, Styled, TestAppContext, TouchPhase, Window, div, point, px, size,
+    AnyWindowHandle, AppContext, Context, Focusable, IntoElement, KeyDownEvent, Keystroke,
+    Modifiers, MouseButton, ParentElement, PinchEvent, Render, ScrollDelta, ScrollEvent, Styled,
+    TestAppContext, TouchPhase, VisualTestContext, Window, WindowMouseEvent, div, point, px, size,
 };
 use open_gpui_ui_components::gpui_adapter::init_text_input;
 use open_gpui_ui_components::prelude::{Sizable, Size};
@@ -99,6 +101,405 @@ fn spawn_demo_node(
     (nid, p_in, p_out)
 }
 
+fn active_window(win: AnyWindowHandle, cx: &TestAppContext) -> VisualTestContext {
+    let mut visual = VisualTestContext::from_window(win, cx);
+    let _ = visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+    visual
+}
+
+fn settle_scheduled_frames(visual: &mut VisualTestContext) {
+    for _ in 0..8 {
+        if !visual.simulate_scheduled_frame() {
+            return;
+        }
+    }
+    assert!(
+        !visual.frame_scheduled(),
+        "the static canvas should stop requesting frames"
+    );
+}
+
+#[open_gpui::test]
+fn growing_canvas_mounts_newly_visible_nodes_without_input(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    spawn_demo_node(&mut graph, "Visible", CanvasPoint::new(30.0, 60.0));
+    let (offscreen, _, _) = spawn_demo_node(&mut graph, "Offscreen", CanvasPoint::new(720.0, 60.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let win = cx.open_window(size(px(400.0), px(300.0)), |_, cx| {
+        GraphCanvas::new(store, demo_registry(false), cx)
+    });
+    let mut visual = active_window(win.into(), cx);
+    settle_scheduled_frames(&mut visual);
+    let canvas = win.entity(&visual).unwrap();
+    assert!(visual.update(|_, cx| {
+        !canvas
+            .read(cx)
+            .measured_node_sizes()
+            .contains_key(&offscreen)
+    }));
+
+    visual.simulate_resize(size(px(1000.0), px(600.0)));
+    settle_scheduled_frames(&mut visual);
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).viewport_size().width),
+        1000.0
+    );
+    assert!(visual.update(|_, cx| {
+        canvas
+            .read(cx)
+            .measured_node_sizes()
+            .contains_key(&offscreen)
+    }));
+}
+
+#[open_gpui::test]
+fn first_frame_fit_measures_offscreen_nodes_before_setting_viewport(cx: &mut TestAppContext) {
+    struct WideNode;
+    impl Render for WideNode {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(480.0)).h(px(120.0))
+        }
+    }
+
+    let mut registry = NodeRegistry::new();
+    registry.register(NodeDef::new("wide", "Wide", |_, _, cx| {
+        cx.new(|_| WideNode)
+    }));
+    let mut graph: Graph = Graph::new();
+    graph.add_node(Node::new("wide", CanvasPoint::new(40.0, 60.0), ()));
+    let far = graph.add_node(Node::new("wide", CanvasPoint::new(1300.0, 60.0), ()));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let win = cx.open_window(size(px(600.0), px(400.0)), |_, cx| {
+        GraphCanvas::new(store, registry, cx)
+            .with_fit_on_first_frame(true)
+            .with_overview_zoom_threshold(Some(1.1))
+    });
+    let mut visual = active_window(win.into(), cx);
+    settle_scheduled_frames(&mut visual);
+    let canvas = win.entity(&visual).unwrap();
+    let (far_size, right) = visual.update(|_, cx| {
+        let canvas = canvas.read(cx);
+        assert_eq!(canvas.mounted_node_count(), 1);
+        let right = canvas
+            .viewport()
+            .screen_point_for_canvas(CanvasPoint::new(1780.0, 60.0));
+        (
+            canvas.measured_node_sizes().get(&far).copied(),
+            right.unwrap().x,
+        )
+    });
+    assert_eq!(far_size, Some(CanvasSize::new(480.0, 120.0)));
+    assert!(
+        (right - 552.0).abs() <= 1.0,
+        "fitted right edge was {right}"
+    );
+}
+
+#[open_gpui::test]
+fn blueprint_mouse_chords_and_escape_preserve_pointer_ownership(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let (node, _, _) = spawn_demo_node(&mut graph, "Drag me", CanvasPoint::new(40.0, 60.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let source = store.clone();
+    let menu_count = Arc::new(AtomicUsize::new(0));
+    let callback_count = menu_count.clone();
+    let win = cx.open_window(size(px(900.0), px(600.0)), |_, cx| {
+        GraphCanvas::new(source, demo_registry(false), cx)
+            .with_input_preset(InputPreset::Blueprint)
+            .with_on_context_menu(move |_, _, _| {
+                callback_count.fetch_add(1, Ordering::SeqCst);
+            })
+    });
+    let mut visual = active_window(win.into(), cx);
+    let canvas = win.entity(&visual).unwrap();
+    let space = point(px(600.0), px(380.0));
+    let end = point(px(660.0), px(410.0));
+    let header = point(px(100.0), px(72.0));
+    let moved_header = point(px(150.0), px(102.0));
+    let mods = Modifiers::none();
+
+    visual.simulate_mouse_down(space, MouseButton::Right, mods);
+    visual.simulate_mouse_down(space, MouseButton::Left, mods);
+    visual.simulate_mouse_up(space, MouseButton::Right, mods);
+    visual.simulate_mouse_up(space, MouseButton::Left, mods);
+    visual.simulate_mouse_move(end, None, mods);
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).viewport()),
+        ViewportTransform::default()
+    );
+    assert_eq!(menu_count.load(Ordering::SeqCst), 1);
+
+    visual.simulate_mouse_down(space, MouseButton::Right, mods);
+    visual.simulate_mouse_down(space, MouseButton::Left, mods);
+    visual.simulate_mouse_up(space, MouseButton::Left, mods);
+    assert_eq!(menu_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        visual.update(|window, _| window.captured_pointer().map(|c| c.button())),
+        Some(MouseButton::Right)
+    );
+    visual.simulate_mouse_up(space, MouseButton::Right, mods);
+    assert_eq!(menu_count.load(Ordering::SeqCst), 2);
+
+    visual.simulate_mouse_down(header, MouseButton::Left, mods);
+    visual.simulate_mouse_down(header, MouseButton::Right, mods);
+    visual.simulate_mouse_up(header, MouseButton::Right, mods);
+    visual.simulate_mouse_move(moved_header, Some(MouseButton::Left), mods);
+    visual.simulate_mouse_up(moved_header, MouseButton::Left, mods);
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().nodes[&node].pos),
+        CanvasPoint::new(90.0, 90.0)
+    );
+    assert_eq!(menu_count.load(Ordering::SeqCst), 2);
+
+    visual.simulate_mouse_down(space, MouseButton::Right, mods);
+    visual.simulate_keystrokes("escape");
+    assert!(visual.update(|window, _| window.captured_pointer().is_none()));
+    visual.simulate_mouse_move(end, Some(MouseButton::Right), mods);
+    visual.simulate_mouse_up(end, MouseButton::Right, mods);
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).viewport()),
+        ViewportTransform::default()
+    );
+    assert_eq!(menu_count.load(Ordering::SeqCst), 2);
+}
+
+#[open_gpui::test]
+fn canvas_recovers_after_a_host_consumes_mouse_up(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let (node, _, _) = spawn_demo_node(&mut graph, "Drag me", CanvasPoint::new(40.0, 60.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let source = store.clone();
+    let win = cx.open_window(size(px(900.0), px(600.0)), |_, cx| {
+        GraphCanvas::new(source, demo_registry(false), cx)
+            .with_input_preset(InputPreset::Blueprint)
+            .with_on_context_menu(|_, _, _| panic!("cancelled press opened context menu"))
+    });
+    let mut visual = active_window(win.into(), cx);
+    let _subscription = visual.update(|window, _| {
+        window.intercept_window_mouse_events(|event, _, cx| {
+            if let WindowMouseEvent::Up(event) = event
+                && event.button == MouseButton::Right
+            {
+                cx.stop_propagation();
+            }
+        })
+    });
+    let mods = Modifiers::none();
+    let background = point(px(600.0), px(380.0));
+    visual.simulate_mouse_down(background, MouseButton::Right, mods);
+    assert!(visual.update(|window, _| window.captured_pointer().is_some()));
+    visual.simulate_mouse_up(background, MouseButton::Right, mods);
+    assert!(visual.update(|window, _| window.captured_pointer().is_none()));
+    visual.simulate_drag(
+        point(px(100.0), px(72.0)),
+        point(px(150.0), px(102.0)),
+        MouseButton::Left,
+        mods,
+    );
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().nodes[&node].pos),
+        CanvasPoint::new(90.0, 90.0)
+    );
+}
+
+#[open_gpui::test]
+fn right_click_cancels_click_to_connect_before_panning(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let (_, _, out) = spawn_demo_node(&mut graph, "Source", CanvasPoint::new(40.0, 60.0));
+    let (_, input, _) = spawn_demo_node(&mut graph, "Target", CanvasPoint::new(400.0, 60.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let source = store.clone();
+    let win = cx.open_window(size(px(900.0), px(600.0)), |_, cx| {
+        GraphCanvas::new(source, demo_registry(false), cx)
+            .with_input_bindings(InputBindings {
+                connect_on_click: true,
+                ..InputBindings::for_preset(InputPreset::Blueprint)
+            })
+            .with_on_context_menu(|_, _, _| {})
+    });
+    let mut visual = active_window(win.into(), cx);
+    let canvas = win.entity(&visual).unwrap();
+    let (start_port, target_port) = visual.update(|_, cx| {
+        let port = |id| {
+            let p = canvas
+                .read(cx)
+                .with_view(|v| v.port_anchor(store.read(cx), id).unwrap().point);
+            point(px(p.x), px(p.y))
+        };
+        (port(out), port(input))
+    });
+    let mods = Modifiers::none();
+    let background = point(px(620.0), px(380.0));
+
+    visual.simulate_click(start_port, mods);
+    assert_eq!(
+        visual.update(|window, cx| canvas
+            .read(cx)
+            .port_visual_state(input, cx)
+            .compatible
+            .filter(|_| window.captured_pointer().is_none())),
+        Some(true)
+    );
+    visual.simulate_mouse_down(background, MouseButton::Right, mods);
+    visual.simulate_mouse_up(background, MouseButton::Right, mods);
+    visual.simulate_click(target_port, mods);
+    assert!(visual.update(|_, cx| store.read(cx).graph().edges.is_empty()));
+
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).port_visual_state(out, cx).compatible),
+        Some(true)
+    );
+    visual.deactivate_window();
+    let _ = visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).port_visual_state(out, cx).compatible),
+        None
+    );
+
+    visual.simulate_drag(
+        background,
+        point(px(660.0), px(410.0)),
+        MouseButton::Right,
+        mods,
+    );
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).viewport().pan),
+        CanvasPoint::new(40.0, 30.0)
+    );
+}
+
+#[open_gpui::test]
+fn modified_space_and_window_deactivation_do_not_latch_space_pan(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let (node, _, _) = spawn_demo_node(&mut graph, "Drag me", CanvasPoint::new(40.0, 60.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let source = store.clone();
+    let win = cx.open_window(size(px(900.0), px(600.0)), |_, cx| {
+        GraphCanvas::new(source, demo_registry(false), cx)
+    });
+    let mut visual = active_window(win.into(), cx);
+    let canvas = win.entity(&visual).unwrap();
+    let mods = Modifiers::none();
+    let space_down = |modifiers| KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers,
+            ..Keystroke::parse("space").unwrap()
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+    visual.simulate_click(point(px(600.0), px(380.0)), mods);
+    let secondary = visual.update(|_, cx| Modifiers::secondary_key(cx));
+    visual.simulate_event(space_down(secondary));
+    visual.simulate_drag(
+        point(px(100.0), px(72.0)),
+        point(px(150.0), px(102.0)),
+        MouseButton::Left,
+        mods,
+    );
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().nodes[&node].pos),
+        CanvasPoint::new(90.0, 90.0)
+    );
+
+    visual.simulate_event(space_down(mods));
+    visual.deactivate_window();
+    let _ = visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+    visual.simulate_drag(
+        point(px(150.0), px(102.0)),
+        point(px(190.0), px(132.0)),
+        MouseButton::Left,
+        mods,
+    );
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().nodes[&node].pos),
+        CanvasPoint::new(130.0, 120.0)
+    );
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).viewport()),
+        ViewportTransform::default()
+    );
+
+    let header = point(px(190.0), px(132.0));
+    let moved = point(px(230.0), px(162.0));
+    visual.simulate_mouse_down(header, MouseButton::Left, mods);
+    visual.simulate_mouse_move(moved, Some(MouseButton::Left), mods);
+    visual.deactivate_window();
+    let _ = visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+    visual.simulate_mouse_up(moved, MouseButton::Left, mods);
+    assert_eq!(
+        visual.update(|_, cx| store.read(cx).graph().nodes[&node].pos),
+        CanvasPoint::new(130.0, 120.0)
+    );
+}
+
+#[open_gpui::test]
+fn blueprint_binding_wins_over_interaction_config_and_custom_port_hit_area_is_used(
+    cx: &mut TestAppContext,
+) {
+    let mut graph = Graph::new();
+    let (_, _, out) = spawn_demo_node(&mut graph, "Source", CanvasPoint::new(40.0, 60.0));
+    let (_, input, _) = spawn_demo_node(&mut graph, "Target", CanvasPoint::new(400.0, 60.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let source = store.clone();
+    let context_target = Arc::new(std::sync::Mutex::new(None));
+    let received_target = context_target.clone();
+    let win = cx.open_window(size(px(900.0), px(600.0)), |_, cx| {
+        GraphCanvas::new(source, demo_registry(false), cx)
+            .with_input_preset(InputPreset::Blueprint)
+            .with_interaction_config(jellyflow::InteractionConfig::default())
+            .with_theme(GraphTheme {
+                port_hit_diameter: 80.0,
+                ..GraphTheme::dark()
+            })
+            .with_on_context_menu(move |event, _, _| {
+                *received_target.lock().unwrap() = Some(event.target);
+            })
+    });
+    let mut visual = active_window(win.into(), cx);
+    let canvas = win.entity(&visual).unwrap();
+    let (start_port, target_port) = visual.update(|_, cx| {
+        let port = |id| {
+            let p = canvas
+                .read(cx)
+                .with_view(|v| v.port_anchor(store.read(cx), id).unwrap().point);
+            point(px(p.x), px(p.y))
+        };
+        (port(out), port(input))
+    });
+    let mods = Modifiers::none();
+
+    visual.simulate_click(start_port, mods);
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).port_visual_state(input, cx).compatible),
+        None
+    );
+    let expanded_source = point(start_port.x - px(30.0), start_port.y);
+    let expanded_target = point(target_port.x + px(30.0), target_port.y);
+    visual.simulate_mouse_down(expanded_source, MouseButton::Left, mods);
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).port_visual_state(input, cx).compatible),
+        Some(true),
+    );
+    visual.simulate_mouse_move(expanded_target, Some(MouseButton::Left), mods);
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).port_visual_state(input, cx).candidate_valid),
+        Some(true),
+    );
+    visual.simulate_mouse_up(expanded_target, MouseButton::Left, mods);
+    assert_eq!(visual.update(|_, cx| store.read(cx).graph().edges.len()), 1);
+    visual.simulate_mouse_down(expanded_target, MouseButton::Right, mods);
+    visual.simulate_mouse_up(expanded_target, MouseButton::Right, mods);
+    assert_eq!(
+        *context_target.lock().unwrap(),
+        Some(ContextMenuTarget::Port(input))
+    );
+}
+
 #[open_gpui::test]
 fn typed_store_mounts_measures_drags_connects_and_selects_body(cx: &mut TestAppContext) {
     let registry = demo_registry(false);
@@ -113,8 +514,7 @@ fn typed_store_mounts_measures_drags_connects_and_selects_body(cx: &mut TestAppC
     let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
         GraphCanvas::new(store_clone, reg_clone, cx).with_input_preset(InputPreset::Mouse)
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // 1. Both nodes mounted & measured with zero JSON overhead
@@ -246,8 +646,7 @@ fn wheel_direction_pinch_zoom_drag_at_zoom_and_origin_alignment(cx: &mut TestApp
     let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
         GraphCanvas::new(store_clone, reg_clone, cx).with_input_preset(InputPreset::Mouse)
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // 1. Verify centered origin rect: top-left must be at (300 - W/2, 200 - H/2)
@@ -392,8 +791,7 @@ fn text_input_focus_isolation_and_overview_mode_port_preservation(cx: &mut TestA
     let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
         GraphCanvas::new(store_clone, reg_clone, cx).with_overview_zoom_threshold(Some(0.6))
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // Enter overview mode (zoom = 0.4 < 0.6) and drag n1 -> port anchor MUST move with n1!
@@ -584,8 +982,7 @@ fn typed_external_domain_and_context_menu_targets_work_with_zero_json(cx: &mut T
             },
         )
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // Right-click on the node -> ContextMenuTarget::Node(n1)
@@ -646,8 +1043,7 @@ fn wave3_resize_handle_source_reconnect_clipboard_minimap_and_controls(cx: &mut 
             .with_minimap(MiniMapConfig::default())
             .with_controls(CanvasControlsConfig::default())
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // 1. Select n1 and drag its BottomRight corner resize handle by (+60, +40)
@@ -838,8 +1234,7 @@ fn wave4_port_compatibility_rejection_badge_zoom_shortcuts_and_minimap_drag(
             .with_controls(CanvasControlsConfig::default())
             .with_grid_snap(Some(CanvasSize::new(24.0, 24.0)))
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // Grid snap getter/setter roundtrip
@@ -974,6 +1369,22 @@ fn wave4_port_compatibility_rejection_badge_zoom_shortcuts_and_minimap_drag(
         pan_mid.y < pan_start.y && pan_end.y < pan_mid.y,
         "expected monotonic pan.y decrease during minimap down-drag: start={pan_start:?} mid={pan_mid:?} end={pan_end:?}"
     );
+
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let count = notifications.clone();
+    let _subscription = visual.update(|_, cx| {
+        cx.observe(&canvas_entity, move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let minimap_point = point(px(830.0), px(600.0));
+    visual.simulate_mouse_down(minimap_point, MouseButton::Left, Modifiers::none());
+    assert!(visual.update(|window, _| window.captured_pointer().is_some()));
+    let before_cancel = notifications.load(Ordering::SeqCst);
+    visual.simulate_mouse_move(minimap_point, None, Modifiers::none());
+    assert!(visual.update(|window, _| window.captured_pointer().is_none()));
+    assert!(notifications.load(Ordering::SeqCst) > before_cancel);
+    visual.simulate_mouse_up(minimap_point, MouseButton::Left, Modifiers::none());
 }
 
 #[open_gpui::test]
@@ -1024,8 +1435,7 @@ fn wave5_group_frame_backdrop_drag_alt_detach_and_edge_route_change(cx: &mut Tes
                 ..Default::default()
             })
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // 1. Drag group header by (+50, +30) -> moves BOTH group frame and contained inner node!
@@ -1155,8 +1565,7 @@ fn wave6_edge_bend_drag_reset_focus_node_and_registry_search(cx: &mut TestAppCon
     let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
         GraphCanvas::new(store_clone, reg_clone, cx)
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // 2. Select SmoothStep edge and drag its midpoint bend handle by (+40, +35)
@@ -1281,8 +1690,7 @@ fn wave7_reentrant_callbacks_blueprint_right_click_vs_pan_and_space_pan_on_node(
                 wire_hits_cb.fetch_add(1, Ordering::SeqCst);
             })
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
     *canvas_slot.lock().unwrap() = Some(canvas_entity.downgrade());
 
@@ -1444,12 +1852,13 @@ fn wave7_backdrop_group_edge_click_marquee_context_menu_and_text_input_typing(
     let target_cb = Arc::clone(&last_target);
 
     let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
-        GraphCanvas::new(store_clone, reg_clone, cx).with_on_context_menu(move |ev, _, _| {
-            *target_cb.lock().unwrap() = Some(ev.target);
-        })
+        GraphCanvas::new(store_clone, reg_clone, cx)
+            .with_overview_zoom_threshold(Some(0.6))
+            .with_on_context_menu(move |ev, _, _| {
+                *target_cb.lock().unwrap() = Some(ev.target);
+            })
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let canvas_entity = win.entity(&visual).unwrap();
 
     // 1. Clicking edge midpoint INSIDE GroupFrame selects the edge!
@@ -1570,6 +1979,49 @@ fn wave7_backdrop_group_edge_click_marquee_context_menu_and_text_input_typing(
         text_after, "hello",
         "Backspace inside focused TextInput must edit the text input value"
     );
+
+    visual.simulate_click(input_pt, Modifiers::none());
+    visual.update(|window, cx| {
+        let focus = canvas_entity.read(cx).focus_handle(cx);
+        assert!(focus.contains_focused(window, cx) && !focus.is_focused(window));
+    });
+    let second_body = point(
+        px(r2.origin.x + r2.size.width * 0.5),
+        px(r2.origin.y + 38.0),
+    );
+    visual.simulate_click(second_body, Modifiers::none());
+    visual.update(|window, cx| {
+        let canvas = canvas_entity.read(cx);
+        assert!(canvas.is_node_selected(n2));
+        assert!(canvas.focus_handle(cx).is_focused(window));
+    });
+    visual.simulate_keystrokes("backspace");
+    visual.update(|_, cx| {
+        let graph = store.read(cx).graph();
+        assert!(!graph.nodes.contains_key(&n2));
+        assert_eq!(graph.nodes[&n1].data.text, text_after);
+        canvas_entity.update(cx, |canvas, cx| {
+            assert!(canvas.undo(cx));
+            canvas.set_viewport(
+                ViewportTransform::new(CanvasPoint::default(), 0.4).unwrap(),
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+
+    visual.simulate_click(point(px(mid.x * 0.4), px(mid.y * 0.4)), Modifiers::none());
+    assert!(visual.update(|_, cx| canvas_entity.read(cx).selection().edges.contains(&edge_id)));
+    visual.simulate_drag(
+        point(px(400.0 * 0.4), px(65.0 * 0.4)),
+        point(
+            px((r2.origin.x + r2.size.width + 10.0) * 0.4),
+            px((r2.origin.y + r2.size.height + 10.0) * 0.4),
+        ),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert!(visual.update(|_, cx| canvas_entity.read(cx).is_node_selected(n2)));
 }
 
 #[cfg(feature = "ui-components")]
@@ -1638,8 +2090,7 @@ fn wave7_standalone_huds_reactivity_and_ui_component_theme_modes(cx: &mut TestAp
             controls,
         }
     });
-    let mut visual = open_gpui::VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    let mut visual = active_window(win.into(), cx);
     let shell = win.entity(&visual).unwrap();
 
     // Verify viewport_size measured and Dark/Light/HighContrast themes resolve distinctly

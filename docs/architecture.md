@@ -22,13 +22,13 @@ Jellyflow separates **graph document facts** from **ephemeral view geometry**:
    - `overlay` paints `EdgeAboveNodes` (selected and hovered edges above nodes), post-flush alignment guides, marquee selection box, and live connection preview wire with arrowhead, while registering Capture-phase active drag listeners, hitbox-gated Bubble hover + `MouseExitEvent`, and `window.on_pointer_cancel`.
    - Screen-space interactive handles (4-corner resize handles, floating edge reconnect knobs, orthogonal/smooth-step midpoint bend handles, rejection-reason badges) and floating `MiniMap` / `CanvasControls` HUDs paint above the overlay.
 3. **Event Isolation, Callbacks & Input**:
-   - Foreground `NodeFrameElement` selects and raises a node on body click without stealing focus from active inner inputs (`TextInput`/`NumberInput`/`Select`) or starting a card drag; only `NodeContext::drag_handle` initiates dragging.
+   - Clicking a foreground node body selects and raises the node and focuses the canvas when the child leaves the mouse-down default enabled. Inner inputs can retain focus by preventing that default. In the full node view, `NodeContext::drag_handle` starts card dragging.
    - `Space + Left` pan intercepts in Capture phase so panning works even when starting over a node.
    - In `InputPreset::Blueprint` (`right_button_pan: true`), right-button drag past threshold pans while zero-drag right-click emits `on_context_menu`.
    - `on_context_menu` and `on_wire_drop` are dispatched via `window.defer` outside `GraphCanvas`'s entity update lease, so callbacks may safely read or update `GraphCanvas` without re-entrant borrow panics.
    - Context-menu and idle hover picking match visual layer order: `Port -> Foreground node (z >= 0) -> Edge -> Backdrop node (z < 0) -> Background`.
    - `GraphCanvas::on_scroll` honors `window.default_prevented()` so inner `ScrollArea`s scroll without zooming the canvas, and `on_pinch` supports native trackpad pinch-to-zoom.
-4. **Dynamic Theming**: `ThemeProvider` supports `Fixed`, `SystemAppearance` (subscribing via `observe_window_appearance`), custom `Dynamic`, and `ThemeProvider::ui_components()` (tracking `open-gpui-ui-components`'s `ThemeResolver::current_snapshot`). Standalone `MiniMap` and `CanvasControls` views observe their bound `GraphCanvas` entity reactively.
+4. **Dynamic Theming**: `ThemeProvider` supports `Fixed`, `SystemAppearance` (subscribing via `observe_window_appearance`), custom `Dynamic`, and `ThemeProvider::ui_components()` (tracking `open-gpui-ui-components`'s `ThemeResolver::current` during rendering). Standalone `MiniMap` and `CanvasControls` views observe their bound `GraphCanvas` entity reactively.
 
 ## 3. Auto Layout & Alignment
 

@@ -13,7 +13,7 @@ use open_gpui::{Bounds, ElementGeometry, Pixels, Point};
 #[derive(Debug, Default)]
 struct FrameGeometryState {
     scene_bounds: Option<Bounds<Pixels>>,
-    had_scene_bounds: bool,
+    scene_size_at_render: Option<ViewSize>,
     scene_geometry: Option<ElementGeometry>,
     viewport: ViewportTransform,
     nodes: BTreeMap<NodeId, PendingNodeMeasurement>,
@@ -37,10 +37,12 @@ pub(crate) struct SceneGeometryBridge {
 }
 
 impl SceneGeometryBridge {
-    pub fn begin_frame(&self, viewport: ViewportTransform) {
+    pub fn begin_frame(&self, viewport: ViewportTransform) -> ViewSize {
         let mut state = self.inner.borrow_mut();
         state.viewport = viewport;
         state.nodes.clear();
+        state.scene_size_at_render = state.scene_bounds.map(scene_size);
+        state.scene_size_at_render.unwrap_or_default()
     }
 
     pub fn set_scene_geometry(&self, bounds: Bounds<Pixels>, geometry: ElementGeometry) {
@@ -49,16 +51,15 @@ impl SceneGeometryBridge {
         state.scene_geometry = Some(geometry);
     }
 
-    /// Returns `true` once when `scene_bounds` transitions from `None` to `Some`, allowing Frame 1
-    /// to schedule a single follow-up render with exact viewport bounds (labels, handles, culling).
-    pub fn take_scene_bounds_initialized(&self) -> bool {
-        let mut state = self.inner.borrow_mut();
-        if state.scene_bounds.is_some() && !state.had_scene_bounds {
-            state.had_scene_bounds = true;
-            true
-        } else {
-            false
-        }
+    pub fn scene_size_changed_since_render(&self) -> bool {
+        const SIZE_EPSILON: f32 = 0.25;
+        let state = self.inner.borrow();
+        state.scene_bounds.map(scene_size).is_some_and(|current| {
+            state.scene_size_at_render.is_none_or(|previous| {
+                (current.width - previous.width).abs() > SIZE_EPSILON
+                    || (current.height - previous.height).abs() > SIZE_EPSILON
+            })
+        })
     }
 
     pub fn zoom(&self) -> f32 {
@@ -69,9 +70,8 @@ impl SceneGeometryBridge {
         self.inner
             .borrow()
             .scene_bounds
-            .map_or(ViewSize::new(0.0, 0.0), |b| {
-                ViewSize::new(b.size.width.as_f32(), b.size.height.as_f32())
-            })
+            .map(scene_size)
+            .unwrap_or_default()
     }
 
     /// Converts window-space coordinates into canvas-local view coordinates using GPUI's
@@ -188,4 +188,8 @@ impl SceneGeometryBridge {
         }
         (any_changed, origin_size_changed)
     }
+}
+
+fn scene_size(bounds: Bounds<Pixels>) -> ViewSize {
+    ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32())
 }

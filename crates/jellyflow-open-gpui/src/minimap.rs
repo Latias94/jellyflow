@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphStore, ViewPoint, ViewRect};
 use open_gpui::{
-    AnyElement, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, HitboxBehavior,
+    AnyElement, App, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, HitboxBehavior,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, PathBuilder, Pixels, Point, PointerCancelEvent, PointerCaptureHandle, Render,
     ScrollWheelIntent, Styled, Subscription, WeakEntity, Window, canvas, div, fill, outline, point,
@@ -409,8 +409,10 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                         && down_hitbox.is_mouse_event_target(window)
                     {
                         cx.stop_propagation();
-                        if let Some(cap) = &down_capture {
-                            let _ = window.capture_pointer(cap, MouseButton::Left);
+                        if let Some(cap) = &down_capture
+                            && window.capture_pointer(cap, MouseButton::Left).is_err()
+                        {
+                            return;
                         }
                         let clicked = proj.unproject_point(ev.position);
                         let grab_offset = if let Some(vp) = visible_canvas
@@ -439,17 +441,28 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                     }
                 });
 
+                let end_drag = {
+                    let drag_state = Rc::clone(&drag_state);
+                    let canvas_weak = canvas_weak.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        *drag_state.borrow_mut() = MiniMapDragState::default();
+                        if let Some(cap) = &map_capture {
+                            let _ = window.release_pointer(cap);
+                        }
+                        if let Some(canvas) = canvas_weak.upgrade() {
+                            canvas.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                };
+
                 let move_drag = Rc::clone(&drag_state);
                 let move_canvas = canvas_weak.clone();
-                let move_capture = map_capture;
+                let end_on_move = end_drag.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                     let state = *move_drag.borrow();
                     if phase == DispatchPhase::Capture && state.active {
                         if ev.pressed_button != Some(MouseButton::Left) {
-                            *move_drag.borrow_mut() = MiniMapDragState::default();
-                            if let Some(cap) = &move_capture {
-                                let _ = window.release_pointer(cap);
-                            }
+                            end_on_move(window, cx);
                             return;
                         }
                         if let Some(locked) = state.locked_proj {
@@ -467,36 +480,21 @@ fn render_minimap_panel<S: CanvasDataSource + 'static>(
                 });
 
                 let up_drag = Rc::clone(&drag_state);
-                let up_canvas = canvas_weak.clone();
-                let up_capture = map_capture;
+                let end_on_up = end_drag.clone();
                 window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture
                         && ev.button == MouseButton::Left
                         && up_drag.borrow().active
                     {
-                        *up_drag.borrow_mut() = MiniMapDragState::default();
-                        if let Some(cap) = &up_capture {
-                            let _ = window.release_pointer(cap);
-                        }
                         cx.stop_propagation();
-                        if let Some(canvas_entity) = up_canvas.upgrade() {
-                            canvas_entity.update(cx, |_, cx| cx.notify());
-                        }
+                        end_on_up(window, cx);
                     }
                 });
 
                 let cancel_drag = Rc::clone(&drag_state);
-                let cancel_canvas = canvas_weak.clone();
-                let cancel_capture = map_capture;
                 window.on_pointer_cancel(move |_ev: &PointerCancelEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture && cancel_drag.borrow().active {
-                        *cancel_drag.borrow_mut() = MiniMapDragState::default();
-                        if let Some(cap) = &cancel_capture {
-                            let _ = window.release_pointer(cap);
-                        }
-                        if let Some(canvas_entity) = cancel_canvas.upgrade() {
-                            canvas_entity.update(cx, |_, cx| cx.notify());
-                        }
+                        end_drag(window, cx);
                     }
                 });
             }

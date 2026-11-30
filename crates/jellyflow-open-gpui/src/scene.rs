@@ -10,8 +10,8 @@ use open_gpui::{
     AnyElement, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, Entity,
     GlobalElementId, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, IntoElement,
     LayoutId, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Path,
-    Pixels, PointerCancelEvent, Styled, WeakEntity, Window, canvas, div, fill, outline, point, px,
-    size,
+    Pixels, PointerCancelEvent, PointerCaptureHandle, Styled, WeakEntity, Window, canvas, div,
+    fill, outline, point, px, size,
 };
 
 use crate::canvas::{CanvasDataSource, EdgeStyleResolver, GraphCanvas};
@@ -89,7 +89,7 @@ impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
             .map(|id| (id, view.node_size(id)))
             .collect();
         let (flushed, origin_size_changed) = self.bridge.flush_into_view(src, &mut view);
-        let bounds_initialized = self.bridge.take_scene_bounds_initialized();
+        let scene_size_changed = self.bridge.scene_size_changed_since_render();
         let selected_size_changed = selected_prev
             .into_iter()
             .any(|(id, prev)| view.node_size(id) != prev);
@@ -101,27 +101,24 @@ impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
         }
         drop(view);
 
-        if self.fit_on_first_frame.get() && (flushed || bounds_initialized) {
+        let fit = self.fit_on_first_frame.get() && self.bridge.viewport_size().is_positive_finite();
+        if fit {
             self.fit_on_first_frame.set(false);
-            let weak = self.canvas_weak.clone();
-            window.on_next_frame(move |_, cx| {
-                if let Some(e) = weak.upgrade() {
-                    e.update(cx, |this, cx| {
-                        this.fit_view(false, cx);
-                    });
-                }
-            });
-        } else if bounds_initialized
+        }
+        if fit
+            || scene_size_changed
             || origin_size_changed
             || selected_size_changed
             || (flushed && self.has_edge_chrome)
         {
-            // Schedule 1 follow-up frame when scene bounds initialize on Frame 1 or measured
-            // sizes settle so labels, handles, non-zero origins, and culling reflect exact bounds.
             let weak = self.canvas_weak.clone();
             window.on_next_frame(move |_, cx| {
                 if let Some(e) = weak.upgrade() {
-                    e.update(cx, |_, cx| cx.notify());
+                    e.update(cx, |this, cx| {
+                        if !fit || !this.fit_view(false, cx) {
+                            cx.notify();
+                        }
+                    });
                 }
             });
         }
@@ -327,12 +324,10 @@ pub(crate) fn render_edge_layer<S: CanvasDataSource + 'static>(
 /// Renders the overlay canvas: paints `EdgeAboveNodes`, post-flush alignment guides (drag &
 /// resize), marquee selection box, active connection preview wire with arrowhead, and registers
 /// Capture-phase active drag + hitbox-gated Bubble hover + MouseExit + PointerCancel listeners.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
     canvas_weak: WeakEntity<GraphCanvas<S>>,
     controller: Rc<RefCell<CanvasController>>,
-    captured_button: Rc<Cell<Option<MouseButton>>>,
-    pending_right_click: Rc<Cell<Option<ViewPoint>>>,
+    pointer_capture: PointerCaptureHandle,
     frame_scene: Rc<RefCell<FrameSceneState>>,
     view: Rc<RefCell<CanvasView>>,
     theme: GraphTheme,
@@ -342,17 +337,14 @@ pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
         move |bounds, hitbox, window, _cx| {
             let move_entity = canvas_weak.clone();
             let move_ctrl = Rc::clone(&controller);
-            let move_pending_right = Rc::clone(&pending_right_click);
             let move_hitbox = hitbox.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                let is_active = !move_ctrl.borrow().is_idle() || move_pending_right.get().is_some();
-                if is_active {
+                let captured = pointer_capture.is_captured(window);
+                if captured || !move_ctrl.borrow().is_idle() {
                     if phase == DispatchPhase::Capture
                         && let Some(entity) = move_entity.upgrade()
                     {
-                        if move_ctrl.borrow().is_pointer_captured()
-                            || move_pending_right.get().is_some()
-                        {
+                        if captured {
                             cx.stop_propagation();
                         }
                         entity.update(cx, |this, cx| {
@@ -392,21 +384,16 @@ pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
             });
 
             let up_entity = canvas_weak.clone();
-            let up_ctrl = Rc::clone(&controller);
-            let up_btn = Rc::clone(&captured_button);
-            let up_pending_right = Rc::clone(&pending_right_click);
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                let captured =
-                    up_ctrl.borrow().is_pointer_captured() || up_pending_right.get().is_some();
-                let matches_button = up_btn.get().is_none_or(|b| b == ev.button);
-                if captured
-                    && matches_button
-                    && phase == DispatchPhase::Capture
+                if phase == DispatchPhase::Capture
+                    && window.captured_pointer().is_some_and(|capture| {
+                        capture.handle() == pointer_capture && capture.button() == ev.button
+                    })
                     && let Some(entity) = up_entity.upgrade()
                 {
                     cx.stop_propagation();
                     entity.update(cx, |this, cx| {
-                        this.handle_pointer_up(ev.button, ev.position, window, cx);
+                        this.handle_pointer_up(ev.position, window, cx);
                     });
                 }
             });

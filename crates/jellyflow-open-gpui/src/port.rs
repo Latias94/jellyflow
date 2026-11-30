@@ -61,7 +61,7 @@ impl PortHandle {
             node,
             port,
             side,
-            hit_diameter: hit_diameter.max(12.0),
+            hit_diameter,
             bridge,
             on_press,
             child: Some(child.into_any_element()),
@@ -107,10 +107,7 @@ impl Element for PortHandle {
         self.bridge
             .record_port(self.node, self.port, bounds, self.side);
 
-        // Expand interactive hit area inversely by viewport zoom so the hit target stays forgiving
-        // across zoom levels without ballooning onto adjacent node inputs.
-        let zoom = self.bridge.zoom().max(0.05);
-        let target_layout = (self.hit_diameter / zoom).clamp(12.0, 28.0);
+        let target_layout = port_hit_layout_size(self.hit_diameter, self.bridge.zoom());
         let w = bounds.size.width.max(px(target_layout));
         let h = bounds.size.height.max(px(target_layout));
         let hit_bounds = Bounds::new(
@@ -150,6 +147,16 @@ impl Element for PortHandle {
             },
         );
     }
+}
+
+pub(crate) fn port_hit_layout_size(diameter: f32, zoom: f32) -> f32 {
+    let diameter = diameter.max(12.0);
+    let max_layout = if diameter.is_finite() {
+        diameter.max(28.0)
+    } else {
+        28.0
+    };
+    (diameter / zoom.max(0.05)).clamp(12.0, max_layout)
 }
 
 /// Renders the default visual dot/square/diamond marker for a port handle.
@@ -211,11 +218,7 @@ pub fn port_marker(
                         line_join: LineJoin::Round,
                         ..Default::default()
                     }));
-                stroke_builder.move_to(top);
-                stroke_builder.line_to(right);
-                stroke_builder.line_to(bottom);
-                stroke_builder.line_to(left);
-                stroke_builder.line_to(top);
+                stroke_builder.add_polygon(&[top, right, bottom, left], true);
                 if let Ok(path) = stroke_builder.build() {
                     window.paint_path(path, border);
                 }
