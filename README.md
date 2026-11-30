@@ -1,20 +1,33 @@
 # Jellyflow
 
-Headless Rust node-graph engine and native [Open GPUI](https://github.com/Latias94/open-gpui) canvas adapter.
+Headless Rust node-graph engine and native Open GPUI canvas adapter. [Open GPUI](https://github.com/Latias94/open-gpui)
+
+This overview covers the v0.6 architecture. The workspace crates and showcase currently declare package version `0.5.0`. [Workspace manifest](Cargo.toml) · [Showcase manifest](examples/canvas-jellyflow/Cargo.toml)
 
 ```text
-Graph / GraphSource -> CanvasView + CanvasController -> GraphCanvas<S> (or any UI adapter)
+Graph / GraphSource -> CanvasView + CanvasInputSession -> GraphCanvas<S> (or any UI adapter)
 ```
 
 ## Workspace
 
 | Crate | Role |
 | --- | --- |
-| `jellyflow` | Portable generic `Graph<N, E, P>`, synchronous `GraphStore` with incremental adjacency index + delta undo/redo + atomic transactions, `GraphSource` / `GraphChange` controlled-or-uncontrolled contract, `CanvasView` ephemeral layout & route cache, spatial grid, edge routing & hit testing, and synchronous `CanvasController`. |
+| `jellyflow` | Typed `Graph<N, E, P>`, synchronous `GraphStore` with atomic transactions and delta undo/redo, and the `GraphSource` / `GraphChange` contract. `CanvasView` caches geometry and routes, `scene` plans node layout, edge paint, and minimap projection, `input` handles gesture arbitration, and `viewport` supplies `ViewportAnimator`. |
 | `jellyflow-layout` | Optional headless layout algorithms (`Dag` via `dugong`, `TidyTree`, `RadialMindMap`, `Freeform`) plus `align_nodes`, `distribute_nodes`, and `group_bounds_for_nodes`. |
-| `jellyflow-open-gpui` | Strongly typed native retained Open GPUI canvas (`GraphCanvas<S>`), zero-JSON `NodeContext<S>`, searchable `NodeRegistry<S>`, `NodeCard` + backdrop `GroupFrame` (`z_index < 0` with spatial drag & Alt-detach), zoom-invariant `PortHandle` with live compatibility highlighting, layered zero-lag `PathBuilder` edges with `EdgeAboveNodes` + rejection badges + midpoint bend handles, zoom-invariant 4-corner resize handles, selected-edge reconnect knobs, `focus_node`/`focus_nodes`, `Cmd/Ctrl+C/V/D/0/+/-` shortcuts, built-in `MiniMap` + `CanvasControls`, smooth `SubtreeTransform` zoom + pinch, and dynamic `ThemeProvider`. |
+| `jellyflow-open-gpui` | Retained `GraphCanvas<S>` with a typed `NodeRegistry<S>`, `NodeCard` and `GroupFrame` widgets, and zoom-invariant handles. Separate modules handle native input, focus, and same-frame rendering. Compose `MiniMap`, `CanvasControls`, and slots for the background, edge labels, node toolbars, HUDs, and connection preview styling. |
 
-`jellyflow` and `jellyflow-layout` contain zero `unsafe` code, zero UI framework dependencies, and zero mandatory `serde_json` dependency (`json` feature is opt-in).
+Camera commands are instant by default. Opt into `ViewportTransition` for fit, focus, or zoom. With canvas focus, `Tab` and `Shift+Tab` cycle through selectable nodes. New UI adapters can use the same two-phase frame plans, input session, and navigation APIs with a typed store or application domain. [Architecture](docs/architecture.md) · [Building a new UI adapter](docs/architecture.md#6-building-a-new-ui-adapter)
+
+## Feature Matrix
+
+| Package | Default features | Opt-in features |
+| --- | --- | --- |
+| `jellyflow` | None | `json` enables `GraphStore::from_json` and `to_json_pretty`. |
+| `jellyflow-layout` | None | None. |
+| `jellyflow-open-gpui` | None | `ui-components` enables theming through `ThemeProvider::ui_components()`. |
+| `open-gpui-canvas-jellyflow` | None | `real-window-smoke` enables the smoke binary. The showcase enables `jellyflow-open-gpui/ui-components` in its dependencies. |
+
+The headless crates deny unsafe code and have UI-free, JSON-free normal dependency trees with default features disabled. [CI boundary check](.github/workflows/ci.yml)
 
 ## Quickstart (Headless)
 
@@ -38,9 +51,9 @@ assert!(store.graph().edges.is_empty());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Strongly Typed Open GPUI Node (~35 Lines, Zero JSON)
+## Strongly Typed Open GPUI Node
 
-Parameterize `GraphCanvas<S>`, `NodeRegistry<S>`, and `NodeContext<S>` directly on your typed `GraphStore<MyNode, MyEdge, MyPort>` or external domain `Entity<MyProject>`:
+Use `GraphCanvas<S>`, `NodeRegistry<S>`, and `NodeContext<S>` with a typed `GraphStore<MyNode, MyEdge, MyPort>` or a domain type implementing `CanvasDataSource`. The canvas takes an `Entity<S>`, and node views access the typed source through their context. [GPUI data source](crates/jellyflow-open-gpui/src/canvas/data.rs) · [Node context](crates/jellyflow-open-gpui/src/node/context.rs)
 
 ```rust,ignore
 type AppStore = GraphStore<MyNode, (), SignalType>;
@@ -55,11 +68,12 @@ registry.register(
 );
 ```
 
-Inside `Render`:
-- Borrow typed data with zero cloning: `ctx.node_data(cx)`
-- Edit synchronously (with coalesced delta undo): `ctx.update_node_data_coalesced(cx, "factor", |d| ...)`
-- Batch multi-op edits into 1 undo step: `ctx.transaction(cx, |tx| { ... })`
-- Render a self-measuring zoom-invariant port handle: `ctx.port("a", cx)`
+Inside `Render`, use the typed context to read node data and build port handles.
+
+- Borrow node data directly with `ctx.node_data(cx)`.
+- Apply synchronous edits with coalesced undo using `ctx.update_node_data_coalesced(cx, "factor", |d| ...)`.
+- Batch edits into one undo step with `ctx.transaction(cx, |tx| { ... })`.
+- Render a self-measuring, zoom-invariant port handle with `ctx.port("a", cx)`.
 
 ## Run the Flagship Example
 
@@ -71,7 +85,11 @@ cargo run --manifest-path examples/canvas-jellyflow/Cargo.toml
 cargo run --manifest-path examples/canvas-jellyflow/Cargo.toml -- --workflow
 ```
 
+Use the grid button to cycle through **Grid Lines**, **Grid Dots**, and **Grid Cross**. Quick Search jumps (`Cmd/Ctrl+K`) and **Fit View** use `ViewportTransition::FAST`. The selected-node toolbar offers **Duplicate Node**, **Wrap in Group**, and **Delete Node** where applicable. In Workflow mode, a condition chip on a hovered or selected edge offers **Reset Edge Bend** for a custom bend or **Delete Edge** for a deletable, unbent edge. [Showcase app](examples/canvas-jellyflow/src/app.rs)
+
 ## Development Gates
+
+The all-features nextest suites contain **76 workspace tests** and **5 showcase tests**.
 
 ```sh
 cargo fmt --all --check
@@ -83,6 +101,20 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
 cargo nextest run --manifest-path examples/canvas-jellyflow/Cargo.toml --all-features --locked
 cargo clippy --manifest-path examples/canvas-jellyflow/Cargo.toml --all-targets --all-features --locked -- -D warnings
+cargo bench --no-run --locked
 ```
 
-See [docs/architecture.md](docs/architecture.md) for ownership boundaries and controlled external-domain integration.
+Check that the normal dependency trees of both headless crates exclude `open-gpui`, `egui`, `iced`, `winit`, and `serde_json`. [CI boundary check](.github/workflows/ci.yml)
+
+```sh
+cargo tree --locked --no-default-features --edges normal -p jellyflow
+cargo tree --locked --no-default-features --edges normal -p jellyflow-layout
+```
+
+Run both real-window smoke modes on a machine with an active display. [Showcase manifest](examples/canvas-jellyflow/Cargo.toml)
+
+```sh
+cargo build --manifest-path examples/canvas-jellyflow/Cargo.toml --bin open-gpui-real-window-smoke --locked --features real-window-smoke
+examples/canvas-jellyflow/target/debug/open-gpui-real-window-smoke
+examples/canvas-jellyflow/target/debug/open-gpui-real-window-smoke --workflow
+```

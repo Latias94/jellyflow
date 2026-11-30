@@ -10,8 +10,9 @@ use jellyflow_layout::{
     distribute_nodes, group_bounds_for_nodes, layout_dag,
 };
 use jellyflow_open_gpui::{
-    CanvasContextMenuEvent, CanvasControlsConfig, ContextMenuTarget, GraphCanvas, GraphTheme,
-    InputPreset, MiniMapConfig, ThemeProvider,
+    BackgroundVariant, CanvasContextMenuEvent, CanvasControlsConfig, ContextMenuTarget,
+    GraphCanvas, GraphTheme, InputPreset, MiniMapConfig, ThemeProvider, ToolbarPlacement,
+    ViewportTransition,
 };
 use open_gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -28,6 +29,8 @@ use crate::nodes::{
     instantiate_showcase_node, make_group_frame, shader_demo_store, signal_type_for_kind,
     workflow_demo_store,
 };
+
+mod chrome;
 
 type MenuAction = Box<dyn Fn(&mut ShowcaseApp, &mut Window, &mut Context<ShowcaseApp>)>;
 
@@ -234,6 +237,18 @@ impl ShowcaseApp {
         cx.notify();
     }
 
+    fn cycle_background(&mut self, cx: &mut Context<Self>) {
+        self.canvas.update(cx, |canvas, cx| {
+            let next = match canvas.background_variant() {
+                BackgroundVariant::Lines => BackgroundVariant::Dots,
+                BackgroundVariant::Dots => BackgroundVariant::Cross,
+                BackgroundVariant::Cross | BackgroundVariant::None => BackgroundVariant::Lines,
+            };
+            canvas.set_background_variant(next, cx);
+        });
+        cx.notify();
+    }
+
     fn build_canvas(
         mode: DemoMode,
         store: Entity<ShowcaseStore>,
@@ -242,18 +257,22 @@ impl ShowcaseApp {
     ) -> Entity<GraphCanvas<ShowcaseStore>> {
         let weak_wire = cx.weak_entity();
         let weak_menu = cx.weak_entity();
+        let weak_toolbar = cx.weak_entity();
         let preset = match mode {
             DemoMode::Shader => InputPreset::Blueprint,
             DemoMode::Workflow => InputPreset::Dify,
         };
         cx.new(|cx| {
-            GraphCanvas::new(store, registry, cx)
+            let canvas = GraphCanvas::new(store, registry, cx)
                 .with_theme_provider(ThemeProvider::ui_components())
                 .with_input_preset(preset)
                 .with_fit_on_first_frame(true)
                 .with_minimap(MiniMapConfig::default())
                 .with_controls(CanvasControlsConfig::default())
                 .with_edge_style_resolver(edge_style_for_signal)
+                .with_node_toolbar(ToolbarPlacement::Top, 8.0, move |context, _, cx| {
+                    chrome::node_toolbar(context, &weak_toolbar, cx)
+                })
                 .with_on_wire_drop(move |drop, _, cx| {
                     if let Some(app) = weak_wire.upgrade() {
                         app.update(cx, |this, cx| {
@@ -273,7 +292,12 @@ impl ShowcaseApp {
                             cx.notify();
                         });
                     }
-                })
+                });
+            if mode == DemoMode::Workflow {
+                canvas.with_edge_label_renderer(chrome::workflow_edge_label)
+            } else {
+                canvas
+            }
         })
     }
 
@@ -292,12 +316,14 @@ impl ShowcaseApp {
             DemoMode::Workflow => workflow_demo_store(&self.registry),
         };
         self.store = cx.new(|_| next_store);
+        let background = self.canvas.read(cx).background_variant();
         self.canvas = Self::build_canvas(mode, self.store.clone(), self.registry.clone(), cx);
-        if self.snap_to_grid {
-            self.canvas.update(cx, |canvas, cx| {
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.set_background_variant(background, cx);
+            if self.snap_to_grid {
                 canvas.set_grid_snap(Some(CanvasSize::new(24.0, 24.0)), cx);
-            });
-        }
+            }
+        });
         cx.notify();
     }
 
@@ -658,13 +684,7 @@ impl ShowcaseApp {
     fn activate_top_palette_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let matches = self.palette_matches(cx);
         if let Some((nid, _)) = matches.existing.first() {
-            let nid = *nid;
-            self.palette_open = false;
-            self.canvas.update(cx, |c, cx| {
-                c.focus_node(nid, true, cx);
-            });
-            cx.focus_view(&self.canvas, window);
-            cx.notify();
+            self.jump_to_node(*nid, window, cx);
         } else if let Some((kind, _)) = matches.spawn_defs.first() {
             let kind = kind.clone();
             self.palette_open = false;
@@ -672,6 +692,21 @@ impl ShowcaseApp {
             cx.focus_view(&self.canvas, window);
             cx.notify();
         }
+    }
+
+    fn jump_to_node(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        cx.focus_view(&self.canvas, window);
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.focus_node_animated(node, 48.0, ViewportTransition::FAST, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn fit_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.fit_view_animated(false, ViewportTransition::FAST, window, cx);
+        });
     }
 
     fn render_context_menu(
@@ -717,14 +752,7 @@ impl ShowcaseApp {
                     "Auto Layout".into(),
                     Box::new(|this, _, cx| this.run_auto_layout(cx)),
                 ));
-                items.push((
-                    "Fit View".into(),
-                    Box::new(|this, _, cx| {
-                        this.canvas.update(cx, |c, cx| {
-                            c.fit_view(false, cx);
-                        });
-                    }),
-                ));
+                items.push(("Fit View".into(), Box::new(Self::fit_canvas)));
                 "Canvas"
             }
             ContextMenuTarget::Node(node_id) => {
@@ -1050,12 +1078,7 @@ impl ShowcaseApp {
                         .variant(ButtonVariant::Ghost)
                         .with_size(Size::Small)
                         .on_activate(on_btn(weak.clone(), move |this, window, cx| {
-                            this.palette_open = false;
-                            this.canvas.update(cx, |c, cx| {
-                                c.focus_node(nid, true, cx);
-                            });
-                            cx.focus_view(&this.canvas, window);
-                            cx.notify();
+                            this.jump_to_node(nid, window, cx);
                         })),
                 );
             }
@@ -1138,6 +1161,12 @@ impl Render for ShowcaseApp {
         let bar_bg = graph_theme.node_header_bg;
         let border = graph_theme.node_border;
         let weak = cx.weak_entity();
+        let background = match self.canvas.read(cx).background_variant() {
+            BackgroundVariant::Lines => "Grid Lines",
+            BackgroundVariant::Dots => "Grid Dots",
+            BackgroundVariant::Cross => "Grid Cross",
+            BackgroundVariant::None => "Grid Off",
+        };
 
         let toolbar = div()
             .flex()
@@ -1231,11 +1260,7 @@ impl Render for ShowcaseApp {
                         Button::new("fit-view", "Fit View")
                             .variant(ButtonVariant::Ghost)
                             .with_size(Size::Small)
-                            .on_activate(on_btn(weak.clone(), |this, _, cx| {
-                                this.canvas.update(cx, |c, cx| {
-                                    c.fit_view(false, cx);
-                                });
-                            })),
+                            .on_activate(on_btn(weak.clone(), Self::fit_canvas)),
                     )
                     .child(
                         Button::new("undo", "Undo")
@@ -1278,6 +1303,14 @@ impl Render for ShowcaseApp {
                                 this.toggle_grid_snap(cx);
                             },
                         )),
+                    )
+                    .child(
+                        Button::new("background-cycle", background)
+                            .variant(ButtonVariant::Ghost)
+                            .with_size(Size::Small)
+                            .on_activate(on_btn(weak.clone(), |this, _, cx| {
+                                this.cycle_background(cx);
+                            })),
                     )
                     .child(
                         Button::new(

@@ -1,7 +1,10 @@
+use std::time::Duration;
+
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, EdgeRoute, GraphChange, NodeId, ViewportTransform,
+    CanvasPoint, CanvasRect, CanvasSize, EdgePathAnchor, EdgeRoute, GraphChange, NodeId, ViewPoint,
+    ViewportTransform,
 };
-use jellyflow_open_gpui::GraphTheme;
+use jellyflow_open_gpui::{BackgroundVariant, GraphTheme};
 use open_gpui::{
     Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, TestAppContext,
     VisualTestContext, accesskit, point, px, size,
@@ -11,6 +14,20 @@ use open_gpui_canvas_jellyflow::nodes::make_group_frame;
 use open_gpui_ui_components::ThemeMode;
 use open_gpui_ui_components::gpui_adapter::init_text_input;
 use open_gpui_ui_components::theme::set_app_theme_mode;
+
+fn settle_showcase(visual: &mut VisualTestContext) {
+    visual.run_until_parked();
+    // Finish the FAST transition and expire GPUI's high-rate input presentation interval.
+    visual
+        .background_executor
+        .advance_clock(Duration::from_secs(1));
+    for _ in 0..6 {
+        if !visual.simulate_scheduled_frame() {
+            break;
+        }
+    }
+    assert!(!visual.frame_scheduled());
+}
 
 #[open_gpui::test]
 fn shader_and_workflow_demos_mount_measure_and_toggle_theme(cx: &mut TestAppContext) {
@@ -218,7 +235,7 @@ fn search_shortcut_works_at_launch_and_enter_activates_the_focused_result(cx: &m
         open_showcase_window(cx, DemoMode::Shader, (1180.0, 720.0)).unwrap()
     });
     let mut visual = VisualTestContext::from_window(win.into(), cx);
-    visual.run_until_parked();
+    settle_showcase(&mut visual);
     let app_entity = win.entity(&visual).unwrap();
 
     let (first_id, second_id) = visual.update(|window, cx| {
@@ -251,11 +268,28 @@ fn search_shortcut_works_at_launch_and_enter_activates_the_focused_result(cx: &m
             assert!(canvas.focus_handle(cx).is_focused(window));
         });
     };
+    let assert_centered = |visual: &mut VisualTestContext, id| {
+        settle_showcase(visual);
+        visual.update(|_, cx| {
+            let app = app_entity.read(cx);
+            let canvas = app.canvas().read(cx);
+            let center = canvas.with_view(|view| {
+                view.node_rect(app.store().read(cx), id)
+                    .unwrap()
+                    .center()
+                    .unwrap()
+            });
+            let point = canvas.viewport().screen_point_for_canvas(center).unwrap();
+            let size = canvas.viewport_size();
+            assert!(point.distance_to(ViewPoint::new(size.width * 0.5, size.height * 0.5)) < 0.5);
+        });
+    };
 
     visual.simulate_keystrokes("secondary-k");
     assert!(visual.update(|_, cx| app_entity.read(cx).is_palette_open()));
     visual.simulate_keystrokes("enter");
     assert_selected(&mut visual, first_id);
+    assert_centered(&mut visual, first_id);
 
     visual.simulate_keystrokes("secondary-k tab tab");
     assert!(visual.update(|_, cx| app_entity.read(cx).is_palette_open()));
@@ -269,6 +303,7 @@ fn search_shortcut_works_at_launch_and_enter_activates_the_focused_result(cx: &m
     assert!(visual.update(|_, cx| app_entity.read(cx).is_palette_open()));
     visual.simulate_event(KeyUpEvent { keystroke: enter });
     assert_selected(&mut visual, second_id);
+    assert_centered(&mut visual, second_id);
 
     visual.simulate_keystrokes("secondary-k");
     assert!(visual.update(|_, cx| app_entity.read(cx).is_palette_open()));
@@ -445,4 +480,156 @@ fn blueprint_context_menu_wraps_only_groupable_nodes(cx: &mut TestAppContext) {
             .with_view(|view| view.nodes_contained_in(store, created.id));
         assert_eq!(members, vec![first]);
     });
+}
+
+#[open_gpui::test]
+fn showcase_background_toolbar_and_workflow_edge_label_are_interactive(cx: &mut TestAppContext) {
+    let win = cx.update(|cx| {
+        cx.init_colors();
+        init_text_input(cx);
+        open_showcase_window(cx, DemoMode::Workflow, (1180.0, 720.0)).unwrap()
+    });
+    let mut visual = VisualTestContext::from_window(win.into(), cx);
+    settle_showcase(&mut visual);
+    let entity = win.entity(&visual).unwrap();
+    let (canvas, store, node, edge) = visual.update(|_, cx| {
+        let app = entity.read(cx);
+        let graph = app.store().read(cx).graph();
+        let node = graph
+            .nodes
+            .values()
+            .find(|node| node.kind == "workflow.llm")
+            .unwrap()
+            .id;
+        let edge = graph
+            .edges
+            .values()
+            .find(|edge| edge.label.as_deref() == Some("prompt"))
+            .unwrap()
+            .id;
+        (app.canvas().clone(), app.store().clone(), node, edge)
+    });
+    let press = |visual: &mut VisualTestContext, label: &str| {
+        assert!(visual.activate_accessibility());
+        let tree = visual.latest_accessibility_tree_update().unwrap();
+        let target_node = tree
+            .nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (node.role() == accesskit::Role::Button && node.label() == Some(label))
+                    .then_some(*id)
+            })
+            .unwrap_or_else(|| panic!("missing {label} button"));
+        assert!(
+            visual.dispatch_accessibility_action(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
+            })
+        );
+        visual.run_until_parked();
+    };
+
+    for (label, variant) in [
+        ("Grid Lines", BackgroundVariant::Dots),
+        ("Grid Dots", BackgroundVariant::Cross),
+        ("Grid Cross", BackgroundVariant::Lines),
+    ] {
+        press(&mut visual, label);
+        settle_showcase(&mut visual);
+        assert_eq!(
+            visual.update(|_, cx| canvas.read(cx).theme().background_variant),
+            variant
+        );
+    }
+
+    let starting = ViewportTransform::new(CanvasPoint::new(60.0, 20.0), 0.45).unwrap();
+    let fitted = visual.update(|_, cx| {
+        canvas.update(cx, |canvas, cx| {
+            assert!(canvas.fit_view(false, cx));
+            let fitted = canvas.viewport();
+            canvas.set_viewport(starting, cx);
+            fitted
+        })
+    });
+    press(&mut visual, "Fit View");
+    assert_eq!(visual.update(|_, cx| canvas.read(cx).viewport()), starting);
+    settle_showcase(&mut visual);
+    assert_eq!(visual.update(|_, cx| canvas.read(cx).viewport()), fitted);
+
+    visual
+        .update(|_, cx| canvas.update(cx, |canvas, cx| assert!(canvas.focus_node(node, true, cx))));
+    settle_showcase(&mut visual);
+    press(&mut visual, "Wrap in Group");
+    settle_showcase(&mut visual);
+    visual.update(|_, cx| {
+        let store = store.read(cx);
+        assert!(
+            store
+                .graph()
+                .nodes
+                .values()
+                .filter(|node| node.group)
+                .any(|group| {
+                    canvas
+                        .read(cx)
+                        .with_view(|view| view.nodes_contained_in(store, group.id))
+                        .contains(&node)
+                })
+        );
+        assert!(canvas.read(cx).is_node_selected(node));
+    });
+    press(&mut visual, "Duplicate Node");
+    let copy = visual.update(|_, cx| {
+        let selection = canvas.read(cx).selection();
+        let copy = *selection.nodes.first().unwrap();
+        assert_ne!(copy, node);
+        assert_eq!(store.read(cx).graph().nodes[&copy].kind, "workflow.llm");
+        copy
+    });
+    settle_showcase(&mut visual);
+    press(&mut visual, "Delete Node");
+    visual.update(|_, cx| {
+        let graph = store.read(cx).graph();
+        assert!(graph.nodes.contains_key(&node) && !graph.nodes.contains_key(&copy));
+    });
+    visual.update(|_, cx| canvas.update(cx, |canvas, cx| assert!(canvas.fit_view(false, cx))));
+    settle_showcase(&mut visual);
+    let route_press = visual.update(|window, cx| {
+        let canvas = canvas.read(cx);
+        let sampled = canvas.with_view(|view| {
+            view.edge_route(edge)
+                .unwrap()
+                .path
+                .sample(EdgePathAnchor::Progress(0.3))
+                .unwrap()
+                .point
+        });
+        let screen = canvas.viewport().screen_point_for_canvas(sampled).unwrap();
+        let scene_top = window.viewport_size().height - px(canvas.viewport_size().height);
+        point(px(screen.x), scene_top + px(screen.y))
+    });
+    visual.simulate_click(route_press, Modifiers::none());
+    assert!(visual.update(|_, cx| canvas.read(cx).selection().edges.contains(&edge)));
+    visual.update(|_, cx| {
+        let route = store.read(cx).graph().edges[&edge].route;
+        canvas.update(cx, |canvas, cx| {
+            canvas.apply_changes(
+                &[GraphChange::SetEdgeRoute {
+                    edge,
+                    route: route.with_center(Some(CanvasPoint::new(270.0, 170.0))),
+                }],
+                cx,
+            )
+        });
+    });
+    settle_showcase(&mut visual);
+    press(&mut visual, "Reset Edge Bend");
+    settle_showcase(&mut visual);
+    assert!(visual.update(|_, cx| store.read(cx).graph().edges[&edge].route.center().is_none()));
+    press(&mut visual, "Delete Edge");
+    assert!(visual.update(|_, cx| !store.read(cx).graph().edges.contains_key(&edge)));
+    visual.update(|_, cx| canvas.update(cx, |canvas, cx| assert!(canvas.undo(cx))));
+    assert!(visual.update(|_, cx| store.read(cx).graph().edges.contains_key(&edge)));
 }
