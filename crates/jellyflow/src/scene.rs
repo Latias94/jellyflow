@@ -285,9 +285,8 @@ impl CanvasView {
                 && item.resizable
                 && item.screen_size.is_positive_finite()
                 && min_extent.is_finite()
-                && min_extent >= 0.0
-                && item.screen_size.width >= min_extent
-                && item.screen_size.height >= min_extent
+                && item.screen_size.width >= min_extent.max(0.0)
+                && item.screen_size.height >= min_extent.max(0.0)
             {
                 push_resize_handles(&mut plan.resize_handles, item);
             }
@@ -639,10 +638,23 @@ impl MiniMapProjection {
         viewport: ViewportTransform,
         canvas_viewport_size: ViewSize,
     ) -> CanvasPoint {
-        CanvasPoint::new(
-            canvas_viewport_size.width / (2.0 * viewport.zoom) - target_canvas_center.x,
-            canvas_viewport_size.height / (2.0 * viewport.zoom) - target_canvas_center.y,
-        )
+        if !viewport.is_valid()
+            || !target_canvas_center.is_finite()
+            || !canvas_viewport_size.width.is_finite()
+            || !canvas_viewport_size.height.is_finite()
+            || canvas_viewport_size.width < 0.0
+            || canvas_viewport_size.height < 0.0
+        {
+            return viewport.pan;
+        }
+        let zoom = f64::from(viewport.zoom);
+        let pan = CanvasPoint::new(
+            (f64::from(canvas_viewport_size.width) * 0.5 / zoom - f64::from(target_canvas_center.x))
+                as f32,
+            (f64::from(canvas_viewport_size.height) * 0.5 / zoom
+                - f64::from(target_canvas_center.y)) as f32,
+        );
+        if pan.is_finite() { pan } else { viewport.pan }
     }
 }
 

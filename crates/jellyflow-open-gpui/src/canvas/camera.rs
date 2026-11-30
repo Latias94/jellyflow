@@ -102,6 +102,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             let mut view = self.view.borrow_mut();
             view.selection.select_node(node, SelectionMode::Replace);
             view.bring_to_front(node);
+            cx.notify();
         }
         true
     }
@@ -210,6 +211,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                     view.bring_to_front(id);
                 }
             }
+            cx.notify();
         }
         true
     }
@@ -258,6 +260,10 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(target) = target else { return false };
+        let constraints = self.session.borrow().controller().constraints;
+        let Some(target) = constrain_viewport(target, constraints) else {
+            return false;
+        };
         let effects = self.session.borrow_mut().animate_viewport_to(
             &mut self.view.borrow_mut(),
             target,
@@ -269,7 +275,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             }
             cx.notify();
         }
-        effects.needs_redraw
+        true
     }
 }
 

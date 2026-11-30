@@ -2656,7 +2656,44 @@ fn minimap_world_projection_stays_inside_tiny_panels() {
         assert!(projected.origin.x >= origin.x && projected.origin.y >= origin.y);
         assert!(projected.origin.x + projected.size.width <= origin.x + size.width);
         assert!(projected.origin.y + projected.size.height <= origin.y + size.height);
+
+        // Invalid or extreme zoom / non-finite center falls back cleanly to finite pan.
+        let zero_vp = ViewportTransform {
+            pan: CanvasPoint::new(12.0, -8.0),
+            zoom: 0.0,
+        };
+        assert_eq!(
+            projection.viewport_pan_for_center(CanvasPoint::new(50.0, 50.0), zero_vp, size),
+            zero_vp.pan
+        );
+        let huge_vp = ViewportTransform::new(CanvasPoint::new(1.0, 2.0), f32::MAX * 0.75).unwrap();
+        let huge_pan = projection.viewport_pan_for_center(
+            CanvasPoint::new(50.0, 50.0),
+            huge_vp,
+            ViewSize::new(800.0, 600.0),
+        );
+        assert!(huge_pan.is_finite());
+        assert!((huge_pan.x + 50.0).abs() < 1e-3);
+        assert!((huge_pan.y + 50.0).abs() < 1e-3);
     }
+
+    // Negative finite `min_resize_handle_extent_px` clamps to 0.0 (matching sibling options).
+    let (store, _, node, _, _, _) = scene_graph();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    view.selection.select_node(node, SelectionMode::Replace);
+    let pres = CanvasController::default().presentation(&store, &view);
+    let plan = view.build_render_layout_plan(
+        &store,
+        &pres,
+        &store.policy(),
+        jellyflow::RenderLayoutOptions {
+            viewport_size: ViewSize::new(800.0, 600.0),
+            min_resize_handle_extent_px: -10.0,
+            ..jellyflow::RenderLayoutOptions::default()
+        },
+    );
+    assert_eq!(plan.resize_handles.len(), 4);
 }
 
 #[test]
@@ -2846,7 +2883,7 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
                 ..ModifiersState::default()
             };
             let before = session.captured_button();
-            let effects = match (rng >> 5) % 20 {
+            let effects = match (rng >> 5) % 23 {
                 0..=2 => {
                     let space_pan = before.is_none()
                         && button == PointerButton::Left
@@ -2904,12 +2941,37 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
                         ..jellyflow::SessionEffects::default()
                     }
                 }
+                19 => session.on_wheel(
+                    &mut view,
+                    jellyflow::ViewDelta::new(
+                        (((rng >> 11) % 41) as f32) - 20.0,
+                        (((rng >> 17) % 41) as f32) - 20.0,
+                    ),
+                    pos,
+                    mods,
+                ),
+                20 => session.on_pinch(&mut view, 0.85 + (((rng >> 13) % 31) as f32) * 0.01, pos),
+                21 => {
+                    let target = ViewportTransform::new(
+                        CanvasPoint::new(
+                            (((rng >> 10) % 200) as f32) - 100.0,
+                            (((rng >> 18) % 200) as f32) - 100.0,
+                        ),
+                        0.75 + (((rng >> 25) % 10) as f32) * 0.1,
+                    )
+                    .unwrap();
+                    session.animate_viewport_to(
+                        &mut view,
+                        target,
+                        jellyflow::ViewportTransition::FAST,
+                    )
+                }
                 _ => {
                     let effect = session.on_cancel();
                     assert_eq!(session.captured_button(), None);
                     assert!(!session.space_held());
                     assert!(session.controller().is_idle());
-                    assert!(!effect.needs_tick);
+                    assert_eq!(effect.needs_tick, session.viewport_animator().is_active());
                     effect
                 }
             };
@@ -2923,7 +2985,10 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
                 PointerCaptureEffect::Capture(owner) => {
                     assert_eq!((before, after), (None, Some(owner)))
                 }
-                PointerCaptureEffect::Release => assert_eq!(after, None),
+                PointerCaptureEffect::Release => {
+                    assert!(before.is_some());
+                    assert_eq!(after, None);
+                }
                 PointerCaptureEffect::NoChange => assert_eq!(before, after),
             }
             assert_eq!(effects.needs_tick, session.needs_tick());
@@ -2932,6 +2997,14 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
             space_pan_count > 0,
             "{preset:?} did not exercise Space+Left"
         );
+
+        // No-op `animate_viewport_to` onto the already-active viewport emits `needs_redraw == false`.
+        let settled = view.viewport;
+        session.set_viewport(&mut view, settled);
+        let noop =
+            session.animate_viewport_to(&mut view, settled, jellyflow::ViewportTransition::FAST);
+        assert!(!noop.needs_redraw);
+        assert!(!noop.needs_tick);
     }
 }
 

@@ -5,7 +5,7 @@ use jellyflow::{
     ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use open_gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
     ParentElement, RenderOnce, ScrollWheelIntent, Styled, WeakEntity, Window, div,
 };
 
@@ -233,23 +233,20 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                         canvas: canvas.clone(),
                     };
                     if let Some(element) = renderer(context, window, cx) {
-                        let label =
-                            isolate(element, false)
-                                .id(id)
-                                .on_mouse_move(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = canvas.update(cx, |this, cx| {
-                                        let source = this.source.read(cx);
-                                        if this
-                                            .session
-                                            .borrow_mut()
-                                            .controller_mut()
-                                            .on_edge_label_pointer_move(source, item.edge)
-                                        {
-                                            cx.notify();
-                                        }
-                                    });
-                                });
+                        let label = isolate(element).id(id).on_mouse_move(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = canvas.update(cx, |this, cx| {
+                                let source = this.source.read(cx);
+                                if this
+                                    .session
+                                    .borrow_mut()
+                                    .controller_mut()
+                                    .on_edge_label_pointer_move(source, item.edge)
+                                {
+                                    cx.notify();
+                                }
+                            });
+                        });
                         position_edge_label(item, label)
                     } else {
                         let label = source
@@ -308,7 +305,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                         viewport_size,
                         placement,
                         offset,
-                        isolate(child, true).id(id).into_any_element(),
+                        isolate(child).id(id).into_any_element(),
                     )
                 },
             )
@@ -351,7 +348,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                         || div().into_any_element(),
                         |child| {
                             position_in_corner(
-                                isolate(child, true).id(id).into_any_element(),
+                                isolate(child).id(id).into_any_element(),
                                 corner,
                                 margin,
                             )
@@ -381,17 +378,13 @@ fn finite_margin(px: f32) -> f32 {
     if px.is_finite() { px.max(0.0) } else { 0.0 }
 }
 
-fn isolate(child: AnyElement, all_buttons: bool) -> Div {
-    let wrap = div()
+fn isolate(child: AnyElement) -> Div {
+    div()
         .occlude()
         .flex_none()
-        .on_scroll(|_, _, _| ScrollWheelIntent::handled().stop_propagation());
-    let wrap = if all_buttons {
-        wrap.on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-    } else {
-        wrap.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    };
-    wrap.child(child)
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, _| ScrollWheelIntent::handled().stop_propagation())
+        .child(child)
 }
 
 type SlotFactory = Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>;

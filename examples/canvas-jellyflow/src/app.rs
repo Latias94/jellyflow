@@ -948,6 +948,9 @@ impl ShowcaseApp {
                     .on_activate(on_btn(weak.clone(), move |this, window, cx| {
                         this.context_menu = None;
                         action(this, window, cx);
+                        if !this.palette_open {
+                            cx.focus_view(&this.canvas, window);
+                        }
                         cx.notify();
                     })),
             );
@@ -968,20 +971,22 @@ impl ShowcaseApp {
         div()
             .absolute()
             .inset_0()
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 if let Some(app) = dismiss_left.upgrade() {
                     app.update(cx, |this, cx| {
                         this.context_menu = None;
+                        cx.focus_view(&this.canvas, window);
                         cx.notify();
                     });
                 }
             })
-            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                 cx.stop_propagation();
                 if let Some(app) = dismiss_right.upgrade() {
                     app.update(cx, |this, cx| {
                         this.context_menu = None;
+                        cx.focus_view(&this.canvas, window);
                         cx.notify();
                     });
                 }
@@ -1403,8 +1408,9 @@ impl Render for ShowcaseApp {
                     Button::new(("spawn", idx), title)
                         .variant(ButtonVariant::Ghost)
                         .with_size(Size::Small)
-                        .on_activate(on_btn(weak.clone(), move |this, _, cx| {
+                        .on_activate(on_btn(weak.clone(), move |this, window, cx| {
                             this.spawn_from_wire(&spawn_kind, cx);
+                            cx.focus_view(&this.canvas, window);
                         })),
                 );
             }
@@ -1412,8 +1418,9 @@ impl Render for ShowcaseApp {
                 Button::new("cancel-spawn", "Cancel")
                     .variant(ButtonVariant::Ghost)
                     .with_size(Size::XSmall)
-                    .on_activate(on_btn(weak, |this, _, cx| {
+                    .on_activate(on_btn(weak, |this, window, cx| {
                         this.wire_drop = None;
+                        cx.focus_view(&this.canvas, window);
                         cx.notify();
                     })),
             );
@@ -1421,20 +1428,22 @@ impl Render for ShowcaseApp {
             let backdrop = div()
                 .absolute()
                 .inset_0()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     if let Some(app) = dismiss_left.upgrade() {
                         app.update(cx, |this, cx| {
                             this.wire_drop = None;
+                            cx.focus_view(&this.canvas, window);
                             cx.notify();
                         });
                     }
                 })
-                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                     cx.stop_propagation();
                     if let Some(app) = dismiss_right.upgrade() {
                         app.update(cx, |this, cx| {
                             this.wire_drop = None;
+                            cx.focus_view(&this.canvas, window);
                             cx.notify();
                         });
                     }

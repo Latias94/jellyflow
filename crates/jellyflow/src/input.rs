@@ -298,17 +298,16 @@ impl CanvasInputSession {
         target: ViewportTransform,
         transition: ViewportTransition,
     ) -> SessionEffects {
-        let Some(initial) = self.animator.start(
-            view.viewport,
-            target,
-            transition,
-            self.controller.constraints,
-        ) else {
+        let before = view.viewport;
+        let Some(initial) =
+            self.animator
+                .start(before, target, transition, self.controller.constraints)
+        else {
             return self.unchanged();
         };
         view.viewport = initial;
         SessionEffects {
-            needs_redraw: true,
+            needs_redraw: view.viewport != before || self.animator.is_active(),
             ..self.unchanged()
         }
     }
@@ -490,8 +489,9 @@ impl CanvasInputSession {
         }
         let mut promoted = false;
         if let Some(HeldPointer::BlueprintRightPress(start)) = self.pointer {
-            let threshold = self.controller.config.canvas_drag_threshold_px;
-            if threshold.is_finite() && start.distance_to(pos) >= threshold.max(0.0) {
+            let raw = self.controller.config.canvas_drag_threshold_px;
+            let threshold = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+            if start.distance_to(pos) >= threshold {
                 let output = self.controller.on_canvas_pointer_down(
                     source,
                     view,

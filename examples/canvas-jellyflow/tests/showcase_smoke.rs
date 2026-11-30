@@ -493,8 +493,12 @@ fn blueprint_context_menu_wraps_only_groupable_nodes(cx: &mut TestAppContext) {
         })
     );
     visual.run_until_parked();
-    visual.update(|_, cx| {
+    visual.update(|window, cx| {
         let app = app_entity.read(cx);
+        assert!(
+            app.canvas().read(cx).focus_handle(cx).is_focused(window),
+            "context-menu activation must restore keyboard focus to the canvas"
+        );
         let store = app.store().read(cx);
         let created = store
             .graph()
