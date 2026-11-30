@@ -4,7 +4,7 @@ use crate::{
     CanvasController, CanvasHitTarget, CanvasKeyAction, CanvasPoint, CanvasPressAction, CanvasView,
     ConnectionValidator, EdgeEndpoint, EdgeId, GraphChange, GraphPolicy, GraphSource,
     InteractionConfig, InteractionOutput, NodeId, PortId, ResizeHandle, SelectionMode, ViewDelta,
-    ViewPoint, ViewSize, WireDrop,
+    ViewPoint, ViewSize, ViewportAnimator, ViewportTransform, ViewportTransition, WireDrop,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,6 +177,7 @@ pub struct CanvasInputSession {
     pointer: Option<HeldPointer>,
     auto_pan_active: bool,
     context_menu_enabled: bool,
+    animator: ViewportAnimator,
 }
 
 impl Default for CanvasInputSession {
@@ -196,6 +197,7 @@ impl CanvasInputSession {
             pointer: None,
             auto_pan_active: false,
             context_menu_enabled: false,
+            animator: ViewportAnimator::default(),
         }
     }
 
@@ -258,7 +260,52 @@ impl CanvasInputSession {
 
     #[must_use]
     pub fn needs_tick(&self) -> bool {
-        self.auto_pan_active
+        self.auto_pan_active || self.animator.is_active()
+    }
+
+    #[must_use]
+    pub fn viewport_animator(&self) -> &ViewportAnimator {
+        &self.animator
+    }
+
+    /// Sets a valid transform immediately and cancels any active camera motion.
+    pub fn set_viewport(
+        &mut self,
+        view: &mut CanvasView,
+        target: ViewportTransform,
+    ) -> SessionEffects {
+        if !target.is_valid() {
+            return self.unchanged();
+        }
+        self.animator.cancel();
+        let needs_redraw = view.viewport != target;
+        view.viewport = target;
+        SessionEffects {
+            needs_redraw,
+            ..self.unchanged()
+        }
+    }
+
+    /// Starts or retargets an opt-in camera transition from the current viewport.
+    pub fn animate_viewport_to(
+        &mut self,
+        view: &mut CanvasView,
+        target: ViewportTransform,
+        transition: ViewportTransition,
+    ) -> SessionEffects {
+        let Some(initial) = self.animator.start(
+            view.viewport,
+            target,
+            transition,
+            self.controller.constraints,
+        ) else {
+            return self.unchanged();
+        };
+        view.viewport = initial;
+        SessionEffects {
+            needs_redraw: true,
+            ..self.unchanged()
+        }
     }
 
     /// Returns `true` when this key press arms Space+Left panning.
@@ -294,6 +341,7 @@ impl CanvasInputSession {
 
         let mut canceled = false;
         if button == PointerButton::Right {
+            self.animator.cancel();
             canceled = self.controller.cancel().needs_redraw;
             if self.bindings.right_button_pan && self.context_menu_enabled {
                 self.pointer = Some(HeldPointer::BlueprintRightPress(pos));
@@ -478,7 +526,7 @@ impl CanvasInputSession {
             return SessionEffects {
                 capture: PointerCaptureEffect::Release,
                 context_menu: self.context_menu(source, view, start),
-                ..SessionEffects::default()
+                ..self.unchanged()
             };
         }
         let output = self
@@ -498,11 +546,12 @@ impl CanvasInputSession {
         self.space_held = false;
         self.pointer = None;
         self.auto_pan_active = false;
+        let stopped = self.animator.cancel();
         let canceled = self.controller.cancel();
         let leave = self.controller.on_pointer_leave();
         SessionEffects {
             capture: PointerCaptureEffect::Release,
-            needs_redraw: canceled.needs_redraw || leave.needs_redraw,
+            needs_redraw: stopped || canceled.needs_redraw || leave.needs_redraw,
             ..SessionEffects::default()
         }
     }
@@ -517,6 +566,7 @@ impl CanvasInputSession {
         if !delta_px.is_finite() {
             return self.unchanged();
         }
+        self.animator.cancel();
         let zoom = match self.bindings.wheel {
             WheelMode::Zoom => !modifiers.shift,
             WheelMode::Pan => modifiers.secondary || modifiers.control,
@@ -545,6 +595,7 @@ impl CanvasInputSession {
         if !scale_factor.is_finite() || scale_factor <= 0.0 {
             return self.unchanged();
         }
+        self.animator.cancel();
         let target = view.viewport.zoom * scale_factor.clamp(0.25, 4.0);
         let output = self.controller.on_wheel_zoom(view, pos, target);
         self.finish(output)
@@ -557,7 +608,9 @@ impl CanvasInputSession {
         action: CanvasKeyAction,
         policy: &GraphPolicy,
     ) -> SessionEffects {
-        if action == CanvasKeyAction::Escape && self.pointer.is_some() {
+        if action == CanvasKeyAction::Escape
+            && (self.pointer.is_some() || self.animator.is_active())
+        {
             return self.on_cancel();
         }
         let output = self.controller.on_key(source, view, action, policy);
@@ -573,13 +626,25 @@ impl CanvasInputSession {
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
     ) -> SessionEffects {
-        if !self.auto_pan_active || !dt_secs.is_finite() || dt_secs <= 0.0 {
+        if !self.needs_tick() || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return self.unchanged();
         }
-        let output =
+        let mut moved = false;
+        if let Some(next) =
+            self.animator
+                .advance(dt_secs, viewport_size, self.controller.constraints)
+        {
+            moved = next != view.viewport;
+            view.viewport = next;
+        }
+        let mut output = if self.auto_pan_active {
             self.controller
-                .on_tick(source, view, dt_secs, viewport_size, policy, validator);
+                .on_tick(source, view, dt_secs, viewport_size, policy, validator)
+        } else {
+            InteractionOutput::default()
+        };
         self.auto_pan_active = output.needs_tick;
+        output.needs_redraw |= moved;
         self.finish(output)
     }
 
@@ -591,6 +656,7 @@ impl CanvasInputSession {
         if self.pointer.is_some() {
             return self.unchanged();
         }
+        self.animator.cancel();
         let output = dispatch(&mut self.controller);
         let mut effects = self.finish(output);
         if self.controller.is_pointer_captured() {

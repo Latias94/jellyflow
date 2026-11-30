@@ -60,6 +60,6 @@ pub use view::{
     CachedEdgeRoute, CanvasView, MeasuredPort, PortGeometry, Selection, SelectionMode, ViewState,
 };
 pub use viewport::{
-    TranslateExtent, ViewportConstraints, ViewportTransform, constrain_viewport, fit_viewport,
-    pan_viewport, zoom_viewport,
+    TranslateExtent, ViewportAnimator, ViewportConstraints, ViewportTransform, ViewportTransition,
+    constrain_viewport, fit_viewport, pan_viewport, zoom_viewport,
 };

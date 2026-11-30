@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint, ViewRect, ViewSize};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{EdgeRoute, HandlePosition, normalized_origin};
+use crate::policy::GraphPolicy;
 use crate::routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, EdgeEndpointPosition, EdgeHitTestOptions, EdgePath,
     EdgePosition, HandleBounds, edge_path_distance, handle_anchor_position, resolve_edge_path,
@@ -1049,6 +1050,101 @@ impl CanvasView {
                 })
             })
             .collect()
+    }
+
+    /// Cycles selectable nodes in reading order. Rows are 32 canvas units tall and ordered
+    /// left to right, then by ID. Backdrops participate when there are no foreground candidates.
+    #[must_use]
+    pub fn focus_next_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        policy: &GraphPolicy,
+        reverse: bool,
+    ) -> Option<NodeId> {
+        let mut nodes = self.navigation_nodes(source, policy);
+        if reverse {
+            nodes.reverse();
+        }
+        let next = nodes
+            .iter()
+            .position(|(id, _, _)| self.selection.nodes.contains(id))
+            .and_then(|index| nodes.get(index + 1))
+            .or_else(|| nodes.first())?;
+        Some(next.0)
+    }
+
+    /// Finds the closest selectable node center within 45 degrees of the requested direction.
+    /// With no current selection it starts at the first node in reading order.
+    #[must_use]
+    pub fn focus_directional_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        policy: &GraphPolicy,
+        dx: f32,
+        dy: f32,
+    ) -> Option<NodeId> {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return None;
+        }
+        let nodes = self.navigation_nodes(source, policy);
+        let selected = nodes
+            .iter()
+            .find(|(id, _, _)| self.selection.nodes.contains(id))
+            .and_then(|(_, rect, _)| rect.center())
+            .or_else(|| {
+                self.selection.nodes.iter().find_map(|&id| {
+                    let node = source.node(id)?;
+                    if policy.node_selectable(&node) {
+                        self.node_rect(source, id)?.center()
+                    } else {
+                        None
+                    }
+                })
+            });
+        let Some(origin) = selected else {
+            return nodes.first().map(|item| item.0);
+        };
+        let (dx, dy) = (f64::from(dx), f64::from(dy));
+        nodes
+            .into_iter()
+            .filter_map(|(node, rect, _)| {
+                let point = rect.center()?;
+                let x = f64::from(point.x) - f64::from(origin.x);
+                let y = f64::from(point.y) - f64::from(origin.y);
+                let forward = x * dx + y * dy;
+                let perpendicular = (x * dy - y * dx).abs();
+                (forward > 0.0 && perpendicular <= forward).then_some((node, x * x + y * y))
+            })
+            .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.cmp(b)))
+            .map(|(id, _)| id)
+    }
+
+    fn navigation_nodes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        policy: &GraphPolicy,
+    ) -> Vec<(NodeId, CanvasRect, bool)> {
+        let mut nodes = Vec::new();
+        source.for_each_node(&mut |node| {
+            if policy.node_selectable(&node)
+                && let Some(rect) = self
+                    .node_rect(source, node.id)
+                    .filter(|r| r.is_positive_finite())
+            {
+                nodes.push((node.id, rect, node.z_index >= 0));
+            }
+        });
+        if nodes.iter().any(|(_, _, foreground)| *foreground) {
+            nodes.retain(|(_, _, foreground)| *foreground);
+        }
+        nodes.sort_by(|(a, ar, _), (b, br, _)| {
+            (ar.origin.y / 32.0)
+                .floor()
+                .total_cmp(&(br.origin.y / 32.0).floor())
+                .then_with(|| ar.origin.x.total_cmp(&br.origin.x))
+                .then_with(|| a.cmp(b))
+        });
+        nodes
     }
 
     /// Computes union bounds of all visible nodes (or only selected nodes if `only_selected`).

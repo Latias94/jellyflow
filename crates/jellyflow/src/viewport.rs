@@ -92,6 +92,121 @@ impl ViewportConstraints {
     }
 }
 
+/// Duration for an opt-in camera transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportTransition {
+    pub duration_secs: f32,
+}
+
+impl ViewportTransition {
+    pub const INSTANT: Self = Self::millis(0);
+    pub const FAST: Self = Self {
+        duration_secs: 0.18,
+    };
+    pub const SMOOTH: Self = Self {
+        duration_secs: 0.28,
+    };
+
+    #[must_use]
+    pub const fn millis(ms: u32) -> Self {
+        Self {
+            duration_secs: ms as f32 * 0.001,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewportMotion {
+    from: ViewportTransform,
+    target: ViewportTransform,
+    elapsed_secs: f64,
+    duration_secs: f64,
+}
+
+/// Synchronous camera animation driven by the host's frame clock. An idle animator has no work.
+#[derive(Debug, Default, Clone)]
+pub struct ViewportAnimator {
+    motion: Option<ViewportMotion>,
+}
+
+impl ViewportAnimator {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.motion.is_some()
+    }
+
+    /// Returns the initial viewport, or the exact constrained target on an instant transition.
+    pub fn start(
+        &mut self,
+        from: ViewportTransform,
+        target: ViewportTransform,
+        transition: ViewportTransition,
+        constraints: ViewportConstraints,
+    ) -> Option<ViewportTransform> {
+        let target = constrain_viewport(target, constraints)?;
+        self.motion = None;
+        if let Some(from) = constrain_viewport(from, constraints)
+            && from != target
+            && transition.duration_secs.is_finite()
+            && transition.duration_secs > 0.0
+        {
+            self.motion = Some(ViewportMotion {
+                from,
+                target,
+                elapsed_secs: 0.0,
+                duration_secs: f64::from(transition.duration_secs),
+            });
+            return Some(from);
+        }
+        Some(target)
+    }
+
+    /// Advances the motion using the current viewport dimensions and translate constraints.
+    pub fn advance(
+        &mut self,
+        dt_secs: f32,
+        viewport_size: ViewSize,
+        constraints: ViewportConstraints,
+    ) -> Option<ViewportTransform> {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return None;
+        }
+        let motion = self.motion.as_mut()?;
+        motion.elapsed_secs += f64::from(dt_secs);
+        let target = motion.target;
+        if motion.elapsed_secs < motion.duration_secs && viewport_size.is_positive_finite() {
+            let t = motion.elapsed_secs / motion.duration_secs;
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let from_zoom = f64::from(motion.from.zoom);
+            let to_zoom = f64::from(target.zoom);
+            let zoom = from_zoom * (to_zoom / from_zoom).powf(eased);
+            let pan = |extent: f32, from_pan: f32, to_pan: f32| {
+                let half = f64::from(extent) * 0.5;
+                let from_center = half / from_zoom - f64::from(from_pan);
+                let to_center = half / to_zoom - f64::from(to_pan);
+                let center = from_center + (to_center - from_center) * eased;
+                (half / zoom - center) as f32
+            };
+            let candidate = ViewportTransform {
+                pan: CanvasPoint::new(
+                    pan(viewport_size.width, motion.from.pan.x, target.pan.x),
+                    pan(viewport_size.height, motion.from.pan.y, target.pan.y),
+                ),
+                zoom: zoom as f32,
+            };
+            if let Some(next) = constrain_viewport(candidate, constraints) {
+                return Some(next);
+            }
+        }
+        self.motion = None;
+        constrain_viewport(target, constraints)
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        self.motion.take().is_some()
+    }
+}
+
 /// Applies a screen-pixel pan delta to the current viewport.
 #[must_use]
 pub fn pan_viewport(

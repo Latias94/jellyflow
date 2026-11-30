@@ -2776,3 +2776,188 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
         }
     }
 }
+
+#[test]
+fn viewport_animator_interpolates_log_zoom_and_straight_canvas_center() {
+    use jellyflow::{ViewportAnimator, ViewportTransition, constrain_viewport};
+
+    let mut animator = ViewportAnimator::default();
+    let size = ViewSize::new(800.0, 600.0);
+    let screen_center = ViewPoint::new(400.0, 300.0);
+    let from = ViewportTransform::default();
+    let target = ViewportTransform::new(CanvasPoint::new(-500.0, -250.0), 4.0).unwrap();
+    let transition = ViewportTransition::millis(1000);
+    let unconstrained = ViewportConstraints::unconstrained();
+    assert_eq!(
+        animator.start(from, target, transition, unconstrained),
+        Some(from)
+    );
+    let start_center = from.canvas_point_at_screen(screen_center).unwrap();
+    let end_center = target.canvas_point_at_screen(screen_center).unwrap();
+    let mut last = from;
+    for step in 1..=4 {
+        let next = animator.advance(0.25, size, unconstrained).unwrap();
+        let eased = 1.0 - (1.0_f32 - step as f32 / 4.0).powi(3);
+        assert!((next.zoom - 4.0_f32.powf(eased)).abs() < 1e-5);
+        assert!(next.zoom >= last.zoom);
+        let center = next.canvas_point_at_screen(screen_center).unwrap();
+        assert!(
+            (center.x - (start_center.x + (end_center.x - start_center.x) * eased)).abs() < 1e-3
+        );
+        assert!(
+            (center.y - (start_center.y + (end_center.y - start_center.y) * eased)).abs() < 1e-3
+        );
+        last = next;
+    }
+    assert_eq!(last, target);
+    assert!(!animator.is_active());
+    assert_eq!(animator.advance(0.25, size, unconstrained), None);
+
+    let constraints = ViewportConstraints::with_translate_extent(
+        size,
+        CanvasRect::new(
+            CanvasPoint::new(-300.0, -250.0),
+            CanvasSize::new(1600.0, 1200.0),
+        ),
+    );
+    let outside = ViewportTransform::new(CanvasPoint::new(2900.0, -3100.0), 0.5).unwrap();
+    animator
+        .start(from, outside, transition, constraints)
+        .unwrap();
+    for _ in 0..8 {
+        let frame = animator.advance(0.125, size, constraints).unwrap();
+        assert_eq!(Some(frame), constrain_viewport(frame, constraints));
+        last = frame;
+    }
+    assert_eq!(Some(last), constrain_viewport(outside, constraints));
+    assert!(!animator.is_active());
+}
+
+#[test]
+fn input_session_camera_snaps_or_interrupts_without_scheduling_idle_ticks() {
+    use jellyflow::{
+        CanvasInputSession, ModifiersState, PointerButton, ViewDelta, ViewportTransition,
+    };
+
+    let (store, _, node, _, _, _) = scene_graph();
+    let policy = store.policy();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let mut session = CanvasInputSession::default();
+    let point = ViewPoint::new(500.0, 350.0);
+    let size = ViewSize::new(800.0, 600.0);
+    let from = view.viewport;
+    let target = ViewportTransform::new(CanvasPoint::new(-200.0, -100.0), 2.0).unwrap();
+    let mods = ModifiersState::default();
+    for duration_secs in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        session.set_viewport(&mut view, from);
+        let effects =
+            session.animate_viewport_to(&mut view, target, ViewportTransition { duration_secs });
+        assert_eq!(view.viewport, target);
+        assert!(!effects.needs_tick && !session.needs_tick());
+    }
+    assert!(
+        !session
+            .animate_viewport_to(&mut view, target, ViewportTransition::FAST)
+            .needs_tick
+    );
+    for interrupt in 0..6 {
+        session.set_viewport(&mut view, from);
+        assert!(
+            session
+                .animate_viewport_to(&mut view, target, ViewportTransition::FAST)
+                .needs_tick
+        );
+        let first = session.on_tick(&store, &mut view, 0.04, size, &policy, None);
+        assert!(first.needs_tick && first.needs_redraw);
+        assert!(view.viewport.zoom > from.zoom && view.viewport.zoom < target.zoom);
+        let stop = match interrupt {
+            0 => session.on_wheel(&mut view, ViewDelta::new(0.0, 20.0), point, mods),
+            1 => session.on_pinch(&mut view, 1.1, point),
+            2 => session.on_canvas_pointer_down(
+                &store,
+                &mut view,
+                PointerButton::Middle,
+                point,
+                mods,
+                &policy,
+            ),
+            3 => session.on_node_drag_down(&store, &mut view, node, point, mods, &policy),
+            4 => session.set_viewport(&mut view, target),
+            _ => session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy),
+        };
+        assert!(!stop.needs_tick && !session.viewport_animator().is_active());
+        let idle = session.on_tick(&store, &mut view, 1.0, size, &policy, None);
+        assert!(!idle.needs_tick && !idle.needs_redraw);
+        session.on_cancel();
+    }
+    session.set_viewport(&mut view, from);
+    session.animate_viewport_to(&mut view, target, ViewportTransition::FAST);
+    let final_step = session.on_tick(&store, &mut view, 0.3, size, &policy, None);
+    assert_eq!(view.viewport, target);
+    assert!(!final_step.needs_tick);
+}
+
+#[test]
+fn node_focus_traverses_reading_order_and_cardinal_neighbors() {
+    let mut graph = Graph::<(), (), ()>::new();
+    let group = graph.add_node(Node::group_frame(
+        "group",
+        CanvasRect::new(CanvasPoint::default(), CanvasSize::new(600.0, 400.0)),
+        (),
+    ));
+    let [up, left, center, right, down] = [
+        (100.0, 0.0),
+        (0.0, 101.0),
+        (100.0, 105.0),
+        (200.0, 101.0),
+        (100.0, 200.0),
+    ]
+    .map(|(x, y)| graph.add_node(Node::new("focus", CanvasPoint::new(x, y), ())));
+    let mut hidden = Node::new("hidden", CanvasPoint::new(102.0, 103.0), ());
+    hidden.hidden = true;
+    graph.add_node(hidden);
+    let mut inert = Node::new("inert", CanvasPoint::new(99.0, 106.0), ());
+    inert.selectable = Some(false);
+    graph.add_node(inert);
+    let store = GraphStore::new(graph);
+    let policy = store.policy();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    for (reverse, order) in [
+        (false, [up, left, center, right, down, up]),
+        (true, [down, right, center, left, up, down]),
+    ] {
+        view.selection.clear();
+        for expected in order {
+            assert_eq!(
+                view.focus_next_node(&store, &policy, reverse),
+                Some(expected)
+            );
+            view.selection.select_node(expected, SelectionMode::Replace);
+        }
+    }
+    view.selection.select_node(center, SelectionMode::Replace);
+    for (dx, dy, expected) in [
+        (1.0, 0.0, right),
+        (-1.0, 0.0, left),
+        (0.0, -1.0, up),
+        (0.0, 1.0, down),
+    ] {
+        assert_eq!(
+            view.focus_directional_node(&store, &policy, dx, dy),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        view.focus_directional_node(&store, &policy, f32::NAN, 1.0),
+        None
+    );
+
+    let mut graph = store.graph().clone();
+    for node in graph.nodes.values_mut() {
+        node.hidden |= node.id != group;
+    }
+    let groups = GraphStore::new(graph);
+    assert_eq!(view.focus_next_node(&groups, &policy, false), Some(group));
+}
