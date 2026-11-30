@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, Graph, GraphStore, Node, Port, PortDirection,
+    CanvasPoint, CanvasRect, CanvasSize, Graph, GraphChange, GraphStore, Node, NodeId, Port,
+    PortDirection,
 };
 use jellyflow_layout::{
     DistributeAxis, GroupPadding, LayoutAlgorithm, LayoutDirection, LayoutOptions, LayoutResult,
@@ -160,6 +161,79 @@ fn mind_map_dense_fanout_and_multi_component_trees_never_overlap() {
 }
 
 #[test]
+fn mind_map_reserves_bands_for_pinned_components_and_shifted_descendants() {
+    let mut g: Graph = Graph::new();
+    let centered_node = |kind, x| {
+        Node::new(kind, CanvasPoint::new(x, 0.0), ())
+            .with_origin((0.5, 0.5))
+            .with_size(CanvasSize::new(100.0, 60.0))
+    };
+    let mut free_node = centered_node("free", 0.0);
+    // Give the free component the first root ID so it needs reservations before its own pass.
+    free_node.id = NodeId::from_u128(1);
+    let free = g.add_node(free_node);
+    let root = g.add_node(centered_node("root", -800.0));
+    let pin = g.add_node(centered_node("pin", 50.0));
+    let descendant = g.add_node(centered_node("descendant", 0.0));
+    let other_pin = g.add_node(centered_node("other pin", 400.0));
+    for (parent, child) in [(root, pin), (pin, descendant)] {
+        let out = g.add_port(Port::new(parent, "out", PortDirection::Out));
+        let input = g.add_port(Port::new(child, "in", PortDirection::In));
+        g.add_edge(jellyflow::Edge::new(out, input));
+    }
+
+    let store = GraphStore::new(g);
+    for pinned_root in [None, Some(root)] {
+        let options = LayoutOptions::default()
+            .with_direction(LayoutDirection::RightToLeft)
+            .with_pinned_nodes([pin, other_pin].into_iter().chain(pinned_root));
+        let result = layout_mind_map(&store, &options).unwrap();
+        let placed = |id| result.nodes.iter().find(|n| n.node == id).unwrap();
+        for id in [pin, other_pin].into_iter().chain(pinned_root) {
+            assert_eq!(placed(id).pos, store.graph().nodes[&id].pos);
+        }
+
+        let free_left = placed(free).center.x - placed(free).size.width * 0.5;
+        let component_gap = options.spacing.edgesep.max(options.spacing.nodesep);
+        for id in [descendant, other_pin] {
+            let occupied_right = placed(id).center.x + placed(id).size.width * 0.5;
+            assert!(free_left >= occupied_right + component_gap - 1e-3);
+        }
+        assert_no_pairwise_overlap(&result, "mind_map pinned descendant bands");
+        assert_eq!(layout_mind_map(&store, &options).unwrap(), result);
+    }
+}
+
+#[test]
+fn mind_map_can_separate_coincident_roots_with_distinct_pinned_children() {
+    let mut graph: Graph = Graph::new();
+    let mut pins = Vec::new();
+    for x in [1000.0, 2000.0] {
+        let root = graph.add_node(Node::new("root", CanvasPoint::default(), ()));
+        let pin = graph.add_node(Node::new("pin", CanvasPoint::new(x, 0.0), ()));
+        let out = graph.add_port(Port::new(root, "out", PortDirection::Out));
+        let input = graph.add_port(Port::new(pin, "in", PortDirection::In));
+        graph.add_edge(jellyflow::Edge::new(out, input));
+        pins.push(pin);
+    }
+    let store = GraphStore::new(graph);
+    let options = LayoutOptions::default().with_pinned_nodes(pins.iter().copied());
+    let result = layout_mind_map(&store, &options).unwrap();
+    for id in pins {
+        assert_eq!(
+            result
+                .nodes
+                .iter()
+                .find(|node| node.node == id)
+                .unwrap()
+                .pos,
+            store.graph().nodes[&id].pos
+        );
+    }
+    assert_no_pairwise_overlap(&result, "mind_map with two movable roots");
+}
+
+#[test]
 fn freeform_preserves_bt_rl_order_and_handles_small_spacing() {
     let mut g: Graph = Graph::new();
     let a = g.add_node(Node::new("a", CanvasPoint::new(100.0, 100.0), ()));
@@ -247,6 +321,69 @@ fn align_distribute_group_bounds_and_auto_layout_skips_group_frames() {
     let dag = layout_dag(&store, &LayoutOptions::default()).expect("dag layout");
     assert_eq!(dag.nodes.len(), 3);
     assert!(dag.nodes.iter().all(|n| n.node != group_id));
+}
+
+#[test]
+fn distribute_keeps_center_ordered_anchors_when_an_inner_node_extends_past_them() {
+    let sizes = BTreeMap::new();
+    let fallback = CanvasSize::new(100.0, 40.0);
+    for axis in [DistributeAxis::Horizontal, DistributeAxis::Vertical] {
+        let point = |along, across| match axis {
+            DistributeAxis::Horizontal => CanvasPoint::new(along, across),
+            DistributeAxis::Vertical => CanvasPoint::new(across, along),
+        };
+        let node = |kind, along, across, extent| {
+            let size = match axis {
+                DistributeAxis::Horizontal => CanvasSize::new(extent, 40.0),
+                DistributeAxis::Vertical => CanvasSize::new(40.0, extent),
+            };
+            Node::new(kind, point(along, across), ()).with_size(size)
+        };
+        let mut g: Graph = Graph::new();
+        // The middle box starts at 0, before the first box at 50. The anchors leave 310 units
+        // between them for the 300-unit middle box and both gaps.
+        let first = g.add_node(node("first", 50.0, 20.0, 40.0));
+        let middle = g.add_node(node("middle", 150.0, 80.0, 300.0).with_origin((0.5, 0.5)));
+        let last = g.add_node(node("last", 400.0, 50.0, 100.0));
+        let mut store = GraphStore::new(g);
+        let change = distribute_nodes(&store, [last, first, middle], axis, &sizes, fallback)
+            .expect("the middle box moves to leave gaps of five units");
+        store.apply_changes(&[change]).unwrap();
+        assert_eq!(store.graph().nodes[&first].pos, point(50.0, 20.0));
+        assert_eq!(store.graph().nodes[&middle].pos, point(245.0, 80.0));
+        assert_eq!(store.graph().nodes[&last].pos, point(400.0, 50.0));
+        assert_eq!(
+            distribute_nodes(&store, [first, middle, last], axis, &sizes, fallback),
+            None
+        );
+    }
+}
+
+#[test]
+fn distribute_allows_overlap_only_when_it_preserves_center_order() {
+    for (boxes, expected_middle) in [
+        ([(0.0, 100.0), (60.0, 100.0), (150.0, 100.0)], Some(75.0)),
+        // Equal gaps would put the middle center at 60, past the last center at 30.
+        ([(-100.0, 200.0), (10.0, 20.0), (20.0, 20.0)], None),
+    ] {
+        let mut g: Graph = Graph::new();
+        let nodes = boxes.map(|(start, extent)| {
+            g.add_node(
+                Node::new("node", CanvasPoint::new(start, 0.0), ())
+                    .with_size(CanvasSize::new(extent, 40.0)),
+            )
+        });
+        let change = distribute_nodes(
+            &GraphStore::new(g),
+            nodes,
+            DistributeAxis::Horizontal,
+            &BTreeMap::new(),
+            CanvasSize::new(100.0, 40.0),
+        );
+        let expected = expected_middle
+            .map(|x| GraphChange::MoveNodes(vec![(nodes[1], CanvasPoint::new(x, 0.0))]));
+        assert_eq!(change, expected);
+    }
 }
 
 #[test]

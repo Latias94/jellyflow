@@ -4,7 +4,8 @@ use crate::geometry::CanvasRect;
 
 const SPATIAL_BASE_CELL_SIZE: f32 = 512.0;
 const SPATIAL_LEVEL_FACTOR: f64 = 4.0;
-const MAX_SPATIAL_CELL_LEVEL: u8 = 32;
+// The coarsest cell is wider than f32::MAX, so any finite rectangle fits in at most four cells.
+const MAX_SPATIAL_CELL_LEVEL: u8 = 64;
 const MAX_INSERT_CELLS: i64 = 16;
 const MAX_QUERY_CELLS_PER_LEVEL: i64 = 1024;
 const MAX_SAFE_CELL_COORD: f64 = 4_503_599_627_370_496.0; // 2^52 (exact integer range in f64)

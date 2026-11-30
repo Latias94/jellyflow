@@ -109,6 +109,12 @@ pub struct PortGeometry {
     pub anchor: EdgeEndpointPosition,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CachedPortGeometry {
+    geometry: PortGeometry,
+    graph_side_at_measurement: (Option<HandlePosition>, HandlePosition),
+}
+
 /// Cached resolved route for one edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedEdgeRoute {
@@ -126,8 +132,8 @@ struct EdgeRouteFingerprint {
     route: EdgeRoute,
     interaction_width: Option<f32>,
     hidden: bool,
-    src_side: Option<HandlePosition>,
-    dst_side: Option<HandlePosition>,
+    src_anchor: Option<(NodeId, HandlePosition)>,
+    dst_anchor: Option<(NodeId, HandlePosition)>,
 }
 
 /// Per-canvas view state and ephemeral geometry/route/spatial cache.
@@ -148,7 +154,8 @@ pub struct CanvasView {
     explicit_size_nodes: BTreeSet<NodeId>,
     hidden_nodes: BTreeSet<NodeId>,
     node_ports: BTreeMap<NodeId, Vec<PortId>>,
-    port_geometry: BTreeMap<PortId, PortGeometry>,
+    port_geometry: BTreeMap<PortId, CachedPortGeometry>,
+    min_measured_port_hit_size: Option<f32>,
     routes: BTreeMap<EdgeId, CachedEdgeRoute>,
     edge_fingerprints: BTreeMap<EdgeId, EdgeRouteFingerprint>,
     max_edge_interaction_width: f32,
@@ -181,6 +188,7 @@ impl CanvasView {
             hidden_nodes: BTreeSet::new(),
             node_ports: BTreeMap::new(),
             port_geometry: BTreeMap::new(),
+            min_measured_port_hit_size: None,
             routes: BTreeMap::new(),
             edge_fingerprints: BTreeMap::new(),
             max_edge_interaction_width: DEFAULT_EDGE_INTERACTION_WIDTH,
@@ -222,7 +230,6 @@ impl CanvasView {
         self.last_revision = rev;
 
         let mut live_nodes = BTreeSet::new();
-        let mut live_ports = BTreeSet::new();
         let mut live_edges = BTreeSet::new();
 
         source.for_each_node(&mut |node| {
@@ -241,10 +248,6 @@ impl CanvasView {
                 .unwrap_or(self.default_node_size);
             let rect = node_rect_from_facts(&node, expected_size);
             let prev_rect = self.node_rects.get(&node.id).copied();
-            let size_changed = prev_rect.is_some_and(|prev| {
-                (prev.size.width - rect.size.width).abs() >= SYNC_GEOMETRY_EPSILON
-                    || (prev.size.height - rect.size.height).abs() >= SYNC_GEOMETRY_EPSILON
-            });
             let moved =
                 prev_rect.is_none_or(|prev| !rects_close(prev, rect, SYNC_GEOMETRY_EPSILON));
             let was_hidden = self.hidden_nodes.contains(&node.id);
@@ -262,13 +265,11 @@ impl CanvasView {
 
             if moved {
                 self.node_rects.insert(node.id, rect);
-                if size_changed {
+                if prev_rect
+                    .is_some_and(|prev| !sizes_close(prev.size, rect.size, SYNC_GEOMETRY_EPSILON))
+                {
                     // Dimensions changed: old node-local port offsets are stale until re-measured.
-                    if let Some(ports) = self.node_ports.remove(&node.id) {
-                        for pid in ports {
-                            self.port_geometry.remove(&pid);
-                        }
-                    }
+                    self.invalidate_node_ports(node.id);
                 } else {
                     self.reproject_node_ports(node.id, rect);
                 }
@@ -295,11 +296,7 @@ impl CanvasView {
             self.hidden_nodes.remove(&id);
             self.node_z_index.remove(&id);
             self.node_index.remove(id);
-            if let Some(ports) = self.node_ports.remove(&id) {
-                for pid in ports {
-                    self.port_geometry.remove(&pid);
-                }
-            }
+            self.invalidate_node_ports(id);
         }
         self.selection
             .nodes
@@ -316,29 +313,23 @@ impl CanvasView {
         }
         self.rebuild_draw_ranks();
 
-        // Track live ports, prune removed ports, and drop cached anchors whose side changed
-        for &node_id in &live_nodes {
-            source.for_each_node_port(node_id, &mut |port| {
-                live_ports.insert(port.id);
-                let resolved_side = port.resolved_side();
-                if self
-                    .port_geometry
-                    .get(&port.id)
-                    .is_some_and(|geom| geom.anchor.position != resolved_side)
-                {
-                    self.port_geometry.remove(&port.id);
-                    source.for_each_port_edge(port.id, &mut |edge_id| {
-                        self.dirty_edges.insert(edge_id);
-                    });
-                }
-            });
-        }
-        self.port_geometry.retain(|pid, _| live_ports.contains(pid));
-        for ports in self.node_ports.values_mut() {
-            ports.retain(|pid| live_ports.contains(pid) && self.port_geometry.contains_key(pid));
-        }
+        let mut invalidated_ports = BTreeSet::new();
+        self.port_geometry.retain(|&id, cached| {
+            if source.port(id).is_some_and(|port| {
+                live_nodes.contains(&port.node)
+                    && cached.geometry.node == port.node
+                    && cached.graph_side_at_measurement == (port.side, port.resolved_side())
+            }) {
+                return true;
+            }
+            invalidated_ports.insert(id);
+            false
+        });
+        self.node_ports.retain(|_, ports| {
+            ports.retain(|pid| self.port_geometry.contains_key(pid));
+            !ports.is_empty()
+        });
 
-        // Track live edges and detect reconnect / route / side / visibility changes
         let mut max_width = DEFAULT_EDGE_INTERACTION_WIDTH;
         source.for_each_edge(&mut |edge| {
             live_edges.insert(edge.id);
@@ -362,12 +353,18 @@ impl CanvasView {
                 route: edge.route,
                 interaction_width: edge.interaction_width,
                 hidden: edge.hidden || endpoint_hidden,
-                src_side: src_port.as_ref().map(PortFacts::resolved_side),
-                dst_side: dst_port.as_ref().map(PortFacts::resolved_side),
+                src_anchor: src_port.as_ref().map(|p| (p.node, p.resolved_side())),
+                dst_anchor: dst_port.as_ref().map(|p| (p.node, p.resolved_side())),
             };
             let changed = self.edge_fingerprints.get(&edge.id) != Some(&fp);
-            if changed || (!self.routes.contains_key(&edge.id) && !fp.hidden) {
+            if changed {
                 self.edge_fingerprints.insert(edge.id, fp);
+            }
+            if changed
+                || (!self.routes.contains_key(&edge.id) && !fp.hidden)
+                || invalidated_ports.contains(&edge.from)
+                || invalidated_ports.contains(&edge.to)
+            {
                 self.dirty_edges.insert(edge.id);
             }
         });
@@ -392,7 +389,8 @@ impl CanvasView {
 
     /// Records measured node bounds and optional node-local port rects from a UI framework layout
     /// pass. Pass `ports: Some(slice)` for normal node rendering (pruning omitted ports), or
-    /// `ports: None` for overview/LOD rendering (preserving and reprojecting existing port anchors).
+    /// `ports: None` for overview/LOD rendering (reprojecting measured ports across translations
+    /// and invalidating them when the node size changes).
     /// Returns `true` if any cached geometry changed beyond epsilon.
     pub fn set_node_geometry<S: GraphSource + ?Sized>(
         &mut self,
@@ -410,6 +408,8 @@ impl CanvasView {
         let is_hidden = facts.hidden;
         if facts.size.is_some() {
             self.explicit_size_nodes.insert(node);
+        } else {
+            self.explicit_size_nodes.remove(&node);
         }
         // Always record measured size even if it matches the default fallback size.
         self.measured_sizes.insert(node, bounds.size);
@@ -434,9 +434,9 @@ impl CanvasView {
             let mut next_port_ids = Vec::with_capacity(measured_ports.len());
             let mut next_set = BTreeSet::new();
             for measured in measured_ports {
-                if !measured.rect_in_node.is_positive_finite() {
+                let Some(port) = source.port(measured.id).filter(|port| port.node == node) else {
                     continue;
-                }
+                };
                 let handle = HandleBounds {
                     rect: measured.rect_in_node,
                     position: measured.side,
@@ -459,12 +459,32 @@ impl CanvasView {
                     bounds: abs_bounds,
                     anchor,
                 };
-                let port_changed = self.port_geometry.get(&measured.id).is_none_or(|prev| {
-                    prev.anchor.position != next.anchor.position
-                        || !rects_close(prev.bounds, next.bounds, MEASURE_GEOMETRY_EPSILON)
-                });
-                if port_changed {
-                    self.port_geometry.insert(measured.id, next);
+                let graph_side_at_measurement = (port.side, port.resolved_side());
+                if let Some(prev) = self.port_geometry.get_mut(&measured.id)
+                    && prev.geometry.node == node
+                    && prev.geometry.anchor.position == next.anchor.position
+                    && rects_close(prev.geometry.bounds, next.bounds, MEASURE_GEOMETRY_EPSILON)
+                    && rects_close(
+                        prev.geometry.rect_in_node,
+                        next.rect_in_node,
+                        MEASURE_GEOMETRY_EPSILON,
+                    )
+                {
+                    prev.graph_side_at_measurement = graph_side_at_measurement;
+                } else {
+                    let previous = self.port_geometry.insert(
+                        measured.id,
+                        CachedPortGeometry {
+                            geometry: next,
+                            graph_side_at_measurement,
+                        },
+                    );
+                    if let Some(prev) = previous
+                        && prev.geometry.node != node
+                        && let Some(ports) = self.node_ports.get_mut(&prev.geometry.node)
+                    {
+                        ports.retain(|&id| id != measured.id);
+                    }
                     changed = true;
                 }
                 next_port_ids.push(measured.id);
@@ -479,7 +499,13 @@ impl CanvasView {
                 }
             }
         } else if rect_changed {
-            self.reproject_node_ports(node, bounds);
+            if prev_rect
+                .is_some_and(|prev| !sizes_close(prev.size, bounds.size, MEASURE_GEOMETRY_EPSILON))
+            {
+                self.invalidate_node_ports(node);
+            } else {
+                self.reproject_node_ports(node, bounds);
+            }
         }
 
         if changed {
@@ -533,8 +559,8 @@ impl CanvasView {
         source: &S,
         port_id: PortId,
     ) -> Option<EdgeEndpointPosition> {
-        if let Some(geom) = self.port_geometry.get(&port_id) {
-            return Some(geom.anchor);
+        if let Some(cached) = self.port_geometry.get(&port_id) {
+            return Some(cached.geometry.anchor);
         }
         let port = source.port(port_id)?;
         let node_rect = self.node_rect(source, port.node)?;
@@ -544,7 +570,34 @@ impl CanvasView {
     /// Returns cached port geometry when measured by the adapter.
     #[must_use]
     pub fn port_geometry(&self, port_id: PortId) -> Option<PortGeometry> {
-        self.port_geometry.get(&port_id).copied()
+        self.port_geometry
+            .get(&port_id)
+            .map(|cached| cached.geometry)
+    }
+
+    /// Includes measured port rectangles in hit testing, expanding them to at least `size`
+    /// canvas units on each axis. Pass `None` for anchor-distance-only hit testing.
+    pub fn set_min_measured_port_hit_size(&mut self, size: Option<f32>) {
+        self.min_measured_port_hit_size = size.filter(|size| size.is_finite() && *size >= 0.0);
+    }
+
+    pub(crate) fn measured_port_hit_contains(&self, port: PortId, point: CanvasPoint) -> bool {
+        let (Some(min_size), Some(port)) =
+            (self.min_measured_port_hit_size, self.port_geometry(port))
+        else {
+            return false;
+        };
+        let bounds = port.bounds;
+        let width = bounds.size.width.max(min_size);
+        let height = bounds.size.height.max(min_size);
+        CanvasRect::new(
+            CanvasPoint::new(
+                bounds.origin.x - (width - bounds.size.width) * 0.5,
+                bounds.origin.y - (height - bounds.size.height) * 0.5,
+            ),
+            CanvasSize::new(width, height),
+        )
+        .contains_point(point)
     }
 
     /// Brings `node` to the top of `draw_order`. Returns `true` if the order changed.
@@ -764,8 +817,8 @@ impl CanvasView {
             })
     }
 
-    /// Collects all visible ports within `radius_px` screen pixels of `view_point`, paired with
-    /// their screen-pixel distance, sorted nearest-first.
+    /// Collects visible ports within `radius_px` screen pixels of `view_point` or whose enabled
+    /// measured hit area contains it, paired with their anchor distance and sorted nearest-first.
     #[must_use]
     pub fn ports_near<S: GraphSource + ?Sized>(
         &self,
@@ -780,7 +833,9 @@ impl CanvasView {
         let Some(canvas_pt) = view_point.to_canvas_point(self.viewport) else {
             return Vec::new();
         };
-        let radius_canvas = radius_px / self.viewport.zoom + PORT_OVERHANG_MARGIN_CANVAS;
+        let hit_radius = self.min_measured_port_hit_size.unwrap_or_default() * 0.5;
+        let radius_canvas =
+            (radius_px / self.viewport.zoom).max(hit_radius) + PORT_OVERHANG_MARGIN_CANVAS;
         let query = CanvasRect::new(
             CanvasPoint::new(canvas_pt.x - radius_canvas, canvas_pt.y - radius_canvas),
             CanvasSize::new(radius_canvas * 2.0, radius_canvas * 2.0),
@@ -803,7 +858,7 @@ impl CanvasView {
                     return;
                 };
                 let dist = screen.distance_to(view_point);
-                if dist <= radius_px {
+                if dist <= radius_px || self.measured_port_hit_contains(port.id, canvas_pt) {
                     hits.push((port.id, dist));
                 }
             });
@@ -812,7 +867,7 @@ impl CanvasView {
         hits
     }
 
-    /// Returns the closest port within `radius_px` screen pixels of `view_point`.
+    /// Returns the closest port admitted by [`Self::ports_near`].
     #[must_use]
     pub fn pick_port<S: GraphSource + ?Sized>(
         &self,
@@ -1141,12 +1196,21 @@ impl CanvasView {
         }
     }
 
+    fn invalidate_node_ports(&mut self, node: NodeId) {
+        if let Some(port_ids) = self.node_ports.remove(&node) {
+            for id in port_ids {
+                self.port_geometry.remove(&id);
+            }
+        }
+    }
+
     fn reproject_node_ports(&mut self, node: NodeId, new_bounds: CanvasRect) {
-        let Some(port_ids) = self.node_ports.get(&node).cloned() else {
+        let Some(port_ids) = self.node_ports.get(&node) else {
             return;
         };
         for pid in port_ids {
-            if let Some(geom) = self.port_geometry.get_mut(&pid) {
+            if let Some(cached) = self.port_geometry.get_mut(pid) {
+                let geom = &mut cached.geometry;
                 let handle = HandleBounds {
                     rect: geom.rect_in_node,
                     position: geom.anchor.position,
@@ -1239,6 +1303,9 @@ fn node_rect_from_facts(node: &NodeFacts<'_>, size: CanvasSize) -> CanvasRect {
 fn rects_close(a: CanvasRect, b: CanvasRect, eps: f32) -> bool {
     (a.origin.x - b.origin.x).abs() < eps
         && (a.origin.y - b.origin.y).abs() < eps
-        && (a.size.width - b.size.width).abs() < eps
-        && (a.size.height - b.size.height).abs() < eps
+        && sizes_close(a.size, b.size, eps)
+}
+
+fn sizes_close(a: CanvasSize, b: CanvasSize, eps: f32) -> bool {
+    (a.width - b.width).abs() < eps && (a.height - b.height).abs() < eps
 }

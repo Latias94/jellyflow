@@ -180,6 +180,7 @@ enum ConnectPhase {
     Pressed {
         start_view: ViewPoint,
         dragged: bool,
+        arm_on_click: bool,
     },
     ClickArmed,
 }
@@ -460,10 +461,10 @@ impl CanvasController {
         if policy.edge_selectable(&edge) && !view.selection.edges.contains(&edge_id) {
             view.selection.select_edge(edge_id, SelectionMode::Replace);
         }
-        let handle_pos = edge
-            .route
-            .center()
-            .or_else(|| view.edge_route(edge_id).map(|r| r.path.label.point))
+        let handle_pos = view
+            .resolve_edge_with_route(source, &edge, edge.route)
+            .map(|route| route.path.label.point)
+            .or_else(|| edge.route.center())
             .unwrap_or(start_canvas);
         self.hovered_port = None;
         self.hovered_edge = None;
@@ -683,8 +684,8 @@ impl CanvasController {
         }
     }
 
-    /// Directly begins reconnecting one endpoint of `edge_id` (useful for floating endpoint handles
-    /// on selected edges, including `EdgeEndpoint::Source` and `PortCapacity::Multi` ports).
+    /// Starts a reconnect gesture on an edge endpoint handle, including `EdgeEndpoint::Source`
+    /// and `PortCapacity::Multi` ports. Releasing before dragging leaves the edge in place.
     pub fn begin_edge_reconnect<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -721,7 +722,8 @@ impl CanvasController {
             reverse_preview,
             phase: ConnectPhase::Pressed {
                 start_view: pos,
-                dragged: true,
+                dragged: false,
+                arm_on_click: false,
             },
             current_view: pos,
             current_canvas: start_canvas,
@@ -824,6 +826,7 @@ impl CanvasController {
             phase: ConnectPhase::Pressed {
                 start_view: pos,
                 dragged: false,
+                arm_on_click: true,
             },
             current_view: pos,
             current_canvas: start_canvas,
@@ -1186,8 +1189,10 @@ impl CanvasController {
                 if let ConnectPhase::Pressed {
                     start_view,
                     dragged,
+                    ..
                 } = phase
                     && !*dragged
+                    && *start_view != pos
                     && start_view.distance_to(pos) >= self.config.connection_drag_threshold_px
                 {
                     *dragged = true;
@@ -1355,18 +1360,16 @@ impl CanvasController {
                 }
             }
 
-            InteractionMode::PendingMarquee {
-                start_view,
-                selection_mode,
-                ..
-            } => {
-                if let Some(backdrop_id) = view.pick_backdrop_node(source, start_view)
+            InteractionMode::PendingMarquee { selection_mode, .. } => {
+                if let Some(backdrop_id) = view.pick_backdrop_node(source, pos)
                     && source
                         .node(backdrop_id)
                         .is_some_and(|n| policy.node_selectable(&n))
                 {
                     view.selection.select_node(backdrop_id, selection_mode);
-                    view.bring_to_front(backdrop_id);
+                    if view.selection.nodes.contains(&backdrop_id) {
+                        view.bring_to_front(backdrop_id);
+                    }
                     return InteractionOutput {
                         needs_redraw: true,
                         ..InteractionOutput::default()
@@ -1398,8 +1401,13 @@ impl CanvasController {
                 cycle_cache,
                 ..
             } => {
-                if matches!(phase, ConnectPhase::Pressed { dragged: false, .. }) {
-                    if self.config.connect_on_click {
+                if let ConnectPhase::Pressed {
+                    dragged: false,
+                    arm_on_click,
+                    ..
+                } = phase
+                {
+                    if arm_on_click && self.config.connect_on_click {
                         self.mode = InteractionMode::Connecting {
                             from_port,
                             from_node,
@@ -2032,9 +2040,13 @@ fn resolve_connection_target<S: GraphSource + ?Sized>(
     let release = config.connection_release_radius_px.max(acquire);
 
     if let Some(prev) = previous_valid_target
-        && let Some(anchor) = view.port_anchor(source, prev)
-        && let Some(screen) = view.viewport.screen_point_for_canvas(anchor.point)
-        && screen.distance_to(pointer) <= release
+        && (view
+            .port_anchor(source, prev)
+            .and_then(|anchor| view.viewport.screen_point_for_canvas(anchor.point))
+            .is_some_and(|screen| screen.distance_to(pointer) <= release)
+            || pointer
+                .to_canvas_point(view.viewport)
+                .is_some_and(|point| view.measured_port_hit_contains(prev, point)))
     {
         let decision = evaluate_connection_for_gesture(
             source,
