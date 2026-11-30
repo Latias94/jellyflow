@@ -2,16 +2,13 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use jellyflow::{
-    CanvasPoint, CanvasSize, EdgeId, EdgePath, EdgePathAnchor, PathCommand, ViewportTransform,
-};
+use jellyflow::{CanvasPoint, EdgeId, EdgePath, EdgePathAnchor, PathCommand, ViewportTransform};
 use open_gpui::{
     Hsla, LineCap, LineJoin, Path, PathBuilder, PathStyle, Pixels, Point, StrokeOptions, point, px,
 };
 
-const MIN_GRID_SPACING_PX: f32 = 12.0;
-const MAJOR_GRID_INTERVAL: i64 = 5;
-const MAX_GRID_LINES_PER_AXIS: usize = 256;
+pub(crate) use crate::grid::GridPathCache;
+pub use crate::grid::build_grid_paths;
 
 /// Stroke pattern for a rendered edge.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -133,43 +130,6 @@ impl EdgePathCache {
 
     pub fn retain_edges(&mut self, keep: impl Fn(&EdgeId) -> bool) {
         self.paths.retain(|id, _| keep(id));
-    }
-}
-
-/// Cached background grid paths rebuilt only when viewport size, grid spacing, or camera changes.
-#[derive(Debug, Default)]
-pub(crate) struct GridPathCache {
-    key: Option<[u32; 9]>,
-    minor: Option<Path>,
-    major: Option<Path>,
-}
-
-impl GridPathCache {
-    pub fn get_or_build(
-        &mut self,
-        viewport_size: CanvasSize,
-        grid: CanvasSize,
-        transform: ViewportTransform,
-        scene_origin: Point<Pixels>,
-    ) -> (Option<Path>, Option<Path>) {
-        let key = [
-            viewport_size.width.to_bits(),
-            viewport_size.height.to_bits(),
-            grid.width.to_bits(),
-            grid.height.to_bits(),
-            transform.pan.x.to_bits(),
-            transform.pan.y.to_bits(),
-            transform.zoom.to_bits(),
-            scene_origin.x.as_f32().to_bits(),
-            scene_origin.y.as_f32().to_bits(),
-        ];
-        if self.key != Some(key) {
-            let (minor, major) = build_grid_paths(viewport_size, grid, transform, scene_origin);
-            self.minor = minor;
-            self.major = major;
-            self.key = Some(key);
-        }
-        (self.minor.clone(), self.major.clone())
     }
 }
 
@@ -295,61 +255,6 @@ pub fn build_target_marker(
     builder.build().ok()
 }
 
-/// Builds minor and major canvas background grid paths in window coordinates.
-#[must_use]
-pub fn build_grid_paths(
-    viewport_size: CanvasSize,
-    grid: CanvasSize,
-    transform: ViewportTransform,
-    scene_origin: Point<Pixels>,
-) -> (Option<Path>, Option<Path>) {
-    if !viewport_size.is_positive_finite() || !grid.is_positive_finite() || !transform.is_valid() {
-        return (None, None);
-    }
-    let ox = scene_origin.x.as_f32();
-    let oy = scene_origin.y.as_f32();
-    let mut minor = PathBuilder::stroke(px(1.0));
-    let mut major = PathBuilder::stroke(px(1.0));
-    let mut minor_n = 0_usize;
-    let mut major_n = 0_usize;
-
-    for (pos, is_major) in grid_axis_lines(
-        transform.pan.x,
-        grid.width,
-        transform.zoom,
-        viewport_size.width,
-    ) {
-        let (b, count) = if is_major {
-            (&mut major, &mut major_n)
-        } else {
-            (&mut minor, &mut minor_n)
-        };
-        b.move_to(point(px(ox + pos), px(oy)));
-        b.line_to(point(px(ox + pos), px(oy + viewport_size.height)));
-        *count += 1;
-    }
-    for (pos, is_major) in grid_axis_lines(
-        transform.pan.y,
-        grid.height,
-        transform.zoom,
-        viewport_size.height,
-    ) {
-        let (b, count) = if is_major {
-            (&mut major, &mut major_n)
-        } else {
-            (&mut minor, &mut minor_n)
-        };
-        b.move_to(point(px(ox), px(oy + pos)));
-        b.line_to(point(px(ox + viewport_size.width), px(oy + pos)));
-        *count += 1;
-    }
-
-    (
-        (minor_n > 0).then(|| minor.build().ok()).flatten(),
-        (major_n > 0).then(|| major.build().ok()).flatten(),
-    )
-}
-
 #[must_use]
 pub(crate) fn project_point(
     canvas: CanvasPoint,
@@ -361,48 +266,6 @@ pub(crate) fn project_point(
         scene_origin.x + px(view.x),
         scene_origin.y + px(view.y),
     ))
-}
-
-fn grid_axis_lines(
-    pan_canvas: f32,
-    grid_canvas: f32,
-    zoom: f32,
-    extent_view: f32,
-) -> Vec<(f32, bool)> {
-    let spacing = grid_canvas * zoom;
-    if !spacing.is_finite() || spacing <= 0.0 || !extent_view.is_finite() {
-        return Vec::new();
-    }
-    let mut stride = 1_i64;
-    while spacing * (stride as f32) < MIN_GRID_SPACING_PX {
-        let Some(next) = stride.checked_mul(MAJOR_GRID_INTERVAL) else {
-            return Vec::new();
-        };
-        stride = next;
-    }
-    let major_step = stride.saturating_mul(MAJOR_GRID_INTERVAL);
-    let first = (-pan_canvas / grid_canvas).ceil() as i64;
-    let rem = first.rem_euclid(stride);
-    let mut idx = if rem == 0 {
-        first
-    } else {
-        first.saturating_add(stride - rem)
-    };
-    let mut lines = Vec::new();
-    while lines.len() < MAX_GRID_LINES_PER_AXIS {
-        let pos = (idx as f32 * grid_canvas + pan_canvas) * zoom;
-        if !pos.is_finite() || pos > extent_view {
-            break;
-        }
-        if pos >= 0.0 {
-            lines.push((pos, idx.rem_euclid(major_step) == 0));
-        }
-        let Some(next) = idx.checked_add(stride) else {
-            break;
-        };
-        idx = next;
-    }
-    lines
 }
 
 fn hash_edge_path(path: &EdgePath) -> u64 {

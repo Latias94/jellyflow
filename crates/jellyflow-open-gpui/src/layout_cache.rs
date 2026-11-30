@@ -8,6 +8,19 @@ use jellyflow::{
 };
 use open_gpui::{Bounds, ElementGeometry, Pixels, Point};
 
+const GEOMETRY_EPSILON: f32 = 0.25;
+
+pub(crate) fn measured_size_changed(before: Option<CanvasSize>, after: Option<CanvasSize>) -> bool {
+    match (before, after) {
+        (Some(a), Some(b)) => {
+            (a.width - b.width).abs() > GEOMETRY_EPSILON
+                || (a.height - b.height).abs() > GEOMETRY_EPSILON
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 /// Per-frame layout measurements collected during Open GPUI's `prepaint` pass and flushed
 /// immediately at the end of `prepaint` (before `paint` begins) for zero-lag same-frame wires.
 #[derive(Debug, Default)]
@@ -52,12 +65,11 @@ impl SceneGeometryBridge {
     }
 
     pub fn scene_size_changed_since_render(&self) -> bool {
-        const SIZE_EPSILON: f32 = 0.25;
         let state = self.inner.borrow();
         state.scene_bounds.map(scene_size).is_some_and(|current| {
             state.scene_size_at_render.is_none_or(|previous| {
-                (current.width - previous.width).abs() > SIZE_EPSILON
-                    || (current.height - previous.height).abs() > SIZE_EPSILON
+                (current.width - previous.width).abs() > GEOMETRY_EPSILON
+                    || (current.height - previous.height).abs() > GEOMETRY_EPSILON
             })
         })
     }
@@ -181,7 +193,8 @@ impl SceneGeometryBridge {
             };
             if changed {
                 any_changed = true;
-                if (orig.0 != 0.0 || orig.1 != 0.0) && prev_size != Some(size) {
+                if (orig.0 != 0.0 || orig.1 != 0.0) && measured_size_changed(prev_size, Some(size))
+                {
                     origin_size_changed = true;
                 }
             }

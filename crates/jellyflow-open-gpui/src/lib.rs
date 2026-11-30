@@ -10,6 +10,7 @@
 pub mod canvas;
 pub mod controls;
 pub mod edge;
+mod grid;
 mod layout_cache;
 pub mod minimap;
 pub mod node;
@@ -18,8 +19,10 @@ mod scene;
 pub mod theme;
 
 pub use canvas::{
-    CanvasContextMenuEvent, CanvasDataSource, ContextMenuCallback, ContextMenuTarget,
-    EdgeStyleResolver, GraphCanvas, WireDropCallback,
+    CanvasContextMenuEvent, CanvasDataSource, CanvasOverlayContext, CanvasOverlayRenderer,
+    ConnectionStyleResolver, ContextMenuCallback, ContextMenuTarget, EdgeLabelContext,
+    EdgeLabelRenderer, EdgeStyleResolver, GraphCanvas, NodeToolbarContext, NodeToolbarRenderer,
+    ToolbarPlacement, WireDropCallback,
 };
 pub use controls::{CanvasControls, CanvasControlsConfig};
 pub use edge::{EdgeMarker, EdgeStrokePattern, EdgeVisualStyle};
@@ -27,4 +30,6 @@ pub use jellyflow::ViewportTransition;
 pub use minimap::{HudCorner, MiniMap, MiniMapConfig};
 pub use node::{GroupFrame, NodeCard, NodeContext, NodeDef, NodeRegistry, PortDef};
 pub use port::{PortHandle, PortShape, PortVisualState};
-pub use theme::{GraphTheme, InputBindings, InputPreset, ThemeProvider, WheelMode};
+pub use theme::{
+    BackgroundVariant, GraphTheme, InputBindings, InputPreset, ThemeProvider, WheelMode,
+};

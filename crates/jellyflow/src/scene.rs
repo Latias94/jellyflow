@@ -26,6 +26,8 @@ pub struct RenderLayoutOptions {
     pub cull_margin_px: f32,
     pub include_unmeasured_offscreen: bool,
     pub overview_zoom_threshold: Option<f32>,
+    /// Includes a label anchor for unlabeled edges when an adapter supplies a custom renderer.
+    pub include_unlabeled_edge_labels: bool,
     pub min_resize_handle_extent_px: f32,
     pub reconnect_knob_min_span_px: f32,
     pub reconnect_knob_inset_px: f32,
@@ -38,6 +40,7 @@ impl Default for RenderLayoutOptions {
             cull_margin_px: 128.0,
             include_unmeasured_offscreen: false,
             overview_zoom_threshold: None,
+            include_unlabeled_edge_labels: false,
             min_resize_handle_extent_px: 28.0,
             reconnect_knob_min_span_px: 48.0,
             reconnect_knob_inset_px: 14.0,
@@ -294,7 +297,8 @@ impl CanvasView {
                 continue;
             };
             let selected = self.selection.edges.contains(&edge);
-            let has_label = facts.label.as_deref().is_some_and(|text| !text.is_empty());
+            let has_label = options.include_unlabeled_edge_labels
+                || facts.label.as_deref().is_some_and(|text| !text.is_empty());
             if !selected && !has_label {
                 continue;
             }

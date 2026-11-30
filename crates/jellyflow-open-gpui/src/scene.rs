@@ -12,12 +12,12 @@ use open_gpui::{
     canvas, fill, outline, point, px, size,
 };
 
-use crate::canvas::{CanvasDataSource, EdgeStyleResolver, GraphCanvas};
+use crate::canvas::{CanvasDataSource, ConnectionStyleResolver, EdgeStyleResolver, GraphCanvas};
 use crate::edge::{
     EdgeMarker, EdgePathCache, EdgeStrokePattern, EdgeVisualStyle, GridPathCache,
     build_edge_stroke, build_target_marker, project_point, scaled_marker_size,
 };
-use crate::layout_cache::SceneGeometryBridge;
+use crate::layout_cache::{SceneGeometryBridge, measured_size_changed};
 use crate::theme::GraphTheme;
 
 #[derive(Default)]
@@ -35,7 +35,7 @@ pub(crate) struct GeometryFlushElement<S: CanvasDataSource + 'static> {
     pub bridge: SceneGeometryBridge,
     pub frame_scene: Rc<RefCell<FrameSceneState>>,
     pub fit_on_first_frame: Rc<Cell<bool>>,
-    pub has_edge_chrome: bool,
+    pub has_element_chrome: bool,
     pub canvas_weak: WeakEntity<GraphCanvas<S>>,
 }
 
@@ -86,7 +86,7 @@ impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
         let scene_size_changed = self.bridge.scene_size_changed_since_render();
         let selected_size_changed = selected_prev
             .into_iter()
-            .any(|(id, prev)| view.node_size(id) != prev);
+            .any(|(id, prev)| measured_size_changed(prev, view.node_size(id)));
         let viewport_size = self.bridge.viewport_size();
         let presentation = self.session.borrow().controller().presentation(src, &view);
         let edge_paint_plan = view.build_edge_paint_plan(src, viewport_size, &presentation);
@@ -104,7 +104,7 @@ impl<S: CanvasDataSource + 'static> Element for GeometryFlushElement<S> {
             || scene_size_changed
             || origin_size_changed
             || selected_size_changed
-            || (flushed && self.has_edge_chrome)
+            || (flushed && self.has_element_chrome)
         {
             let weak = self.canvas_weak.clone();
             window.on_next_frame(move |_, cx| {
@@ -150,10 +150,13 @@ pub(crate) fn render_grid_layer(
             let vp_transform = view.borrow().viewport;
             if let Some(grid) = theme.grid_size {
                 let vp = CanvasSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
-                let (minor, major) =
-                    grid_cache
-                        .borrow_mut()
-                        .get_or_build(vp, grid, vp_transform, bounds.origin);
+                let (minor, major) = grid_cache.borrow_mut().get_or_build(
+                    vp,
+                    grid,
+                    vp_transform,
+                    bounds.origin,
+                    theme.background_variant,
+                );
                 if let Some(path) = minor {
                     window.paint_path(path, theme.grid_minor);
                 }
@@ -257,6 +260,7 @@ pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
     frame_scene: Rc<RefCell<FrameSceneState>>,
     view: Rc<RefCell<CanvasView>>,
     theme: GraphTheme,
+    connection_style: Option<ConnectionStyleResolver>,
 ) -> AnyElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -393,26 +397,30 @@ pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
             if let Some(preview) = &scene.presentation.connection_preview
                 && let Some(path) = &preview.path
             {
-                let (color, pattern) = match preview.valid {
-                    Some(true) => (theme.edge_preview_valid, EdgeStrokePattern::Solid),
-                    Some(false) => (theme.edge_preview_invalid, EdgeStrokePattern::Dashed),
-                    None => (theme.edge_preview_neutral, EdgeStrokePattern::Dashed),
+                let style = if let Some(resolve) = &connection_style {
+                    resolve(preview, theme)
+                } else {
+                    let (color, pattern) = match preview.valid {
+                        Some(true) => (theme.edge_preview_valid, EdgeStrokePattern::Solid),
+                        Some(false) => (theme.edge_preview_invalid, EdgeStrokePattern::Dashed),
+                        None => (theme.edge_preview_neutral, EdgeStrokePattern::Dashed),
+                    };
+                    EdgeVisualStyle::solid(color, theme.edge_width + 0.5)
+                        .with_pattern(pattern)
+                        .with_target_marker(EdgeMarker::Arrow)
                 };
-                let style = EdgeVisualStyle::solid(color, theme.edge_width + 0.5)
-                    .with_pattern(pattern)
-                    .with_target_marker(EdgeMarker::Arrow);
                 if let Some(stroke) = build_edge_stroke(path, style, vp, bounds.origin) {
-                    window.paint_path(stroke, color);
+                    window.paint_path(stroke, style.color);
                 }
                 if let Some(marker) = build_target_marker(
                     path,
-                    EdgeMarker::Arrow,
+                    style.target_marker,
                     scaled_marker_size(style.width, vp.zoom),
                     0.0,
                     vp,
                     bounds.origin,
                 ) {
-                    window.paint_path(marker, color);
+                    window.paint_path(marker, style.color);
                 }
             }
         },

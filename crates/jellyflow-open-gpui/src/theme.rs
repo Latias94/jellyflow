@@ -4,10 +4,25 @@ use jellyflow::CanvasSize;
 pub use jellyflow::{InputBindings, InputPreset, WheelMode};
 use open_gpui::{App, Hsla, Window, WindowAppearance, hsla};
 
+/// Native pattern drawn over the canvas background.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BackgroundVariant {
+    /// Horizontal and vertical grid lines.
+    #[default]
+    Lines,
+    /// Filled dots at grid intersections.
+    Dots,
+    /// Plus signs at grid intersections.
+    Cross,
+    /// Solid canvas background.
+    None,
+}
+
 /// Visual palette and screen-space metrics for [`crate::GraphCanvas`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GraphTheme {
     pub background: Hsla,
+    pub background_variant: BackgroundVariant,
     pub grid_minor: Hsla,
     pub grid_major: Hsla,
     pub node_bg: Hsla,
@@ -46,6 +61,7 @@ impl GraphTheme {
     pub const fn dark() -> Self {
         Self {
             background: hsla(0.62, 0.14, 0.10, 1.0),
+            background_variant: BackgroundVariant::Lines,
             grid_minor: hsla(0.62, 0.12, 0.15, 0.75),
             grid_major: hsla(0.62, 0.14, 0.20, 0.90),
             node_bg: hsla(0.62, 0.14, 0.14, 0.98),
@@ -84,6 +100,7 @@ impl GraphTheme {
     pub const fn light() -> Self {
         Self {
             background: hsla(0.60, 0.14, 0.96, 1.0),
+            background_variant: BackgroundVariant::Lines,
             grid_minor: hsla(0.60, 0.10, 0.89, 0.80),
             grid_major: hsla(0.60, 0.12, 0.82, 0.95),
             node_bg: hsla(0.0, 0.0, 1.0, 0.98),

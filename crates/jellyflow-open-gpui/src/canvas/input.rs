@@ -357,7 +357,14 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             .background_executor()
             .now()
             .saturating_duration_since(scheduled_at);
-        let dt_secs = elapsed.as_secs_f32().clamp(0.001, 0.05);
+        let dt_secs = elapsed.as_secs_f32().max(0.001);
+        // Direct auto-pan should not jump after a stalled frame. Camera transitions use
+        // elapsed time so their duration stays independent of the frame rate.
+        let dt_secs = if self.session.borrow().viewport_animator().is_active() {
+            dt_secs
+        } else {
+            dt_secs.min(0.05)
+        };
         let size = self.viewport_size();
         self.dispatch_input(window, cx, |session, src, view, policy, validator| {
             session.on_tick(src, view, dt_secs, size, policy, Some(validator))

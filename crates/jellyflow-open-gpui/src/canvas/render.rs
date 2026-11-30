@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
 use jellyflow::{NodeId, NodeLayer, NodeLayoutItem, RenderLayoutOptions, ViewSize};
+use open_gpui::accesskit::Role;
 use open_gpui::{
     AnyElement, AnyView, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Point, Render, ScrollWheelIntent, Size, Styled, SubtreeClipExt,
-    SubtreePresentation, SubtreePresentationExt, SubtreeTransform, SubtreeTransformExt,
-    SubtreeTransformOrigin, TargetedEvent, Window, div, px,
+    ParentElement, Point, Render, ScrollWheelIntent, Size, StatefulInteractiveElement, Styled,
+    SubtreeClipExt, SubtreePresentation, SubtreePresentationExt, SubtreeTransform,
+    SubtreeTransformExt, SubtreeTransformOrigin, TargetedEvent, Window, div, px,
 };
 
 use crate::controls::render_controls_overlay;
@@ -17,8 +18,8 @@ use crate::scene::{GeometryFlushElement, render_edge_layer, render_grid_layer, r
 use super::{
     CanvasDataSource, GraphCanvas,
     chrome::{
-        render_edge_bend_handles, render_edge_labels, render_reconnect_knobs,
-        render_rejection_badge, render_resize_handles,
+        render_edge_bend_handles, render_reconnect_knobs, render_rejection_badge,
+        render_resize_handles,
     },
 };
 
@@ -34,6 +35,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
         self.schedule_tick(window, cx);
 
         let theme = self.theme_provider.resolve_in_render(window, cx);
+        let theme = self.apply_background_variant(theme);
         self.resolved_theme = theme;
         self.sync_from_source(cx);
 
@@ -67,13 +69,15 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                     viewport_size,
                     include_unmeasured_offscreen: self.fit_on_first_frame.get(),
                     overview_zoom_threshold: self.overview_zoom_threshold,
+                    include_unlabeled_edge_labels: self.slots.edge_label.is_some(),
                     ..RenderLayoutOptions::default()
                 },
             );
             (plan, presentation)
         };
 
-        let has_edge_chrome = plan.has_edge_chrome();
+        let toolbar = self.mount_node_toolbar(&plan, &presentation, cx);
+        let has_element_chrome = plan.has_edge_chrome() || toolbar.is_some();
         let select_weak = cx.weak_entity();
         let on_select: NodeSelectHandler = Rc::new(move |id, _, mods, window, cx| {
             if let Some(canvas) = select_weak.upgrade() {
@@ -132,7 +136,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             bridge: self.geometry.clone(),
             frame_scene: Rc::clone(&self.frame_scene),
             fit_on_first_frame: Rc::clone(&self.fit_on_first_frame),
-            has_edge_chrome,
+            has_element_chrome,
             canvas_weak: cx.weak_entity(),
         };
         let overlay = render_overlay(
@@ -142,8 +146,9 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             Rc::clone(&self.frame_scene),
             Rc::clone(&self.view),
             theme,
+            self.slots.connection_style.clone(),
         );
-        let labels = render_edge_labels(plan.edge_labels, self.source.read(cx), theme);
+        let labels = self.mount_edge_labels(plan.edge_labels, viewport.zoom, cx);
         let resize = render_resize_handles(plan.resize_handles, theme, cx.weak_entity());
         let reconnect = render_reconnect_knobs(plan.reconnect_knobs, theme, cx.weak_entity());
         let bend = render_edge_bend_handles(plan.bend_handles, theme, cx.weak_entity());
@@ -171,6 +176,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(|this, event, _, _| this.handle_key_up(event)))
             .child(grid)
+            .children(self.mount_background(viewport_size, cx))
             .children(backdrop)
             .child(edges(false))
             .children(foreground)
@@ -180,7 +186,8 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             .child(overlay)
             .children(resize)
             .children(reconnect)
-            .children(bend);
+            .children(bend)
+            .children(toolbar);
 
         if let Some(badge) = render_rejection_badge(&presentation, viewport, theme) {
             root = root.child(badge);
@@ -206,7 +213,8 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
                 config,
             ));
         }
-        root.clip_to_border_box()
+        root.children(self.mount_hud_overlays(viewport_size, cx))
+            .clip_to_border_box()
     }
 }
 
@@ -293,16 +301,30 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         } else {
             inner
         };
-        let mut framed = div().relative().child(NodeFrameElement::new(
-            item.id,
-            item.canonical_pos,
-            item.origin,
-            overview || measure_only,
-            item.layer != NodeLayer::Foreground,
-            self.geometry.clone(),
-            Rc::clone(on_select),
-            inner,
-        ));
+        let raw = item.id.as_u128();
+        let mut framed = div()
+            .id(("jellyflow-node", (raw as u64) ^ ((raw >> 64) as u64)))
+            .relative()
+            .child(NodeFrameElement::new(
+                item.id,
+                item.canonical_pos,
+                item.origin,
+                overview || measure_only,
+                item.layer != NodeLayer::Foreground,
+                self.geometry.clone(),
+                Rc::clone(on_select),
+                inner,
+            ));
+        if !measure_only {
+            let title = self
+                .registry
+                .get(&kind)
+                .map_or(kind.as_str(), |def| def.title.as_str());
+            framed = framed
+                .role(Role::Group)
+                .aria_label(title.to_owned())
+                .aria_selected(item.selected);
+        }
         if let Some(size) = item.explicit_size {
             framed = framed.w(px(size.width)).h(px(size.height));
         }

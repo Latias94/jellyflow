@@ -21,29 +21,38 @@ pub(crate) fn render_edge_labels(
         .into_iter()
         .filter_map(|label| {
             let text = src.edge(label.edge)?.label?.into_owned();
-            let y_offset = if label.has_bend_handle { 28.0 } else { 10.0 };
-            Some(
-                div()
-                    .absolute()
-                    .left(px(label.screen_pos.x))
-                    .top(px(label.screen_pos.y - y_offset))
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded(px(999.0))
-                    .bg(theme.edge_label_bg)
-                    .border_1()
-                    .border_color(if label.selected {
-                        theme.edge_selected
-                    } else {
-                        theme.edge_label_border
-                    })
-                    .text_xs()
-                    .text_color(theme.edge_label_text)
-                    .child(text)
-                    .into_any_element(),
-            )
+            Some(render_edge_label_pill(label, text, theme))
         })
         .collect()
+}
+
+pub(super) fn edge_label_top(item: EdgeLabelItem) -> f32 {
+    item.screen_pos.y - if item.has_bend_handle { 28.0 } else { 10.0 }
+}
+
+pub(super) fn render_edge_label_pill(
+    label: EdgeLabelItem,
+    text: String,
+    theme: GraphTheme,
+) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(label.screen_pos.x))
+        .top(px(edge_label_top(label)))
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(999.0))
+        .bg(theme.edge_label_bg)
+        .border_1()
+        .border_color(if label.selected {
+            theme.edge_selected
+        } else {
+            theme.edge_label_border
+        })
+        .text_xs()
+        .text_color(theme.edge_label_text)
+        .child(text)
+        .into_any_element()
 }
 
 /// Renders zoom-invariant screen-space 4-corner resize handles for selected resizable nodes.

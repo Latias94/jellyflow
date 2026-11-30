@@ -6,6 +6,7 @@ mod focus;
 mod input;
 mod keyboard;
 mod render;
+mod slots;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -33,6 +34,10 @@ use crate::theme::{GraphTheme, ThemeProvider};
 
 pub use data::CanvasDataSource;
 use focus::FocusArbiter;
+pub use slots::{
+    CanvasOverlayContext, CanvasOverlayRenderer, ConnectionStyleResolver, EdgeLabelContext,
+    EdgeLabelRenderer, NodeToolbarContext, NodeToolbarRenderer, ToolbarPlacement,
+};
 
 /// Target hit by a canvas context-menu invocation (right-click).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +93,7 @@ pub struct GraphCanvas<S: CanvasDataSource + 'static = GraphStore> {
     on_wire_drop: Option<WireDropCallback>,
     on_context_menu: Option<ContextMenuCallback>,
     edge_style: Option<EdgeStyleResolver<S>>,
+    slots: slots::CanvasSlots<S>,
 }
 
 impl<S: CanvasDataSource + 'static> Focusable for GraphCanvas<S> {
@@ -140,6 +146,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             on_wire_drop: None,
             on_context_menu: None,
             edge_style: None,
+            slots: slots::CanvasSlots::default(),
         }
     }
 
@@ -264,7 +271,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
     /// Resolves the live [`GraphTheme`] synchronously for sibling HUDs (`MiniMap`, `CanvasControls`).
     #[must_use]
     pub fn resolve_theme(&self, window: &Window, cx: &App) -> GraphTheme {
-        self.theme_provider.resolve(window, cx)
+        self.apply_background_variant(self.theme_provider.resolve(window, cx))
     }
 
     /// Returns the measured canvas viewport size in logical pixels (`0x0` before Frame 1 prepaint).
