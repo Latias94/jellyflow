@@ -1216,6 +1216,23 @@ impl CanvasView {
         min_zoom: f32,
         max_zoom: f32,
     ) -> bool {
+        let Some(bounds) = self.bounds_for_nodes(source, nodes) else {
+            return false;
+        };
+        let Some(next) = fit_viewport(bounds, viewport, padding_px, min_zoom, max_zoom) else {
+            return false;
+        };
+        self.viewport = next;
+        true
+    }
+
+    /// Computes visible node bounds for camera planning without changing the viewport.
+    #[must_use]
+    pub fn bounds_for_nodes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        nodes: &[NodeId],
+    ) -> Option<CanvasRect> {
         let mut union: Option<CanvasRect> = None;
         for &id in nodes {
             let Some(facts) = source.node(id) else {
@@ -1231,14 +1248,7 @@ impl CanvasView {
                 });
             }
         }
-        let Some(bounds) = union else {
-            return false;
-        };
-        let Some(next) = fit_viewport(bounds, viewport, padding_px, min_zoom, max_zoom) else {
-            return false;
-        };
-        self.viewport = next;
-        true
+        union
     }
 
     /// Resolves a live route for `edge` using an ephemeral `route_override` (e.g. while dragging an

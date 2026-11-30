@@ -1,7 +1,8 @@
 use std::rc::Rc;
 
-use jellyflow::{CanvasSize, SelectionMode};
-use open_gpui::{App, Hsla, Modifiers, Window, WindowAppearance, hsla};
+use jellyflow::CanvasSize;
+pub use jellyflow::{InputBindings, InputPreset, WheelMode};
+use open_gpui::{App, Hsla, Window, WindowAppearance, hsla};
 
 /// Visual palette and screen-space metrics for [`crate::GraphCanvas`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -216,98 +217,5 @@ impl ThemeProvider {
     #[must_use]
     pub fn ui_components() -> Self {
         Self::UiComponents
-    }
-}
-
-/// Named native input profiles.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum InputPreset {
-    /// Wheel zooms, middle-button or Space+left pans, click-to-connect enabled.
-    #[default]
-    Mouse,
-    /// Two-axis wheel/trackpad pans, Cmd/Ctrl+wheel or trackpad pinch zooms.
-    Trackpad,
-    /// Dify-style trackpad/wheel pan, middle-button pan, Space+left pan, pinch zooms.
-    Dify,
-    /// Blueprint/Shader Graph style: wheel zooms, middle or right button pans.
-    Blueprint,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WheelMode {
-    Zoom,
-    Pan,
-}
-
-/// Native input binding policy for [`crate::GraphCanvas`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InputBindings {
-    pub wheel: WheelMode,
-    pub middle_button_pan: bool,
-    pub right_button_pan: bool,
-    pub space_left_pan: bool,
-    pub connect_on_click: bool,
-    pub wheel_zoom_sensitivity: f32,
-    pub fit_view_padding_px: f32,
-}
-
-impl InputBindings {
-    #[must_use]
-    pub const fn for_preset(preset: InputPreset) -> Self {
-        match preset {
-            InputPreset::Mouse => Self {
-                wheel: WheelMode::Zoom,
-                middle_button_pan: true,
-                right_button_pan: false,
-                space_left_pan: true,
-                connect_on_click: true,
-                wheel_zoom_sensitivity: 0.005,
-                fit_view_padding_px: 48.0,
-            },
-            InputPreset::Trackpad => Self {
-                wheel: WheelMode::Pan,
-                middle_button_pan: false,
-                right_button_pan: false,
-                space_left_pan: true,
-                connect_on_click: true,
-                wheel_zoom_sensitivity: 0.005,
-                fit_view_padding_px: 48.0,
-            },
-            InputPreset::Dify => Self {
-                wheel: WheelMode::Pan,
-                middle_button_pan: true,
-                right_button_pan: false,
-                space_left_pan: true,
-                connect_on_click: true,
-                wheel_zoom_sensitivity: 0.005,
-                fit_view_padding_px: 48.0,
-            },
-            InputPreset::Blueprint => Self {
-                wheel: WheelMode::Zoom,
-                middle_button_pan: true,
-                right_button_pan: true,
-                space_left_pan: true,
-                connect_on_click: false,
-                wheel_zoom_sensitivity: 0.005,
-                fit_view_padding_px: 48.0,
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn selection_mode(&self, modifiers: Modifiers, cx: &App) -> SelectionMode {
-        if modifiers.secondary(cx) {
-            SelectionMode::Toggle
-        } else if modifiers.shift {
-            SelectionMode::Add
-        } else {
-            SelectionMode::Replace
-        }
-    }
-}
-
-impl Default for InputBindings {
-    fn default() -> Self {
-        Self::for_preset(InputPreset::default())
     }
 }

@@ -403,6 +403,7 @@ impl CanvasInputSession {
         policy: &GraphPolicy,
     ) -> SessionEffects {
         let mode = self.bindings.selection_mode(modifiers);
+        let carry_members = self.controller.config.group_carry_members && !modifiers.alt;
         self.begin(PointerButton::Left, |controller| {
             controller.on_node_pointer_down_with_carry(
                 source,
@@ -411,7 +412,7 @@ impl CanvasInputSession {
                 pos,
                 mode,
                 policy,
-                !modifiers.alt,
+                carry_members,
             )
         })
     }
