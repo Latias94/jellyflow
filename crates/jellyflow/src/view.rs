@@ -9,6 +9,7 @@ use crate::routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, EdgeEndpointPosition, EdgeHitTestOptions, EdgePath,
     EdgePosition, HandleBounds, edge_path_distance, handle_anchor_position, resolve_edge_path,
 };
+use crate::scene::CanvasHitTarget;
 use crate::spatial::HierarchicalSpatialIndex;
 use crate::store::{EdgeFacts, GraphSource, NodeFacts, PortFacts};
 use crate::viewport::{ViewportTransform, fit_viewport};
@@ -582,9 +583,12 @@ impl CanvasView {
     }
 
     pub(crate) fn measured_port_hit_contains(&self, port: PortId, point: CanvasPoint) -> bool {
-        let (Some(min_size), Some(port)) =
-            (self.min_measured_port_hit_size, self.port_geometry(port))
-        else {
+        self.min_measured_port_hit_size
+            .is_some_and(|size| self.port_rect_contains(port, point, size))
+    }
+
+    fn port_rect_contains(&self, port: PortId, point: CanvasPoint, min_size: f32) -> bool {
+        let Some(port) = self.port_geometry(port) else {
             return false;
         };
         let bounds = port.bounds;
@@ -649,14 +653,18 @@ impl CanvasView {
                         .is_some_and(|r| r.intersects(query_rect))
             })
             .collect();
-        out.sort_by_key(|id| {
+        self.sort_nodes_for_paint(&mut out);
+        out
+    }
+
+    pub(crate) fn sort_nodes_for_paint(&self, nodes: &mut [NodeId]) {
+        nodes.sort_by_key(|id| {
             (
                 self.node_z_index.get(id).copied().unwrap_or(0),
                 self.draw_rank.get(id).copied().unwrap_or(u64::MAX),
                 *id,
             )
         });
-        out
     }
 
     /// Returns all visible non-hidden nodes with strictly higher `z_index` whose bounding-box
@@ -817,6 +825,45 @@ impl CanvasView {
             })
     }
 
+    /// Picks in paint-layer order, using both port anchor distance and measured hit rectangles.
+    #[must_use]
+    pub fn pick_layer<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        port_radius_px: f32,
+        edge_radius_px: f32,
+    ) -> CanvasHitTarget {
+        self.pick_layer_with_port_filter(source, point, port_radius_px, edge_radius_px, |_| true)
+    }
+
+    /// Picks in paint-layer order, considering only ports accepted by `filter`.
+    #[must_use]
+    pub fn pick_layer_with_port_filter<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        port_radius_px: f32,
+        edge_radius_px: f32,
+        filter: impl FnMut(&PortFacts<'_>) -> bool,
+    ) -> CanvasHitTarget {
+        let hit_size = Some(self.min_measured_port_hit_size.unwrap_or_default());
+        if let Some(&(port, _)) = self
+            .ports_near_with_hit_size(source, point, port_radius_px, hit_size, filter)
+            .first()
+        {
+            CanvasHitTarget::Port(port)
+        } else if let Some(node) = self.pick_foreground_node(source, point) {
+            CanvasHitTarget::ForegroundNode(node)
+        } else if let Some(edge) = self.pick_edge_at(source, point, edge_radius_px) {
+            CanvasHitTarget::Edge(edge)
+        } else if let Some(node) = self.pick_backdrop_node(source, point) {
+            CanvasHitTarget::BackdropNode(node)
+        } else {
+            CanvasHitTarget::Background
+        }
+    }
+
     /// Collects visible ports within `radius_px` screen pixels of `view_point` or whose enabled
     /// measured hit area contains it, paired with their anchor distance and sorted nearest-first.
     #[must_use]
@@ -825,6 +872,23 @@ impl CanvasView {
         source: &S,
         view_point: ViewPoint,
         radius_px: f32,
+        filter: impl FnMut(&PortFacts<'_>) -> bool,
+    ) -> Vec<(PortId, f32)> {
+        self.ports_near_with_hit_size(
+            source,
+            view_point,
+            radius_px,
+            self.min_measured_port_hit_size,
+            filter,
+        )
+    }
+
+    fn ports_near_with_hit_size<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+        radius_px: f32,
+        min_hit_size: Option<f32>,
         mut filter: impl FnMut(&PortFacts<'_>) -> bool,
     ) -> Vec<(PortId, f32)> {
         if !view_point.is_finite() || !radius_px.is_finite() || radius_px < 0.0 {
@@ -833,7 +897,7 @@ impl CanvasView {
         let Some(canvas_pt) = view_point.to_canvas_point(self.viewport) else {
             return Vec::new();
         };
-        let hit_radius = self.min_measured_port_hit_size.unwrap_or_default() * 0.5;
+        let hit_radius = min_hit_size.unwrap_or_default() * 0.5;
         let radius_canvas =
             (radius_px / self.viewport.zoom).max(hit_radius) + PORT_OVERHANG_MARGIN_CANVAS;
         let query = CanvasRect::new(
@@ -858,7 +922,9 @@ impl CanvasView {
                     return;
                 };
                 let dist = screen.distance_to(view_point);
-                if dist <= radius_px || self.measured_port_hit_contains(port.id, canvas_pt) {
+                if dist <= radius_px
+                    || min_hit_size.is_some_and(|s| self.port_rect_contains(port.id, canvas_pt, s))
+                {
                     hits.push((port.id, dist));
                 }
             });
@@ -892,17 +958,41 @@ impl CanvasView {
             return None;
         }
         self.refresh_dirty_routes(source);
+        self.pick_edge_at(source, view_point, radius_px)
+    }
+
+    fn pick_edge_at<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+        radius_px: f32,
+    ) -> Option<EdgeId> {
+        if !radius_px.is_finite() || radius_px <= 0.0 {
+            return None;
+        }
         let canvas_pt = view_point.to_canvas_point(self.viewport)?;
         let pad_canvas = radius_px.max(self.max_edge_interaction_width * 0.5) / self.viewport.zoom;
         let query = CanvasRect::new(
             CanvasPoint::new(canvas_pt.x - pad_canvas, canvas_pt.y - pad_canvas),
             CanvasSize::new(pad_canvas * 2.0, pad_canvas * 2.0),
         );
-        let candidates = self.edge_index.query_rect(query);
+        let mut candidates = self.edge_index.query_rect(query);
+        candidates.extend(self.dirty_edges.iter().copied());
 
         let mut best: Option<(EdgeId, f32)> = None;
         for edge_id in candidates {
-            let Some(route) = self.routes.get(&edge_id) else {
+            // Immutable picking can run immediately after a measurement, before the route cache
+            // is refreshed. Include dirty edges even if their old bounds miss the query.
+            let dynamic;
+            let route = if self.dirty_edges.contains(&edge_id) {
+                dynamic = source
+                    .edge(edge_id)
+                    .and_then(|edge| self.resolve_edge_with_route(source, &edge, edge.route));
+                dynamic.as_ref().filter(|r| r.bounds.intersects(query))
+            } else {
+                self.routes.get(&edge_id)
+            };
+            let Some(route) = route else {
                 continue;
             };
             let hit_width = route.interaction_width.max(radius_px * 2.0);

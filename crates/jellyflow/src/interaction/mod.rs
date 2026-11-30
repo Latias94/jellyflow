@@ -10,6 +10,7 @@ use crate::policy::{
     creates_cycle, evaluate_connection_with_cycle_check,
 };
 use crate::routing::{EdgeEndpointPosition, EdgePath, EdgePosition, bezier_edge_path};
+use crate::scene::CanvasHitTarget;
 use crate::store::{EdgeFacts, GraphChange, GraphSource};
 use crate::view::{CanvasView, Selection, SelectionMode};
 use crate::viewport::{ViewportConstraints, pan_viewport, zoom_viewport};
@@ -922,18 +923,17 @@ impl CanvasController {
 
         match &mut self.mode {
             InteractionMode::Idle => {
-                let next_port = view.pick_port(
+                let target = view.pick_layer(
                     source,
                     pos,
                     self.config.connection_acquire_radius_px * 0.7,
-                    |_| true,
+                    self.config.edge_pick_radius_px,
                 );
-                let next_edge =
-                    if next_port.is_none() && view.pick_foreground_node(source, pos).is_none() {
-                        view.pick_edge(source, pos, self.config.edge_pick_radius_px)
-                    } else {
-                        None
-                    };
+                let (next_port, next_edge) = match target {
+                    CanvasHitTarget::Port(port) => (Some(port), None),
+                    CanvasHitTarget::Edge(edge) => (None, Some(edge)),
+                    _ => (None, None),
+                };
                 let changed = self.hovered_port != next_port || self.hovered_edge != next_edge;
                 self.hovered_port = next_port;
                 self.hovered_edge = next_edge;

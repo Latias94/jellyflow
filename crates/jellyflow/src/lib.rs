@@ -13,6 +13,7 @@ pub mod interaction;
 pub mod model;
 pub mod policy;
 pub mod routing;
+pub mod scene;
 pub mod spatial;
 pub mod store;
 pub mod view;
@@ -39,6 +40,11 @@ pub use routing::{
     FlattenedEdgePath, HandleBounds, PathCommand, bezier_edge_path, edge_path_contains_point,
     edge_path_distance, flatten_edge_path, handle_anchor_position, orthogonal_edge_path,
     resolve_edge_path, smoothstep_edge_path, straight_edge_path,
+};
+pub use scene::{
+    BendHandleItem, CanvasHitTarget, EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef,
+    MiniMapNodeRect, MiniMapProjection, MiniMapScene, NodeLayer, NodeLayoutItem, ReconnectKnobItem,
+    RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem, build_minimap_scene,
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
