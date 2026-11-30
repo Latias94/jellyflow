@@ -28,7 +28,7 @@ This map covers the v0.6 architecture. The workspace crates and standalone showc
 
 ## Verification Gates
 
-The all-features nextest suites contain **76 workspace tests** and **5 showcase tests**.
+The all-features nextest suites contain **88 workspace tests** and **6 showcase tests**.
 
 ```sh
 cargo fmt --all --check

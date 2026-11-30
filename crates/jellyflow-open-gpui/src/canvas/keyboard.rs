@@ -20,8 +20,16 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         let native = event.keystroke.modifiers;
         let mods = modifiers_state(native, cx);
         if key == "space" {
-            if !event.is_held && !native.function {
-                self.session.borrow_mut().on_space_key_down(mods);
+            let mut session = self.session.borrow_mut();
+            let handled = !native.function
+                && if event.is_held {
+                    !mods.any() && session.space_held()
+                } else {
+                    session.on_space_key_down(mods)
+                };
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
             }
             return;
         }
@@ -35,14 +43,14 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                     self.undo(cx);
                     true
                 }
-                "y" => {
+                "y" if !mods.shift => {
                     self.redo(cx);
                     true
                 }
-                "c" => self.copy_selection(cx),
-                "v" => self.paste(cx),
-                "d" => self.duplicate_selection(cx),
-                "0" => {
+                "c" if !mods.shift => self.copy_selection(cx),
+                "v" if !mods.shift => self.paste(cx),
+                "d" if !mods.shift => self.duplicate_selection(cx),
+                "0" if !mods.shift => {
                     self.reset_zoom(cx);
                     true
                 }
@@ -50,7 +58,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                     self.zoom_by(1.2, cx);
                     true
                 }
-                "-" => {
+                "-" if !mods.shift => {
                     self.zoom_by(1.0 / 1.2, cx);
                     true
                 }

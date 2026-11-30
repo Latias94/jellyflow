@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::geometry::include_canvas_rect;
 use crate::model::normalized_origin;
 use crate::{
     CachedEdgeRoute, CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeEndpoint, EdgeFacts,
@@ -554,8 +555,9 @@ impl MiniMapProjection {
         let padding = padding_px.max(0.0);
         let width = panel_rect.size.width;
         let height = panel_rect.size.height;
-        let scale = ((width - 2.0 * padding).max(8.0) / world.size.width)
-            .min((height - 2.0 * padding).max(8.0) / world.size.height);
+        let available = |extent: f32| (extent - 2.0 * padding).max(8.0_f32.min(extent));
+        let scale =
+            (available(width) / world.size.width).min(available(height) / world.size.height);
         if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
@@ -581,7 +583,7 @@ impl MiniMapProjection {
             if !node.hidden
                 && let Some(rect) = live_node_rect(source, view, presentation, node.id)
             {
-                content = Some(content.map_or(rect, |union| union.union(rect).unwrap_or(union)));
+                include_canvas_rect(&mut content, rect);
             }
         });
         let visible =
@@ -609,11 +611,15 @@ impl MiniMapProjection {
 
     #[must_use]
     pub fn canvas_rect_to_minimap(&self, rect: CanvasRect) -> ViewRect {
+        let origin = self.canvas_to_minimap(rect.origin);
+        let panel = self.panel_rect;
+        let min_width = (panel.origin.x + panel.size.width - origin.x).clamp(0.0, 2.0);
+        let min_height = (panel.origin.y + panel.size.height - origin.y).clamp(0.0, 2.0);
         ViewRect::new(
-            self.canvas_to_minimap(rect.origin),
+            origin,
             ViewSize::new(
-                (rect.size.width * self.scale).max(2.0),
-                (rect.size.height * self.scale).max(2.0),
+                (rect.size.width * self.scale).max(min_width),
+                (rect.size.height * self.scale).max(min_height),
             ),
         )
     }
@@ -677,7 +683,8 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
         let Some(node) = source.node(id).filter(|n| !n.hidden) else {
             continue;
         };
-        let Some(rect) = live_node_rect(source, view, presentation, id) else {
+        let Some(rect) = live_node_rect(source, view, presentation, id).filter(|r| r.is_finite())
+        else {
             continue;
         };
         let item = MiniMapNodeRect {
@@ -722,10 +729,9 @@ fn minimap_port<S: GraphSource + ?Sized>(
     if source.node(port.node)?.hidden {
         return None;
     }
-    let point = view.port_anchor(source, id)?.point;
-    Some(if presentation.dragging_nodes.contains(&port.node) {
-        point.offset(presentation.drag_delta)
-    } else {
-        point
-    })
+    let mut point = view.port_anchor(source, id)?.point;
+    if presentation.dragging_nodes.contains(&port.node) {
+        point = point.offset(presentation.drag_delta);
+    }
+    point.is_finite().then_some(point)
 }

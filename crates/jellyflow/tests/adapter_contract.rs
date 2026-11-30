@@ -89,6 +89,7 @@ impl ImmediateCanvas {
     fn frame(&mut self, source: &dyn GraphSource, frozen: Option<MiniMapProjection>) -> Frame {
         let view = &mut self.view;
         view.sync_graph(source);
+        self.input.controller_mut().prune_hover(source);
         let policy = GraphPolicy::default();
         let options = RenderLayoutOptions {
             viewport_size: SIZE,

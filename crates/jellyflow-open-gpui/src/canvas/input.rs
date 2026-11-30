@@ -296,7 +296,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                 }) {
                     let canceled = self.session.borrow_mut().on_cancel();
                     effects.needs_redraw |= canceled.needs_redraw;
-                    effects.needs_tick = false;
+                    effects.needs_tick = canceled.needs_tick;
                 }
             }
             PointerCaptureEffect::Release => {

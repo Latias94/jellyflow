@@ -1,15 +1,16 @@
 use jellyflow::{
     BendHandleItem, EdgeLabelItem, GraphSource, InteractionPresentation, ReconnectKnobItem,
-    ResizeHandle, ResizeHandleItem, ViewportTransform,
+    ResizeHandle, ResizeHandleItem, ViewRect, ViewSize, ViewportTransform,
 };
 use open_gpui::{
-    AnyElement, CursorStyle, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    WeakEntity, div, px,
+    AnyElement, App, Bounds, CursorStyle, Element, ElementId, GlobalElementId, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, ParentElement, Pixels, Styled,
+    WeakEntity, Window, div, point, px,
 };
 
 use crate::theme::GraphTheme;
 
-use super::{CanvasDataSource, GraphCanvas};
+use super::{CanvasDataSource, GraphCanvas, slots::ToolbarPlacement};
 
 /// Renders pill badges at edge midpoints (offset upward when a bend handle occupies the midpoint).
 pub(crate) fn render_edge_labels(
@@ -26,8 +27,18 @@ pub(crate) fn render_edge_labels(
         .collect()
 }
 
-pub(super) fn edge_label_top(item: EdgeLabelItem) -> f32 {
-    item.screen_pos.y - if item.has_bend_handle { 28.0 } else { 10.0 }
+pub(super) fn position_edge_label(item: EdgeLabelItem, child: impl IntoElement) -> AnyElement {
+    let mut anchor = div().absolute().left(px(item.screen_pos.x));
+    if item.has_bend_handle {
+        anchor = anchor
+            .top(px(item.screen_pos.y - 12.0))
+            .h_0()
+            .flex()
+            .items_end();
+    } else {
+        anchor = anchor.top(px(item.screen_pos.y - 10.0));
+    }
+    anchor.child(child).into_any_element()
 }
 
 pub(super) fn render_edge_label_pill(
@@ -35,10 +46,7 @@ pub(super) fn render_edge_label_pill(
     text: String,
     theme: GraphTheme,
 ) -> AnyElement {
-    div()
-        .absolute()
-        .left(px(label.screen_pos.x))
-        .top(px(edge_label_top(label)))
+    let pill = div()
         .px(px(6.0))
         .py(px(1.5))
         .rounded(px(999.0))
@@ -51,8 +59,110 @@ pub(super) fn render_edge_label_pill(
         })
         .text_xs()
         .text_color(theme.edge_label_text)
-        .child(text)
+        .child(text);
+    position_edge_label(label, pill)
+}
+
+pub(super) fn position_toolbar(
+    node: ViewRect,
+    viewport: ViewSize,
+    placement: ToolbarPlacement,
+    gap: f32,
+    child: AnyElement,
+) -> AnyElement {
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .child(ToolbarElement {
+            node,
+            viewport,
+            placement,
+            gap,
+            child,
+        })
         .into_any_element()
+}
+
+struct ToolbarElement {
+    node: ViewRect,
+    viewport: ViewSize,
+    placement: ToolbarPlacement,
+    gap: f32,
+    child: AnyElement,
+}
+
+impl Element for ToolbarElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        let node = self.node;
+        let left = node.origin.x - self.gap - width;
+        let right = node.origin.x + node.size.width + self.gap;
+        let top = node.origin.y - self.gap - height;
+        let bottom = node.origin.y + node.size.height + self.gap;
+        let center_x = node.origin.x + (node.size.width - width) * 0.5;
+        let center_y = node.origin.y + (node.size.height - height) * 0.5;
+        let max_x = (self.viewport.width - width).max(0.0);
+        let max_y = (self.viewport.height - height).max(0.0);
+        let flip = |preferred, opposite, max| {
+            if (0.0..=max).contains(&preferred) || !(0.0..=max).contains(&opposite) {
+                preferred
+            } else {
+                opposite
+            }
+        };
+        let (x, y) = match self.placement {
+            ToolbarPlacement::Top => (center_x, flip(top, bottom, max_y)),
+            ToolbarPlacement::Bottom => (center_x, flip(bottom, top, max_y)),
+            ToolbarPlacement::Left => (flip(left, right, max_x), center_y),
+            ToolbarPlacement::Right => (flip(right, left, max_x), center_y),
+        };
+        let offset = point(px(x.clamp(0.0, max_x)), px(y.clamp(0.0, max_y)));
+        window.with_element_offset(offset, |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
 }
 
 /// Renders zoom-invariant screen-space 4-corner resize handles for selected resizable nodes.

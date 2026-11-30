@@ -76,7 +76,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             (plan, presentation)
         };
 
-        let toolbar = self.mount_node_toolbar(&plan, &presentation, cx);
+        let toolbar = self.mount_node_toolbar(&plan, &presentation, viewport_size, cx);
         let has_element_chrome = plan.has_edge_chrome() || toolbar.is_some();
         let select_weak = cx.weak_entity();
         let on_select: NodeSelectHandler = Rc::new(move |id, _, mods, window, cx| {
@@ -180,10 +180,10 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             .children(backdrop)
             .child(edges(false))
             .children(foreground)
-            .children(labels)
             .child(flush)
             .child(edges(true))
             .child(overlay)
+            .children(labels)
             .children(resize)
             .children(reconnect)
             .children(bend)
@@ -229,6 +229,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                 Some(cx.observe_window_activation(window, |this, window, cx| {
                     if !window.is_window_active() {
                         this.handle_pointer_cancel(window, cx);
+                        this.handle_pointer_leave(cx);
                     }
                 }));
         }

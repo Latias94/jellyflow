@@ -13,15 +13,16 @@ use jellyflow::{
 };
 use jellyflow_open_gpui::{
     BackgroundVariant, CanvasContextMenuEvent, CanvasControlsConfig, CanvasDataSource,
-    ContextMenuTarget, EdgeLabelContext, GraphCanvas, GraphTheme, InputBindings, InputPreset,
-    MiniMapConfig, NodeCard, NodeContext, NodeDef, NodeRegistry, NodeToolbarContext, PortDef,
-    ToolbarPlacement, ViewportTransition,
+    ContextMenuTarget, EdgeLabelContext, EdgeVisualStyle, GraphCanvas, GraphTheme, HudCorner,
+    InputBindings, InputPreset, MiniMapConfig, NodeCard, NodeContext, NodeDef, NodeRegistry,
+    NodeToolbarContext, PortDef, ToolbarPlacement, ViewportTransition,
 };
 use open_gpui::{
     AnyWindowHandle, AppContext, Bounds, Context, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, Keystroke, Modifiers, MouseButton, ParentElement, PinchEvent, Pixels, Point,
-    Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, TestAppContext,
-    TouchPhase, VisualTestContext, Window, WindowMouseEvent, div, point, px, size,
+    PointerCancelEvent, PointerCancelReason, Render, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement, Styled, TestAppContext, TouchPhase, VisualTestContext, Window,
+    WindowMouseEvent, div, point, px, size,
 };
 use open_gpui_ui_components::gpui_adapter::init_text_input;
 use open_gpui_ui_components::prelude::{Sizable, Size};
@@ -345,6 +346,13 @@ fn right_click_cancels_click_to_connect_before_panning(cx: &mut TestAppContext) 
             .port_visual_state(input, cx)
             .compatible
             .filter(|_| window.captured_pointer().is_none())),
+        Some(true)
+    );
+    visual.simulate_event(PointerCancelEvent {
+        reason: PointerCancelReason::PlatformCaptureLost,
+    });
+    assert_eq!(
+        visual.update(|_, cx| canvas.read(cx).port_visual_state(input, cx).compatible),
         Some(true)
     );
     visual.simulate_mouse_down(background, MouseButton::Right, mods);
@@ -2507,20 +2515,30 @@ fn custom_edge_label_uses_resolved_midpoint_and_isolates_clicks(cx: &mut TestApp
             .with_label("Flow")
             .with_route(jellyflow::EdgeRoute::smooth_step()),
     );
+    let (_, _, other_out) = spawn_demo_node(&mut graph, "Source 2", CanvasPoint::new(40.0, 400.0));
+    let (_, other_in, _) = spawn_demo_node(&mut graph, "Target 2", CanvasPoint::new(560.0, 400.0));
+    graph.add_edge(Edge::new(other_out, other_in).with_label("Other Flow"));
     let store = cx.new(|_| GraphStore::new(graph));
     let renders = Rc::new(RefCell::new(Vec::new()));
     let clicks = Rc::new(RefCell::new(Vec::new()));
     let label_renders = Rc::clone(&renders);
     let label_clicks = Rc::clone(&clicks);
     let snap = CanvasSize::new(16.0, 16.0);
+    let label_height = 34.0;
     let source = store.clone();
     let win = cx.open_window(size(px(1000.0), px(700.0)), |_, cx| {
         GraphCanvas::new(source, demo_registry(false), cx)
             .with_input_preset(InputPreset::Mouse)
-            .with_edge_label_renderer(move |ctx: EdgeLabelContext<DemoStore>, _, cx| {
+            .with_edge_label_renderer(move |ctx: EdgeLabelContext<DemoStore>, window, cx| {
                 let canvas = ctx.canvas.upgrade().expect("label has a live canvas");
                 assert_eq!(canvas.read(cx).source(), &ctx.source);
                 assert_eq!(canvas.read(cx).viewport().zoom, ctx.zoom);
+                let state = window.use_state(cx, |_, _| ctx.edge);
+                assert_eq!(
+                    *state.read(cx),
+                    ctx.edge,
+                    "each label has its own element state"
+                );
                 let weak = ctx.canvas.clone();
                 label_renders.borrow_mut().push(ctx);
                 let clicks = Rc::clone(&label_clicks);
@@ -2528,7 +2546,7 @@ fn custom_edge_label_uses_resolved_midpoint_and_isolates_clicks(cx: &mut TestApp
                     div()
                         .id("test-edge-label-button")
                         .w(px(BUTTON_WIDTH))
-                        .h(px(BUTTON_HEIGHT))
+                        .h(px(label_height))
                         .child("Flow")
                         .on_click(move |event, _, cx| {
                             weak.update(cx, |canvas, cx| canvas.set_grid_snap(Some(snap), cx))
@@ -2548,7 +2566,10 @@ fn custom_edge_label_uses_resolved_midpoint_and_isolates_clicks(cx: &mut TestApp
         canvas.viewport().screen_point_for_canvas(anchor).unwrap()
     });
 
-    for (index, (selected, offset)) in [(false, 10.0), (true, 28.0)].into_iter().enumerate() {
+    for (index, (selected, offset)) in [(false, 10.0), (true, 12.0 + label_height)]
+        .into_iter()
+        .enumerate()
+    {
         if selected {
             // The edge is pickable just to the left of the label's hitbox.
             visual.simulate_click(
@@ -2563,7 +2584,7 @@ fn custom_edge_label_uses_resolved_midpoint_and_isolates_clicks(cx: &mut TestApp
         assert_eq!(selection.edges.contains(&edge), selected);
         {
             let renders = renders.borrow();
-            let ctx = renders.last().expect("the edge label renderer must run");
+            let ctx = renders.iter().rev().find(|ctx| ctx.edge == edge).unwrap();
             assert_eq!((ctx.edge, ctx.label.as_deref()), (edge, Some("Flow")));
             assert_eq!((ctx.selected, ctx.has_bend_handle), (selected, selected));
             assert!(ctx.screen_pos.distance_to(midpoint) <= 1.0);
@@ -2572,7 +2593,10 @@ fn custom_edge_label_uses_resolved_midpoint_and_isolates_clicks(cx: &mut TestApp
         let origin = ViewPoint::new(midpoint.x, midpoint.y - offset);
         let position = click_canvas_button(&mut visual, origin);
         assert_eq!(clicks.borrow().len(), index + 1);
-        assert_button_bounds(clicks.borrow()[index], origin);
+        let bounds = clicks.borrow()[index];
+        assert_eq!(bounds.size, size(px(BUTTON_WIDTH), px(label_height)));
+        let actual = ViewPoint::new(bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
+        assert!(actual.distance_to(origin) < 1.0);
         assert_eq!(
             visual.update(|_, cx| canvas.read(cx).grid_snap()),
             Some(snap)
@@ -2739,6 +2763,17 @@ fn node_toolbar_tracks_selected_node_and_hides_during_gestures_and_overview(
     assert!(visual.update(|_, cx| store.read(cx).graph().nodes[&node].size.is_some()));
     assert_toolbar(&mut visual, 5);
 
+    let (rect, mut near_corner) = screen_rect(&mut visual);
+    near_corner.pan.x -= (rect.origin.x + rect.size.width * 0.5) / near_corner.zoom;
+    near_corner.pan.y += (4.0 - rect.origin.y) / near_corner.zoom;
+    visual.update(|_, cx| canvas.update(cx, |canvas, cx| canvas.set_viewport(near_corner, cx)));
+    settle_after_input(&mut visual);
+    let corner_rect = screen_rect(&mut visual).0;
+    let flipped = ViewPoint::new(0.0, corner_rect.origin.y + corner_rect.size.height + gap);
+    click_canvas_button(&mut visual, flipped);
+    assert_eq!(clicks.borrow().len(), 6);
+    assert_button_bounds(clicks.borrow()[5], flipped);
+
     let count = renders.borrow().len();
     visual.update(|_, cx| {
         canvas.update(cx, |canvas, cx| {
@@ -2803,11 +2838,13 @@ fn animated_fit_and_focus_progress_settle_and_yield_to_input(cx: &mut TestAppCon
             // The default camera APIs supply their final viewports before another frame.
             assert!(canvas.fit_view(false, cx));
             let fit = canvas.viewport();
-            assert!(canvas.focus_nodes(&[node], false, cx));
+            canvas.set_viewport(start, cx);
+            assert!(canvas.focus_node(node, false, cx));
             (fit, canvas.viewport())
         })
     });
-    assert!(start.zoom < fit.zoom && fit.zoom < focus.zoom);
+    assert!(start.zoom < fit.zoom);
+    assert_eq!(focus.zoom, 0.85);
 
     let viewport =
         |visual: &mut VisualTestContext| visual.update(|_, cx| canvas.read(cx).viewport());
@@ -3038,5 +3075,264 @@ fn default_transition_animates_existing_camera_commands_after_opt_in(cx: &mut Te
     }
     settle_scheduled_frames(&mut visual);
     assert_eq!(visual.update(|_, cx| canvas.read(cx).viewport()), target);
+    assert!(!visual.frame_scheduled());
+}
+
+#[open_gpui::test]
+fn camera_transition_survives_external_focus_and_native_cancellation(cx: &mut TestAppContext) {
+    struct Host {
+        canvas: open_gpui::Entity<GraphCanvas<DemoStore>>,
+        button_focus: open_gpui::FocusHandle,
+        keys: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let canvas = self.canvas.clone();
+            let keys = Rc::clone(&self.keys);
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .on_key_down(move |event, _, _| keys.borrow_mut().push(event.keystroke.key.clone()))
+                .child(
+                    div()
+                        .h(px(40.0))
+                        .flex_none()
+                        .id("fit-button")
+                        .track_focus(&self.button_focus)
+                        .on_click(move |_, window, cx| {
+                            canvas.update(cx, |canvas, cx| {
+                                assert!(canvas.fit_view_animated(
+                                    false,
+                                    ViewportTransition::FAST,
+                                    window,
+                                    cx
+                                ));
+                            });
+                        })
+                        .child("Fit"),
+                )
+                .child(div().flex_1().min_h_0().child(self.canvas.clone()))
+        }
+    }
+
+    let mut graph = Graph::new();
+    spawn_demo_node(&mut graph, "Target", CanvasPoint::new(150.0, 170.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let canvas = cx.new(|cx| GraphCanvas::new(store, demo_registry(false), cx));
+    let keys = Rc::new(RefCell::new(Vec::new()));
+    let window_canvas = canvas.clone();
+    let window_keys = Rc::clone(&keys);
+    let win = cx.open_window(size(px(800.0), px(600.0)), |window, cx| {
+        cx.focus_view(&window_canvas, window);
+        Host {
+            canvas: window_canvas,
+            button_focus: cx.focus_handle(),
+            keys: window_keys,
+        }
+    });
+    let mut visual = active_window(win.into(), cx);
+    let host = win.entity(&visual).unwrap();
+    settle_scheduled_frames(&mut visual);
+
+    visual.simulate_keystrokes("secondary-shift-y secondary-shift-c secondary-shift-v secondary-shift-d secondary-shift-0 secondary-shift-- space");
+    assert_eq!(&*keys.borrow(), &["y", "c", "v", "d", "0", "-"]);
+    let start = ViewportTransform::default();
+    let target = visual.update(|_, cx| {
+        canvas.update(cx, |canvas, cx| {
+            assert!(canvas.fit_view(false, cx));
+            let target = canvas.viewport();
+            canvas.set_viewport(start, cx);
+            target
+        })
+    });
+    visual.simulate_click(point(px(20.0), px(20.0)), Modifiers::none());
+    assert!(visual.update(|window, cx| host.read(cx).button_focus.is_focused(window)));
+    advance_camera_frame(&mut visual);
+    let first = visual.update(|_, cx| canvas.read(cx).viewport());
+    assert_ne!(first, start);
+    assert_ne!(first, target);
+    visual.simulate_event(PointerCancelEvent {
+        reason: PointerCancelReason::PlatformCaptureLost,
+    });
+    advance_camera_frame(&mut visual);
+    let second = visual.update(|_, cx| canvas.read(cx).viewport());
+    assert_ne!(second, first);
+    visual.deactivate_window();
+    let _ = visual.update(|window, _| window.activate_window());
+    settle_after_input(&mut visual);
+    assert_eq!(visual.update(|_, cx| canvas.read(cx).viewport()), target);
+    assert!(!visual.frame_scheduled());
+}
+
+#[open_gpui::test]
+fn zoom_steps_accumulate_and_restarted_transitions_use_a_fresh_clock(cx: &mut TestAppContext) {
+    let store = cx.new(|_| DemoStore::default());
+    let transition = ViewportTransition::millis(160);
+    let win = cx.open_window(size(px(800.0), px(600.0)), |_, cx| {
+        GraphCanvas::new(store, demo_registry(false), cx).with_default_transition(Some(transition))
+    });
+    let mut visual = active_window(win.into(), cx);
+    settle_scheduled_frames(&mut visual);
+    let canvas = win.entity(&visual).unwrap();
+    visual.update(|window, cx| {
+        canvas.update(cx, |canvas, cx| {
+            canvas.zoom_by_animated(1.3, transition, window, cx)
+        });
+    });
+    visual
+        .background_executor
+        .advance_clock(Duration::from_millis(145));
+    visual.update(|window, cx| {
+        canvas.update(cx, |canvas, cx| {
+            let start = ViewportTransform::default();
+            canvas.set_viewport(start, cx);
+            canvas.zoom_by_animated(1.2, transition, window, cx);
+            canvas.zoom_by(1.2, cx);
+            assert_eq!(canvas.viewport(), start);
+        });
+    });
+    advance_camera_frame(&mut visual);
+    let target = 1.2 * 1.2;
+    let first = visual.update(|_, cx| canvas.read(cx).viewport().zoom);
+    assert!(first > 1.0 && first < target);
+    settle_after_input(&mut visual);
+    let final_zoom = visual.update(|_, cx| canvas.read(cx).viewport().zoom);
+    assert_eq!(final_zoom, target);
+    assert!(!visual.frame_scheduled());
+}
+
+#[open_gpui::test]
+fn invalid_focus_targets_preserve_selection_and_camera(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let (visible, _, _) = spawn_demo_node(&mut graph, "Visible", CanvasPoint::new(100.0, 100.0));
+    let (hidden, _, _) = spawn_demo_node(&mut graph, "Hidden", CanvasPoint::new(800.0, 600.0));
+    graph.nodes.get_mut(&hidden).unwrap().hidden = true;
+    let store = cx.new(|_| GraphStore::new(graph));
+    let win = cx.open_window(size(px(800.0), px(600.0)), |_, cx| {
+        GraphCanvas::new(store, demo_registry(false), cx)
+    });
+    let mut visual = active_window(win.into(), cx);
+    let canvas = win.entity(&visual).unwrap();
+    visual.update(|window, cx| {
+        canvas.update(cx, |canvas, cx| {
+            assert!(canvas.focus_node(visible, true, cx));
+            let before = canvas.viewport();
+            let invalid = [hidden, NodeId::new()];
+            for node in invalid {
+                assert!(!canvas.focus_node(node, true, cx));
+                assert!(!canvas.focus_node_animated(
+                    node,
+                    48.0,
+                    ViewportTransition::FAST,
+                    window,
+                    cx
+                ));
+            }
+            assert!(!canvas.focus_nodes(&invalid, true, cx));
+            assert!(!canvas.focus_nodes_animated(
+                &invalid,
+                true,
+                48.0,
+                ViewportTransition::FAST,
+                window,
+                cx
+            ));
+            assert_eq!(canvas.selection().nodes, [visible].into());
+            assert_eq!(canvas.viewport(), before);
+        });
+    });
+    settle_scheduled_frames(&mut visual);
+    assert!(!visual.frame_scheduled());
+}
+
+#[open_gpui::test]
+fn background_hud_and_connection_style_slots_receive_live_canvas_state(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let (_, _, out) = spawn_demo_node(&mut graph, "Source", CanvasPoint::new(40.0, 140.0));
+    let (_, input, _) = spawn_demo_node(&mut graph, "Target", CanvasPoint::new(560.0, 140.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let source = store.clone();
+    let backgrounds = Rc::new(RefCell::new(Vec::new()));
+    let previews = Rc::new(RefCell::new(Vec::new()));
+    let hud_clicks = Rc::new(RefCell::new(Vec::new()));
+    let record_background = Rc::clone(&backgrounds);
+    let record_preview = Rc::clone(&previews);
+    let record_hud = Rc::clone(&hud_clicks);
+    let win = cx.open_window(size(px(900.0), px(600.0)), |_, cx| {
+        GraphCanvas::new(source, demo_registry(false), cx)
+            .with_background_renderer(move |context, _, cx| {
+                let canvas = context.canvas.upgrade().unwrap();
+                assert_eq!(canvas.read(cx).source(), &context.source);
+                record_background.borrow_mut().push(context.viewport);
+                Some(
+                    div()
+                        .size_full()
+                        .bg(context.theme.node_header_bg)
+                        .into_any_element(),
+                )
+            })
+            .with_hud_overlay(HudCorner::BottomRight, 16.0, move |context, _, cx| {
+                assert_eq!(context.viewport_size, ViewSize::new(900.0, 600.0));
+                assert!(
+                    context
+                        .canvas
+                        .upgrade()
+                        .is_some_and(|canvas| canvas.read(cx).source() == &context.source)
+                );
+                let clicks = Rc::clone(&record_hud);
+                Some(
+                    div()
+                        .id("test-hud")
+                        .w(px(BUTTON_WIDTH))
+                        .h(px(BUTTON_HEIGHT))
+                        .on_click(move |event, _, _| {
+                            clicks.borrow_mut().push(event.hitbox().displayed_bounds())
+                        })
+                        .into_any_element(),
+                )
+            })
+            .with_connection_style(move |preview, theme| {
+                record_preview.borrow_mut().push((
+                    preview.from_port,
+                    preview.target_port,
+                    preview.valid,
+                ));
+                EdgeVisualStyle::solid(theme.edge_hover, 3.0)
+            })
+    });
+    let mut visual = active_window(win.into(), cx);
+    settle_scheduled_frames(&mut visual);
+    let canvas = win.entity(&visual).unwrap();
+    let viewport = ViewportTransform::new(CanvasPoint::new(10.0, 20.0), 1.1).unwrap();
+    visual.update(|_, cx| canvas.update(cx, |canvas, cx| canvas.set_viewport(viewport, cx)));
+    settle_after_input(&mut visual);
+    assert_eq!(backgrounds.borrow().last(), Some(&viewport));
+    let hud = ViewPoint::new(900.0 - 16.0 - BUTTON_WIDTH, 600.0 - 16.0 - BUTTON_HEIGHT);
+    let hud_click = click_canvas_button(&mut visual, hud);
+    assert_button_bounds(hud_clicks.borrow()[0], hud);
+    visual.simulate_event(canvas_wheel(hud_click, 60.0));
+    assert_eq!(visual.update(|_, cx| canvas.read(cx).viewport()), viewport);
+
+    let [from, to] = visual.update(|_, cx| {
+        canvas.read(cx).with_view(|view| {
+            [out, input].map(|port| {
+                let center = view.port_geometry(port).unwrap().bounds.center().unwrap();
+                let screen = view.viewport.screen_point_for_canvas(center).unwrap();
+                point(px(screen.x), px(screen.y))
+            })
+        })
+    });
+    visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    settle_scheduled_frames(&mut visual);
+    assert_eq!(
+        previews.borrow().last(),
+        Some(&(out, Some(input), Some(true)))
+    );
+    visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    settle_after_input(&mut visual);
+    assert_eq!(visual.update(|_, cx| store.read(cx).graph().edges.len()), 1);
     assert!(!visual.frame_scheduled());
 }

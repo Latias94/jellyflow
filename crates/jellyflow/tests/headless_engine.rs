@@ -2284,8 +2284,15 @@ fn scene_picking_follows_all_five_paint_layers() {
             side: HandlePosition::Left,
         }]),
     );
+    let inside_handle = ViewPoint::new(422.0, 85.0);
+    assert_eq!(view.pick_port(&store, inside_handle, 1.0, |_| true), None);
+    assert_eq!(
+        view.pick_layer(&store, inside_handle, 1.0, 8.0),
+        CanvasHitTarget::ForegroundNode(end),
+    );
+    view.set_min_measured_port_hit_size(Some(0.0));
     for (point, expected) in [
-        (ViewPoint::new(422.0, 85.0), CanvasHitTarget::Port(to)),
+        (inside_handle, CanvasHitTarget::Port(to)),
         (
             ViewPoint::new(220.0, 90.0),
             CanvasHitTarget::ForegroundNode(foreground),
@@ -2326,6 +2333,73 @@ fn scene_picking_follows_all_five_paint_layers() {
         None,
     );
     assert_eq!(controller.hovered_edge(), Some(edge));
+}
+
+#[test]
+fn idle_hover_refreshes_dirty_routes_and_reuses_the_cache() {
+    let (store, _, _, end, to, edge) = scene_graph();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    view.refresh_routes(&store);
+    let old_target = view.edge_route(edge).unwrap().endpoints.target;
+    let bounds = view.node_rect(&store, end).unwrap();
+    view.set_node_geometry(
+        &store,
+        end,
+        bounds.translated(CanvasPoint::new(10.0, 75.0)).unwrap(),
+        None,
+    );
+    let target = view.port_anchor(&store, to).unwrap();
+    assert_ne!(target, old_target);
+    let mut controller = CanvasController::default();
+    let size = ViewSize::new(800.0, 600.0);
+    let policy = store.policy();
+    for pos in [ViewPoint::new(730.0, 450.0), ViewPoint::new(735.0, 450.0)] {
+        controller.on_pointer_move(&store, &mut view, pos, size, &policy, None);
+        assert_eq!(view.edge_route(edge).unwrap().endpoints.target, target);
+    }
+}
+
+#[test]
+fn deleted_hover_targets_are_absent_from_presentation() {
+    let (mut store, _, _, _, port, edge) = scene_graph();
+    let policy = store.policy();
+    let size = ViewSize::new(800.0, 600.0);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let mut controller = CanvasController::default();
+    controller.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(300.0, 90.0),
+        size,
+        &policy,
+        None,
+    );
+    assert_eq!(
+        controller.presentation(&store, &view).hovered_edge,
+        Some(edge)
+    );
+    store.disconnect(edge).unwrap();
+    assert_eq!(controller.presentation(&store, &view).hovered_edge, None);
+    controller.prune_hover(&store);
+    assert!(store.undo());
+    assert_eq!(controller.presentation(&store, &view).hovered_edge, None);
+    view.sync_graph(&store);
+    let port_pos = view
+        .viewport
+        .screen_point_for_canvas(view.port_anchor(&store, port).unwrap().point)
+        .unwrap();
+    controller.on_pointer_move(&store, &mut view, port_pos, size, &policy, None);
+    assert_eq!(
+        controller.presentation(&store, &view).hovered_port,
+        Some(port)
+    );
+    store.remove_port(port).unwrap();
+    assert_eq!(controller.presentation(&store, &view).hovered_port, None);
+    controller.prune_hover(&store);
+    assert!(store.undo());
+    assert_eq!(controller.presentation(&store, &view).hovered_port, None);
 }
 
 #[test]
@@ -2527,6 +2601,65 @@ fn minimap_round_trip_and_frozen_drag_use_the_same_projection() {
 }
 
 #[test]
+fn malformed_nodes_do_not_hide_valid_content_bounds_or_minimap() {
+    use jellyflow::{InteractionPresentation, MiniMapProjection, build_minimap_scene};
+
+    let mut graph = Graph::<(), (), ()>::new();
+    let ids = [
+        (CanvasPoint::new(f32::NAN, 0.0), CanvasSize::new(80.0, 80.0)),
+        (
+            CanvasPoint::new(-900.0, 800.0),
+            CanvasSize::new(-10.0, 20.0),
+        ),
+        (CanvasPoint::new(20.0, 40.0), CanvasSize::new(60.0, 100.0)),
+        (CanvasPoint::new(300.0, 200.0), CanvasSize::new(0.0, 0.0)),
+    ];
+    let ids = std::array::from_fn::<_, 4, _>(|index| {
+        let (pos, size) = ids[index];
+        let mut node = Node::new("external", pos, ()).with_size(size);
+        node.id = NodeId::from_u128(index as u128 + 1);
+        graph.add_node(node)
+    });
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    view.selection.nodes.extend(ids);
+    let expected = CanvasRect::new(CanvasPoint::new(20.0, 40.0), CanvasSize::new(280.0, 160.0));
+    assert_eq!(view.bounds_for_nodes(&graph, &ids), Some(expected));
+    assert_eq!(view.content_bounds(&graph, false), Some(expected));
+    assert_eq!(view.content_bounds(&graph, true), Some(expected));
+    assert_eq!(view.bounds_for_nodes(&graph, &ids[..2]), None);
+
+    let size = ViewSize::new(100.0, 100.0);
+    let presentation = InteractionPresentation::default();
+    let visible = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(100.0, 100.0));
+    let world = MiniMapProjection::world_bounds(&graph, &view, &presentation, size).unwrap();
+    assert_eq!(Some(world), expected.union(visible).unwrap().expand(60.0));
+    let panel = ViewRect::new(ViewPoint::new(1.0, 2.0), ViewSize::new(160.0, 110.0));
+    let projection = MiniMapProjection::build(world, panel, 8.0).unwrap();
+    let scene = build_minimap_scene(&graph, &view, &presentation, size, projection, false);
+    assert_eq!(
+        scene.nodes.iter().map(|item| item.node).collect::<Vec<_>>(),
+        ids[2..]
+    );
+}
+
+#[test]
+fn minimap_world_projection_stays_inside_tiny_panels() {
+    use jellyflow::MiniMapProjection;
+
+    let world = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(100.0, 100.0));
+    for size in [ViewSize::new(4.0, 7.0), ViewSize::new(1.0, 3.0)] {
+        let origin = ViewPoint::new(20.0, 30.0);
+        let panel = ViewRect::new(origin, size);
+        let projection = MiniMapProjection::build(world, panel, 8.0).unwrap();
+        let projected = projection.canvas_rect_to_minimap(world);
+        assert!(projected.origin.x >= origin.x && projected.origin.y >= origin.y);
+        assert!(projected.origin.x + projected.size.width <= origin.x + size.width);
+        assert!(projected.origin.y + projected.size.height <= origin.y + size.height);
+    }
+}
+
+#[test]
 fn input_session_preserves_chords_and_distinguishes_blueprint_pan_from_menu() {
     use jellyflow::{
         CanvasHitTarget, CanvasInputSession, InputPreset, ModifiersState, PointerButton,
@@ -2701,7 +2834,8 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
         let mut session = CanvasInputSession::default();
         session.set_preset(preset);
         session.set_context_menu_enabled(true);
-        for step in 0..720 {
+        let mut space_pan_count = 0;
+        for step in 0..1000 {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             let pos = ViewPoint::new(((rng >> 9) % 810) as f32, ((rng >> 19) % 620) as f32);
             let button = buttons[((rng >> 24) % 3) as usize];
@@ -2712,9 +2846,18 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
                 ..ModifiersState::default()
             };
             let before = session.captured_button();
-            let effects = match (rng >> 5) % 19 {
+            let effects = match (rng >> 5) % 20 {
                 0..=2 => {
-                    session.on_canvas_pointer_down(&store, &mut view, button, pos, mods, &policy)
+                    let space_pan = before.is_none()
+                        && button == PointerButton::Left
+                        && session.should_intercept_canvas_left_down();
+                    let effects = session
+                        .on_canvas_pointer_down(&store, &mut view, button, pos, mods, &policy);
+                    if space_pan {
+                        assert_eq!(effects.capture, PointerCaptureEffect::Capture(button));
+                        space_pan_count += 1;
+                    }
+                    effects
                 }
                 3 => session.on_node_drag_down(&store, &mut view, node, pos, mods, &policy),
                 4 => session.on_node_select_down(&store, &mut view, node, mods, &policy),
@@ -2742,8 +2885,19 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
                 13 => session.on_pointer_leave(),
                 14 => session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy),
                 15 => session.on_tick(&store, &mut view, 1.0 / 60.0, viewport, &policy, None),
-                16 => {
-                    assert_eq!(session.on_space_key_down(mods), !mods.any());
+                16 | 18 => {
+                    let space_mods = if rng & 0x100 == 0 {
+                        ModifiersState::default()
+                    } else {
+                        mods
+                    };
+                    assert_eq!(session.on_space_key_down(space_mods), !space_mods.any());
+                    jellyflow::SessionEffects {
+                        needs_tick: session.needs_tick(),
+                        ..jellyflow::SessionEffects::default()
+                    }
+                }
+                17 => {
                     session.on_space_key_up();
                     jellyflow::SessionEffects {
                         needs_tick: session.needs_tick(),
@@ -2774,6 +2928,10 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
             }
             assert_eq!(effects.needs_tick, session.needs_tick());
         }
+        assert!(
+            space_pan_count > 0,
+            "{preset:?} did not exercise Space+Left"
+        );
     }
 }
 
@@ -2896,6 +3054,121 @@ fn input_session_camera_snaps_or_interrupts_without_scheduling_idle_ticks() {
     let final_step = session.on_tick(&store, &mut view, 0.3, size, &policy, None);
     assert_eq!(view.viewport, target);
     assert!(!final_step.needs_tick);
+}
+
+#[test]
+fn native_cancel_preserves_camera_motion_and_releases_only_owned_capture() {
+    use jellyflow::{
+        CanvasInputSession, InputPreset, ModifiersState, PointerButton, PointerCaptureEffect,
+        ViewportTransition,
+    };
+
+    let (store, _, _, _, _, _) = scene_graph();
+    let policy = store.policy();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let mut session = CanvasInputSession::default();
+    session.set_preset(InputPreset::Blueprint);
+    session.set_context_menu_enabled(true);
+    let target = ViewportTransform::new(CanvasPoint::new(-200.0, -100.0), 2.0).unwrap();
+    let point = ViewPoint::new(700.0, 350.0);
+    let size = ViewSize::new(800.0, 600.0);
+    assert!(session.on_space_key_down(ModifiersState::default()));
+    session.on_canvas_pointer_down(
+        &store,
+        &mut view,
+        PointerButton::Right,
+        point,
+        ModifiersState::default(),
+        &policy,
+    );
+    assert!(session.has_pending_right_click());
+    session.animate_viewport_to(&mut view, target, ViewportTransition::FAST);
+    let canceled = session.on_cancel();
+    assert!(canceled.needs_tick);
+    assert_eq!(canceled.capture, PointerCaptureEffect::Release);
+    assert!(session.captured_button().is_none() && !session.space_held());
+    assert!(session.controller().is_idle());
+    let finished = session.on_tick(&store, &mut view, 1.0, size, &policy, None);
+    assert!(!finished.needs_tick);
+    assert_eq!(view.viewport, target);
+
+    let from = ViewportTransform::default();
+    session.set_viewport(&mut view, from);
+    session.animate_viewport_to(&mut view, target, ViewportTransition::FAST);
+    let escaped = session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy);
+    assert_eq!(escaped.capture, PointerCaptureEffect::NoChange);
+    assert!(!escaped.needs_tick);
+    assert_eq!(view.viewport, from);
+}
+
+#[test]
+fn camera_ignores_empty_or_invalid_scroll_input_and_clamps_large_wheel_deltas() {
+    use jellyflow::{
+        CanvasInputSession, InputPreset, ModifiersState, ViewDelta, ViewportTransition,
+    };
+
+    let mut view = CanvasView::new();
+    let mut session = CanvasInputSession::default();
+    let target = ViewportTransform::new(CanvasPoint::new(-200.0, -100.0), 2.0).unwrap();
+    let point = ViewPoint::new(500.0, 350.0);
+    let invalid_pos = ViewPoint::new(f32::NAN, 350.0);
+    let mods = ModifiersState::default();
+    let start = view.viewport;
+    session.animate_viewport_to(&mut view, target, ViewportTransition::FAST);
+    for (preset, delta, pos) in [
+        (InputPreset::Mouse, ViewDelta::default(), point),
+        (InputPreset::Mouse, ViewDelta::new(20.0, 0.0), point),
+        (InputPreset::Mouse, ViewDelta::new(0.0, 20.0), invalid_pos),
+        (
+            InputPreset::Trackpad,
+            ViewDelta::new(0.0, 20.0),
+            invalid_pos,
+        ),
+        (InputPreset::Trackpad, ViewDelta::default(), point),
+    ] {
+        session.set_preset(preset);
+        let effects = session.on_wheel(&mut view, delta, pos, mods);
+        assert!(
+            effects.needs_tick && !effects.needs_redraw,
+            "{preset:?} {delta:?} {pos:?}"
+        );
+        assert_eq!(view.viewport, start);
+    }
+    assert!(session.on_pinch(&mut view, 1.0, point).needs_tick);
+    assert!(session.on_pinch(&mut view, 1.1, invalid_pos).needs_tick);
+    session.set_preset(InputPreset::Mouse);
+    let config = session.controller().config;
+    assert!(
+        session
+            .on_wheel(&mut view, ViewDelta::new(0.0, f32::MAX), point, mods)
+            .needs_redraw
+    );
+    assert_eq!(view.viewport.zoom, config.max_zoom);
+    assert!(!session.needs_tick());
+    assert!(
+        session
+            .on_wheel(&mut view, ViewDelta::new(0.0, -f32::MAX), point, mods)
+            .needs_redraw
+    );
+    assert_eq!(view.viewport.zoom, config.min_zoom);
+}
+
+#[test]
+fn default_bindings_follow_interaction_config_until_a_profile_is_selected() {
+    use jellyflow::{CanvasInputSession, InputPreset};
+
+    let mut session = CanvasInputSession::new(InteractionConfig {
+        connect_on_click: false,
+        ..InteractionConfig::default()
+    });
+    assert!(!session.bindings().connect_on_click);
+    session.set_interaction_config(InteractionConfig::default());
+    assert!(session.bindings().connect_on_click);
+    session.set_preset(InputPreset::Blueprint);
+    session.set_interaction_config(InteractionConfig::default());
+    assert!(!session.bindings().connect_on_click);
+    assert!(!session.controller().config.connect_on_click);
 }
 
 #[test]

@@ -153,6 +153,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         }
         self.last_synced_revision = rev;
         self.view.borrow_mut().sync_graph(src);
+        self.session.borrow_mut().controller_mut().prune_hover(src);
 
         self.mounted_nodes.retain(|&id, (kind, _)| {
             src.node(id)

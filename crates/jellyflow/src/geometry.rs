@@ -183,6 +183,12 @@ impl CanvasRect {
     }
 }
 
+pub(crate) fn include_canvas_rect(bounds: &mut Option<CanvasRect>, rect: CanvasRect) {
+    if rect.is_finite() {
+        *bounds = Some(bounds.map_or(rect, |union| union.union(rect).unwrap_or(union)));
+    }
+}
+
 /// A point in framework view-space logical pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewPoint {

@@ -135,6 +135,12 @@ impl ViewportAnimator {
         self.motion.is_some()
     }
 
+    /// Returns the constrained destination of the current transition, if any.
+    #[must_use]
+    pub fn target(&self) -> Option<ViewportTransform> {
+        self.motion.map(|motion| motion.target)
+    }
+
     /// Returns the initial viewport, or the exact constrained target on an instant transition.
     pub fn start(
         &mut self,
@@ -251,6 +257,9 @@ pub fn zoom_viewport(
         (max_zoom, min_zoom)
     };
     let clamped = target_zoom.clamp(lo, hi);
+    if clamped == current.zoom {
+        return constrain_viewport(current, constraints);
+    }
     let next = ViewportTransform::new(
         CanvasPoint {
             x: current.pan.x + anchor_screen.x / clamped - anchor_screen.x / current.zoom,

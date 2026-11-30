@@ -5,8 +5,8 @@ use jellyflow::{
     ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use open_gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderOnce, ScrollWheelIntent, Styled, WeakEntity, Window, div, px,
+    AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, RenderOnce, ScrollWheelIntent, Styled, WeakEntity, Window, div,
 };
 
 use crate::edge::EdgeVisualStyle;
@@ -15,7 +15,7 @@ use crate::theme::{BackgroundVariant, GraphTheme};
 
 use super::{
     CanvasDataSource, GraphCanvas,
-    chrome::{edge_label_top, render_edge_label_pill, render_edge_labels},
+    chrome::{position_edge_label, position_toolbar, render_edge_label_pill, render_edge_labels},
 };
 
 /// Screen-space state for one edge label. Position is relative to the canvas.
@@ -213,16 +213,14 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                 let renderer = Rc::clone(render);
                 let canvas = cx.weak_entity();
                 let source = self.source.clone();
-                deferred_slot(move |window, cx| {
-                    let text = || {
-                        source
-                            .read(cx)
-                            .edge(item.edge)
-                            .and_then(|edge| edge.label)
-                            .filter(|label| !label.is_empty())
-                            .map(|text| text.into_owned())
-                    };
-                    let label = text();
+                let id = ElementId::from((ElementId::Uuid(item.edge.0), "jellyflow-edge-label"));
+                deferred_slot(id.clone(), move |window, cx| {
+                    let label = source
+                        .read(cx)
+                        .edge(item.edge)
+                        .and_then(|edge| edge.label)
+                        .filter(|label| !label.is_empty())
+                        .map(|text| text.into_owned());
                     let context = EdgeLabelContext {
                         edge: item.edge,
                         label,
@@ -232,15 +230,27 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                         screen_pos: item.screen_pos,
                         zoom,
                         source: source.clone(),
-                        canvas,
+                        canvas: canvas.clone(),
                     };
                     if let Some(element) = renderer(context, window, cx) {
-                        isolate(element, false)
-                            .id(("jellyflow-edge-label", slot_key(item.edge.as_u128())))
-                            .absolute()
-                            .left(px(item.screen_pos.x))
-                            .top(px(edge_label_top(item)))
-                            .into_any_element()
+                        let label =
+                            isolate(element, false)
+                                .id(id)
+                                .on_mouse_move(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = canvas.update(cx, |this, cx| {
+                                        let source = this.source.read(cx);
+                                        if this
+                                            .session
+                                            .borrow_mut()
+                                            .controller_mut()
+                                            .on_edge_label_pointer_move(source, item.edge)
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                        position_edge_label(item, label)
                     } else {
                         let label = source
                             .read(cx)
@@ -261,6 +271,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         &self,
         plan: &RenderLayoutPlan,
         presentation: &InteractionPresentation,
+        viewport_size: ViewSize,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let toolbar = self.slots.node_toolbar.as_ref()?;
@@ -284,14 +295,22 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             canvas: cx.weak_entity(),
         };
         let bounds = context.screen_rect;
-        let node = context.node;
+        let id = ElementId::from((ElementId::Uuid(context.node.0), "jellyflow-node-toolbar"));
         let render = Rc::clone(&toolbar.render);
         let placement = toolbar.placement;
         let offset = toolbar.offset_px;
-        Some(deferred_slot(move |window, cx| {
+        Some(deferred_slot(id.clone(), move |window, cx| {
             render(context, window, cx).map_or_else(
                 || div().into_any_element(),
-                |child| position_toolbar(node, bounds, placement, offset, child),
+                |child| {
+                    position_toolbar(
+                        bounds,
+                        viewport_size,
+                        placement,
+                        offset,
+                        isolate(child, true).id(id).into_any_element(),
+                    )
+                },
             )
         }))
     }
@@ -303,8 +322,9 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
     ) -> Option<AnyElement> {
         let render = Rc::clone(self.slots.background.as_ref()?);
         let context = self.overlay_context(viewport_size, cx);
-        Some(deferred_slot(move |window, cx| {
+        Some(deferred_slot("jellyflow-background", move |window, cx| {
             div()
+                .id("jellyflow-background")
                 .absolute()
                 .inset_0()
                 .children(render(context, window, cx))
@@ -325,14 +345,13 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
                 let render = Rc::clone(&hud.render);
                 let context = self.overlay_context(viewport_size, cx);
                 let (corner, margin) = (hud.corner, hud.margin_px);
-                deferred_slot(move |window, cx| {
+                let id = ("jellyflow-hud", index);
+                deferred_slot(id, move |window, cx| {
                     render(context, window, cx).map_or_else(
                         || div().into_any_element(),
                         |child| {
                             position_in_corner(
-                                isolate(child, true)
-                                    .id(("jellyflow-hud", index))
-                                    .into_any_element(),
+                                isolate(child, true).id(id).into_any_element(),
                                 corner,
                                 margin,
                             )
@@ -364,81 +383,32 @@ fn finite_margin(px: f32) -> f32 {
 
 fn isolate(child: AnyElement, all_buttons: bool) -> Div {
     let wrap = div()
+        .occlude()
         .flex_none()
         .on_scroll(|_, _, _| ScrollWheelIntent::handled().stop_propagation());
     let wrap = if all_buttons {
-        wrap.occlude()
-            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        wrap.on_any_mouse_down(|_, _, cx| cx.stop_propagation())
     } else {
         wrap.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     };
     wrap.child(child)
 }
 
-fn position_toolbar(
-    node: NodeId,
-    bounds: ViewRect,
-    placement: ToolbarPlacement,
-    offset: f32,
-    child: AnyElement,
-) -> AnyElement {
-    let ViewPoint { x, y } = bounds.origin;
-    let ViewSize { width, height } = bounds.size;
-    let anchor = div()
-        .id(("jellyflow-node-toolbar", slot_key(node.as_u128())))
-        .absolute()
-        .flex();
-    let anchor = match placement {
-        ToolbarPlacement::Top => anchor
-            .left(px(x))
-            .top(px(y - offset))
-            .w(px(width))
-            .h_0()
-            .items_end()
-            .justify_center(),
-        ToolbarPlacement::Bottom => anchor
-            .left(px(x))
-            .top(px(y + height + offset))
-            .w(px(width))
-            .h_0()
-            .items_start()
-            .justify_center(),
-        ToolbarPlacement::Left => anchor
-            .left(px(x - offset))
-            .top(px(y))
-            .w_0()
-            .h(px(height))
-            .items_center()
-            .justify_end(),
-        ToolbarPlacement::Right => anchor
-            .left(px(x + width + offset))
-            .top(px(y))
-            .w_0()
-            .h(px(height))
-            .items_center()
-            .justify_start(),
-    };
-    anchor.child(isolate(child, true)).into_any_element()
-}
-
-fn slot_key(id: u128) -> u64 {
-    (id as u64) ^ ((id >> 64) as u64)
-}
-
 type SlotFactory = Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>;
 
 #[derive(IntoElement)]
-struct SlotElement(SlotFactory);
+struct SlotElement(ElementId, SlotFactory);
 
 impl RenderOnce for SlotElement {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        (self.0)(window, cx)
+        window.with_id(self.0, |window| (self.1)(window, cx))
     }
 }
 
 fn deferred_slot(
+    id: impl Into<ElementId>,
     factory: impl FnOnce(&mut Window, &mut App) -> AnyElement + 'static,
 ) -> AnyElement {
     // Child layout takes place after GraphCanvas::render returns its entity update lease.
-    SlotElement(Box::new(factory)).into_any_element()
+    SlotElement(id.into(), Box::new(factory)).into_any_element()
 }

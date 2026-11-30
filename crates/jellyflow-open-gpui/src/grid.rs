@@ -4,7 +4,7 @@ use open_gpui::{Path, PathBuilder, Pixels, Point, point, px};
 use crate::theme::BackgroundVariant;
 
 const MIN_GRID_SPACING_PX: f32 = 12.0;
-const MAJOR_GRID_INTERVAL: i64 = 5;
+const MAJOR_GRID_INTERVAL: usize = 5;
 const MAX_GRID_LINES_PER_AXIS: usize = 256;
 const MAX_GRID_MARKS: usize = 4096;
 
@@ -73,9 +73,10 @@ pub fn build_grid_paths(
     transform: ViewportTransform,
     scene_origin: Point<Pixels>,
 ) -> (Option<Path>, Option<Path>) {
-    if !viewport_size.is_positive_finite() || !grid.is_positive_finite() || !transform.is_valid() {
+    if !valid_grid_frame(viewport_size, grid, transform, scene_origin) {
         return (None, None);
     }
+    let zoom = f64::from(transform.zoom);
     let ox = scene_origin.x.as_f32();
     let oy = scene_origin.y.as_f32();
     let mut minor = PathBuilder::stroke(px(1.0));
@@ -83,12 +84,13 @@ pub fn build_grid_paths(
     let mut minor_n = 0_usize;
     let mut major_n = 0_usize;
 
-    for (pos, is_major) in grid_axis_lines(
-        transform.pan.x,
-        grid.width,
-        transform.zoom,
-        viewport_size.width,
-    ) {
+    for (pos, is_major) in grid_axis(
+        f64::from(transform.pan.x) * zoom,
+        grid_spacing(grid.width, zoom),
+        f64::from(viewport_size.width),
+    )
+    .take(MAX_GRID_LINES_PER_AXIS)
+    {
         let (b, count) = if is_major {
             (&mut major, &mut major_n)
         } else {
@@ -98,12 +100,13 @@ pub fn build_grid_paths(
         b.line_to(point(px(ox + pos), px(oy + viewport_size.height)));
         *count += 1;
     }
-    for (pos, is_major) in grid_axis_lines(
-        transform.pan.y,
-        grid.height,
-        transform.zoom,
-        viewport_size.height,
-    ) {
+    for (pos, is_major) in grid_axis(
+        f64::from(transform.pan.y) * zoom,
+        grid_spacing(grid.height, zoom),
+        f64::from(viewport_size.height),
+    )
+    .take(MAX_GRID_LINES_PER_AXIS)
+    {
         let (b, count) = if is_major {
             (&mut major, &mut major_n)
         } else {
@@ -120,46 +123,17 @@ pub fn build_grid_paths(
     )
 }
 
-fn grid_axis_lines(
-    pan_canvas: f32,
-    grid_canvas: f32,
-    zoom: f32,
-    extent_view: f32,
-) -> Vec<(f32, bool)> {
-    let spacing = grid_canvas * zoom;
-    if !spacing.is_finite() || spacing <= 0.0 || !extent_view.is_finite() {
-        return Vec::new();
-    }
-    let mut stride = 1_i64;
-    while spacing * (stride as f32) < MIN_GRID_SPACING_PX {
-        let Some(next) = stride.checked_mul(MAJOR_GRID_INTERVAL) else {
-            return Vec::new();
-        };
-        stride = next;
-    }
-    let major_step = stride.saturating_mul(MAJOR_GRID_INTERVAL);
-    let first = (-pan_canvas / grid_canvas).ceil() as i64;
-    let rem = first.rem_euclid(stride);
-    let mut idx = if rem == 0 {
-        first
-    } else {
-        first.saturating_add(stride - rem)
-    };
-    let mut lines = Vec::new();
-    while lines.len() < MAX_GRID_LINES_PER_AXIS {
-        let pos = (idx as f32 * grid_canvas + pan_canvas) * zoom;
-        if !pos.is_finite() || pos > extent_view {
-            break;
-        }
-        if pos >= 0.0 {
-            lines.push((pos, idx.rem_euclid(major_step) == 0));
-        }
-        let Some(next) = idx.checked_add(stride) else {
-            break;
-        };
-        idx = next;
-    }
-    lines
+fn valid_grid_frame(
+    viewport_size: CanvasSize,
+    grid: CanvasSize,
+    transform: ViewportTransform,
+    scene_origin: Point<Pixels>,
+) -> bool {
+    viewport_size.is_positive_finite()
+        && grid.is_positive_finite()
+        && transform.is_valid()
+        && (scene_origin.x.as_f32() + viewport_size.width).is_finite()
+        && (scene_origin.y.as_f32() + viewport_size.height).is_finite()
 }
 
 fn build_grid_marks(
@@ -170,28 +144,23 @@ fn build_grid_marks(
     new_path: impl Fn() -> PathBuilder,
     add_mark: impl Fn(&mut PathBuilder, Point<Pixels>, bool),
 ) -> (Option<Path>, Option<Path>) {
-    if !viewport_size.is_positive_finite()
-        || !grid.is_positive_finite()
-        || !transform.is_valid()
-        || !(scene_origin.x.as_f32() + viewport_size.width).is_finite()
-        || !(scene_origin.y.as_f32() + viewport_size.height).is_finite()
-    {
+    if !valid_grid_frame(viewport_size, grid, transform, scene_origin) {
         return (None, None);
     }
 
     let zoom = f64::from(transform.zoom);
     let width = f64::from(viewport_size.width);
     let height = f64::from(viewport_size.height);
-    let mut x_spacing = mark_spacing(grid.width, zoom);
-    let mut y_spacing = mark_spacing(grid.height, zoom);
+    let mut x_spacing = grid_spacing(grid.width, zoom);
+    let mut y_spacing = grid_spacing(grid.height, zoom);
     // Coarsen both axes until a full viewport of marks fits, regardless of pan.
     while (width / x_spacing + 1.0) * (height / y_spacing + 1.0) > MAX_GRID_MARKS as f64 {
         x_spacing *= 2.0;
         y_spacing *= 2.0;
     }
 
-    let columns = grid_mark_axis(f64::from(transform.pan.x) * zoom, x_spacing, width);
-    let rows = grid_mark_axis(f64::from(transform.pan.y) * zoom, y_spacing, height);
+    let columns = grid_axis(f64::from(transform.pan.x) * zoom, x_spacing, width);
+    let rows = grid_axis(f64::from(transform.pan.y) * zoom, y_spacing, height);
     let intersections = rows
         .flat_map(|row| columns.clone().map(move |column| (column, row)))
         .take(MAX_GRID_MARKS);
@@ -209,7 +178,7 @@ fn build_grid_marks(
     )
 }
 
-fn mark_spacing(grid: f32, zoom: f64) -> f64 {
+fn grid_spacing(grid: f32, zoom: f64) -> f64 {
     let mut spacing = f64::from(grid) * zoom;
     while spacing < f64::from(MIN_GRID_SPACING_PX) {
         spacing *= MAJOR_GRID_INTERVAL as f64;
@@ -217,11 +186,7 @@ fn mark_spacing(grid: f32, zoom: f64) -> f64 {
     spacing
 }
 
-fn grid_mark_axis(
-    pan_px: f64,
-    spacing: f64,
-    extent: f64,
-) -> impl Iterator<Item = (f32, bool)> + Clone {
+fn grid_axis(pan_px: f64, spacing: f64, extent: f64) -> impl Iterator<Item = (f32, bool)> + Clone {
     let major_spacing = spacing * MAJOR_GRID_INTERVAL as f64;
     let first_major = pan_px.rem_euclid(major_spacing);
     let steps_before_major = (first_major / spacing).floor() as usize;
@@ -232,7 +197,7 @@ fn grid_mark_axis(
             let position = first + step as f64 * spacing;
             let is_major = step
                 .abs_diff(steps_before_major)
-                .is_multiple_of(MAJOR_GRID_INTERVAL as usize);
+                .is_multiple_of(MAJOR_GRID_INTERVAL);
             (position, is_major)
         })
         .take_while(move |(position, _)| *position <= extent)
@@ -258,4 +223,26 @@ fn add_cross(path: &mut PathBuilder, center: Point<Pixels>, is_major: bool) {
     path.line_to(point(center.x + arm, center.y));
     path.move_to(point(center.x, center.y - arm));
     path.line_to(point(center.x, center.y + arm));
+}
+
+#[cfg(test)]
+mod tests {
+    use jellyflow::CanvasPoint;
+
+    use super::*;
+
+    #[test]
+    fn line_grid_handles_extreme_pan_and_rejects_invalid_scene_origin() {
+        let viewport = CanvasSize::new(800.0, 600.0);
+        let spacing = CanvasSize::new(24.0, 24.0);
+        for pan in [-1e18, -f32::MAX, f32::MAX] {
+            let transform = ViewportTransform::new(CanvasPoint::new(pan, pan), 1.0).unwrap();
+            let (minor, major) = build_grid_paths(viewport, spacing, transform, Point::default());
+            assert!(minor.is_some() && major.is_some());
+        }
+        let invalid = point(px(f32::NAN), px(0.0));
+        let (minor, major) =
+            build_grid_paths(viewport, spacing, ViewportTransform::default(), invalid);
+        assert!(minor.is_none() && major.is_none());
+    }
 }

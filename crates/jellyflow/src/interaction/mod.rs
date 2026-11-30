@@ -381,6 +381,49 @@ impl CanvasController {
         self.hovered_edge
     }
 
+    /// Updates idle hover when an adapter hits an interactive label for `edge`.
+    pub fn on_edge_label_pointer_move<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        edge: EdgeId,
+    ) -> bool {
+        self.is_idle()
+            && source
+                .edge(edge)
+                .is_some_and(|edge| edge_effectively_visible(source, &edge))
+            && self.set_hover(Some(edge), None)
+    }
+
+    fn set_hover(&mut self, edge: Option<EdgeId>, port: Option<PortId>) -> bool {
+        let changed = self.hovered_edge != edge || self.hovered_port != port;
+        self.hovered_edge = edge;
+        self.hovered_port = port;
+        changed
+    }
+
+    /// Clears hover targets that disappeared or became hidden when the graph changed.
+    pub fn prune_hover<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        (self.hovered_edge, self.hovered_port) = self.visible_hover(source);
+    }
+
+    fn visible_hover<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> (Option<EdgeId>, Option<PortId>) {
+        let edge = self.hovered_edge.filter(|&id| {
+            source
+                .edge(id)
+                .is_some_and(|edge| edge_effectively_visible(source, &edge))
+        });
+        let port = self.hovered_port.filter(|&id| {
+            source
+                .port(id)
+                .and_then(|port| source.node(port.node))
+                .is_some_and(|node| !node.hidden)
+        });
+        (edge, port)
+    }
+
     /// O(1) lookup of the currently snapped connection target and whether it is valid.
     #[must_use]
     pub fn connection_preview_target(&self) -> Option<(PortId, bool)> {
@@ -923,6 +966,7 @@ impl CanvasController {
 
         match &mut self.mode {
             InteractionMode::Idle => {
+                view.refresh_routes(source);
                 let target = view.pick_layer(
                     source,
                     pos,
@@ -934,11 +978,8 @@ impl CanvasController {
                     CanvasHitTarget::Edge(edge) => (None, Some(edge)),
                     _ => (None, None),
                 };
-                let changed = self.hovered_port != next_port || self.hovered_edge != next_edge;
-                self.hovered_port = next_port;
-                self.hovered_edge = next_edge;
                 InteractionOutput {
-                    needs_redraw: changed,
+                    needs_redraw: self.set_hover(next_edge, next_port),
                     ..InteractionOutput::default()
                 }
             }
@@ -1685,9 +1726,10 @@ impl CanvasController {
         source: &S,
         view: &CanvasView,
     ) -> InteractionPresentation {
+        let (hovered_edge, hovered_port) = self.visible_hover(source);
         let mut out = InteractionPresentation {
-            hovered_edge: self.hovered_edge,
-            hovered_port: self.hovered_port,
+            hovered_edge,
+            hovered_port,
             ..InteractionPresentation::default()
         };
         match &self.mode {

@@ -44,8 +44,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
     /// Fits the viewport onto the specified nodes, optionally selecting them.
     pub fn focus_nodes(&mut self, nodes: &[NodeId], select: bool, cx: &mut Context<Self>) -> bool {
         let padding = self.session.borrow().bindings().fit_view_padding_px;
-        let target = self.focus_nodes_target(nodes, select, padding, cx);
-        self.apply_camera_target(target, self.default_transition, cx)
+        self.focus_many(nodes, select, padding, self.default_transition, cx)
     }
 
     pub fn focus_nodes_animated(
@@ -57,13 +56,13 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let target = self.focus_nodes_target(nodes, select, padding_px, cx);
-        let fitted = self.apply_camera_target(target, Some(transition), cx);
+        let fitted = self.focus_many(nodes, select, padding_px, Some(transition), cx);
         self.schedule_tick(window, cx);
         fitted
     }
 
-    /// Selects the node when policy permits and animates a fit around its bounds.
+    /// Animates to the node at a readable zoom, zooming out if its bounds need more room.
+    /// Selects the node when policy permits.
     pub fn focus_node_animated(
         &mut self,
         node: NodeId,
@@ -72,20 +71,29 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.focus_nodes_animated(&[node], true, padding_px, transition, window, cx)
+        let focused = self.focus_one(node, true, Some(padding_px), Some(transition), cx);
+        self.schedule_tick(window, cx);
+        focused
     }
 
     /// Centers the camera on a node, raising very small zooms to 0.85, and optionally selects it.
     pub fn focus_node(&mut self, node: NodeId, select: bool, cx: &mut Context<Self>) -> bool {
-        let source = self.source.read(cx);
-        let Some(center) = self
-            .view
-            .borrow()
-            .node_rect(source, node)
-            .and_then(|rect| rect.center())
-        else {
+        self.focus_one(node, select, None, self.default_transition, cx)
+    }
+
+    fn focus_one(
+        &mut self,
+        node: NodeId,
+        select: bool,
+        padding: Option<f32>,
+        transition: Option<ViewportTransition>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = self.focus_node_target(node, padding, cx);
+        if !self.apply_camera_target(target, transition, cx) {
             return false;
-        };
+        }
+        let source = self.source.read(cx);
         if select
             && source
                 .node(node)
@@ -95,21 +103,11 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             view.selection.select_node(node, SelectionMode::Replace);
             view.bring_to_front(node);
         }
-        let zoom = {
-            let session = self.session.borrow();
-            let cfg = session.controller().config;
-            let lo = cfg.min_zoom.min(cfg.max_zoom);
-            let hi = cfg.min_zoom.max(cfg.max_zoom);
-            self.viewport().zoom.max(0.85).clamp(lo, hi)
-        };
-        let target = centered_viewport(center, self.viewport_size(), zoom);
-        self.apply_camera_target(target, self.default_transition, cx);
-        cx.notify();
         true
     }
 
     pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let target = self.zoom_target(self.viewport().zoom * factor);
+        let target = self.zoom_step_target(factor);
         self.apply_camera_target(target, self.default_transition, cx);
     }
 
@@ -120,7 +118,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.zoom_target(self.viewport().zoom * factor);
+        let target = self.zoom_step_target(factor);
         self.apply_camera_target(target, Some(transition), cx);
         self.schedule_tick(window, cx);
     }
@@ -155,38 +153,65 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         self.fit_target(bounds, self.session.borrow().bindings().fit_view_padding_px)
     }
 
-    fn focus_nodes_target(
+    fn focus_node_target(
         &self,
+        node: NodeId,
+        padding: Option<f32>,
+        cx: &App,
+    ) -> Option<ViewportTransform> {
+        let bounds = self
+            .view
+            .borrow()
+            .bounds_for_nodes(self.source.read(cx), &[node])?;
+        let cfg = self.session.borrow().controller().config;
+        if [cfg.min_zoom, cfg.max_zoom]
+            .into_iter()
+            .any(|limit| !limit.is_finite() || limit <= 0.0)
+        {
+            return None;
+        }
+        let mut zoom = self.viewport().zoom.max(0.85).clamp(
+            cfg.min_zoom.min(cfg.max_zoom),
+            cfg.min_zoom.max(cfg.max_zoom),
+        );
+        if let Some(padding) = padding {
+            zoom = zoom.min(self.fit_target(bounds, padding)?.zoom);
+        }
+        centered_viewport(bounds.center()?, self.viewport_size(), zoom)
+    }
+
+    fn focus_many(
+        &mut self,
         nodes: &[NodeId],
         select: bool,
         padding: f32,
+        transition: Option<ViewportTransition>,
         cx: &mut Context<Self>,
-    ) -> Option<ViewportTransform> {
-        if nodes.is_empty() {
-            return None;
+    ) -> bool {
+        let bounds = self
+            .view
+            .borrow()
+            .bounds_for_nodes(self.source.read(cx), nodes);
+        let target = bounds.and_then(|bounds| self.fit_target(bounds, padding));
+        if !self.apply_camera_target(target, transition, cx) {
+            return false;
         }
-        let bounds = {
+        if select {
             let source = self.source.read(cx);
+            let policy = source.policy();
             let mut view = self.view.borrow_mut();
-            if select {
-                let policy = source.policy();
-                view.selection.clear();
-                for &id in nodes {
-                    if source
-                        .node(id)
-                        .is_some_and(|node| policy.node_selectable(&node))
-                    {
-                        view.selection.nodes.insert(id);
-                        view.bring_to_front(id);
-                    }
+            view.selection.clear();
+            for &id in nodes {
+                if source
+                    .node(id)
+                    .is_some_and(|node| policy.node_selectable(&node))
+                {
+                    view.selection.nodes.insert(id);
+                    view.bring_to_front(id);
                 }
             }
-            view.bounds_for_nodes(source, nodes)
-        };
-        if select {
-            cx.notify();
         }
-        self.fit_target(bounds?, padding)
+        true
     }
 
     fn fit_target(&self, bounds: CanvasRect, padding: f32) -> Option<ViewportTransform> {
@@ -220,6 +245,12 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         )
     }
 
+    fn zoom_step_target(&self, factor: f32) -> Option<ViewportTransform> {
+        let target = self.session.borrow().viewport_animator().target();
+        let zoom = target.map_or_else(|| self.viewport().zoom, |target| target.zoom);
+        self.zoom_target(zoom * factor)
+    }
+
     fn apply_camera_target(
         &mut self,
         target: Option<ViewportTransform>,
@@ -233,6 +264,9 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             transition.unwrap_or(ViewportTransition::INSTANT),
         );
         if effects.needs_redraw {
+            if let Some(scheduled_at) = &mut self.scheduled_tick {
+                *scheduled_at = cx.background_executor().now();
+            }
             cx.notify();
         }
         effects.needs_redraw

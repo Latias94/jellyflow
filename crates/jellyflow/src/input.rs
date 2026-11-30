@@ -191,7 +191,10 @@ impl CanvasInputSession {
     pub fn new(config: InteractionConfig) -> Self {
         Self {
             controller: CanvasController::new(config),
-            bindings: InputBindings::default(),
+            bindings: InputBindings {
+                connect_on_click: config.connect_on_click,
+                ..InputBindings::default()
+            },
             has_custom_bindings: false,
             space_held: false,
             pointer: None,
@@ -232,6 +235,8 @@ impl CanvasInputSession {
     pub fn set_interaction_config(&mut self, mut config: InteractionConfig) {
         if self.has_custom_bindings {
             self.bindings.sync_interaction_config(&mut config);
+        } else {
+            self.bindings.connect_on_click = config.connect_on_click;
         }
         self.controller.config = config;
     }
@@ -341,21 +346,20 @@ impl CanvasInputSession {
 
         let mut canceled = false;
         if button == PointerButton::Right {
-            self.animator.cancel();
             canceled = self.controller.cancel().needs_redraw;
             if self.bindings.right_button_pan && self.context_menu_enabled {
                 self.pointer = Some(HeldPointer::BlueprintRightPress(pos));
                 return SessionEffects {
                     capture: PointerCaptureEffect::Capture(button),
                     needs_redraw: canceled,
-                    ..SessionEffects::default()
+                    ..self.unchanged()
                 };
             }
             if !self.bindings.right_button_pan {
                 return SessionEffects {
                     context_menu: self.context_menu(source, view, pos),
                     needs_redraw: canceled,
-                    ..SessionEffects::default()
+                    ..self.unchanged()
                 };
             }
         }
@@ -496,15 +500,20 @@ impl CanvasInputSession {
                     SelectionMode::Replace,
                     policy,
                 );
+                self.animator.cancel();
                 promoted = output.needs_redraw;
                 self.pointer = Some(HeldPointer::Controller(PointerButton::Right));
             } else {
                 return self.unchanged();
             }
         }
+        let before = view.viewport;
         let mut output =
             self.controller
                 .on_pointer_move(source, view, pos, viewport_size, policy, validator);
+        if view.viewport != before {
+            self.animator.cancel();
+        }
         output.needs_redraw |= promoted;
         self.auto_pan_active = output.needs_tick;
         self.finish(output)
@@ -543,17 +552,21 @@ impl CanvasInputSession {
         self.finish(output)
     }
 
+    /// Clears native gesture state on focus or capture loss. Camera motion and hover continue
+    /// independently of keyboard focus.
     pub fn on_cancel(&mut self) -> SessionEffects {
+        let had_pointer = self.pointer.take().is_some();
         self.space_held = false;
-        self.pointer = None;
         self.auto_pan_active = false;
-        let stopped = self.animator.cancel();
         let canceled = self.controller.cancel();
-        let leave = self.controller.on_pointer_leave();
         SessionEffects {
-            capture: PointerCaptureEffect::Release,
-            needs_redraw: stopped || canceled.needs_redraw || leave.needs_redraw,
-            ..SessionEffects::default()
+            capture: if had_pointer {
+                PointerCaptureEffect::Release
+            } else {
+                PointerCaptureEffect::NoChange
+            },
+            needs_redraw: canceled.needs_redraw,
+            ..self.unchanged()
         }
     }
 
@@ -564,26 +577,33 @@ impl CanvasInputSession {
         pos: ViewPoint,
         modifiers: ModifiersState,
     ) -> SessionEffects {
-        if !delta_px.is_finite() {
+        if !delta_px.is_finite() || delta_px.is_zero() || !pos.is_finite() {
             return self.unchanged();
         }
-        self.animator.cancel();
         let zoom = match self.bindings.wheel {
             WheelMode::Zoom => !modifiers.shift,
             WheelMode::Pan => modifiers.secondary || modifiers.control,
         };
-        let output = if zoom {
-            let factor = (delta_px.y * self.bindings.wheel_zoom_sensitivity).exp();
-            let target = view.viewport.zoom * factor;
-            self.controller.on_wheel_zoom(view, pos, target)
+        if zoom {
+            let sensitivity = self.bindings.wheel_zoom_sensitivity;
+            if !sensitivity.is_finite() {
+                return self.unchanged();
+            }
+            let exponent = (f64::from(delta_px.y) * f64::from(sensitivity)).clamp(-4.0, 4.0);
+            return self.zoom_from_input(view, pos, exponent.exp());
+        }
+        let delta = if modifiers.shift && delta_px.x.abs() < 0.01 {
+            ViewDelta::new(delta_px.y, 0.0)
         } else {
-            let delta = if modifiers.shift && delta_px.x.abs() < 0.01 {
-                ViewDelta::new(delta_px.y, 0.0)
-            } else {
-                delta_px
-            };
-            self.controller.on_wheel_pan(view, delta)
+            delta_px
         };
+        if delta.is_zero() {
+            return self.unchanged();
+        }
+        let output = self.controller.on_wheel_pan(view, delta);
+        if output.needs_redraw {
+            self.animator.cancel();
+        }
         self.finish(output)
     }
 
@@ -596,9 +616,24 @@ impl CanvasInputSession {
         if !scale_factor.is_finite() || scale_factor <= 0.0 {
             return self.unchanged();
         }
-        self.animator.cancel();
-        let target = view.viewport.zoom * scale_factor.clamp(0.25, 4.0);
+        self.zoom_from_input(view, pos, f64::from(scale_factor.clamp(0.25, 4.0)))
+    }
+
+    fn zoom_from_input(
+        &mut self,
+        view: &mut CanvasView,
+        pos: ViewPoint,
+        factor: f64,
+    ) -> SessionEffects {
+        if factor == 1.0 {
+            return self.unchanged();
+        }
+        let target = (f64::from(view.viewport.zoom) * factor)
+            .clamp(f64::from(f32::from_bits(1)), f64::from(f32::MAX)) as f32;
         let output = self.controller.on_wheel_zoom(view, pos, target);
+        if output.needs_redraw {
+            self.animator.cancel();
+        }
         self.finish(output)
     }
 
@@ -609,10 +644,14 @@ impl CanvasInputSession {
         action: CanvasKeyAction,
         policy: &GraphPolicy,
     ) -> SessionEffects {
-        if action == CanvasKeyAction::Escape
-            && (self.pointer.is_some() || self.animator.is_active())
-        {
-            return self.on_cancel();
+        if action == CanvasKeyAction::Escape {
+            let stopped = self.animator.cancel();
+            if self.pointer.is_some() || stopped {
+                let mut effects = self.on_cancel();
+                effects.needs_redraw |= stopped;
+                return effects;
+            }
+            self.space_held = false;
         }
         let output = self.controller.on_key(source, view, action, policy);
         self.finish(output)
@@ -657,11 +696,14 @@ impl CanvasInputSession {
         if self.pointer.is_some() {
             return self.unchanged();
         }
-        self.animator.cancel();
         let output = dispatch(&mut self.controller);
-        let mut effects = self.finish(output);
-        if self.controller.is_pointer_captured() {
+        let captured = self.controller.is_pointer_captured();
+        if captured {
+            self.animator.cancel();
             self.pointer = Some(HeldPointer::Controller(button));
+        }
+        let mut effects = self.finish(output);
+        if captured {
             effects.capture = PointerCaptureEffect::Capture(button);
         }
         effects

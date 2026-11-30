@@ -270,7 +270,11 @@ pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
             let move_hitbox = hitbox.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 let captured = pointer_capture.is_captured(window);
-                if captured || !move_session.borrow().controller().is_idle() {
+                let in_gesture = {
+                    let session = move_session.borrow();
+                    session.captured_button().is_some() || !session.controller().is_idle()
+                };
+                if captured || in_gesture {
                     if phase == DispatchPhase::Capture
                         && let Some(entity) = move_entity.upgrade()
                     {
@@ -329,6 +333,7 @@ pub(crate) fn render_overlay<S: CanvasDataSource + 'static>(
             let cancel_entity = canvas_weak.clone();
             window.on_pointer_cancel(move |_ev: &PointerCancelEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture
+                    && session.borrow().captured_button().is_some()
                     && let Some(entity) = cancel_entity.upgrade()
                 {
                     entity.update(cx, |this, cx| {

@@ -301,8 +301,9 @@ impl ShowcaseApp {
         })
     }
 
-    fn switch_mode(&mut self, mode: DemoMode, cx: &mut Context<Self>) {
+    fn switch_mode(&mut self, mode: DemoMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == mode {
+            cx.focus_view(&self.canvas, window);
             return;
         }
         self.mode = mode;
@@ -324,6 +325,7 @@ impl ShowcaseApp {
                 canvas.set_grid_snap(Some(CanvasSize::new(24.0, 24.0)), cx);
             }
         });
+        cx.focus_view(&self.canvas, window);
         cx.notify();
     }
 
@@ -1190,8 +1192,8 @@ impl Render for ShowcaseApp {
                                 ButtonVariant::Ghost
                             })
                             .with_size(Size::Small)
-                            .on_activate(on_btn(weak.clone(), |this, _, cx| {
-                                this.switch_mode(DemoMode::Shader, cx);
+                            .on_activate(on_btn(weak.clone(), |this, window, cx| {
+                                this.switch_mode(DemoMode::Shader, window, cx);
                             })),
                     )
                     .child(
@@ -1202,8 +1204,8 @@ impl Render for ShowcaseApp {
                                 ButtonVariant::Ghost
                             })
                             .with_size(Size::Small)
-                            .on_activate(on_btn(weak.clone(), |this, _, cx| {
-                                this.switch_mode(DemoMode::Workflow, cx);
+                            .on_activate(on_btn(weak.clone(), |this, window, cx| {
+                                this.switch_mode(DemoMode::Workflow, window, cx);
                             })),
                     ),
             )

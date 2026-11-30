@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint, ViewRect, ViewSize};
+use crate::geometry::{
+    CanvasPoint, CanvasRect, CanvasSize, ViewPoint, ViewRect, ViewSize, include_canvas_rect,
+};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{EdgeRoute, HandlePosition, normalized_origin};
 use crate::policy::GraphPolicy;
@@ -848,9 +850,8 @@ impl CanvasView {
         edge_radius_px: f32,
         filter: impl FnMut(&PortFacts<'_>) -> bool,
     ) -> CanvasHitTarget {
-        let hit_size = Some(self.min_measured_port_hit_size.unwrap_or_default());
         if let Some(&(port, _)) = self
-            .ports_near_with_hit_size(source, point, port_radius_px, hit_size, filter)
+            .ports_near(source, point, port_radius_px, filter)
             .first()
         {
             CanvasHitTarget::Port(port)
@@ -873,23 +874,6 @@ impl CanvasView {
         source: &S,
         view_point: ViewPoint,
         radius_px: f32,
-        filter: impl FnMut(&PortFacts<'_>) -> bool,
-    ) -> Vec<(PortId, f32)> {
-        self.ports_near_with_hit_size(
-            source,
-            view_point,
-            radius_px,
-            self.min_measured_port_hit_size,
-            filter,
-        )
-    }
-
-    fn ports_near_with_hit_size<S: GraphSource + ?Sized>(
-        &self,
-        source: &S,
-        view_point: ViewPoint,
-        radius_px: f32,
-        min_hit_size: Option<f32>,
         mut filter: impl FnMut(&PortFacts<'_>) -> bool,
     ) -> Vec<(PortId, f32)> {
         if !view_point.is_finite() || !radius_px.is_finite() || radius_px < 0.0 {
@@ -898,7 +882,7 @@ impl CanvasView {
         let Some(canvas_pt) = view_point.to_canvas_point(self.viewport) else {
             return Vec::new();
         };
-        let hit_radius = min_hit_size.unwrap_or_default() * 0.5;
+        let hit_radius = self.min_measured_port_hit_size.unwrap_or_default() * 0.5;
         let radius_canvas =
             (radius_px / self.viewport.zoom).max(hit_radius) + PORT_OVERHANG_MARGIN_CANVAS;
         let query = CanvasRect::new(
@@ -923,9 +907,7 @@ impl CanvasView {
                     return;
                 };
                 let dist = screen.distance_to(view_point);
-                if dist <= radius_px
-                    || min_hit_size.is_some_and(|s| self.port_rect_contains(port.id, canvas_pt, s))
-                {
+                if dist <= radius_px || self.measured_port_hit_contains(port.id, canvas_pt) {
                     hits.push((port.id, dist));
                 }
             });
@@ -1154,33 +1136,15 @@ impl CanvasView {
         source: &S,
         only_selected: bool,
     ) -> Option<CanvasRect> {
-        let mut union: Option<CanvasRect> = None;
         if only_selected {
-            for &id in &self.selection.nodes {
-                let Some(node) = source.node(id) else {
-                    continue;
-                };
-                if node.hidden {
-                    continue;
-                }
-                if let Some(rect) = self.node_rect(source, id) {
-                    union = Some(match union {
-                        Some(acc) => acc.union(rect).unwrap_or(acc),
-                        None => rect,
-                    });
-                }
-            }
-            return union;
+            return self.visible_node_bounds(source, self.selection.nodes.iter().copied());
         }
+        let mut union = None;
         source.for_each_node(&mut |node| {
-            if node.hidden {
-                return;
-            }
-            if let Some(rect) = self.node_rect(source, node.id) {
-                union = Some(match union {
-                    Some(acc) => acc.union(rect).unwrap_or(acc),
-                    None => rect,
-                });
+            if !node.hidden
+                && let Some(rect) = self.node_rect(source, node.id)
+            {
+                include_canvas_rect(&mut union, rect);
             }
         });
         union
@@ -1233,19 +1197,20 @@ impl CanvasView {
         source: &S,
         nodes: &[NodeId],
     ) -> Option<CanvasRect> {
-        let mut union: Option<CanvasRect> = None;
-        for &id in nodes {
-            let Some(facts) = source.node(id) else {
-                continue;
-            };
-            if facts.hidden {
-                continue;
-            }
-            if let Some(rect) = self.node_rect(source, id) {
-                union = Some(match union {
-                    Some(acc) => acc.union(rect).unwrap_or(acc),
-                    None => rect,
-                });
+        self.visible_node_bounds(source, nodes.iter().copied())
+    }
+
+    fn visible_node_bounds<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        nodes: impl Iterator<Item = NodeId>,
+    ) -> Option<CanvasRect> {
+        let mut union = None;
+        for id in nodes {
+            if source.node(id).is_some_and(|node| !node.hidden)
+                && let Some(rect) = self.node_rect(source, id)
+            {
+                include_canvas_rect(&mut union, rect);
             }
         }
         union

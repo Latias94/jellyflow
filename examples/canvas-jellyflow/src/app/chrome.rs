@@ -1,6 +1,8 @@
 use jellyflow::{GraphChange, GraphSource};
 use jellyflow_open_gpui::{EdgeLabelContext, NodeToolbarContext};
-use open_gpui::{AnyElement, App, IntoElement, ParentElement, Styled, WeakEntity, Window, div, px};
+use open_gpui::{
+    AnyElement, App, Focusable, IntoElement, ParentElement, Styled, WeakEntity, Window, div, px,
+};
 use open_gpui_ui_components::prelude::{Sizable, Size};
 use open_gpui_ui_components::{Button, ButtonVariant};
 
@@ -31,8 +33,9 @@ pub(super) fn node_toolbar(
             Button::new("toolbar-duplicate-node", "Duplicate Node")
                 .variant(ButtonVariant::Ghost)
                 .with_size(Size::XSmall)
-                .on_activate(on_btn(context.canvas.clone(), |canvas, _, cx| {
+                .on_activate(on_btn(context.canvas.clone(), |canvas, window, cx| {
                     canvas.duplicate_selection(cx);
+                    canvas.focus_handle(cx).focus(window, cx);
                 })),
         );
     if !facts.group {
@@ -40,10 +43,11 @@ pub(super) fn node_toolbar(
             Button::new("toolbar-wrap-node", "Wrap in Group")
                 .variant(ButtonVariant::Ghost)
                 .with_size(Size::XSmall)
-                .on_activate(on_btn(app.clone(), move |app, _, cx| {
+                .on_activate(on_btn(app.clone(), move |app, window, cx| {
                     if let Some(bounds) = app.bounds_for_group([node], cx) {
                         app.add_group_frame(bounds, cx);
                     }
+                    cx.focus_view(app.canvas(), window);
                 })),
         );
     }
@@ -52,7 +56,7 @@ pub(super) fn node_toolbar(
             Button::new("toolbar-delete-node", "Delete Node")
                 .variant(ButtonVariant::Ghost)
                 .with_size(Size::XSmall)
-                .on_activate(on_btn(context.canvas, move |canvas, _, cx| {
+                .on_activate(on_btn(context.canvas, move |canvas, window, cx| {
                     canvas.apply_changes(
                         &[GraphChange::Delete {
                             nodes: vec![node],
@@ -60,6 +64,7 @@ pub(super) fn node_toolbar(
                         }],
                         cx,
                     );
+                    canvas.focus_handle(cx).focus(window, cx);
                 })),
         );
     }
@@ -112,12 +117,13 @@ pub(super) fn workflow_edge_label(
                 Button::new("workflow-edge-action", label)
                     .variant(ButtonVariant::Ghost)
                     .with_size(Size::XSmall)
-                    .on_activate(on_btn(context.canvas, move |canvas, _, cx| {
+                    .on_activate(on_btn(context.canvas, move |canvas, window, cx| {
                         if bent {
                             canvas.reset_edge_bend(edge, cx);
                         } else {
                             canvas.apply_changes(&[GraphChange::Disconnect(edge)], cx);
                         }
+                        canvas.focus_handle(cx).focus(window, cx);
                     })),
             );
         }

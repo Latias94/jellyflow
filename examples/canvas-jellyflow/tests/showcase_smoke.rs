@@ -6,8 +6,8 @@ use jellyflow::{
 };
 use jellyflow_open_gpui::{BackgroundVariant, GraphTheme};
 use open_gpui::{
-    Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, TestAppContext,
-    VisualTestContext, accesskit, point, px, size,
+    Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point,
+    TestAppContext, VisualTestContext, accesskit, point, px, size,
 };
 use open_gpui_canvas_jellyflow::app::{DemoMode, ShowcaseApp, open_showcase_window};
 use open_gpui_canvas_jellyflow::nodes::make_group_frame;
@@ -27,6 +27,30 @@ fn settle_showcase(visual: &mut VisualTestContext) {
         }
     }
     assert!(!visual.frame_scheduled());
+}
+
+fn showcase_button(
+    visual: &mut VisualTestContext,
+    label: &str,
+) -> Option<(accesskit::NodeId, accesskit::Node)> {
+    assert!(visual.activate_accessibility());
+    visual
+        .latest_accessibility_tree_update()
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| node.role() == accesskit::Role::Button && node.label() == Some(label))
+}
+
+fn button_center(visual: &mut VisualTestContext, label: &str) -> Point<Pixels> {
+    let (_, node) =
+        showcase_button(visual, label).unwrap_or_else(|| panic!("missing {label} button"));
+    let bounds = node.bounds().unwrap();
+    let scale = visual.update(|window, _| f64::from(window.scale_factor()));
+    point(
+        px(((bounds.x0 + bounds.x1) * 0.5 / scale) as f32),
+        px(((bounds.y0 + bounds.y1) * 0.5 / scale) as f32),
+    )
 }
 
 #[open_gpui::test]
@@ -238,9 +262,10 @@ fn search_shortcut_works_at_launch_and_enter_activates_the_focused_result(cx: &m
     settle_showcase(&mut visual);
     let app_entity = win.entity(&visual).unwrap();
 
-    let (first_id, second_id) = visual.update(|window, cx| {
+    let (first_id, second_id, initial_zoom) = visual.update(|window, cx| {
         let app = app_entity.read(cx);
-        assert!(app.canvas().read(cx).focus_handle(cx).is_focused(window));
+        let canvas = app.canvas().read(cx);
+        assert!(canvas.focus_handle(cx).is_focused(window));
         let store = app.store().read(cx);
         let first = store
             .graph()
@@ -254,7 +279,7 @@ fn search_shortcut_works_at_launch_and_enter_activates_the_focused_result(cx: &m
             .values()
             .find(|node| node.group)
             .unwrap();
-        (first.id, second.id)
+        (first.id, second.id, canvas.viewport().zoom)
     });
     let assert_selected = |visual: &mut VisualTestContext, id| {
         visual.update(|window, cx| {
@@ -282,6 +307,9 @@ fn search_shortcut_works_at_launch_and_enter_activates_the_focused_result(cx: &m
             let point = canvas.viewport().screen_point_for_canvas(center).unwrap();
             let size = canvas.viewport_size();
             assert!(point.distance_to(ViewPoint::new(size.width * 0.5, size.height * 0.5)) < 0.5);
+            if id == first_id {
+                assert_eq!(canvas.viewport().zoom, initial_zoom.max(0.85));
+            }
         });
     };
 
@@ -510,16 +538,8 @@ fn showcase_background_toolbar_and_workflow_edge_label_are_interactive(cx: &mut 
         (app.canvas().clone(), app.store().clone(), node, edge)
     });
     let press = |visual: &mut VisualTestContext, label: &str| {
-        assert!(visual.activate_accessibility());
-        let tree = visual.latest_accessibility_tree_update().unwrap();
-        let target_node = tree
-            .nodes
-            .iter()
-            .find_map(|(id, node)| {
-                (node.role() == accesskit::Role::Button && node.label() == Some(label))
-                    .then_some(*id)
-            })
-            .unwrap_or_else(|| panic!("missing {label} button"));
+        let (target_node, _) =
+            showcase_button(visual, label).unwrap_or_else(|| panic!("missing {label} button"));
         assert!(
             visual.dispatch_accessibility_action(accesskit::ActionRequest {
                 action: accesskit::Action::Click,
@@ -589,10 +609,12 @@ fn showcase_background_toolbar_and_workflow_edge_label_are_interactive(cx: &mut 
         copy
     });
     settle_showcase(&mut visual);
-    press(&mut visual, "Delete Node");
-    visual.update(|_, cx| {
+    let delete_node = button_center(&mut visual, "Delete Node");
+    visual.simulate_click(delete_node, Modifiers::none());
+    visual.update(|window, cx| {
         let graph = store.read(cx).graph();
         assert!(graph.nodes.contains_key(&node) && !graph.nodes.contains_key(&copy));
+        assert!(canvas.read(cx).focus_handle(cx).is_focused(window));
     });
     visual.update(|_, cx| canvas.update(cx, |canvas, cx| assert!(canvas.fit_view(false, cx))));
     settle_showcase(&mut visual);
@@ -628,8 +650,62 @@ fn showcase_background_toolbar_and_workflow_edge_label_are_interactive(cx: &mut 
     press(&mut visual, "Reset Edge Bend");
     settle_showcase(&mut visual);
     assert!(visual.update(|_, cx| store.read(cx).graph().edges[&edge].route.center().is_none()));
-    press(&mut visual, "Delete Edge");
+    visual.update(|_, cx| canvas.update(cx, |canvas, cx| canvas.clear_selection(cx)));
+    visual.run_until_parked();
+    visual.simulate_mouse_move(route_press, None, Modifiers::none());
+    assert!(visual.update(|_, cx| canvas.read(cx).selection().edges.is_empty()));
+    let delete_edge = button_center(&mut visual, "Delete Edge");
+    visual.simulate_mouse_move(delete_edge, None, Modifiers::none());
+    assert!(showcase_button(&mut visual, "Delete Edge").is_some());
+    visual.simulate_mouse_down(delete_edge, MouseButton::Left, Modifiers::none());
+    assert!(showcase_button(&mut visual, "Delete Edge").is_some());
+    visual.simulate_mouse_up(delete_edge, MouseButton::Left, Modifiers::none());
     assert!(visual.update(|_, cx| !store.read(cx).graph().edges.contains_key(&edge)));
-    visual.update(|_, cx| canvas.update(cx, |canvas, cx| assert!(canvas.undo(cx))));
+    assert!(visual.update(|window, cx| canvas.read(cx).focus_handle(cx).is_focused(window)));
+    visual.simulate_keystrokes("secondary-z");
     assert!(visual.update(|_, cx| store.read(cx).graph().edges.contains_key(&edge)));
+    settle_showcase(&mut visual);
+    assert!(showcase_button(&mut visual, "Delete Edge").is_none());
+}
+
+#[open_gpui::test]
+fn switching_modes_returns_focus_to_the_new_canvas(cx: &mut TestAppContext) {
+    let win = cx.update(|cx| {
+        cx.init_colors();
+        init_text_input(cx);
+        open_showcase_window(cx, DemoMode::Shader, (1180.0, 720.0)).unwrap()
+    });
+    let mut visual = VisualTestContext::from_window(win.into(), cx);
+    settle_showcase(&mut visual);
+    let app = win.entity(&visual).unwrap();
+
+    for (label, kind_prefix) in [("Workflow", "workflow."), ("Shader Graph", "shader.")] {
+        let previous = visual.update(|_, cx| app.read(cx).canvas().clone());
+        let button = button_center(&mut visual, label);
+        visual.simulate_click(button, Modifiers::none());
+        settle_showcase(&mut visual);
+        let canvas = visual.update(|window, cx| {
+            let app = app.read(cx);
+            assert_ne!(app.canvas(), &previous);
+            assert!(app.canvas().read(cx).focus_handle(cx).is_focused(window));
+            assert!(
+                app.store()
+                    .read(cx)
+                    .graph()
+                    .nodes
+                    .values()
+                    .any(|node| node.kind.starts_with(kind_prefix))
+            );
+            app.canvas().clone()
+        });
+        visual.simulate_keystrokes("tab");
+        assert_eq!(
+            visual.update(|_, cx| canvas.read(cx).selection().nodes.len()),
+            1
+        );
+        visual.simulate_keystrokes("secondary-k");
+        assert!(visual.update(|_, cx| app.read(cx).is_palette_open()));
+        visual.simulate_keystrokes("escape");
+        settle_showcase(&mut visual);
+    }
 }
