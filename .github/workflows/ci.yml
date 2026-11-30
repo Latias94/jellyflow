@@ -61,15 +61,16 @@ jobs:
         run: |
           check_headless_dependencies() {
             local tree
-            tree=$(cargo tree --locked --edges normal -p "$1") || return
+            tree=$(cargo tree --locked --no-default-features --edges normal -p "$1") || return
             if grep -E "$2" <<< "$tree"; then
               return 1
             else
               test "$?" -eq 1
             fi
           }
-          check_headless_dependencies jellyflow 'open-gpui|egui|serde_json'
-          check_headless_dependencies jellyflow-layout 'open-gpui|egui'
+          forbidden='open-gpui|egui|iced|winit|serde_json'
+          check_headless_dependencies jellyflow "$forbidden"
+          check_headless_dependencies jellyflow-layout "$forbidden"
 
       - name: Showcase tests (macOS)
         if: runner.os == 'macOS'

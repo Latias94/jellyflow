@@ -490,20 +490,19 @@ fn best_axis_snap(
         for (cf, cv) in candidate_features.into_iter().enumerate() {
             let adjustment = cv - mv;
             let distance = adjustment.abs();
-            if distance > tolerance {
-                continue;
-            }
-            let incoming = AxisSnap {
-                distance,
-                adjustment,
-                coordinate: cv,
-                moving,
-                candidate,
-                moving_feature: mf,
-                candidate_feature: cf,
-            };
-            if best.is_none_or(|cur| incoming.is_better_than(cur)) {
-                best = Some(incoming);
+            if distance <= tolerance {
+                let incoming = AxisSnap {
+                    distance,
+                    adjustment,
+                    coordinate: cv,
+                    moving,
+                    candidate,
+                    moving_feature: mf,
+                    candidate_feature: cf,
+                };
+                if best.is_none_or(|cur| incoming.is_better_than(cur)) {
+                    best = Some(incoming);
+                }
             }
         }
     }

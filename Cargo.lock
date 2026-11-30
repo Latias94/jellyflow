@@ -885,26 +885,20 @@ dependencies = [
 
 [[package]]
 name = "dugong"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73de4e19150b777310ff33e630ca90d571835fd10758ed6a67f24ada9e371950"
+version = "0.11.0"
+source = "git+https://github.com/Latias94/merman?rev=58955d95969ec7371a091e764bde12252abe9676#58955d95969ec7371a091e764bde12252abe9676"
 dependencies = [
  "dugong-graphlib",
  "rustc-hash 2.1.3",
- "serde",
- "serde_json",
 ]
 
 [[package]]
 name = "dugong-graphlib"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d81b380d5c86820bef3734c11c5bcce887808e110f840cb18bc082784006534"
+version = "0.11.0"
+source = "git+https://github.com/Latias94/merman?rev=58955d95969ec7371a091e764bde12252abe9676#58955d95969ec7371a091e764bde12252abe9676"
 dependencies = [
  "hashbrown",
  "rustc-hash 2.1.3",
- "serde",
- "serde_json",
 ]
 
 [[package]]

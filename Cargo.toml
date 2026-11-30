@@ -16,7 +16,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/jellyflow"
 
 [workspace.dependencies]
-dugong = "0.8"
+dugong = { git = "https://github.com/Latias94/merman", rev = "58955d95969ec7371a091e764bde12252abe9676" }
 jellyflow = { version = "0.5.0", path = "crates/jellyflow" }
 open_gpui = { package = "open-gpui", git = "https://github.com/Latias94/open-gpui", rev = "37afec30fb6b4919e4e542e5eacf9d6822328987", default-features = false }
 open_gpui_ui_components = { package = "open-gpui-ui-components", git = "https://github.com/Latias94/open-gpui", rev = "37afec30fb6b4919e4e542e5eacf9d6822328987" }

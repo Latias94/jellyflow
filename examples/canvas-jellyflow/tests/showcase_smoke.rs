@@ -285,6 +285,38 @@ fn search_shortcut_works_at_launch_and_enter_activates_the_focused_result(cx: &m
     );
     visual.simulate_keystrokes("escape");
     assert_selected(&mut visual, second_id);
+
+    // Extra modifiers and key-repeat events must not spuriously toggle Quick Search,
+    // and modified Escape chords must not dismiss it.
+    visual.simulate_keystrokes("secondary-shift-k");
+    visual.simulate_keystrokes("secondary-alt-k");
+    assert!(!visual.update(|_, cx| app_entity.read(cx).is_palette_open()));
+
+    let secondary_k = Keystroke::parse(if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    })
+    .unwrap();
+    visual.simulate_event(KeyDownEvent {
+        keystroke: secondary_k.clone(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    assert!(!visual.update(|_, cx| app_entity.read(cx).is_palette_open()));
+
+    visual.simulate_keystrokes("secondary-k");
+    assert!(visual.update(|_, cx| app_entity.read(cx).is_palette_open()));
+    visual.simulate_event(KeyDownEvent {
+        keystroke: secondary_k,
+        is_held: true,
+        prefer_character_input: false,
+    });
+    visual.simulate_keystrokes("shift-escape");
+    assert!(visual.update(|_, cx| app_entity.read(cx).is_palette_open()));
+
+    visual.simulate_keystrokes("escape");
+    assert_selected(&mut visual, second_id);
 }
 
 #[open_gpui::test]

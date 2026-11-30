@@ -187,7 +187,7 @@ enum ConnectPhase {
 
 #[derive(Debug, Clone)]
 struct CycleReachCache {
-    revision: Option<u64>,
+    revision: u64,
     ancestors: BTreeSet<NodeId>,
     descendants: BTreeSet<NodeId>,
 }
@@ -1074,11 +1074,11 @@ impl CanvasController {
             }
 
             InteractionMode::BendingEdge {
+                edge,
                 initial_route,
                 current_route,
                 current_view,
                 handle_pos,
-                ..
             } => {
                 *current_view = pos;
                 let snapped = match self.config.grid_snap {
@@ -1088,8 +1088,12 @@ impl CanvasController {
                     ),
                     _ => canvas_pos,
                 };
-                *handle_pos = snapped;
-                *current_route = initial_route.with_center(Some(snapped));
+                let next_route = initial_route.with_center(Some(snapped));
+                *current_route = next_route;
+                *handle_pos = source
+                    .edge(*edge)
+                    .and_then(|facts| view.resolve_edge_with_route(source, &facts, next_route))
+                    .map_or(snapped, |route| route.path.label.point);
                 InteractionOutput {
                     needs_redraw: true,
                     needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
@@ -1935,7 +1939,7 @@ fn build_cycle_reach_cache<S: GraphSource + ?Sized>(
     }
 
     Some(CycleReachCache {
-        revision: Some(revision),
+        revision,
         ancestors,
         descendants,
     })
@@ -1964,8 +1968,7 @@ fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
         |from_node, to_node, replaced| {
             if replaced.is_empty()
                 && let Some(cache) = cycle_cache
-                && cache.revision.is_some()
-                && cache.revision == source.revision()
+                && source.revision() == Some(cache.revision)
             {
                 if from_node == anchor_node {
                     return cache.ancestors.contains(&to_node);

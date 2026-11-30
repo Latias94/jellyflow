@@ -149,6 +149,7 @@ pub struct GraphCanvas<S: CanvasDataSource + 'static = GraphStore> {
     geometry: SceneGeometryBridge,
     frame_scene: Rc<RefCell<FrameSceneState>>,
     focus_handle: FocusHandle,
+    pre_bubble_focus_rev: u64,
     blur_subscription: Option<Subscription>,
     activation_subscription: Option<Subscription>,
     appearance_subscription: Option<Subscription>,
@@ -211,6 +212,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
             geometry: SceneGeometryBridge::default(),
             frame_scene: Rc::new(RefCell::new(FrameSceneState::default())),
             focus_handle: cx.focus_handle(),
+            pre_bubble_focus_rev: 0,
             blur_subscription: None,
             activation_subscription: None,
             appearance_subscription: None,
@@ -768,12 +770,23 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         }
     }
 
-    fn focus_for_pointer_down(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn child_claimed_focus(&self, window: &Window) -> bool {
+        window.default_prevented() || window.focus_claim_revision() != self.pre_bubble_focus_rev
+    }
+
+    fn prepare_pointer_down(
+        &mut self,
+        yield_to_child_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.cancel_if_capture_lost(window, cx);
         if window.captured_pointer().is_some() {
             return false;
         }
-        if !window.default_prevented() {
+        if yield_to_child_focus && self.child_claimed_focus(window) {
+            window.prevent_default();
+        } else {
             self.focus_handle.focus(window, cx);
         }
         true
@@ -832,7 +845,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_for_pointer_down(window, cx) {
+        if !self.prepare_pointer_down(true, window, cx) {
             return;
         }
         let mode = self.input.selection_mode(modifiers, cx);
@@ -856,7 +869,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_for_pointer_down(window, cx) {
+        if !self.prepare_pointer_down(false, window, cx) {
             return;
         }
         let pos = self.geometry.to_view_point(window_pos);
@@ -887,7 +900,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_for_pointer_down(window, cx) {
+        if !self.prepare_pointer_down(false, window, cx) {
             return;
         }
         let pos = self.geometry.to_view_point(window_pos);
@@ -914,7 +927,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_for_pointer_down(window, cx) {
+        if !self.prepare_pointer_down(false, window, cx) {
             return;
         }
         let pos = self.geometry.to_view_point(window_pos);
@@ -939,7 +952,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_for_pointer_down(window, cx) {
+        if !self.prepare_pointer_down(false, window, cx) {
             return;
         }
         let pos = self.geometry.to_view_point(window_pos);
@@ -963,7 +976,7 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_for_pointer_down(window, cx) {
+        if !self.prepare_pointer_down(false, window, cx) {
             return;
         }
         let pos = self.geometry.to_view_point(window_pos);
@@ -1065,7 +1078,14 @@ impl<S: CanvasDataSource + 'static> GraphCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_for_pointer_down(window, cx) {
+        let is_plain_left =
+            button == MouseButton::Left && !(self.space_held && self.input.space_left_pan);
+        if is_plain_left && self.child_claimed_focus(window) {
+            self.cancel_if_capture_lost(window, cx);
+            window.prevent_default();
+            return;
+        }
+        if !self.prepare_pointer_down(false, window, cx) {
             return;
         }
         let pos = self.geometry.to_view_point(window_pos);
@@ -1897,6 +1917,7 @@ impl<S: CanvasDataSource + 'static> Render for GraphCanvas<S> {
             .capture_any_mouse_down(cx.listener(
                 |this, ev: &TargetedEvent<MouseDownEvent>, window, cx| {
                     let win_ev = ev.window_event();
+                    this.pre_bubble_focus_rev = window.focus_claim_revision();
                     this.cancel_if_capture_lost(window, cx);
                     if window.captured_pointer().is_some() {
                         cx.stop_propagation();

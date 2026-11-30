@@ -1475,6 +1475,34 @@ fn edge_bend_preview_starts_at_the_resolved_same_side_label() {
     assert_eq!(preview.route, route);
     let click = ctrl.on_pointer_up(&store, &mut view, pointer, &policy, None);
     assert!(click.changes.is_empty());
+
+    // Dragging the bend handle must also keep `handle_pos` pinned to the resolved
+    // same-side midpoint instead of jumping to the raw cursor Y coordinate.
+    ctrl.on_edge_bend_pointer_down(&store, &mut view, edge, pointer, &policy);
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(620.0, 200.0),
+        ViewSize::new(1000.0, 700.0),
+        &policy,
+        None,
+    );
+    let moved = ctrl.bending_edge().unwrap();
+    assert_eq!(moved.handle_pos, CanvasPoint::new(620.0, 70.0));
+    assert_eq!(moved.route.center(), Some(CanvasPoint::new(620.0, 200.0)));
+    let committed = ctrl.on_pointer_up(
+        &store,
+        &mut view,
+        ViewPoint::new(620.0, 200.0),
+        &policy,
+        None,
+    );
+    assert_eq!(committed.changes.len(), 1);
+    store.apply_changes(&committed.changes).unwrap();
+    assert_eq!(
+        store.graph().edges[&edge].route.center(),
+        Some(CanvasPoint::new(620.0, 200.0))
+    );
 }
 
 #[test]
@@ -2039,5 +2067,159 @@ fn wave7_json_roundtrip_and_invalid_route_validation() {
         errs.iter().any(
             |e| matches!(e, jellyflow::GraphValidationError::InvalidEdgeRoute(id) if *id == eid)
         )
+    );
+}
+
+#[test]
+fn measured_port_hit_size_drives_ports_near_and_connection_hysteresis() {
+    let (store, _n1, p1, n2, p2) = two_node_store();
+    let policy = store.policy();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let n2_rect = view.node_rect(&store, n2).unwrap();
+    let p2_center = view.port_anchor(&store, p2).unwrap().point;
+    // Measured port box is tiny (4x4), while the UI adapter enforces a 28px interactive hit box.
+    let small_port_in_node = CanvasRect::new(
+        CanvasPoint::new(
+            p2_center.x - n2_rect.origin.x - 2.0,
+            p2_center.y - n2_rect.origin.y - 2.0,
+        ),
+        CanvasSize::new(4.0, 4.0),
+    );
+    view.set_node_geometry(
+        &store,
+        n2,
+        n2_rect,
+        Some(&[MeasuredPort {
+            id: p2,
+            rect_in_node: small_port_in_node,
+            side: HandlePosition::Left,
+        }]),
+    );
+
+    // Without the hit-size floor, a point 12px away with 0px extra radius misses the 4x4 rect.
+    let inside_28px = ViewPoint::new(p2_center.x - 12.0, p2_center.y);
+    assert!(
+        view.ports_near(&store, inside_28px, 0.0, |_| true)
+            .is_empty()
+    );
+
+    // Negative and non-finite values clear the floor (even inside the 4x4 rect with 0 radius).
+    let inside_4px = ViewPoint::new(p2_center.x - 1.0, p2_center.y);
+    for invalid in [-4.0, f32::NAN, f32::INFINITY] {
+        view.set_min_measured_port_hit_size(Some(invalid));
+        assert!(
+            view.ports_near(&store, inside_4px, 0.0, |_| true)
+                .is_empty()
+        );
+    }
+    // `Some(0.0)` enables exact measured bounds without expansion.
+    view.set_min_measured_port_hit_size(Some(0.0));
+    assert_eq!(
+        view.ports_near(&store, inside_4px, 0.0, |_| true)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        vec![p2]
+    );
+    assert!(
+        view.ports_near(&store, inside_28px, 0.0, |_| true)
+            .is_empty()
+    );
+
+    // With a 28px floor (+/-14px from center), the 12px probe hits p2.
+    view.set_min_measured_port_hit_size(Some(28.0));
+    assert_eq!(
+        view.ports_near(&store, inside_28px, 0.0, |_| true)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        vec![p2]
+    );
+
+    // Connection target acquisition and hysteresis honor the same expanded measured box.
+    let mut ctrl = CanvasController::new(InteractionConfig {
+        connection_acquire_radius_px: 4.0,
+        connection_release_radius_px: 8.0,
+        ..InteractionConfig::default()
+    });
+    let p1_center = view.port_anchor(&store, p1).unwrap().point;
+    ctrl.on_port_pointer_down(
+        &store,
+        &mut view,
+        p1,
+        ViewPoint::new(p1_center.x, p1_center.y),
+        &policy,
+        None,
+    );
+    // 12px from anchor (> acquire 4px, > release 8px) yet inside 28px box -> acquires p2.
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(p2_center.x - 12.0, p2_center.y),
+        ViewSize::new(1000.0, 700.0),
+        &policy,
+        None,
+    );
+    assert_eq!(ctrl.connection_preview_target(), Some((p2, true)));
+
+    // 13px from anchor (still inside 28px box, outside release 8px) -> retains p2 via hysteresis.
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(p2_center.x - 13.0, p2_center.y),
+        ViewSize::new(1000.0, 700.0),
+        &policy,
+        None,
+    );
+    assert_eq!(ctrl.connection_preview_target(), Some((p2, true)));
+
+    // 16px from anchor (outside both 28px box and release 8px) -> releases p2.
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(p2_center.x - 16.0, p2_center.y),
+        ViewSize::new(1000.0, 700.0),
+        &policy,
+        None,
+    );
+    assert_eq!(ctrl.connection_preview_target(), None);
+}
+
+#[test]
+fn nan_snap_tolerance_never_produces_spurious_snap() {
+    let (store, n1, _p1, _n2, _p2) = two_node_store();
+    let policy = store.policy();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let mut ctrl = CanvasController::new(InteractionConfig {
+        alignment_snap_px: Some(f32::NAN),
+        ..InteractionConfig::default()
+    });
+    ctrl.on_node_pointer_down(
+        &store,
+        &mut view,
+        n1,
+        ViewPoint::new(40.0, 40.0),
+        SelectionMode::Replace,
+        &policy,
+    );
+    // Drag n1 by (0, +38) so its top edge is 2px from n2's top edge (y=40).
+    ctrl.on_pointer_move(
+        &store,
+        &mut view,
+        ViewPoint::new(40.0, 78.0),
+        ViewSize::new(1000.0, 700.0),
+        &policy,
+        None,
+    );
+    assert!(ctrl.presentation(&store, &view).alignment_guides.is_empty());
+    let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(40.0, 78.0), &policy, None);
+    assert_eq!(
+        up.changes,
+        vec![GraphChange::MoveNodes(vec![(
+            n1,
+            CanvasPoint::new(0.0, 38.0)
+        )])]
     );
 }

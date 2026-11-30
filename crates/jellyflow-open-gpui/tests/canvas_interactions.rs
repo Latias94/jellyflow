@@ -2121,3 +2121,282 @@ fn wave7_standalone_huds_reactivity_and_ui_component_theme_modes(cx: &mut TestAp
     assert_ne!(hc_bg, dark_bg);
     assert_ne!(hc_bg, light_bg);
 }
+
+#[cfg(feature = "ui-components")]
+#[open_gpui::test]
+fn right_and_middle_gestures_over_text_input_and_unprevented_child_focus_claim(
+    cx: &mut TestAppContext,
+) {
+    use open_gpui::InteractiveElement;
+
+    cx.update(|cx| {
+        cx.init_colors();
+        init_text_input(cx);
+        set_app_theme_mode(cx, ThemeMode::Dark).unwrap();
+    });
+
+    // Part 1: Blueprint canvas right-click context menu, right-drag pan, and middle-drag pan
+    // starting directly over a node's TextInput must NOT be cancelled by `on_blur`.
+    let registry = demo_registry(true);
+    let mut graph = Graph::new();
+    let (n1, _p1_in, _p1_out) = spawn_demo_node(&mut graph, "A", CanvasPoint::new(80.0, 80.0));
+    let store = cx.new(|_| GraphStore::new(graph));
+
+    let menu_hits = Arc::new(AtomicUsize::new(0));
+    let menu_hits_cb = Arc::clone(&menu_hits);
+    let store_clone = store.clone();
+    let reg_clone = registry.clone();
+    let win = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store_clone, reg_clone, cx)
+            .with_input_preset(InputPreset::Blueprint)
+            .with_on_context_menu(move |_ev, _window, _cx| {
+                menu_hits_cb.fetch_add(1, Ordering::SeqCst);
+            })
+    });
+    let mut visual = active_window(win.into(), cx);
+    let canvas_entity = win.entity(&visual).unwrap();
+
+    // Start with the canvas focused (so letting a child TextInput steal focus on right/middle
+    // mouse-down would trigger `on_blur` on the next draw and cancel the gesture).
+    let input_pt = visual.update(|window, cx| {
+        canvas_entity.read(cx).focus_handle(cx).focus(window, cx);
+        let r1 = canvas_entity
+            .read(cx)
+            .with_view(|v| v.node_rect(store.read(cx), n1).unwrap());
+        point(
+            px(r1.origin.x + r1.size.width * 0.5),
+            px(r1.origin.y + r1.size.height - 20.0),
+        )
+    });
+    visual.run_until_parked();
+
+    // Zero-drag right-click over TextInput opens the context menu.
+    visual.simulate_mouse_down(input_pt, MouseButton::Right, Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_mouse_up(input_pt, MouseButton::Right, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(
+        menu_hits.load(Ordering::SeqCst),
+        1,
+        "right-clicking over a focusable TextInput must still emit the canvas context menu"
+    );
+
+    // Right-drag pan starting directly over TextInput pans the viewport without blur cancellation.
+    let pan_before = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    visual.simulate_mouse_down(input_pt, MouseButton::Right, Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        point(input_pt.x + px(80.0), input_pt.y + px(24.0)),
+        Some(MouseButton::Right),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(input_pt.x + px(80.0), input_pt.y + px(24.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let pan_after_right = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    assert!(
+        pan_after_right.x - pan_before.x > 60.0,
+        "right-drag pan starting over TextInput must pan viewport (before={pan_before:?}, after={pan_after_right:?})"
+    );
+    assert_eq!(
+        menu_hits.load(Ordering::SeqCst),
+        1,
+        "right-drag pan must not also fire the context menu"
+    );
+
+    // Middle-drag pan starting directly over TextInput also works without blur cancellation.
+    let input_pt_after_pan = visual.update(|_, cx| {
+        let canvas = canvas_entity.read(cx);
+        let vp = canvas.viewport();
+        let r1 = canvas.with_view(|v| v.node_rect(store.read(cx), n1).unwrap());
+        let c = vp
+            .screen_point_for_canvas(jellyflow::CanvasPoint::new(
+                r1.origin.x + r1.size.width * 0.5,
+                r1.origin.y + r1.size.height - 20.0,
+            ))
+            .unwrap();
+        point(px(c.x), px(c.y))
+    });
+    visual.simulate_mouse_down(input_pt_after_pan, MouseButton::Middle, Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        point(
+            input_pt_after_pan.x + px(16.0),
+            input_pt_after_pan.y + px(70.0),
+        ),
+        Some(MouseButton::Middle),
+        Modifiers::none(),
+    );
+    visual.simulate_mouse_up(
+        point(
+            input_pt_after_pan.x + px(16.0),
+            input_pt_after_pan.y + px(70.0),
+        ),
+        MouseButton::Middle,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let pan_after_middle = visual.update(|_, cx| canvas_entity.read(cx).viewport().pan);
+    assert!(
+        pan_after_middle.y - pan_after_right.y > 50.0,
+        "middle-drag pan starting over TextInput must pan viewport (before={pan_after_right:?}, after={pan_after_middle:?})"
+    );
+
+    // Part 2: A child widget that claims focus via `window.focus(&child_focus, cx)` WITHOUT calling
+    // `window.prevent_default()` or `cx.stop_propagation()` (matching `NumberInput`'s outer container)
+    // must keep focus both inside `NodeCard` and inside a custom node without `NodeCard`, while
+    // clicking another node's empty body still returns focus to `GraphCanvas`.
+    let card_child_focus: Arc<std::sync::Mutex<Option<open_gpui::FocusHandle>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let raw_child_focus: Arc<std::sync::Mutex<Option<open_gpui::FocusHandle>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    struct UnpreventedFocusCardNode {
+        ctx: NodeContext<DemoStore>,
+        child_focus: open_gpui::FocusHandle,
+    }
+    impl Render for UnpreventedFocusCardNode {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let child_focus = self.child_focus.clone();
+            NodeCard::new("Card")
+                .width(200.0)
+                .row(
+                    div()
+                        .h(px(32.0))
+                        .w_full()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            window.focus(&child_focus, cx);
+                        })
+                        .child(div().w(px(1.0)).h(px(1.0)).track_focus(&self.child_focus))
+                        .child("Focus Box"),
+                )
+                .build(&self.ctx, cx)
+        }
+    }
+
+    struct UnpreventedFocusRawNode {
+        child_focus: open_gpui::FocusHandle,
+    }
+    impl Render for UnpreventedFocusRawNode {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let child_focus = self.child_focus.clone();
+            div()
+                .w(px(180.0))
+                .h(px(64.0))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    window.focus(&child_focus, cx);
+                })
+                .child(div().w(px(1.0)).h(px(1.0)).track_focus(&self.child_focus))
+                .child("Raw Focus Box")
+        }
+    }
+
+    let mut reg2 = demo_registry(false);
+    let card_slot = Arc::clone(&card_child_focus);
+    reg2.register(NodeDef::new(
+        "focus.card",
+        "FocusCard",
+        move |ctx, _, cx| {
+            let focus = cx.focus_handle();
+            *card_slot.lock().unwrap() = Some(focus.clone());
+            cx.new(|_| UnpreventedFocusCardNode {
+                ctx,
+                child_focus: focus,
+            })
+        },
+    ));
+    let raw_slot = Arc::clone(&raw_child_focus);
+    reg2.register(NodeDef::new("focus.raw", "FocusRaw", move |_ctx, _, cx| {
+        let focus = cx.focus_handle();
+        *raw_slot.lock().unwrap() = Some(focus.clone());
+        cx.new(|_| UnpreventedFocusRawNode { child_focus: focus })
+    }));
+
+    let mut g2 = Graph::new();
+    let card_node = g2.add_node(Node::new(
+        "focus.card",
+        CanvasPoint::new(60.0, 60.0),
+        DemoData {
+            label: "Card".into(),
+            text: String::new(),
+        },
+    ));
+    let raw_node = g2.add_node(Node::new(
+        "focus.raw",
+        CanvasPoint::new(340.0, 60.0),
+        DemoData {
+            label: "Raw".into(),
+            text: String::new(),
+        },
+    ));
+    let (plain_node, _, _) = spawn_demo_node(&mut g2, "Plain", CanvasPoint::new(600.0, 60.0));
+    let store2 = cx.new(|_| GraphStore::new(g2));
+    let store2_clone = store2.clone();
+    let win2 = cx.open_window(size(px(1000.0), px(700.0)), move |_window, cx| {
+        GraphCanvas::new(store2_clone, reg2, cx)
+    });
+    let mut visual2 = active_window(win2.into(), cx);
+    let canvas2 = win2.entity(&visual2).unwrap();
+
+    let (card_pt, raw_pt, plain_pt) = visual2.update(|_, cx| {
+        let c = canvas2.read(cx);
+        let s = store2.read(cx);
+        let rc = c.with_view(|v| v.node_rect(s, card_node).unwrap());
+        let rr = c.with_view(|v| v.node_rect(s, raw_node).unwrap());
+        let rp = c.with_view(|v| v.node_rect(s, plain_node).unwrap());
+        (
+            point(
+                px(rc.origin.x + rc.size.width * 0.5),
+                px(rc.origin.y + rc.size.height - 20.0),
+            ),
+            point(
+                px(rr.origin.x + rr.size.width * 0.5),
+                px(rr.origin.y + rr.size.height * 0.5),
+            ),
+            point(
+                px(rp.origin.x + rp.size.width * 0.5),
+                px(rp.origin.y + 42.0),
+            ),
+        )
+    });
+
+    // Click inside NodeCard's unprevented focus-claiming child (twice, to test re-assertion too).
+    for _ in 0..2 {
+        visual2.simulate_click(card_pt, Modifiers::none());
+        visual2.run_until_parked();
+        visual2.update(|window, cx| {
+            let f = card_child_focus.lock().unwrap().clone().unwrap();
+            assert!(
+                f.is_focused(window),
+                "NodeCard body must yield focus when child claimed focus without prevent_default()"
+            );
+            assert!(canvas2.read(cx).is_node_selected(card_node));
+        });
+    }
+
+    // Click inside a custom raw node's unprevented focus-claiming child (without NodeCard).
+    visual2.simulate_click(raw_pt, Modifiers::none());
+    visual2.run_until_parked();
+    visual2.update(|window, _cx| {
+        let f = raw_child_focus.lock().unwrap().clone().unwrap();
+        assert!(
+            f.is_focused(window),
+            "canvas background must yield focus when a custom-node child claimed focus without prevent_default()"
+        );
+    });
+
+    // Clicking another node's empty body returns focus back to GraphCanvas.
+    visual2.simulate_click(plain_pt, Modifiers::none());
+    visual2.run_until_parked();
+    visual2.update(|window, cx| {
+        let canvas = canvas2.read(cx);
+        assert!(canvas.is_node_selected(plain_node));
+        assert!(
+            canvas.focus_handle(cx).is_focused(window),
+            "clicking another node's empty body must restore canvas focus"
+        );
+    });
+}

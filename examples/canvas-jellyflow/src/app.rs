@@ -1416,12 +1416,26 @@ impl Render for ShowcaseApp {
             .flex()
             .flex_col()
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.modifiers.secondary(cx) && ev.keystroke.key == "k" {
+                if window.default_prevented() || ev.prefer_character_input {
+                    return;
+                }
+                let mods = ev.keystroke.modifiers;
+                let only_secondary = mods.secondary(cx)
+                    && !mods.shift
+                    && !mods.alt
+                    && !mods.function
+                    && if cfg!(target_os = "macos") {
+                        !mods.control
+                    } else {
+                        !mods.platform
+                    };
+                if !ev.is_held && only_secondary && ev.keystroke.key == "k" {
                     this.toggle_palette(window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                if ev.keystroke.key == "escape"
+                if !mods.modified()
+                    && ev.keystroke.key == "escape"
                     && (this.wire_drop.is_some()
                         || this.context_menu.is_some()
                         || this.palette_open)

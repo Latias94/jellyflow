@@ -90,6 +90,12 @@ fn large_graph_2000_nodes_viewport_culling_draw_rank_and_stationary_edge_skip() 
         .move_nodes([(overlap_node, CanvasPoint::new(290.0, 10.0))])
         .unwrap();
     view.sync_graph(&store);
+    let _ = view.bring_to_front(overlap_node);
+    assert_eq!(
+        view.pick_node(&store, ViewPoint::new(320.0, 40.0)),
+        Some(overlap_node),
+        "overlap_node must start on top before bringing base_node to front"
+    );
     assert!(view.bring_to_front(base_node));
     let picked = view.pick_node(&store, ViewPoint::new(320.0, 40.0));
     assert_eq!(
