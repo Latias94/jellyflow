@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, EdgeId, EdgeRoute, GraphChange, GraphSource, NodeId,
-    PortDirection, PortId, ViewPoint, WireDrop, model::normalized_origin,
+    CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeId, EdgeRoute, GraphChange, GraphSource,
+    HierarchicalSpatialIndex, NodeId, PortDirection, PortId, ViewPoint, WireDrop,
+    model::normalized_origin,
 };
 use jellyflow_layout::{
     DistributeAxis, GroupPadding, LayoutDirection, LayoutOptions, NodeAlignment, align_nodes,
@@ -13,9 +14,9 @@ use jellyflow_open_gpui::{
     InputPreset, MiniMapConfig, ThemeProvider,
 };
 use open_gpui::{
-    App, AppContext, Bounds, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, ScrollWheelIntent, Styled, WeakEntity,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, Modifiers, MouseButton, ParentElement, Render, ScrollWheelIntent,
+    Styled, WeakEntity, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use open_gpui_ui_components::gpui_adapter::TextInputController;
 use open_gpui_ui_components::prelude::{Sizable, Size};
@@ -44,6 +45,85 @@ fn on_btn<T: 'static>(
             entity.update(cx, |this, cx| f(this, window, cx));
         }
     }
+}
+
+fn groupable_nodes(
+    store: &ShowcaseStore,
+    nodes: impl IntoIterator<Item = NodeId>,
+) -> impl Iterator<Item = NodeId> {
+    nodes.into_iter().filter(move |id| {
+        store
+            .graph()
+            .nodes
+            .get(id)
+            .is_some_and(|node| !node.group && !node.hidden)
+    })
+}
+
+fn layout_group_bounds(
+    store: &ShowcaseStore,
+    view: &CanvasView,
+    node_bounds: &BTreeMap<NodeId, CanvasRect>,
+) -> BTreeMap<NodeId, CanvasRect> {
+    let mut groups: Vec<_> = store
+        .graph()
+        .nodes
+        .values()
+        .filter(|node| node.group && !node.hidden)
+        .filter_map(|node| {
+            view.node_rect(store, node.id)
+                .map(|bounds| (node.id, bounds))
+        })
+        .filter(|(_, bounds)| bounds.is_positive_finite())
+        .collect();
+    // Frames can share a z-index. Wrap strictly contained rectangles from the inside out.
+    groups.sort_by(|(_, a), (_, b)| {
+        a.size
+            .width
+            .total_cmp(&b.size.width)
+            .then_with(|| a.size.height.total_cmp(&b.size.height))
+    });
+
+    let padding = GroupPadding::default();
+    let mut wrapped_groups = BTreeMap::new();
+    let mut original_group_bounds = HierarchicalSpatialIndex::default();
+    for (index, &(group, original)) in groups.iter().enumerate() {
+        let members = view
+            .nodes_contained_in(store, group)
+            .into_iter()
+            .filter_map(|id| node_bounds.get(&id).copied());
+        let candidates = original_group_bounds.query_rect(original);
+        original_group_bounds.upsert(index, original);
+        let nested_frames = candidates
+            .into_iter()
+            .map(|candidate| groups[candidate])
+            .filter(|&(_, bounds)| {
+                original != bounds
+                    && original.contains_point(bounds.origin)
+                    && bounds
+                        .checked_max()
+                        .is_some_and(|max| original.contains_point(max))
+            })
+            .map(|(id, bounds)| wrapped_groups.get(&id).copied().unwrap_or(bounds));
+        let mut content = members.chain(nested_frames);
+        let Some(inner) = content
+            .next()
+            .and_then(|first| content.try_fold(first, CanvasRect::union))
+        else {
+            continue;
+        };
+        let wrapped = CanvasRect::new(
+            CanvasPoint::new(inner.origin.x - padding.left, inner.origin.y - padding.top),
+            CanvasSize::new(
+                inner.size.width + padding.left + padding.right,
+                inner.size.height + padding.top + padding.bottom,
+            ),
+        );
+        if wrapped.is_positive_finite() {
+            wrapped_groups.insert(group, wrapped);
+        }
+    }
+    wrapped_groups
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +164,7 @@ pub struct ShowcaseApp {
     palette_open: bool,
     palette_query: String,
     palette_input: Entity<TextInputController>,
+    palette_focus: FocusHandle,
 }
 
 impl ShowcaseApp {
@@ -109,6 +190,7 @@ impl ShowcaseApp {
             palette_open: false,
             palette_query: String::new(),
             palette_input,
+            palette_focus: cx.focus_handle(),
         }
     }
 
@@ -269,12 +351,9 @@ impl ShowcaseApp {
             self.palette_query.clear();
             self.palette_input
                 .update(cx, |ctrl, cx| ctrl.set_value("", cx));
-            self.palette_input
-                .read(cx)
-                .focus_handle(cx)
-                .focus(window, cx);
+            cx.focus_view(&self.palette_input, window);
         } else {
-            self.canvas.read(cx).focus_handle(cx).focus(window, cx);
+            cx.focus_view(&self.canvas, window);
         }
         cx.notify();
     }
@@ -284,43 +363,24 @@ impl ShowcaseApp {
         self.spawn_node_at(pos, cx);
     }
 
-    fn group_nodes_or_spawn(
-        &mut self,
-        explicit_nodes: Option<Vec<NodeId>>,
-        fallback_pos: Option<CanvasPoint>,
-        cx: &mut Context<Self>,
-    ) {
-        let targets: Vec<NodeId> = explicit_nodes
-            .unwrap_or_else(|| self.canvas.read(cx).selection().nodes.into_iter().collect())
-            .into_iter()
-            .filter(|id| {
-                self.store
-                    .read(cx)
-                    .graph()
-                    .nodes
-                    .get(id)
-                    .is_some_and(|n| !n.group)
-            })
-            .collect();
-        let measured = self.canvas.read(cx).measured_node_sizes();
-        let bounds = if !targets.is_empty() {
+    fn bounds_for_group(
+        &self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        cx: &App,
+    ) -> Option<CanvasRect> {
+        let store = self.store.read(cx);
+        self.canvas.read(cx).with_view(|view| {
             group_bounds_for_nodes(
-                self.store.read(cx),
-                targets,
-                &measured,
-                CanvasSize::new(220.0, 120.0),
+                store,
+                groupable_nodes(store, nodes),
+                view.measured_sizes(),
+                view.default_node_size,
                 GroupPadding::default(),
             )
-        } else {
-            let origin = fallback_pos.unwrap_or_else(|| {
-                let c = self.viewport_center_canvas(cx);
-                CanvasPoint::new(c.x - 190.0, c.y - 120.0)
-            });
-            Some(CanvasRect::new(origin, CanvasSize::new(380.0, 240.0)))
-        };
-        let Some(bounds) = bounds else {
-            return;
-        };
+        })
+    }
+
+    fn add_group_frame(&self, bounds: CanvasRect, cx: &mut Context<Self>) {
         let hue = match self.mode {
             DemoMode::Shader => 0.54,
             DemoMode::Workflow => 0.75,
@@ -337,7 +397,15 @@ impl ShowcaseApp {
         fallback_pos: Option<CanvasPoint>,
         cx: &mut Context<Self>,
     ) {
-        self.group_nodes_or_spawn(None, fallback_pos, cx);
+        let selected = self.canvas.read(cx).selection().nodes;
+        let bounds = self.bounds_for_group(selected, cx).unwrap_or_else(|| {
+            let origin = fallback_pos.unwrap_or_else(|| {
+                let c = self.viewport_center_canvas(cx);
+                CanvasPoint::new(c.x - 190.0, c.y - 120.0)
+            });
+            CanvasRect::new(origin, CanvasSize::new(380.0, 240.0))
+        });
+        self.add_group_frame(bounds, cx);
     }
 
     fn align_selection(&mut self, alignment: NodeAlignment, cx: &mut Context<Self>) {
@@ -445,107 +513,84 @@ impl ShowcaseApp {
         cx.notify();
     }
 
-    /// Runs DAG auto-layout on non-group nodes and atomically resizes/repositions existing
-    /// `GroupFrame` backdrops to re-wrap their contained members in a single undo step.
+    /// Runs DAG auto-layout, re-wraps group frames, and clears stale edge bends in one undo step.
     pub fn run_auto_layout(&mut self, cx: &mut Context<Self>) {
-        let measured = self.canvas.read(cx).measured_node_sizes();
-        let group_members: Vec<(NodeId, Vec<NodeId>)> = {
-            let store = self.store.read(cx);
-            let canvas = self.canvas.read(cx);
-            store
-                .graph()
-                .nodes
-                .values()
-                .filter(|n| n.group && !n.hidden)
-                .map(|g| {
-                    let members = canvas
-                        .with_view(|v| v.nodes_contained_in(store, g.id))
-                        .into_iter()
-                        .filter(|id| store.graph().nodes.get(id).is_some_and(|n| !n.group))
-                        .collect();
-                    (g.id, members)
-                })
-                .collect()
-        };
-
+        let store = self.store.read(cx);
+        let graph = store.graph();
+        let canvas = self.canvas.read(cx);
         let options = LayoutOptions::default()
             .with_direction(LayoutDirection::LeftToRight)
-            .with_node_sizes(measured.clone());
-        let Ok(layout_result) = layout_dag(self.store.read(cx), &options) else {
+            .with_node_sizes(canvas.measured_node_sizes());
+        let Ok(layout) = layout_dag(store, &options) else {
             return;
         };
 
-        let new_positions: BTreeMap<NodeId, CanvasPoint> = layout_result
+        let node_bounds = layout
             .nodes
             .iter()
-            .map(|p| (p.node, p.pos))
+            .map(|p| {
+                let origin = CanvasPoint::new(
+                    p.center.x - p.size.width * 0.5,
+                    p.center.y - p.size.height * 0.5,
+                );
+                (p.node, CanvasRect::new(origin, p.size))
+            })
             .collect();
-        let mut moves: Vec<(NodeId, CanvasPoint)> = layout_result
+        let mut moves: Vec<_> = layout
             .nodes
             .iter()
+            .filter(|p| p.pos != graph.nodes[&p.node].pos)
             .map(|p| (p.node, p.pos))
             .collect();
-        let mut resize_changes = Vec::new();
-        let padding = GroupPadding::default();
-        let fallback_size = CanvasSize::new(220.0, 120.0);
-
-        {
-            let store = self.store.read(cx);
-            for (group_id, members) in group_members {
-                if members.is_empty() {
-                    continue;
-                }
-                let mut union: Option<CanvasRect> = None;
-                for member_id in members {
-                    let Some(node) = store.graph().nodes.get(&member_id) else {
-                        continue;
-                    };
-                    let pos = new_positions.get(&member_id).copied().unwrap_or(node.pos);
-                    let size = node
-                        .size
-                        .or_else(|| measured.get(&member_id).copied())
-                        .unwrap_or(fallback_size);
-                    let orig = normalized_origin(node.origin);
-                    let rect = CanvasRect::new(
-                        CanvasPoint::new(pos.x - size.width * orig.0, pos.y - size.height * orig.1),
-                        size,
-                    );
-                    union = Some(match union {
-                        Some(acc) => acc.union(rect).unwrap_or(acc),
-                        None => rect,
-                    });
-                }
-                if let Some(u) = union {
-                    let wrapped = CanvasRect::new(
-                        CanvasPoint::new(u.origin.x - padding.left, u.origin.y - padding.top),
-                        CanvasSize::new(
-                            u.size.width + padding.left + padding.right,
-                            u.size.height + padding.top + padding.bottom,
-                        ),
-                    );
-                    let group_orig = store
-                        .graph()
-                        .nodes
-                        .get(&group_id)
-                        .map_or((0.0, 0.0), |n| normalized_origin(n.origin));
-                    let group_pos = CanvasPoint::new(
-                        wrapped.origin.x + wrapped.size.width * group_orig.0,
-                        wrapped.origin.y + wrapped.size.height * group_orig.1,
-                    );
-                    moves.push((group_id, group_pos));
-                    resize_changes.push(GraphChange::ResizeNode {
-                        node: group_id,
-                        size: Some(wrapped.size),
-                    });
-                }
+        let mut resizes = Vec::new();
+        let groups = canvas.with_view(|view| layout_group_bounds(store, view, &node_bounds));
+        for (group, bounds) in groups {
+            let node = &graph.nodes[&group];
+            let (ox, oy) = normalized_origin(node.origin);
+            let pos = CanvasPoint::new(
+                bounds.origin.x + bounds.size.width * ox,
+                bounds.origin.y + bounds.size.height * oy,
+            );
+            if pos != node.pos {
+                moves.push((group, pos));
+            }
+            if node.size != Some(bounds.size) {
+                resizes.push((group, bounds.size));
             }
         }
 
-        let mut changes = Vec::with_capacity(1 + resize_changes.len());
+        let affected_nodes: BTreeSet<_> = moves
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(resizes.iter().map(|(id, _)| *id))
+            .collect();
+        let mut changes = Vec::with_capacity(1 + resizes.len());
         if !moves.is_empty() {
             changes.push(GraphChange::MoveNodes(moves));
         }
-        changes.extend(resize_changes);
+        changes.extend(
+            resizes
+                .into_iter()
+                .map(|(node, size)| GraphChange::ResizeNode {
+                    node,
+                    size: Some(size),
+                }),
+        );
+        if !affected_nodes.is_empty() {
+            changes.extend(graph.edges.values().filter_map(|edge| {
+                edge.route.center()?;
+                let affected = [edge.from, edge.to].iter().any(|port| {
+                    graph
+                        .ports
+                        .get(port)
+                        .is_some_and(|p| affected_nodes.contains(&p.node))
+                });
+                affected.then_some(GraphChange::SetEdgeRoute {
+                    edge: edge.id,
+                    route: edge.route.with_center(None),
+                })
+            }));
+        }
 
         self.canvas.update(cx, |canvas, cx| {
             canvas.apply_changes(&changes, cx);
@@ -618,13 +663,13 @@ impl ShowcaseApp {
             self.canvas.update(cx, |c, cx| {
                 c.focus_node(nid, true, cx);
             });
-            self.canvas.read(cx).focus_handle(cx).focus(window, cx);
+            cx.focus_view(&self.canvas, window);
             cx.notify();
         } else if let Some((kind, _)) = matches.spawn_defs.first() {
             let kind = kind.clone();
             self.palette_open = false;
             self.spawn_kind_centered(&kind, cx);
-            self.canvas.read(cx).focus_handle(cx).focus(window, cx);
+            cx.focus_view(&self.canvas, window);
             cx.notify();
         }
     }
@@ -684,9 +729,8 @@ impl ShowcaseApp {
             }
             ContextMenuTarget::Node(node_id) => {
                 let node_is_selected = selected_nodes.contains(&node_id);
-                let (is_group, has_explicit_size) = self
-                    .store
-                    .read(cx)
+                let store = self.store.read(cx);
+                let (is_group, has_explicit_size) = store
                     .graph()
                     .nodes
                     .get(&node_id)
@@ -704,8 +748,14 @@ impl ShowcaseApp {
                         }
                     }),
                 ));
-                if !is_group || selected_count > 1 {
-                    let group_label = if node_is_selected && selected_count > 1 {
+                let candidates = if node_is_selected {
+                    selected_nodes.iter().copied().collect()
+                } else {
+                    vec![node_id]
+                };
+                let group_targets: Vec<_> = groupable_nodes(store, candidates).collect();
+                if !group_targets.is_empty() {
+                    let group_label = if group_targets.len() > 1 {
                         "Group Selected"
                     } else {
                         "Wrap in Group"
@@ -713,10 +763,10 @@ impl ShowcaseApp {
                     items.push((
                         group_label.into(),
                         Box::new(move |this, _, cx| {
-                            if this.canvas.read(cx).is_node_selected(node_id) {
-                                this.group_selected_or_spawn(None, cx);
-                            } else {
-                                this.group_nodes_or_spawn(Some(vec![node_id]), None, cx);
+                            if let Some(bounds) =
+                                this.bounds_for_group(group_targets.iter().copied(), cx)
+                            {
+                                this.add_group_frame(bounds, cx);
                             }
                         }),
                     ));
@@ -926,6 +976,7 @@ impl ShowcaseApp {
 
         let query_weak = weak.clone();
         let mut panel = div()
+            .track_focus(&self.palette_focus)
             .w(px(340.0))
             .p(px(10.0))
             .rounded(px(10.0))
@@ -940,6 +991,36 @@ impl ShowcaseApp {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, _| ScrollWheelIntent::handled().stop_propagation())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if window.default_prevented() || event.prefer_character_input {
+                    return;
+                }
+                let modifiers = event.keystroke.modifiers;
+                match event.keystroke.key.as_str() {
+                    "tab" if modifiers == Modifiers::none() || modifiers == Modifiers::shift() => {
+                        if modifiers.shift {
+                            window.focus_prev_within(&this.palette_focus, cx);
+                        } else {
+                            window.focus_next_within(&this.palette_focus, cx);
+                        }
+                    }
+                    "enter"
+                        if !modifiers.modified()
+                            && this
+                                .palette_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window) =>
+                    {
+                        if !event.is_held {
+                            this.activate_top_palette_match(window, cx);
+                        }
+                    }
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
             .child(
                 TextInput::new("palette-search", "Jump to node or spawn...")
                     .controller(self.palette_input.clone())
@@ -973,7 +1054,7 @@ impl ShowcaseApp {
                             this.canvas.update(cx, |c, cx| {
                                 c.focus_node(nid, true, cx);
                             });
-                            this.canvas.read(cx).focus_handle(cx).focus(window, cx);
+                            cx.focus_view(&this.canvas, window);
                             cx.notify();
                         })),
                 );
@@ -995,7 +1076,7 @@ impl ShowcaseApp {
                         .on_activate(on_btn(weak.clone(), move |this, window, cx| {
                             this.palette_open = false;
                             this.spawn_kind_centered(&kind, cx);
-                            this.canvas.read(cx).focus_handle(cx).focus(window, cx);
+                            cx.focus_view(&this.canvas, window);
                             cx.notify();
                         })),
                 );
@@ -1027,7 +1108,7 @@ impl ShowcaseApp {
                 if let Some(app) = dismiss_left.upgrade() {
                     app.update(cx, |this, cx| {
                         this.palette_open = false;
-                        this.canvas.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.focus_view(&this.canvas, window);
                         cx.notify();
                     });
                 }
@@ -1037,7 +1118,7 @@ impl ShowcaseApp {
                 if let Some(app) = dismiss_right.upgrade() {
                     app.update(cx, |this, cx| {
                         this.palette_open = false;
-                        this.canvas.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.focus_view(&this.canvas, window);
                         cx.notify();
                     });
                 }
@@ -1348,14 +1429,9 @@ impl Render for ShowcaseApp {
                     this.wire_drop = None;
                     this.context_menu = None;
                     this.palette_open = false;
-                    this.canvas.read(cx).focus_handle(cx).focus(window, cx);
+                    cx.focus_view(&this.canvas, window);
                     cx.stop_propagation();
                     cx.notify();
-                    return;
-                }
-                if ev.keystroke.key == "enter" && this.palette_open {
-                    this.activate_top_palette_match(window, cx);
-                    cx.stop_propagation();
                 }
             }))
             .child(toolbar)
@@ -1376,7 +1452,11 @@ pub fn open_showcase_window(
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|cx| ShowcaseApp::new(mode, cx)),
+            move |window, cx| {
+                let app = cx.new(|cx| ShowcaseApp::new(mode, cx));
+                app.update(cx, |app, cx| cx.focus_view(&app.canvas, window));
+                app
+            },
         )
         .map_err(|e| format!("window open failed: {e:?}"))?;
     cx.activate(true);
