@@ -2513,11 +2513,266 @@ fn minimap_round_trip_and_frozen_drag_use_the_same_projection() {
     let cursor = projection.canvas_to_minimap(target);
     assert!(target.distance_to(projection.minimap_to_canvas(cursor)) < 1e-3);
     let pan = projection.viewport_pan_for_center(target, view.viewport, size);
-    assert_eq!(pan, CanvasPoint::new(220.0, 80.0));
+    assert_eq!(pan, CanvasPoint::new(-220.0, -80.0));
     view.viewport.pan = pan;
+    assert_eq!(
+        view.viewport.screen_point_for_canvas(target),
+        Some(ViewPoint::new(400.0, 300.0)),
+    );
     let moved = build_minimap_scene(&store, &view, &presentation, size, projection, false);
     assert_ne!(moved.viewport_rect, scene.viewport_rect);
     assert_eq!(moved.nodes, scene.nodes);
     assert!(moved.edges.is_empty());
     assert!(target.distance_to(projection.minimap_to_canvas(cursor)) < 1e-3);
+}
+
+#[test]
+fn input_session_preserves_chords_and_distinguishes_blueprint_pan_from_menu() {
+    use jellyflow::{
+        CanvasHitTarget, CanvasInputSession, InputPreset, ModifiersState, PointerButton,
+        PointerCaptureEffect,
+    };
+
+    let (store, _, node, _, port, _) = scene_graph();
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let mut session = CanvasInputSession::default();
+    let policy = store.policy();
+    let mods = ModifiersState::default();
+    let size = ViewSize::new(800.0, 600.0);
+    let point = ViewPoint::new(600.0, 400.0);
+    session.set_preset(InputPreset::Blueprint);
+    session.set_context_menu_enabled(true);
+    session.set_interaction_config(InteractionConfig::default());
+    assert!(!session.controller().config.connect_on_click);
+    assert_eq!(
+        session
+            .on_node_drag_down(&store, &mut view, node, point, mods, &policy)
+            .capture,
+        PointerCaptureEffect::Capture(PointerButton::Left)
+    );
+    assert_eq!(
+        session
+            .on_canvas_pointer_down(
+                &store,
+                &mut view,
+                PointerButton::Right,
+                point,
+                mods,
+                &policy
+            )
+            .capture,
+        PointerCaptureEffect::NoChange
+    );
+    session.on_pointer_up(
+        &store,
+        &mut view,
+        Some(PointerButton::Right),
+        point,
+        &policy,
+        None,
+    );
+    assert_eq!(session.captured_button(), Some(PointerButton::Left));
+    session.on_pointer_up(
+        &store,
+        &mut view,
+        Some(PointerButton::Left),
+        point,
+        &policy,
+        None,
+    );
+    assert!(session.controller().is_idle());
+
+    session.on_canvas_pointer_down(
+        &store,
+        &mut view,
+        PointerButton::Right,
+        point,
+        mods,
+        &policy,
+    );
+    assert!(session.has_pending_right_click());
+    session.on_node_select_down(&store, &mut view, node, mods, &policy);
+    session.on_pointer_up(
+        &store,
+        &mut view,
+        Some(PointerButton::Left),
+        point,
+        &policy,
+        None,
+    );
+    assert_eq!(session.captured_button(), Some(PointerButton::Right));
+    let moved = ViewPoint::new(point.x + 3.0, point.y + 4.0);
+    session.on_pointer_move(&store, &mut view, moved, size, &policy, None);
+    assert_eq!(view.viewport.pan, CanvasPoint::new(3.0, 4.0));
+    assert!(!session.has_pending_right_click());
+    let release = session.on_pointer_up(&store, &mut view, None, moved, &policy, None);
+    assert_eq!(release.capture, PointerCaptureEffect::Release);
+    assert!(release.context_menu.is_none());
+
+    let anchor = view.port_anchor(&store, port).unwrap();
+    let port_screen = view.viewport.screen_point_for_canvas(anchor.point).unwrap();
+    session.on_canvas_pointer_down(
+        &store,
+        &mut view,
+        PointerButton::Right,
+        port_screen,
+        mods,
+        &policy,
+    );
+    let click = session.on_pointer_up(
+        &store,
+        &mut view,
+        Some(PointerButton::Right),
+        port_screen,
+        &policy,
+        None,
+    );
+    assert_eq!(click.capture, PointerCaptureEffect::Release);
+    let menu = click.context_menu.unwrap();
+    assert_eq!(menu.target, CanvasHitTarget::Port(port));
+    assert_eq!(menu.canvas_pos, anchor.point);
+    assert_eq!(menu.view_pos, port_screen);
+
+    assert!(!session.on_space_key_down(ModifiersState { alt: true, ..mods }));
+    session.on_space_key_up();
+    assert!(!session.should_intercept_canvas_left_down());
+    assert!(session.on_space_key_down(mods));
+    assert!(session.should_intercept_canvas_left_down());
+    session.on_canvas_pointer_down(
+        &store,
+        &mut view,
+        PointerButton::Right,
+        point,
+        mods,
+        &policy,
+    );
+    let escape = session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy);
+    assert_eq!(escape.capture, PointerCaptureEffect::Release);
+    assert!(session.controller().is_idle() && !session.space_held());
+
+    session.set_preset(InputPreset::Mouse);
+    session.on_port_pointer_down(&store, &mut view, port, port_screen, &policy, None);
+    session.on_pointer_up(
+        &store,
+        &mut view,
+        Some(PointerButton::Left),
+        port_screen,
+        &policy,
+        None,
+    );
+    assert!(session.controller().is_connecting());
+    assert_eq!(session.captured_button(), None);
+    let right = session.on_canvas_pointer_down(
+        &store,
+        &mut view,
+        PointerButton::Right,
+        point,
+        mods,
+        &policy,
+    );
+    assert!(right.context_menu.is_some());
+    assert!(session.controller().is_idle());
+}
+
+#[test]
+fn input_session_capture_remains_consistent_across_adversarial_event_sequences() {
+    use jellyflow::{
+        CanvasInputSession, InputPreset, ModifiersState, PointerButton, PointerCaptureEffect,
+    };
+
+    let (store, _, node, _, port, edge) = scene_graph();
+    let mut rng = 0x8675_309d_u32;
+    let policy = store.policy();
+    let viewport = ViewSize::new(800.0, 600.0);
+    let buttons = [
+        PointerButton::Left,
+        PointerButton::Middle,
+        PointerButton::Right,
+    ];
+    for preset in [
+        InputPreset::Mouse,
+        InputPreset::Trackpad,
+        InputPreset::Dify,
+        InputPreset::Blueprint,
+    ] {
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        let mut session = CanvasInputSession::default();
+        session.set_preset(preset);
+        session.set_context_menu_enabled(true);
+        for step in 0..720 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let pos = ViewPoint::new(((rng >> 9) % 810) as f32, ((rng >> 19) % 620) as f32);
+            let button = buttons[((rng >> 24) % 3) as usize];
+            let mods = ModifiersState {
+                shift: rng & 8 != 0,
+                alt: rng & 16 != 0,
+                secondary: rng & 32 != 0,
+                ..ModifiersState::default()
+            };
+            let before = session.captured_button();
+            let effects = match (rng >> 5) % 19 {
+                0..=2 => {
+                    session.on_canvas_pointer_down(&store, &mut view, button, pos, mods, &policy)
+                }
+                3 => session.on_node_drag_down(&store, &mut view, node, pos, mods, &policy),
+                4 => session.on_node_select_down(&store, &mut view, node, mods, &policy),
+                5 => session.on_port_pointer_down(&store, &mut view, port, pos, &policy, None),
+                6 => session.on_resize_handle_down(
+                    &store,
+                    &mut view,
+                    node,
+                    ResizeHandle::BottomRight,
+                    pos,
+                    &policy,
+                ),
+                7 => session.on_edge_reconnect_down(
+                    &store,
+                    &view,
+                    edge,
+                    EdgeEndpoint::Target,
+                    pos,
+                    &policy,
+                ),
+                8 => session.on_edge_bend_down(&store, &mut view, edge, pos, &policy),
+                9 | 10 => session.on_pointer_move(&store, &mut view, pos, viewport, &policy, None),
+                11 => session.on_pointer_up(&store, &mut view, Some(button), pos, &policy, None),
+                12 => session.on_pointer_up(&store, &mut view, None, pos, &policy, None),
+                13 => session.on_pointer_leave(),
+                14 => session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy),
+                15 => session.on_tick(&store, &mut view, 1.0 / 60.0, viewport, &policy, None),
+                16 => {
+                    assert_eq!(session.on_space_key_down(mods), !mods.any());
+                    session.on_space_key_up();
+                    jellyflow::SessionEffects {
+                        needs_tick: session.needs_tick(),
+                        ..jellyflow::SessionEffects::default()
+                    }
+                }
+                _ => {
+                    let effect = session.on_cancel();
+                    assert_eq!(session.captured_button(), None);
+                    assert!(!session.space_held());
+                    assert!(session.controller().is_idle());
+                    assert!(!effect.needs_tick);
+                    effect
+                }
+            };
+            let after = session.captured_button();
+            assert_eq!(
+                after.is_some(),
+                session.has_pending_right_click() || session.controller().is_pointer_captured(),
+                "{preset:?}, step {step}"
+            );
+            match effects.capture {
+                PointerCaptureEffect::Capture(owner) => {
+                    assert_eq!((before, after), (None, Some(owner)))
+                }
+                PointerCaptureEffect::Release => assert_eq!(after, None),
+                PointerCaptureEffect::NoChange => assert_eq!(before, after),
+            }
+            assert_eq!(effects.needs_tick, session.needs_tick());
+        }
+    }
 }

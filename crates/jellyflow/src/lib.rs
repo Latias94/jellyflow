@@ -9,6 +9,7 @@
 
 pub mod geometry;
 pub mod ids;
+pub mod input;
 pub mod interaction;
 pub mod model;
 pub mod policy;
@@ -21,6 +22,10 @@ pub mod viewport;
 
 pub use geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewRect, ViewSize};
 pub use ids::{EdgeId, GraphId, NodeId, PortId};
+pub use input::{
+    CanvasInputSession, ContextMenuRequest, InputBindings, InputPreset, ModifiersState,
+    PointerButton, PointerCaptureEffect, SessionEffects, WheelMode,
+};
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasController, CanvasKeyAction, CanvasPressAction,
     ConnectionPreview, EdgeBendPreview, InteractionConfig, InteractionOutput,

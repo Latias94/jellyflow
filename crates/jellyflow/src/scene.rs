@@ -630,8 +630,8 @@ impl MiniMapProjection {
         canvas_viewport_size: ViewSize,
     ) -> CanvasPoint {
         CanvasPoint::new(
-            target_canvas_center.x - canvas_viewport_size.width / (2.0 * viewport.zoom),
-            target_canvas_center.y - canvas_viewport_size.height / (2.0 * viewport.zoom),
+            canvas_viewport_size.width / (2.0 * viewport.zoom) - target_canvas_center.x,
+            canvas_viewport_size.height / (2.0 * viewport.zoom) - target_canvas_center.y,
         )
     }
 }
