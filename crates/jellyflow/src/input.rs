@@ -1,10 +1,13 @@
-//! Native-event policy and gesture ownership shared by UI adapters.
+//! Native-event policy, tool arbitration, external drag-in, and gesture ownership shared by UI
+//! adapters.
 
 use crate::{
-    CanvasController, CanvasHitTarget, CanvasKeyAction, CanvasPoint, CanvasPressAction, CanvasView,
-    ConnectionValidator, EdgeEndpoint, EdgeId, GraphChange, GraphPolicy, GraphSource,
-    InteractionConfig, InteractionOutput, NodeId, PortId, ResizeHandle, SelectionMode, ViewDelta,
-    ViewPoint, ViewSize, ViewportAnimator, ViewportTransform, ViewportTransition, WireDrop,
+    CanvasController, CanvasEvent, CanvasHitTarget, CanvasKeyAction, CanvasPoint,
+    CanvasPressAction, CanvasView, ChangeBatch, ChangeOrigin, ConnectionValidator, CursorHint,
+    DropPreview, EdgeAnchor, EdgeEndpoint, EdgeId, EdgeKind, GraphChange, GraphPolicy, GraphSource,
+    InteractionConfig, InteractionOutput, InteractionPresentation, LayoutAnimator, NodeId, PortId,
+    ResizeHandle, SelectionMode, ToolMode, ViewDelta, ViewPoint, ViewSize, ViewportAnimator,
+    ViewportTransform, ViewportTransition, WireDrop,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,7 +47,7 @@ pub enum InputPreset {
     Mouse,
     /// Two-axis wheel/trackpad pans, Cmd/Ctrl+wheel or trackpad pinch zooms.
     Trackpad,
-    /// Dify-style trackpad/wheel pan, middle-button pan, Space+left pan, pinch zooms.
+    /// Mindmap/workflow-style trackpad/wheel pan, middle-button pan, Space+left pan, pinch zooms.
     Dify,
     /// Blueprint/Shader Graph style: wheel zooms, middle or right button pans.
     Blueprint,
@@ -58,12 +61,19 @@ pub enum WheelMode {
 
 /// Pointer and wheel policy shared by canvas adapters.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct InputBindings {
     pub wheel: WheelMode,
     pub middle_button_pan: bool,
     pub right_button_pan: bool,
     pub space_left_pan: bool,
+    /// When `true`, holding `Ctrl` + right-dragging starts an edge-cutting knife stroke.
+    pub right_ctrl_cut: bool,
     pub connect_on_click: bool,
+    /// When `true`, mindmap branch keyboard shortcuts (`F` fold, `Enter` focus hoist, `Shift+Enter`
+    /// exit focus) are active. Disabled by default on [`InputPreset::Blueprint`] so DAG / Shader
+    /// Graph hosts do not accidentally hoist subtrees on `Enter`.
+    pub branch_shortcuts: bool,
     pub wheel_zoom_sensitivity: f32,
     pub fit_view_padding_px: f32,
 }
@@ -75,6 +85,24 @@ impl InputBindings {
     }
 
     #[must_use]
+    pub const fn with_branch_shortcuts(mut self, enabled: bool) -> Self {
+        self.branch_shortcuts = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_right_ctrl_cut(mut self, enabled: bool) -> Self {
+        self.right_ctrl_cut = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_connect_on_click(mut self, enabled: bool) -> Self {
+        self.connect_on_click = enabled;
+        self
+    }
+
+    #[must_use]
     pub const fn for_preset(preset: InputPreset) -> Self {
         match preset {
             InputPreset::Mouse => Self {
@@ -82,7 +110,9 @@ impl InputBindings {
                 middle_button_pan: true,
                 right_button_pan: false,
                 space_left_pan: true,
+                right_ctrl_cut: true,
                 connect_on_click: true,
+                branch_shortcuts: true,
                 wheel_zoom_sensitivity: 0.005,
                 fit_view_padding_px: 48.0,
             },
@@ -91,7 +121,9 @@ impl InputBindings {
                 middle_button_pan: false,
                 right_button_pan: false,
                 space_left_pan: true,
+                right_ctrl_cut: true,
                 connect_on_click: true,
+                branch_shortcuts: true,
                 wheel_zoom_sensitivity: 0.005,
                 fit_view_padding_px: 48.0,
             },
@@ -100,7 +132,9 @@ impl InputBindings {
                 middle_button_pan: true,
                 right_button_pan: false,
                 space_left_pan: true,
+                right_ctrl_cut: true,
                 connect_on_click: true,
+                branch_shortcuts: true,
                 wheel_zoom_sensitivity: 0.005,
                 fit_view_padding_px: 48.0,
             },
@@ -109,7 +143,9 @@ impl InputBindings {
                 middle_button_pan: true,
                 right_button_pan: true,
                 space_left_pan: true,
+                right_ctrl_cut: true,
                 connect_on_click: false,
+                branch_shortcuts: false,
                 wheel_zoom_sensitivity: 0.005,
                 fit_view_padding_px: 48.0,
             },
@@ -150,14 +186,24 @@ pub struct ContextMenuRequest {
 }
 
 /// Synchronous output to apply after dispatching one native input event.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SessionEffects {
     pub capture: PointerCaptureEffect,
-    pub changes: Vec<GraphChange>,
+    pub batch: ChangeBatch,
+    pub events: Vec<CanvasEvent>,
     pub dropped_wire: Option<WireDrop>,
     pub context_menu: Option<ContextMenuRequest>,
+    pub cursor: CursorHint,
     pub needs_tick: bool,
     pub needs_redraw: bool,
+}
+
+impl SessionEffects {
+    #[must_use]
+    pub fn changes(&self) -> &[GraphChange] {
+        &self.batch.changes
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -166,8 +212,8 @@ enum HeldPointer {
     BlueprintRightPress(ViewPoint),
 }
 
-/// Owns canvas gesture arbitration and maps it to synchronous controller calls.
-/// Adapters apply capture effects to their platform and report any capture failure via `on_cancel`.
+/// Owns canvas gesture arbitration, tool mode, external drag-in sessions, camera motion, and
+/// layout animation ticks.
 #[derive(Debug, Clone)]
 pub struct CanvasInputSession {
     controller: CanvasController,
@@ -178,6 +224,7 @@ pub struct CanvasInputSession {
     auto_pan_active: bool,
     context_menu_enabled: bool,
     animator: ViewportAnimator,
+    layout_animator: LayoutAnimator,
 }
 
 impl Default for CanvasInputSession {
@@ -201,6 +248,7 @@ impl CanvasInputSession {
             auto_pan_active: false,
             context_menu_enabled: false,
             animator: ViewportAnimator::default(),
+            layout_animator: LayoutAnimator::default(),
         }
     }
 
@@ -209,8 +257,6 @@ impl CanvasInputSession {
         &self.controller
     }
 
-    /// Provides access to controller configuration and low-level APIs. Dispatch managed gestures
-    /// through the session so capture ownership stays synchronized with the native adapter.
     pub fn controller_mut(&mut self) -> &mut CanvasController {
         &mut self.controller
     }
@@ -218,6 +264,15 @@ impl CanvasInputSession {
     #[must_use]
     pub fn bindings(&self) -> InputBindings {
         self.bindings
+    }
+
+    #[must_use]
+    pub fn tool_mode(&self) -> ToolMode {
+        self.controller.tool_mode
+    }
+
+    pub fn set_tool_mode(&mut self, mode: ToolMode) {
+        self.controller.tool_mode = mode;
     }
 
     pub fn set_preset(&mut self, preset: InputPreset) {
@@ -231,7 +286,6 @@ impl CanvasInputSession {
         bindings.sync_interaction_config(&mut self.controller.config);
     }
 
-    /// Applies a controller configuration, retaining any explicitly chosen binding profile.
     pub fn set_interaction_config(&mut self, mut config: InteractionConfig) {
         if self.has_custom_bindings {
             self.bindings.sync_interaction_config(&mut config);
@@ -265,12 +319,45 @@ impl CanvasInputSession {
 
     #[must_use]
     pub fn needs_tick(&self) -> bool {
-        self.auto_pan_active || self.animator.is_active()
+        self.auto_pan_active || self.animator.is_active() || self.layout_animator.is_active()
     }
 
     #[must_use]
     pub fn viewport_animator(&self) -> &ViewportAnimator {
         &self.animator
+    }
+
+    #[must_use]
+    pub fn layout_animator(&self) -> &LayoutAnimator {
+        &self.layout_animator
+    }
+
+    pub fn layout_animator_mut(&mut self) -> &mut LayoutAnimator {
+        &mut self.layout_animator
+    }
+
+    /// Projects active interaction state merged with any in-flight `LayoutAnimator` node overrides.
+    #[must_use]
+    pub fn presentation<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view: &CanvasView,
+    ) -> InteractionPresentation {
+        let mut pres = self.controller.presentation(source, view);
+        if self.layout_animator.is_active() {
+            pres.node_visual_overrides = self.layout_animator.visual_overrides();
+        }
+        pres
+    }
+
+    /// Returns the live drop preview when dragging nodes or an external payload.
+    #[must_use]
+    pub fn drop_preview<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view: &CanvasView,
+    ) -> Option<DropPreview> {
+        self.controller.presentation(source, view).drop_preview
     }
 
     /// Sets a valid transform immediately and cancels any active camera motion.
@@ -285,7 +372,16 @@ impl CanvasInputSession {
         self.animator.cancel();
         let needs_redraw = view.viewport != target;
         view.viewport = target;
+        let events = if needs_redraw {
+            vec![CanvasEvent::ViewportChanged {
+                viewport: target,
+                origin: ChangeOrigin::Programmatic,
+            }]
+        } else {
+            Vec::new()
+        };
         SessionEffects {
+            events,
             needs_redraw,
             ..self.unchanged()
         }
@@ -306,7 +402,16 @@ impl CanvasInputSession {
             return self.unchanged();
         };
         view.viewport = initial;
+        let events = if view.viewport != before {
+            vec![CanvasEvent::ViewportChanged {
+                viewport: view.viewport,
+                origin: ChangeOrigin::Programmatic,
+            }]
+        } else {
+            Vec::new()
+        };
         SessionEffects {
+            events,
             needs_redraw: view.viewport != before || self.animator.is_active(),
             ..self.unchanged()
         }
@@ -327,8 +432,107 @@ impl CanvasInputSession {
 
     #[must_use]
     pub fn should_intercept_canvas_left_down(&self) -> bool {
-        self.space_held && self.bindings.space_left_pan
+        (self.space_held && self.bindings.space_left_pan)
+            || self.controller.tool_mode == ToolMode::Hand
     }
+
+    /// Emits a structured double-click event for the hit target under `pos`.
+    pub fn on_double_click<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+    ) -> SessionEffects {
+        if self.controller.tool_mode == ToolMode::Passthrough || !pos.is_finite() {
+            return self.unchanged();
+        }
+        let config = self.controller.config;
+        let target = view.pick_layer(
+            source,
+            pos,
+            config.connection_acquire_radius_px * 0.7,
+            config.edge_pick_radius_px,
+        );
+        let event = match target {
+            CanvasHitTarget::ForegroundNode(node) | CanvasHitTarget::BackdropNode(node) => {
+                Some(CanvasEvent::NodeDoubleClicked {
+                    node,
+                    view_pos: pos,
+                })
+            }
+            CanvasHitTarget::Edge(edge) => Some(CanvasEvent::EdgeDoubleClicked {
+                edge,
+                view_pos: pos,
+            }),
+            CanvasHitTarget::Background => pos.to_canvas_point(view.viewport).map(|canvas_pos| {
+                CanvasEvent::CanvasDoubleClicked {
+                    canvas_pos,
+                    view_pos: pos,
+                }
+            }),
+            CanvasHitTarget::Port(_) => None,
+        };
+        let mut events = Vec::new();
+        if let Some(ev) = event {
+            events.push(ev);
+        }
+        SessionEffects {
+            events,
+            ..self.unchanged()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // External Drag-In API (e.g. Drag Excerpt from Reader Pane into Mindmap)
+    // -----------------------------------------------------------------------
+
+    pub fn on_external_drag_enter<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+        payload_id: Option<String>,
+    ) -> SessionEffects {
+        let output = self
+            .controller
+            .on_external_drag_enter(source, view, pos, payload_id);
+        self.finish(output)
+    }
+
+    pub fn on_external_drag_move<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+        viewport_size: ViewSize,
+    ) -> SessionEffects {
+        let output = self
+            .controller
+            .on_external_drag_move(source, view, pos, viewport_size);
+        self.auto_pan_active = output.needs_tick;
+        self.finish(output)
+    }
+
+    pub fn on_external_drag_drop<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+    ) -> SessionEffects {
+        self.auto_pan_active = false;
+        let output = self.controller.on_external_drag_drop(source, view, pos);
+        self.finish(output)
+    }
+
+    pub fn on_external_drag_cancel(&mut self) -> SessionEffects {
+        self.auto_pan_active = false;
+        let output = self.controller.on_external_drag_cancel();
+        self.finish(output)
+    }
+
+    // -----------------------------------------------------------------------
+    // Native Pointer & Keyboard Events
+    // -----------------------------------------------------------------------
 
     pub fn on_canvas_pointer_down<S: GraphSource + ?Sized>(
         &mut self,
@@ -339,13 +543,31 @@ impl CanvasInputSession {
         modifiers: ModifiersState,
         policy: &GraphPolicy,
     ) -> SessionEffects {
-        if self.pointer.is_some() || pos.to_canvas_point(view.viewport).is_none() {
+        if self.controller.tool_mode == ToolMode::Passthrough
+            || self.pointer.is_some()
+            || pos.to_canvas_point(view.viewport).is_none()
+        {
             return self.unchanged();
         }
 
         let mut canceled = false;
         if button == PointerButton::Right {
             canceled = self.controller.cancel().needs_redraw;
+            if modifiers.control && self.bindings.right_ctrl_cut {
+                let mode = self.bindings.selection_mode(modifiers);
+                let mut effects = self.begin(button, |controller| {
+                    controller.on_canvas_pointer_down(
+                        source,
+                        view,
+                        pos,
+                        CanvasPressAction::CutEdges,
+                        mode,
+                        policy,
+                    )
+                });
+                effects.needs_redraw |= canceled;
+                return effects;
+            }
             if self.bindings.right_button_pan && self.context_menu_enabled {
                 self.pointer = Some(HeldPointer::BlueprintRightPress(pos));
                 return SessionEffects {
@@ -365,12 +587,18 @@ impl CanvasInputSession {
 
         let action = match button {
             PointerButton::Middle if !self.bindings.middle_button_pan => return self.unchanged(),
-            PointerButton::Left if !self.should_intercept_canvas_left_down() => {
-                CanvasPressAction::SelectOrMarquee
+            PointerButton::Left if self.should_intercept_canvas_left_down() => {
+                CanvasPressAction::Pan
             }
+            PointerButton::Left if self.controller.tool_mode == ToolMode::Lasso => {
+                CanvasPressAction::Lasso
+            }
+            PointerButton::Left if self.controller.tool_mode == ToolMode::Cut => {
+                CanvasPressAction::CutEdges
+            }
+            PointerButton::Left => CanvasPressAction::SelectOrMarquee,
             _ => CanvasPressAction::Pan,
         };
-        // A pan may start while an unheld click-to-connect wire is armed.
         if action == CanvasPressAction::Pan && self.controller.is_connecting() {
             canceled |= self.controller.cancel().needs_redraw;
         }
@@ -390,6 +618,9 @@ impl CanvasInputSession {
         modifiers: ModifiersState,
         policy: &GraphPolicy,
     ) -> SessionEffects {
+        if self.controller.tool_mode == ToolMode::Passthrough {
+            return self.unchanged();
+        }
         let mode = self.bindings.selection_mode(modifiers);
         self.begin(PointerButton::Left, |controller| {
             controller.select_node_only(source, view, node, mode, policy)
@@ -405,8 +636,38 @@ impl CanvasInputSession {
         modifiers: ModifiersState,
         policy: &GraphPolicy,
     ) -> SessionEffects {
+        if self.controller.tool_mode == ToolMode::Passthrough {
+            return self.unchanged();
+        }
+        if self.should_intercept_canvas_left_down()
+            || matches!(self.controller.tool_mode, ToolMode::Lasso | ToolMode::Cut)
+        {
+            return self.on_canvas_pointer_down(
+                source,
+                view,
+                PointerButton::Left,
+                pos,
+                modifiers,
+                policy,
+            );
+        }
+        if self.controller.tool_mode == ToolMode::Connect {
+            let kind = self.controller.config.default_node_edge_kind;
+            return self.on_node_connect_down(
+                source,
+                view,
+                node,
+                EdgeAnchor::default(),
+                kind,
+                pos,
+                policy,
+                None,
+            );
+        }
         let mode = self.bindings.selection_mode(modifiers);
-        let carry_members = self.controller.config.group_carry_members && !modifiers.alt;
+        let carry_members = (self.controller.config.carry_container_members
+            || self.controller.config.carry_branch_subtree)
+            && !modifiers.alt;
         self.begin(PointerButton::Left, |controller| {
             controller.on_node_pointer_down_with_carry(
                 source,
@@ -420,6 +681,25 @@ impl CanvasInputSession {
         })
     }
 
+    /// Starts a node-anchored connection wire (without ports) from `node`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_node_connect_down<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        node: NodeId,
+        anchor: EdgeAnchor,
+        kind: EdgeKind,
+        pos: ViewPoint,
+        policy: &GraphPolicy,
+        validator: Option<ConnectionValidator<'_>>,
+    ) -> SessionEffects {
+        self.begin(PointerButton::Left, |controller| {
+            controller
+                .on_node_connect_down(source, view, node, anchor, kind, pos, policy, validator)
+        })
+    }
+
     pub fn on_port_pointer_down<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -429,6 +709,9 @@ impl CanvasInputSession {
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
     ) -> SessionEffects {
+        if self.controller.tool_mode == ToolMode::Passthrough {
+            return self.unchanged();
+        }
         self.begin(PointerButton::Left, |controller| {
             controller.on_port_pointer_down(source, view, port, pos, policy, validator)
         })
@@ -443,6 +726,9 @@ impl CanvasInputSession {
         pos: ViewPoint,
         policy: &GraphPolicy,
     ) -> SessionEffects {
+        if self.controller.tool_mode == ToolMode::Passthrough {
+            return self.unchanged();
+        }
         self.begin(PointerButton::Left, |controller| {
             controller.on_resize_handle_pointer_down(source, view, node, handle, pos, policy)
         })
@@ -457,6 +743,9 @@ impl CanvasInputSession {
         pos: ViewPoint,
         policy: &GraphPolicy,
     ) -> SessionEffects {
+        if self.controller.tool_mode == ToolMode::Passthrough {
+            return self.unchanged();
+        }
         self.begin(PointerButton::Left, |controller| {
             controller.begin_edge_reconnect(source, view, edge, endpoint, pos, policy)
         })
@@ -470,6 +759,9 @@ impl CanvasInputSession {
         pos: ViewPoint,
         policy: &GraphPolicy,
     ) -> SessionEffects {
+        if self.controller.tool_mode == ToolMode::Passthrough {
+            return self.unchanged();
+        }
         self.begin(PointerButton::Left, |controller| {
             controller.on_edge_bend_pointer_down(source, view, edge, pos, policy)
         })
@@ -484,7 +776,33 @@ impl CanvasInputSession {
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
     ) -> SessionEffects {
-        if pos.to_canvas_point(view.viewport).is_none() {
+        self.on_pointer_move_with_modifiers(
+            source,
+            view,
+            pos,
+            viewport_size,
+            ModifiersState::default(),
+            policy,
+            validator,
+        )
+    }
+
+    /// Pointer move handler with live modifier keys (`Shift` axis-lock drag & aspect-ratio resize,
+    /// `Alt` temporary snap bypass).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_pointer_move_with_modifiers<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &mut CanvasView,
+        pos: ViewPoint,
+        viewport_size: ViewSize,
+        modifiers: ModifiersState,
+        policy: &GraphPolicy,
+        validator: Option<ConnectionValidator<'_>>,
+    ) -> SessionEffects {
+        if self.controller.tool_mode == ToolMode::Passthrough
+            || pos.to_canvas_point(view.viewport).is_none()
+        {
             return self.unchanged();
         }
         let mut promoted = false;
@@ -508,9 +826,15 @@ impl CanvasInputSession {
             }
         }
         let before = view.viewport;
-        let mut output =
-            self.controller
-                .on_pointer_move(source, view, pos, viewport_size, policy, validator);
+        let mut output = self.controller.on_pointer_move_with_modifiers(
+            source,
+            view,
+            pos,
+            viewport_size,
+            modifiers,
+            policy,
+            validator,
+        );
         if view.viewport != before {
             self.animator.cancel();
         }
@@ -552,8 +876,7 @@ impl CanvasInputSession {
         self.finish(output)
     }
 
-    /// Clears native gesture state on focus or capture loss. Camera motion and hover continue
-    /// independently of keyboard focus.
+    /// Clears native gesture state on focus or capture loss.
     pub fn on_cancel(&mut self) -> SessionEffects {
         let had_pointer = self.pointer.take().is_some();
         self.space_held = false;
@@ -565,6 +888,7 @@ impl CanvasInputSession {
             } else {
                 PointerCaptureEffect::NoChange
             },
+            cursor: self.controller.cursor_hint(),
             needs_redraw: canceled.needs_redraw,
             ..self.unchanged()
         }
@@ -657,6 +981,8 @@ impl CanvasInputSession {
         self.finish(output)
     }
 
+    /// Advances viewport animation, layout motion interpolation, and edge auto-panning strictly
+    /// from caller-supplied `dt_secs`. Stops ticking automatically once all motion settles.
     pub fn on_tick<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -669,14 +995,22 @@ impl CanvasInputSession {
         if !self.needs_tick() || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return self.unchanged();
         }
+        let mut extra_events = Vec::new();
         let mut moved = false;
         if let Some(next) =
             self.animator
                 .advance(dt_secs, viewport_size, self.controller.constraints)
+            && next != view.viewport
         {
-            moved = next != view.viewport;
+            moved = true;
             view.viewport = next;
+            extra_events.push(CanvasEvent::ViewportChanged {
+                viewport: next,
+                origin: ChangeOrigin::Programmatic,
+            });
         }
+        let layout_moved = self.layout_animator.advance(dt_secs);
+
         let mut output = if self.auto_pan_active {
             self.controller
                 .on_tick(source, view, dt_secs, viewport_size, policy, validator)
@@ -684,7 +1018,8 @@ impl CanvasInputSession {
             InteractionOutput::default()
         };
         self.auto_pan_active = output.needs_tick;
-        output.needs_redraw |= moved;
+        output.events.extend(extra_events);
+        output.needs_redraw |= moved || layout_moved;
         self.finish(output)
     }
 
@@ -720,8 +1055,10 @@ impl CanvasInputSession {
         }
         SessionEffects {
             capture,
-            changes: output.changes,
+            batch: output.batch,
+            events: output.events,
             dropped_wire: output.dropped_wire,
+            cursor: self.controller.cursor_hint(),
             needs_tick: self.needs_tick(),
             needs_redraw: output.needs_redraw,
             ..SessionEffects::default()
@@ -730,6 +1067,7 @@ impl CanvasInputSession {
 
     fn unchanged(&self) -> SessionEffects {
         SessionEffects {
+            cursor: self.controller.cursor_hint(),
             needs_tick: self.needs_tick(),
             ..SessionEffects::default()
         }

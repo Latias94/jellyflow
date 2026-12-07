@@ -23,10 +23,28 @@ macro_rules! define_uuid_id {
                 Self(Uuid::from_u128(value))
             }
 
+            /// Creates a deterministic identifier from a `u64` (useful for database row IDs or tests).
+            #[must_use]
+            pub const fn from_u64(value: u64) -> Self {
+                Self(Uuid::from_u128(value as u128))
+            }
+
+            /// Creates an identifier from raw 16 bytes.
+            #[must_use]
+            pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+                Self(Uuid::from_bytes(bytes))
+            }
+
             /// Returns the underlying `u128` value.
             #[must_use]
             pub const fn as_u128(self) -> u128 {
                 self.0.as_u128()
+            }
+
+            /// Returns the underlying 16-byte representation.
+            #[must_use]
+            pub const fn as_bytes(&self) -> &[u8; 16] {
+                self.0.as_bytes()
             }
         }
 
@@ -67,11 +85,11 @@ define_uuid_id!(
 );
 
 define_uuid_id!(
-    /// Stable identifier for a port handle.
+    /// Stable identifier for an optional port handle.
     PortId
 );
 
 define_uuid_id!(
-    /// Stable identifier for an edge connecting two ports.
+    /// Stable identifier for an edge connecting two nodes.
     EdgeId
 );

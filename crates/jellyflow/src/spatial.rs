@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::hash::Hash;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::geometry::CanvasRect;
 
@@ -10,7 +12,7 @@ const MAX_INSERT_CELLS: i64 = 16;
 const MAX_QUERY_CELLS_PER_LEVEL: i64 = 1024;
 const MAX_SAFE_CELL_COORD: f64 = 4_503_599_627_370_496.0; // 2^52 (exact integer range in f64)
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SpatialCell {
     level: u8,
     x: i64,
@@ -18,36 +20,45 @@ struct SpatialCell {
 }
 
 /// Multi-level hierarchical spatial hash grid for fast synchronous 2D bounding-box queries.
+///
+/// Backed by fast non-cryptographic hashing (`FxHashMap`) and supports zero-allocation scratch
+/// buffer queries via [`Self::query_rect_into`].
 #[derive(Debug, Clone)]
 pub struct HierarchicalSpatialIndex<K> {
-    cells: BTreeMap<SpatialCell, BTreeSet<K>>,
-    entries: BTreeMap<K, Vec<SpatialCell>>,
-    levels: BTreeMap<u8, BTreeSet<K>>,
+    cells: FxHashMap<SpatialCell, Vec<K>>,
+    entries: FxHashMap<K, Vec<SpatialCell>>,
+    levels: FxHashMap<u8, Vec<K>>,
 }
 
 impl<K> Default for HierarchicalSpatialIndex<K> {
     fn default() -> Self {
         Self {
-            cells: BTreeMap::new(),
-            entries: BTreeMap::new(),
-            levels: BTreeMap::new(),
+            cells: FxHashMap::default(),
+            entries: FxHashMap::default(),
+            levels: FxHashMap::default(),
         }
     }
 }
 
-impl<K: Copy + Ord> HierarchicalSpatialIndex<K> {
+impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
     /// Inserts or updates `key` covering `bounds`.
     pub fn upsert(&mut self, key: K, bounds: CanvasRect) {
-        self.remove(key);
-        let Some(cells) = bounded_cells_for_rect(bounds, MAX_INSERT_CELLS) else {
+        let Some(next_cells) = bounded_cells_for_rect(bounds, MAX_INSERT_CELLS) else {
+            self.remove(key);
             return;
         };
-        let level = cells.first().map_or(0, |cell| cell.level);
-        self.levels.entry(level).or_default().insert(key);
-        for &cell in &cells {
-            self.cells.entry(cell).or_default().insert(key);
+        if let Some(existing) = self.entries.get(&key)
+            && *existing == next_cells
+        {
+            return;
         }
-        self.entries.insert(key, cells);
+        self.remove(key);
+        let level = next_cells.first().map_or(0, |cell| cell.level);
+        self.levels.entry(level).or_default().push(key);
+        for &cell in &next_cells {
+            self.cells.entry(cell).or_default().push(key);
+        }
+        self.entries.insert(key, next_cells);
     }
 
     /// Removes `key` from the index.
@@ -56,18 +67,18 @@ impl<K: Copy + Ord> HierarchicalSpatialIndex<K> {
             return false;
         };
         if let Some(level) = cells.first().map(|cell| cell.level) {
-            let remove_level = self.levels.get_mut(&level).is_some_and(|set| {
-                set.remove(&key);
-                set.is_empty()
+            let remove_level = self.levels.get_mut(&level).is_some_and(|vec| {
+                swap_remove_value(vec, key);
+                vec.is_empty()
             });
             if remove_level {
                 self.levels.remove(&level);
             }
         }
         for cell in cells {
-            let remove_cell = self.cells.get_mut(&cell).is_some_and(|set| {
-                set.remove(&key);
-                set.is_empty()
+            let remove_cell = self.cells.get_mut(&cell).is_some_and(|vec| {
+                swap_remove_value(vec, key);
+                vec.is_empty()
             });
             if remove_cell {
                 self.cells.remove(&cell);
@@ -92,12 +103,18 @@ impl<K: Copy + Ord> HierarchicalSpatialIndex<K> {
         self.entries.is_empty()
     }
 
-    /// Synchronously returns all candidate keys whose indexed cells intersect `bounds`.
     #[must_use]
-    pub fn query_rect(&self, bounds: CanvasRect) -> BTreeSet<K> {
-        let mut out = BTreeSet::new();
-        if !bounds.is_finite() {
-            return out;
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Populates `out` with deduplicated candidate keys whose indexed cells intersect `bounds`,
+    /// reusing caller-owned `out` and `seen` buffers to avoid steady-state heap allocations.
+    pub fn query_rect_into(&self, bounds: CanvasRect, out: &mut Vec<K>, seen: &mut FxHashSet<K>) {
+        out.clear();
+        seen.clear();
+        if !bounds.is_finite() || self.entries.is_empty() {
+            return;
         }
         for (&level, level_keys) in &self.levels {
             match cell_bounds(bounds, level, MAX_QUERY_CELLS_PER_LEVEL) {
@@ -105,15 +122,39 @@ impl<K: Copy + Ord> HierarchicalSpatialIndex<K> {
                     for y in min_y..=max_y {
                         for x in min_x..=max_x {
                             if let Some(bucket) = self.cells.get(&SpatialCell { level, x, y }) {
-                                out.extend(bucket.iter().copied());
+                                for &key in bucket {
+                                    if seen.insert(key) {
+                                        out.push(key);
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                None => out.extend(level_keys.iter().copied()),
+                None => {
+                    for &key in level_keys {
+                        if seen.insert(key) {
+                            out.push(key);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /// Synchronously returns deduplicated candidate keys whose indexed cells intersect `bounds`.
+    #[must_use]
+    pub fn query_rect(&self, bounds: CanvasRect) -> Vec<K> {
+        let mut out = Vec::new();
+        let mut seen = FxHashSet::default();
+        self.query_rect_into(bounds, &mut out, &mut seen);
         out
+    }
+}
+
+fn swap_remove_value<K: Copy + Eq>(vec: &mut Vec<K>, value: K) {
+    if let Some(pos) = vec.iter().position(|&item| item == value) {
+        vec.swap_remove(pos);
     }
 }
 

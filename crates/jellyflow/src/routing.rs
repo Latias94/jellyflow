@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
-use crate::model::{EdgeRoute, HandlePosition};
+use crate::model::{EdgeAnchor, EdgeRoute, FloatingStrategy, HandlePosition};
 
 pub const DEFAULT_EDGE_INTERACTION_WIDTH: f32 = 18.0;
 pub const DEFAULT_EDGE_FLATTEN_ERROR: f32 = 0.75;
 pub const DEFAULT_EDGE_FLATTEN_MAX_DEPTH: u8 = 12;
 pub const DEFAULT_EDGE_FLATTEN_MAX_SEGMENTS: usize = 256;
+pub const DEFAULT_PARALLEL_EDGE_SPACING: f32 = 22.0;
 
 /// Handle bounds relative to the owning node's top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -56,25 +57,100 @@ pub fn handle_anchor_position(
         Some(_) => return None,
         None => (node_rect, fallback_position),
     };
-    let point = match position {
-        HandlePosition::Top => {
-            CanvasPoint::new(rect.origin.x + rect.size.width * 0.5, rect.origin.y)
-        }
-        HandlePosition::Right => CanvasPoint::new(
-            rect.origin.x + rect.size.width,
-            rect.origin.y + rect.size.height * 0.5,
-        ),
-        HandlePosition::Bottom => CanvasPoint::new(
-            rect.origin.x + rect.size.width * 0.5,
-            rect.origin.y + rect.size.height,
-        ),
-        HandlePosition::Left => {
-            CanvasPoint::new(rect.origin.x, rect.origin.y + rect.size.height * 0.5)
-        }
-    };
+    let point = rect.side_anchor(position, 0.5)?;
     point
         .is_finite()
         .then_some(EdgeEndpointPosition { point, position })
+}
+
+/// Resolves one [`EdgeAnchor`] on `node_rect` relative to an opposing `other_rect` and optional
+/// measured port anchor.
+#[must_use]
+pub fn resolve_anchor_position(
+    node_rect: CanvasRect,
+    anchor: EdgeAnchor,
+    other_rect: CanvasRect,
+    port_anchor: Option<EdgeEndpointPosition>,
+    fallback_side: HandlePosition,
+) -> Option<EdgeEndpointPosition> {
+    if !node_rect.is_positive_finite() {
+        return None;
+    }
+    match anchor {
+        EdgeAnchor::Port(_) => {
+            port_anchor.or_else(|| handle_anchor_position(node_rect, None, fallback_side))
+        }
+        EdgeAnchor::NodeSide { side, ratio } => {
+            let point = node_rect.side_anchor(side, ratio)?;
+            Some(EdgeEndpointPosition {
+                point,
+                position: side,
+            })
+        }
+        EdgeAnchor::Floating(strategy) => {
+            resolve_floating_anchor(node_rect, other_rect, strategy, fallback_side)
+        }
+    }
+}
+
+/// Resolves a dynamic perimeter attachment point on `node_rect` facing `other_rect`.
+#[must_use]
+pub fn resolve_floating_anchor(
+    node_rect: CanvasRect,
+    other_rect: CanvasRect,
+    strategy: FloatingStrategy,
+    fallback_side: HandlePosition,
+) -> Option<EdgeEndpointPosition> {
+    if !node_rect.is_positive_finite() {
+        return None;
+    }
+    let Some(my_center) = node_rect.center() else {
+        return handle_anchor_position(node_rect, None, fallback_side);
+    };
+    let Some(other_center) = other_rect.center() else {
+        return handle_anchor_position(node_rect, None, fallback_side);
+    };
+    match strategy {
+        FloatingStrategy::RectIntersection => {
+            if let Some((point, position)) = node_rect.ray_intersection(other_center) {
+                Some(EdgeEndpointPosition { point, position })
+            } else {
+                handle_anchor_position(node_rect, None, fallback_side)
+            }
+        }
+        FloatingStrategy::NearestSide => {
+            let side = node_rect.facing_side(other_center).unwrap_or(fallback_side);
+            let point = node_rect.side_anchor(side, 0.5)?;
+            Some(EdgeEndpointPosition {
+                point,
+                position: side,
+            })
+        }
+        FloatingStrategy::HorizontalAuto => {
+            let side = if other_center.x >= my_center.x {
+                HandlePosition::Right
+            } else {
+                HandlePosition::Left
+            };
+            let point = node_rect.side_anchor(side, 0.5)?;
+            Some(EdgeEndpointPosition {
+                point,
+                position: side,
+            })
+        }
+        FloatingStrategy::VerticalAuto => {
+            let side = if other_center.y >= my_center.y {
+                HandlePosition::Bottom
+            } else {
+                HandlePosition::Top
+            };
+            let point = node_rect.side_anchor(side, 0.5)?;
+            Some(EdgeEndpointPosition {
+                point,
+                position: side,
+            })
+        }
+    }
 }
 
 /// Renderer-neutral path command in canvas space.
@@ -165,7 +241,6 @@ impl EdgePath {
             .map(command_endpoint)
             .ok_or(EdgePathSampleError::EmptyPath)?;
 
-        // Short-circuit exact endpoints without flattening or allocating segments.
         if progress <= 0.0 {
             return Ok(EdgePathSample {
                 point: first_point,
@@ -180,87 +255,323 @@ impl EdgePath {
         }
 
         let flattened = flatten_edge_path(self, options)?;
-
-        let total_length: f64 = flattened
-            .segments
-            .iter()
-            .map(|seg| segment_length(*seg))
-            .sum();
-        if total_length <= f64::EPSILON {
-            return Ok(EdgePathSample {
-                point: first_point,
-                tangent: endpoint_tangent(self, progress).unwrap_or(DEFAULT_TANGENT),
-            });
-        }
-
-        let target_length = f64::from(progress) * total_length;
-        let mut traversed = 0.0;
-        let mut last_non_degenerate = None;
-        for &segment in &flattened.segments {
-            let length = segment_length(segment);
-            if length <= f64::EPSILON {
-                continue;
-            }
-            last_non_degenerate = Some(segment);
-            let segment_end = traversed + length;
-            if target_length < segment_end || progress <= 0.0 {
-                let amount = ((target_length - traversed) / length).clamp(0.0, 1.0);
-                let point = interpolate_f64(segment.from, segment.to, amount);
-                let tangent = if progress <= 0.0 {
-                    source_tangent(self)
-                } else {
-                    unit_tangent(segment.from, segment.to)
-                }
-                .unwrap_or(DEFAULT_TANGENT);
-                return Ok(EdgePathSample { point, tangent });
-            }
-            traversed = segment_end;
-        }
-
-        let last = last_non_degenerate.ok_or(EdgePathSampleError::EmptyPath)?;
-        Ok(EdgePathSample {
-            point: last.to,
-            tangent: target_tangent(self)
-                .or_else(|| unit_tangent(last.from, last.to))
-                .unwrap_or(DEFAULT_TANGENT),
-        })
+        sample_flattened(self, &flattened, first_point, progress)
     }
+}
+
+fn sample_flattened(
+    path: &EdgePath,
+    flattened: &FlattenedEdgePath,
+    first_point: CanvasPoint,
+    progress: f32,
+) -> Result<EdgePathSample, EdgePathSampleError> {
+    let total_length: f64 = flattened
+        .segments
+        .iter()
+        .map(|seg| segment_length(*seg))
+        .sum();
+    if total_length <= f64::EPSILON {
+        return Ok(EdgePathSample {
+            point: first_point,
+            tangent: endpoint_tangent(path, progress).unwrap_or(DEFAULT_TANGENT),
+        });
+    }
+
+    let target_length = f64::from(progress) * total_length;
+    let mut traversed = 0.0;
+    let mut last_non_degenerate = None;
+    for &segment in &flattened.segments {
+        let length = segment_length(segment);
+        if length <= f64::EPSILON {
+            continue;
+        }
+        last_non_degenerate = Some(segment);
+        let segment_end = traversed + length;
+        if target_length < segment_end || progress <= 0.0 {
+            let amount = ((target_length - traversed) / length).clamp(0.0, 1.0);
+            let point = interpolate_f64(segment.from, segment.to, amount);
+            let tangent = if progress <= 0.0 {
+                source_tangent(path)
+            } else {
+                unit_tangent(segment.from, segment.to)
+            }
+            .unwrap_or(DEFAULT_TANGENT);
+            return Ok(EdgePathSample { point, tangent });
+        }
+        traversed = segment_end;
+    }
+
+    let last = last_non_degenerate.ok_or(EdgePathSampleError::EmptyPath)?;
+    Ok(EdgePathSample {
+        point: last.to,
+        tangent: target_tangent(path)
+            .or_else(|| unit_tangent(last.from, last.to))
+            .unwrap_or(DEFAULT_TANGENT),
+    })
 }
 
 /// Resolves an [`EdgeRoute`] into a concrete [`EdgePath`].
 #[must_use]
 pub fn resolve_edge_path(route: EdgeRoute, endpoints: EdgePosition) -> Option<EdgePath> {
-    let path = match route {
-        EdgeRoute::Straight => straight_edge_path(endpoints.source, endpoints.target),
-        EdgeRoute::Bezier { curvature } => {
-            bezier_edge_path(endpoints.source, endpoints.target, curvature)
+    resolve_edge_path_ex(route, endpoints, &[], 0.0)
+}
+
+/// Resolves an [`EdgeRoute`] with optional `waypoints` and perpendicular `parallel_offset` (in
+/// canvas units) used to visually separate parallel edges connecting the same pair of nodes.
+#[must_use]
+pub fn resolve_edge_path_ex(
+    route: EdgeRoute,
+    endpoints: EdgePosition,
+    waypoints: &[CanvasPoint],
+    parallel_offset: f32,
+) -> Option<EdgePath> {
+    let offset = if parallel_offset.is_finite() && parallel_offset.abs() > 1e-3 {
+        parallel_offset
+    } else {
+        0.0
+    };
+    let path = if waypoints.iter().any(|point| point.is_finite()) {
+        let mut points =
+            polyline_points(endpoints.source.point, endpoints.target.point, waypoints)?;
+        if offset != 0.0 {
+            points = offset_polyline(points, offset, route.supports_bend_handle(), None)?;
         }
-        EdgeRoute::Orthogonal {
-            offset,
-            step_position,
-            center,
-        } => orthogonal_edge_path(
-            endpoints.source,
-            endpoints.target,
-            offset,
-            step_position,
-            center,
-        ),
-        EdgeRoute::SmoothStep {
-            offset,
-            step_position,
-            border_radius,
-            center,
-        } => smoothstep_edge_path(
-            endpoints.source,
-            endpoints.target,
-            offset,
-            step_position,
-            border_radius,
-            center,
-        ),
-    }?;
+        if let EdgeRoute::SmoothStep { border_radius, .. } = route {
+            rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)?
+        } else {
+            polyline_path(&points)?
+        }
+    } else {
+        match route {
+            EdgeRoute::Straight => {
+                if offset != 0.0 {
+                    offset_curve_edge_path(endpoints.source, endpoints.target, offset)?
+                } else {
+                    straight_edge_path(endpoints.source, endpoints.target)?
+                }
+            }
+            EdgeRoute::Bezier { curvature } => {
+                bezier_edge_path_with_offset(endpoints.source, endpoints.target, curvature, offset)?
+            }
+            EdgeRoute::Orthogonal {
+                offset: step_offset,
+                step_position,
+                center,
+            } => orthogonal_route_path(plan_orthogonal_route(
+                endpoints.source,
+                endpoints.target,
+                step_offset,
+                step_position,
+                center,
+                offset,
+            )?)?,
+            EdgeRoute::SmoothStep {
+                offset: step_offset,
+                step_position,
+                border_radius,
+                center,
+            } => rounded_route_path(
+                plan_orthogonal_route(
+                    endpoints.source,
+                    endpoints.target,
+                    step_offset,
+                    step_position,
+                    center,
+                    offset,
+                )?,
+                border_radius,
+            )?,
+            EdgeRoute::MindmapBranch {
+                curvature,
+                underline,
+            } => mindmap_branch_edge_path_with_offset(
+                endpoints.source,
+                endpoints.target,
+                curvature,
+                underline,
+                offset,
+            )?,
+            EdgeRoute::Polyline => {
+                if offset != 0.0 {
+                    let from = endpoints.source.point;
+                    let to = endpoints.target.point;
+                    let middle =
+                        add_checked(from.lerp(to, 0.5), chord_normal(from, to).scale(offset))?;
+                    polyline_edge_path(endpoints.source, endpoints.target, &[middle])?
+                } else {
+                    polyline_edge_path(endpoints.source, endpoints.target, &[])?
+                }
+            }
+        }
+    };
     path.is_finite().then_some(path)
+}
+
+/// Offsets each leg along its own normal. Right-angle joins keep orthogonal routes on-axis
+/// while tapering back to the shared anchors.
+fn offset_polyline(
+    mut points: Vec<CanvasPoint>,
+    offset: f32,
+    preserve_right_angles: bool,
+    mut bend_point: Option<&mut CanvasPoint>,
+) -> Option<Vec<CanvasPoint>> {
+    let orthogonal = preserve_right_angles
+        && points
+            .windows(2)
+            .all(|leg| leg[0].x == leg[1].x || leg[0].y == leg[1].y);
+    if orthogonal {
+        simplify_orthogonal_legs(&mut points);
+    }
+    let Some(&[start, first]) = points.first_chunk() else {
+        return Some(points);
+    };
+    if start == first {
+        return Some(points);
+    }
+    let &[last, end] = points.last_chunk()?;
+    let last_leg = points.len() - 2;
+    let leads = orthogonal.then(|| [orthogonal_lead(start, first), orthogonal_lead(end, last)]);
+    let lane_normal = |index| {
+        let normal = chord_normal(points[index], points[index + 1]);
+        let mut amount = offset;
+        if let Some([head, tail]) = leads {
+            if index == 1 {
+                amount = clamp_lead_miter(amount, start, first, head, normal);
+            }
+            if index + 1 == last_leg {
+                amount = clamp_lead_miter(amount, end, last, tail, normal);
+            }
+        }
+        normal.scale(amount)
+    };
+
+    let bend_corner = bend_point.as_ref().and_then(|bend| {
+        points[1..points.len() - 1]
+            .iter()
+            .position(|point| *point == **bend)
+    });
+    if let Some(bend) = bend_point.as_deref_mut()
+        && bend_corner.is_none()
+        && let Some((leg, _)) = points
+            .windows(2)
+            .enumerate()
+            .filter_map(|(index, leg)| {
+                distance_to_segment(*bend, leg[0], leg[1])
+                    .ok()
+                    .map(|distance| (index, distance))
+            })
+            .min_by(|(_, left), (_, right)| left.total_cmp(right))
+    {
+        *bend = add_checked(*bend, lane_normal(leg))?;
+    }
+
+    let mut shifted = Vec::with_capacity(points.len() + 4);
+    shifted.push(start);
+    if let Some([head, _]) = leads {
+        push_distinct(&mut shifted, head);
+        push_distinct(&mut shifted, add_checked(head, lane_normal(0))?);
+    } else if points.len() == 2 {
+        let middle = add_checked(
+            interpolate_f64(start, end, 0.5),
+            chord_normal(start, end).scale(offset),
+        )?;
+        push_distinct(&mut shifted, middle);
+    }
+    for (index, corner) in points.windows(3).enumerate() {
+        let [before, at, after] = [corner[0], corner[1], corner[2]];
+        let incoming = chord_normal(before, at);
+        let outgoing = chord_normal(at, after);
+        let bisector = (incoming + outgoing).scale(0.5);
+        let length_squared = bisector.x * bisector.x + bisector.y * bisector.y;
+        let incoming_lane = lane_normal(index);
+        let outgoing_lane = lane_normal(index + 1);
+        let bend = bend_point
+            .as_deref_mut()
+            .filter(|_| bend_corner == Some(index));
+        if length_squared < 0.0625 {
+            let shifted_in = add_checked(at, incoming_lane)?;
+            push_distinct(&mut shifted, shifted_in);
+            push_distinct(&mut shifted, add_checked(at, outgoing_lane)?);
+            if let Some(bend) = bend {
+                *bend = shifted_in;
+            }
+        } else {
+            let miter = (incoming_lane + outgoing_lane).scale(0.5 / length_squared);
+            let shifted_corner = add_checked(at, miter)?;
+            push_distinct(&mut shifted, shifted_corner);
+            if let Some(bend) = bend {
+                *bend = shifted_corner;
+            }
+        }
+    }
+    if let Some([_, tail]) = leads {
+        push_distinct(&mut shifted, add_checked(tail, lane_normal(last_leg))?);
+        push_distinct(&mut shifted, tail);
+    }
+    push_distinct(&mut shifted, end);
+    Some(shifted)
+}
+
+fn simplify_orthogonal_legs(points: &mut Vec<CanvasPoint>) {
+    let mut kept = 0;
+    for index in 0..points.len() {
+        let next = points[index];
+        if kept >= 2 {
+            let before = points[kept - 2];
+            let prev = points[kept - 1];
+            let same_vertical_run = before.x == prev.x
+                && prev.x == next.x
+                && prev.y >= before.y.min(next.y)
+                && prev.y <= before.y.max(next.y);
+            let same_horizontal_run = before.y == prev.y
+                && prev.y == next.y
+                && prev.x >= before.x.min(next.x)
+                && prev.x <= before.x.max(next.x);
+            if same_vertical_run || same_horizontal_run {
+                kept -= 1;
+            }
+        }
+        points[kept] = next;
+        kept += 1;
+    }
+    points.truncate(kept);
+}
+
+fn orthogonal_lead(anchor: CanvasPoint, next: CanvasPoint) -> CanvasPoint {
+    let span = (f64::from(next.x) - f64::from(anchor.x))
+        .abs()
+        .max((f64::from(next.y) - f64::from(anchor.y)).abs());
+    let fraction = (f64::from(EdgeRoute::DEFAULT_ORTHOGONAL_OFFSET) / span).min(0.25);
+    interpolate_f64(anchor, next, fraction)
+}
+
+fn clamp_lead_miter(
+    offset: f32,
+    anchor: CanvasPoint,
+    corner: CanvasPoint,
+    transition: CanvasPoint,
+    adjacent_normal: CanvasPoint,
+) -> f32 {
+    let normal = chord_normal(anchor, corner);
+    let outward = normal.y * adjacent_normal.x - normal.x * adjacent_normal.y;
+    let available = transition.distance_to(corner);
+    if outward > 0.0 {
+        offset.max(-available)
+    } else if outward < 0.0 {
+        offset.min(available)
+    } else {
+        offset
+    }
+}
+
+fn chord_normal(from: CanvasPoint, to: CanvasPoint) -> CanvasPoint {
+    let dx = f64::from(to.x) - f64::from(from.x);
+    let dy = f64::from(to.y) - f64::from(from.y);
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= f64::EPSILON {
+        return CanvasPoint::new(0.0, -1.0);
+    }
+    CanvasPoint::new((-dy / len) as f32, (dx / len) as f32)
 }
 
 #[must_use]
@@ -278,11 +589,51 @@ pub fn straight_edge_path(
     })
 }
 
+fn offset_curve_edge_path(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    parallel_offset: f32,
+) -> Option<EdgePath> {
+    if !source.point.is_finite() || !target.point.is_finite() {
+        return None;
+    }
+    let normal = chord_normal(source.point, target.point);
+    let c1 = source
+        .point
+        .lerp(target.point, 1.0 / 3.0)
+        .offset(normal.scale(parallel_offset));
+    let c2 = source
+        .point
+        .lerp(target.point, 2.0 / 3.0)
+        .offset(normal.scale(parallel_offset));
+    let label = bezier_label(source.point, c1, c2, target.point)?;
+    Some(EdgePath {
+        commands: vec![
+            PathCommand::MoveTo(source.point),
+            PathCommand::CubicTo {
+                control1: c1,
+                control2: c2,
+                to: target.point,
+            },
+        ],
+        label,
+    })
+}
+
 #[must_use]
 pub fn bezier_edge_path(
     source: EdgeEndpointPosition,
     target: EdgeEndpointPosition,
     curvature: f32,
+) -> Option<EdgePath> {
+    bezier_edge_path_with_offset(source, target, curvature, 0.0)
+}
+
+fn bezier_edge_path_with_offset(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    curvature: f32,
+    parallel_offset: f32,
 ) -> Option<EdgePath> {
     if !source.point.is_finite() || !target.point.is_finite() {
         return None;
@@ -292,8 +643,15 @@ pub fn bezier_edge_path(
     } else {
         EdgeRoute::DEFAULT_BEZIER_CURVATURE
     };
-    let control1 = control_with_curvature(source.position, source.point, target.point, curvature);
-    let control2 = control_with_curvature(target.position, target.point, source.point, curvature);
+    let mut control1 =
+        control_with_curvature(source.position, source.point, target.point, curvature);
+    let mut control2 =
+        control_with_curvature(target.position, target.point, source.point, curvature);
+    if parallel_offset.abs() > 1e-3 {
+        let normal = chord_normal(source.point, target.point).scale(parallel_offset * 1.35);
+        control1 = control1.offset(normal);
+        control2 = control2.offset(normal);
+    }
     let label = bezier_label(source.point, control1, control2, target.point)?;
     Some(EdgePath {
         commands: vec![
@@ -308,6 +666,188 @@ pub fn bezier_edge_path(
     })
 }
 
+/// Organic mindmap S-curve branch connector between parent and child cards.
+#[must_use]
+pub fn mindmap_branch_edge_path(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    curvature: f32,
+    underline: bool,
+) -> Option<EdgePath> {
+    mindmap_branch_edge_path_with_offset(source, target, curvature, underline, 0.0)
+}
+
+fn mindmap_branch_edge_path_with_offset(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    curvature: f32,
+    underline: bool,
+    offset: f32,
+) -> Option<EdgePath> {
+    if !source.point.is_finite() || !target.point.is_finite() {
+        return None;
+    }
+    let c = if curvature.is_finite() {
+        curvature.clamp(0.05, 0.95)
+    } else {
+        EdgeRoute::DEFAULT_MINDMAP_CURVATURE
+    };
+    let control = |endpoint: EdgeEndpointPosition, other: CanvasPoint, factor: f32| {
+        let axis = Axis::for_handle(endpoint.position);
+        let span = (coord(other, axis) - coord(endpoint.point, axis))
+            .abs()
+            .max(24.0);
+        translate_checked(endpoint.point, handle_dir(endpoint.position), span * factor)
+    };
+    let control1 = control(source, target.point, c)?;
+    let control2 = control(target, source.point, 1.0 - c * 0.5)?;
+    let mut commands = Vec::with_capacity(2 + usize::from(underline) + usize::from(offset != 0.0));
+    commands.push(PathCommand::MoveTo(source.point));
+    let label = if offset == 0.0 {
+        commands.push(PathCommand::CubicTo {
+            control1,
+            control2,
+            to: target.point,
+        });
+        bezier_label(source.point, control1, control2, target.point)?
+    } else {
+        let lerp = |from, to| interpolate_f64(from, to, 0.5);
+        let source_control = lerp(source.point, control1);
+        let target_control = lerp(control2, target.point);
+        let between_controls = lerp(control1, control2);
+        let left = lerp(source_control, between_controls);
+        let right = lerp(between_controls, target_control);
+        let lane = chord_normal(source.point, target.point).scale(offset);
+        let point = add_checked(lerp(left, right), lane)?;
+        commands.push(PathCommand::CubicTo {
+            control1: source_control,
+            control2: add_checked(left, lane)?,
+            to: point,
+        });
+        commands.push(PathCommand::CubicTo {
+            control1: add_checked(right, lane)?,
+            control2: target_control,
+            to: target.point,
+        });
+        EdgePathLabel {
+            point,
+            offset_x: (point.x - source.point.x).abs(),
+            offset_y: (point.y - source.point.y).abs(),
+        }
+    };
+    if underline
+        && Axis::for_handle(target.position) == Axis::X
+        && let Some(stub) = translate_checked(target.point, handle_dir(target.position), -16.0)
+    {
+        commands.push(PathCommand::LineTo(stub));
+    }
+    Some(EdgePath { commands, label })
+}
+
+/// Piecewise polyline connecting `source`, optional `waypoints`, and `target`.
+#[must_use]
+pub fn polyline_edge_path(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    waypoints: &[CanvasPoint],
+) -> Option<EdgePath> {
+    polyline_path(&polyline_points(source.point, target.point, waypoints)?)
+}
+
+fn polyline_points(
+    source: CanvasPoint,
+    target: CanvasPoint,
+    waypoints: &[CanvasPoint],
+) -> Option<Vec<CanvasPoint>> {
+    if !source.is_finite() || !target.is_finite() {
+        return None;
+    }
+    let mut points = Vec::with_capacity(waypoints.len() + 2);
+    points.push(source);
+    for &wp in waypoints {
+        if wp.is_finite() {
+            push_distinct(&mut points, wp);
+        }
+    }
+    push_distinct(&mut points, target);
+    if points.len() < 2 {
+        points.push(target);
+    }
+    Some(points)
+}
+
+fn polyline_path(points: &[CanvasPoint]) -> Option<EdgePath> {
+    let label = polyline_midpoint_label(points)?;
+    let mut commands = Vec::with_capacity(points.len());
+    commands.push(PathCommand::MoveTo(*points.first()?));
+    for &p in &points[1..] {
+        commands.push(PathCommand::LineTo(p));
+    }
+    Some(EdgePath { commands, label })
+}
+
+fn rounded_path(points: &[CanvasPoint], label: EdgePathLabel, radius: f32) -> Option<EdgePath> {
+    let radius = if radius.is_finite() && radius >= 0.0 {
+        radius
+    } else {
+        EdgeRoute::DEFAULT_SMOOTH_STEP_RADIUS
+    };
+    let first = *points.first()?;
+    let mut commands = Vec::with_capacity(points.len() * 2);
+    commands.push(PathCommand::MoveTo(first));
+    let mut current = first;
+    for win in points.windows(3) {
+        let [before, corner, after] = [win[0], win[1], win[2]];
+        let Some((bend_start, bend_end)) = rounded_corner(before, corner, after, radius) else {
+            push_line(&mut commands, &mut current, corner);
+            continue;
+        };
+        push_line(&mut commands, &mut current, bend_start);
+        commands.push(PathCommand::CubicTo {
+            control1: interpolate_f32(bend_start, corner, 2.0 / 3.0),
+            control2: interpolate_f32(bend_end, corner, 2.0 / 3.0),
+            to: bend_end,
+        });
+        current = bend_end;
+    }
+    push_line(&mut commands, &mut current, *points.last()?);
+    Some(EdgePath { commands, label })
+}
+
+fn polyline_midpoint_label(points: &[CanvasPoint]) -> Option<EdgePathLabel> {
+    let first = *points.first()?;
+    let last = *points.last()?;
+    let mut total = 0.0_f64;
+    for pair in points.windows(2) {
+        total += segment_length(EdgePathSegment {
+            from: pair[0],
+            to: pair[1],
+        });
+    }
+    if total <= f64::EPSILON {
+        return edge_center_label(first, last);
+    }
+    let half = total * 0.5;
+    let mut acc = 0.0_f64;
+    for pair in points.windows(2) {
+        let len = segment_length(EdgePathSegment {
+            from: pair[0],
+            to: pair[1],
+        });
+        if acc + len >= half && len > f64::EPSILON {
+            let t = ((half - acc) / len).clamp(0.0, 1.0);
+            let point = interpolate_f64(pair[0], pair[1], t);
+            return point.is_finite().then_some(EdgePathLabel {
+                point,
+                offset_x: (point.x - first.x).abs(),
+                offset_y: (point.y - first.y).abs(),
+            });
+        }
+        acc += len;
+    }
+    edge_center_label(first, last)
+}
+
 #[must_use]
 pub fn orthogonal_edge_path(
     source: EdgeEndpointPosition,
@@ -316,7 +856,17 @@ pub fn orthogonal_edge_path(
     step_position: f32,
     center: Option<CanvasPoint>,
 ) -> Option<EdgePath> {
-    let route = plan_orthogonal_route(source, target, offset, step_position, center)?;
+    orthogonal_route_path(plan_orthogonal_route(
+        source,
+        target,
+        offset,
+        step_position,
+        center,
+        0.0,
+    )?)
+}
+
+fn orthogonal_route_path(route: OrthogonalRoute) -> Option<EdgePath> {
     let mut commands = Vec::with_capacity(route.points.len());
     commands.push(PathCommand::MoveTo(*route.points.first()?));
     commands.extend(
@@ -342,35 +892,14 @@ pub fn smoothstep_edge_path(
     border_radius: f32,
     center: Option<CanvasPoint>,
 ) -> Option<EdgePath> {
-    let radius = if border_radius.is_finite() && border_radius >= 0.0 {
-        border_radius
-    } else {
-        EdgeRoute::DEFAULT_SMOOTH_STEP_RADIUS
-    };
-    let route = plan_orthogonal_route(source, target, offset, step_position, center)?;
-    let first = *route.points.first()?;
-    let mut commands = Vec::with_capacity(route.points.len() * 2);
-    commands.push(PathCommand::MoveTo(first));
-    let mut current = first;
-    for points in route.points.windows(3) {
-        let [before, corner, after] = [points[0], points[1], points[2]];
-        let Some((bend_start, bend_end)) = rounded_corner(before, corner, after, radius) else {
-            push_line(&mut commands, &mut current, corner);
-            continue;
-        };
-        push_line(&mut commands, &mut current, bend_start);
-        commands.push(PathCommand::CubicTo {
-            control1: interpolate_f32(bend_start, corner, 2.0 / 3.0),
-            control2: interpolate_f32(bend_end, corner, 2.0 / 3.0),
-            to: bend_end,
-        });
-        current = bend_end;
-    }
-    push_line(&mut commands, &mut current, *route.points.last()?);
-    Some(EdgePath {
-        commands,
-        label: route.label,
-    })
+    rounded_route_path(
+        plan_orthogonal_route(source, target, offset, step_position, center, 0.0)?,
+        border_radius,
+    )
+}
+
+fn rounded_route_path(route: OrthogonalRoute, border_radius: f32) -> Option<EdgePath> {
+    rounded_path(&route.points, route.label, border_radius)
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +1006,7 @@ pub struct EdgePathSegment {
     pub to: CanvasPoint,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FlattenedEdgePath {
     pub segments: Vec<EdgePathSegment>,
     pub conservative_bounds: Option<CanvasRect>,
@@ -510,8 +1039,19 @@ pub fn edge_path_distance(
         return Ok(None);
     }
     let flattened = flatten_edge_path(path, options.flatten)?;
+    flattened_edge_distance(&flattened, point)
+}
+
+/// Zero-allocation distance query against a pre-flattened [`FlattenedEdgePath`].
+pub fn flattened_edge_distance(
+    flattened: &FlattenedEdgePath,
+    point: CanvasPoint,
+) -> Result<Option<f32>, EdgePathFlattenError> {
+    if !point.is_finite() {
+        return Ok(None);
+    }
     let mut min_distance = f32::INFINITY;
-    for segment in flattened.segments {
+    for segment in &flattened.segments {
         min_distance = min_distance.min(distance_to_segment(point, segment.from, segment.to)?);
     }
     Ok(min_distance.is_finite().then_some(min_distance))
@@ -676,27 +1216,42 @@ fn control_with_curvature(
     to: CanvasPoint,
     curvature: f32,
 ) -> CanvasPoint {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
     match position {
         HandlePosition::Left => {
-            CanvasPoint::new(from.x - control_offset(from.x - to.x, curvature), from.y)
+            CanvasPoint::new(from.x - control_offset_2d(-dx, dy.abs(), curvature), from.y)
         }
         HandlePosition::Right => {
-            CanvasPoint::new(from.x + control_offset(to.x - from.x, curvature), from.y)
+            CanvasPoint::new(from.x + control_offset_2d(dx, dy.abs(), curvature), from.y)
         }
         HandlePosition::Top => {
-            CanvasPoint::new(from.x, from.y - control_offset(from.y - to.y, curvature))
+            CanvasPoint::new(from.x, from.y - control_offset_2d(-dy, dx.abs(), curvature))
         }
         HandlePosition::Bottom => {
-            CanvasPoint::new(from.x, from.y + control_offset(to.y - from.y, curvature))
+            CanvasPoint::new(from.x, from.y + control_offset_2d(dy, dx.abs(), curvature))
         }
     }
 }
 
-fn control_offset(distance: f32, curvature: f32) -> f32 {
-    if distance >= 0.0 {
-        0.5 * distance
+/// Computes a C¹-smooth tangent magnitude along the handle's outward axis.
+///
+/// Unlike legacy fixed `0.5 * dx` curves, `curvature` continuously controls forward tension
+/// (`0.0` = crisp straight line, `0.18` = taut Blender wire, `0.50` = fluid Shader/Blueprint
+/// noodle, `0.85` = wide organic arc), blends gentle lateral lead-out on steep vertical drops
+/// without overshooting short aligned spans, and gracefully sweeps outward on backward U-turns.
+fn control_offset_2d(along: f32, across: f32, curvature: f32) -> f32 {
+    let c = curvature.clamp(0.0, 2.0);
+    if c <= 1e-4 {
+        return 0.0;
+    }
+    if along >= 0.0 {
+        let steepness = across / (along + across + 1.0);
+        let base = along * (0.15 + 0.70 * c);
+        let lead = (across * 0.35 * c).min(96.0 * c) * steepness;
+        (base + lead).min((along + across) * 0.75)
     } else {
-        curvature * 25.0 * (-distance).sqrt()
+        (28.0 * c * (-along).sqrt() + 0.22 * across * c).max(28.0 * c)
     }
 }
 
@@ -733,6 +1288,7 @@ fn plan_orthogonal_route(
     offset: f32,
     step_position: f32,
     center: Option<CanvasPoint>,
+    parallel_offset: f32,
 ) -> Option<OrthogonalRoute> {
     if !source.point.is_finite() || !target.point.is_finite() {
         return None;
@@ -763,7 +1319,7 @@ fn plan_orthogonal_route(
     let mut source_gap_offset = CanvasPoint::default();
     let mut target_gap_offset = CanvasPoint::default();
     let mut intermediate = Vec::with_capacity(2);
-    let label_point;
+    let mut label_point;
 
     if coord(source_dir, axis) * coord(target_dir, axis) == -1.0 {
         let center_axis = center.map_or_else(
@@ -927,6 +1483,10 @@ fn plan_orthogonal_route(
     }
     push_distinct(&mut points, target.point);
 
+    if parallel_offset != 0.0 {
+        points = offset_polyline(points, parallel_offset, true, Some(&mut label_point))?;
+    }
+
     Some(OrthogonalRoute {
         points,
         label: EdgePathLabel {
@@ -1056,8 +1616,6 @@ fn flatten_cubic(
 ) -> Result<(), EdgePathFlattenError> {
     let flatness = distance_to_segment(curve.control1, curve.start, curve.end)?
         .max(distance_to_segment(curve.control2, curve.start, curve.end)?);
-    // Gracefully emit the chord when flat enough, at max depth, or when segment budget is 1 so
-    // left recursion can never starve right siblings and break hit-testing.
     if flatness <= options.max_error || depth >= options.max_depth || budget <= 1 {
         return push_segment(segments, curve.start, curve.end, options.max_segments);
     }

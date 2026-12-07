@@ -2,13 +2,14 @@ use serde::{Deserialize, Serialize};
 
 use jellyflow::{
     CanvasController, CanvasKeyAction, CanvasPoint, CanvasPressAction, CanvasRect, CanvasSize,
-    CanvasView, ConnectionDecision, ConnectionMode, ConnectionRejection, Edge, EdgeEndpoint,
-    EdgeHitTestOptions, EdgePathAnchor, EdgeReconnectable, EdgeRoute, Graph, GraphChange,
-    GraphPolicy, GraphStore, HandlePosition, HierarchicalSpatialIndex, InteractionConfig,
-    MeasuredPort, Node, NodeId, Port, PortCapacity, PortDirection, PortId, ResizeHandle,
-    SelectionMode, StoreError, ViewPoint, ViewRect, ViewSize, ViewportConstraints,
-    ViewportTransform, edge_path_contains_point, edge_path_distance, orthogonal_edge_path,
-    resolve_edge_path, zoom_viewport,
+    CanvasView, ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection, Edge,
+    EdgeAnchor, EdgeEndpoint, EdgeHitTestOptions, EdgeKind, EdgePathAnchor, EdgeReconnectable,
+    EdgeRoute, Graph, GraphChange, GraphPolicy, GraphStore, HandlePosition,
+    HierarchicalSpatialIndex, InteractionConfig, MeasuredPort, MeasurementKind, Node, NodeId,
+    NodeSizing, Port, PortCapacity, PortDirection, PortId, ResizeHandle, SelectionMode, StoreError,
+    ViewPoint, ViewRect, ViewSize, ViewportConstraints, ViewportTransform,
+    edge_path_contains_point, edge_path_distance, orthogonal_edge_path, resolve_edge_path,
+    zoom_viewport,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,7 +42,7 @@ fn two_node_store() -> (
                 label: "A".into(),
             },
         )
-        .with_size(CanvasSize::new(200.0, 100.0)),
+        .with_fixed_size(CanvasSize::new(200.0, 100.0)),
     );
     let p1 = g.add_port(Port::with_data(
         n1,
@@ -59,7 +60,7 @@ fn two_node_store() -> (
                 label: "B".into(),
             },
         )
-        .with_size(CanvasSize::new(200.0, 100.0)),
+        .with_fixed_size(CanvasSize::new(200.0, 100.0)),
     );
     let p2 = g.add_port(Port::with_data(
         n2,
@@ -73,7 +74,7 @@ fn two_node_store() -> (
 #[test]
 fn graph_validate_and_serde_roundtrip_work_without_json_value() {
     let (mut store, _n1, p1, _n2, p2) = two_node_store();
-    store.connect(p1, p2).expect("valid connection");
+    store.connect_ports(p1, p2).expect("valid connection");
     store.graph().validate().expect("graph should validate");
 
     let json = serde_json::to_string_pretty(store.graph()).expect("serialize");
@@ -145,7 +146,13 @@ fn apply_changes_is_atomic_single_undo_and_rolls_back_on_error() {
     let summary = store
         .apply_changes(&[
             GraphChange::MoveNodes(vec![(n1, CanvasPoint::new(25.0, 15.0))]),
-            GraphChange::Connect { from: p1, to: p2 },
+            GraphChange::Connect {
+                source: n1,
+                source_anchor: EdgeAnchor::Port(p1),
+                target: n2,
+                target_anchor: EdgeAnchor::Port(p2),
+                kind: EdgeKind::Flow,
+            },
         ])
         .unwrap();
     assert!(summary.changed);
@@ -183,10 +190,16 @@ fn connection_policy_and_typed_port_validator_work_cleanly() {
     store.set_policy(GraphPolicy::default().with_cycles(false));
 
     // Reversed pair (In -> Out) is normalized to (Out -> In) in Strict mode
-    let (edge1, replaced) = store.connect(p2, p1).expect("strict mode normalizes");
+    let (edge1, replaced) = store.connect_ports(p2, p1).expect("strict mode normalizes");
     assert!(replaced.is_empty());
-    assert_eq!(store.graph().edges[&edge1].from, p1);
-    assert_eq!(store.graph().edges[&edge1].to, p2);
+    assert_eq!(
+        store.graph().edges[&edge1].source_anchor,
+        EdgeAnchor::Port(p1)
+    );
+    assert_eq!(
+        store.graph().edges[&edge1].target_anchor,
+        EdgeAnchor::Port(p2)
+    );
 
     // Adding a second output port and connecting to single-capacity input replaces edge1
     let p1_alt = store
@@ -197,7 +210,9 @@ fn connection_policy_and_typed_port_validator_work_cleanly() {
             SignalKind::Float,
         ))
         .unwrap();
-    let (_edge2, replaced) = store.connect(p1_alt, p2).expect("single input replaces");
+    let (_edge2, replaced) = store
+        .connect_ports(p1_alt, p2)
+        .expect("single input replaces");
     assert_eq!(replaced, vec![edge1]);
 
     // Reverse edge n2 -> n1 would form a cycle when allow_cycles = false
@@ -218,14 +233,22 @@ fn connection_policy_and_typed_port_validator_work_cleanly() {
         ))
         .unwrap();
     assert_eq!(
-        store.evaluate_connection(n2_out, n1_in, None),
+        store.evaluate_port_connection(n2_out, n1_in, None),
         ConnectionDecision::Rejected(ConnectionRejection::CycleDetected)
     );
 
     // Typed custom validator compares Port::data directly without JSON
-    let mut typed = store.with_connection_validator(|g, from, to| {
-        let a = g.ports.get(&from).map(|p| p.data);
-        let b = g.ports.get(&to).map(|p| p.data);
+    let mut typed = store.with_connection_validator(|g, from, to, _kind| {
+        let a = from
+            .anchor
+            .port_id()
+            .and_then(|id| g.ports.get(&id))
+            .map(|p| p.data);
+        let b = to
+            .anchor
+            .port_id()
+            .and_then(|id| g.ports.get(&id))
+            .map(|p| p.data);
         if a == b {
             Ok(())
         } else {
@@ -247,10 +270,18 @@ fn connection_policy_and_typed_port_validator_work_cleanly() {
         )
         .unwrap();
     assert_eq!(
-        typed.evaluate_connection(pa, pb, None),
+        typed.evaluate_port_connection(pa, pb, None),
         ConnectionDecision::Rejected(ConnectionRejection::Custom("signal mismatch".into()))
     );
-    assert!(typed.validate_custom_connection(p1, p2).is_ok());
+    assert!(
+        typed
+            .validate_custom_connection(
+                ConnectionEndpoint::port(n1, p1),
+                ConnectionEndpoint::port(n2, p2),
+                EdgeKind::Flow
+            )
+            .is_ok()
+    );
 
     // Loose mode allows In -> In
     let loose = GraphPolicy::default().with_connection_mode(ConnectionMode::Loose);
@@ -260,7 +291,11 @@ fn connection_policy_and_typed_port_validator_work_cleanly() {
     let ia = g.add_port(Port::new(a, "i", PortDirection::In));
     let ib = g.add_port(Port::new(b, "i", PortDirection::In));
     let loose_store = GraphStore::new(g).with_policy(loose);
-    assert!(loose_store.evaluate_connection(ia, ib, None).is_allowed());
+    assert!(
+        loose_store
+            .evaluate_port_connection(ia, ib, None)
+            .is_allowed()
+    );
 }
 
 #[test]
@@ -371,6 +406,7 @@ fn click_to_connect_works_across_arbitrarily_distant_ports() {
             ),
             side: HandlePosition::Right,
         }]),
+        MeasurementKind::Canonical,
     );
     view.set_node_geometry(
         &store,
@@ -384,11 +420,13 @@ fn click_to_connect_works_across_arbitrarily_distant_ports() {
             ),
             side: HandlePosition::Left,
         }]),
+        MeasurementKind::Canonical,
     );
 
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        connect_on_click: true,
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.connect_on_click = true;
+        __cfg
     });
 
     // Step 1: click (down + up) on p1
@@ -407,7 +445,7 @@ fn click_to_connect_works_across_arbitrarily_distant_ports() {
         &policy,
         None,
     );
-    assert!(arm_out.changes.is_empty());
+    assert!(arm_out.changes().is_empty());
     assert!(ctrl.is_connecting());
     assert!(
         !ctrl.is_pointer_captured(),
@@ -425,7 +463,10 @@ fn click_to_connect_works_across_arbitrarily_distant_ports() {
     );
     assert!(move_out.needs_redraw);
     assert!(!move_out.needs_tick, "ClickArmed must not auto-pan");
-    assert_eq!(ctrl.connection_preview_target(), Some((p2, true)));
+    assert_eq!(
+        ctrl.connection_preview_target(),
+        Some((ConnectionEndpoint::port(n2, p2), true))
+    );
 
     // Step 3: click p2 -> commits the connection!
     let commit_out = ctrl.on_port_pointer_down(
@@ -437,11 +478,17 @@ fn click_to_connect_works_across_arbitrarily_distant_ports() {
         None,
     );
     assert_eq!(
-        commit_out.changes,
-        vec![GraphChange::Connect { from: p1, to: p2 }]
+        commit_out.changes(),
+        vec![GraphChange::Connect {
+            source: n1,
+            source_anchor: EdgeAnchor::Port(p1),
+            target: n2,
+            target_anchor: EdgeAnchor::Port(p2),
+            kind: EdgeKind::Flow
+        }]
     );
     assert!(ctrl.is_idle());
-    store.apply_changes(&commit_out.changes).unwrap();
+    store.apply_changes(commit_out.changes()).unwrap();
     assert_eq!(store.graph().edges.len(), 1);
 }
 
@@ -456,7 +503,7 @@ fn view_caches_invalidate_on_reconnect_unhide_and_preserve_ports_in_overview() {
             SignalKind::Float,
         ))
         .unwrap();
-    let (edge_id, _) = store.connect(p1, p2).unwrap();
+    let (edge_id, _) = store.connect_ports(p1, p2).unwrap();
 
     let mut view = CanvasView::new();
     view.sync_graph(&store);
@@ -482,6 +529,7 @@ fn view_caches_invalidate_on_reconnect_unhide_and_preserve_ports_in_overview() {
                 side: HandlePosition::Left,
             },
         ]),
+        MeasurementKind::Canonical,
     );
     let vp = ViewRect::new(ViewPoint::default(), ViewSize::new(1000.0, 700.0));
     let before_y = view.visible_edges(&store, vp)[0].endpoints.target.point.y;
@@ -492,7 +540,8 @@ fn view_caches_invalidate_on_reconnect_unhide_and_preserve_ports_in_overview() {
         .apply_changes(&[GraphChange::Reconnect {
             edge: edge_id,
             endpoint: EdgeEndpoint::Target,
-            to: p2_alt,
+            node: n2,
+            anchor: EdgeAnchor::Port(p2_alt),
         }])
         .unwrap();
     view.sync_graph(&store);
@@ -503,6 +552,10 @@ fn view_caches_invalidate_on_reconnect_unhide_and_preserve_ports_in_overview() {
     );
 
     // Overview update (ports: None) moves node & preserves port reprojection!
+    store
+        .move_nodes([(n2, CanvasPoint::new(320.0, 140.0))])
+        .unwrap();
+    view.sync_graph(&store);
     view.set_node_geometry(
         &store,
         n2,
@@ -511,6 +564,7 @@ fn view_caches_invalidate_on_reconnect_unhide_and_preserve_ports_in_overview() {
             CanvasSize::new(200.0, 100.0),
         ),
         None,
+        MeasurementKind::Canonical,
     );
     let reprojected_y = view.port_anchor(&store, p2_alt).unwrap().point.y;
     assert!(
@@ -518,6 +572,13 @@ fn view_caches_invalidate_on_reconnect_unhide_and_preserve_ports_in_overview() {
         "overview mode must reproject preserved ports (got {reprojected_y})"
     );
 
+    store
+        .apply_changes(&[GraphChange::ResizeNode {
+            node: n2,
+            sizing: NodeSizing::auto(),
+        }])
+        .unwrap();
+    view.sync_graph(&store);
     assert!(view.set_node_geometry(
         &store,
         n2,
@@ -526,6 +587,7 @@ fn view_caches_invalidate_on_reconnect_unhide_and_preserve_ports_in_overview() {
             CanvasSize::new(240.0, 120.0),
         ),
         None,
+        MeasurementKind::Canonical
     ));
     assert_eq!(view.port_geometry(p2_alt), None);
     view.refresh_routes(&store);
@@ -560,7 +622,7 @@ fn view_caches_invalidate_on_reconnect_unhide_and_preserve_ports_in_overview() {
 #[test]
 fn port_measurement_survives_unrelated_sync_until_graph_side_changes() {
     let (mut store, n1, p1, n2, p2) = two_node_store();
-    let (edge, _) = store.connect(p1, p2).unwrap();
+    let (edge, _) = store.connect_ports(p1, p2).unwrap();
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     let bounds = view.node_rect(&store, n2).unwrap();
@@ -576,6 +638,7 @@ fn port_measurement_survives_unrelated_sync_until_graph_side_changes() {
             ),
             side: HandlePosition::Top,
         }]),
+        MeasurementKind::Canonical,
     );
     let measured = view.port_geometry(p2).unwrap();
     view.refresh_routes(&store);
@@ -611,11 +674,11 @@ fn moving_a_port_between_existing_nodes_refreshes_measured_and_fallback_routes()
             let data = graph.nodes[&n2].data.clone();
             graph.add_node(
                 Node::new("box", CanvasPoint::new(640.0, 40.0), data)
-                    .with_size(CanvasSize::new(200.0, 100.0)),
+                    .with_fixed_size(CanvasSize::new(200.0, 100.0)),
             )
         })
         .unwrap();
-    let (edge, _) = store.connect(p1, p2).unwrap();
+    let (edge, _) = store.connect_ports(p1, p2).unwrap();
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     let bounds = view.node_rect(&store, n2).unwrap();
@@ -624,7 +687,13 @@ fn moving_a_port_between_existing_nodes_refreshes_measured_and_fallback_routes()
         rect_in_node: CanvasRect::new(CanvasPoint::new(-6.0, 20.0), CanvasSize::new(12.0, 12.0)),
         side: HandlePosition::Left,
     }];
-    view.set_node_geometry(&store, n2, bounds, Some(&measured));
+    view.set_node_geometry(
+        &store,
+        n2,
+        bounds,
+        Some(&measured),
+        MeasurementKind::Canonical,
+    );
     view.refresh_routes(&store);
     assert_eq!(
         view.edge_route(edge).unwrap().endpoints.target.point,
@@ -633,7 +702,10 @@ fn moving_a_port_between_existing_nodes_refreshes_measured_and_fallback_routes()
 
     for (owner, expected_x) in [(new_owner, 640.0), (n2, 320.0)] {
         store
-            .mutate(|graph| graph.ports.get_mut(&p2).unwrap().node = owner)
+            .mutate(|graph| {
+                graph.ports.get_mut(&p2).unwrap().node = owner;
+                graph.edges.get_mut(&edge).unwrap().target = owner;
+            })
             .unwrap();
         view.sync_graph(&store);
         view.refresh_routes(&store);
@@ -644,15 +716,29 @@ fn moving_a_port_between_existing_nodes_refreshes_measured_and_fallback_routes()
         );
     }
 
-    view.set_node_geometry(&store, n2, bounds, Some(&measured));
+    view.set_node_geometry(
+        &store,
+        n2,
+        bounds,
+        Some(&measured),
+        MeasurementKind::Canonical,
+    );
     store
         .mutate(|graph| {
             graph.ports.get_mut(&p2).unwrap().node = new_owner;
-            graph.nodes.get_mut(&n2).unwrap().size = Some(CanvasSize::new(240.0, 120.0));
+            graph.edges.get_mut(&edge).unwrap().target = new_owner;
+            graph.nodes.get_mut(&n2).unwrap().sizing =
+                NodeSizing::fixed_size(CanvasSize::new(240.0, 120.0));
         })
         .unwrap();
     let new_bounds = view.node_rect(&store, new_owner).unwrap();
-    view.set_node_geometry(&store, new_owner, new_bounds, Some(&measured));
+    view.set_node_geometry(
+        &store,
+        new_owner,
+        new_bounds,
+        Some(&measured),
+        MeasurementKind::Canonical,
+    );
     view.sync_graph(&store);
     view.refresh_routes(&store);
     assert_eq!(view.port_geometry(p2).unwrap().node, new_owner);
@@ -670,7 +756,7 @@ fn auto_size_measured_before_sync_survives_explicit_size_reset() {
     store
         .apply_changes(&[GraphChange::ResizeNode {
             node: n1,
-            size: None,
+            sizing: NodeSizing::auto(),
         }])
         .unwrap();
 
@@ -687,6 +773,7 @@ fn auto_size_measured_before_sync_survives_explicit_size_reset() {
             ),
             side: HandlePosition::Right,
         }]),
+        MeasurementKind::Canonical
     ));
     view.sync_graph(&store);
     assert_eq!(view.node_size(n1), Some(bounds.size));
@@ -706,15 +793,18 @@ fn reconnect_respects_policy_multi_capacity_and_valid_target_priority() {
                 .with_capacity(PortCapacity::Multi),
         )
         .unwrap();
-    let (edge_id, _) = store.connect(p1, multi_in).unwrap();
+    let (edge_id, _) = store.connect_ports(p1, multi_in).unwrap();
 
     // Policy EdgeReconnectable::None blocks GraphStore::reconnect
-    store.set_policy(GraphPolicy {
-        default_reconnectable: EdgeReconnectable::None,
-        ..GraphPolicy::default()
-    });
+    let mut p_no_reconn = GraphPolicy::default();
+    p_no_reconn.default_reconnectable = EdgeReconnectable::None;
+    store.set_policy(p_no_reconn);
     assert!(matches!(
-        store.reconnect(edge_id, EdgeEndpoint::Target, multi_in),
+        store.reconnect(
+            edge_id,
+            EdgeEndpoint::Target,
+            ConnectionEndpoint::port(n2, multi_in)
+        ),
         Err(StoreError::ReconnectNotAllowed { .. })
     ));
 
@@ -781,14 +871,15 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
                     .with_side(HandlePosition::Bottom),
             )
             .unwrap();
-        let (edge, _) = store.connect(p1, p2).unwrap();
+        let (edge, _) = store.connect_ports(p1, p2).unwrap();
         let policy = store.policy();
         let mut view = CanvasView::new();
         view.sync_graph(&store);
         view.selection.select_edge(edge, SelectionMode::Replace);
-        let mut ctrl = CanvasController::new(InteractionConfig {
-            connect_on_click,
-            ..InteractionConfig::default()
+        let mut ctrl = CanvasController::new({
+            let mut __cfg = InteractionConfig::default();
+            __cfg.connect_on_click = connect_on_click;
+            __cfg
         });
         let knob = ViewPoint::new(306.0, 90.0);
         let viewport = ViewSize::new(1000.0, 700.0);
@@ -796,27 +887,37 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
         ctrl.begin_edge_reconnect(&store, &view, edge, EdgeEndpoint::Target, knob, &policy);
         assert!(ctrl.is_pointer_captured());
         let click = ctrl.on_pointer_up(&store, &mut view, knob, &policy, None);
-        assert!(click.changes.is_empty());
+        assert!(click.changes().is_empty());
         assert!(click.dropped_wire.is_none());
         assert!(click.needs_redraw && ctrl.is_idle());
         assert!(view.selection.edges.contains(&edge));
-        assert_eq!(store.graph().edges[&edge].to, p2);
+        assert_eq!(
+            store.graph().edges[&edge].target_anchor,
+            EdgeAnchor::Port(p2)
+        );
 
         ctrl.begin_edge_reconnect(&store, &view, edge, EdgeEndpoint::Target, knob, &policy);
         let target = ViewPoint::new(420.0, 140.0);
         ctrl.on_pointer_move(&store, &mut view, target, viewport, &policy, None);
-        assert_eq!(ctrl.connection_preview_target(), Some((other_port, true)));
+        assert_eq!(
+            ctrl.connection_preview_target(),
+            Some((ConnectionEndpoint::port(n2, other_port), true))
+        );
         let drag = ctrl.on_pointer_up(&store, &mut view, target, &policy, None);
         assert_eq!(
-            drag.changes,
+            drag.changes(),
             [GraphChange::Reconnect {
                 edge,
                 endpoint: EdgeEndpoint::Target,
-                to: other_port,
+                node: n2,
+                anchor: EdgeAnchor::Port(other_port),
             }]
         );
-        store.apply_changes(&drag.changes).unwrap();
-        assert_eq!(store.graph().edges[&edge].to, other_port);
+        store.apply_changes(drag.changes()).unwrap();
+        assert_eq!(
+            store.graph().edges[&edge].target_anchor,
+            EdgeAnchor::Port(other_port)
+        );
 
         view.sync_graph(&store);
         ctrl.begin_edge_reconnect(
@@ -830,7 +931,7 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
         let empty = ViewPoint::new(700.0, 400.0);
         ctrl.on_pointer_move(&store, &mut view, empty, viewport, &policy, None);
         let drop = ctrl.on_pointer_up(&store, &mut view, empty, &policy, None);
-        assert_eq!(drop.changes, [GraphChange::Disconnect(edge)]);
+        assert_eq!(drop.changes(), [GraphChange::Disconnect(edge)]);
         assert!(drop.dropped_wire.is_none());
     }
 }
@@ -900,6 +1001,7 @@ fn canvas_view_and_controller_handle_drag_snap_connect_marquee_and_delete() {
             ),
             side: HandlePosition::Right,
         }]),
+        MeasurementKind::Canonical,
     );
     view.set_node_geometry(
         &store,
@@ -913,11 +1015,13 @@ fn canvas_view_and_controller_handle_drag_snap_connect_marquee_and_delete() {
             ),
             side: HandlePosition::Left,
         }]),
+        MeasurementKind::Canonical,
     );
 
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        alignment_snap_px: Some(8.0),
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.alignment_snap_px = Some(8.0);
+        __cfg
     });
 
     // 1. Drag node 2 vertically by -37px so its top snaps to node 1's top (0)
@@ -950,7 +1054,7 @@ fn canvas_view_and_controller_handle_drag_snap_connect_marquee_and_delete() {
         &policy,
         None,
     );
-    store.apply_changes(&up_out.changes).unwrap();
+    store.apply_changes(up_out.changes()).unwrap();
     view.sync_graph(&store);
     assert!((store.graph().nodes[&n2].pos.y - 0.0).abs() < 0.01);
 
@@ -978,7 +1082,7 @@ fn canvas_view_and_controller_handle_drag_snap_connect_marquee_and_delete() {
         &policy,
         None,
     );
-    let summary = store.apply_changes(&conn_out.changes).unwrap();
+    let summary = store.apply_changes(conn_out.changes()).unwrap();
     assert_eq!(summary.added_edges.len(), 1);
     let edge_id = summary.added_edges[0];
     view.sync_graph(&store);
@@ -1012,12 +1116,12 @@ fn canvas_view_and_controller_handle_drag_snap_connect_marquee_and_delete() {
 
     // 4. DeleteSelection removes nodes and edges cleanly
     let del_out = ctrl.on_key(&store, &mut view, CanvasKeyAction::DeleteSelection, &policy);
-    store.apply_changes(&del_out.changes).unwrap();
+    store.apply_changes(del_out.changes()).unwrap();
     view.sync_graph(&store);
     assert!(store.graph().nodes.is_empty());
     assert!(view.selection.is_empty());
 
-    let _ = Edge::<()>::new(p1, p2);
+    let _ = Edge::<()>::between_ports(n1, p1, n2, p2);
 }
 
 #[test]
@@ -1029,9 +1133,10 @@ fn node_resize_handles_clamping_top_left_origin_and_single_undo() {
     let policy = store.policy();
     let vp_size = ViewSize::new(1000.0, 700.0);
 
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        min_node_size: CanvasSize::new(120.0, 64.0),
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.min_node_size = CanvasSize::new(120.0, 64.0);
+        __cfg
     });
 
     // 1. Resize TopLeft corner inward by (+40, +20) -> opposite bottom-right (200, 100) stays pinned!
@@ -1052,14 +1157,14 @@ fn node_resize_handles_clamping_top_left_origin_and_single_undo() {
         None,
     );
     let preview = ctrl.resizing_node().expect("active resize preview");
-    assert_eq!(preview.size, CanvasSize::new(160.0, 80.0));
+    assert_eq!(preview.size(), CanvasSize::new(160.0, 80.0));
     assert_eq!(preview.pos, CanvasPoint::new(40.0, 20.0));
 
     let up_out = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(40.0, 20.0), &policy, None);
-    store.apply_changes(&up_out.changes).unwrap();
+    store.apply_changes(up_out.changes()).unwrap();
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(40.0, 20.0));
     assert_eq!(
-        store.graph().nodes[&n1].size,
+        store.graph().nodes[&n1].sizing.explicit_size(),
         Some(CanvasSize::new(160.0, 80.0))
     );
 
@@ -1067,7 +1172,7 @@ fn node_resize_handles_clamping_top_left_origin_and_single_undo() {
     assert!(store.undo());
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(0.0, 0.0));
     assert_eq!(
-        store.graph().nodes[&n1].size,
+        store.graph().nodes[&n1].sizing.explicit_size(),
         Some(CanvasSize::new(200.0, 100.0))
     );
 
@@ -1089,13 +1194,13 @@ fn node_resize_handles_clamping_top_left_origin_and_single_undo() {
         None,
     );
     let clamped = ctrl.resizing_node().unwrap();
-    assert_eq!(clamped.size, CanvasSize::new(120.0, 64.0));
+    assert_eq!(clamped.size(), CanvasSize::new(120.0, 64.0));
 }
 
 #[test]
 fn subgraph_clipboard_copy_cascading_paste_and_single_undo() {
     let (mut store, n1, p1, n2, p2) = two_node_store();
-    store.connect(p1, p2).unwrap();
+    store.connect_ports(p1, p2).unwrap();
 
     assert!(store.copy_to_clipboard([n1, n2]));
     assert!(store.has_clipboard());
@@ -1137,12 +1242,13 @@ fn subgraph_clipboard_copy_cascading_paste_and_single_undo() {
 fn resize_alignment_snap_emits_guides_and_snaps_edges_flush_to_neighbor() {
     let mut graph: Graph = Graph::new();
     let n1 = graph.add_node(
-        Node::new("box", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(200.0, 100.0)),
+        Node::new("box", CanvasPoint::new(0.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(200.0, 100.0)),
     );
     // Neighbor right edge sits at x = 320.0, bottom edge at y = 240.0
     let _neighbor = graph.add_node(
         Node::new("box", CanvasPoint::new(120.0, 140.0), ())
-            .with_size(CanvasSize::new(200.0, 100.0)),
+            .with_fixed_size(CanvasSize::new(200.0, 100.0)),
     );
     let store = GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
     let mut view = CanvasView::new();
@@ -1150,9 +1256,10 @@ fn resize_alignment_snap_emits_guides_and_snaps_edges_flush_to_neighbor() {
     let policy = store.policy();
     let vp_size = ViewSize::new(1000.0, 700.0);
 
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        alignment_snap_px: Some(8.0),
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.alignment_snap_px = Some(8.0);
+        __cfg
     });
     ctrl.on_resize_handle_pointer_down(
         &store,
@@ -1173,7 +1280,7 @@ fn resize_alignment_snap_emits_guides_and_snaps_edges_flush_to_neighbor() {
     );
     let pres = ctrl.presentation(&store, &view);
     let resize = pres.resizing_node.expect("active resize preview");
-    assert_eq!(resize.size, CanvasSize::new(320.0, 240.0));
+    assert_eq!(resize.size(), CanvasSize::new(320.0, 240.0));
     assert!(pres.alignment_guides.iter().any(|g| {
         g.axis == jellyflow::AlignmentAxis::Vertical && (g.coordinate - 320.0).abs() < 0.01
     }));
@@ -1186,10 +1293,12 @@ fn resize_alignment_snap_emits_guides_and_snaps_edges_flush_to_neighbor() {
 fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
     let mut graph: Graph<(), (), &str> = Graph::new();
     let n1 = graph.add_node(
-        Node::new("a", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(180.0, 80.0)),
+        Node::new("a", CanvasPoint::new(0.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(180.0, 80.0)),
     );
     let n2 = graph.add_node(
-        Node::new("b", CanvasPoint::new(300.0, 0.0), ()).with_size(CanvasSize::new(180.0, 80.0)),
+        Node::new("b", CanvasPoint::new(300.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(180.0, 80.0)),
     );
     let n1_in = graph.add_port(Port::with_data(n1, "in", PortDirection::In, "float"));
     let n1_out = graph.add_port(Port::with_data(n1, "out", PortDirection::Out, "float"));
@@ -1199,9 +1308,9 @@ fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
 
     let mut store = GraphStore::new(graph)
         .with_policy(GraphPolicy::default().with_cycles(false))
-        .with_connection_validator(|g, from, to| {
-            let a = g.ports[&from].data;
-            let b = g.ports[&to].data;
+        .with_connection_validator(|g, from, to, _kind| {
+            let a = g.ports[&from.anchor.port_id().unwrap()].data;
+            let b = g.ports[&to.anchor.port_id().unwrap()].data;
             if a == b {
                 Ok(())
             } else {
@@ -1211,7 +1320,7 @@ fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     let policy = store.policy();
-    let validator = |a, b| store.validate_custom_connection(a, b);
+    let validator = |a, b, k| store.validate_custom_connection(a, b, k);
     let mut ctrl = CanvasController::default();
 
     // Idle returns None for every port
@@ -1257,9 +1366,9 @@ fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
 
     // Connect n1 -> n2, then verify n2_out -> n1_in is rejected as a cycle!
     ctrl.cancel();
-    store.connect(n1_out, n2_in_ok).unwrap();
+    store.connect_ports(n1_out, n2_in_ok).unwrap();
     view.sync_graph(&store);
-    let validator = |a, b| store.validate_custom_connection(a, b);
+    let validator = |a, b, k| store.validate_custom_connection(a, b, k);
     ctrl.on_port_pointer_down(
         &store,
         &mut view,
@@ -1278,20 +1387,22 @@ fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
 #[test]
 fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
     let mut graph: Graph = Graph::new();
-    let group_id = graph.add_node(Node::group_frame(
+    let group_id = graph.add_node(Node::container_frame(
         "group",
         CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(360.0, 220.0)),
         (),
     ));
     let inner_id = graph.add_node(
-        Node::new("op", CanvasPoint::new(40.0, 60.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+        Node::new("op", CanvasPoint::new(40.0, 60.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
     let outer_id = graph.add_node(
-        Node::new("op", CanvasPoint::new(500.0, 60.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+        Node::new("op", CanvasPoint::new(500.0, 60.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
     let p_out = graph.add_port(Port::new(inner_id, "out", PortDirection::Out));
     let p_in = graph.add_port(Port::new(outer_id, "in", PortDirection::In));
-    let edge_id = graph.add_edge(Edge::new(p_out, p_in));
+    let edge_id = graph.add_edge(Edge::between_ports(inner_id, p_out, outer_id, p_in));
 
     let mut store = GraphStore::new(graph);
     let mut view = CanvasView::new();
@@ -1316,9 +1427,10 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
     assert_eq!(view.nodes_contained_in(&store, group_id), vec![inner_id]);
 
     // 2. Dragging group_id carries inner_id atomically (1 Undo reverts both!), outer_id untouched
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        alignment_snap_px: None,
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.alignment_snap_px = None;
+        __cfg
     });
     ctrl.on_node_pointer_down(
         &store,
@@ -1337,7 +1449,7 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
         None,
     );
     let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(70.0, 42.0), &policy, None);
-    store.apply_changes(&up.changes).unwrap();
+    store.apply_changes(up.changes()).unwrap();
     view.sync_graph(&store);
     assert_eq!(
         store.graph().nodes[&group_id].pos,
@@ -1382,7 +1494,7 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
         None,
     );
     let up_alt = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(45.0, 22.0), &policy, None);
-    store.apply_changes(&up_alt.changes).unwrap();
+    store.apply_changes(up_alt.changes()).unwrap();
     assert_eq!(
         store.graph().nodes[&group_id].pos,
         CanvasPoint::new(25.0, 10.0)
@@ -1397,6 +1509,7 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
         .apply_changes(&[GraphChange::SetEdgeRoute {
             edge: edge_id,
             route: EdgeRoute::smooth_step(),
+            waypoints: None,
         }])
         .unwrap();
     assert_eq!(
@@ -1411,12 +1524,12 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
 fn backdrop_click_uses_release_position_and_only_raises_selected_group() {
     let mut graph: Graph = Graph::new();
     let size = CanvasSize::new(100.0, 100.0);
-    let left = graph.add_node(Node::group_frame(
+    let left = graph.add_node(Node::container_frame(
         "left",
         CanvasRect::new(CanvasPoint::default(), size),
         (),
     ));
-    let right = graph.add_node(Node::group_frame(
+    let right = graph.add_node(Node::container_frame(
         "right",
         CanvasRect::new(CanvasPoint::new(100.0, 0.0), size),
         (),
@@ -1455,7 +1568,7 @@ fn backdrop_click_uses_release_position_and_only_raises_selected_group() {
 #[test]
 fn edge_bend_preview_starts_at_the_resolved_same_side_label() {
     let (mut store, _n1, p1, _n2, p2) = two_node_store();
-    let (edge, _) = store.connect(p1, p2).unwrap();
+    let (edge, _) = store.connect_ports(p1, p2).unwrap();
     let route = EdgeRoute::orthogonal().with_center(Some(CanvasPoint::new(600.0, 200.0)));
     store
         .mutate(|graph| {
@@ -1474,7 +1587,7 @@ fn edge_bend_preview_starts_at_the_resolved_same_side_label() {
     assert_eq!(preview.handle_pos, CanvasPoint::new(600.0, 70.0));
     assert_eq!(preview.route, route);
     let click = ctrl.on_pointer_up(&store, &mut view, pointer, &policy, None);
-    assert!(click.changes.is_empty());
+    assert!(click.changes().is_empty());
 
     // Dragging the bend handle must also keep `handle_pos` pinned to the resolved
     // same-side midpoint instead of jumping to the raw cursor Y coordinate.
@@ -1497,8 +1610,8 @@ fn edge_bend_preview_starts_at_the_resolved_same_side_label() {
         &policy,
         None,
     );
-    assert_eq!(committed.changes.len(), 1);
-    store.apply_changes(&committed.changes).unwrap();
+    assert_eq!(committed.changes().len(), 1);
+    store.apply_changes(committed.changes()).unwrap();
     assert_eq!(
         store.graph().edges[&edge].route.center(),
         Some(CanvasPoint::new(620.0, 200.0))
@@ -1509,17 +1622,21 @@ fn edge_bend_preview_starts_at_the_resolved_same_side_label() {
 fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
     let mut graph: Graph = Graph::new();
     let n1 = graph.add_node(
-        Node::new("a", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+        Node::new("a", CanvasPoint::new(0.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
     let n2 = graph.add_node(
-        Node::new("b", CanvasPoint::new(400.0, 120.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+        Node::new("b", CanvasPoint::new(400.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
     let n3 = graph.add_node(
-        Node::new("c", CanvasPoint::new(1200.0, 800.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+        Node::new("c", CanvasPoint::new(1200.0, 800.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
     let p_out = graph.add_port(Port::new(n1, "out", PortDirection::Out));
     let p_in = graph.add_port(Port::new(n2, "in", PortDirection::In));
-    let edge_id = graph.add_edge(Edge::new(p_out, p_in).with_route(EdgeRoute::smooth_step()));
+    let edge_id = graph
+        .add_edge(Edge::between_ports(n1, p_out, n2, p_in).with_route(EdgeRoute::smooth_step()));
 
     assert!(EdgeRoute::smooth_step().supports_bend_handle());
     assert!(EdgeRoute::orthogonal().supports_bend_handle());
@@ -1533,9 +1650,10 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
     let policy = store.policy();
     let vp_size = ViewSize::new(1000.0, 700.0);
 
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        grid_snap: Some(CanvasSize::new(20.0, 20.0)),
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.grid_snap = Some(CanvasSize::new(20.0, 20.0));
+        __cfg
     });
     ctrl.on_edge_bend_pointer_down(
         &store,
@@ -1570,7 +1688,7 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
         &policy,
         None,
     );
-    store.apply_changes(&up.changes).unwrap();
+    store.apply_changes(up.changes()).unwrap();
     assert_eq!(
         store.graph().edges[&edge_id].route.center(),
         Some(CanvasPoint::new(340.0, 140.0))
@@ -1588,19 +1706,25 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
 #[test]
 fn wave7_view_size_reset_dead_node_port_side_hidden_selection_and_spatial_desktop() {
     let (mut store, n1, p1, n2, p2) = two_node_store();
-    let (edge_id, _) = store.connect(p1, p2).unwrap();
+    let (edge_id, _) = store.connect_ports(p1, p2).unwrap();
     let mut view = CanvasView::new();
     view.sync_graph(&store);
 
     // 1. Explicit size -> measured_sizes -> ResizeNode(None) drops stale measured size!
     let explicit_bounds =
         CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(200.0, 100.0));
-    let _ = view.set_node_geometry(&store, n1, explicit_bounds, Some(&[]));
+    let _ = view.set_node_geometry(
+        &store,
+        n1,
+        explicit_bounds,
+        Some(&[]),
+        MeasurementKind::Canonical,
+    );
     assert_eq!(view.node_size(n1), Some(CanvasSize::new(200.0, 100.0)));
     store
         .apply_changes(&[GraphChange::ResizeNode {
             node: n1,
-            size: None,
+            sizing: NodeSizing::auto(),
         }])
         .unwrap();
     view.sync_graph(&store);
@@ -1616,7 +1740,13 @@ fn wave7_view_size_reset_dead_node_port_side_hidden_selection_and_spatial_deskto
 
     // 2. set_node_geometry on a dead/unknown NodeId is ignored without polluting measured_sizes
     let ghost = NodeId::new();
-    assert!(!view.set_node_geometry(&store, ghost, explicit_bounds, Some(&[])));
+    assert!(!view.set_node_geometry(
+        &store,
+        ghost,
+        explicit_bounds,
+        Some(&[]),
+        MeasurementKind::Canonical
+    ));
     assert_eq!(view.node_size(ghost), None);
 
     // 3. Changing Port::side invalidates stale port_geometry and refreshes anchor side
@@ -1630,6 +1760,7 @@ fn wave7_view_size_reset_dead_node_port_side_hidden_selection_and_spatial_deskto
         n1,
         CanvasRect::new(CanvasPoint::new(0.0, 0.0), view.default_node_size),
         Some(&[measured_port]),
+        MeasurementKind::Canonical,
     );
     assert_eq!(
         view.port_anchor(&store, p1).unwrap().position,
@@ -1717,7 +1848,7 @@ fn wave7_view_size_reset_dead_node_port_side_hidden_selection_and_spatial_deskto
 fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
     let mut graph: Graph = Graph::new();
     let outer_group = graph.add_node(
-        Node::group_frame(
+        Node::container_frame(
             "group",
             CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(700.0, 400.0)),
             (),
@@ -1725,7 +1856,7 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
         .with_z_index(-2),
     );
     let inner_group = graph.add_node(
-        Node::group_frame(
+        Node::container_frame(
             "group",
             CanvasRect::new(CanvasPoint::new(20.0, 40.0), CanvasSize::new(620.0, 320.0)),
             (),
@@ -1733,16 +1864,19 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
         .with_z_index(-1),
     );
     let n1 = graph.add_node(
-        Node::new("a", CanvasPoint::new(40.0, 80.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+        Node::new("a", CanvasPoint::new(40.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
     let n2 = graph.add_node(
-        Node::new("b", CanvasPoint::new(420.0, 160.0), ()).with_size(CanvasSize::new(160.0, 80.0)),
+        Node::new("b", CanvasPoint::new(420.0, 160.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
     let p1 = graph.add_port(Port::new(n1, "out", PortDirection::Out));
     let p2 = graph.add_port(Port::new(n2, "in", PortDirection::In));
     let bent_center = CanvasPoint::new(300.0, 190.0);
     let edge_id = graph.add_edge(
-        Edge::new(p1, p2).with_route(EdgeRoute::smooth_step().with_center(Some(bent_center))),
+        Edge::between_ports(n1, p1, n2, p2)
+            .with_route(EdgeRoute::smooth_step().with_center(Some(bent_center))),
     );
 
     let mut store = GraphStore::new(graph);
@@ -1750,10 +1884,11 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
     view.sync_graph(&store);
     let policy = store.policy();
     let vp_size = ViewSize::new(1000.0, 700.0);
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        alignment_snap_px: None,
-        nudge_step_canvas: 10.0,
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.alignment_snap_px = None;
+        __cfg.nudge_step_canvas = 10.0;
+        __cfg
     });
 
     // 1. Live drag preview & commit of outer_group transitively carries inner_group, n1, n2 AND translates bent edge center!
@@ -1788,7 +1923,7 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
     );
 
     let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(60.0, 40.0), &policy, None);
-    store.apply_changes(&up.changes).unwrap();
+    store.apply_changes(up.changes()).unwrap();
     view.sync_graph(&store);
     assert_eq!(
         store.graph().nodes[&n1].pos,
@@ -1812,7 +1947,7 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
         },
         &policy,
     );
-    store.apply_changes(&nudge_out.changes).unwrap();
+    store.apply_changes(nudge_out.changes()).unwrap();
     view.sync_graph(&store);
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(100.0, 110.0));
     assert_eq!(
@@ -1891,13 +2026,16 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
 fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(
-        Node::new("a", CanvasPoint::new(0.0, 0.0), ()).with_size(CanvasSize::new(140.0, 60.0)),
+        Node::new("a", CanvasPoint::new(0.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 60.0)),
     );
     let b = graph.add_node(
-        Node::new("b", CanvasPoint::new(240.0, 0.0), ()).with_size(CanvasSize::new(140.0, 60.0)),
+        Node::new("b", CanvasPoint::new(240.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 60.0)),
     );
     let c = graph.add_node(
-        Node::new("c", CanvasPoint::new(480.0, 0.0), ()).with_size(CanvasSize::new(140.0, 60.0)),
+        Node::new("c", CanvasPoint::new(480.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 60.0)),
     );
     let pa = graph.add_port(Port::new(a, "p", PortDirection::Out));
     let pb_in = graph.add_port(Port::new(b, "in", PortDirection::In));
@@ -1905,8 +2043,8 @@ fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
     // Multi capacity keeps B->C in the candidate graph while evaluating C->B.
     let pc =
         graph.add_port(Port::new(c, "p", PortDirection::In).with_capacity(PortCapacity::Multi));
-    let e_ab = graph.add_edge(Edge::new(pa, pb_in));
-    let e_bc = graph.add_edge(Edge::new(pb_out, pc));
+    let e_ab = graph.add_edge(Edge::between_ports(a, pa, b, pb_in));
+    let e_bc = graph.add_edge(Edge::between_ports(b, pb_out, c, pc));
 
     let policy = GraphPolicy::default()
         .with_connection_mode(ConnectionMode::Loose)
@@ -1952,8 +2090,11 @@ fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
         &policy,
     );
     let recorder = std::cell::Cell::new(None);
-    let record_validator = |from: PortId, to: PortId| {
-        recorder.set(Some((from, to)));
+    let record_validator = |from: ConnectionEndpoint, to: ConnectionEndpoint, _k: EdgeKind| {
+        recorder.set(Some((
+            from.anchor.port_id().unwrap(),
+            to.anchor.port_id().unwrap(),
+        )));
         Ok(())
     };
     assert_eq!(
@@ -1970,9 +2111,10 @@ fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
     ctrl.cancel();
 
     // 2. connect_on_click: false (Blueprint mode) zero-drag click cancels cleanly without disconnecting or firing WireDrop
-    let mut bp_ctrl = CanvasController::new(InteractionConfig {
-        connect_on_click: false,
-        ..InteractionConfig::default()
+    let mut bp_ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.connect_on_click = false;
+        __cfg
     });
     bp_ctrl.on_port_pointer_down(
         &store,
@@ -1990,7 +2132,7 @@ fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
         None,
     );
     assert!(
-        click_up.changes.is_empty(),
+        click_up.changes().is_empty(),
         "zero-drag click must not disconnect edge"
     );
     assert!(
@@ -2030,7 +2172,7 @@ fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
 #[test]
 fn wave7_json_roundtrip_and_invalid_route_validation() {
     let mut graph: Graph = Graph::new();
-    let g_id = graph.add_node(Node::group_frame(
+    let g_id = graph.add_node(Node::container_frame(
         "group",
         CanvasRect::new(CanvasPoint::new(10.0, 20.0), CanvasSize::new(400.0, 220.0)),
         (),
@@ -2040,7 +2182,7 @@ fn wave7_json_roundtrip_and_invalid_route_validation() {
     let p1 = graph.add_port(Port::new(n1, "out", PortDirection::Out));
     let p2 = graph.add_port(Port::new(n2, "in", PortDirection::In));
     let eid = graph.add_edge(
-        Edge::new(p1, p2)
+        Edge::between_ports(n1, p1, n2, p2)
             .with_route(EdgeRoute::smooth_step().with_center(Some(CanvasPoint::new(150.0, 90.0)))),
     );
 
@@ -2048,7 +2190,7 @@ fn wave7_json_roundtrip_and_invalid_route_validation() {
     let json = store.to_json_pretty().expect("serialize json");
     let loaded: GraphStore = GraphStore::from_json(&json).expect("deserialize json");
     assert_eq!(loaded.graph().nodes.len(), 3);
-    assert!(loaded.graph().nodes[&g_id].group);
+    assert!(loaded.graph().nodes[&g_id].is_container);
     assert_eq!(loaded.graph().nodes[&g_id].z_index, -1);
     assert_eq!(
         loaded.graph().edges[&eid].route.center(),
@@ -2095,6 +2237,7 @@ fn measured_port_hit_size_drives_ports_near_and_connection_hysteresis() {
             rect_in_node: small_port_in_node,
             side: HandlePosition::Left,
         }]),
+        MeasurementKind::Canonical,
     );
 
     // Without the hit-size floor, a point 12px away with 0px extra radius misses the 4x4 rect.
@@ -2138,10 +2281,11 @@ fn measured_port_hit_size_drives_ports_near_and_connection_hysteresis() {
     );
 
     // Connection target acquisition and hysteresis honor the same expanded measured box.
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        connection_acquire_radius_px: 4.0,
-        connection_release_radius_px: 8.0,
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.connection_acquire_radius_px = 4.0;
+        __cfg.connection_release_radius_px = 8.0;
+        __cfg
     });
     let p1_center = view.port_anchor(&store, p1).unwrap().point;
     ctrl.on_port_pointer_down(
@@ -2161,7 +2305,10 @@ fn measured_port_hit_size_drives_ports_near_and_connection_hysteresis() {
         &policy,
         None,
     );
-    assert_eq!(ctrl.connection_preview_target(), Some((p2, true)));
+    assert_eq!(
+        ctrl.connection_preview_target(),
+        Some((ConnectionEndpoint::port(n2, p2), true))
+    );
 
     // 13px from anchor (still inside 28px box, outside release 8px) -> retains p2 via hysteresis.
     ctrl.on_pointer_move(
@@ -2172,7 +2319,10 @@ fn measured_port_hit_size_drives_ports_near_and_connection_hysteresis() {
         &policy,
         None,
     );
-    assert_eq!(ctrl.connection_preview_target(), Some((p2, true)));
+    assert_eq!(
+        ctrl.connection_preview_target(),
+        Some((ConnectionEndpoint::port(n2, p2), true))
+    );
 
     // 16px from anchor (outside both 28px box and release 8px) -> releases p2.
     ctrl.on_pointer_move(
@@ -2192,9 +2342,10 @@ fn nan_snap_tolerance_never_produces_spurious_snap() {
     let policy = store.policy();
     let mut view = CanvasView::new();
     view.sync_graph(&store);
-    let mut ctrl = CanvasController::new(InteractionConfig {
-        alignment_snap_px: Some(f32::NAN),
-        ..InteractionConfig::default()
+    let mut ctrl = CanvasController::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.alignment_snap_px = Some(f32::NAN);
+        __cfg
     });
     ctrl.on_node_pointer_down(
         &store,
@@ -2216,7 +2367,7 @@ fn nan_snap_tolerance_never_produces_spurious_snap() {
     assert!(ctrl.presentation(&store, &view).alignment_guides.is_empty());
     let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(40.0, 78.0), &policy, None);
     assert_eq!(
-        up.changes,
+        up.changes(),
         vec![GraphChange::MoveNodes(vec![(
             n1,
             CanvasPoint::new(0.0, 38.0)
@@ -2233,24 +2384,24 @@ fn scene_graph() -> (
     jellyflow::EdgeId,
 ) {
     let mut graph = Graph::new();
-    let group = graph.add_node(Node::group_frame(
+    let group = graph.add_node(Node::container_frame(
         "group",
         CanvasRect::new(CanvasPoint::default(), CanvasSize::new(620.0, 300.0)),
         (),
     ));
     let start = graph.add_node(
         Node::new("source", CanvasPoint::new(40.0, 50.0), ())
-            .with_size(CanvasSize::new(100.0, 80.0))
+            .with_fixed_size(CanvasSize::new(100.0, 80.0))
             .with_resizable(true),
     );
     let end = graph.add_node(
         Node::new("target", CanvasPoint::new(400.0, 50.0), ())
-            .with_size(CanvasSize::new(120.0, 80.0)),
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
     );
     let from = graph.add_port(Port::new(start, "out", PortDirection::Out));
     let to = graph.add_port(Port::new(end, "in", PortDirection::In));
     let edge = graph.add_edge(
-        Edge::new(from, to)
+        Edge::between_ports(start, from, end, to)
             .with_label("condition")
             .with_route(EdgeRoute::smooth_step()),
     );
@@ -2265,7 +2416,7 @@ fn scene_picking_follows_all_five_paint_layers() {
     let mut graph = store.graph().clone();
     let foreground = graph.add_node(
         Node::new("cover", CanvasPoint::new(210.0, 65.0), ())
-            .with_size(CanvasSize::new(50.0, 50.0)),
+            .with_fixed_size(CanvasSize::new(50.0, 50.0)),
     );
     let store = GraphStore::new(graph);
     let mut view = CanvasView::new();
@@ -2283,6 +2434,7 @@ fn scene_picking_follows_all_five_paint_layers() {
             ),
             side: HandlePosition::Left,
         }]),
+        MeasurementKind::Canonical,
     );
     let inside_handle = ViewPoint::new(422.0, 85.0);
     assert_eq!(view.pick_port(&store, inside_handle, 1.0, |_| true), None);
@@ -2346,8 +2498,13 @@ fn idle_hover_refreshes_dirty_routes_and_reuses_the_cache() {
     view.set_node_geometry(
         &store,
         end,
-        bounds.translated(CanvasPoint::new(10.0, 75.0)).unwrap(),
-        None,
+        bounds,
+        Some(&[MeasuredPort {
+            id: to,
+            rect_in_node: CanvasRect::new(CanvasPoint::new(0.0, 62.0), CanvasSize::new(12.0, 12.0)),
+            side: HandlePosition::Left,
+        }]),
+        MeasurementKind::Canonical,
     );
     let target = view.port_anchor(&store, to).unwrap();
     assert_ne!(target, old_target);
@@ -2382,7 +2539,7 @@ fn deleted_hover_targets_are_absent_from_presentation() {
     );
     store.disconnect(edge).unwrap();
     assert_eq!(controller.presentation(&store, &view).hovered_edge, None);
-    controller.prune_hover(&store);
+    controller.prune_hover(&store, &view);
     assert!(store.undo());
     assert_eq!(controller.presentation(&store, &view).hovered_edge, None);
     view.sync_graph(&store);
@@ -2397,7 +2554,7 @@ fn deleted_hover_targets_are_absent_from_presentation() {
     );
     store.remove_port(port).unwrap();
     assert_eq!(controller.presentation(&store, &view).hovered_port, None);
-    controller.prune_hover(&store);
+    controller.prune_hover(&store, &view);
     assert!(store.undo());
     assert_eq!(controller.presentation(&store, &view).hovered_port, None);
 }
@@ -2411,17 +2568,18 @@ fn layout_plan_mounts_measure_only_and_projects_drag_resize_and_knobs() {
     let far = graph.add_node(Node::new("auto", CanvasPoint::new(3000.0, 0.0), ()));
     graph.add_node(
         Node::new("explicit", CanvasPoint::new(3600.0, 0.0), ())
-            .with_size(CanvasSize::new(120.0, 80.0)),
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
     );
     let store = GraphStore::new(graph);
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     view.selection.nodes.insert(start);
     view.selection.edges.insert(edge);
-    let options = RenderLayoutOptions {
-        viewport_size: ViewSize::new(800.0, 600.0),
-        include_unmeasured_offscreen: true,
-        ..RenderLayoutOptions::default()
+    let options = {
+        let mut __cfg = RenderLayoutOptions::default();
+        __cfg.viewport_size = ViewSize::new(800.0, 600.0);
+        __cfg.include_unmeasured_offscreen = true;
+        __cfg
     };
     let mut presentation = InteractionPresentation::default();
     let plan = view.build_render_layout_plan(&store, &presentation, &store.policy(), options);
@@ -2435,7 +2593,7 @@ fn layout_plan_mounts_measure_only_and_projects_drag_resize_and_knobs() {
         (NodeLayer::MeasureOnly, far)
     );
     assert_eq!(plan.measure_only_nodes.len(), 1);
-    assert_eq!(plan.resize_handles.len(), 4);
+    assert_eq!(plan.resize_handles.len(), 8);
     assert_eq!(plan.edge_labels[0].edge, edge);
     assert!(plan.edge_labels[0].has_bend_handle);
     assert_eq!(
@@ -2455,17 +2613,13 @@ fn layout_plan_mounts_measure_only_and_projects_drag_resize_and_knobs() {
         node: end,
         rect: CanvasRect::new(pos, size),
         pos,
-        size,
+        sizing: NodeSizing::fixed_size(size),
     });
-    let moved = view.build_render_layout_plan(
-        &store,
-        &presentation,
-        &store.policy(),
-        RenderLayoutOptions {
-            min_resize_handle_extent_px: 110.0,
-            ..options
-        },
-    );
+    let moved = view.build_render_layout_plan(&store, &presentation, &store.policy(), {
+        let mut __cfg = RenderLayoutOptions::default();
+        __cfg.min_resize_handle_extent_px = 110.0;
+        __cfg
+    });
     let dragging = moved
         .foreground_nodes
         .iter()
@@ -2483,16 +2637,12 @@ fn layout_plan_mounts_measure_only_and_projects_drag_resize_and_knobs() {
     assert_eq!(resized.explicit_size, Some(size));
     assert!(moved.resize_handles.is_empty());
 
-    let overview = view.build_render_layout_plan(
-        &store,
-        &presentation,
-        &store.policy(),
-        RenderLayoutOptions {
-            include_unmeasured_offscreen: false,
-            overview_zoom_threshold: Some(1.1),
-            ..options
-        },
-    );
+    let overview = view.build_render_layout_plan(&store, &presentation, &store.policy(), {
+        let mut __cfg = RenderLayoutOptions::default();
+        __cfg.include_unmeasured_offscreen = false;
+        __cfg.overview_zoom_threshold = Some(1.1);
+        __cfg
+    });
     assert!(overview.overview_mode);
     assert!(overview.resize_handles.is_empty());
     assert!(overview.measure_only_nodes.is_empty());
@@ -2521,6 +2671,7 @@ fn paint_plan_uses_post_measurement_cached_paths_and_hides_reconnects() {
             ),
             side: HandlePosition::Left,
         }]),
+        MeasurementKind::Canonical,
     );
     let plan = view.build_edge_paint_plan(&store, size, &presentation);
     let item = &plan.resting_edges[0];
@@ -2556,7 +2707,7 @@ fn paint_plan_uses_post_measurement_cached_paths_and_hides_reconnects() {
     let reconnecting = controller.presentation(&store, &view);
     assert_eq!(
         reconnecting.connection_preview.as_ref().unwrap().from_port,
-        target
+        Some(target)
     );
     let hidden = view.build_edge_paint_plan(&store, size, &reconnecting);
     assert!(hidden.resting_edges.is_empty() && hidden.elevated_edges.is_empty());
@@ -2576,12 +2727,19 @@ fn minimap_round_trip_and_frozen_drag_use_the_same_projection() {
     presentation.drag_delta = CanvasPoint::new(40.0, 30.0);
     let world = MiniMapProjection::world_bounds(&store, &view, &presentation, size).unwrap();
     let projection = MiniMapProjection::build(world, panel, 10.0).unwrap();
-    let scene = build_minimap_scene(&store, &view, &presentation, size, projection, true);
-    assert_eq!(scene.groups[0].node, group);
+    let scene = build_minimap_scene(
+        &store,
+        &view,
+        &presentation,
+        size,
+        projection,
+        jellyflow::MiniMapOptions::with_edges(true),
+    );
+    assert_eq!(scene.containers[0].node, group);
     assert_eq!(scene.nodes.len(), 2);
     assert_eq!(
         scene.edges[0].0,
-        projection.canvas_to_minimap(CanvasPoint::new(180.0, 120.0))
+        projection.canvas_to_minimap(CanvasPoint::new(130.0, 120.0))
     );
     let target = CanvasPoint::new(620.0, 380.0);
     let cursor = projection.canvas_to_minimap(target);
@@ -2593,7 +2751,14 @@ fn minimap_round_trip_and_frozen_drag_use_the_same_projection() {
         view.viewport.screen_point_for_canvas(target),
         Some(ViewPoint::new(400.0, 300.0)),
     );
-    let moved = build_minimap_scene(&store, &view, &presentation, size, projection, false);
+    let moved = build_minimap_scene(
+        &store,
+        &view,
+        &presentation,
+        size,
+        projection,
+        jellyflow::MiniMapOptions::with_edges(false),
+    );
     assert_ne!(moved.viewport_rect, scene.viewport_rect);
     assert_eq!(moved.nodes, scene.nodes);
     assert!(moved.edges.is_empty());
@@ -2616,7 +2781,7 @@ fn malformed_nodes_do_not_hide_valid_content_bounds_or_minimap() {
     ];
     let ids = std::array::from_fn::<_, 4, _>(|index| {
         let (pos, size) = ids[index];
-        let mut node = Node::new("external", pos, ()).with_size(size);
+        let mut node = Node::new("external", pos, ()).with_fixed_size(size);
         node.id = NodeId::from_u128(index as u128 + 1);
         graph.add_node(node)
     });
@@ -2636,7 +2801,14 @@ fn malformed_nodes_do_not_hide_valid_content_bounds_or_minimap() {
     assert_eq!(Some(world), expected.union(visible).unwrap().expand(60.0));
     let panel = ViewRect::new(ViewPoint::new(1.0, 2.0), ViewSize::new(160.0, 110.0));
     let projection = MiniMapProjection::build(world, panel, 8.0).unwrap();
-    let scene = build_minimap_scene(&graph, &view, &presentation, size, projection, false);
+    let scene = build_minimap_scene(
+        &graph,
+        &view,
+        &presentation,
+        size,
+        projection,
+        jellyflow::MiniMapOptions::with_edges(false),
+    );
     assert_eq!(
         scene.nodes.iter().map(|item| item.node).collect::<Vec<_>>(),
         ids[2..]
@@ -2683,17 +2855,13 @@ fn minimap_world_projection_stays_inside_tiny_panels() {
     view.sync_graph(&store);
     view.selection.select_node(node, SelectionMode::Replace);
     let pres = CanvasController::default().presentation(&store, &view);
-    let plan = view.build_render_layout_plan(
-        &store,
-        &pres,
-        &store.policy(),
-        jellyflow::RenderLayoutOptions {
-            viewport_size: ViewSize::new(800.0, 600.0),
-            min_resize_handle_extent_px: -10.0,
-            ..jellyflow::RenderLayoutOptions::default()
-        },
-    );
-    assert_eq!(plan.resize_handles.len(), 4);
+    let plan = view.build_render_layout_plan(&store, &pres, &store.policy(), {
+        let mut __cfg = jellyflow::RenderLayoutOptions::default();
+        __cfg.viewport_size = ViewSize::new(800.0, 600.0);
+        __cfg.min_resize_handle_extent_px = -10.0;
+        __cfg
+    });
+    assert_eq!(plan.resize_handles.len(), 8);
 }
 
 #[test]
@@ -2929,16 +3097,18 @@ fn input_session_capture_remains_consistent_across_adversarial_event_sequences()
                         mods
                     };
                     assert_eq!(session.on_space_key_down(space_mods), !space_mods.any());
-                    jellyflow::SessionEffects {
-                        needs_tick: session.needs_tick(),
-                        ..jellyflow::SessionEffects::default()
+                    {
+                        let mut __e = jellyflow::SessionEffects::default();
+                        __e.needs_tick = session.needs_tick();
+                        __e
                     }
                 }
                 17 => {
                     session.on_space_key_up();
-                    jellyflow::SessionEffects {
-                        needs_tick: session.needs_tick(),
-                        ..jellyflow::SessionEffects::default()
+                    {
+                        let mut __e = jellyflow::SessionEffects::default();
+                        __e.needs_tick = session.needs_tick();
+                        __e
                     }
                 }
                 19 => session.on_wheel(
@@ -3231,9 +3401,10 @@ fn camera_ignores_empty_or_invalid_scroll_input_and_clamps_large_wheel_deltas() 
 fn default_bindings_follow_interaction_config_until_a_profile_is_selected() {
     use jellyflow::{CanvasInputSession, InputPreset};
 
-    let mut session = CanvasInputSession::new(InteractionConfig {
-        connect_on_click: false,
-        ..InteractionConfig::default()
+    let mut session = CanvasInputSession::new({
+        let mut __cfg = InteractionConfig::default();
+        __cfg.connect_on_click = false;
+        __cfg
     });
     assert!(!session.bindings().connect_on_click);
     session.set_interaction_config(InteractionConfig::default());
@@ -3247,7 +3418,7 @@ fn default_bindings_follow_interaction_config_until_a_profile_is_selected() {
 #[test]
 fn node_focus_traverses_reading_order_and_cardinal_neighbors() {
     let mut graph = Graph::<(), (), ()>::new();
-    let group = graph.add_node(Node::group_frame(
+    let group = graph.add_node(Node::container_frame(
         "group",
         CanvasRect::new(CanvasPoint::default(), CanvasSize::new(600.0, 400.0)),
         (),

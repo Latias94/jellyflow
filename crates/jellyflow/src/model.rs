@@ -5,6 +5,202 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 
+/// Sizing mode along one axis (width or height) for a node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AxisSize {
+    /// Content-measured dimension owned by the UI layout pass.
+    #[default]
+    Auto,
+    /// Explicit authored dimension in canvas units.
+    Fixed { value: f32 },
+    /// Content-measured dimension clamped within optional `[min, max]` bounds.
+    Range {
+        #[serde(default)]
+        min: Option<f32>,
+        #[serde(default)]
+        max: Option<f32>,
+    },
+}
+
+impl AxisSize {
+    #[must_use]
+    pub const fn fixed(value: f32) -> Self {
+        Self::Fixed { value }
+    }
+
+    #[must_use]
+    pub const fn range(min: Option<f32>, max: Option<f32>) -> Self {
+        Self::Range { min, max }
+    }
+
+    #[must_use]
+    pub const fn fixed_value(self) -> Option<f32> {
+        match self {
+            Self::Fixed { value } => Some(value),
+            Self::Auto | Self::Range { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Fixed { value } => value.is_finite() && value > 0.0,
+            Self::Range { min, max } => {
+                let min_ok = min.is_none_or(|v| v.is_finite() && v > 0.0);
+                let max_ok = max.is_none_or(|v| v.is_finite() && v > 0.0);
+                let order_ok = match (min, max) {
+                    (Some(lo), Some(hi)) => lo <= hi,
+                    _ => true,
+                };
+                min_ok && max_ok && order_ok
+            }
+        }
+    }
+
+    /// Resolves this axis given an optional measured extent and fallback default.
+    #[must_use]
+    pub fn resolve(self, measured: Option<f32>, fallback: f32) -> f32 {
+        match self {
+            Self::Fixed { value } => value,
+            Self::Range { min, max } => {
+                let mut value = measured
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(fallback);
+                if let Some(lo) = min.filter(|v| v.is_finite() && *v > 0.0) {
+                    value = value.max(lo);
+                }
+                if let Some(hi) = max.filter(|v| v.is_finite() && *v > 0.0) {
+                    value = value.min(hi);
+                }
+                value
+            }
+            Self::Auto => measured
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(fallback),
+        }
+    }
+}
+
+/// Per-axis authored sizing constraints for a node.
+///
+/// Enables both fully auto-sized cards, fully fixed frames, and fixed-width / auto-height
+/// rich-text excerpt cards (`NodeSizing::fixed_width(320.0)`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeSizing {
+    #[serde(default)]
+    pub width: AxisSize,
+    #[serde(default)]
+    pub height: AxisSize,
+}
+
+impl NodeSizing {
+    #[must_use]
+    pub const fn auto() -> Self {
+        Self {
+            width: AxisSize::Auto,
+            height: AxisSize::Auto,
+        }
+    }
+
+    #[must_use]
+    pub const fn fixed(width: f32, height: f32) -> Self {
+        Self {
+            width: AxisSize::Fixed { value: width },
+            height: AxisSize::Fixed { value: height },
+        }
+    }
+
+    #[must_use]
+    pub const fn fixed_size(size: CanvasSize) -> Self {
+        Self::fixed(size.width, size.height)
+    }
+
+    /// Fixed width with content-driven auto height (ideal for note and excerpt cards).
+    #[must_use]
+    pub const fn fixed_width(width: f32) -> Self {
+        Self {
+            width: AxisSize::Fixed { value: width },
+            height: AxisSize::Auto,
+        }
+    }
+
+    #[must_use]
+    pub const fn fixed_height(height: f32) -> Self {
+        Self {
+            width: AxisSize::Auto,
+            height: AxisSize::Fixed { value: height },
+        }
+    }
+
+    #[must_use]
+    pub const fn explicit_width(self) -> Option<f32> {
+        self.width.fixed_value()
+    }
+
+    #[must_use]
+    pub const fn explicit_height(self) -> Option<f32> {
+        self.height.fixed_value()
+    }
+
+    /// Returns `Some(size)` only when both axes are explicitly `Fixed`.
+    #[must_use]
+    pub const fn explicit_size(self) -> Option<CanvasSize> {
+        match (self.width.fixed_value(), self.height.fixed_value()) {
+            (Some(width), Some(height)) => Some(CanvasSize::new(width, height)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.width.is_valid() && self.height.is_valid()
+    }
+
+    #[must_use]
+    pub fn resolve(self, measured: Option<CanvasSize>, fallback: CanvasSize) -> CanvasSize {
+        CanvasSize::new(
+            self.width
+                .resolve(measured.map(|s| s.width), fallback.width),
+            self.height
+                .resolve(measured.map(|s| s.height), fallback.height),
+        )
+    }
+}
+
+/// Preferred horizontal wing for bilateral mindmap branches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchSide {
+    #[default]
+    Auto,
+    Left,
+    Right,
+}
+
+/// Movement boundary constraint for a node on the canvas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum NodeExtent {
+    #[default]
+    Unbounded,
+    /// Clamps node movement inside its assigned `container` node rectangle.
+    Container,
+    /// Clamps node movement inside an explicit canvas-space rectangle.
+    Rect(CanvasRect),
+}
+
+impl NodeExtent {
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Unbounded | Self::Container => true,
+            Self::Rect(rect) => rect.is_positive_finite(),
+        }
+    }
+}
+
 /// Port connection direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +248,16 @@ impl HandlePosition {
             PortDirection::Out => Self::Right,
         }
     }
+
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Right => Self::Left,
+            Self::Bottom => Self::Top,
+            Self::Left => Self::Right,
+        }
+    }
 }
 
 /// One end of an edge.
@@ -86,6 +292,110 @@ impl EdgeReconnectable {
     }
 }
 
+/// Dynamic floating anchor strategy when an edge attaches directly to a node perimeter without a port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatingStrategy {
+    /// Picks the nearest of the four sides based on the relative vector between node centers.
+    #[default]
+    NearestSide,
+    /// Intersects the exact center-to-center ray with the node's bounding rectangle.
+    RectIntersection,
+    /// Horizontal mindmap/flow preference: picks `Right` or `Left` automatically.
+    HorizontalAuto,
+    /// Vertical org-chart preference: picks `Bottom` or `Top` automatically.
+    VerticalAuto,
+}
+
+const fn default_anchor_ratio() -> f32 {
+    0.5
+}
+
+/// Attachment point specification for one endpoint of an [`Edge`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum EdgeAnchor {
+    /// Explicit typed port belonging to the endpoint's node.
+    Port(PortId),
+    /// Fixed side on the endpoint's node rectangle at normalized `ratio` in `[0.0, 1.0]`.
+    NodeSide {
+        side: HandlePosition,
+        #[serde(default = "default_anchor_ratio")]
+        ratio: f32,
+    },
+    /// Dynamically computed perimeter attachment point.
+    Floating(#[serde(default)] FloatingStrategy),
+}
+
+impl Default for EdgeAnchor {
+    fn default() -> Self {
+        Self::Floating(FloatingStrategy::NearestSide)
+    }
+}
+
+impl EdgeAnchor {
+    #[must_use]
+    pub const fn port(id: PortId) -> Self {
+        Self::Port(id)
+    }
+
+    #[must_use]
+    pub const fn side(side: HandlePosition) -> Self {
+        Self::NodeSide { side, ratio: 0.5 }
+    }
+
+    #[must_use]
+    pub const fn side_at(side: HandlePosition, ratio: f32) -> Self {
+        Self::NodeSide { side, ratio }
+    }
+
+    #[must_use]
+    pub const fn floating(strategy: FloatingStrategy) -> Self {
+        Self::Floating(strategy)
+    }
+
+    #[must_use]
+    pub const fn port_id(self) -> Option<PortId> {
+        match self {
+            Self::Port(id) => Some(id),
+            Self::NodeSide { .. } | Self::Floating(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Port(_) | Self::Floating(_) => true,
+            Self::NodeSide { ratio, .. } => ratio.is_finite() && (0.0..=1.0).contains(&ratio),
+        }
+    }
+}
+
+/// Semantic role of an edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    /// Standard directed dataflow or workflow connection.
+    #[default]
+    Flow,
+    /// Structural parent-child branch connector.
+    Structural,
+    /// Associative cross-reference link (excluded from tree layout; supports fold proxying).
+    Reference,
+}
+
+/// Built-in semantic marker shape for an edge endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeMarkerKind {
+    #[default]
+    None,
+    Arrow,
+    ArrowClosed,
+    Circle,
+    Diamond,
+}
+
 /// Visual routing style for an edge.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -113,10 +423,23 @@ pub enum EdgeRoute {
         #[serde(default)]
         center: Option<CanvasPoint>,
     },
+    /// Organic mindmap S-curve branch with optional rounded spine junction.
+    MindmapBranch {
+        #[serde(default = "default_mindmap_curvature")]
+        curvature: f32,
+        #[serde(default)]
+        underline: bool,
+    },
+    /// Piecewise polyline connecting source, optional waypoints, and target.
+    Polyline,
 }
 
 const fn default_bezier_curvature() -> f32 {
     EdgeRoute::DEFAULT_BEZIER_CURVATURE
+}
+
+const fn default_mindmap_curvature() -> f32 {
+    EdgeRoute::DEFAULT_MINDMAP_CURVATURE
 }
 
 const fn default_orthogonal_offset() -> f32 {
@@ -132,15 +455,51 @@ const fn default_smooth_step_radius() -> f32 {
 }
 
 impl EdgeRoute {
-    pub const DEFAULT_BEZIER_CURVATURE: f32 = 0.25;
+    pub const DEFAULT_BEZIER_CURVATURE: f32 = 0.48;
+    pub const DEFAULT_MINDMAP_CURVATURE: f32 = 0.45;
     pub const DEFAULT_ORTHOGONAL_OFFSET: f32 = 20.0;
     pub const DEFAULT_STEP_POSITION: f32 = 0.5;
-    pub const DEFAULT_SMOOTH_STEP_RADIUS: f32 = 5.0;
+    pub const DEFAULT_SMOOTH_STEP_RADIUS: f32 = 10.0;
 
     #[must_use]
     pub const fn bezier() -> Self {
         Self::Bezier {
             curvature: Self::DEFAULT_BEZIER_CURVATURE,
+        }
+    }
+
+    /// Fluid Blender/Unreal-inspired Shader Graph & Blueprint spline wire (`curvature = 0.50`).
+    #[must_use]
+    pub const fn shader_noodle() -> Self {
+        Self::Bezier { curvature: 0.50 }
+    }
+
+    /// Low-curving taut Shader Graph wire for dense multi-port patches (`curvature = 0.18`).
+    #[must_use]
+    pub const fn shader_taut() -> Self {
+        Self::Bezier { curvature: 0.18 }
+    }
+
+    /// Clean medium-tension Bezier wire for AI workflows and pipelines (`curvature = 0.38`).
+    #[must_use]
+    pub const fn workflow_bezier() -> Self {
+        Self::Bezier { curvature: 0.38 }
+    }
+
+    /// Soft conceptual cross-link wire paired with floating perimeter anchors (`curvature = 0.32`).
+    #[must_use]
+    pub const fn reference_link() -> Self {
+        Self::Bezier { curvature: 0.32 }
+    }
+
+    /// Modern rounded orthogonal connector for structured workflows and architecture diagrams.
+    #[must_use]
+    pub const fn workflow_smooth_step() -> Self {
+        Self::SmoothStep {
+            offset: 22.0,
+            step_position: Self::DEFAULT_STEP_POSITION,
+            border_radius: 12.0,
+            center: None,
         }
     }
 
@@ -163,28 +522,37 @@ impl EdgeRoute {
         }
     }
 
-    /// Returns `true` for orthogonal and smooth-step routes that support an interactive midpoint
-    /// bend handle (`center`).
+    #[must_use]
+    pub const fn mindmap_branch() -> Self {
+        Self::MindmapBranch {
+            curvature: Self::DEFAULT_MINDMAP_CURVATURE,
+            underline: false,
+        }
+    }
+
     #[must_use]
     pub const fn supports_bend_handle(self) -> bool {
         matches!(self, Self::Orthogonal { .. } | Self::SmoothStep { .. })
     }
 
-    /// Returns the explicit custom midpoint center, if set on an orthogonal or smooth-step route.
     #[must_use]
     pub const fn center(self) -> Option<CanvasPoint> {
         match self {
             Self::Orthogonal { center, .. } | Self::SmoothStep { center, .. } => center,
-            Self::Straight | Self::Bezier { .. } => None,
+            Self::Straight | Self::Bezier { .. } | Self::MindmapBranch { .. } | Self::Polyline => {
+                None
+            }
         }
     }
 
-    /// Returns `true` when all numeric parameters of this route are finite and within valid ranges.
     #[must_use]
     pub fn is_valid(self) -> bool {
         match self {
-            Self::Straight => true,
+            Self::Straight | Self::Polyline => true,
             Self::Bezier { curvature } => curvature.is_finite() && curvature >= 0.0,
+            Self::MindmapBranch { curvature, .. } => {
+                curvature.is_finite() && (0.0..=1.0).contains(&curvature)
+            }
             Self::Orthogonal {
                 offset,
                 step_position,
@@ -213,8 +581,6 @@ impl EdgeRoute {
         }
     }
 
-    /// Returns a copy of this route with its optional midpoint `center` updated (no-op for
-    /// `Straight` and `Bezier`).
     #[must_use]
     pub const fn with_center(self, center: Option<CanvasPoint>) -> Self {
         match self {
@@ -249,7 +615,7 @@ impl Default for EdgeRoute {
     }
 }
 
-/// A real graph port belonging to a node, with generic application metadata `P`.
+/// An optional typed graph port belonging to a node, with generic application metadata `P`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Port<P = ()> {
     pub id: PortId,
@@ -315,19 +681,44 @@ impl<P> Port<P> {
     }
 }
 
-/// A graph node with generic application payload `N`.
+/// A graph node with generic application payload `N` and orthogonal tri-axis topology metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node<N = ()> {
     pub id: NodeId,
-    /// Open application-defined kind identifier (e.g. `"shader.multiply"`, `"workflow.llm"`).
+    /// Open application-defined kind identifier (e.g. `"note.excerpt"`, `"shader.multiply"`).
     pub kind: String,
+    /// Position in canvas space (always canonical world coordinates).
     pub pos: CanvasPoint,
-    /// Optional explicit authored size. `None` lets the UI framework auto-size the node.
+    /// Per-axis authored sizing constraints (`Auto`, `Fixed`, or `Range`).
     #[serde(default)]
-    pub size: Option<CanvasSize>,
+    pub sizing: NodeSizing,
     /// Normalized anchor origin in `[0.0, 1.0]` (`(0.0, 0.0)` = top-left).
     #[serde(default)]
     pub origin: (f32, f32),
+    /// Axis 1: Optional ordered mindmap/tree parent node.
+    #[serde(default)]
+    pub branch_parent: Option<NodeId>,
+    /// Axis 1: Explicit deterministic sibling order under `branch_parent` (or among roots).
+    #[serde(default)]
+    pub sibling_order: i64,
+    /// Axis 1: Preferred horizontal wing in bilateral mindmap layouts.
+    #[serde(default)]
+    pub branch_side: BranchSide,
+    /// Axis 1: Document-persisted default fold state for descendants under `branch_parent`.
+    #[serde(default)]
+    pub collapsed: bool,
+    /// Axis 2: Optional enclosing canvas container/frame node.
+    #[serde(default)]
+    pub container: Option<NodeId>,
+    /// Axis 2: Movement clamp boundary (`Unbounded`, `Container`, or `Rect`).
+    #[serde(default)]
+    pub extent: NodeExtent,
+    /// Axis 2: Automatically grows `container` bounds when this node moves/resizes past its edge.
+    #[serde(default)]
+    pub expand_container: bool,
+    /// Marks this node as a canvas container/frame capable of owning child nodes.
+    #[serde(default)]
+    pub is_container: bool,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -338,14 +729,9 @@ pub struct Node<N = ()> {
     pub deletable: Option<bool>,
     #[serde(default)]
     pub resizable: Option<bool>,
-    /// Layer band (`< 0` = backdrop group/comment frames rendered behind resting edges and normal
-    /// nodes; `0` = standard nodes; `> 0` = foreground annotations).
+    /// Base layer band (`< 0` = backdrop frames; `0` = standard nodes; `> 0` = foreground).
     #[serde(default)]
     pub z_index: i32,
-    /// Marks this node as a spatial group/comment frame: dragging it carries draggable nodes with
-    /// strictly higher `z_index` whose centers lie inside its bounds.
-    #[serde(default)]
-    pub group: bool,
     pub data: N,
 }
 
@@ -356,27 +742,34 @@ impl<N> Node<N> {
             id: NodeId::new(),
             kind: kind.into(),
             pos,
-            size: None,
+            sizing: NodeSizing::auto(),
             origin: (0.0, 0.0),
+            branch_parent: None,
+            sibling_order: 0,
+            branch_side: BranchSide::Auto,
+            collapsed: false,
+            container: None,
+            extent: NodeExtent::Unbounded,
+            expand_container: false,
+            is_container: false,
             hidden: false,
             draggable: None,
             selectable: None,
             deletable: None,
             resizable: None,
             z_index: 0,
-            group: false,
             data,
         }
     }
 
-    /// Creates a resizable backdrop group/comment frame spanning `bounds` at `z_index = -1`.
+    /// Creates a resizable backdrop container/group frame spanning `bounds` at `z_index = -1`.
     #[must_use]
-    pub fn group_frame(kind: impl Into<String>, bounds: CanvasRect, data: N) -> Self {
+    pub fn container_frame(kind: impl Into<String>, bounds: CanvasRect, data: N) -> Self {
         Self::new(kind, bounds.origin, data)
-            .with_size(bounds.size)
+            .with_fixed_size(bounds.size)
             .with_z_index(-1)
             .with_resizable(true)
-            .with_group(true)
+            .with_is_container(true)
     }
 
     #[must_use]
@@ -386,14 +779,75 @@ impl<N> Node<N> {
     }
 
     #[must_use]
-    pub const fn with_size(mut self, size: CanvasSize) -> Self {
-        self.size = Some(size);
+    pub const fn with_sizing(mut self, sizing: NodeSizing) -> Self {
+        self.sizing = sizing;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_fixed_size(mut self, size: CanvasSize) -> Self {
+        self.sizing = NodeSizing::fixed_size(size);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_fixed_width(mut self, width: f32) -> Self {
+        self.sizing = NodeSizing::fixed_width(width);
         self
     }
 
     #[must_use]
     pub const fn with_origin(mut self, origin: (f32, f32)) -> Self {
         self.origin = origin;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_branch_parent(mut self, parent: NodeId, sibling_order: i64) -> Self {
+        self.branch_parent = Some(parent);
+        self.sibling_order = sibling_order;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_sibling_order(mut self, sibling_order: i64) -> Self {
+        self.sibling_order = sibling_order;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_branch_side(mut self, side: BranchSide) -> Self {
+        self.branch_side = side;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_container(mut self, container: NodeId) -> Self {
+        self.container = Some(container);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_extent(mut self, extent: NodeExtent) -> Self {
+        self.extent = extent;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expand_container(mut self, expand: bool) -> Self {
+        self.expand_container = expand;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_is_container(mut self, is_container: bool) -> Self {
+        self.is_container = is_container;
         self
     }
 
@@ -409,16 +863,14 @@ impl<N> Node<N> {
         self
     }
 
+    /// Computes this node's canvas rectangle given optional measured dimensions and a fallback size.
     #[must_use]
-    pub const fn with_group(mut self, group: bool) -> Self {
-        self.group = group;
-        self
-    }
-
-    /// Computes this node's canvas rectangle given a fallback size when `self.size` is `None`.
-    #[must_use]
-    pub fn rect_with_fallback(&self, fallback: CanvasSize) -> CanvasRect {
-        let size = self.size.unwrap_or(fallback);
+    pub fn rect_with_fallback(
+        &self,
+        measured: Option<CanvasSize>,
+        fallback: CanvasSize,
+    ) -> CanvasRect {
+        let size = self.sizing.resolve(measured, fallback);
         let origin = normalized_origin(self.origin);
         CanvasRect::new(
             CanvasPoint::new(
@@ -430,14 +882,26 @@ impl<N> Node<N> {
     }
 }
 
-/// A directed edge connecting two real graph ports, with generic payload `E`.
+/// A directed edge anchored on two nodes, with optional port handles or dynamic perimeter anchors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Edge<E = ()> {
     pub id: EdgeId,
-    pub from: PortId,
-    pub to: PortId,
+    pub source: NodeId,
+    pub target: NodeId,
+    #[serde(default)]
+    pub source_anchor: EdgeAnchor,
+    #[serde(default)]
+    pub target_anchor: EdgeAnchor,
+    #[serde(default)]
+    pub kind: EdgeKind,
     #[serde(default)]
     pub route: EdgeRoute,
+    #[serde(default)]
+    pub waypoints: Vec<CanvasPoint>,
+    #[serde(default)]
+    pub source_marker: EdgeMarkerKind,
+    #[serde(default)]
+    pub target_marker: EdgeMarkerKind,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -450,30 +914,77 @@ pub struct Edge<E = ()> {
     pub reconnectable: Option<EdgeReconnectable>,
     #[serde(default)]
     pub interaction_width: Option<f32>,
+    #[serde(default)]
+    pub z_index: Option<i32>,
     pub data: E,
 }
 
 impl<E: Default> Edge<E> {
+    /// Creates a floating node-to-node flow edge without requiring any ports.
     #[must_use]
-    pub fn new(from: PortId, to: PortId) -> Self {
-        Self::with_data(from, to, E::default())
+    pub fn between_nodes(source: NodeId, target: NodeId) -> Self {
+        Self::with_anchors(
+            source,
+            EdgeAnchor::Floating(FloatingStrategy::NearestSide),
+            target,
+            EdgeAnchor::Floating(FloatingStrategy::NearestSide),
+            E::default(),
+        )
+    }
+
+    /// Creates a floating cross-reference link (`EdgeKind::Reference`) with a target arrow marker.
+    #[must_use]
+    pub fn reference(source: NodeId, target: NodeId) -> Self {
+        Self::between_nodes(source, target)
+            .with_kind(EdgeKind::Reference)
+            .with_target_marker(EdgeMarkerKind::Arrow)
+    }
+
+    /// Creates a typed port-to-port edge between two owning nodes.
+    #[must_use]
+    pub fn between_ports(
+        source_node: NodeId,
+        source_port: PortId,
+        target_node: NodeId,
+        target_port: PortId,
+    ) -> Self {
+        Self::with_anchors(
+            source_node,
+            EdgeAnchor::Port(source_port),
+            target_node,
+            EdgeAnchor::Port(target_port),
+            E::default(),
+        )
     }
 }
 
 impl<E> Edge<E> {
     #[must_use]
-    pub fn with_data(from: PortId, to: PortId, data: E) -> Self {
+    pub fn with_anchors(
+        source: NodeId,
+        source_anchor: EdgeAnchor,
+        target: NodeId,
+        target_anchor: EdgeAnchor,
+        data: E,
+    ) -> Self {
         Self {
             id: EdgeId::new(),
-            from,
-            to,
+            source,
+            target,
+            source_anchor,
+            target_anchor,
+            kind: EdgeKind::Flow,
             route: EdgeRoute::default(),
+            waypoints: Vec::new(),
+            source_marker: EdgeMarkerKind::None,
+            target_marker: EdgeMarkerKind::Arrow,
             label: None,
             hidden: false,
             selectable: None,
             deletable: None,
             reconnectable: None,
             interaction_width: None,
+            z_index: None,
             data,
         }
     }
@@ -485,8 +996,32 @@ impl<E> Edge<E> {
     }
 
     #[must_use]
+    pub const fn with_kind(mut self, kind: EdgeKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    #[must_use]
     pub const fn with_route(mut self, route: EdgeRoute) -> Self {
         self.route = route;
+        self
+    }
+
+    #[must_use]
+    pub fn with_waypoints(mut self, waypoints: Vec<CanvasPoint>) -> Self {
+        self.waypoints = waypoints;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_source_marker(mut self, marker: EdgeMarkerKind) -> Self {
+        self.source_marker = marker;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_target_marker(mut self, marker: EdgeMarkerKind) -> Self {
+        self.target_marker = marker;
         self
     }
 
@@ -495,13 +1030,24 @@ impl<E> Edge<E> {
         self.label = Some(label.into());
         self
     }
+
+    #[must_use]
+    pub const fn with_z_index(mut self, z_index: i32) -> Self {
+        self.z_index = Some(z_index);
+        self
+    }
 }
 
-/// Portable, serializable node-graph document with typed node, edge, and port payloads.
+/// Portable, serializable node-graph and spatial-knowledge document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "N: Serialize, E: Serialize, P: Serialize",
+    deserialize = "N: Deserialize<'de>, E: Deserialize<'de>, P: Deserialize<'de>"
+))]
 pub struct Graph<N = (), E = (), P = ()> {
     pub id: GraphId,
     pub nodes: BTreeMap<NodeId, Node<N>>,
+    #[serde(default = "BTreeMap::new")]
     pub ports: BTreeMap<PortId, Port<P>>,
     pub edges: BTreeMap<EdgeId, Edge<E>>,
 }
@@ -549,9 +1095,18 @@ impl<N, E, P> Graph<N, E, P> {
         id
     }
 
-    /// Removes a node along with all of its ports and incident edges.
+    /// Removes a node along with its ports and incident edges, and clears any child pointers
+    /// referencing it (`branch_parent` / `container`).
     pub fn remove_node(&mut self, id: NodeId) -> Option<Node<N>> {
         let removed = self.nodes.remove(&id)?;
+        for node in self.nodes.values_mut() {
+            if node.branch_parent == Some(id) {
+                node.branch_parent = removed.branch_parent;
+            }
+            if node.container == Some(id) {
+                node.container = removed.container;
+            }
+        }
         let port_ids: BTreeSet<PortId> = self
             .ports
             .values()
@@ -559,16 +1114,27 @@ impl<N, E, P> Graph<N, E, P> {
             .map(|port| port.id)
             .collect();
         self.ports.retain(|pid, _| !port_ids.contains(pid));
-        self.edges
-            .retain(|_, edge| !port_ids.contains(&edge.from) && !port_ids.contains(&edge.to));
+        self.edges.retain(|_, edge| {
+            edge.source != id
+                && edge.target != id
+                && !edge
+                    .source_anchor
+                    .port_id()
+                    .is_some_and(|p| port_ids.contains(&p))
+                && !edge
+                    .target_anchor
+                    .port_id()
+                    .is_some_and(|p| port_ids.contains(&p))
+        });
         Some(removed)
     }
 
-    /// Removes a port and any edges connected to it.
+    /// Removes a port and any edges anchored to it.
     pub fn remove_port(&mut self, id: PortId) -> Option<Port<P>> {
         let removed = self.ports.remove(&id)?;
-        self.edges
-            .retain(|_, edge| edge.from != id && edge.to != id);
+        self.edges.retain(|_, edge| {
+            edge.source_anchor.port_id() != Some(id) && edge.target_anchor.port_id() != Some(id)
+        });
         Some(removed)
     }
 
@@ -590,7 +1156,7 @@ impl<N, E, P> Graph<N, E, P> {
             .find(|port| port.node == node && port.key == key)
     }
 
-    /// Validates structural and numeric integrity of the graph.
+    /// Validates structural, hierarchical, and numeric integrity of the graph.
     pub fn validate(&self) -> Result<(), Vec<GraphValidationError>> {
         let mut errors = Vec::new();
 
@@ -604,13 +1170,38 @@ impl<N, E, P> Graph<N, E, P> {
             if !node.pos.is_finite() {
                 errors.push(GraphValidationError::NonFiniteNodePosition(id));
             }
-            if let Some(size) = node.size
-                && !size.is_positive_finite()
-            {
+            if !node.sizing.is_valid() {
                 errors.push(GraphValidationError::InvalidNodeSize(id));
             }
             if !valid_origin(node.origin) {
                 errors.push(GraphValidationError::InvalidNodeOrigin(id));
+            }
+            if !node.extent.is_valid() {
+                errors.push(GraphValidationError::InvalidNodeExtent(id));
+            }
+            if let Some(parent) = node.branch_parent {
+                if parent == id {
+                    errors.push(GraphValidationError::BranchCycle(id));
+                } else if !self.nodes.contains_key(&parent) {
+                    errors.push(GraphValidationError::MissingBranchParent { node: id, parent });
+                } else if has_parent_cycle(id, |cur| {
+                    self.nodes.get(&cur).and_then(|n| n.branch_parent)
+                }) {
+                    errors.push(GraphValidationError::BranchCycle(id));
+                }
+            }
+            if let Some(container) = node.container {
+                if container == id {
+                    errors.push(GraphValidationError::ContainerCycle(id));
+                } else if !self.nodes.contains_key(&container) {
+                    errors.push(GraphValidationError::MissingContainer {
+                        node: id,
+                        container,
+                    });
+                } else if has_parent_cycle(id, |cur| self.nodes.get(&cur).and_then(|n| n.container))
+                {
+                    errors.push(GraphValidationError::ContainerCycle(id));
+                }
             }
         }
 
@@ -645,24 +1236,61 @@ impl<N, E, P> Graph<N, E, P> {
                     embedded: edge.id,
                 });
             }
-            if !self.ports.contains_key(&edge.from) {
-                errors.push(GraphValidationError::MissingEdgeSource {
+            if !self.nodes.contains_key(&edge.source) {
+                errors.push(GraphValidationError::MissingEdgeSourceNode {
                     edge: id,
-                    port: edge.from,
+                    node: edge.source,
                 });
             }
-            if !self.ports.contains_key(&edge.to) {
-                errors.push(GraphValidationError::MissingEdgeTarget {
+            if !self.nodes.contains_key(&edge.target) {
+                errors.push(GraphValidationError::MissingEdgeTargetNode {
                     edge: id,
-                    port: edge.to,
+                    node: edge.target,
                 });
+            }
+            if !edge.source_anchor.is_valid() || !edge.target_anchor.is_valid() {
+                errors.push(GraphValidationError::InvalidEdgeAnchor(id));
+            }
+            if let EdgeAnchor::Port(pid) = edge.source_anchor {
+                match self.ports.get(&pid) {
+                    None => errors.push(GraphValidationError::MissingEdgeSourcePort {
+                        edge: id,
+                        port: pid,
+                    }),
+                    Some(p) if p.node != edge.source => {
+                        errors.push(GraphValidationError::EdgePortOwnerMismatch {
+                            edge: id,
+                            port: pid,
+                            expected_node: edge.source,
+                            actual_node: p.node,
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let EdgeAnchor::Port(pid) = edge.target_anchor {
+                match self.ports.get(&pid) {
+                    None => errors.push(GraphValidationError::MissingEdgeTargetPort {
+                        edge: id,
+                        port: pid,
+                    }),
+                    Some(p) if p.node != edge.target => {
+                        errors.push(GraphValidationError::EdgePortOwnerMismatch {
+                            edge: id,
+                            port: pid,
+                            expected_node: edge.target,
+                            actual_node: p.node,
+                        });
+                    }
+                    Some(_) => {}
+                }
             }
             if let Some(width) = edge.interaction_width
                 && (!width.is_finite() || width <= 0.0)
             {
                 errors.push(GraphValidationError::InvalidEdgeInteractionWidth(id));
             }
-            if !edge.route.is_valid() {
+            if !edge.route.is_valid() || edge.waypoints.iter().any(|p| !p.is_finite()) {
                 errors.push(GraphValidationError::InvalidEdgeRoute(id));
             }
         }
@@ -675,17 +1303,40 @@ impl<N, E, P> Graph<N, E, P> {
     }
 }
 
+fn has_parent_cycle(start: NodeId, mut parent_of: impl FnMut(NodeId) -> Option<NodeId>) -> bool {
+    let mut visited = BTreeSet::from([start]);
+    let mut cur = start;
+    while let Some(next) = parent_of(cur) {
+        if !visited.insert(next) {
+            return true;
+        }
+        cur = next;
+    }
+    false
+}
+
 /// Structural or numeric integrity error reported by [`Graph::validate`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum GraphValidationError {
     #[error("node map key {key} does not match embedded node id {embedded}")]
     NodeIdMismatch { key: NodeId, embedded: NodeId },
     #[error("node {0} has non-finite position")]
     NonFiniteNodePosition(NodeId),
-    #[error("node {0} has non-positive or non-finite size")]
+    #[error("node {0} has invalid sizing constraint")]
     InvalidNodeSize(NodeId),
     #[error("node {0} has invalid origin outside [0.0, 1.0]")]
     InvalidNodeOrigin(NodeId),
+    #[error("node {0} has invalid extent constraint")]
+    InvalidNodeExtent(NodeId),
+    #[error("node {node} references missing branch parent {parent}")]
+    MissingBranchParent { node: NodeId, parent: NodeId },
+    #[error("node {0} participates in a branch_parent cycle")]
+    BranchCycle(NodeId),
+    #[error("node {node} references missing container {container}")]
+    MissingContainer { node: NodeId, container: NodeId },
+    #[error("node {0} participates in a container cycle")]
+    ContainerCycle(NodeId),
     #[error("port map key {key} does not match embedded port id {embedded}")]
     PortIdMismatch { key: PortId, embedded: PortId },
     #[error("port {port} references missing owner node {node}")]
@@ -696,13 +1347,28 @@ pub enum GraphValidationError {
     DuplicatePortKey { node: NodeId, key: String },
     #[error("edge map key {key} does not match embedded edge id {embedded}")]
     EdgeIdMismatch { key: EdgeId, embedded: EdgeId },
+    #[error("edge {edge} references missing source node {node}")]
+    MissingEdgeSourceNode { edge: EdgeId, node: NodeId },
+    #[error("edge {edge} references missing target node {node}")]
+    MissingEdgeTargetNode { edge: EdgeId, node: NodeId },
     #[error("edge {edge} references missing source port {port}")]
-    MissingEdgeSource { edge: EdgeId, port: PortId },
+    MissingEdgeSourcePort { edge: EdgeId, port: PortId },
     #[error("edge {edge} references missing target port {port}")]
-    MissingEdgeTarget { edge: EdgeId, port: PortId },
+    MissingEdgeTargetPort { edge: EdgeId, port: PortId },
+    #[error(
+        "edge {edge} port {port} belongs to node {actual_node} instead of expected node {expected_node}"
+    )]
+    EdgePortOwnerMismatch {
+        edge: EdgeId,
+        port: PortId,
+        expected_node: NodeId,
+        actual_node: NodeId,
+    },
+    #[error("edge {0} has invalid anchor parameters")]
+    InvalidEdgeAnchor(EdgeId),
     #[error("edge {0} has invalid interaction width")]
     InvalidEdgeInteractionWidth(EdgeId),
-    #[error("edge {0} has invalid route parameters")]
+    #[error("edge {0} has invalid route or waypoint parameters")]
     InvalidEdgeRoute(EdgeId),
 }
 

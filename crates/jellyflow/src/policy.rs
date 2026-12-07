@@ -1,16 +1,17 @@
-use std::collections::BTreeSet;
-
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{EdgeEndpoint, EdgeReconnectable, PortCapacity, PortDirection};
+use crate::model::{
+    EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeReconnectable, PortCapacity, PortDirection,
+};
 use crate::store::{EdgeFacts, GraphSource, NodeFacts};
 
-/// Connection directionality rules.
+/// Connection directionality rules when connecting typed [`EdgeAnchor::Port`] handles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionMode {
-    /// Connections must go from an `Out` port to an `In` port (reversed pairs are normalized).
+    /// Port-to-port connections must go from an `Out` port to an `In` port (reversed pairs are normalized).
     #[default]
     Strict,
     /// Any two distinct ports may connect regardless of direction.
@@ -19,10 +20,15 @@ pub enum ConnectionMode {
 
 /// Authoritative fallback policy for connection validation and interaction affordances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GraphPolicy {
     pub connection_mode: ConnectionMode,
     pub allow_cycles: bool,
+    /// When `false` (default), `EdgeKind::Reference` cross-links bypass DAG cycle rejection so
+    /// mindmaps and DAGs can still carry arbitrary conceptual reference webs.
+    pub enforce_cycles_on_reference: bool,
     pub allow_self_loops: bool,
+    pub allow_duplicate_node_edges: bool,
     pub replace_on_single_capacity: bool,
     pub default_draggable: bool,
     pub default_selectable: bool,
@@ -36,7 +42,9 @@ impl Default for GraphPolicy {
         Self {
             connection_mode: ConnectionMode::Strict,
             allow_cycles: true,
+            enforce_cycles_on_reference: false,
             allow_self_loops: false,
+            allow_duplicate_node_edges: true,
             replace_on_single_capacity: true,
             default_draggable: true,
             default_selectable: true,
@@ -48,6 +56,43 @@ impl Default for GraphPolicy {
 }
 
 impl GraphPolicy {
+    /// Strict acyclic port-graph policy ideal for Shader Graphs, Blueprints, and AI DAGs
+    /// (`allow_cycles = false`, `allow_self_loops = false`, `replace_on_single_capacity = true`).
+    #[must_use]
+    pub const fn dag() -> Self {
+        Self {
+            connection_mode: ConnectionMode::Strict,
+            allow_cycles: false,
+            enforce_cycles_on_reference: false,
+            allow_self_loops: false,
+            allow_duplicate_node_edges: true,
+            replace_on_single_capacity: true,
+            default_draggable: true,
+            default_selectable: true,
+            default_deletable: true,
+            default_resizable: false,
+            default_reconnectable: EdgeReconnectable::Both,
+        }
+    }
+
+    /// Read-only inspection policy allowing selection and navigation without mutating topology.
+    #[must_use]
+    pub const fn read_only() -> Self {
+        Self {
+            connection_mode: ConnectionMode::Strict,
+            allow_cycles: true,
+            enforce_cycles_on_reference: false,
+            allow_self_loops: false,
+            allow_duplicate_node_edges: true,
+            replace_on_single_capacity: false,
+            default_draggable: false,
+            default_selectable: true,
+            default_deletable: false,
+            default_resizable: false,
+            default_reconnectable: EdgeReconnectable::None,
+        }
+    }
+
     #[must_use]
     pub const fn with_cycles(mut self, allow_cycles: bool) -> Self {
         self.allow_cycles = allow_cycles;
@@ -63,6 +108,48 @@ impl GraphPolicy {
     #[must_use]
     pub const fn with_resizable(mut self, resizable: bool) -> Self {
         self.default_resizable = resizable;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_self_loops(mut self, allow_self_loops: bool) -> Self {
+        self.allow_self_loops = allow_self_loops;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_replace_on_single_capacity(mut self, replace: bool) -> Self {
+        self.replace_on_single_capacity = replace;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_duplicate_node_edges(mut self, allow: bool) -> Self {
+        self.allow_duplicate_node_edges = allow;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_reconnectable(mut self, reconnectable: EdgeReconnectable) -> Self {
+        self.default_reconnectable = reconnectable;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_draggable(mut self, draggable: bool) -> Self {
+        self.default_draggable = draggable;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_selectable(mut self, selectable: bool) -> Self {
+        self.default_selectable = selectable;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_deletable(mut self, deletable: bool) -> Self {
+        self.default_deletable = deletable;
         self
     }
 
@@ -106,11 +193,48 @@ impl GraphPolicy {
     }
 }
 
+/// One node-and-anchor endpoint for a candidate connection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConnectionEndpoint {
+    pub node: NodeId,
+    pub anchor: EdgeAnchor,
+}
+
+impl ConnectionEndpoint {
+    #[must_use]
+    pub const fn new(node: NodeId, anchor: EdgeAnchor) -> Self {
+        Self { node, anchor }
+    }
+
+    #[must_use]
+    pub const fn port(node: NodeId, port: PortId) -> Self {
+        Self {
+            node,
+            anchor: EdgeAnchor::Port(port),
+        }
+    }
+
+    #[must_use]
+    pub fn floating(node: NodeId) -> Self {
+        Self {
+            node,
+            anchor: EdgeAnchor::default(),
+        }
+    }
+}
+
 /// Structured reason a candidate connection was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConnectionRejection {
+    #[error("missing node {0}")]
+    MissingNode(NodeId),
     #[error("missing port {0}")]
     MissingPort(PortId),
+    #[error("port {port} does not belong to node {node}")]
+    PortOwnerMismatch { node: NodeId, port: PortId },
+    #[error("invalid anchor parameters")]
+    InvalidAnchor,
     #[error("cannot connect a port to itself")]
     SamePort,
     #[error("self-loop connections on node {0} are not allowed")]
@@ -127,12 +251,12 @@ pub enum ConnectionRejection {
     Custom(String),
 }
 
-/// Result of evaluating a candidate connection between two ports.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of evaluating a candidate connection between two endpoints.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ConnectionDecision {
     Allowed {
-        from: PortId,
-        to: PortId,
+        source: ConnectionEndpoint,
+        target: ConnectionEndpoint,
         replaced_edges: Vec<EdgeId>,
     },
     Rejected(ConnectionRejection),
@@ -145,17 +269,20 @@ impl ConnectionDecision {
     }
 }
 
-/// Optional application connection validator callback `(from_port, to_port) -> Result<(), reason>`.
-pub type ConnectionValidator<'a> = &'a dyn Fn(PortId, PortId) -> Result<(), String>;
+/// Optional application connection validator callback `(source, target, kind) -> Result<(), reason>`.
+pub type ConnectionValidator<'a> =
+    &'a dyn Fn(ConnectionEndpoint, ConnectionEndpoint, EdgeKind) -> Result<(), String>;
 
 /// Synchronously evaluates whether connecting `a` and `b` is allowed under `policy` and an optional
-/// custom validator. In `Strict` mode, `(In, Out)` pairs are automatically normalized to `(Out, In)`.
+/// custom validator. For port-to-port connections in `Strict` mode, `(In, Out)` pairs are
+/// automatically normalized to `(Out, In)`.
 #[must_use]
 pub fn evaluate_connection<S: GraphSource + ?Sized>(
     source: &S,
     policy: &GraphPolicy,
-    a: PortId,
-    b: PortId,
+    a: ConnectionEndpoint,
+    b: ConnectionEndpoint,
+    kind: EdgeKind,
     ignoring_edge: Option<EdgeId>,
     custom_validator: Option<ConnectionValidator<'_>>,
 ) -> ConnectionDecision {
@@ -164,6 +291,7 @@ pub fn evaluate_connection<S: GraphSource + ?Sized>(
         policy,
         a,
         b,
+        kind,
         ignoring_edge,
         custom_validator,
         |from_node, to_node, replaced_edges| {
@@ -172,58 +300,146 @@ pub fn evaluate_connection<S: GraphSource + ?Sized>(
     )
 }
 
-pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
+/// Convenience helper for typed port-to-port connection evaluation.
+#[must_use]
+pub fn evaluate_port_connection<S: GraphSource + ?Sized>(
     source: &S,
     policy: &GraphPolicy,
     a: PortId,
     b: PortId,
     ignoring_edge: Option<EdgeId>,
     custom_validator: Option<ConnectionValidator<'_>>,
-    cycle_check: impl FnOnce(NodeId, NodeId, &BTreeSet<EdgeId>) -> bool,
 ) -> ConnectionDecision {
-    if a == b {
-        return ConnectionDecision::Rejected(ConnectionRejection::SamePort);
-    }
-    let Some(port_a) = source.port(a) else {
+    let Some(pa) = source.port(a) else {
         return ConnectionDecision::Rejected(ConnectionRejection::MissingPort(a));
     };
-    let Some(port_b) = source.port(b) else {
+    let Some(pb) = source.port(b) else {
         return ConnectionDecision::Rejected(ConnectionRejection::MissingPort(b));
     };
+    evaluate_connection(
+        source,
+        policy,
+        ConnectionEndpoint::port(pa.node, a),
+        ConnectionEndpoint::port(pb.node, b),
+        EdgeKind::Flow,
+        ignoring_edge,
+        custom_validator,
+    )
+}
 
-    let (from, to) = match policy.connection_mode {
-        ConnectionMode::Strict => match (port_a.direction, port_b.direction) {
-            (PortDirection::Out, PortDirection::In) => (port_a, port_b),
-            (PortDirection::In, PortDirection::Out) => (port_b, port_a),
-            _ => {
-                return ConnectionDecision::Rejected(ConnectionRejection::IncompatibleDirection);
-            }
-        },
-        ConnectionMode::Loose => (port_a, port_b),
-    };
-
-    if !policy.allow_self_loops && from.node == to.node {
-        return ConnectionDecision::Rejected(ConnectionRejection::SelfLoop(from.node));
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
+    source: &S,
+    policy: &GraphPolicy,
+    a: ConnectionEndpoint,
+    b: ConnectionEndpoint,
+    kind: EdgeKind,
+    ignoring_edge: Option<EdgeId>,
+    custom_validator: Option<ConnectionValidator<'_>>,
+    cycle_check: impl FnOnce(NodeId, NodeId, &FxHashSet<EdgeId>) -> bool,
+) -> ConnectionDecision {
+    if source.node(a.node).is_none() {
+        return ConnectionDecision::Rejected(ConnectionRejection::MissingNode(a.node));
+    }
+    if source.node(b.node).is_none() {
+        return ConnectionDecision::Rejected(ConnectionRejection::MissingNode(b.node));
+    }
+    if !a.anchor.is_valid() || !b.anchor.is_valid() {
+        return ConnectionDecision::Rejected(ConnectionRejection::InvalidAnchor);
     }
 
+    let port_a = match a.anchor {
+        EdgeAnchor::Port(pid) => match source.port(pid) {
+            None => return ConnectionDecision::Rejected(ConnectionRejection::MissingPort(pid)),
+            Some(p) if p.node != a.node => {
+                return ConnectionDecision::Rejected(ConnectionRejection::PortOwnerMismatch {
+                    node: a.node,
+                    port: pid,
+                });
+            }
+            Some(p) => Some(p),
+        },
+        _ => None,
+    };
+    let port_b = match b.anchor {
+        EdgeAnchor::Port(pid) => match source.port(pid) {
+            None => return ConnectionDecision::Rejected(ConnectionRejection::MissingPort(pid)),
+            Some(p) if p.node != b.node => {
+                return ConnectionDecision::Rejected(ConnectionRejection::PortOwnerMismatch {
+                    node: b.node,
+                    port: pid,
+                });
+            }
+            Some(p) => Some(p),
+        },
+        _ => None,
+    };
+
+    if let (Some(pa), Some(pb)) = (&port_a, &port_b)
+        && pa.id == pb.id
+    {
+        return ConnectionDecision::Rejected(ConnectionRejection::SamePort);
+    }
+
+    let (from_ep, to_ep, from_port, to_port) = match (port_a, port_b) {
+        (Some(pa), Some(pb)) => match policy.connection_mode {
+            ConnectionMode::Strict => match (pa.direction, pb.direction) {
+                (PortDirection::Out, PortDirection::In) => (a, b, Some(pa), Some(pb)),
+                (PortDirection::In, PortDirection::Out) => (b, a, Some(pb), Some(pa)),
+                _ => {
+                    return ConnectionDecision::Rejected(
+                        ConnectionRejection::IncompatibleDirection,
+                    );
+                }
+            },
+            ConnectionMode::Loose => (a, b, Some(pa), Some(pb)),
+        },
+        (pa, pb) => (a, b, pa, pb),
+    };
+
+    if !policy.allow_self_loops && from_ep.node == to_ep.node {
+        return ConnectionDecision::Rejected(ConnectionRejection::SelfLoop(from_ep.node));
+    }
+
+    // Duplicate check: exact duplicate port pairs are always rejected; duplicate non-port edges
+    // between the same nodes are governed by `policy.allow_duplicate_node_edges`.
     let mut duplicate = false;
-    source.for_each_port_edge(from.id, &mut |edge_id| {
-        if duplicate || Some(edge_id) == ignoring_edge {
-            return;
+    match (from_ep.anchor.port_id(), to_ep.anchor.port_id()) {
+        (Some(fp), Some(tp)) => {
+            source.for_each_port_edge(fp, &mut |edge_id| {
+                if duplicate || Some(edge_id) == ignoring_edge {
+                    return;
+                }
+                if let Some(edge) = source.edge(edge_id)
+                    && edge.source_anchor == EdgeAnchor::Port(fp)
+                    && edge.target_anchor == EdgeAnchor::Port(tp)
+                {
+                    duplicate = true;
+                }
+            });
         }
-        if let Some(edge) = source.edge(edge_id)
-            && edge.from == from.id
-            && edge.to == to.id
-        {
-            duplicate = true;
+        _ if !policy.allow_duplicate_node_edges => {
+            source.for_each_node_edge(from_ep.node, &mut |edge_id| {
+                if duplicate || Some(edge_id) == ignoring_edge {
+                    return;
+                }
+                if let Some(edge) = source.edge(edge_id)
+                    && edge.source == from_ep.node
+                    && edge.target == to_ep.node
+                    && edge.kind == kind
+                {
+                    duplicate = true;
+                }
+            });
         }
-    });
+        _ => {}
+    }
     if duplicate {
         return ConnectionDecision::Rejected(ConnectionRejection::DuplicateConnection);
     }
 
-    let mut replaced_edges = BTreeSet::new();
-    for port in [&from, &to] {
+    let mut replaced_edges = FxHashSet::default();
+    for port in [from_port, to_port].into_iter().flatten() {
         if port.capacity == PortCapacity::Single {
             let mut existing = Vec::new();
             source.for_each_port_edge(port.id, &mut |edge_id| {
@@ -243,20 +459,24 @@ pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
         }
     }
 
-    if !policy.allow_cycles && cycle_check(from.node, to.node, &replaced_edges) {
+    let check_cycles =
+        !policy.allow_cycles && (kind != EdgeKind::Reference || policy.enforce_cycles_on_reference);
+    if check_cycles && cycle_check(from_ep.node, to_ep.node, &replaced_edges) {
         return ConnectionDecision::Rejected(ConnectionRejection::CycleDetected);
     }
 
     if let Some(validator) = custom_validator
-        && let Err(reason) = validator(from.id, to.id)
+        && let Err(reason) = validator(from_ep, to_ep, kind)
     {
         return ConnectionDecision::Rejected(ConnectionRejection::Custom(reason));
     }
 
+    let mut replaced: Vec<EdgeId> = replaced_edges.into_iter().collect();
+    replaced.sort();
     ConnectionDecision::Allowed {
-        from: from.id,
-        to: to.id,
-        replaced_edges: replaced_edges.into_iter().collect(),
+        source: from_ep,
+        target: to_ep,
+        replaced_edges: replaced,
     }
 }
 
@@ -265,12 +485,13 @@ pub(crate) fn creates_cycle<S: GraphSource + ?Sized>(
     from_node: NodeId,
     to_node: NodeId,
     ignoring_edge: Option<EdgeId>,
-    replaced_edges: &BTreeSet<EdgeId>,
+    replaced_edges: &FxHashSet<EdgeId>,
 ) -> bool {
     if from_node == to_node {
         return true;
     }
-    let mut visited = BTreeSet::from([to_node]);
+    let mut visited = FxHashSet::default();
+    visited.insert(to_node);
     let mut stack = vec![to_node];
     while let Some(current) = stack.pop() {
         let mut next_nodes = Vec::new();
@@ -281,11 +502,11 @@ pub(crate) fn creates_cycle<S: GraphSource + ?Sized>(
             let Some(edge) = source.edge(edge_id) else {
                 return;
             };
-            let (Some(src), Some(dst)) = (source.port(edge.from), source.port(edge.to)) else {
+            if edge.kind == EdgeKind::Reference {
                 return;
-            };
-            if src.node == current {
-                next_nodes.push(dst.node);
+            }
+            if edge.source == current {
+                next_nodes.push(edge.target);
             }
         });
         for next in next_nodes {

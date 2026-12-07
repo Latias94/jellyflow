@@ -8,7 +8,7 @@ use jellyflow::{
     ViewPoint, ViewRect, ViewSize,
 };
 
-fn build_grid_graph(cols: usize, rows: usize) -> (GraphStore, Vec<jellyflow::NodeId>) {
+fn build_grid_graph(cols: usize, rows: usize) -> (GraphStore<String>, Vec<jellyflow::NodeId>) {
     let mut graph = Graph::new();
     let mut nodes = Vec::with_capacity(cols * rows);
     let mut ins = Vec::with_capacity(cols * rows);
@@ -17,8 +17,10 @@ fn build_grid_graph(cols: usize, rows: usize) -> (GraphStore, Vec<jellyflow::Nod
     for r in 0..rows {
         for c in 0..cols {
             let pos = CanvasPoint::new(c as f32 * 280.0, r as f32 * 160.0);
-            let nid =
-                graph.add_node(Node::new("op", pos, ()).with_size(CanvasSize::new(200.0, 96.0)));
+            let nid = graph.add_node(
+                Node::new("op", pos, format!("Card {r},{c}"))
+                    .with_fixed_size(CanvasSize::new(200.0, 96.0)),
+            );
             let p_in = graph.add_port(
                 Port::new(nid, "in", PortDirection::In).with_capacity(PortCapacity::Multi),
             );
@@ -33,10 +35,20 @@ fn build_grid_graph(cols: usize, rows: usize) -> (GraphStore, Vec<jellyflow::Nod
         for c in 0..cols {
             let idx = r * cols + c;
             if c + 1 < cols {
-                graph.add_edge(Edge::new(outs[idx], ins[idx + 1]));
+                graph.add_edge(Edge::between_ports(
+                    nodes[idx],
+                    outs[idx],
+                    nodes[idx + 1],
+                    ins[idx + 1],
+                ));
             }
             if r + 1 < rows {
-                graph.add_edge(Edge::new(outs[idx], ins[idx + cols]));
+                graph.add_edge(Edge::between_ports(
+                    nodes[idx],
+                    outs[idx],
+                    nodes[idx + cols],
+                    ins[idx + cols],
+                ));
             }
         }
     }
@@ -89,6 +101,18 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
     });
     println!("  sync_graph (unchanged rev):  median {noop_med:8.3} us | p95 {noop_p95:8.3} us");
 
+    // Content-only text typing edit + sync_graph must be O(1)!
+    let mut tick = 0_u64;
+    let (typing_med, typing_p95) = measure_us(200, || {
+        tick += 1;
+        store
+            .update_node_data_coalesced(nodes[0], "typing", |d| *d = format!("Typing {tick}"))
+            .unwrap();
+        view.sync_graph(&store);
+        black_box(view.draw_order.len());
+    });
+    println!("  sync_graph (content typing): median {typing_med:8.3} us | p95 {typing_p95:8.3} us");
+
     let (vis_n_med, vis_n_p95) = measure_us(200, || {
         black_box(view.visible_nodes(&store, viewport, 128.0));
     });
@@ -107,7 +131,7 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
     let (pick_e_med, pick_e_p95) = measure_us(200, || {
         black_box(view.pick_edge(&store, ViewPoint::new(240.0, 48.0), 12.0));
     });
-    println!("  pick_edge (hit test):        median {pick_e_med:8.2} us | p95 {pick_e_p95:8.2} us");
+    println!("  pick_edge (0-alloc flat):    median {pick_e_med:8.2} us | p95 {pick_e_p95:8.2} us");
 
     let moving_one = BTreeSet::from([nodes[0]]);
     let delta = CanvasPoint::new(18.0, 12.0);
@@ -146,7 +170,7 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
         black_box(ctrl.on_pointer_move(&store, &mut view, p, viewport.size, &policy, None));
     });
     ctrl.cancel();
-    println!("  drag_frame (with snap):      median {drag_med:8.2} us | p95 {drag_p95:8.2} us");
+    println!("  drag_frame (with snap+drop): median {drag_med:8.2} us | p95 {drag_p95:8.2} us");
 
     let slice: Vec<_> = nodes.iter().take(25).copied().collect();
     let (clip_med, clip_p95) = measure_us(40, || {

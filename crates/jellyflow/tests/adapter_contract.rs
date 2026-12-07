@@ -2,12 +2,13 @@ use jellyflow::PointerButton::{Left, Right};
 use jellyflow::PointerCaptureEffect::{Capture, NoChange, Release};
 use jellyflow::{
     CanvasHitTarget, CanvasInputSession, CanvasPoint, CanvasRect, CanvasSize, CanvasView,
-    ConnectionPreview, ConnectionRejection, Edge, EdgeFacts, EdgeId, EdgePaintPlan, EdgePathRef,
-    EdgeRoute, Graph, GraphChange, GraphPolicy, GraphSource, GraphStore, InputPreset,
-    InteractionConfig, MeasuredPort, MiniMapProjection, MiniMapScene, Node, NodeFacts, NodeId,
-    PathCommand, PointerButton, Port, PortDirection, PortFacts, PortId, RenderLayoutOptions,
-    RenderLayoutPlan, SessionEffects, ViewPoint, ViewRect, ViewSize, ViewportTransition,
-    build_minimap_scene, fit_viewport,
+    ConnectionPreview, ConnectionRejection, Edge, EdgeAnchor, EdgeFacts, EdgeId, EdgeKind,
+    EdgePaintPlan, EdgePathRef, EdgeRoute, Graph, GraphChange, GraphId, GraphPolicy,
+    GraphRevisions, GraphSource, GraphStore, InputPreset, InteractionConfig, MeasuredPort,
+    MeasurementKind, MiniMapOptions, MiniMapProjection, MiniMapScene, Node, NodeFacts, NodeId,
+    NodeSizing, PathCommand, PointerButton, Port, PortDirection, PortFacts, PortId,
+    RenderLayoutOptions, RenderLayoutPlan, SessionEffects, ViewPoint, ViewRect, ViewSize,
+    ViewportTransition, build_minimap_scene, fit_viewport,
 };
 
 const SIZE: ViewSize = ViewSize::new(512.0, 384.0);
@@ -30,7 +31,11 @@ type Document = Graph<CanvasPoint, u8, bool>;
 struct Workflow(Document);
 
 impl GraphSource for Workflow {
-    fn revision(&self) -> Option<u64> {
+    fn source_id(&self) -> GraphId {
+        self.0.id
+    }
+
+    fn revisions(&self) -> Option<GraphRevisions> {
         None
     }
 
@@ -89,17 +94,12 @@ impl ImmediateCanvas {
     fn frame(&mut self, source: &dyn GraphSource, frozen: Option<MiniMapProjection>) -> Frame {
         let view = &mut self.view;
         view.sync_graph(source);
-        self.input.controller_mut().prune_hover(source);
+        self.input.controller_mut().prune_hover(source, view);
         let policy = GraphPolicy::default();
-        let options = RenderLayoutOptions {
-            viewport_size: SIZE,
-            include_unmeasured_offscreen: view.measured_sizes().is_empty(),
-            ..Default::default()
-        };
-        let controller = self.input.controller();
-        let before = controller.presentation(source, view);
+        let mut options = RenderLayoutOptions::default().with_viewport_size(SIZE);
+        options.include_unmeasured_offscreen = view.measured_node_sizes().is_empty();
+        let before = self.input.presentation(source, view);
         let layout = view.build_render_layout_plan(source, &before, &policy, options);
-        // The mounted cards report canonical geometry before anything is painted.
         let mounted = layout
             .foreground_nodes
             .iter()
@@ -120,17 +120,29 @@ impl ImmediateCanvas {
                 });
             });
             let bounds = CanvasRect::new(card.canonical_pos, CARD);
-            view.set_node_geometry(source, card.id, bounds, Some(&ports));
+            let kind = if card.accepts_canonical_measurement() {
+                MeasurementKind::Canonical
+            } else {
+                MeasurementKind::PresentationOnly
+            };
+            view.set_node_geometry(source, card.id, bounds, Some(&ports), kind);
         }
 
-        let after = controller.presentation(source, view);
+        let after = self.input.presentation(source, view);
         let paint = view.build_edge_paint_plan(source, SIZE, &after);
         let projection = frozen.unwrap_or_else(|| {
             let world = MiniMapProjection::world_bounds(source, view, &after, SIZE).unwrap();
             let panel = ViewRect::new(ViewPoint::new(308.0, 250.0), ViewSize::new(196.0, 126.0));
             MiniMapProjection::build(world, panel, 8.0).unwrap()
         });
-        let minimap = build_minimap_scene(source, view, &after, SIZE, projection, true);
+        let minimap = build_minimap_scene(
+            source,
+            view,
+            &after,
+            SIZE,
+            projection,
+            MiniMapOptions::default(),
+        );
         Frame {
             layout,
             paint,
@@ -168,11 +180,11 @@ fn exercise<S: GraphSource>(
     let mut ui = ImmediateCanvas::default();
     ui.input.set_preset(InputPreset::Blueprint);
     ui.input.set_context_menu_enabled(true);
-    ui.input.set_interaction_config(InteractionConfig {
-        grid_snap: Some(CanvasSize::new(16.0, 16.0)),
-        alignment_snap_px: None,
-        ..Default::default()
-    });
+    let mut cfg = InteractionConfig::default();
+    cfg.grid_snap = Some(CanvasSize::new(16.0, 16.0));
+    cfg.alignment_snap_px = None;
+    cfg.enable_semantic_drop = false;
+    ui.input.set_interaction_config(cfg);
 
     let first = ui.frame(source, None);
     assert_eq!(first.layout.foreground_nodes[0].id, SENDER);
@@ -187,11 +199,13 @@ fn exercise<S: GraphSource>(
     ];
     assert_eq!(path.commands, commands);
     let project = |point| first.projection.canvas_to_minimap(point);
+    let sender_center = CanvasPoint::new(START.x + CARD.width * 0.5, START.y + CARD.height * 0.5);
+    let receiver_center = CanvasPoint::new(768.0 + CARD.width * 0.5, 96.0 + CARD.height * 0.5);
     assert_eq!(
         first.minimap.edges,
-        [(project(OUT_ANCHOR), project(IN_ANCHOR))]
+        [(project(sender_center), project(receiver_center))]
     );
-    assert_eq!(source.node(RECEIVER).unwrap().size, None);
+    assert_eq!(source.node(RECEIVER).unwrap().sizing, NodeSizing::auto());
 
     let bounds = ui.view.content_bounds(source, false).unwrap();
     let target = fit_viewport(bounds, SIZE, 32.0, 0.1, 4.0).unwrap();
@@ -239,8 +253,8 @@ fn exercise<S: GraphSource>(
     let moved = ui.event(source, Up(Left, drag));
     assert_eq!(moved.capture, Release);
     let expected_move = GraphChange::MoveNodes(vec![(SENDER, SNAPPED)]);
-    assert_eq!(moved.changes, [expected_move]);
-    apply(source, &moved.changes);
+    assert_eq!(moved.changes(), &[expected_move]);
+    apply(source, moved.changes());
     assert_eq!(source.node(SENDER).unwrap().pos, SNAPPED);
     ui.frame(source, None);
 
@@ -265,10 +279,16 @@ fn exercise<S: GraphSource>(
         let wire = ui.event(source, Up(Left, end));
         assert_eq!(wire.capture, Release);
         assert!(wire.dropped_wire.is_none());
-        let expected = allowed.then_some(GraphChange::Connect { from: OUT, to });
-        assert_eq!(wire.changes.as_slice(), expected.as_slice());
+        let expected = allowed.then_some(GraphChange::Connect {
+            source: SENDER,
+            source_anchor: EdgeAnchor::Port(OUT),
+            target: RECEIVER,
+            target_anchor: EdgeAnchor::Port(to),
+            kind: EdgeKind::Flow,
+        });
+        assert_eq!(wire.changes(), expected.as_slice());
         if allowed {
-            apply(source, &wire.changes);
+            apply(source, wire.changes());
         }
         assert_eq!(source.is_port_connected(FREE), allowed);
     }
@@ -297,7 +317,6 @@ fn exercise<S: GraphSource>(
     let before = ui.frame(source, None);
     assert_eq!(before.paint.resting_edges.len(), 2);
     assert!(before.preview.is_none());
-    // Minimap pointer coordinates and painting share the projection captured on press.
     let frozen = before.projection;
     let first_center = CanvasPoint::new(568.0, 144.0);
     let second_center = CanvasPoint::new(640.0, 192.0);
@@ -332,9 +351,15 @@ fn immediate_mode_adapter_runs_on_store_and_controlled_source() {
     graph.add_port(Port::with_data(RECEIVER, "taken", PortDirection::In, true).with_id(TAKEN));
     graph.add_port(Port::with_data(RECEIVER, "free", PortDirection::In, true).with_id(FREE));
     graph.add_edge(
-        Edge::with_data(OUT, TAKEN, 1)
-            .with_id(EDGE)
-            .with_route(EdgeRoute::Straight),
+        Edge::with_anchors(
+            SENDER,
+            EdgeAnchor::Port(OUT),
+            RECEIVER,
+            EdgeAnchor::Port(TAKEN),
+            1,
+        )
+        .with_id(EDGE)
+        .with_route(EdgeRoute::Straight),
     );
 
     let mut controlled = Workflow(graph.clone());
@@ -344,8 +369,22 @@ fn immediate_mode_adapter_runs_on_store_and_controlled_source() {
                 domain.0.nodes.get_mut(&node).unwrap().data = pos;
             }
         }
-        [GraphChange::Connect { from, to }] => {
-            domain.0.add_edge(Edge::with_data(*from, *to, 2));
+        [
+            GraphChange::Connect {
+                source,
+                source_anchor: EdgeAnchor::Port(from),
+                target,
+                target_anchor: EdgeAnchor::Port(to),
+                ..
+            },
+        ] => {
+            domain.0.add_edge(Edge::with_anchors(
+                *source,
+                EdgeAnchor::Port(*from),
+                *target,
+                EdgeAnchor::Port(*to),
+                2,
+            ));
         }
         _ => panic!("unexpected domain changes: {changes:?}"),
     });

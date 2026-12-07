@@ -1,11 +1,12 @@
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+
+use rustc_hash::FxHashSet;
 
 use crate::geometry::{
     CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewRect, ViewSize,
 };
 use crate::ids::NodeId;
-use crate::model::HandlePosition;
+use crate::model::{HandlePosition, NodeExtent};
 use crate::store::GraphSource;
 use crate::view::CanvasView;
 
@@ -63,6 +64,49 @@ pub(super) fn auto_pan_velocity(
     ViewDelta::new(vx, vy)
 }
 
+/// Clamps a candidate drag `delta` so any node with a `NodeExtent::Container` (whose container is
+/// not moving along with it) or `NodeExtent::Rect(bounds)` stays within its allowed bounds.
+pub(super) fn clamp_drag_delta_to_extents<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    origins: &[(NodeId, CanvasPoint)],
+    mut delta: CanvasPoint,
+) -> CanvasPoint {
+    let moving_set: FxHashSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
+    for &(id, _) in origins {
+        let Some(facts) = source.node(id) else {
+            continue;
+        };
+        let Some(rect) = view.node_rect(source, id) else {
+            continue;
+        };
+        let clamp_rect = match facts.extent {
+            NodeExtent::Unbounded => None,
+            NodeExtent::Rect(bounds) if bounds.is_positive_finite() => Some(bounds),
+            NodeExtent::Rect(_) => None,
+            NodeExtent::Container => {
+                if let Some(cid) = facts.container
+                    && !moving_set.contains(&cid)
+                    && !facts.expand_container
+                {
+                    view.node_rect(source, cid)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(bounds) = clamp_rect {
+            let min_dx = bounds.left() - rect.left();
+            let max_dx = (bounds.right() - rect.right()).max(min_dx);
+            let min_dy = bounds.top() - rect.top();
+            let max_dy = (bounds.bottom() - rect.bottom()).max(min_dy);
+            delta.x = delta.x.clamp(min_dx, max_dx);
+            delta.y = delta.y.clamp(min_dy, max_dy);
+        }
+    }
+    delta
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     config: InteractionConfig,
@@ -79,16 +123,13 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     let mut y_aligned = false;
     let mut next_locks = AlignmentSnapLocks::default();
 
-    // 1. Evaluate alignment snap per axis against raw_delta FIRST so grid snap never prevents
-    // aligning to off-grid neighbor nodes. For multi-node drags, align the selection's union
-    // bounding box (O(C) instead of O(M * C)).
     if let Some(tol_px) = config
         .alignment_snap_px
         .filter(|&t| t.is_finite() && t > 0.0)
     {
         let acquire = tol_px / view.viewport.zoom;
         let release = (tol_px * 1.5) / view.viewport.zoom;
-        let moving_set: BTreeSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
+        let moving_set: FxHashSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
         let moving: Option<NodeFeatures> = if origins.len() == 1 {
             node_features(source, view, origins[0].0, raw_delta)
         } else {
@@ -159,7 +200,6 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
         }
     }
 
-    // 2. Apply grid snap to any axis that did not snap to an alignment guide.
     if let Some(grid) = config.grid_snap
         && grid.is_positive_finite()
         && let Some((_, anchor)) = origins.first()
@@ -174,12 +214,14 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
         }
     }
 
+    delta = clamp_drag_delta_to_extents(source, view, origins, delta);
+
     (delta, guides, next_locks)
 }
 
 /// Computes a resized node's canvas rectangle, origin-preserving position, and active neighbor
-/// alignment guides. Evaluates neighbor edge alignment first, falling back to `grid_snap` and
-/// clamping to `min_node_size`.
+/// alignment guides across all 8 resize handles (`TopLeft`, `Top`, `TopRight`, `Right`,
+/// `BottomRight`, `Bottom`, `BottomLeft`, `Left`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
     config: InteractionConfig,
@@ -209,15 +251,21 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
     let mut right = initial.origin.x + initial.size.width;
     let mut bottom = initial.origin.y + initial.size.height;
 
-    let moves_left = matches!(handle, ResizeHandle::TopLeft | ResizeHandle::BottomLeft);
+    let moves_left = matches!(
+        handle,
+        ResizeHandle::TopLeft | ResizeHandle::Left | ResizeHandle::BottomLeft
+    );
     let moves_right = matches!(
         handle,
-        ResizeHandle::TopRight | ResizeHandle::BottomRight | ResizeHandle::Right
+        ResizeHandle::TopRight | ResizeHandle::Right | ResizeHandle::BottomRight
     );
-    let moves_top = matches!(handle, ResizeHandle::TopLeft | ResizeHandle::TopRight);
+    let moves_top = matches!(
+        handle,
+        ResizeHandle::TopLeft | ResizeHandle::Top | ResizeHandle::TopRight
+    );
     let moves_bottom = matches!(
         handle,
-        ResizeHandle::BottomLeft | ResizeHandle::BottomRight | ResizeHandle::Bottom
+        ResizeHandle::BottomLeft | ResizeHandle::Bottom | ResizeHandle::BottomRight
     );
 
     let raw_x = if moves_left {
@@ -362,12 +410,7 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
 }
 
 pub(super) const fn opposite_side(side: HandlePosition) -> HandlePosition {
-    match side {
-        HandlePosition::Left => HandlePosition::Right,
-        HandlePosition::Right => HandlePosition::Left,
-        HandlePosition::Top => HandlePosition::Bottom,
-        HandlePosition::Bottom => HandlePosition::Top,
-    }
+    side.opposite()
 }
 
 fn visible_alignment_candidates<S: GraphSource + ?Sized>(
@@ -384,7 +427,7 @@ fn visible_alignment_candidates<S: GraphSource + ?Sized>(
     } else {
         let mut all = Vec::new();
         source.for_each_node(&mut |n| {
-            if !n.hidden {
+            if view.is_node_effectively_visible(n.id) {
                 all.push(n.id);
             }
         });
@@ -460,7 +503,7 @@ fn retained_axis_snap<S: GraphSource + ?Sized>(
     if moving.node != lock.moving {
         return None;
     }
-    if !source.node(lock.candidate).is_some_and(|n| !n.hidden) {
+    if !view.is_node_effectively_visible(lock.candidate) {
         return None;
     }
     let c = node_features(source, view, lock.candidate, CanvasPoint::default())?;

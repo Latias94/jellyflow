@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::model::HandlePosition;
 use crate::viewport::ViewportTransform;
 
 /// A 2D point in canvas space.
@@ -29,8 +30,51 @@ impl CanvasPoint {
     }
 
     #[must_use]
+    pub fn scale(self, factor: f32) -> Self {
+        Self {
+            x: self.x * factor,
+            y: self.y * factor,
+        }
+    }
+
+    #[must_use]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            x: self.x + (other.x - self.x) * t,
+            y: self.y + (other.y - self.y) * t,
+        }
+    }
+
+    #[must_use]
+    pub fn length(self) -> f32 {
+        self.x.hypot(self.y)
+    }
+
+    #[must_use]
     pub fn distance_to(self, other: Self) -> f32 {
         (other.x - self.x).hypot(other.y - self.y)
+    }
+}
+
+impl std::ops::Add for CanvasPoint {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            x: self.x + rhs.x,
+            y: self.y + rhs.y,
+        }
+    }
+}
+
+impl std::ops::Sub for CanvasPoint {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        Self {
+            x: self.x - rhs.x,
+            y: self.y - rhs.y,
+        }
     }
 }
 
@@ -86,6 +130,26 @@ impl CanvasRect {
             size: CanvasSize::new(max_x - min_x, max_y - min_y),
         };
         rect.is_finite().then_some(rect)
+    }
+
+    #[must_use]
+    pub const fn left(self) -> f32 {
+        self.origin.x
+    }
+
+    #[must_use]
+    pub const fn top(self) -> f32 {
+        self.origin.y
+    }
+
+    #[must_use]
+    pub fn right(self) -> f32 {
+        self.origin.x + self.size.width
+    }
+
+    #[must_use]
+    pub fn bottom(self) -> f32 {
+        self.origin.y + self.size.height
     }
 
     /// Returns the representable bottom-right endpoint of this rectangle.
@@ -180,6 +244,95 @@ impl CanvasRect {
             size: self.size,
         };
         rect.is_finite().then_some(rect)
+    }
+
+    /// Computes a point along `side` of this rectangle at normalized ratio `ratio` in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn side_anchor(self, side: HandlePosition, ratio: f32) -> Option<CanvasPoint> {
+        if !self.is_positive_finite() {
+            return None;
+        }
+        let r = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let pt = match side {
+            HandlePosition::Top => {
+                CanvasPoint::new(self.origin.x + self.size.width * r, self.origin.y)
+            }
+            HandlePosition::Right => CanvasPoint::new(
+                self.origin.x + self.size.width,
+                self.origin.y + self.size.height * r,
+            ),
+            HandlePosition::Bottom => CanvasPoint::new(
+                self.origin.x + self.size.width * r,
+                self.origin.y + self.size.height,
+            ),
+            HandlePosition::Left => {
+                CanvasPoint::new(self.origin.x, self.origin.y + self.size.height * r)
+            }
+        };
+        pt.is_finite().then_some(pt)
+    }
+
+    /// Intersects the ray from this rectangle's center toward `target` with its perimeter,
+    /// returning the hit point and the exited side.
+    #[must_use]
+    pub fn ray_intersection(self, target: CanvasPoint) -> Option<(CanvasPoint, HandlePosition)> {
+        let center = self.center()?;
+        if !self.is_positive_finite() || !target.is_finite() {
+            return None;
+        }
+        let dx = f64::from(target.x) - f64::from(center.x);
+        let dy = f64::from(target.y) - f64::from(center.y);
+        let hw = f64::from(self.size.width) * 0.5;
+        let hh = f64::from(self.size.height) * 0.5;
+        if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
+            let pt = self.side_anchor(HandlePosition::Right, 0.5)?;
+            return Some((pt, HandlePosition::Right));
+        }
+        let tx = if dx.abs() > f64::EPSILON {
+            hw / dx.abs()
+        } else {
+            f64::INFINITY
+        };
+        let ty = if dy.abs() > f64::EPSILON {
+            hh / dy.abs()
+        } else {
+            f64::INFINITY
+        };
+        let (t, side) = if tx <= ty {
+            (
+                tx,
+                if dx >= 0.0 {
+                    HandlePosition::Right
+                } else {
+                    HandlePosition::Left
+                },
+            )
+        } else {
+            (
+                ty,
+                if dy >= 0.0 {
+                    HandlePosition::Bottom
+                } else {
+                    HandlePosition::Top
+                },
+            )
+        };
+        let hit = CanvasPoint::new(
+            representable_f32(f64::from(center.x) + dx * t)?,
+            representable_f32(f64::from(center.y) + dy * t)?,
+        );
+        hit.is_finite().then_some((hit, side))
+    }
+
+    /// Picks the side facing `target`, weighted by aspect ratio so elongated cards prefer their
+    /// natural approaching face.
+    #[must_use]
+    pub fn facing_side(self, target: CanvasPoint) -> Option<HandlePosition> {
+        self.ray_intersection(target).map(|(_, side)| side)
     }
 }
 

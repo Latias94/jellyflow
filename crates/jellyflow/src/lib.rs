@@ -1,12 +1,16 @@
-//! Headless Rust node-graph engine.
+//! Headless Rust node-graph and spatial-knowledge canvas engine.
 //!
-//! `jellyflow` owns portable graph documents, synchronous undo/redo storage, connection policy
-//! evaluation, ephemeral view geometry and routing caches, spatial indexing, and a synchronous
+//! `jellyflow` owns portable graph documents with tri-axis topology (ordered mindmap branches,
+//! canvas containers, and node-anchored edges with optional typed ports), synchronous undo/redo
+//! storage, connection policy evaluation, ephemeral view geometry / fold / hoist / outline /
+//! routing caches, spatial indexing, headless layout motion interpolation, and a synchronous
 //! renderer-neutral canvas interaction controller. It stays free of UI framework, windowing, and
-//! platform dependencies.
+//! platform dependencies and compiles cleanly to WebAssembly (`wasm32-unknown-unknown`).
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
+pub mod animation;
+pub mod engine;
 pub mod geometry;
 pub mod ids;
 pub mod input;
@@ -20,6 +24,8 @@ pub mod store;
 pub mod view;
 pub mod viewport;
 
+pub use animation::LayoutAnimator;
+pub use engine::CanvasEngine;
 pub use geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewRect, ViewSize};
 pub use ids::{EdgeId, GraphId, NodeId, PortId};
 pub use input::{
@@ -27,37 +33,44 @@ pub use input::{
     PointerButton, PointerCaptureEffect, SessionEffects, WheelMode,
 };
 pub use interaction::{
-    AlignmentAxis, AlignmentGuide, CanvasController, CanvasKeyAction, CanvasPressAction,
-    ConnectionPreview, EdgeBendPreview, InteractionConfig, InteractionOutput,
-    InteractionPresentation, NodeResizePreview, ResizeHandle, WireDrop,
+    AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, CanvasKeyAction,
+    CanvasPressAction, ChangeOrigin, ConnectionPreview, CursorHint, DropIntent, DropPreview,
+    DropZoneConfig, EdgeBendPreview, InteractionConfig, InteractionOutput, InteractionPresentation,
+    NodeResizePreview, ResizeHandle, ToolMode, WireDrop, evaluate_drop_zone,
 };
 pub use model::{
-    Edge, EdgeEndpoint, EdgeReconnectable, EdgeRoute, Graph, GraphValidationError, HandlePosition,
-    Node, Port, PortCapacity, PortDirection,
+    AxisSize, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,
+    EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph, GraphValidationError, HandlePosition,
+    Node, NodeExtent, NodeSizing, Port, PortCapacity, PortDirection,
 };
 pub use policy::{
-    ConnectionDecision, ConnectionMode, ConnectionRejection, ConnectionValidator, GraphPolicy,
-    evaluate_connection,
+    ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
+    ConnectionValidator, GraphPolicy, evaluate_connection, evaluate_port_connection,
 };
 pub use routing::{
-    DEFAULT_EDGE_INTERACTION_WIDTH, EdgeEndpointPosition, EdgeFlattenOptions, EdgeHitTestOptions,
-    EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSegment, EdgePosition,
-    FlattenedEdgePath, HandleBounds, PathCommand, bezier_edge_path, edge_path_contains_point,
-    edge_path_distance, flatten_edge_path, handle_anchor_position, orthogonal_edge_path,
-    resolve_edge_path, smoothstep_edge_path, straight_edge_path,
+    DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
+    EdgeFlattenOptions, EdgeHitTestOptions, EdgePath, EdgePathAnchor, EdgePathLabel,
+    EdgePathSample, EdgePathSegment, EdgePosition, FlattenedEdgePath, HandleBounds, PathCommand,
+    bezier_edge_path, edge_path_contains_point, edge_path_distance, flatten_edge_path,
+    flattened_edge_distance, handle_anchor_position, mindmap_branch_edge_path,
+    orthogonal_edge_path, polyline_edge_path, resolve_anchor_position, resolve_edge_path,
+    resolve_edge_path_ex, resolve_floating_anchor, smoothstep_edge_path, straight_edge_path,
 };
 pub use scene::{
     BendHandleItem, CanvasHitTarget, EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef,
-    MiniMapNodeRect, MiniMapProjection, MiniMapScene, NodeLayer, NodeLayoutItem, ReconnectKnobItem,
-    RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem, build_minimap_scene,
+    MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene, NodeLayer, NodeLayoutItem,
+    NodeLod, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
+    build_minimap_scene,
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
-    ChangeSummary, EdgeFacts, GraphChange, GraphClipboard, GraphSource, GraphStore,
-    GraphTransaction, NodeFacts, PortFacts, StoreError,
+    ChangeApplyReport, ChangeBatch, ChangeSummary, EdgeFacts, GraphChange, GraphClipboard,
+    GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource, GraphStore, GraphTransaction,
+    NodeFacts, PortFacts, StoreError,
 };
 pub use view::{
-    CachedEdgeRoute, CanvasView, MeasuredPort, PortGeometry, Selection, SelectionMode, ViewState,
+    CachedEdgeRoute, CanvasView, EmphasisMode, MeasuredPort, MeasurementKind, NodeEmphasis,
+    OutlineRow, PortGeometry, Selection, SelectionMode, SubgraphReach, ViewState,
 };
 pub use viewport::{
     TranslateExtent, ViewportAnimator, ViewportConstraints, ViewportTransform, ViewportTransition,
