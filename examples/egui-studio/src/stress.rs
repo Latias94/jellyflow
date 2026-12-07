@@ -1,0 +1,358 @@
+use std::collections::BTreeSet;
+
+use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use jellyflow::{
+    CanvasPoint, CanvasSize, ChangeBatch, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
+    GraphStore, Node, NodeEmphasis, NodeLod, RenderLayoutOptions, ViewportTransform,
+    ViewportTransition,
+};
+use jellyflow_egui::{
+    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
+    FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
+    NodeRenderContext,
+};
+use jellyflow_layout::{LayoutAlgorithm, LayoutOptions, LayoutSpacing, layout};
+
+#[derive(Debug, Clone)]
+pub struct StressCard {
+    pub title: String,
+    pub cluster: u8,
+}
+
+impl StressCard {
+    pub fn color(&self) -> Color32 {
+        const PALETTE: [Color32; 8] = [
+            Color32::from_rgb(86, 152, 252),
+            Color32::from_rgb(66, 206, 152),
+            Color32::from_rgb(246, 174, 68),
+            Color32::from_rgb(184, 122, 255),
+            Color32::from_rgb(246, 102, 138),
+            Color32::from_rgb(76, 206, 236),
+            Color32::from_rgb(154, 214, 78),
+            Color32::from_rgb(248, 138, 86),
+        ];
+        PALETTE[(self.cluster as usize) % PALETTE.len()]
+    }
+}
+
+pub struct StressScene {
+    pub store: GraphStore<StressCard, (), ()>,
+    pub canvas: FlowCanvasState,
+    pub count: usize,
+    pub filter_cluster: Option<u8>,
+    pub status: String,
+    last_visible_nodes: usize,
+    last_visible_edges: usize,
+    initial_fit_done: bool,
+}
+
+impl StressScene {
+    pub fn new(count: usize) -> Self {
+        let store = build_stress_graph(count);
+        let appearance = CanvasAppearance::default()
+            .with_theme(CanvasTheme::dark())
+            .with_grid(GridStyle::Dots)
+            .with_minimap(MiniMapPlacement::BottomRight)
+            .with_minimap_size(vec2(170.0, 104.0));
+        let mut canvas = FlowCanvasState::default()
+            .with_workflow_preset()
+            .with_appearance(appearance);
+        canvas.render_options =
+            RenderLayoutOptions::default().with_lod_thresholds(Some(0.55), Some(0.26));
+
+        Self {
+            store,
+            canvas,
+            count,
+            filter_cluster: None,
+            status: format!("Loaded {count} nodes with spatial culling + 3-tier Semantic LOD."),
+            last_visible_nodes: 0,
+            last_visible_edges: 0,
+            initial_fit_done: false,
+        }
+    }
+
+    pub fn rebuild(&mut self, count: usize) {
+        self.count = count;
+        self.store = build_stress_graph(count);
+        self.filter_cluster = None;
+        self.canvas.set_emphasis_mode(EmphasisMode::None);
+        self.canvas.engine.sync(&self.store);
+        self.initial_fit_done = self.canvas.fit_view(&self.store, 36.0, None);
+        self.status = format!(
+            "Rebuilt {count}-node graph ({} edges).",
+            self.store.graph().edges.len()
+        );
+    }
+
+    fn set_zoom_preset(&mut self, zoom: f32) {
+        let center = self
+            .store
+            .graph()
+            .nodes
+            .values()
+            .next()
+            .map_or(CanvasPoint::default(), |n| n.pos);
+        if let Some(vp) =
+            ViewportTransform::new(CanvasPoint::new(center.x - 160.0, center.y - 120.0), zoom)
+        {
+            self.canvas
+                .navigate_to(vp, Some(ViewportTransition::millis(220)));
+        }
+    }
+
+    pub fn ui_toolbar(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for &n in &[500usize, 2_000, 5_000] {
+                if ui
+                    .selectable_label(self.count == n, format!("{n} nodes"))
+                    .clicked()
+                {
+                    self.rebuild(n);
+                }
+            }
+            ui.separator();
+            if ui.button("Fit All").clicked() {
+                let _ =
+                    self.canvas
+                        .fit_view(&self.store, 36.0, Some(ViewportTransition::millis(220)));
+            }
+            if ui.button("100% Full LOD").clicked() {
+                self.set_zoom_preset(1.0);
+            }
+            if ui.button("38% Compact").clicked() {
+                self.set_zoom_preset(0.38);
+            }
+            if ui.button("16% Overview").clicked() {
+                self.set_zoom_preset(0.16);
+            }
+            ui.separator();
+            if ui.button("Filter Cluster").clicked() {
+                let next = match self.filter_cluster {
+                    None => Some(0),
+                    Some(c) if c < 7 => Some(c + 1),
+                    _ => None,
+                };
+                self.filter_cluster = next;
+                if let Some(c) = next {
+                    let matched: BTreeSet<_> = self
+                        .store
+                        .graph()
+                        .nodes
+                        .iter()
+                        .filter(|(_, n)| n.data.cluster == c)
+                        .map(|(&id, _)| id)
+                        .collect();
+                    self.canvas
+                        .set_emphasis_mode(EmphasisMode::custom_nodes(matched));
+                    self.status =
+                        format!("Emphasized cluster #{c} via EmphasisMode::custom_nodes.");
+                } else {
+                    self.canvas.set_emphasis_mode(EmphasisMode::None);
+                    self.status = "Cleared cluster emphasis.".to_owned();
+                }
+            }
+            if ui.button("CardGrid Reflow").clicked() {
+                let opts = LayoutOptions::default().with_spacing(LayoutSpacing {
+                    nodesep: 26.0,
+                    ranksep: 32.0,
+                    edgesep: 16.0,
+                });
+                if let Ok(res) = layout(&self.store, LayoutAlgorithm::CardGrid, &opts) {
+                    let changes = res.into_geometry_changes(&self.store);
+                    let _ = self
+                        .store
+                        .apply_change_batch(&ChangeBatch::new(changes, None));
+                    self.canvas.engine.sync(&self.store);
+                    let _ = self.canvas.fit_view(
+                        &self.store,
+                        36.0,
+                        Some(ViewportTransition::millis(220)),
+                    );
+                    self.status = format!("CardGrid reflowed {} nodes.", self.count);
+                }
+            }
+            ui.separator();
+            let zoom = self.canvas.engine.view.viewport.zoom;
+            let lod = self.canvas.render_options.resolve_lod(zoom);
+            ui.label(
+                RichText::new(format!(
+                    "Total: {} | Mounted: {} | Edges: {} | LOD: {:?} ({:.0}%)",
+                    self.store.graph().nodes.len(),
+                    self.last_visible_nodes,
+                    self.last_visible_edges,
+                    lod,
+                    zoom * 100.0,
+                ))
+                .monospace()
+                .weak(),
+            );
+        });
+    }
+
+    pub fn ui_canvas(&mut self, ui: &mut Ui) {
+        let mut mounted = 0usize;
+        let mut draw_node = |ui: &mut Ui,
+                             store: &GraphStore<StressCard, (), ()>,
+                             nc: &mut NodeRenderContext<'_>| {
+            mounted += 1;
+            let Some(node) = store.graph().nodes.get(&nc.item.id) else {
+                return;
+            };
+            let col = node.data.color();
+            let alpha = if nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected {
+                0.22
+            } else {
+                1.0
+            };
+            let size = vec2(
+                nc.item.screen_size.width.max(4.0),
+                nc.item.screen_size.height.max(4.0),
+            );
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+
+            match nc.item.lod {
+                NodeLod::Overview => {
+                    ui.painter()
+                        .rect_filled(rect, 2, col.gamma_multiply(alpha * 0.88));
+                }
+                NodeLod::Compact => {
+                    ui.painter().rect(
+                        rect,
+                        4,
+                        Color32::from_rgb(30, 35, 48).gamma_multiply(alpha),
+                        Stroke::new(1.0, col.gamma_multiply(alpha)),
+                        StrokeKind::Inside,
+                    );
+                    let pill = egui::Rect::from_min_size(
+                        rect.left_top() + vec2(3.0, rect.height() * 0.2),
+                        vec2(3.0, (rect.height() * 0.6).max(3.0)),
+                    );
+                    ui.painter().rect_filled(pill, 2, col.gamma_multiply(alpha));
+                    if rect.height() >= 14.0 {
+                        ui.painter().text(
+                            pos2(rect.left() + 9.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &node.data.title,
+                            FontId::proportional((rect.height() * 0.36).clamp(7.0, 10.0)),
+                            Color32::from_rgb(228, 234, 246).gamma_multiply(alpha),
+                        );
+                    }
+                }
+                NodeLod::Full => {
+                    let z = nc.zoom;
+                    ui.painter().rect(
+                        rect,
+                        6,
+                        Color32::from_rgb(28, 33, 46).gamma_multiply(alpha),
+                        Stroke::new(
+                            if nc.item.selected { 2.0 } else { 1.0 },
+                            if nc.item.selected {
+                                Color32::WHITE
+                            } else {
+                                col
+                            }
+                            .gamma_multiply(alpha),
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    let bar = egui::Rect::from_min_size(
+                        rect.left_top() + vec2(8.0 * z, 6.0 * z),
+                        vec2((rect.width() - 16.0 * z).max(4.0), (3.0 * z).max(2.0)),
+                    );
+                    ui.painter().rect_filled(bar, 2, col.gamma_multiply(alpha));
+                    ui.painter().text(
+                        rect.left_top() + vec2(8.0 * z, 14.0 * z),
+                        Align2::LEFT_TOP,
+                        &node.data.title,
+                        FontId::proportional((11.5 * z).max(6.0)),
+                        Color32::from_rgb(236, 240, 248).gamma_multiply(alpha),
+                    );
+                    ui.painter().text(
+                        rect.left_top() + vec2(8.0 * z, 32.0 * z),
+                        Align2::LEFT_TOP,
+                        format!("Cluster #{}", node.data.cluster),
+                        FontId::proportional((9.5 * z).max(5.5)),
+                        col.gamma_multiply(alpha),
+                    );
+                }
+            }
+        };
+
+        let mut edge_style =
+            |_: &GraphStore<StressCard, (), ()>, target: EdgeStyleTarget| match target {
+                EdgeStyleTarget::Edge {
+                    kind: EdgeKind::Reference,
+                    ..
+                } => EdgeStyle::default()
+                    .with_color(Color32::from_rgb(138, 112, 206))
+                    .with_width(1.2),
+                _ => EdgeStyle::default().with_width(1.4),
+            };
+
+        let mut minimap_style = |store: &GraphStore<StressCard, (), ()>,
+                                 target: MiniMapNodeTarget| {
+            store
+                .graph()
+                .nodes
+                .get(&target.node)
+                .map(|n| MiniMapNodeStyle::default().with_fill(n.data.color()))
+                .unwrap_or_default()
+        };
+
+        let mut callbacks = FlowCanvasCallbacks::new(&mut draw_node);
+        callbacks.edge_style = Some(&mut edge_style);
+        callbacks.minimap_style = Some(&mut minimap_style);
+
+        let _ = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        self.last_visible_nodes = mounted;
+        self.last_visible_edges = self.store.graph().edges.len();
+
+        if !self.initial_fit_done {
+            self.initial_fit_done = self.canvas.fit_view(&self.store, 36.0, None);
+        }
+    }
+}
+
+fn build_stress_graph(count: usize) -> GraphStore<StressCard, (), ()> {
+    let mut g: Graph<StressCard, (), ()> = Graph::new();
+    let clusters = 8usize;
+    let per_cluster = count.div_ceil(clusters);
+    let cols_per_cluster = (per_cluster as f32).sqrt().ceil().max(1.0) as usize;
+    let cluster_w = cols_per_cluster as f32 * 185.0 + 180.0;
+    let cluster_rows = per_cluster.div_ceil(cols_per_cluster);
+    let cluster_h = cluster_rows as f32 * 96.0 + 180.0;
+
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let cluster = i / per_cluster;
+        let local = i % per_cluster;
+        let cx = (cluster % 4) as f32 * cluster_w;
+        let cy = (cluster / 4) as f32 * cluster_h;
+        let lx = (local % cols_per_cluster) as f32 * 185.0;
+        let ly = (local / cols_per_cluster) as f32 * 96.0;
+        let node = Node::new(
+            "stress",
+            CanvasPoint::new(cx + lx, cy + ly),
+            StressCard {
+                title: format!("Node #{:04}", i + 1),
+                cluster: (cluster % 8) as u8,
+            },
+        )
+        .with_fixed_size(CanvasSize::new(148.0, 58.0));
+        let id = g.add_node(node);
+        if local > 0 && !local.is_multiple_of(3) {
+            let parent = ids[i - 1];
+            let mut e = Edge::between_nodes(parent, id).with_route(EdgeRoute::Straight);
+            e.kind = EdgeKind::Structural;
+            g.add_edge(e);
+        } else if i >= per_cluster && local == 0 {
+            let bridge = ids[i - per_cluster];
+            let mut e = Edge::between_nodes(bridge, id).with_route(EdgeRoute::reference_link());
+            e.kind = EdgeKind::Reference;
+            g.add_edge(e);
+        }
+        ids.push(id);
+    }
+    GraphStore::new(g)
+}
