@@ -1,57 +1,85 @@
 # Jellyflow
 
-Renderer-agnostic, synchronous Rust node-graph and spatial-knowledge canvas engine with unstyled [`gpui-kit`](https://github.com/longbridge/gpui-kit) and [`egui`](https://github.com/emilk/egui) (`0.38`, Native + WebAssembly) adapters plus a hybrid `FlexTree` + `merman-layout-shoal` layout stack.
+[![CI](https://github.com/Latias94/jellyflow/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/jellyflow/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Latias94/jellyflow?label=release)](https://github.com/Latias94/jellyflow/releases)
+[![Live Demo](https://img.shields.io/badge/demo-WebAssembly-7c6cf6?logo=webassembly&logoColor=white)](https://frankorz.com/jellyflow/demo/)
+[![crates.io](https://img.shields.io/crates/v/jellyflow.svg)](https://crates.io/crates/jellyflow)
+[![docs.rs](https://docs.rs/jellyflow/badge.svg)](https://docs.rs/jellyflow)
+[![MSRV](https://img.shields.io/badge/rustc-1.95+-orange.svg?logo=rust)](https://www.rust-lang.org)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-- **Project Overview & Benchmarks**: <https://frankorz.com/jellyflow/>
-- **Live Browser WASM Playground**: <https://frankorz.com/jellyflow/demo/> — [Study Mindmap (`#study`)](https://frankorz.com/jellyflow/demo/#study) · [PBR Shader Graph (`#shader`)](https://frankorz.com/jellyflow/demo/#shader) · [5,000-Node Stress (`#stress`)](https://frankorz.com/jellyflow/demo/#stress)
-- **Release History**: [CHANGELOG.md](CHANGELOG.md)
+A renderer-agnostic, synchronous Rust node-graph and spatial-knowledge canvas engine powering both **structured dataflow editors** (Shader Graphs, workflows) and **mindmap & spatial-note workspaces** on Native Desktop and WebAssembly.
 
-```text
-Graph / GraphSource -> CanvasView + CanvasInputSession (CanvasEngine) -> jellyflow-gpui / jellyflow-egui / any UI adapter
-```
+[**Overview & Benchmarks**](https://frankorz.com/jellyflow/) · [**Live WASM Demo**](https://frankorz.com/jellyflow/demo/) ([Study Mindmap](https://frankorz.com/jellyflow/demo/#study) · [PBR Shader Graph](https://frankorz.com/jellyflow/demo/#shader) · [5,000-Node Stress](https://frankorz.com/jellyflow/demo/#stress)) · [**Architecture**](ARCHITECTURE.md) · [**Best Practices**](docs/best-practices.md) · [**Changelog**](CHANGELOG.md)
+
+---
+
+## Why Jellyflow?
+
+- **Zero 1-frame edge lag** — A two-phase same-frame pipeline (`Plan -> Measure -> Route Edges`) flushes canonical `NodeLod::Full` bounds and port sockets before routing wires on the very same frame, while protecting canonical measurements during resize previews, animations, and `Compact`/`Overview` LOD passes.
+- **Tri-axis orthogonal topology** — Ordered mindmap branch trees (`branch_parent`, `sibling_order`, `branch_side`), spatial container frames (`container`, `extent`, `expand_container`), and node/port/floating edges (`Flow`, `Structural`, `Reference`) stay cleanly decoupled. Ports are first-class when needed and zero-cost when absent.
+- **Pure synchronous headless core** — `jellyflow` and `jellyflow-layout` enforce `#![forbid(unsafe_code)]`, stay strictly `&self` / `&mut self` (zero `Rc<RefCell>`, caller-supplied `dt_secs`), compile cleanly to `wasm32-unknown-unknown`, and keep normal dependency trees free of UI frameworks, `serde_json`, and copyleft crates.
+- **Editor-grade interaction out of the box** — Consolidated `CanvasEngine` facade, atomic transactions & delta Undo/Redo, edge splicing (`splice_node_onto_edge` / `insert_node_onto_edge`) and inverse `dissolve_node`, Knife Cut, Lasso, `Shift` axis/aspect lock & `Alt` snap bypass, dual-layer fold & `focus_root` hoist with proxied cross-links, smooth position + container size (`LayoutSnapshot`) animations, external drag-and-drop, two-finger multi-touch pan/pinch, AccessKit/ARIA semantics, and strict zero-idle frame ticks.
+- **Hybrid layout & obstacle routing** — Zero-dependency `O(N)` variable-size `FlexTree` mindmaps (`Bilateral`, `Right`, `Left`, `TopDown`, `BottomUp`, `IndentOutline`) with anchor-stable incremental reflow, paired with port-ratio-aware `merman-layout-shoal` compound DAGs, swimlanes, `CardGrid`, obstacle-avoiding orthogonal routing, and symmetric container fitting.
+- **Unstyled multi-framework adapters** — Ship with `jellyflow-gpui` (over `gpui-kit`, supporting both `gpui-pre` and `gpui-fast`) or `jellyflow-egui` (`egui 0.38`, Native + WebAssembly), or drive any custom UI renderer directly from headless plans.
+
+---
 
 ## Flagship Showcases
 
-### Split-Pane Study & Mindmap Studio (`examples/study-canvas`)
-Three-pane reading workspace combining a drag-out Document Reader, bilateral `FlexTree` mindmap + spatial synthesis frames, 3-tier semantic LOD, clickable card tags/fold/copy controls, and native selectable/copyable card text.
+### Study & Mindmap Studio ([Live WASM `#study`](https://frankorz.com/jellyflow/demo/#study) · `examples/study-canvas`)
+
+Split-pane spatial study workspace combining bilateral `FlexTree` mindmaps, spatial synthesis frames, 3-tier semantic LOD, clickable card tags & fold badges, selectable/copyable card excerpts, and click-or-drag external card drops with live drop-zone previews (`AsChild`, `InsertSibling`, `MergeInto`, `InsideContainer`) in a single atomic Undo step.
 
 ![Jellyflow Study Studio](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/study-canvas.png)
 
-### PBR Shader Graph Studio (`examples/shader-graph`)
-Dark-studio node editor (`InputPreset::Blueprint`) with typed colored sockets (`Float`/`Vec2`/`Vec3`/`Vec4`/`Texture2D`), two-tone type-cast gradients, live port compatibility dimming, double-click Reroute knots, atomic drop-on-edge splicing, keyboard-filterable wire-drop Quick Search, Knife Cut tool, port-aware Shoal DAG layout, live CPU PBR sphere preview, and real-time WGSL fragment shader generation.
+### PBR Shader Graph Studio ([Live WASM `#shader`](https://frankorz.com/jellyflow/demo/#shader) · `examples/shader-graph`)
+
+Dark-studio node editor (`InputPreset::Blueprint`) with typed color-coded sockets (`f32`/`vec2`/`vec3`/`vec4`/`tex2d`), two-tone type-cast wire gradients, live port compatibility dimming, double-click Reroute knots, click-or-drag wire splicing, non-destructive `Node::muted` bypass, Knife Cut (`Ctrl+RightDrag`), port-aware Shoal DAG auto-layout, live CPU PBR sphere preview, and real-time WGSL shader codegen.
 
 ![Jellyflow PBR Shader Graph Studio](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/shader-graph-studio.png)
 
-## Workspace
+### 5,000-Node Spatial Stress Sandbox ([Live WASM `#stress`](https://frankorz.com/jellyflow/demo/#stress) · `examples/egui-studio`)
 
-| Crate | Role |
-| --- | --- |
-| `jellyflow` | `#![forbid(unsafe_code)]` headless core: typed `Graph<N, E, P>`, synchronous `GraphStore` with atomic transactions, delta undo/redo, atomic edge splicing (`splice_node_onto_edge` / `insert_node_onto_edge`) and inverse node dissolving (`dissolve_node`), tri-axis topology (ordered mindmap branches, spatial containers, port/side/floating edges), per-axis `NodeSizing`, 3-tier semantic `NodeLod` (`Full`/`Compact`/`Overview`), ergonomic routing & interaction presets (`EdgeRoute::shader_noodle/shader_taut/mindmap_branch/reference_link/workflow_smooth_step`, `InteractionConfig::mindmap/shader_graph/workflow`), view-scoped `EmphasisMode` + `O(k)` upstream/downstream/neighborhood subgraph queries, `Shift` axis-lock drag / aspect-lock resize & `Alt` snap bypass, two-phase same-frame planning (`build_render_layout_plan` -> `set_node_geometry` -> `plan_edges_from_layout`), `CanvasView` with O(1) content-typing sync, `sync_delta`, knife-cut intersection, dual-layer fold & `focus_root` hoist with proxied cross-links, `DropZoneArbitrator` + external drag-in, `OutlineProjection`, `LayoutAnimator` (node position + container `LayoutSnapshot` size transitions and keyboard `F` unfold spawn), direct touch/trackpad `on_pan` / `on_pinch`, and the consolidated `CanvasEngine` facade. |
-| `jellyflow-layout` | `#![forbid(unsafe_code)]` headless layout engine: zero-dep O(N) non-layered variable-size `FlexTree` mindmaps (`Right`, `Left`, `Bilateral`, `TopDown`, `BottomUp`, `IndentOutline`) with anchor-stable incremental reflow, port-ratio-aware `merman-layout-shoal` compound DAGs (`LayoutOptions::shader_graph/from_view/mindmap` + `group_padding`), swimlanes (`swimlane_order`), `CardGrid`, obstacle-avoiding orthogonal routing (`route_obstacles`), multi-selection `align_nodes` / `distribute_nodes` / `group_bounds_for_nodes` (`*_in_view` helpers), plus opt-in `dagre` (`dugong`) and `force` (`manatee`) backends and `LayoutResult::into_fitted_geometry_changes` / `fit_containers_to_members` / `fit_containers_in_view` / `fit_containers_after_moves`. |
-| `jellyflow-gpui` | `#![forbid(unsafe_code)]` unstyled behavioral GPUI canvas adapter over `gpui-kit` (`gpui-base`, dual-engine `gpui-pre` / `gpui-fast`) with 1-line presets (`with_mindmap_preset`, `with_shader_graph_preset`, `with_workflow_preset`), zero-lag same-frame prepaint measurement, card interaction helpers (`ctx.nodrag`, `ctx.nowheel`, `ctx.selectable_text` with OS clipboard `Cmd/Ctrl+C`), custom `EdgeStyleResolver` (typed wire colors, two-tone source→target cast gradients, marching-dash flow animation, emphasis dimming), semantic `MiniMapStyleResolver`, atomic `EdgeSpliceResolver`, live per-port compatibility queries (`ctx.port_compatibility`), Layer 2C unzoomed screen-space chrome (`SelectionOverlayRenderer`, `NodeHoverChromeRenderer`, `EdgeHoverActionRenderer`), `F2` inline edit lifecycle, `ViewportHistory` (`Alt+Left`/`Alt+Right`) & bookmarks, smooth unfold spawn (`animate_spawn_from`), knife-cut & edge-splice vector painting, clipboard/undo/redo shortcuts, cross-pane `ExternalDragPayload` drop arbitration, viewport-aware `NodeViewCache`, and zero-idle animation pumping. |
-| `jellyflow-egui` | `#![forbid(unsafe_code)]` unstyled immediate-mode `egui` (`0.38`) adapter targeting Native Desktop and `wasm32-unknown-unknown`, built directly over `CanvasEngine`: same-frame two-phase painter-slot edge routing, 3-tier semantic LOD with zoom-invariant canonical measurement protection, exact `nodrag_response` / `selectable_text` hit arbitration (aligned with egui's `interact_radius`), two-finger multi-touch pan & pinch-zoom, AccessKit / ARIA semantic accessibility (`set_accessible_label`, `track_port_labeled`, canvas `Role::Region`), `ExternalDragPayload` / `ExternalDrop` drag-and-drop with floating ghost pill, `EdgeStyleResolver`, `MiniMapStyleResolver`, `EdgeSpliceResolver`, frozen minimap dragging, Layer 2C screen-space overlays, `F2` inline edit, `ViewportHistory` + `ViewportBookmark`, container size & branch unfold spawn animations, and strict zero-idle repaints. |
-| `examples/study-canvas` | Standalone 3-pane split study studio (`Document Reader` + `FlowCanvas` bilateral mindmap & synthesis frame + synchronized `Outline` sidebar) built on `gpui-kit`, `jellyflow-gpui`, and `jellyflow-layout`. |
-| `examples/shader-graph` | Standalone PBR Shader Graph Studio built on `gpui-kit`, `jellyflow-gpui`, and `jellyflow-layout` with live CPU PBR preview, WGSL codegen, non-destructive `Node::muted` bypass, right-click menus, `Cmd/Ctrl+F` search, and `F2` inline rename. |
-| `examples/egui-studio` | Dual-target Native Desktop + WebAssembly (`eframe 0.38`) playground hosting `#study` (Study Mindmap with click-or-drag `+ Card` drop-zone previews), `#shader` (PBR Shader Graph with live 40×40 sphere + WGSL + click-or-drag `+ Mul`/`+ Inv` wire splicing + mute bypass), and `#stress` (5,000-node spatial culling sandbox), powering the live GitHub Pages `/demo/` route. |
+Interactive WebAssembly & native stress test validating spatial hash culling, 3-tier Semantic LOD transitions (`100% Full`, `38% Compact`, `16% Overview`), cluster emphasis filtering, and `CardGrid` reflow at 5,000 nodes.
 
-## Feature Matrix
+---
 
-| Package | Default features | Opt-in features |
-| --- | --- | --- |
-| `jellyflow` | None | `json` enables `GraphStore::from_json` and `to_json_pretty`. |
-| `jellyflow-layout` | `shoal` (`merman-layout-shoal`) | `dagre` (`dugong`), `force` (`manatee`). Disabling default features keeps zero-dep `FlexTree`, `TidyTree`, `MindMap`, `RadialMindMap`, `Freeform`, alignment, and container fitting. |
-| `jellyflow-gpui` | `gpui-pre` | `gpui-fast` switches the GPUI backend via `--no-default-features --features gpui-fast`. |
-| `jellyflow-egui` | None | Compiles on Native Desktop and `wasm32-unknown-unknown` with zero extra flags. |
-| `study-canvas` | `gpui-pre` | `gpui-fast` switches the showcase to GPUI Fast. |
-| `shader-graph` | `gpui-pre` | `gpui-fast` switches the showcase to GPUI Fast. |
-| `egui-studio` | Native (`eframe`) / Web (`cdylib`) | Compiled to WebAssembly for `/demo/` via `cargo build --release --target wasm32-unknown-unknown --lib`. |
+## Architecture at a Glance
 
-Both headless crates (`jellyflow` and `jellyflow-layout`) enforce `#![forbid(unsafe_code)]`, compile on `wasm32-unknown-unknown`, and keep their normal dependency trees strictly free of UI frameworks, `serde_json`, and copyleft (EPL/GPL) crates.
+```text
+Graph / GraphSource
+        │
+        ▼
+   CanvasEngine  (CanvasView + CanvasInputSession + LayoutAnimator)
+        │
+        ├──▶ jellyflow-layout   (FlexTree · Shoal DAG · Ortho Router · Container Fit)
+        ├──▶ jellyflow-gpui     (gpui-kit: gpui-pre / gpui-fast)
+        ├──▶ jellyflow-egui     (egui 0.38: Native Desktop + WebAssembly)
+        └──▶ any custom UI host (consumes RenderLayoutPlan & EdgePaintPlan)
+```
 
-- **Architecture & ADRs**: [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/adr/](docs/adr/)
-- **Integration & Visual Best Practices** (presets, wire curvature, crossing elimination, card controls, zero-idle hygiene): [docs/best-practices.md](docs/best-practices.md)
+See [ARCHITECTURE.md](ARCHITECTURE.md), the ADRs in [docs/adr/](docs/adr/), and [docs/best-practices.md](docs/best-practices.md) for invariants, module layout, and integration contracts.
 
-## Quickstart (Headless Tri-Axis Mindmap + Layout)
+---
+
+## Workspace & Feature Matrix
+
+| Package | Role | Default Features | Opt-in Features |
+| --- | --- | --- | --- |
+| [`jellyflow`](crates/jellyflow) | `#![forbid(unsafe_code)]` headless graph store, tri-axis view, routing, interaction, animation & `CanvasEngine` facade | None | `json` (`GraphStore::from_json` / `to_json_pretty`) |
+| [`jellyflow-layout`](crates/jellyflow-layout) | `#![forbid(unsafe_code)]` `FlexTree` mindmaps, `Shoal` compound DAGs, swimlanes, `CardGrid`, ortho routing & container fit | `shoal` (`merman-layout-shoal`) | `dagre` (`dugong`), `force` (`manatee`); `--no-default-features` keeps zero-dep `FlexTree` + alignment + container fit |
+| [`jellyflow-gpui`](crates/jellyflow-gpui) | `#![forbid(unsafe_code)]` unstyled GPUI canvas adapter over `gpui-kit` | `gpui-pre` | `gpui-fast` (`--no-default-features --features gpui-fast`) |
+| [`jellyflow-egui`](crates/jellyflow-egui) | `#![forbid(unsafe_code)]` unstyled `egui 0.38` adapter (Native + `wasm32`, multi-touch, AccessKit, external DnD) | None | Works on Native Desktop and `wasm32-unknown-unknown` with zero extra flags |
+| [`examples/study-canvas`](examples/study-canvas) | 3-pane GPUI Study & Mindmap Studio | `gpui-pre` | `gpui-fast` |
+| [`examples/shader-graph`](examples/shader-graph) | GPUI PBR Shader Graph Studio with live PBR sphere & WGSL | `gpui-pre` | `gpui-fast` |
+| [`examples/egui-studio`](examples/egui-studio) | Dual-target Native + WASM playground (`#study`, `#shader`, `#stress`) powering GitHub Pages | Native / `cdylib` | Release WASM built via `wasm-bindgen --target web` |
+
+---
+
+## Quickstarts
+
+### 1. Headless Tri-Axis Mindmap + FlexTree Layout
 
 ```rust
 use jellyflow::{
@@ -64,6 +92,7 @@ let root = graph.add_node(
     Node::new("note", CanvasPoint::default(), "Root Topic".to_owned())
         .with_sizing(NodeSizing::fixed_width(240.0)),
 );
+
 let mut child = Node::new("note", CanvasPoint::default(), "Excerpt Card".to_owned())
     .with_sizing(NodeSizing::fixed_width(260.0));
 child.branch_parent = Some(root);
@@ -85,14 +114,39 @@ store.apply_changes(&[result.into_move_change()])?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Run the Flagship Showcases
+### 2. Immediate-Mode `egui` Canvas (`jellyflow-egui`)
+
+```rust,ignore
+use jellyflow::GraphStore;
+use jellyflow_egui::{FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext};
+
+let mut canvas = FlowCanvasState::default().with_mindmap_preset();
+
+// Inside your `eframe::App::ui` (Native Desktop or WebAssembly):
+let mut draw_node = |ui: &mut egui::Ui, store: &GraphStore<String>, nc: &mut NodeRenderContext<'_>| {
+    if let Some(node) = store.graph().nodes.get(&nc.item.id) {
+        nc.set_accessible_label(node.data.as_str());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            nc.label(ui, node.data.as_str());
+            let btn = ui.small_button("Action");
+            nc.nodrag_response(&btn);
+        });
+    }
+};
+let mut callbacks = FlowCanvasCallbacks::new(&mut draw_node);
+let response = canvas.show(ui, &mut store, &mut callbacks);
+```
+
+---
+
+## Run the Showcases Locally
 
 ```sh
-# Split-pane study & mindmap studio (full | folded | compact | overview | dark | focus)
+# Split-pane GPUI study & mindmap studio (states: full | folded | compact | overview | dark | focus)
 cargo run --manifest-path examples/study-canvas/Cargo.toml
 cargo run --manifest-path examples/study-canvas/Cargo.toml -- --state folded
 
-# PBR Shader Graph Studio (default | connect | cut | compact | animated | shoal)
+# GPUI PBR Shader Graph Studio (states: default | connect | cut | compact | animated | shoal)
 cargo run --manifest-path examples/shader-graph/Cargo.toml
 cargo run --manifest-path examples/shader-graph/Cargo.toml -- --state animated
 
@@ -100,7 +154,12 @@ cargo run --manifest-path examples/shader-graph/Cargo.toml -- --state animated
 cargo run --manifest-path examples/egui-studio/Cargo.toml
 ```
 
-## Verification Gates
+---
+
+## Development & Verification
+
+<details>
+<summary>Full repository verification gates & headless SPDX boundary checks</summary>
 
 ```sh
 cargo fmt --all --check
@@ -128,7 +187,7 @@ cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unkn
 cargo bench -p jellyflow --no-run
 ```
 
-Headless boundary check (all 4 default & `--no-default-features` `--target all --edges normal` trees exclude GPUI, UI frameworks, `serde_json`, and copyleft-only EPL/GPL crates):
+Headless boundary check (all four trees must exclude UI frameworks, `serde_json`, and copyleft-only EPL/GPL crates):
 
 ```sh
 cargo tree --target all --edges normal --format "{p} {l}" -p jellyflow
@@ -136,3 +195,11 @@ cargo tree --target all --no-default-features --edges normal --format "{p} {l}" 
 cargo tree --target all --edges normal --format "{p} {l}" -p jellyflow-layout
 cargo tree --target all --no-default-features --edges normal --format "{p} {l}" -p jellyflow-layout
 ```
+
+</details>
+
+---
+
+## License
+
+Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
