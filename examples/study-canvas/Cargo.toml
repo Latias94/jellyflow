@@ -1,0 +1,19 @@
+[package]
+name = "study-canvas"
+description = "Split-pane reading, drag-out excerption, and spatial mindmap showcase for Jellyflow over gpui-kit"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[features]
+default = ["gpui-pre"]
+gpui-pre = ["gpui-kit/gpui-pre", "jellyflow-gpui/gpui-pre"]
+gpui-fast = ["gpui-kit/gpui-fast", "jellyflow-gpui/gpui-fast"]
+
+[dependencies]
+gpui-kit = { version = "0.12.0", default-features = false, features = ["component", "assets"] }
+jellyflow = { path = "../../crates/jellyflow" }
+jellyflow-gpui = { path = "../../crates/jellyflow-gpui", default-features = false }
+jellyflow-layout = { path = "../../crates/jellyflow-layout" }
+rustc-hash = "2"
