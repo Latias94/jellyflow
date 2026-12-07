@@ -1,0 +1,589 @@
+mod clipboard;
+mod history;
+mod ops;
+mod source;
+mod transaction;
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use crate::geometry::CanvasPoint;
+use crate::ids::{EdgeId, GraphId, NodeId, PortId};
+use crate::model::{
+    BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind, EdgeReconnectable,
+    EdgeRoute, Graph, GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port,
+    PortCapacity, PortDirection,
+};
+use crate::policy::{
+    ConnectionDecision, ConnectionEndpoint, ConnectionRejection, ConnectionValidator, GraphPolicy,
+    evaluate_connection,
+};
+
+use self::history::{RevisionBump, UndoEntry, UndoOp};
+use self::source::GraphIndex;
+
+/// Split monotonic revision counters separating structural topology, spatial geometry, and payload
+/// content edits.
+///
+/// Content-only edits (such as typing text inside a note card) increment only `content`, allowing
+/// [`crate::CanvasView::sync_graph`] to skip spatial/routing resyncs in `O(1)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GraphRevisions {
+    pub topology: u64,
+    pub geometry: u64,
+    pub content: u64,
+}
+
+/// Optional fine-grained mutation hint for `O(dirty)` view synchronization via
+/// [`crate::CanvasView::sync_delta`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GraphDelta {
+    pub dirty_nodes: Vec<NodeId>,
+    pub removed_nodes: Vec<NodeId>,
+    pub dirty_edges: Vec<EdgeId>,
+    pub removed_edges: Vec<EdgeId>,
+    pub hierarchy_changed: bool,
+}
+
+/// Read-only projection of one node for renderer-neutral view, layout, and interaction queries.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct NodeFacts<'a> {
+    pub id: NodeId,
+    pub kind: Cow<'a, str>,
+    pub pos: CanvasPoint,
+    pub sizing: NodeSizing,
+    pub origin: (f32, f32),
+    pub branch_parent: Option<NodeId>,
+    pub sibling_order: i64,
+    pub branch_side: BranchSide,
+    pub collapsed: bool,
+    pub container: Option<NodeId>,
+    pub extent: NodeExtent,
+    pub expand_container: bool,
+    pub is_container: bool,
+    pub hidden: bool,
+    pub muted: bool,
+    pub draggable: Option<bool>,
+    pub selectable: Option<bool>,
+    pub deletable: Option<bool>,
+    pub resizable: Option<bool>,
+    pub z_index: i32,
+}
+
+/// Read-only projection of one optional port.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PortFacts<'a> {
+    pub id: PortId,
+    pub node: NodeId,
+    pub key: Cow<'a, str>,
+    pub direction: PortDirection,
+    pub capacity: PortCapacity,
+    pub side: Option<HandlePosition>,
+}
+
+/// Read-only projection of one edge.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EdgeFacts<'a> {
+    pub id: EdgeId,
+    pub source: NodeId,
+    pub target: NodeId,
+    pub source_anchor: EdgeAnchor,
+    pub target_anchor: EdgeAnchor,
+    pub kind: EdgeKind,
+    pub route: EdgeRoute,
+    pub waypoints: Cow<'a, [CanvasPoint]>,
+    pub source_marker: EdgeMarkerKind,
+    pub target_marker: EdgeMarkerKind,
+    pub label: Option<Cow<'a, str>>,
+    pub hidden: bool,
+    pub selectable: Option<bool>,
+    pub deletable: Option<bool>,
+    pub reconnectable: Option<EdgeReconnectable>,
+    pub interaction_width: Option<f32>,
+    pub z_index: Option<i32>,
+}
+
+/// Dyn-compatible read-only graph source implemented by [`GraphStore`], [`Graph`], or any external
+/// controlled application domain (SQLite, CRDT, application entity).
+///
+/// Port methods default to empty so mindmap/whiteboard hosts without ports need zero boilerplate.
+pub trait GraphSource {
+    /// Stable document identifier preventing stale view caches when swapping documents with
+    /// matching revision counters.
+    fn source_id(&self) -> GraphId;
+
+    /// Optional split revision counters enabling `O(1)` no-op syncs and content-only fast paths.
+    fn revisions(&self) -> Option<GraphRevisions>;
+
+    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>>;
+    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>));
+    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>>;
+    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>));
+
+    /// Optional port lookup (default: no ports).
+    fn port(&self, _id: PortId) -> Option<PortFacts<'_>> {
+        None
+    }
+
+    /// Visits all ports owned by `node` (default: none).
+    fn for_each_node_port(&self, _node: NodeId, _f: &mut dyn FnMut(PortFacts<'_>)) {}
+
+    /// Visits all edge IDs anchored to `port`. Indexed stores override this in `O(degree)`.
+    fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {
+        let target = EdgeAnchor::Port(port);
+        self.for_each_edge(&mut |edge| {
+            if edge.source_anchor == target || edge.target_anchor == target {
+                f(edge.id);
+            }
+        });
+    }
+
+    /// Visits all edge IDs incident to `node`. Indexed stores override this in `O(degree)`.
+    fn for_each_node_edge(&self, node: NodeId, f: &mut dyn FnMut(EdgeId)) {
+        self.for_each_edge(&mut |edge| {
+            if edge.source == node || edge.target == node {
+                f(edge.id);
+            }
+        });
+    }
+
+    /// Visits ordered branch children of `parent` (`None` visits top-level branch roots), sorted by
+    /// `(sibling_order, node_id)`. Indexed stores override this in `O(children)`.
+    fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
+        let mut children = Vec::new();
+        self.for_each_node(&mut |node| {
+            if node.branch_parent == parent {
+                children.push((node.sibling_order, node.id));
+            }
+        });
+        children.sort();
+        for (_, id) in children {
+            f(id);
+        }
+    }
+
+    /// Visits direct container children owned by `container`. Indexed stores override in `O(children)`.
+    fn for_each_container_child(&self, container: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.for_each_node(&mut |node| {
+            if node.container == Some(container) {
+                f(node.id);
+            }
+        });
+    }
+
+    /// Returns whether `port` currently has at least one incident edge.
+    fn is_port_connected(&self, port: PortId) -> bool {
+        let mut connected = false;
+        self.for_each_port_edge(port, &mut |_| connected = true);
+        connected
+    }
+}
+
+/// Plain serializable graph mutation emitted by canvas interactions or layout passes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum GraphChange {
+    MoveNodes(Vec<(NodeId, CanvasPoint)>),
+    ResizeNode {
+        node: NodeId,
+        sizing: NodeSizing,
+    },
+    ReparentBranch {
+        node: NodeId,
+        parent: Option<NodeId>,
+        sibling_order: i64,
+        side: Option<BranchSide>,
+    },
+    ReorderSiblings {
+        parent: Option<NodeId>,
+        ordered_nodes: Vec<NodeId>,
+    },
+    SetContainer {
+        node: NodeId,
+        container: Option<NodeId>,
+    },
+    SetCollapsed {
+        node: NodeId,
+        collapsed: bool,
+    },
+    SetNodesMuted {
+        nodes: Vec<NodeId>,
+        muted: bool,
+    },
+    SetNodesLocked {
+        nodes: Vec<NodeId>,
+        locked: bool,
+    },
+    Connect {
+        source: NodeId,
+        source_anchor: EdgeAnchor,
+        target: NodeId,
+        target_anchor: EdgeAnchor,
+        kind: EdgeKind,
+    },
+    Reconnect {
+        edge: EdgeId,
+        endpoint: EdgeEndpoint,
+        node: NodeId,
+        anchor: EdgeAnchor,
+    },
+    Disconnect(EdgeId),
+    /// Atomically splices an existing `node` onto `edge` (`A -> B` becomes `A -> node -> B`).
+    SpliceNodeOntoEdge {
+        edge: EdgeId,
+        node: NodeId,
+        in_anchor: EdgeAnchor,
+        out_anchor: EdgeAnchor,
+    },
+    /// Atomically dissolves `node` (`A -> node -> B` becomes `A -> B`, promoting branch children
+    /// and container members to the dissolved node's parent/container).
+    DissolveNode {
+        node: NodeId,
+    },
+    SetEdgeRoute {
+        edge: EdgeId,
+        route: EdgeRoute,
+        waypoints: Option<Vec<CanvasPoint>>,
+    },
+    Delete {
+        nodes: Vec<NodeId>,
+        edges: Vec<EdgeId>,
+    },
+}
+
+/// Version-stamped batch of [`GraphChange`] items emitted by an interactive gesture.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangeBatch {
+    /// Topology revision observed when the gesture started (allows controlled stores to detect
+    /// concurrent edits cleanly).
+    pub base_topology_rev: Option<u64>,
+    pub changes: Vec<GraphChange>,
+}
+
+/// Summary of mutations committed by a [`GraphStore`] or [`GraphCommandTarget`] operation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChangeSummary {
+    pub changed: bool,
+    pub added_edges: Vec<EdgeId>,
+    pub removed_edges: Vec<EdgeId>,
+    pub removed_nodes: Vec<NodeId>,
+}
+
+/// Structured receipt returned after applying a [`ChangeBatch`] so UI adapters and external
+/// observers (such as a PDF reader) know whether edits succeeded or were rejected.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChangeApplyReport {
+    pub applied: bool,
+    pub summary: ChangeSummary,
+    pub error: Option<String>,
+}
+
+/// Renderer-neutral write/command contract shared by all UI adapters (`gpui-kit`, `egui`, `iced`,
+/// web). Implemented directly for [`GraphStore`] (uncontrolled mode) or any controlled host domain.
+pub trait GraphCommandTarget: GraphSource {
+    fn policy(&self) -> GraphPolicy;
+
+    /// Optional custom domain connection validator evaluated after structural policy checks.
+    fn validate_custom_connection(
+        &self,
+        _source: ConnectionEndpoint,
+        _target: ConnectionEndpoint,
+        _kind: EdgeKind,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ChangeApplyReport;
+
+    fn undo(&mut self) -> bool {
+        false
+    }
+
+    fn redo(&mut self) -> bool {
+        false
+    }
+
+    fn copy_selection(&mut self, _nodes: &[NodeId]) -> bool {
+        false
+    }
+
+    fn paste_clipboard(&mut self, _offset: CanvasPoint) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
+        None
+    }
+
+    fn duplicate_selection(
+        &mut self,
+        _nodes: &[NodeId],
+        _offset: CanvasPoint,
+    ) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
+        None
+    }
+}
+
+/// Errors returned by [`GraphStore`] operations.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoreError {
+    #[error("missing node {0}")]
+    MissingNode(NodeId),
+    #[error("missing port {0}")]
+    MissingPort(PortId),
+    #[error("missing edge {0}")]
+    MissingEdge(EdgeId),
+    #[error("node {0} already exists")]
+    DuplicateNode(NodeId),
+    #[error("port {0} already exists")]
+    DuplicatePort(PortId),
+    #[error("invalid non-finite or non-positive geometry")]
+    InvalidGeometry,
+    #[error("branch reparenting node {node} under {parent} would create a cycle")]
+    BranchCycle { node: NodeId, parent: NodeId },
+    #[error("assigning node {node} to container {container} would create a cycle")]
+    ContainerCycle { node: NodeId, container: NodeId },
+    #[error("edge {edge} cannot be reconnected at {endpoint:?} under current policy")]
+    ReconnectNotAllowed {
+        edge: EdgeId,
+        endpoint: EdgeEndpoint,
+    },
+    #[error("stale topology revision: expected {expected}, actual {actual}")]
+    StaleRevision { expected: u64, actual: u64 },
+    #[error(transparent)]
+    ConnectionRejected(#[from] ConnectionRejection),
+    #[error("graph validation failed with {0} error(s)")]
+    Validation(usize, Vec<GraphValidationError>),
+    #[cfg(feature = "json")]
+    #[error("json error: {0}")]
+    Json(String),
+}
+
+/// Portable snapshot of a copied subgraph (nodes, their ports, internal hierarchy, and internal edges).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphClipboard<N = (), E = (), P = ()> {
+    pub nodes: Vec<Node<N>>,
+    pub ports: Vec<Port<P>>,
+    pub edges: Vec<Edge<E>>,
+    #[serde(default)]
+    pub paste_count: u32,
+}
+
+type StoreValidator<N, E, P> = Box<
+    dyn Fn(&Graph<N, E, P>, ConnectionEndpoint, ConnectionEndpoint, EdgeKind) -> Result<(), String>,
+>;
+
+/// Owned, synchronous, undo-capable graph store (uncontrolled mode).
+pub struct GraphStore<N = (), E = (), P = ()> {
+    graph: Graph<N, E, P>,
+    index: GraphIndex,
+    policy: GraphPolicy,
+    validator: Option<StoreValidator<N, E, P>>,
+    default_edge_route: Option<EdgeRoute>,
+    default_edge_source_marker: Option<EdgeMarkerKind>,
+    default_edge_target_marker: Option<EdgeMarkerKind>,
+    revisions: GraphRevisions,
+    undo_stack: VecDeque<UndoEntry<N, E, P>>,
+    redo_stack: Vec<UndoEntry<N, E, P>>,
+    clipboard: Option<GraphClipboard<N, E, P>>,
+    max_history: usize,
+}
+
+/// Scoped atomic transaction handle created by [`GraphStore::transaction`].
+pub struct GraphTransaction<'a, N, E, P> {
+    store: &'a mut GraphStore<N, E, P>,
+    ops: Vec<UndoOp<N, E, P>>,
+}
+
+impl<N, E, P> Default for GraphStore<N, E, P> {
+    fn default() -> Self {
+        Self::new(Graph::new())
+    }
+}
+
+impl<N, E, P> GraphStore<N, E, P> {
+    /// Creates a store wrapping `graph` with default policy and 100-entry undo history.
+    #[must_use]
+    pub fn new(graph: Graph<N, E, P>) -> Self {
+        let index = GraphIndex::rebuild(&graph);
+        Self {
+            graph,
+            index,
+            policy: GraphPolicy::default(),
+            validator: None,
+            default_edge_route: None,
+            default_edge_source_marker: None,
+            default_edge_target_marker: None,
+            revisions: GraphRevisions::default(),
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            clipboard: None,
+            max_history: 100,
+        }
+    }
+
+    #[must_use]
+    pub fn with_policy(mut self, policy: GraphPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Configures default routing and target marker applied to every edge created via
+    /// [`GraphChange::Connect`] or [`Self::connect`].
+    #[must_use]
+    pub fn with_edge_defaults(mut self, route: EdgeRoute, target_marker: EdgeMarkerKind) -> Self {
+        self.default_edge_route = Some(route);
+        self.default_edge_target_marker = Some(target_marker);
+        self
+    }
+
+    /// Updates the default route used for newly connected edges.
+    pub fn set_default_edge_route(&mut self, route: Option<EdgeRoute>) {
+        self.default_edge_route = route;
+    }
+
+    /// Updates default source/target arrow markers used for newly connected edges.
+    pub fn set_default_edge_markers(
+        &mut self,
+        source: Option<EdgeMarkerKind>,
+        target: Option<EdgeMarkerKind>,
+    ) {
+        self.default_edge_source_marker = source;
+        self.default_edge_target_marker = target;
+    }
+
+    /// Installs a custom connection validation callback evaluated on every connect/reconnect.
+    #[must_use]
+    pub fn with_connection_validator(
+        mut self,
+        validator: impl Fn(
+            &Graph<N, E, P>,
+            ConnectionEndpoint,
+            ConnectionEndpoint,
+            EdgeKind,
+        ) -> Result<(), String>
+        + 'static,
+    ) -> Self {
+        self.validator = Some(Box::new(validator));
+        self
+    }
+
+    #[must_use]
+    pub fn graph(&self) -> &Graph<N, E, P> {
+        &self.graph
+    }
+
+    #[must_use]
+    pub fn policy(&self) -> GraphPolicy {
+        self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: GraphPolicy) {
+        self.policy = policy;
+    }
+
+    #[must_use]
+    pub fn revisions(&self) -> GraphRevisions {
+        self.revisions
+    }
+
+    /// Runs ONLY this store's custom connection validator.
+    pub fn validate_custom_connection(
+        &self,
+        source: ConnectionEndpoint,
+        target: ConnectionEndpoint,
+        kind: EdgeKind,
+    ) -> Result<(), String> {
+        match &self.validator {
+            Some(v) => v(&self.graph, source, target, kind),
+            None => Ok(()),
+        }
+    }
+
+    /// Evaluates whether connecting `a` and `b` is permitted under this store's policy and custom
+    /// validator.
+    #[must_use]
+    pub fn evaluate_connection(
+        &self,
+        a: ConnectionEndpoint,
+        b: ConnectionEndpoint,
+        kind: EdgeKind,
+        ignoring_edge: Option<EdgeId>,
+    ) -> ConnectionDecision {
+        let custom = self.validator.as_ref().map(|v| {
+            move |from: ConnectionEndpoint, to: ConnectionEndpoint, edge_kind: EdgeKind| {
+                v(&self.graph, from, to, edge_kind)
+            }
+        });
+        evaluate_connection(
+            self,
+            &self.policy,
+            a,
+            b,
+            kind,
+            ignoring_edge,
+            custom.as_ref().map(|f| f as ConnectionValidator<'_>),
+        )
+    }
+
+    /// Convenience helper for evaluating a typed port-to-port `EdgeKind::Flow` connection.
+    #[must_use]
+    pub fn evaluate_port_connection(
+        &self,
+        a: PortId,
+        b: PortId,
+        ignoring_edge: Option<EdgeId>,
+    ) -> ConnectionDecision {
+        let Some(pa) = self.graph.ports.get(&a) else {
+            return ConnectionDecision::Rejected(ConnectionRejection::MissingPort(a));
+        };
+        let Some(pb) = self.graph.ports.get(&b) else {
+            return ConnectionDecision::Rejected(ConnectionRejection::MissingPort(b));
+        };
+        self.evaluate_connection(
+            ConnectionEndpoint::port(pa.node, a),
+            ConnectionEndpoint::port(pb.node, b),
+            EdgeKind::Flow,
+            ignoring_edge,
+        )
+    }
+
+    /// Replaces the entire graph document and clears undo/redo history.
+    pub fn replace_graph(&mut self, graph: Graph<N, E, P>) -> Result<(), StoreError> {
+        if let Err(errors) = graph.validate() {
+            return Err(StoreError::Validation(errors.len(), errors));
+        }
+        self.graph = graph;
+        self.index = GraphIndex::rebuild(&self.graph);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.bump_revision(RevisionBump::Topology);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "json")]
+impl<
+    N: Clone + Serialize + serde::de::DeserializeOwned,
+    E: Clone + Serialize + serde::de::DeserializeOwned,
+    P: Clone + Serialize + serde::de::DeserializeOwned,
+> GraphStore<N, E, P>
+{
+    pub fn to_json_pretty(&self) -> Result<String, StoreError> {
+        serde_json::to_string_pretty(&self.graph).map_err(|e| StoreError::Json(e.to_string()))
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, StoreError> {
+        let graph: Graph<N, E, P> =
+            serde_json::from_str(json).map_err(|e| StoreError::Json(e.to_string()))?;
+        if let Err(errors) = graph.validate() {
+            return Err(StoreError::Validation(errors.len(), errors));
+        }
+        Ok(Self::new(graph))
+    }
+}

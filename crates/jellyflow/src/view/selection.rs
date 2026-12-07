@@ -1,0 +1,551 @@
+use std::collections::{BTreeSet, VecDeque};
+
+use rustc_hash::FxHashMap;
+
+use crate::ids::{EdgeId, NodeId};
+use crate::model::EdgeKind;
+use crate::store::GraphSource;
+
+use super::{CanvasView, EmphasisMode, NodeEmphasis, Selection, SelectionMode, SubgraphReach};
+
+impl Selection {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.edges.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.edges.clear();
+    }
+
+    pub fn select_node(&mut self, id: NodeId, mode: SelectionMode) {
+        match mode {
+            SelectionMode::Replace => {
+                self.nodes.clear();
+                self.edges.clear();
+                self.nodes.insert(id);
+            }
+            SelectionMode::Add => {
+                self.nodes.insert(id);
+            }
+            SelectionMode::Toggle => {
+                if !self.nodes.remove(&id) {
+                    self.nodes.insert(id);
+                }
+            }
+        }
+    }
+
+    pub fn select_edge(&mut self, id: EdgeId, mode: SelectionMode) {
+        match mode {
+            SelectionMode::Replace => {
+                self.nodes.clear();
+                self.edges.clear();
+                self.edges.insert(id);
+            }
+            SelectionMode::Add => {
+                self.edges.insert(id);
+            }
+            SelectionMode::Toggle => {
+                if !self.edges.remove(&id) {
+                    self.edges.insert(id);
+                }
+            }
+        }
+    }
+}
+
+impl SubgraphReach {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.edges.is_empty()
+    }
+
+    #[must_use]
+    pub fn node_emphasis(&self, node: NodeId) -> NodeEmphasis {
+        if self.nodes.contains(&node) {
+            NodeEmphasis::Highlighted
+        } else {
+            NodeEmphasis::Dimmed
+        }
+    }
+
+    #[must_use]
+    pub fn edge_emphasis(&self, edge: EdgeId) -> NodeEmphasis {
+        if self.edges.contains(&edge) {
+            NodeEmphasis::Highlighted
+        } else {
+            NodeEmphasis::Dimmed
+        }
+    }
+}
+
+impl EmphasisMode {
+    #[must_use]
+    pub const fn selection_neighborhood(hops: usize) -> Self {
+        Self::SelectionNeighborhood { hops }
+    }
+
+    #[must_use]
+    pub const fn selection_lineage(upstream: bool, downstream: bool) -> Self {
+        Self::SelectionLineage {
+            upstream,
+            downstream,
+        }
+    }
+
+    #[must_use]
+    pub fn custom_nodes(nodes: impl IntoIterator<Item = NodeId>) -> Self {
+        Self::Custom {
+            nodes: nodes.into_iter().collect(),
+            edges: BTreeSet::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn custom(
+        nodes: impl IntoIterator<Item = NodeId>,
+        edges: impl IntoIterator<Item = EdgeId>,
+    ) -> Self {
+        Self::Custom {
+            nodes: nodes.into_iter().collect(),
+            edges: edges.into_iter().collect(),
+        }
+    }
+}
+
+impl CanvasView {
+    /// Updates the view-scoped [`EmphasisMode`], returning `true` when it changed.
+    pub fn set_emphasis_mode(&mut self, mode: EmphasisMode) -> bool {
+        if self.emphasis_mode == mode {
+            return false;
+        }
+        self.emphasis_mode = mode;
+        true
+    }
+
+    /// Traverses directed upstream (`target -> source`) `Flow` and `Structural` edges starting
+    /// from `seeds`, optionally bounded by `max_depth`.
+    #[must_use]
+    pub fn upstream_subgraph<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        seeds: impl IntoIterator<Item = NodeId>,
+        max_depth: Option<usize>,
+    ) -> SubgraphReach {
+        self.directed_subgraph(source, seeds, max_depth, true)
+    }
+
+    /// Traverses directed downstream (`source -> target`) `Flow` and `Structural` edges starting
+    /// from `seeds`, optionally bounded by `max_depth`.
+    #[must_use]
+    pub fn downstream_subgraph<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        seeds: impl IntoIterator<Item = NodeId>,
+        max_depth: Option<usize>,
+    ) -> SubgraphReach {
+        self.directed_subgraph(source, seeds, max_depth, false)
+    }
+
+    /// Traverses undirected incident edges up to `hops` steps from `seeds`.
+    ///
+    /// Runs in `O(reachable_subgraph)` using [`CanvasView`]'s synchronized incident-edge index
+    /// (zero full-graph adjacency allocation on large graphs).
+    #[must_use]
+    pub fn connected_neighborhood<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        seeds: impl IntoIterator<Item = NodeId>,
+        hops: usize,
+        include_references: bool,
+    ) -> SubgraphReach {
+        let mut reach = SubgraphReach::default();
+        let mut queue: VecDeque<(NodeId, usize)> = VecDeque::new();
+        for seed in seeds {
+            if let Some(vis) = self.visible_endpoint_or_proxy(seed)
+                && reach.nodes.insert(vis)
+            {
+                queue.push_back((vis, 0));
+            }
+        }
+        if hops == 0 || queue.is_empty() {
+            return reach;
+        }
+        if self.last_sync.is_some() {
+            while let Some((cur, depth)) = queue.pop_front() {
+                if depth >= hops {
+                    continue;
+                }
+                let Some(incident) = self.node_route_edges.get(&cur) else {
+                    continue;
+                };
+                for &eid in incident {
+                    let Some(edge) = source.edge(eid) else {
+                        continue;
+                    };
+                    if edge.hidden || (!include_references && edge.kind == EdgeKind::Reference) {
+                        continue;
+                    }
+                    let (Some(src), Some(dst)) = (
+                        self.visible_endpoint_or_proxy(edge.source),
+                        self.visible_endpoint_or_proxy(edge.target),
+                    ) else {
+                        continue;
+                    };
+                    let next = if src == cur {
+                        dst
+                    } else if dst == cur {
+                        src
+                    } else {
+                        continue;
+                    };
+                    reach.edges.insert(eid);
+                    if reach.nodes.insert(next) {
+                        queue.push_back((next, depth + 1));
+                    }
+                }
+            }
+            return reach;
+        }
+
+        let mut adj: FxHashMap<NodeId, Vec<(NodeId, EdgeId)>> = FxHashMap::default();
+        source.for_each_edge(&mut |edge| {
+            if edge.hidden || (!include_references && edge.kind == EdgeKind::Reference) {
+                return;
+            }
+            let (Some(src), Some(dst)) = (
+                self.visible_endpoint_or_proxy(edge.source),
+                self.visible_endpoint_or_proxy(edge.target),
+            ) else {
+                return;
+            };
+            adj.entry(src).or_default().push((dst, edge.id));
+            adj.entry(dst).or_default().push((src, edge.id));
+        });
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= hops {
+                continue;
+            }
+            if let Some(neighbors) = adj.get(&cur) {
+                for &(next, eid) in neighbors {
+                    reach.edges.insert(eid);
+                    if reach.nodes.insert(next) {
+                        queue.push_back((next, depth + 1));
+                    }
+                }
+            }
+        }
+        reach
+    }
+
+    fn directed_subgraph<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        seeds: impl IntoIterator<Item = NodeId>,
+        max_depth: Option<usize>,
+        reverse: bool,
+    ) -> SubgraphReach {
+        let mut reach = SubgraphReach::default();
+        let mut queue: VecDeque<(NodeId, usize)> = VecDeque::new();
+        for seed in seeds {
+            if let Some(vis) = self.visible_endpoint_or_proxy(seed)
+                && reach.nodes.insert(vis)
+            {
+                queue.push_back((vis, 0));
+            }
+        }
+        if queue.is_empty() || max_depth == Some(0) {
+            return reach;
+        }
+        if self.last_sync.is_some() {
+            while let Some((cur, depth)) = queue.pop_front() {
+                if max_depth.is_some_and(|limit| depth >= limit) {
+                    continue;
+                }
+                let Some(incident) = self.node_route_edges.get(&cur) else {
+                    continue;
+                };
+                for &eid in incident {
+                    let Some(edge) = source.edge(eid) else {
+                        continue;
+                    };
+                    if edge.hidden || edge.kind == EdgeKind::Reference {
+                        continue;
+                    }
+                    let (Some(src), Some(dst)) = (
+                        self.visible_endpoint_or_proxy(edge.source),
+                        self.visible_endpoint_or_proxy(edge.target),
+                    ) else {
+                        continue;
+                    };
+                    let next = if reverse {
+                        if dst == cur { src } else { continue }
+                    } else if src == cur {
+                        dst
+                    } else {
+                        continue;
+                    };
+                    reach.edges.insert(eid);
+                    if reach.nodes.insert(next) {
+                        queue.push_back((next, depth + 1));
+                    }
+                }
+            }
+            return reach;
+        }
+
+        let mut adj: FxHashMap<NodeId, Vec<(NodeId, EdgeId)>> = FxHashMap::default();
+        source.for_each_edge(&mut |edge| {
+            if edge.hidden || edge.kind == EdgeKind::Reference {
+                return;
+            }
+            let (Some(src), Some(dst)) = (
+                self.visible_endpoint_or_proxy(edge.source),
+                self.visible_endpoint_or_proxy(edge.target),
+            ) else {
+                return;
+            };
+            if reverse {
+                adj.entry(dst).or_default().push((src, edge.id));
+            } else {
+                adj.entry(src).or_default().push((dst, edge.id));
+            }
+        });
+        while let Some((cur, depth)) = queue.pop_front() {
+            if max_depth.is_some_and(|limit| depth >= limit) {
+                continue;
+            }
+            if let Some(neighbors) = adj.get(&cur) {
+                for &(next, eid) in neighbors {
+                    reach.edges.insert(eid);
+                    if reach.nodes.insert(next) {
+                        queue.push_back((next, depth + 1));
+                    }
+                }
+            }
+        }
+        reach
+    }
+
+    /// Resolves the active [`SubgraphReach`] for the current [`Self::emphasis_mode`].
+    /// Returns `None` when no emphasis dimming is active (`EmphasisMode::None` or empty selection).
+    #[must_use]
+    pub fn resolve_emphasis<S: GraphSource + ?Sized>(&self, source: &S) -> Option<SubgraphReach> {
+        match &self.emphasis_mode {
+            EmphasisMode::None => None,
+            EmphasisMode::SelectionNeighborhood { hops } => {
+                if self.selection.is_empty() {
+                    return None;
+                }
+                if !self.selection.nodes.is_empty() {
+                    let mut reach = self.connected_neighborhood(
+                        source,
+                        self.selection.nodes.iter().copied(),
+                        *hops,
+                        true,
+                    );
+                    reach.edges.extend(self.selection.edges.iter().copied());
+                    Some(reach)
+                } else {
+                    let mut seeds = Vec::new();
+                    let mut edges = BTreeSet::new();
+                    for &eid in &self.selection.edges {
+                        if let Some(e) = source.edge(eid) {
+                            edges.insert(eid);
+                            seeds.push(e.source);
+                            seeds.push(e.target);
+                        }
+                    }
+                    if seeds.is_empty() {
+                        return None;
+                    }
+                    let mut reach = self.connected_neighborhood(source, seeds, *hops, true);
+                    reach.edges.extend(edges);
+                    Some(reach)
+                }
+            }
+            EmphasisMode::SelectionLineage {
+                upstream,
+                downstream,
+            } => {
+                if self.selection.is_empty() {
+                    return None;
+                }
+                let mut seeds: Vec<NodeId> = self.selection.nodes.iter().copied().collect();
+                let mut reach = SubgraphReach::default();
+                for &eid in &self.selection.edges {
+                    if let Some(e) = source.edge(eid) {
+                        reach.edges.insert(eid);
+                        seeds.push(e.source);
+                        seeds.push(e.target);
+                    }
+                }
+                if seeds.is_empty() {
+                    return None;
+                }
+                for &seed in &seeds {
+                    if let Some(vis) = self.visible_endpoint_or_proxy(seed) {
+                        reach.nodes.insert(vis);
+                    }
+                }
+                if *upstream {
+                    let up = self.upstream_subgraph(source, seeds.iter().copied(), None);
+                    reach.nodes.extend(up.nodes);
+                    reach.edges.extend(up.edges);
+                }
+                if *downstream {
+                    let down = self.downstream_subgraph(source, seeds.iter().copied(), None);
+                    reach.nodes.extend(down.nodes);
+                    reach.edges.extend(down.edges);
+                }
+                Some(reach)
+            }
+            EmphasisMode::Custom { nodes, edges } => {
+                if nodes.is_empty() && edges.is_empty() {
+                    return None;
+                }
+                let mut reach = SubgraphReach {
+                    nodes: nodes
+                        .iter()
+                        .filter_map(|&id| self.visible_endpoint_or_proxy(id))
+                        .collect(),
+                    edges: edges.clone(),
+                };
+                if edges.is_empty() && !reach.nodes.is_empty() {
+                    if self.last_sync.is_some() {
+                        for &nid in &reach.nodes {
+                            if let Some(incident) = self.node_route_edges.get(&nid) {
+                                for &eid in incident {
+                                    if let Some(edge) = source.edge(eid)
+                                        && !edge.hidden
+                                        && let (Some(src), Some(dst)) = (
+                                            self.visible_endpoint_or_proxy(edge.source),
+                                            self.visible_endpoint_or_proxy(edge.target),
+                                        )
+                                        && reach.nodes.contains(&src)
+                                        && reach.nodes.contains(&dst)
+                                    {
+                                        reach.edges.insert(eid);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        source.for_each_edge(&mut |edge| {
+                            if edge.hidden {
+                                return;
+                            }
+                            if let (Some(src), Some(dst)) = (
+                                self.visible_endpoint_or_proxy(edge.source),
+                                self.visible_endpoint_or_proxy(edge.target),
+                            ) && reach.nodes.contains(&src)
+                                && reach.nodes.contains(&dst)
+                            {
+                                reach.edges.insert(edge.id);
+                            }
+                        });
+                    }
+                }
+                Some(reach)
+            }
+        }
+    }
+
+    /// Returns nodes with incoming edges targeting `node`.
+    #[must_use]
+    pub fn incomers<S: GraphSource + ?Sized>(&self, source: &S, node: NodeId) -> Vec<NodeId> {
+        let mut out = BTreeSet::new();
+        source.for_each_node_edge(node, &mut |eid| {
+            if let Some(edge) = source.edge(eid)
+                && edge.target == node
+            {
+                out.insert(edge.source);
+            }
+        });
+        out.into_iter().collect()
+    }
+
+    /// Returns nodes targeted by outgoing edges leaving `node`.
+    #[must_use]
+    pub fn outgoers<S: GraphSource + ?Sized>(&self, source: &S, node: NodeId) -> Vec<NodeId> {
+        let mut out = BTreeSet::new();
+        source.for_each_node_edge(node, &mut |eid| {
+            if let Some(edge) = source.edge(eid)
+                && edge.source == node
+            {
+                out.insert(edge.target);
+            }
+        });
+        out.into_iter().collect()
+    }
+
+    /// Returns all edge IDs incident to `node`.
+    #[must_use]
+    pub fn connected_edges<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        node: NodeId,
+    ) -> Vec<EdgeId> {
+        let mut out = BTreeSet::new();
+        source.for_each_node_edge(node, &mut |eid| {
+            out.insert(eid);
+        });
+        out.into_iter().collect()
+    }
+
+    /// Finds a shortest directed path from `from` to `to` across edges (and branch parent→child
+    /// links when no edge connects them).
+    #[must_use]
+    pub fn shortest_path<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        from: NodeId,
+        to: NodeId,
+    ) -> Option<Vec<NodeId>> {
+        if source.node(from).is_none() || source.node(to).is_none() {
+            return None;
+        }
+        if from == to {
+            return Some(vec![from]);
+        }
+        let mut parent: FxHashMap<NodeId, NodeId> = FxHashMap::default();
+        let mut queue = VecDeque::from([from]);
+        parent.insert(from, from);
+
+        while let Some(cur) = queue.pop_front() {
+            let mut neighbors = BTreeSet::new();
+            source.for_each_node_edge(cur, &mut |eid| {
+                if let Some(edge) = source.edge(eid)
+                    && !edge.hidden
+                    && edge.source == cur
+                {
+                    neighbors.insert(edge.target);
+                }
+            });
+            for &child in self.branch_children(Some(cur)) {
+                neighbors.insert(child);
+            }
+            for next in neighbors {
+                if parent.contains_key(&next) {
+                    continue;
+                }
+                parent.insert(next, cur);
+                if next == to {
+                    let mut path = vec![to];
+                    let mut p = cur;
+                    while p != from {
+                        path.push(p);
+                        p = parent[&p];
+                    }
+                    path.push(from);
+                    path.reverse();
+                    return Some(path);
+                }
+                queue.push_back(next);
+            }
+        }
+        None
+    }
+}
