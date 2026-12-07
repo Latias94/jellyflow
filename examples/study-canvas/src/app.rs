@@ -1,23 +1,27 @@
 //! Three-pane reading + spatial mindmap + synchronized outline workspace.
 
+mod chrome;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
+use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window,
+    div, hsla, prelude::FluentBuilder as _, px,
 };
 use jellyflow::{
-    BranchSide, CanvasEvent, CanvasPoint, CanvasSize, DropIntent, EdgeId, EdgeKind, EdgeRoute,
-    EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, NodeSizing, ToolMode,
-    ViewportTransition,
+    BranchSide, CanvasEvent, CanvasPoint, CanvasSize, ContextMenuRequest, DropIntent, EdgeId,
+    EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, NodeSizing,
+    ToolMode, ViewportTransition,
 };
 use jellyflow_gpui::{
     CanvasAppearance, CanvasTheme, ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle,
-    MiniMapNodeStyle, minimap_style_resolver,
+    MiniMapNodeStyle, edge_hover_action_renderer, minimap_style_resolver,
+    selection_overlay_renderer,
 };
 use jellyflow_layout::{
     GroupPadding, LayoutAlgorithm, LayoutOptions, LayoutResult, LayoutSpacing, MindMapMode,
@@ -33,6 +37,7 @@ use crate::model::{
     AccentColor, ReaderPassage, StudyCard, StudyStore, build_initial_study_workspace,
     make_structural_edge,
 };
+use chrome::CardSearch;
 
 const CONTAINER_PADDING: GroupPadding = GroupPadding {
     top: 60.0,
@@ -76,6 +81,10 @@ pub struct StudyCanvasWorkspace {
     focus_demo_id: NodeId,
     active_node: Option<NodeId>,
     active_tag: ActiveTagCell,
+    context_menu: Option<ContextMenuRequest>,
+    search_input: Entity<InputState>,
+    search: Option<CardSearch>,
+    title_input: Entity<InputState>,
     active_layout: ActiveLayout,
     obstacle_routing_on: bool,
     dark_mode: ThemeModeCell,
@@ -92,6 +101,12 @@ impl StudyCanvasWorkspace {
         let dark = demo_state == DemoState::Dark;
         let dark_mode: ThemeModeCell = Rc::new(Cell::new(dark));
         let active_tag: ActiveTagCell = Rc::new(RefCell::new(None));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Find in cards…")
+                .context_menu(false)
+        });
+        let title_input = cx.new(|cx| InputState::new(window, cx).context_menu(false));
 
         let store = cx.new(|_| seed.store);
         let weak_self = cx.entity().downgrade();
@@ -99,8 +114,8 @@ impl StudyCanvasWorkspace {
             active_tag: active_tag.clone(),
             on_tag_click: Rc::new({
                 let weak = weak_self.clone();
-                move |tag, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.toggle_tag_filter(tag, cx));
+                move |tag, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.toggle_tag_filter(tag, window, cx));
                 }
             }),
             on_toggle_fold: Rc::new({
@@ -132,7 +147,7 @@ impl StudyCanvasWorkspace {
                 }
             }),
             on_copied: Rc::new({
-                let weak = weak_self;
+                let weak = weak_self.clone();
                 move |title, _window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.status_banner = format!("Copied card \"{title}\" to clipboard.");
@@ -141,7 +156,8 @@ impl StudyCanvasWorkspace {
                 }
             }),
         };
-        let renderer = build_study_card_renderer(dark_mode.clone(), interactions);
+        let renderer =
+            build_study_card_renderer(dark_mode.clone(), interactions, title_input.clone());
         let mut appearance = CanvasAppearance::default();
         appearance.theme = if dark {
             CanvasTheme::dark()
@@ -176,15 +192,76 @@ impl StudyCanvasWorkspace {
                 }
             });
 
+        let chrome_theme = dark_mode.clone();
+        let selection_host = weak_self.clone();
+        let plus_theme = dark_mode.clone();
+        let plus_host = weak_self.clone();
         let canvas = cx.new(|cx| {
             FlowCanvas::new("study-flow-canvas", store.clone(), renderer, cx)
                 .with_mindmap_preset()
                 .with_appearance(appearance)
+                .with_context_menu(true)
+                .with_selection_overlay_renderer(selection_overlay_renderer(
+                    move |store: &Entity<StudyStore>, selection, _, cx| {
+                        chrome::selection_bar(
+                            store.read(cx).graph(),
+                            &selection.selected_nodes,
+                            chrome_theme.get(),
+                            &selection_host,
+                        )
+                    },
+                ))
+                .with_edge_hover_action_renderer(edge_hover_action_renderer(
+                    move |store: &Entity<StudyStore>, action, _, cx| {
+                        chrome::edge_plus(
+                            store.read(cx).graph(),
+                            *action,
+                            plus_theme.get(),
+                            &plus_host,
+                        )
+                    },
+                ))
                 .with_minimap_style_resolver(minimap_resolver)
         });
 
         cx.subscribe_in(&canvas, window, Self::on_canvas_event)
             .detach();
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => this.refresh_search(cx),
+                InputEvent::PressEnter { .. } => this.jump_to_search_hit(window, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &title_input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.finish_title_edit(true, window, cx),
+                InputEvent::Blur if !input.read(cx).focus_handle(cx).is_focused(window) => {
+                    this.finish_title_edit(false, window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.observe(&store, |this, _, cx| {
+            this.refresh_search(cx);
+            cx.notify();
+        })
+        .detach();
+        let window_id = window.window_handle().window_id();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() == window_id {
+                let _ = weak_self.update(cx, |this, cx| {
+                    this.on_shortcut(&event.keystroke, window, cx)
+                });
+            }
+        })
+        .detach();
 
         Self {
             store,
@@ -195,10 +272,14 @@ impl StudyCanvasWorkspace {
             focus_demo_id: seed.focus_demo_id,
             active_node: None,
             active_tag,
+            context_menu: None,
+            search_input,
+            search: None,
+            title_input,
             active_layout: ActiveLayout::Bilateral,
             obstacle_routing_on: false,
             dark_mode,
-            status_banner: "Drag passages from Reader onto Mindmap · Select text to copy · Click #tags or Copy on cards · Double-click to fold.".into(),
+            status_banner: "Drag passages onto the mindmap · Right-click for actions · F2 renames the selected card.".into(),
             initial_settle_pass: 0,
             pending_reflow_anchor: None,
             pending_container_fit: false,
@@ -206,7 +287,10 @@ impl StudyCanvasWorkspace {
         }
     }
 
-    fn toggle_tag_filter(&mut self, tag: String, cx: &mut Context<Self>) {
+    fn toggle_tag_filter(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            self.toggle_search(window, cx);
+        }
         let next = {
             let mut slot = self.active_tag.borrow_mut();
             if slot.as_deref() == Some(tag.as_str()) {
@@ -255,6 +339,15 @@ impl StudyCanvasWorkspace {
         cx: &mut Context<Self>,
     ) {
         match event {
+            FlowCanvasEvent::ContextMenu(req) => {
+                self.finish_title_edit(false, window, cx);
+                self.context_menu = Some(*req);
+                cx.notify();
+            }
+            FlowCanvasEvent::Engine(CanvasEvent::EditRequested(node)) => {
+                self.begin_title_edit(*node, window, cx);
+            }
+            FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { .. }) => cx.notify(),
             FlowCanvasEvent::GeometryMeasured => {
                 if self.initial_settle_pass < 2 {
                     let (measured_count, total_nodes) = {
@@ -1118,14 +1211,16 @@ impl StudyCanvasWorkspace {
         let active_tag = self.active_tag.borrow().clone();
 
         div()
-            .h(px(46.0))
+            .min_h(px(46.0))
             .w_full()
             .flex_none()
             .bg(bar_bg)
             .border_b_1()
             .border_color(border)
             .px(px(14.0))
+            .py(px(6.0))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(10.0))
@@ -1159,8 +1254,8 @@ impl StudyCanvasWorkspace {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(hsla(0.0, 0.0, 1.0, 1.0))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_tag_filter(tag_click.clone(), cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_tag_filter(tag_click.clone(), window, cx);
                                 }))
                                 .child(format!("#{tag} ×")),
                         )
@@ -1173,6 +1268,8 @@ impl StudyCanvasWorkspace {
                                 .gap(px(6.0))
                                 .child(
                                     div()
+                                        .max_w(px(144.0))
+                                        .text_ellipsis()
                                         .text_size(px(11.5))
                                         .text_color(hsla(0.62, 0.14, 0.55, 1.0))
                                         .child(format!("Focus / {title}")),
@@ -1352,6 +1449,7 @@ impl StudyCanvasWorkspace {
                             })),
                     ),
             )
+            .child(self.render_camera_tools(dark, cx))
             // Right: LOD + Zoom + Grid + Theme
             .child(
                 div()
@@ -1900,7 +1998,19 @@ impl Render for StudyCanvasWorkspace {
                                 .child(reader),
                         )
                         .child(
-                            resizable_panel().child(div().size_full().child(self.canvas.clone())),
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .relative()
+                                    .overflow_hidden()
+                                    .child(self.canvas.clone())
+                                    .when_some(self.search.as_ref(), |pane, search| {
+                                        pane.child(self.render_search(search, cx))
+                                    })
+                                    .when_some(self.context_menu, |pane, req| {
+                                        pane.child(self.render_context_menu(req, cx))
+                                    }),
+                            ),
                         )
                         .child(
                             resizable_panel()
@@ -2171,6 +2281,107 @@ fn toolbar_btn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_matches_title_excerpt_note_and_tags() {
+        let mut graph = Graph::new();
+        let card = graph.add_node(Node::new(
+            "study.card",
+            CanvasPoint::default(),
+            StudyCard::excerpt_card(
+                "Reading Strategy",
+                "Spaced repetition",
+                "Keep a synthesis note",
+                "p. 1",
+                "passage-1",
+                AccentColor::Indigo,
+                &["Recall"],
+            ),
+        ));
+        graph.add_node(Node::new(
+            "study.card",
+            CanvasPoint::default(),
+            StudyCard::topic("Another topic", "", AccentColor::Teal),
+        ));
+
+        for query in [
+            " READING ",
+            "repetition",
+            "synthesis",
+            "#recall",
+            "reading recall",
+        ] {
+            assert_eq!(chrome::search_cards(&graph, query), vec![card], "{query}");
+        }
+        assert!(chrome::search_cards(&graph, "reading missing").is_empty());
+        assert!(chrome::search_cards(&graph, "  ").is_empty());
+    }
+
+    #[test]
+    fn rename_and_card_flags_are_undoable_without_changing_other_cards() {
+        let mut seed = build_initial_study_workspace();
+        let card = seed.root_id;
+        let other = seed.foldable_branch_id;
+        let previous_title = seed.store.graph().nodes[&card].data.title.clone();
+        assert!(!chrome::rename_card(&mut seed.store, card, "   ").unwrap());
+        assert!(!seed.store.can_undo());
+
+        assert!(chrome::rename_card(&mut seed.store, card, "  Close reading  ").unwrap());
+        seed.store.set_nodes_muted([card], true).unwrap();
+        seed.store.set_nodes_locked([card], true).unwrap();
+        let graph = seed.store.graph();
+        assert_eq!(graph.nodes[&card].data.title, "Close reading");
+        assert!(graph.nodes[&card].muted);
+        assert_eq!(graph.nodes[&card].draggable, Some(false));
+        assert!(!graph.nodes[&other].muted);
+        assert_ne!(graph.nodes[&other].draggable, Some(false));
+
+        assert!(seed.store.undo());
+        assert!(seed.store.graph().nodes[&card].muted);
+        assert_ne!(seed.store.graph().nodes[&card].draggable, Some(false));
+        assert!(seed.store.undo());
+        assert!(!seed.store.graph().nodes[&card].muted);
+        assert!(seed.store.undo());
+        assert_eq!(seed.store.graph().nodes[&card].data.title, previous_title);
+        assert!(!seed.store.can_undo());
+    }
+
+    #[test]
+    fn splicing_a_branch_preserves_order_and_rewires_in_one_undo() {
+        let mut seed = build_initial_study_workspace();
+        let original = seed.store.graph().clone();
+        let edge = original
+            .edges
+            .values()
+            .find(|edge| edge.kind == EdgeKind::Structural && edge.source == seed.root_id)
+            .expect("root has a branch link");
+        let child = &original.nodes[&edge.target];
+        let middle = seed
+            .store
+            .transaction(|tx| chrome::insert_topic_on_link(tx, edge.id, CanvasPoint::default()))
+            .unwrap()
+            .0;
+        let graph = seed.store.graph();
+        assert_eq!(graph.nodes[&middle].branch_parent, Some(edge.source));
+        assert_eq!(graph.nodes[&middle].sibling_order, child.sibling_order);
+        assert_eq!(graph.nodes[&middle].branch_side, child.branch_side);
+        assert_eq!(graph.nodes[&edge.target].branch_parent, Some(middle));
+        assert!(!graph.edges.contains_key(&edge.id));
+        for (source, target) in [(edge.source, middle), (middle, edge.target)] {
+            assert!(
+                graph
+                    .edges
+                    .values()
+                    .any(|edge| edge.kind == EdgeKind::Structural
+                        && edge.source == source
+                        && edge.target == target)
+            );
+        }
+        assert!(seed.store.undo());
+        assert_eq!(seed.store.graph().nodes, original.nodes);
+        assert_eq!(seed.store.graph().edges, original.edges);
+        assert!(!seed.store.can_undo());
+    }
 
     #[test]
     fn merge_preserves_all_sources_and_undoes_in_one_step() {

@@ -6,10 +6,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gpui_kit::base::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, hsla, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClipboardItem, Div, ElementId, Entity, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, hsla, prelude::FluentBuilder as _, px,
 };
 use jellyflow::{DropIntent, NodeId, NodeLod};
 use jellyflow_gpui::{ExternalDragPayload, NodeRenderContext, NodeRenderer, node_renderer};
@@ -43,6 +44,7 @@ pub struct CardInteractions {
 pub fn build_study_card_renderer(
     dark_mode: ThemeModeCell,
     interactions: CardInteractions,
+    title_input: Entity<InputState>,
 ) -> NodeRenderer<StudyStore> {
     node_renderer(
         move |store: &Entity<StudyStore>, ctx: &NodeRenderContext, _window, cx| {
@@ -55,16 +57,23 @@ pub fn build_study_card_renderer(
                 return div().into_any_element();
             };
             let card = &node.data;
+            let editor = ctx.is_editing().then_some(&title_input);
 
             if item.is_container || card.is_frame {
-                return render_container_frame(card, ctx, dark, zoom);
+                return render_container_frame(card, ctx, dark, zoom, editor);
             }
 
             let active_tag = interactions.active_tag.borrow().clone();
             match item.lod {
-                NodeLod::Full => {
-                    render_full_card(card, ctx, dark, zoom, active_tag.as_deref(), &interactions)
-                }
+                NodeLod::Full => render_full_card(
+                    card,
+                    ctx,
+                    dark,
+                    zoom,
+                    active_tag.as_deref(),
+                    &interactions,
+                    editor,
+                ),
                 NodeLod::Compact => render_compact_card(card, ctx, dark, active_tag.as_deref()),
                 NodeLod::Overview => render_overview_block(card, ctx, dark),
             }
@@ -77,6 +86,7 @@ fn render_container_frame(
     ctx: &NodeRenderContext,
     dark: bool,
     zoom: f32,
+    editor: Option<&Entity<InputState>>,
 ) -> AnyElement {
     let item = ctx.item;
     let accent = card.accent.stripe(dark);
@@ -112,6 +122,7 @@ fn render_container_frame(
         .border_1()
         .border_color(border)
         .overflow_hidden()
+        .opacity(card_opacity(ctx, false))
         .px(px((14.0 * zoom).max(4.0)))
         .py(px((10.0 * zoom).max(3.0)))
         .flex()
@@ -125,6 +136,8 @@ fn render_container_frame(
                 .gap(px((8.0 * zoom).max(3.0)))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px((7.0 * zoom).max(2.5)))
@@ -136,25 +149,29 @@ fn render_container_frame(
                                 .rounded_full()
                                 .bg(accent),
                         )
-                        .child(
+                        .child(card_title(
+                            card,
+                            ctx,
+                            editor,
+                            title_color,
+                            (12.5 * zoom).max(5.0),
+                            (17.0 * zoom).max(6.0),
+                        ))
+                        .children(state_badges(ctx, dark, (9.0 * zoom).max(5.0))),
+                )
+                .when(
+                    !card.note.is_empty() && item.lod == NodeLod::Full && editor.is_none(),
+                    |d| {
+                        d.child(
                             div()
                                 .flex_none()
-                                .text_size(px((12.5 * zoom).max(5.0)))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(title_color)
-                                .child(card.title.clone()),
-                        ),
-                )
-                .when(!card.note.is_empty() && item.lod == NodeLod::Full, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .overflow_hidden()
-                            .text_size(px((10.0 * zoom).max(4.5)))
-                            .text_color(sub_color)
-                            .child(card.note.clone()),
-                    )
-                }),
+                                .overflow_hidden()
+                                .text_size(px((10.0 * zoom).max(4.5)))
+                                .text_color(sub_color)
+                                .child(card.note.clone()),
+                        )
+                    },
+                ),
         )
         // Non-layout selection/drop emphasis ring so frame border thickness stays constant.
         .when(item.selected || ctx.is_drop_target(), |d| {
@@ -195,6 +212,7 @@ fn render_full_card(
     zoom: f32,
     active_tag: Option<&str>,
     interactions: &CardInteractions,
+    editor: Option<&Entity<InputState>>,
 ) -> AnyElement {
     let item = ctx.item;
     let node_id = item.id;
@@ -253,7 +271,7 @@ fn render_full_card(
         .border_1()
         .border_color(border)
         .overflow_hidden()
-        .when(dimmed_by_filter, |d| d.opacity(0.42))
+        .opacity(card_opacity(ctx, dimmed_by_filter))
         .flex()
         .flex_col()
         // Inset rounded accent pill — stays cleanly inside rounded card corners at every zoom
@@ -282,17 +300,15 @@ fn render_full_card(
                         .items_start()
                         .justify_between()
                         .gap(px((6.0 * zoom).max(2.0)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px((13.0 * zoom).max(4.0)))
-                                .line_height(px((17.0 * zoom).max(5.5)))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(title_color)
-                                .child(card.title.clone()),
-                        )
-                        .when_some(citation, |row, cit| {
+                        .child(card_title(
+                            card,
+                            ctx,
+                            editor,
+                            title_color,
+                            (13.0 * zoom).max(4.0),
+                            (17.0 * zoom).max(5.5),
+                        ))
+                        .when_some(citation.filter(|_| editor.is_none()), |row, cit| {
                             row.child(
                                 ctx.nodrag(
                                     div()
@@ -364,6 +380,7 @@ fn render_full_card(
                         .items_center()
                         .flex_wrap()
                         .gap(px((4.0 * zoom).max(1.5)))
+                        .children(state_badges(ctx, dark, (9.0 * zoom).max(4.0)))
                         .children(card.tags.iter().enumerate().map(|(ix, tag)| {
                             let is_active = active_tag == Some(tag.as_str());
                             let tag_owned = tag.clone();
@@ -551,7 +568,7 @@ fn render_compact_card(
         .border_1()
         .border_color(border)
         .overflow_hidden()
-        .when(dimmed_by_filter, |d| d.opacity(0.42))
+        .opacity(card_opacity(ctx, dimmed_by_filter))
         .flex()
         .items_center()
         // Inset vertical accent pill stays cleanly inside compact card rounded corners.
@@ -581,10 +598,12 @@ fn render_compact_card(
                             .overflow_hidden()
                             .text_size(px(font_px))
                             .line_height(px(font_px * 1.18))
+                            .text_ellipsis()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(title_color)
                             .child(card.title.clone()),
                     )
+                    .children(state_badges(ctx, dark, 6.0))
                     .when(item.collapsed_descendant_count > 0 && h >= 18.0, |row| {
                         row.child(
                             div()
@@ -632,6 +651,10 @@ fn render_overview_block(card: &StudyCard, ctx: &NodeRenderContext, dark: bool) 
         .h(px(h))
         .rounded(px(radius))
         .bg(fill)
+        .opacity(card_opacity(
+            ctx,
+            ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed,
+        ))
         .border_1()
         .border_color(if item.selected {
             hsla(0.0, 0.0, 1.0, 0.95)
@@ -657,6 +680,83 @@ fn render_overview_block(card: &StudyCard, ctx: &NodeRenderContext, dark: bool) 
             )
         })
         .into_any_element()
+}
+
+fn card_title(
+    card: &StudyCard,
+    ctx: &NodeRenderContext,
+    editor: Option<&Entity<InputState>>,
+    text: Hsla,
+    font: f32,
+    line: f32,
+) -> Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .text_size(px(font))
+        .line_height(px(line))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(text)
+        .child(
+            div()
+                .opacity(if editor.is_some() { 0.0 } else { 1.0 })
+                .child(card.title.clone()),
+        )
+        .when_some(editor, |title, editor| {
+            title.child(
+                div().absolute().top_0().left_0().right_0().child(
+                    ctx.nodrag(
+                        div()
+                            .w_full()
+                            .min_h(px((line + 4.0).max(18.0)))
+                            .px(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(hsla(0.63, 0.62, 0.58, 0.16))
+                            .border_1()
+                            .border_color(hsla(0.63, 0.65, 0.62, 1.0))
+                            .text_size(px(font.max(10.0)))
+                            .line_height(px(line.max(13.0)))
+                            .child(Input::new(editor)),
+                    ),
+                ),
+            )
+        })
+}
+
+fn card_opacity(ctx: &NodeRenderContext, dimmed: bool) -> f32 {
+    if ctx.is_editing() {
+        1.0
+    } else if dimmed {
+        0.42
+    } else if ctx.is_muted() {
+        0.45
+    } else {
+        1.0
+    }
+}
+
+fn state_badges(ctx: &NodeRenderContext, dark: bool, font: f32) -> impl Iterator<Item = Div> {
+    [
+        (ctx.is_muted(), "MUTED", 0.09),
+        (ctx.is_locked(), "LOCKED", 0.64),
+    ]
+    .into_iter()
+    .filter(|(visible, _, _)| *visible)
+    .map(move |(_, label, hue)| {
+        div()
+            .flex_none()
+            .px(px((font * 0.43).max(2.0)))
+            .py(px(1.0))
+            .rounded_full()
+            .bg(hsla(hue, 0.45, if dark { 0.27 } else { 0.91 }, 1.0))
+            .text_color(hsla(hue, 0.51, if dark { 0.87 } else { 0.27 }, 1.0))
+            .text_size(px(font))
+            .line_height(px(font * 1.2))
+            .font_weight(gpui_kit::FontWeight::BOLD)
+            .whitespace_nowrap()
+            .child(label)
+    })
 }
 
 fn card_surface(dark: bool, selected: bool) -> Hsla {
