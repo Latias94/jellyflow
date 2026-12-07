@@ -1,0 +1,652 @@
+use rustc_hash::FxHashSet;
+
+use crate::geometry::ViewPoint;
+use crate::ids::{EdgeId, NodeId, PortId};
+use crate::model::{
+    EdgeAnchor, EdgeEndpoint, EdgeKind, FloatingStrategy, PortCapacity, PortDirection,
+};
+use crate::policy::{
+    ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionValidator, GraphPolicy,
+    creates_cycle, evaluate_connection_with_cycle_check,
+};
+use crate::store::{ChangeBatch, GraphChange, GraphSource};
+use crate::view::CanvasView;
+
+use super::{
+    CanvasController, ConnectPhase, CursorHint, InteractionConfig, InteractionMode,
+    InteractionOutput, edge_effectively_visible,
+};
+
+#[derive(Debug, Clone)]
+pub(super) struct CycleReachCache {
+    topology_rev: u64,
+    ancestors: FxHashSet<NodeId>,
+    descendants: FxHashSet<NodeId>,
+}
+
+impl CanvasController {
+    #[must_use]
+    pub fn is_connecting(&self) -> bool {
+        matches!(self.mode, InteractionMode::Connecting { .. })
+    }
+
+    /// Returns `(from_endpoint, ignored_reconnecting_edge)` when a connection or reconnection
+    /// gesture is active.
+    #[must_use]
+    pub fn active_connection(&self) -> Option<(ConnectionEndpoint, Option<EdgeId>)> {
+        match &self.mode {
+            InteractionMode::Connecting {
+                from, reconnecting, ..
+            } => Some((*from, reconnecting.map(|(eid, _)| eid))),
+            _ => None,
+        }
+    }
+
+    /// Evaluates whether `port_id` is a valid destination for the currently active connection wire.
+    #[must_use]
+    pub fn port_compatibility<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        port_id: PortId,
+        policy: &GraphPolicy,
+        validator: Option<ConnectionValidator<'_>>,
+    ) -> Option<bool> {
+        let InteractionMode::Connecting {
+            from,
+            kind,
+            reconnecting,
+            cycle_cache,
+            ..
+        } = &self.mode
+        else {
+            return None;
+        };
+        if from.anchor == EdgeAnchor::Port(port_id) {
+            return None;
+        }
+        let port = source.port(port_id)?;
+        let target = ConnectionEndpoint::port(port.node, port_id);
+        Some(
+            evaluate_connection_for_gesture(
+                source,
+                policy,
+                *from,
+                target,
+                *kind,
+                *reconnecting,
+                cycle_cache.as_ref(),
+                validator,
+            )
+            .is_allowed(),
+        )
+    }
+
+    #[must_use]
+    pub fn connection_preview_target(&self) -> Option<(ConnectionEndpoint, bool)> {
+        match &self.mode {
+            InteractionMode::Connecting {
+                snapped_target: Some((ep, decision)),
+                ..
+            } => Some((*ep, decision.is_allowed())),
+            _ => None,
+        }
+    }
+
+    /// Starts a node-anchored wire connection (without requiring typed ports, ideal for mindmap
+    /// conceptual cross-links and mindmap manual wires).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_node_connect_down<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        node: NodeId,
+        anchor: EdgeAnchor,
+        kind: EdgeKind,
+        pos: ViewPoint,
+        policy: &GraphPolicy,
+        validator: Option<ConnectionValidator<'_>>,
+    ) -> InteractionOutput {
+        if source.node(node).is_none() || !view.is_node_effectively_visible(node) {
+            return self.idle_output();
+        }
+        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
+            return self.idle_output();
+        };
+        let ep = ConnectionEndpoint::new(node, anchor);
+
+        if let InteractionMode::Connecting {
+            from,
+            kind: active_kind,
+            phase: ConnectPhase::ClickArmed,
+            reconnecting,
+            base_topology_rev,
+            ..
+        } = &self.mode
+        {
+            let from = *from;
+            let active_kind = *active_kind;
+            let reconnecting = *reconnecting;
+            let base_rev = *base_topology_rev;
+            self.mode = InteractionMode::Idle;
+            if from.node == node && from.anchor == anchor {
+                return InteractionOutput {
+                    cursor: self.cursor_hint(),
+                    needs_redraw: true,
+                    ..InteractionOutput::default()
+                };
+            }
+            return finish_connection(
+                source,
+                policy,
+                validator,
+                from,
+                ep,
+                active_kind,
+                reconnecting,
+                base_rev,
+                self.cursor_hint(),
+            );
+        }
+
+        self.set_hover(None, None, None);
+        let cycle_cache = build_cycle_reach_cache(source, node, policy, None);
+        self.mode = InteractionMode::Connecting {
+            from: ep,
+            from_direction: None,
+            kind,
+            reverse_preview: false,
+            phase: ConnectPhase::Pressed {
+                start_view: pos,
+                dragged: false,
+                arm_on_click: true,
+            },
+            current_view: pos,
+            current_canvas: start_canvas,
+            reconnecting: None,
+            snapped_target: None,
+            cycle_cache,
+            base_topology_rev: source.revisions().map(|r| r.topology),
+        };
+        InteractionOutput {
+            cursor: self.cursor_hint(),
+            needs_redraw: true,
+            ..InteractionOutput::default()
+        }
+    }
+
+    /// Starts a reconnect gesture on an edge endpoint handle (supports both port and node-anchored
+    /// edges). Releasing before dragging leaves the edge unchanged.
+    pub fn begin_edge_reconnect<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        edge_id: EdgeId,
+        endpoint: EdgeEndpoint,
+        pos: ViewPoint,
+        policy: &GraphPolicy,
+    ) -> InteractionOutput {
+        let Some(edge) = source.edge(edge_id) else {
+            return self.idle_output();
+        };
+        if !edge_effectively_visible(view, &edge) || !policy.edge_reconnectable(&edge, endpoint) {
+            return self.idle_output();
+        }
+        let fixed_ep = match endpoint {
+            EdgeEndpoint::Target => ConnectionEndpoint::new(edge.source, edge.source_anchor),
+            EdgeEndpoint::Source => ConnectionEndpoint::new(edge.target, edge.target_anchor),
+        };
+        let from_direction = fixed_ep
+            .anchor
+            .port_id()
+            .and_then(|pid| source.port(pid))
+            .map(|p| p.direction);
+        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
+            return self.idle_output();
+        };
+        self.set_hover(None, None, None);
+        let reverse_preview = endpoint == EdgeEndpoint::Source;
+        let cycle_cache = build_cycle_reach_cache(source, fixed_ep.node, policy, Some(edge_id));
+        self.mode = InteractionMode::Connecting {
+            from: fixed_ep,
+            from_direction,
+            kind: edge.kind,
+            reverse_preview,
+            phase: ConnectPhase::Pressed {
+                start_view: pos,
+                dragged: false,
+                arm_on_click: false,
+            },
+            current_view: pos,
+            current_canvas: start_canvas,
+            reconnecting: Some((edge_id, endpoint)),
+            snapped_target: None,
+            cycle_cache,
+            base_topology_rev: source.revisions().map(|r| r.topology),
+        };
+        InteractionOutput {
+            cursor: self.cursor_hint(),
+            needs_redraw: true,
+            ..InteractionOutput::default()
+        }
+    }
+
+    /// Handles pointer press on a typed port handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_port_pointer_down<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &mut CanvasView,
+        port_id: PortId,
+        pos: ViewPoint,
+        policy: &GraphPolicy,
+        validator: Option<ConnectionValidator<'_>>,
+    ) -> InteractionOutput {
+        let Some(port) = source.port(port_id) else {
+            return self.idle_output();
+        };
+        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
+            return self.idle_output();
+        };
+        let clicked_ep = ConnectionEndpoint::port(port.node, port_id);
+
+        if let InteractionMode::Connecting {
+            from,
+            kind,
+            phase: ConnectPhase::ClickArmed,
+            reconnecting,
+            base_topology_rev,
+            ..
+        } = &self.mode
+        {
+            let from = *from;
+            let kind = *kind;
+            let reconnecting = *reconnecting;
+            let base_rev = *base_topology_rev;
+            self.mode = InteractionMode::Idle;
+            if from.anchor == EdgeAnchor::Port(port_id) {
+                return InteractionOutput {
+                    cursor: self.cursor_hint(),
+                    needs_redraw: true,
+                    ..InteractionOutput::default()
+                };
+            }
+            return finish_connection(
+                source,
+                policy,
+                validator,
+                from,
+                clicked_ep,
+                kind,
+                reconnecting,
+                base_rev,
+                self.cursor_hint(),
+            );
+        }
+
+        let mut reconnecting = None;
+        let mut anchor_ep = clicked_ep;
+        let mut anchor_dir = Some(port.direction);
+        let mut edge_kind = self.config.default_port_edge_kind;
+
+        if port.capacity == PortCapacity::Single {
+            let mut incident = Vec::new();
+            source.for_each_port_edge(port_id, &mut |eid| incident.push(eid));
+            if incident.len() == 1
+                && let Some(edge) = source.edge(incident[0])
+            {
+                let endpoint = if edge.target_anchor == EdgeAnchor::Port(port_id) {
+                    Some((
+                        EdgeEndpoint::Target,
+                        ConnectionEndpoint::new(edge.source, edge.source_anchor),
+                    ))
+                } else if edge.source_anchor == EdgeAnchor::Port(port_id) {
+                    Some((
+                        EdgeEndpoint::Source,
+                        ConnectionEndpoint::new(edge.target, edge.target_anchor),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((ep, other_ep)) = endpoint
+                    && edge_effectively_visible(view, &edge)
+                    && policy.edge_reconnectable(&edge, ep)
+                {
+                    reconnecting = Some((edge.id, ep));
+                    anchor_ep = other_ep;
+                    anchor_dir = other_ep
+                        .anchor
+                        .port_id()
+                        .and_then(|pid| source.port(pid))
+                        .map(|p| p.direction);
+                    edge_kind = edge.kind;
+                }
+            }
+        }
+
+        let reverse_preview = match reconnecting {
+            Some((_, EdgeEndpoint::Source)) => true,
+            Some((_, EdgeEndpoint::Target)) => false,
+            None => {
+                policy.connection_mode == ConnectionMode::Strict
+                    && anchor_dir == Some(PortDirection::In)
+            }
+        };
+
+        self.set_hover(None, None, None);
+        let cycle_cache = build_cycle_reach_cache(
+            source,
+            anchor_ep.node,
+            policy,
+            reconnecting.map(|(eid, _)| eid),
+        );
+        self.mode = InteractionMode::Connecting {
+            from: anchor_ep,
+            from_direction: anchor_dir,
+            kind: edge_kind,
+            reverse_preview,
+            phase: ConnectPhase::Pressed {
+                start_view: pos,
+                dragged: false,
+                arm_on_click: true,
+            },
+            current_view: pos,
+            current_canvas: start_canvas,
+            reconnecting,
+            snapped_target: None,
+            cycle_cache,
+            base_topology_rev: source.revisions().map(|r| r.topology),
+        };
+
+        InteractionOutput {
+            cursor: self.cursor_hint(),
+            needs_redraw: true,
+            ..InteractionOutput::default()
+        }
+    }
+}
+
+fn ordered_connection_pair(
+    anchor: ConnectionEndpoint,
+    target: ConnectionEndpoint,
+    reconnecting: Option<(EdgeId, EdgeEndpoint)>,
+) -> (ConnectionEndpoint, ConnectionEndpoint) {
+    match reconnecting {
+        Some((_, EdgeEndpoint::Source)) => (target, anchor),
+        _ => (anchor, target),
+    }
+}
+
+fn build_cycle_reach_cache<S: GraphSource + ?Sized>(
+    source: &S,
+    from_node: NodeId,
+    policy: &GraphPolicy,
+    ignoring_edge: Option<EdgeId>,
+) -> Option<CycleReachCache> {
+    if policy.allow_cycles {
+        return None;
+    }
+    let topology_rev = source.revisions()?.topology;
+    let mut descendants = FxHashSet::default();
+    descendants.insert(from_node);
+    let mut stack = vec![from_node];
+    while let Some(cur) = stack.pop() {
+        let mut next = Vec::new();
+        source.for_each_node_edge(cur, &mut |eid| {
+            if Some(eid) == ignoring_edge {
+                return;
+            }
+            let Some(edge) = source.edge(eid) else {
+                return;
+            };
+            if edge.kind == EdgeKind::Reference && !policy.enforce_cycles_on_reference {
+                return;
+            }
+            if edge.source == cur {
+                next.push(edge.target);
+            }
+        });
+        for node in next {
+            if descendants.insert(node) {
+                stack.push(node);
+            }
+        }
+    }
+
+    let mut ancestors = FxHashSet::default();
+    ancestors.insert(from_node);
+    stack.push(from_node);
+    while let Some(cur) = stack.pop() {
+        let mut prev = Vec::new();
+        source.for_each_node_edge(cur, &mut |eid| {
+            if Some(eid) == ignoring_edge {
+                return;
+            }
+            let Some(edge) = source.edge(eid) else {
+                return;
+            };
+            if edge.kind == EdgeKind::Reference && !policy.enforce_cycles_on_reference {
+                return;
+            }
+            if edge.target == cur {
+                prev.push(edge.source);
+            }
+        });
+        for node in prev {
+            if ancestors.insert(node) {
+                stack.push(node);
+            }
+        }
+    }
+
+    Some(CycleReachCache {
+        topology_rev,
+        ancestors,
+        descendants,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
+    source: &S,
+    policy: &GraphPolicy,
+    anchor: ConnectionEndpoint,
+    target: ConnectionEndpoint,
+    kind: EdgeKind,
+    reconnecting: Option<(EdgeId, EdgeEndpoint)>,
+    cycle_cache: Option<&CycleReachCache>,
+    validator: Option<ConnectionValidator<'_>>,
+) -> ConnectionDecision {
+    let ignoring = reconnecting.map(|(eid, _)| eid);
+    let (a, b) = ordered_connection_pair(anchor, target, reconnecting);
+    evaluate_connection_with_cycle_check(
+        source,
+        policy,
+        a,
+        b,
+        kind,
+        ignoring,
+        validator,
+        |from_node, to_node, replaced| {
+            if replaced.is_empty()
+                && let Some(cache) = cycle_cache
+                && source.revisions().map(|r| r.topology) == Some(cache.topology_rev)
+            {
+                if from_node == anchor.node {
+                    return cache.ancestors.contains(&to_node);
+                }
+                if to_node == anchor.node {
+                    return cache.descendants.contains(&from_node);
+                }
+            }
+            creates_cycle(source, from_node, to_node, ignoring, replaced)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_connection<S: GraphSource + ?Sized>(
+    source: &S,
+    policy: &GraphPolicy,
+    validator: Option<ConnectionValidator<'_>>,
+    from: ConnectionEndpoint,
+    target: ConnectionEndpoint,
+    kind: EdgeKind,
+    reconnecting: Option<(EdgeId, EdgeEndpoint)>,
+    base_topology_rev: Option<u64>,
+    cursor: CursorHint,
+) -> InteractionOutput {
+    match evaluate_connection_for_gesture(
+        source,
+        policy,
+        from,
+        target,
+        kind,
+        reconnecting,
+        None,
+        validator,
+    ) {
+        ConnectionDecision::Allowed {
+            source: src,
+            target: dst,
+            ..
+        } => {
+            let change = match reconnecting {
+                Some((edge, endpoint)) => GraphChange::Reconnect {
+                    edge,
+                    endpoint,
+                    node: target.node,
+                    anchor: target.anchor,
+                },
+                None => GraphChange::Connect {
+                    source: src.node,
+                    source_anchor: src.anchor,
+                    target: dst.node,
+                    target_anchor: dst.anchor,
+                    kind,
+                },
+            };
+            InteractionOutput {
+                batch: ChangeBatch::new(vec![change], base_topology_rev),
+                cursor,
+                needs_redraw: true,
+                ..InteractionOutput::default()
+            }
+        }
+        ConnectionDecision::Rejected(_) => InteractionOutput {
+            cursor,
+            needs_redraw: true,
+            ..InteractionOutput::default()
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    pointer: ViewPoint,
+    from: ConnectionEndpoint,
+    kind: EdgeKind,
+    previous_valid_target: Option<ConnectionEndpoint>,
+    reconnecting: Option<(EdgeId, EdgeEndpoint)>,
+    cycle_cache: Option<&CycleReachCache>,
+    policy: &GraphPolicy,
+    validator: Option<ConnectionValidator<'_>>,
+    config: InteractionConfig,
+) -> Option<(ConnectionEndpoint, ConnectionDecision)> {
+    let acquire = config.connection_acquire_radius_px.max(0.0);
+    let release = config.connection_release_radius_px.max(acquire);
+
+    // 1. Sticky hysteresis for previous valid target.
+    if let Some(prev) = previous_valid_target {
+        let still_within = if let Some(pid) = prev.anchor.port_id() {
+            view.port_anchor(source, pid)
+                .and_then(|anchor| view.viewport.screen_point_for_canvas(anchor.point))
+                .is_some_and(|screen| screen.distance_to(pointer) <= release)
+                || pointer
+                    .to_canvas_point(view.viewport)
+                    .is_some_and(|pt| view.measured_port_hit_contains(pid, pt))
+        } else {
+            pointer
+                .to_canvas_point(view.viewport)
+                .zip(view.node_rect(source, prev.node))
+                .is_some_and(|(pt, rect)| {
+                    rect.expand(release / view.viewport.zoom)
+                        .unwrap_or(rect)
+                        .contains_point(pt)
+                })
+        };
+        if still_within {
+            let decision = evaluate_connection_for_gesture(
+                source,
+                policy,
+                from,
+                prev,
+                kind,
+                reconnecting,
+                cycle_cache,
+                validator,
+            );
+            if decision.is_allowed() {
+                return Some((prev, decision));
+            }
+        }
+    }
+
+    // 2. Try typed ports near pointer first.
+    let from_port = from.anchor.port_id();
+    let candidates = view.ports_near(source, pointer, acquire, |p| Some(p.id) != from_port);
+    let mut first_rejected = None;
+    for (pid, _) in candidates {
+        let Some(port) = source.port(pid) else {
+            continue;
+        };
+        let ep = ConnectionEndpoint::port(port.node, pid);
+        let decision = evaluate_connection_for_gesture(
+            source,
+            policy,
+            from,
+            ep,
+            kind,
+            reconnecting,
+            cycle_cache,
+            validator,
+        );
+        if decision.is_allowed() {
+            return Some((ep, decision));
+        }
+        if first_rejected.is_none() {
+            first_rejected = Some((ep, decision));
+        }
+    }
+
+    // 3. If connecting node-anchored (no source port), also allow snapping directly onto any
+    //    visible target node card under pointer!
+    if from_port.is_none()
+        && let Some(hit_node) = view.pick_node(source, pointer)
+        && hit_node != from.node
+    {
+        let ep = ConnectionEndpoint::new(
+            hit_node,
+            EdgeAnchor::Floating(FloatingStrategy::NearestSide),
+        );
+        let decision = evaluate_connection_for_gesture(
+            source,
+            policy,
+            from,
+            ep,
+            kind,
+            reconnecting,
+            cycle_cache,
+            validator,
+        );
+        if decision.is_allowed() {
+            return Some((ep, decision));
+        }
+        if first_rejected.is_none() {
+            first_rejected = Some((ep, decision));
+        }
+    }
+
+    first_rejected
+}
