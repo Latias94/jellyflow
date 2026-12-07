@@ -4,6 +4,8 @@ Cargo.lock
 !/Cargo.lock
 !/examples/study-canvas/Cargo.lock
 !/examples/shader-graph/Cargo.lock
+!/examples/egui-studio/Cargo.lock
+site/demo/pkg/
 repo-ref/
 __pycache__/
 *.pyc

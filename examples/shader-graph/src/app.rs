@@ -357,7 +357,10 @@ impl ShaderGraphWorkspace {
         // Fit viewport cleanly with generous breathing room.
         self.canvas.update(cx, |c, cx| {
             c.fit_view(46.0, None, window, cx);
-            if self.demo_state != ShaderDemoState::Default {
+            if !matches!(
+                self.demo_state,
+                ShaderDemoState::Default | ShaderDemoState::Shoal
+            ) {
                 let _ = c.select_node(Some(self.color_ramp_node), cx);
             }
         });

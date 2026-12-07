@@ -256,7 +256,15 @@ fn render_comment_group(
                 .justify_between()
                 .gap(px(8.0 * z))
                 .overflow_hidden()
-                .child(title_field(data, editor, (11.5 * z).max(8.0)))
+                .child(title_field(
+                    data,
+                    editor,
+                    if editor.is_some() {
+                        (11.5 * z).max(9.0)
+                    } else {
+                        (11.5 * z).max(6.5)
+                    },
+                ))
                 .when(ctx.is_muted(), |row| row.child(bypass_badge(z)))
                 .when(ctx.is_locked(), |row| row.child(lock_badge(z)))
                 .when(
@@ -476,7 +484,15 @@ fn render_full_shader_node(
                         .rounded_full()
                         .bg(cat.badge_color()),
                 )
-                .child(title_field(data, editor, (11.0 * z).max(8.0)))
+                .child(title_field(
+                    data,
+                    editor,
+                    if editor.is_some() {
+                        (11.0 * z).max(9.0)
+                    } else {
+                        11.0 * z
+                    },
+                ))
                 .when(ctx.is_muted(), |row| row.child(bypass_badge(z)))
                 .when(ctx.is_locked(), |row| row.child(lock_badge(z)))
                 .when(
