@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "README.md"
 description = "Headless graph layout and obstacle routing for Jellyflow."
 keywords = ["graph", "node-graph", "layout", "dagre", "headless"]

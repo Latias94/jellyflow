@@ -7,6 +7,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["graph", "node-graph", "mindmap", "gpui", "canvas"]
+categories = ["gui", "visualization"]
 
 [features]
 default = ["gpui-pre"]

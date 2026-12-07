@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "README.md"
 description = "Renderer-agnostic Rust node-graph and spatial-knowledge canvas engine."
 keywords = ["graph", "node-graph", "mindmap", "flow", "headless"]
