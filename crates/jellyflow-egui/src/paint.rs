@@ -1,0 +1,630 @@
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
+use jellyflow::{
+    AlignmentAxis, CanvasPoint, CanvasView, DropIntent, EdgeFlattenOptions, EdgeKind,
+    EdgeMarkerKind, EdgePaintPlan, EdgePath, GraphSource, InteractionPresentation,
+    MiniMapProjection, NodeEmphasis, RenderLayoutPlan, ViewPoint, ViewRect, ViewSize,
+    ViewportTransform, build_minimap_scene, flatten_edge_path,
+};
+
+use crate::{
+    CanvasAppearance, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, GridStyle, MiniMapPlacement,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Projection {
+    pub rect: Rect,
+    pub viewport: ViewportTransform,
+}
+
+impl Projection {
+    pub fn screen(self, point: ViewPoint) -> Pos2 {
+        self.rect.min + vec2(point.x, point.y)
+    }
+
+    pub fn local(self, point: Pos2) -> ViewPoint {
+        let delta = point - self.rect.min;
+        ViewPoint::new(delta.x, delta.y)
+    }
+
+    pub fn screen_rect(self, rect: ViewRect) -> Rect {
+        Rect::from_min_size(
+            self.screen(rect.origin),
+            vec2(rect.size.width, rect.size.height),
+        )
+    }
+
+    pub fn canvas(self, point: CanvasPoint) -> Option<Pos2> {
+        Some(self.screen(self.viewport.screen_point_for_canvas(point)?))
+    }
+
+    pub fn size(self) -> ViewSize {
+        ViewSize::new(self.rect.width(), self.rect.height())
+    }
+}
+
+pub(crate) fn background(painter: &Painter, projection: Projection, appearance: CanvasAppearance) {
+    let rect = painter.clip_rect();
+    painter.rect_filled(rect, 0, appearance.theme.background);
+    let mut step = appearance.grid_spacing * projection.viewport.zoom;
+    let Some(origin) = projection.canvas(CanvasPoint::default()) else {
+        return;
+    };
+    if appearance.grid == GridStyle::None || !step.is_finite() || step <= 0.0 {
+        return;
+    }
+    if step < 12.0 {
+        step *= (12.0 / step).ceil();
+    }
+    let start = rect.min
+        + vec2(
+            (origin.x - rect.min.x).rem_euclid(step),
+            (origin.y - rect.min.y).rem_euclid(step),
+        );
+    let stroke = Stroke::new(1.0, appearance.theme.grid);
+    let xs = ((rect.right() - start.x) / step).floor() as i32;
+    let ys = ((rect.bottom() - start.y) / step).floor() as i32;
+    if appearance.grid == GridStyle::Lines {
+        for i in 0..=xs {
+            painter.vline(start.x + i as f32 * step, rect.y_range(), stroke);
+        }
+        for j in 0..=ys {
+            painter.hline(rect.x_range(), start.y + j as f32 * step, stroke);
+        }
+        return;
+    }
+    for i in 0..=xs {
+        for j in 0..=ys {
+            let point = start + vec2(i as f32 * step, j as f32 * step);
+            if appearance.grid == GridStyle::Cross {
+                for axis in [Vec2::X, Vec2::Y] {
+                    painter.line_segment([point - axis * 2.0, point + axis * 2.0], stroke);
+                }
+            } else {
+                painter.circle_filled(point, 1.0, stroke.color);
+            }
+        }
+    }
+}
+
+pub(crate) struct EdgePainter {
+    pub projection: Projection,
+    pub clip: Rect,
+    pub appearance: CanvasAppearance,
+    pub time: f64,
+}
+
+impl EdgePainter {
+    pub fn edges<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view: &CanvasView,
+        plan: &EdgePaintPlan,
+        presentation: &InteractionPresentation,
+        callbacks: &mut FlowCanvasCallbacks<'_, S>,
+    ) -> (Vec<Shape>, bool) {
+        let mut shapes = Vec::new();
+        let mut animated = false;
+        let theme = self.appearance.theme;
+        for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
+            let Some(path) = item.path.path(view) else {
+                continue;
+            };
+            let target = EdgeStyleTarget::Edge {
+                id: item.edge,
+                kind: item.kind,
+                proxied: item.proxied,
+                selected: item.selected,
+                hovered: item.hovered,
+                emphasis: item.emphasis,
+            };
+            let style = callbacks
+                .edge_style
+                .as_mut()
+                .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
+            let default = if item.proxied {
+                theme.proxied
+            } else {
+                match item.kind {
+                    EdgeKind::Structural => theme.structural,
+                    EdgeKind::Reference => theme.reference,
+                    _ => theme.flow,
+                }
+            };
+            let mut start = style.color.unwrap_or(default);
+            let mut end = style.target_color.unwrap_or(start);
+            let mut width = style.width.unwrap_or(self.appearance.edge_width);
+            if presentation.cut_edges.contains(&item.edge) {
+                start = theme.cut;
+                end = start;
+                width += 2.0;
+            } else if presentation.drop_preview.is_some_and(|drop| matches!(drop.intent, DropIntent::SpliceEdge { edge, .. } if edge == item.edge)) {
+                start = theme.valid;
+                end = start;
+                width += 2.0;
+            } else if item.selected || item.hovered {
+                start = blend(start, theme.accent, 0.55);
+                end = blend(end, theme.accent, 0.55);
+                width += if item.selected { 1.5 } else { 0.8 };
+            } else if item.emphasis == NodeEmphasis::Dimmed {
+                start = start.gamma_multiply(0.27);
+                end = end.gamma_multiply(0.27);
+            }
+            let dashed = item.proxied || item.kind == EdgeKind::Reference || style.animated;
+            let ink = Ink {
+                width,
+                start,
+                end,
+                dash: style.dash.unwrap_or(dashed.then_some((8.0, 5.0))),
+                phase: if style.animated {
+                    self.time * f64::from(style.speed)
+                } else {
+                    0.0
+                },
+                markers: [item.source_marker, item.target_marker],
+                target_backoff: item.target_marker_backoff_px,
+            };
+            animated |= self.path(&mut shapes, path, ink) && style.animated;
+        }
+        (shapes, animated)
+    }
+
+    pub fn wire<S: GraphSource + ?Sized>(
+        &self,
+        painter: &Painter,
+        source: &S,
+        presentation: &InteractionPresentation,
+        callbacks: &mut FlowCanvasCallbacks<'_, S>,
+    ) {
+        let Some(wire) = presentation.connection_preview.as_ref() else {
+            return;
+        };
+        let Some(path) = wire.path.as_ref() else {
+            return;
+        };
+        let theme = self.appearance.theme;
+        let target = EdgeStyleTarget::Wire {
+            from_port: wire.from_port,
+            target_port: wire.target_port,
+            kind: wire.kind,
+        };
+        let style = callbacks
+            .edge_style
+            .as_mut()
+            .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
+        let color = match wire.valid {
+            Some(true) => theme.valid,
+            Some(false) => theme.invalid,
+            None => style.color.unwrap_or(theme.accent),
+        };
+        let mut shapes = Vec::new();
+        self.path(
+            &mut shapes,
+            path,
+            Ink {
+                width: style.width.unwrap_or(2.0),
+                start: color,
+                end: if wire.valid.is_some() {
+                    color
+                } else {
+                    style.target_color.unwrap_or(color)
+                },
+                dash: style.dash.unwrap_or(Some((6.0, 4.0))),
+                phase: 0.0,
+                markers: [EdgeMarkerKind::None; 2],
+                target_backoff: 0.0,
+            },
+        );
+        painter.extend(shapes);
+    }
+
+    fn path(&self, shapes: &mut Vec<Shape>, path: &EdgePath, ink: Ink) -> bool {
+        if !ink.width.is_finite() || ink.width <= 0.0 {
+            return false;
+        }
+        let Some(options) = EdgeFlattenOptions::new(0.65).for_zoom(self.projection.viewport.zoom)
+        else {
+            return false;
+        };
+        let Ok(path) = flatten_edge_path(path, options) else {
+            return false;
+        };
+        let segments: Vec<_> = path
+            .segments
+            .iter()
+            .filter_map(|segment| {
+                let from = self.projection.canvas(segment.from)?;
+                let to = self.projection.canvas(segment.to)?;
+                let length = from.distance(to);
+                (length > 0.001 && length.is_finite()).then_some((from, to, length))
+            })
+            .collect();
+        let total: f32 = segments.iter().map(|segment| segment.2).sum();
+        let dash = ink
+            .dash
+            .filter(|(on, off)| on.is_finite() && off.is_finite() && *on >= 1.0 && *off >= 1.0);
+        let phase = dash.map_or(0.0, |(on, off)| {
+            if ink.phase.is_finite() {
+                ink.phase.rem_euclid(f64::from(on + off)) as f32
+            } else {
+                0.0
+            }
+        });
+        let mut distance = 0.0;
+        let mut visible = false;
+        for &(from, to, length) in &segments {
+            let start = distance;
+            distance += length;
+            let Some((lo, hi)) = clip_segment(from, to, self.clip.expand(ink.width)) else {
+                continue;
+            };
+            visible = true;
+            let mut cursor = length * lo;
+            let end = (length * hi).min(total - start - ink.target_backoff.max(0.0));
+            let gradient = ink.start != ink.end;
+            while cursor < end {
+                let (draw, run) = if let Some((on, off)) = dash {
+                    let progress = (start + cursor - phase).rem_euclid(on + off);
+                    if progress < on {
+                        (true, on - progress)
+                    } else {
+                        (false, on + off - progress)
+                    }
+                } else {
+                    (true, end - cursor)
+                };
+                // Bound the color step even on a long straight segment.
+                let run = if gradient && draw {
+                    run.min((total / 48.0).max(3.0))
+                } else {
+                    run
+                };
+                let next = (cursor + run.max(0.01)).min(end);
+                if next <= cursor {
+                    break;
+                }
+                if draw {
+                    let color = blend(ink.start, ink.end, (start + (cursor + next) * 0.5) / total);
+                    shapes.push(Shape::line_segment(
+                        [from.lerp(to, cursor / length), from.lerp(to, next / length)],
+                        Stroke::new(ink.width, color),
+                    ));
+                }
+                cursor = next;
+            }
+        }
+        if let Some(&(start, next, _)) = segments.first() {
+            visible |= marker(
+                shapes,
+                self.clip,
+                ink.markers[0],
+                start,
+                start - next,
+                ink.start,
+            );
+        }
+        if let Some(&(prev, end, _)) = segments.last() {
+            visible |= marker(shapes, self.clip, ink.markers[1], end, end - prev, ink.end);
+        }
+        visible
+    }
+}
+
+struct Ink {
+    width: f32,
+    start: Color32,
+    end: Color32,
+    dash: Option<(f32, f32)>,
+    phase: f64,
+    markers: [EdgeMarkerKind; 2],
+    target_backoff: f32,
+}
+
+fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    if a == b {
+        return a;
+    }
+    let a = egui::Rgba::from(a);
+    let b = egui::Rgba::from(b);
+    (a * (1.0 - t) + b * t).into()
+}
+
+fn clip_segment(from: Pos2, to: Pos2, rect: Rect) -> Option<(f32, f32)> {
+    let delta = to - from;
+    let mut lo: f32 = 0.0;
+    let mut hi: f32 = 1.0;
+    for (p, q) in [
+        (-delta.x, from.x - rect.left()),
+        (delta.x, rect.right() - from.x),
+        (-delta.y, from.y - rect.top()),
+        (delta.y, rect.bottom() - from.y),
+    ] {
+        if p < 0.0 {
+            lo = lo.max(q / p);
+        } else if p > 0.0 {
+            hi = hi.min(q / p);
+        } else if q < 0.0 {
+            return None;
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn marker(
+    shapes: &mut Vec<Shape>,
+    clip: Rect,
+    kind: EdgeMarkerKind,
+    tip: Pos2,
+    direction: Vec2,
+    color: Color32,
+) -> bool {
+    if kind == EdgeMarkerKind::None || !clip.expand(12.0).contains(tip) {
+        return false;
+    }
+    let unit = direction.normalized();
+    let back = tip - unit * 9.0;
+    let wing = vec2(-unit.y, unit.x) * 4.0;
+    let shape = match kind {
+        EdgeMarkerKind::Arrow => {
+            Shape::line(vec![back + wing, tip, back - wing], Stroke::new(1.6, color))
+        }
+        EdgeMarkerKind::ArrowClosed => {
+            Shape::convex_polygon(vec![tip, back + wing, back - wing], color, Stroke::NONE)
+        }
+        EdgeMarkerKind::Circle => Shape::circle_filled(tip - unit * 3.5, 3.5, color),
+        EdgeMarkerKind::Diamond => Shape::convex_polygon(
+            vec![tip, back + wing, back - unit * 7.0, back - wing],
+            color,
+            Stroke::NONE,
+        ),
+        _ => return false,
+    };
+    shapes.push(shape);
+    true
+}
+
+pub(crate) fn interaction(
+    painter: &Painter,
+    projection: Projection,
+    appearance: CanvasAppearance,
+    presentation: &InteractionPresentation,
+    layout: &RenderLayoutPlan,
+) {
+    let theme = appearance.theme;
+    let accent = Stroke::new(1.0, theme.accent);
+    for guide in &presentation.alignment_guides {
+        let rect = painter.clip_rect();
+        if let Some(point) = projection.canvas(CanvasPoint::new(guide.coordinate, guide.coordinate))
+        {
+            match guide.axis {
+                AlignmentAxis::Vertical => {
+                    painter.vline(point.x, rect.y_range(), accent);
+                }
+                AlignmentAxis::Horizontal => {
+                    painter.hline(rect.x_range(), point.y, accent);
+                }
+            }
+        }
+    }
+    if let Some(world) = presentation.marquee_rect
+        && let Some(rect) = project_rect(projection, world)
+    {
+        painter.rect(
+            rect,
+            0,
+            theme.accent.gamma_multiply(0.15),
+            accent,
+            StrokeKind::Inside,
+        );
+    }
+    let lasso: Vec<_> = presentation
+        .lasso_polygon
+        .iter()
+        .filter_map(|&point| projection.canvas(point))
+        .collect();
+    if lasso.len() > 2 {
+        painter.add(Shape::closed_line(lasso, accent));
+    }
+    let knife: Vec<_> = presentation
+        .cut_polyline
+        .iter()
+        .filter_map(|&point| projection.canvas(point))
+        .collect();
+    if knife.len() > 1 {
+        painter.add(Shape::line(
+            knife.clone(),
+            Stroke::new(7.0, theme.cut.gamma_multiply(0.25)),
+        ));
+        painter.add(Shape::line(knife, Stroke::new(2.4, theme.cut)));
+    }
+    if let Some(drop) = presentation.drop_preview {
+        match drop.intent {
+            DropIntent::InsertSibling {
+                indicator_start,
+                indicator_end,
+                ..
+            } => {
+                if let (Some(a), Some(b)) = (
+                    projection.canvas(indicator_start),
+                    projection.canvas(indicator_end),
+                ) {
+                    painter.line_segment([a, b], Stroke::new(3.0, theme.valid));
+                }
+            }
+            DropIntent::SpliceEdge { canvas_pos, .. } => {
+                if let Some(point) = projection.canvas(canvas_pos) {
+                    painter.circle(point, 7.0, theme.surface, Stroke::new(2.0, theme.valid));
+                }
+            }
+            DropIntent::AsChild { .. }
+            | DropIntent::InsideContainer { .. }
+            | DropIntent::MergeInto { .. } => {
+                if let Some(rect) = drop
+                    .target_rect
+                    .and_then(|rect| project_rect(projection, rect))
+                {
+                    painter.rect(
+                        rect.expand(3.0),
+                        5,
+                        theme.valid.gamma_multiply(0.14),
+                        Stroke::new(2.0, theme.valid),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if appearance.show_resize_handles {
+        for handle in &layout.resize_handles {
+            painter.rect(
+                Rect::from_center_size(projection.screen(handle.screen_pos), Vec2::splat(7.0)),
+                1,
+                theme.surface,
+                accent,
+                StrokeKind::Inside,
+            );
+        }
+    }
+    if appearance.show_bend_handles {
+        for handle in &layout.bend_handles {
+            let center = projection.screen(handle.screen_pos);
+            let fill = if handle.has_custom_center {
+                theme.accent
+            } else {
+                theme.surface
+            };
+            painter.circle(center, 4.5, fill, accent);
+        }
+    }
+    if appearance.show_reconnect_knobs {
+        for knob in &layout.reconnect_knobs {
+            painter.circle(
+                projection.screen(knob.screen_pos),
+                5.0,
+                theme.surface,
+                accent,
+            );
+        }
+    }
+}
+
+fn project_rect(projection: Projection, world: jellyflow::CanvasRect) -> Option<Rect> {
+    Some(Rect::from_min_max(
+        projection.canvas(world.origin)?,
+        projection.canvas(world.checked_max()?)?,
+    ))
+}
+
+pub(crate) fn minimap_rect(rect: Rect, appearance: CanvasAppearance) -> Option<Rect> {
+    let margin = 12.0;
+    let size = appearance
+        .minimap_size
+        .min(rect.size() - Vec2::splat(margin * 2.0));
+    if size.x < 20.0 || size.y < 20.0 {
+        return None;
+    }
+    let x_right = rect.right() - size.x - margin;
+    let y_bottom = rect.bottom() - size.y - margin;
+    let x_left = rect.left() + margin;
+    let y_top = rect.top() + margin;
+    let origin = match appearance.minimap {
+        MiniMapPlacement::Hidden => return None,
+        MiniMapPlacement::TopLeft => pos2(x_left, y_top),
+        MiniMapPlacement::TopRight => pos2(x_right, y_top),
+        MiniMapPlacement::BottomLeft => pos2(x_left, y_bottom),
+        MiniMapPlacement::BottomRight => pos2(x_right, y_bottom),
+    };
+    Some(Rect::from_min_size(origin, size))
+}
+
+pub(crate) fn minimap_projection<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    presentation: &InteractionPresentation,
+    projection: Projection,
+    rect: Rect,
+) -> Option<MiniMapProjection> {
+    let world = MiniMapProjection::world_bounds(source, view, presentation, projection.size())?;
+    let panel = ViewRect::new(
+        projection.local(rect.min),
+        ViewSize::new(rect.width(), rect.height()),
+    );
+    MiniMapProjection::build(world, panel, 6.0)
+}
+
+pub(crate) fn minimap<S: GraphSource + ?Sized>(
+    painter: &Painter,
+    source: &S,
+    view: &CanvasView,
+    projection: Projection,
+    presentation: &InteractionPresentation,
+    appearance: CanvasAppearance,
+    callbacks: &mut FlowCanvasCallbacks<'_, S>,
+) {
+    let Some(rect) = minimap_rect(projection.rect, appearance) else {
+        return;
+    };
+    let Some(map) = minimap_projection(source, view, presentation, projection, rect) else {
+        return;
+    };
+    let painter = painter.with_clip_rect(rect);
+    let theme = appearance.theme;
+    painter.rect(
+        rect,
+        5,
+        theme.surface,
+        Stroke::new(1.0, theme.grid),
+        StrokeKind::Inside,
+    );
+    let scene = build_minimap_scene(
+        source,
+        view,
+        presentation,
+        projection.size(),
+        map,
+        appearance.minimap_options,
+    );
+    for (from, to) in scene.edges {
+        painter.line_segment(
+            [projection.screen(from), projection.screen(to)],
+            Stroke::new(0.65, theme.flow.gamma_multiply(0.45)),
+        );
+    }
+    for node in scene.containers.into_iter().chain(scene.nodes) {
+        let style = callbacks
+            .minimap_style
+            .as_mut()
+            .map_or_else(crate::MiniMapNodeStyle::default, |style| {
+                style(source, node)
+            });
+        let base = if node.selected {
+            theme.accent
+        } else if node.is_container {
+            theme.grid
+        } else {
+            theme.flow
+        };
+        let opacity = if node.emphasis == NodeEmphasis::Dimmed {
+            0.35
+        } else {
+            1.0
+        };
+        let rect = projection.screen_rect(node.rect);
+        painter.rect(
+            Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(2.0))),
+            1,
+            style.fill.unwrap_or(base).gamma_multiply(opacity),
+            style.border.map_or(Stroke::NONE, |color| {
+                Stroke::new(0.7, color.gamma_multiply(opacity))
+            }),
+            StrokeKind::Inside,
+        );
+    }
+    painter.rect(
+        projection.screen_rect(scene.viewport_rect),
+        1,
+        theme.accent.gamma_multiply(0.10),
+        Stroke::new(1.0, theme.accent),
+        StrokeKind::Inside,
+    );
+}

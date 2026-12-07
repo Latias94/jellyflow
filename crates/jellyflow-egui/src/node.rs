@@ -1,0 +1,238 @@
+use egui::{Color32, Pos2, Rect, Response, Sense, Ui, Vec2};
+use jellyflow::{
+    CanvasPoint, CanvasRect, CanvasSize, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem,
+    HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, PortId,
+    ViewportTransform,
+};
+
+/// Cards use egui screen points. Scale card dimensions by `zoom` and pass the
+/// resulting socket rectangles to `track_port`.
+pub struct NodeRenderContext<'a> {
+    pub item: NodeLayoutItem,
+    pub zoom: f32,
+    pub viewport: ViewportTransform,
+    pub rect: Rect,
+    pub(crate) editing: bool,
+    pub(crate) ports: Vec<MeasuredPort>,
+    pub(crate) compatibility: &'a dyn Fn(PortId) -> Option<bool>,
+}
+
+impl NodeRenderContext<'_> {
+    pub const fn id(&self) -> NodeId {
+        self.item.id
+    }
+
+    pub const fn emphasis(&self) -> NodeEmphasis {
+        self.item.emphasis
+    }
+
+    pub const fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    pub const fn is_muted(&self) -> bool {
+        self.item.muted
+    }
+
+    pub const fn is_locked(&self) -> bool {
+        self.item.locked
+    }
+
+    pub const fn has_branch_children(&self) -> bool {
+        self.item.has_branch_children
+    }
+
+    pub fn port_compatibility(&self, port: PortId) -> Option<bool> {
+        (self.compatibility)(port)
+    }
+
+    pub fn track_port(
+        &mut self,
+        ui: &Ui,
+        port: PortId,
+        side: HandlePosition,
+        rect: Rect,
+    ) -> Response {
+        let offset = (rect.min - self.rect.min) / self.zoom;
+        let size = rect.size() / self.zoom;
+        let bounds = CanvasRect::new(
+            CanvasPoint::new(offset.x, offset.y),
+            CanvasSize::new(size.x, size.y),
+        );
+        if bounds.is_positive_finite() {
+            self.ports.push(MeasuredPort {
+                id: port,
+                side,
+                rect_in_node: bounds,
+            });
+        }
+        ui.interact(rect, ui.scope_id().with(port), Sense::hover())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeStyle {
+    pub color: Option<Color32>,
+    pub target_color: Option<Color32>,
+    pub width: Option<f32>,
+    /// `None` inherits the canvas style, `Some(None)` forces a solid stroke.
+    pub dash: Option<Option<(f32, f32)>>,
+    pub animated: bool,
+    pub speed: f32,
+}
+
+impl EdgeStyle {
+    pub const fn with_color(mut self, color: Color32) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    pub const fn with_gradient(mut self, source: Color32, target: Color32) -> Self {
+        self.color = Some(source);
+        self.target_color = Some(target);
+        self
+    }
+
+    pub const fn with_width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub const fn with_dash(mut self, dash: f32, gap: f32) -> Self {
+        self.dash = Some(Some((dash, gap)));
+        self
+    }
+
+    pub const fn with_solid(mut self) -> Self {
+        self.dash = Some(None);
+        self
+    }
+
+    pub const fn with_animated(mut self, speed: f32) -> Self {
+        self.animated = true;
+        self.speed = speed;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EdgeStyleTarget {
+    Edge {
+        id: EdgeId,
+        kind: EdgeKind,
+        proxied: bool,
+        selected: bool,
+        hovered: bool,
+        emphasis: NodeEmphasis,
+    },
+    Wire {
+        from_port: Option<PortId>,
+        target_port: Option<PortId>,
+        kind: EdgeKind,
+    },
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MiniMapNodeStyle {
+    pub fill: Option<Color32>,
+    pub border: Option<Color32>,
+}
+
+impl MiniMapNodeStyle {
+    pub const fn with_fill(mut self, color: Color32) -> Self {
+        self.fill = Some(color);
+        self
+    }
+
+    pub const fn with_border(mut self, color: Color32) -> Self {
+        self.border = Some(color);
+        self
+    }
+}
+
+pub type MiniMapNodeTarget = MiniMapNodeRect;
+pub type NodeRenderer<'a, S> = dyn FnMut(&mut Ui, &S, &mut NodeRenderContext<'_>) + 'a;
+pub type EdgeStyleResolver<'a, S> = dyn FnMut(&S, EdgeStyleTarget) -> EdgeStyle + 'a;
+pub type MiniMapStyleResolver<'a, S> = dyn FnMut(&S, MiniMapNodeTarget) -> MiniMapNodeStyle + 'a;
+pub type EdgeSpliceResolver<'a, S> =
+    dyn FnMut(&S, EdgeId, NodeId) -> Option<(EdgeAnchor, EdgeAnchor)> + 'a;
+type OverlayRenderer<'a, S, T> = dyn FnMut(&mut Ui, &S, T) + 'a;
+
+/// An overlay's extent in unzoomed screen points and its renderer. The canvas
+/// positions and clips this box before invoking the renderer.
+pub struct ScreenOverlay<'a, S: ?Sized, T> {
+    pub(crate) size: Vec2,
+    pub(crate) render: &'a mut OverlayRenderer<'a, S, T>,
+}
+
+impl<'a, S: ?Sized, T> ScreenOverlay<'a, S, T> {
+    pub fn new(size: Vec2, render: &'a mut OverlayRenderer<'a, S, T>) -> Self {
+        Self { size, render }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct EdgeLabelContext {
+    pub item: EdgeLabelItem,
+    pub rect: Rect,
+    pub zoom: f32,
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SelectionOverlayContext {
+    pub selected_nodes: Vec<NodeId>,
+    pub bounds: Rect,
+    pub rect: Rect,
+    pub zoom: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct NodeHoverChromeContext {
+    pub item: NodeLayoutItem,
+    pub rect: Rect,
+    pub zoom: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct EdgeHoverActionContext {
+    pub edge: EdgeId,
+    pub screen_pos: Pos2,
+    pub rect: Rect,
+    pub zoom: f32,
+}
+
+/// Borrowed callbacks for one `show` call. Collect host actions in closures
+/// and apply them after the call, while rendering sees a shared graph snapshot.
+#[non_exhaustive]
+pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
+    pub node: &'a mut NodeRenderer<'a, S>,
+    pub edge_style: Option<&'a mut EdgeStyleResolver<'a, S>>,
+    pub minimap_style: Option<&'a mut MiniMapStyleResolver<'a, S>>,
+    pub edge_splice: Option<&'a mut EdgeSpliceResolver<'a, S>>,
+    pub edge_label: Option<ScreenOverlay<'a, S, EdgeLabelContext>>,
+    pub selection_overlay: Option<ScreenOverlay<'a, S, SelectionOverlayContext>>,
+    pub node_hover_chrome: Option<ScreenOverlay<'a, S, NodeHoverChromeContext>>,
+    pub edge_hover_action: Option<ScreenOverlay<'a, S, EdgeHoverActionContext>>,
+}
+
+impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
+    pub fn new(node: &'a mut NodeRenderer<'a, S>) -> Self {
+        Self {
+            node,
+            edge_style: None,
+            minimap_style: None,
+            edge_splice: None,
+            edge_label: None,
+            selection_overlay: None,
+            node_hover_chrome: None,
+            edge_hover_action: None,
+        }
+    }
+}
