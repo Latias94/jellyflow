@@ -1,0 +1,69 @@
+name: GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: examples/egui-studio/target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/egui-studio -> target
+
+      - name: Install matching wasm-bindgen CLI
+        shell: bash
+        run: |
+          version=$(python3 - <<'PY'
+          import tomllib
+
+          with open("examples/egui-studio/Cargo.lock", "rb") as lockfile:
+              packages = tomllib.load(lockfile)["package"]
+          versions = {package["version"] for package in packages if package["name"] == "wasm-bindgen"}
+          if len(versions) != 1:
+              raise SystemExit("Expected one wasm-bindgen version in the egui-studio lockfile")
+          print(versions.pop())
+          PY
+          )
+          cargo install wasm-bindgen-cli --version "=$version" --locked
+
+      - name: Build the WASM demo
+        run: |
+          cargo build --manifest-path examples/egui-studio/Cargo.toml --release --target wasm32-unknown-unknown --lib --locked
+          wasm-bindgen --target web --no-typescript --out-dir site/demo/pkg "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/egui_studio.wasm"
+
+      - name: Sync showcase screenshots
+        run: cp docs/assets/*.png site/assets/
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

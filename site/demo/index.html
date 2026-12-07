@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#141522">
+  <meta name="description" content="Explore the Jellyflow Study Mindmap, PBR Shader Graph, and 5,000-node stress test in WebAssembly.">
+  <title>Jellyflow Live Demo</title>
+  <link rel="icon" href="../assets/jellyflow.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../styles.css">
+  <script type="module" src="./demo.js"></script>
+</head>
+<body class="demo-page">
+  <header class="studio-header">
+    <div class="studio-start">
+      <a class="studio-action" href="../" aria-label="Overview"><span aria-hidden="true">←</span><span class="studio-back-text">Overview</span></a>
+      <div class="studio-brand">
+        <img src="../assets/jellyflow.svg" width="23" height="23" alt="">
+        <span class="studio-brand-text">Jellyflow Live Demo</span>
+        <span class="runtime-badge">Rust → WebAssembly</span>
+      </div>
+    </div>
+    <nav class="studio-scenes" aria-label="Demo scenes">
+      <a href="#study" aria-label="Study Mindmap" aria-current="location"><span class="scene-full">Study Mindmap</span><span class="scene-short">Study</span></a>
+      <a href="#shader" aria-label="PBR Shader Graph"><span class="scene-full">PBR Shader Graph</span><span class="scene-short">Shader</span></a>
+      <a href="#stress" aria-label="5,000-Node Stress"><span class="scene-full">5,000-Node Stress</span><span class="scene-short">5K</span></a>
+    </nav>
+    <div class="studio-end">
+      <button class="studio-action" type="button" popovertarget="shortcuts" aria-label="Shortcuts">
+        <svg class="shortcuts-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
+          <rect x="1.5" y="3.5" width="13" height="9" rx="2"/>
+          <path d="M4 6h1m2.5 0h1m2.5 0h1M5 9.5h6"/>
+        </svg>
+        <span class="shortcuts-label">Shortcuts</span>
+      </button>
+      <a class="studio-action" href="https://github.com/Latias94/jellyflow">GitHub</a>
+    </div>
+  </header>
+  <aside class="shortcuts-panel" id="shortcuts" popover aria-labelledby="shortcuts-title">
+    <h2 id="shortcuts-title">Studio shortcuts</h2>
+    <dl class="shortcut-list">
+      <div><dt>Pan</dt><dd><kbd>Space + Drag</kbd></dd></div>
+      <div><dt>Zoom</dt><dd><kbd>Ctrl + Wheel</kbd></dd></div>
+      <div><dt>Lock Axis</dt><dd><kbd>Shift + Drag</kbd></dd></div>
+      <div><dt>Free Snap</dt><dd><kbd>Alt + Drag</kbd></dd></div>
+      <div><dt>Rename</dt><dd><kbd>F2</kbd></dd></div>
+      <div><dt>Search</dt><dd><kbd>Cmd/Ctrl + F</kbd></dd></div>
+      <div><dt>Camera History</dt><dd><kbd>Alt + ←/→</kbd></dd></div>
+      <div><dt>Knife Cut</dt><dd><kbd>Ctrl + Right Drag</kbd></dd></div>
+      <div><dt>Reroute</dt><dd><kbd>Double-Click Wire</kbd></dd></div>
+    </dl>
+  </aside>
+
+  <main class="studio-host" data-state="loading">
+    <canvas id="jellyflow_demo_canvas" aria-label="Jellyflow interactive canvas" aria-busy="true"></canvas>
+    <div class="loading-overlay" role="status">
+      <span class="spinner" aria-hidden="true"></span>
+      <p>Loading Jellyflow Studio…</p>
+    </div>
+    <div class="studio-error" hidden>
+      <section class="error-card" aria-labelledby="error-title">
+        <h1 id="error-title">Couldn’t start Jellyflow Studio</h1>
+        <p id="studio-error-reason" role="status"></p>
+        <details>
+          <summary>Build the demo locally</summary>
+          <p>From the repository root, build with <code>wasm-pack</code>, then serve <code>site/</code> over HTTP and reload.</p>
+          <pre tabindex="0"><code>wasm-pack build examples/egui-studio --release --target web --out-dir ../../site/demo/pkg --out-name egui_studio</code></pre>
+          <p>For a manual build, compile the <code>egui-studio</code> library for <code>wasm32-unknown-unknown</code> in release mode. Run <code>wasm-bindgen --target web --no-typescript --out-dir site/demo/pkg</code> on <code>egui_studio.wasm</code> using the CLI version that matches the <code>wasm-bindgen</code> entry in <code>examples/egui-studio/Cargo.lock</code>.</p>
+        </details>
+        <a class="text-link" href="../"><span aria-hidden="true">←</span> Back to overview</a>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

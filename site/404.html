@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Page Not Found — Jellyflow</title>
+  <style>
+    body { color-scheme: dark; padding: 2rem; background: #0d0e17; color: #f1f0fa; font: 1rem/1.55 system-ui, sans-serif; }
+    a { color: #c1b2ff; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Page not found</h1>
+    <a id="return-link" href="./">Continue to Jellyflow</a>
+  </main>
+  <script>
+    const { origin, hostname, pathname, search, hash } = window.location;
+    const isProject = hostname === "latias94.github.io" && pathname.split("/")[1] === "jellyflow";
+    const mount = isProject ? "/jellyflow/" : "/";
+    const route = pathname === `${mount}demo` ? "./demo/" : "./";
+    const destination = new URL(route, `${origin}${mount}`);
+    destination.search = search;
+    destination.hash = hash;
+    document.getElementById("return-link").href = destination.href;
+    if (destination.pathname !== pathname) window.location.replace(destination.href);
+  </script>
+</body>
+</html>
