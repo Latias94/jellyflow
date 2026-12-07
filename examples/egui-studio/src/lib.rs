@@ -111,6 +111,16 @@ impl eframe::App for StudioApp {
             }
         }
 
+        // Enforce active scene visuals so browser `prefers-color-scheme: light` never overrides
+        // dark-studio `#shader` or `#stress` when opened directly via deep link.
+        let want_dark = match self.active_tab {
+            StudioTab::Study => self.study.dark,
+            StudioTab::Shader | StudioTab::Stress => true,
+        };
+        if ctx.global_style().visuals.dark_mode != want_dark {
+            apply_visuals(&ctx, want_dark);
+        }
+
         // Ctrl/Cmd+F focuses search hint in Study or Shader scenes.
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
             match self.active_tab {

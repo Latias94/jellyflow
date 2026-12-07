@@ -17,7 +17,7 @@ use jellyflow_egui::{
 };
 use jellyflow_layout::{
     GroupPadding, LayoutAlgorithm, LayoutOptions, LayoutSpacing, MindMapMode,
-    fit_containers_in_view, fit_containers_to_members, layout, layout_mindmap_tree,
+    fit_containers_in_view, layout, layout_mindmap_tree,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +88,7 @@ pub struct StudyScene {
     rename_draft: String,
     rename_needs_focus: bool,
     context_menu: Option<(ContextMenuRequest, Pos2)>,
-    initial_fit_done: bool,
+    settle_pass: u8,
 }
 
 impl StudyScene {
@@ -123,7 +123,7 @@ impl StudyScene {
             rename_draft: String::new(),
             rename_needs_focus: false,
             context_menu: None,
-            initial_fit_done: false,
+            settle_pass: 0,
         }
     }
 
@@ -298,21 +298,6 @@ impl StudyScene {
     }
 
     pub fn ui_canvas(&mut self, ctx: &Context, ui: &mut Ui) {
-        if !self.initial_fit_done && ui.available_width() > 64.0 && ui.available_height() > 64.0 {
-            self.canvas.engine.sync(&self.store);
-            let fit_changes = fit_containers_in_view(
-                &self.store,
-                &self.canvas.engine.view,
-                GroupPadding::default(),
-            );
-            if !fit_changes.is_empty() {
-                let _ = self
-                    .store
-                    .apply_change_batch(&ChangeBatch::new(fit_changes, None));
-                self.store.clear_history();
-            }
-        }
-
         let dark = self.dark;
         let active_tag = self.active_tag.clone();
         let mut clicked_tag: Option<String> = None;
@@ -653,8 +638,24 @@ impl StudyScene {
         self.rename_draft = rename_draft;
         self.rename_needs_focus = rename_needs_focus;
 
-        if !self.initial_fit_done {
-            self.initial_fit_done = self.canvas.fit_view(&self.store, 46.0, None);
+        if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
+            if self.settle_pass == 1 {
+                let fit_changes = fit_containers_in_view(
+                    &self.store,
+                    &self.canvas.engine.view,
+                    GroupPadding::default(),
+                );
+                if !fit_changes.is_empty() {
+                    let _ = self
+                        .store
+                        .apply_change_batch(&ChangeBatch::new(fit_changes, None));
+                    self.store.clear_history();
+                    self.canvas.engine.sync(&self.store);
+                }
+                let _ = self.canvas.fit_view(&self.store, 46.0, None);
+            }
+            self.settle_pass += 1;
+            ctx.request_repaint();
         }
 
         if let Some(commit) = rename_commit {
@@ -1078,13 +1079,56 @@ fn apply_mindmap_layout(
         return false;
     };
     let mut changes = res.into_geometry_changes(store);
-    changes.extend(fit_containers_to_members(
-        store,
-        &res,
-        &opts,
-        GroupPadding::default(),
-    ));
-    store
-        .apply_change_batch(&ChangeBatch::new(changes, None))
-        .applied
+    let applied = store
+        .apply_change_batch(&ChangeBatch::new(changes.split_off(0), None))
+        .applied;
+    // Keep the Synthesis Frame and its member cards arranged side-by-side cleanly beneath the tree.
+    let frame_id = store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.data.is_frame)
+        .map(|n| n.id);
+    if let Some(fid) = frame_id {
+        let mut tree_min_x = f32::INFINITY;
+        let mut tree_max_x = f32::NEG_INFINITY;
+        let mut tree_max_y = f32::NEG_INFINITY;
+        let mut members = Vec::new();
+        for n in store.graph().nodes.values() {
+            if n.id == fid {
+                continue;
+            }
+            if n.container == Some(fid) {
+                members.push(n.id);
+            } else {
+                tree_min_x = tree_min_x.min(n.pos.x);
+                tree_max_x = tree_max_x.max(n.pos.x + 240.0);
+                tree_max_y = tree_max_y.max(n.pos.y + 130.0);
+            }
+        }
+        members.sort();
+        if tree_min_x.is_finite() && !members.is_empty() {
+            let center_x = (tree_min_x + tree_max_x) * 0.5;
+            let total_w = members.len() as f32 * 235.0;
+            let start_x = center_x - total_w * 0.5;
+            let member_y = tree_max_y + 84.0;
+            let mut reposition = Vec::new();
+            for (ix, mid) in members.iter().enumerate() {
+                reposition.push(jellyflow::GraphChange::MoveNodes(vec![(
+                    *mid,
+                    CanvasPoint::new(start_x + ix as f32 * 235.0, member_y),
+                )]));
+            }
+            reposition.push(jellyflow::GraphChange::MoveNodes(vec![(
+                fid,
+                CanvasPoint::new(start_x - 24.0, member_y - 44.0),
+            )]));
+            reposition.push(jellyflow::GraphChange::ResizeNode {
+                node: fid,
+                sizing: NodeSizing::fixed(total_w + 40.0, 170.0),
+            });
+            let _ = store.apply_change_batch(&ChangeBatch::new(reposition, None));
+        }
+    }
+    applied
 }

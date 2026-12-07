@@ -177,10 +177,9 @@ impl StressScene {
             let lod = self.canvas.render_options.resolve_lod(zoom);
             ui.label(
                 RichText::new(format!(
-                    "Total: {} | Mounted: {} | Edges: {} | LOD: {:?} ({:.0}%)",
-                    self.store.graph().nodes.len(),
+                    "{}/{} vis · {:?} {:.0}%",
                     self.last_visible_nodes,
-                    self.last_visible_edges,
+                    self.store.graph().nodes.len(),
                     lod,
                     zoom * 100.0,
                 ))
@@ -305,11 +304,17 @@ impl StressScene {
         callbacks.minimap_style = Some(&mut minimap_style);
 
         let _ = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        let prev_vis = self.last_visible_nodes;
         self.last_visible_nodes = mounted;
         self.last_visible_edges = self.store.graph().edges.len();
 
         if !self.initial_fit_done {
             self.initial_fit_done = self.canvas.fit_view(&self.store, 36.0, None);
+            if self.initial_fit_done {
+                ui.ctx().request_repaint();
+            }
+        } else if prev_vis != mounted {
+            ui.ctx().request_repaint();
         }
     }
 }

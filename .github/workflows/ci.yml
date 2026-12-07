@@ -35,12 +35,30 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev
+
       - name: Format
         if: matrix.os == 'ubuntu-24.04'
         run: |
           cargo fmt --all --check
           cargo fmt --manifest-path examples/study-canvas/Cargo.toml --check
           cargo fmt --manifest-path examples/shader-graph/Cargo.toml --check
+          cargo fmt --manifest-path examples/egui-studio/Cargo.toml --check
 
       - name: Workspace tests (all-features)
         run: cargo nextest run --workspace --all-features --locked --cargo-quiet
@@ -61,12 +79,14 @@ jobs:
           cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
           cargo check -p jellyflow-gpui --no-default-features --features gpui-fast --locked
 
-      - name: WASM32 headless check
+      - name: WASM32 headless & egui check
         if: matrix.os == 'ubuntu-24.04'
         run: |
           cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
+          cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 
       - name: Headless dependency and license boundary check
         if: matrix.os == 'ubuntu-24.04'
@@ -166,3 +186,9 @@ jobs:
 
       - name: Shader Graph showcase unit tests
         run: cargo test --manifest-path examples/shader-graph/Cargo.toml --locked
+
+      - name: egui Studio showcase clippy
+        run: cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: egui Studio showcase unit tests
+        run: cargo test --manifest-path examples/egui-studio/Cargo.toml --locked

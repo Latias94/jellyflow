@@ -27,7 +27,8 @@ async function startDemo() {
     canvas.height = Math.round(canvas.clientHeight * scale);
     await start_studio("jellyflow_demo_canvas");
     host.dataset.state = "ready";
-  } catch {
+  } catch (err) {
+    console.error("Failed to start Jellyflow Studio:", err);
     host.dataset.state = "error";
     host.querySelector(".studio-error").hidden = false;
     document.querySelector("#studio-error-reason").textContent = initialized

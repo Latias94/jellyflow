@@ -8,6 +8,7 @@ Run all gates before committing. For parallel worktrees, use a dedicated `--targ
 cargo fmt --all --check
 cargo fmt --manifest-path examples/study-canvas/Cargo.toml --check
 cargo fmt --manifest-path examples/shader-graph/Cargo.toml --check
+cargo fmt --manifest-path examples/egui-studio/Cargo.toml --check
 cargo nextest run --workspace --all-features
 cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features
 cargo test --workspace --doc --all-features
@@ -18,10 +19,14 @@ cargo check -p jellyflow-gpui --no-default-features --features gpui-fast
 cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features
+cargo check -p jellyflow-egui --target wasm32-unknown-unknown
 cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path examples/study-canvas/Cargo.toml --locked
 cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path examples/shader-graph/Cargo.toml --locked
+cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path examples/egui-studio/Cargo.toml --locked
+cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 cargo bench -p jellyflow --no-run
 ```
 

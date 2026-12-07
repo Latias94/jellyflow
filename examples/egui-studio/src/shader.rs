@@ -7,7 +7,7 @@ use egui::{
 use jellyflow::{
     CanvasEvent, CanvasPoint, CanvasSize, ChangeBatch, ConnectionEndpoint, ContextMenuRequest,
     Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph,
-    GraphPolicy, GraphStore, HandlePosition, Node, NodeEmphasis, NodeId, NodeLod, Port,
+    GraphPolicy, GraphStore, HandlePosition, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port,
     PortDirection, PortId, ToolMode, ViewportTransition,
 };
 use jellyflow_egui::{
@@ -172,7 +172,7 @@ pub struct ShaderScene {
     rename_draft: String,
     rename_needs_focus: bool,
     context_menu: Option<(ContextMenuRequest, Pos2)>,
-    initial_fit_done: bool,
+    settle_pass: u8,
     spawn_counter: u32,
 }
 
@@ -204,7 +204,7 @@ impl ShaderScene {
             rename_draft: String::new(),
             rename_needs_focus: false,
             context_menu: None,
-            initial_fit_done: false,
+            settle_pass: 0,
             spawn_counter: 0,
         }
     }
@@ -288,7 +288,7 @@ impl ShaderScene {
                 param_b: 0.0,
             },
         )
-        .with_fixed_size(CanvasSize::new(150.0, 82.0));
+        .with_sizing(NodeSizing::fixed_width(150.0));
         let nid = node.id;
         let in_port = Port::with_data(
             nid,
@@ -975,19 +975,24 @@ impl ShaderScene {
         self.rename_draft = rename_draft;
         self.rename_needs_focus = rename_needs_focus;
 
-        if !self.initial_fit_done {
-            let fit_changes = fit_containers_in_view(
-                &self.store,
-                &self.canvas.engine.view,
-                GroupPadding::default(),
-            );
-            if !fit_changes.is_empty() {
-                let _ = self
-                    .store
-                    .apply_change_batch(&ChangeBatch::new(fit_changes, None));
-                self.store.clear_history();
+        if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
+            if self.settle_pass == 1 {
+                let fit_changes = fit_containers_in_view(
+                    &self.store,
+                    &self.canvas.engine.view,
+                    GroupPadding::default(),
+                );
+                if !fit_changes.is_empty() {
+                    let _ = self
+                        .store
+                        .apply_change_batch(&ChangeBatch::new(fit_changes, None));
+                    self.store.clear_history();
+                    self.canvas.engine.sync(&self.store);
+                }
+                let _ = self.canvas.fit_view(&self.store, 42.0, None);
             }
-            self.initial_fit_done = self.canvas.fit_view(&self.store, 42.0, None);
+            self.settle_pass += 1;
+            ctx.request_repaint();
         }
 
         if let Some(commit) = rename_commit {
@@ -1182,7 +1187,7 @@ fn build_seed_shader_store() -> (ShaderStore, NodeId) {
     let mut add_node = |x: f32,
                         y: f32,
                         w: f32,
-                        h: f32,
+                        _h: f32,
                         title: &str,
                         sub: &str,
                         kind: ShaderKind,
@@ -1201,7 +1206,7 @@ fn build_seed_shader_store() -> (ShaderStore, NodeId) {
                 param_b: pb,
             },
         )
-        .with_fixed_size(CanvasSize::new(w, h));
+        .with_sizing(NodeSizing::fixed_width(w));
         n.container = container;
         g.add_node(n)
     };

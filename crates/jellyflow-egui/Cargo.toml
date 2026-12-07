@@ -1,16 +1,15 @@
 [package]
 name = "jellyflow-egui"
 description = "Unstyled immediate-mode egui adapter for Jellyflow canvases"
-version = "0.7.0"
-edition = "2024"
-rust-version = "1.95"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/Latias94/jellyflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 
-[workspace]
-
 [dependencies]
-egui = "0.38"
-jellyflow = { path = "../jellyflow" }
-rustc-hash = "2"
+egui.workspace = true
+jellyflow.workspace = true
+rustc-hash.workspace = true
