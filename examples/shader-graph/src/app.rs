@@ -23,8 +23,8 @@ use jellyflow_gpui::{
 };
 use jellyflow_layout::{
     DistributeAxis, GroupPadding, LayoutAlgorithm, LayoutOptions, NodeAlignment, align_nodes,
-    distribute_nodes, fit_containers_after_moves, fit_containers_in_view,
-    fit_containers_to_members, group_bounds_in_view, layout,
+    distribute_nodes, fit_containers_after_moves, fit_containers_in_view, group_bounds_in_view,
+    layout,
 };
 
 use crate::model::{
@@ -491,16 +491,7 @@ impl ShaderGraphWorkspace {
                     let src = self.store.read(cx);
                     let opts = LayoutOptions::shader_graph(src, &c.engine().view);
                     layout(src, LayoutAlgorithm::Dag, &opts)
-                        .map(|res| {
-                            let mut out = res.into_geometry_changes(src);
-                            out.extend(fit_containers_to_members(
-                                src,
-                                &res,
-                                &opts,
-                                COMMENT_PADDING,
-                            ));
-                            out
-                        })
+                        .map(|res| res.into_fitted_geometry_changes(src, &opts, COMMENT_PADDING))
                         .unwrap_or_default()
                 };
                 if !changes.is_empty() {
@@ -1136,9 +1127,11 @@ impl ShaderGraphWorkspace {
                 // Uses Jellyflow's 1-line port-ratio-aware Shader Graph preset for Shoal!
                 let opts = LayoutOptions::shader_graph(src, view);
                 let res = layout(src, LayoutAlgorithm::Dag, &opts)?;
-                let mut changes = res.into_geometry_changes(src);
-                changes.extend(fit_containers_to_members(src, &res, &opts, COMMENT_PADDING));
-                Ok::<_, jellyflow_layout::LayoutError>(changes)
+                Ok::<_, jellyflow_layout::LayoutError>(res.into_fitted_geometry_changes(
+                    src,
+                    &opts,
+                    COMMENT_PADDING,
+                ))
             })
         });
         if let Ok(true) = applied {

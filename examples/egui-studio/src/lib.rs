@@ -317,4 +317,145 @@ mod tests {
         let stress = StressScene::new(500);
         assert_eq!(stress.store.graph().nodes.len(), 500);
     }
+
+    fn run_headless_ui(ctx: &egui::Context, time: f64, f: impl FnMut(&mut egui::Ui)) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, f);
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn study_outline_right_and_bilateral_have_zero_overlap_and_unclipped_frame() {
+        let mut scene = StudyScene::new(false);
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            run_headless_ui(&ctx, step as f64 * 0.05, |ui| {
+                scene.ui_canvas(&ctx, ui);
+            });
+        }
+
+        for mode in [
+            study::StudyLayoutMode::Outline,
+            study::StudyLayoutMode::Right,
+            study::StudyLayoutMode::Bilateral,
+        ] {
+            scene.apply_layout(mode);
+            let mut card_rects = Vec::new();
+            let mut frame_rect = None;
+            let mut member_rects = Vec::new();
+            for (&id, node) in &scene.store.graph().nodes {
+                let sz = scene
+                    .canvas
+                    .engine
+                    .view
+                    .node_size(id)
+                    .expect("card should have canonical measured size");
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(node.pos.x, node.pos.y),
+                    egui::vec2(sz.width, sz.height),
+                );
+                if node.data.is_frame {
+                    frame_rect = Some(r);
+                } else {
+                    if node.container.is_some() {
+                        member_rects.push((node.data.title.clone(), r));
+                    }
+                    card_rects.push((node.data.title.clone(), r));
+                }
+            }
+            for i in 0..card_rects.len() {
+                for j in (i + 1)..card_rects.len() {
+                    let (ref a_name, a) = card_rects[i];
+                    let (ref b_name, b) = card_rects[j];
+                    assert!(
+                        !a.intersects(b),
+                        "{mode:?} layout overlapped `{a_name}` {a:?} and `{b_name}` {b:?}"
+                    );
+                }
+            }
+            let frame = frame_rect.expect("Synthesis Frame must exist");
+            for (name, m) in member_rects {
+                assert!(
+                    frame.contains_rect(m),
+                    "{mode:?} Synthesis Frame {frame:?} clipped member `{name}` {m:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shader_shoal_layout_is_idempotent_and_repacks_after_scramble() {
+        let mut scene = ShaderScene::new();
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            run_headless_ui(&ctx, step as f64 * 0.05, |ui| {
+                scene.ui_canvas(&ctx, ui);
+            });
+        }
+
+        // Initial settle already aligns with Shoal DAG; clicking Auto Layout again must be a no-op
+        // even after `fit_view` changes zoom!
+        assert!(
+            !scene.run_shoal_layout(true),
+            "Shoal DAG pass must be idempotent with zero frame width jump"
+        );
+
+        // Scrambling moves nodes; Auto Layout packs them back and becomes idempotent again.
+        scene.scramble_nodes();
+        assert!(
+            scene.run_shoal_layout(true),
+            "Shoal DAG must re-pack after scramble"
+        );
+        assert!(
+            !scene.run_shoal_layout(true),
+            "Shoal DAG must be idempotent immediately after re-packing"
+        );
+    }
+
+    #[test]
+    fn stress_scene_fit_all_and_zoom_presets_keep_nodes_visible() {
+        let mut scene = StressScene::new(5_000);
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            run_headless_ui(&ctx, step as f64 * 0.05, |ui| {
+                scene.ui_canvas(ui);
+            });
+        }
+        // Fit All on 5,000 nodes should not clamp out at min_zoom=0.10.
+        assert!(
+            scene.canvas.engine.view.viewport.zoom < 0.10,
+            "5000-node Fit All should zoom out past 10%, got {}",
+            scene.canvas.engine.view.viewport.zoom
+        );
+
+        // 100% Full LOD preset centers on Cluster #0 with plenty of visible cards (never blank).
+        scene.canvas.reduce_motion = true;
+        scene.set_zoom_preset(1.0);
+        run_headless_ui(&ctx, 0.25, |ui| {
+            scene.ui_canvas(ui);
+        });
+        let vp = scene.canvas.engine.view.viewport;
+        assert!((vp.zoom - 1.0).abs() < 1e-3);
+        let visible_count = scene
+            .store
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| {
+                vp.screen_point_for_canvas(n.pos)
+                    .is_some_and(|s| s.x >= -150.0 && s.x <= 1280.0 && s.y >= -60.0 && s.y <= 720.0)
+            })
+            .count();
+        assert!(
+            visible_count >= 20,
+            "100% Full LOD preset must center on Cluster #0 with >=20 visible cards, got {visible_count}"
+        );
+    }
 }

@@ -7,8 +7,8 @@ use egui::{
 use jellyflow::{
     CanvasEvent, CanvasPoint, CanvasSize, ChangeBatch, ConnectionEndpoint, ContextMenuRequest,
     Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph,
-    GraphPolicy, GraphStore, HandlePosition, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port,
-    PortDirection, PortId, ToolMode, ViewportTransition,
+    GraphChange, GraphPolicy, GraphStore, HandlePosition, Node, NodeEmphasis, NodeId, NodeLod,
+    NodeSizing, Port, PortDirection, PortId, ToolMode, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget,
@@ -17,8 +17,8 @@ use jellyflow_egui::{
     dissolve_node_in_target, set_nodes_locked_in_target, set_nodes_muted_in_target,
 };
 use jellyflow_layout::{
-    GroupPadding, LayoutAlgorithm, LayoutOptions, fit_containers_in_view,
-    fit_containers_to_members, layout,
+    GroupPadding, LayoutAlgorithm, LayoutDirection, LayoutOptions, LayoutSpacing,
+    fit_containers_after_moves, layout,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,25 +249,108 @@ impl ShaderScene {
             .set_emphasis_mode(EmphasisMode::custom_nodes(matched));
     }
 
-    fn run_shoal_layout(&mut self) {
+    pub(crate) fn run_shoal_layout(&mut self, animate: bool) -> bool {
         let before = self.canvas.capture_layout_snapshot(&self.store);
-        let opts = LayoutOptions::shader_graph(&self.store, &self.canvas.engine.view);
-        if let Ok(res) = layout(&self.store, LayoutAlgorithm::Dag, &opts) {
-            let mut changes = res.into_geometry_changes(&self.store);
-            changes.extend(fit_containers_to_members(
-                &self.store,
-                &res,
-                &opts,
-                GroupPadding::default(),
-            ));
-            let _ = self
-                .store
-                .apply_change_batch(&ChangeBatch::new(changes, None));
+        let opts = LayoutOptions::from_view(&self.store, &self.canvas.engine.view)
+            .with_direction(LayoutDirection::LeftToRight)
+            .with_spacing(LayoutSpacing {
+                nodesep: 28.0,
+                ranksep: 56.0,
+                edgesep: 18.0,
+            });
+        let Ok(res) = layout(&self.store, LayoutAlgorithm::Dag, &opts) else {
+            return false;
+        };
+
+        let changes = res.into_fitted_geometry_changes(&self.store, &opts, GroupPadding::default());
+        let has_meaningful_delta =
+            changes.iter().any(|chg| match chg {
+                GraphChange::MoveNodes(pairs) => pairs.iter().any(|&(id, pos)| {
+                    self.store.graph().nodes.get(&id).is_some_and(|n| {
+                        (n.pos.x - pos.x).abs() > 1.0 || (n.pos.y - pos.y).abs() > 1.0
+                    })
+                }),
+                GraphChange::ResizeNode { node, sizing } => self
+                    .store
+                    .graph()
+                    .nodes
+                    .get(node)
+                    .is_some_and(|n| !sizing_close(n.sizing, *sizing)),
+                _ => true,
+            });
+        if !has_meaningful_delta {
+            if animate {
+                self.status =
+                    "Already aligned with Shoal DAG — drag nodes or click Scramble to preview auto-layout."
+                        .to_owned();
+            }
+            return false;
+        }
+
+        let applied = self
+            .store
+            .apply_change_batch(&ChangeBatch::new(changes, None))
+            .applied;
+        if applied {
+            self.canvas.engine.sync(&self.store);
+            if animate {
+                self.canvas.animate_layout_from(&before, &self.store);
+                let _ =
+                    self.canvas
+                        .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
+                self.status =
+                    "Packed shader DAG + comment frames with port-aware Shoal layout.".to_owned();
+            }
+        }
+        applied
+    }
+
+    pub(crate) fn scramble_nodes(&mut self) {
+        let before = self.canvas.capture_layout_snapshot(&self.store);
+        let mut ids: Vec<NodeId> = self
+            .store
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| !n.is_container)
+            .map(|n| n.id)
+            .collect();
+        ids.sort();
+        let moves: Vec<(NodeId, CanvasPoint)> = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let k = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(17);
+                let col = (k % 4) as f32;
+                let row = ((k >> 4) % 4) as f32;
+                let jitter_x = ((k >> 8) % 70) as f32;
+                let jitter_y = ((k >> 14) % 55) as f32;
+                (
+                    id,
+                    CanvasPoint::new(60.0 + col * 240.0 + jitter_x, 70.0 + row * 155.0 + jitter_y),
+                )
+            })
+            .collect();
+        let mut changes = vec![GraphChange::MoveNodes(moves.clone())];
+        changes.extend(fit_containers_after_moves(
+            &self.store,
+            &self.canvas.engine.view,
+            &moves,
+            GroupPadding::default(),
+        ));
+        if self
+            .store
+            .apply_change_batch(&ChangeBatch::new(changes, None))
+            .applied
+        {
+            self.canvas.engine.sync(&self.store);
             self.canvas.animate_layout_from(&before, &self.store);
             let _ = self
                 .canvas
                 .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
-            self.status = "Applied port-aware Shoal DAG layout.".to_owned();
+            self.status =
+                "Scrambled shader nodes — click Auto Layout (Shoal) to re-pack DAG & comment frames."
+                    .to_owned();
         }
     }
 
@@ -431,8 +514,19 @@ impl ShaderScene {
                 }
             }
             ui.separator();
-            if ui.button("Shoal DAG").clicked() {
-                self.run_shoal_layout();
+            if ui
+                .button("Auto Layout")
+                .on_hover_text("Re-pack shader DAG & comment frames with port-aware Shoal layout")
+                .clicked()
+            {
+                let _ = self.run_shoal_layout(true);
+            }
+            if ui
+                .button("Scramble")
+                .on_hover_text("Scatter shader nodes so you can preview Shoal DAG auto-layout")
+                .clicked()
+            {
+                self.scramble_nodes();
             }
             if ui.button("+ Mul").clicked() {
                 self.spawn_math_node(ShaderKind::Multiply, "Multiply");
@@ -714,6 +808,7 @@ impl ShaderScene {
                                                 .font(FontId::proportional((11.0 * zoom).max(9.5)))
                                                 .desired_width(ui.available_width()),
                                         );
+                                        nc.nodrag_response(&edit);
                                         if rename_needs_focus {
                                             edit.request_focus();
                                             rename_needs_focus = false;
@@ -727,14 +822,16 @@ impl ShaderScene {
                                         }
                                     } else {
                                         ui.horizontal(|ui| {
-                                            ui.label(
+                                            nc.label(
+                                                ui,
                                                 RichText::new(&data.title)
                                                     .size((11.0 * zoom).max(5.5))
                                                     .strong()
                                                     .color(Color32::WHITE.gamma_multiply(alpha)),
                                             );
                                             if nc.is_muted() {
-                                                ui.label(
+                                                nc.label(
+                                                    ui,
                                                     RichText::new("BYPASS")
                                                         .size((8.0 * zoom).max(5.0))
                                                         .strong()
@@ -742,7 +839,8 @@ impl ShaderScene {
                                                 );
                                             }
                                             if nc.is_locked() {
-                                                ui.label(
+                                                nc.label(
+                                                    ui,
                                                     RichText::new("LOCK")
                                                         .size((8.0 * zoom).max(5.0))
                                                         .strong()
@@ -977,17 +1075,10 @@ impl ShaderScene {
 
         if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
             if self.settle_pass == 1 {
-                let fit_changes = fit_containers_in_view(
-                    &self.store,
-                    &self.canvas.engine.view,
-                    GroupPadding::default(),
-                );
-                if !fit_changes.is_empty() {
-                    let _ = self
-                        .store
-                        .apply_change_batch(&ChangeBatch::new(fit_changes, None));
+                // Start cleanly aligned with Shoal DAG using real measured node heights & ports
+                // so clicking Auto Layout later is 100% idempotent with zero surprise frame jumps.
+                if self.run_shoal_layout(false) {
                     self.store.clear_history();
-                    self.canvas.engine.sync(&self.store);
                 }
                 let _ = self.canvas.fit_view(&self.store, 42.0, None);
             }
@@ -1080,8 +1171,8 @@ impl ShaderScene {
                                     self.spawn_math_node(ShaderKind::Invert, "One Minus");
                                     close = true;
                                 }
-                                if ui.button("Shoal DAG Layout").clicked() {
-                                    self.run_shoal_layout();
+                                if ui.button("Auto Layout (Shoal DAG)").clicked() {
+                                    let _ = self.run_shoal_layout(true);
                                     close = true;
                                 }
                             }
@@ -1103,6 +1194,15 @@ enum ShaderOverlayAction {
     Lock(Vec<NodeId>, bool),
     Dissolve(NodeId),
     Rename(NodeId),
+}
+
+fn sizing_close(a: NodeSizing, b: NodeSizing) -> bool {
+    use jellyflow::AxisSize;
+    let axis_eq = |x: AxisSize, y: AxisSize| match (x, y) {
+        (AxisSize::Fixed { value: vx }, AxisSize::Fixed { value: vy }) => (vx - vy).abs() <= 1.0,
+        _ => x == y,
+    };
+    axis_eq(a.width, b.width) && axis_eq(a.height, b.height)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1142,7 +1242,8 @@ fn paint_socket(
     );
     nc.track_port(ui, port_id, side, rect);
 
-    ui.label(
+    nc.label(
+        ui,
         RichText::new(format!("{label} {}", ty.label()))
             .size((9.0 * zoom).max(5.0))
             .color(Color32::from_rgb(206, 216, 232).gamma_multiply(sock_alpha)),

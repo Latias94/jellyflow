@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use jellyflow::{
     CanvasPoint, CanvasSize, ChangeBatch, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
-    GraphStore, Node, NodeEmphasis, NodeLod, RenderLayoutOptions, ViewportTransform,
+    GraphStore, InteractionConfig, Node, NodeEmphasis, NodeLod, RenderLayoutOptions,
     ViewportTransition,
 };
 use jellyflow_egui::{
@@ -54,8 +54,11 @@ impl StressScene {
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_size(vec2(170.0, 104.0));
+        let mut cfg = InteractionConfig::workflow();
+        cfg.min_zoom = 0.04;
         let mut canvas = FlowCanvasState::default()
             .with_workflow_preset()
+            .with_interaction_config(cfg)
             .with_appearance(appearance);
         canvas.render_options =
             RenderLayoutOptions::default().with_lod_thresholds(Some(0.55), Some(0.26));
@@ -85,19 +88,34 @@ impl StressScene {
         );
     }
 
-    fn set_zoom_preset(&mut self, zoom: f32) {
-        let center = self
-            .store
-            .graph()
-            .nodes
-            .values()
-            .next()
-            .map_or(CanvasPoint::default(), |n| n.pos);
-        if let Some(vp) =
-            ViewportTransform::new(CanvasPoint::new(center.x - 160.0, center.y - 120.0), zoom)
+    pub(crate) fn set_zoom_preset(&mut self, zoom: f32) {
+        let target_cluster = self.filter_cluster.unwrap_or(0);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for n in self.store.graph().nodes.values() {
+            if n.data.cluster == target_cluster {
+                min_x = min_x.min(n.pos.x);
+                min_y = min_y.min(n.pos.y);
+                max_x = max_x.max(n.pos.x + 148.0);
+                max_y = max_y.max(n.pos.y + 58.0);
+            }
+        }
+        let center = if min_x.is_finite() {
+            CanvasPoint::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+        } else {
+            CanvasPoint::default()
+        };
+        if self
+            .canvas
+            .center_on(center, zoom, Some(ViewportTransition::millis(220)))
         {
-            self.canvas
-                .navigate_to(vp, Some(ViewportTransition::millis(220)));
+            let lod = self.canvas.render_options.resolve_lod(zoom);
+            self.status = format!(
+                "Centered on Cluster #{target_cluster} at {:.0}% ({lod:?} LOD).",
+                zoom * 100.0
+            );
         }
     }
 

@@ -5,9 +5,9 @@ use egui::{
     TextEdit, Ui, pos2, vec2,
 };
 use jellyflow::{
-    BranchSide, CanvasEvent, CanvasPoint, CanvasSize, ChangeBatch, ContextMenuRequest, Edge,
-    EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node, NodeEmphasis, NodeId, NodeLod,
-    NodeSizing, ViewportBookmark, ViewportTransition,
+    BranchSide, CanvasEvent, CanvasPoint, CanvasSize, CanvasView, ChangeBatch, ContextMenuRequest,
+    Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, GraphStore, Node, NodeEmphasis,
+    NodeId, NodeLod, NodeSizing, ViewportBookmark, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
@@ -16,8 +16,8 @@ use jellyflow_egui::{
     set_nodes_muted_in_target,
 };
 use jellyflow_layout::{
-    GroupPadding, LayoutAlgorithm, LayoutOptions, LayoutSpacing, MindMapMode,
-    fit_containers_in_view, layout, layout_mindmap_tree,
+    GroupPadding, LayoutAlgorithm, LayoutOptions, LayoutSpacing, MindMapMode, layout,
+    layout_mindmap_tree,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +94,7 @@ pub struct StudyScene {
 impl StudyScene {
     pub fn new(dark: bool) -> Self {
         let mut store = build_seed_study_store();
-        let _ = apply_mindmap_layout(&mut store, StudyLayoutMode::Bilateral);
+        let _ = apply_mindmap_layout(&mut store, None, StudyLayoutMode::Bilateral);
         store.clear_history();
 
         let appearance = CanvasAppearance::default()
@@ -119,7 +119,7 @@ impl StudyScene {
             search_query: String::new(),
             active_tag: None,
             bookmarks: Vec::new(),
-            status: "Study Mindmap — Click #tags to filter, F / click Fold badge for smooth unfold, F2 to rename, Right-click for menu.".to_owned(),
+            status: "Study Mindmap — Drag card header to move · Drag quote excerpt to select text · Click #tags or Fold · Double-click / F2 to rename.".to_owned(),
             rename_draft: String::new(),
             rename_needs_focus: false,
             context_menu: None,
@@ -164,10 +164,11 @@ impl StudyScene {
             .set_emphasis_mode(EmphasisMode::custom_nodes(matched));
     }
 
-    fn apply_layout(&mut self, mode: StudyLayoutMode) {
+    pub(crate) fn apply_layout(&mut self, mode: StudyLayoutMode) {
         self.layout_mode = mode;
         let before = self.canvas.capture_layout_snapshot(&self.store);
-        if apply_mindmap_layout(&mut self.store, mode) {
+        if apply_mindmap_layout(&mut self.store, Some(&self.canvas.engine.view), mode) {
+            self.canvas.engine.sync(&self.store);
             self.canvas.animate_layout_from(&before, &self.store);
             let _ = self
                 .canvas
@@ -451,6 +452,7 @@ impl StudyScene {
                                         .font(FontId::proportional((12.5 * zoom).max(10.0)))
                                         .desired_width(ui.available_width()),
                                 );
+                                nc.nodrag_response(&edit);
                                 if rename_needs_focus {
                                     edit.request_focus();
                                     rename_needs_focus = false;
@@ -466,14 +468,16 @@ impl StudyScene {
                                 }
                             } else {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(
+                                    nc.label(
+                                        ui,
                                         RichText::new(&card.title)
                                             .size((12.5 * zoom).max(5.5))
                                             .strong()
                                             .color(text_col),
                                     );
                                     if !card.citation.is_empty() {
-                                        ui.label(
+                                        nc.label(
+                                            ui,
                                             RichText::new(&card.citation)
                                                 .size((9.0 * zoom).max(4.5))
                                                 .color(accent.gamma_multiply(alpha)),
@@ -489,7 +493,8 @@ impl StudyScene {
                                     .corner_radius((5.0 * zoom).clamp(2.0, 8.0) as u8)
                                     .inner_margin((6.0 * zoom).max(2.0))
                                     .show(ui, |ui| {
-                                        ui.label(
+                                        nc.selectable_text(
+                                            ui,
                                             RichText::new(&card.excerpt)
                                                 .size((10.5 * zoom).max(4.5))
                                                 .color(muted_col),
@@ -500,7 +505,8 @@ impl StudyScene {
                             ui.add_space((4.0 * zoom).max(1.5));
                             ui.horizontal_wrapped(|ui| {
                                 if nc.is_muted() {
-                                    ui.label(
+                                    nc.label(
+                                        ui,
                                         RichText::new("MUTED")
                                             .size((8.5 * zoom).max(5.0))
                                             .strong()
@@ -508,7 +514,8 @@ impl StudyScene {
                                     );
                                 }
                                 if nc.is_locked() {
-                                    ui.label(
+                                    nc.label(
+                                        ui,
                                         RichText::new("LOCKED")
                                             .size((8.5 * zoom).max(5.0))
                                             .strong()
@@ -529,24 +536,38 @@ impl StudyScene {
                                     } else {
                                         Color32::from_rgb(236, 240, 248)
                                     });
-                                    if ui.add(btn).clicked() {
+                                    let tag_resp = ui.add(btn);
+                                    nc.nodrag_response(&tag_resp);
+                                    if tag_resp.clicked() {
                                         clicked_tag = Some(tag.clone());
                                     }
                                 }
-                                if nc.item.collapsed_descendant_count > 0 {
-                                    if ui
-                                        .small_button(format!(
-                                            "+{} folded",
-                                            nc.item.collapsed_descendant_count
-                                        ))
-                                        .clicked()
-                                    {
+                                if nc.item.collapsed_descendant_count > 0
+                                    || nc.has_branch_children()
+                                {
+                                    let collapsed = nc.item.collapsed_descendant_count > 0;
+                                    let label = if collapsed {
+                                        format!("+{} folded", nc.item.collapsed_descendant_count)
+                                    } else {
+                                        "− Fold".to_owned()
+                                    };
+                                    let fold_btn = egui::Button::new(
+                                        RichText::new(label).size((9.0 * zoom).max(5.0)).color(
+                                            if collapsed { Color32::WHITE } else { muted_col },
+                                        ),
+                                    )
+                                    .fill(if collapsed {
+                                        accent
+                                    } else if dark {
+                                        Color32::from_rgb(46, 52, 66)
+                                    } else {
+                                        Color32::from_rgb(236, 240, 248)
+                                    });
+                                    let fold_resp = ui.add(fold_btn);
+                                    nc.nodrag_response(&fold_resp);
+                                    if fold_resp.clicked() {
                                         clicked_fold = Some(nc.item.id);
                                     }
-                                } else if nc.has_branch_children()
-                                    && ui.small_button("− Fold").clicked()
-                                {
-                                    clicked_fold = Some(nc.item.id);
                                 }
                             });
                         });
@@ -640,15 +661,12 @@ impl StudyScene {
 
         if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
             if self.settle_pass == 1 {
-                let fit_changes = fit_containers_in_view(
-                    &self.store,
-                    &self.canvas.engine.view,
-                    GroupPadding::default(),
-                );
-                if !fit_changes.is_empty() {
-                    let _ = self
-                        .store
-                        .apply_change_batch(&ChangeBatch::new(fit_changes, None));
+                // Re-run layout once frame-0 canonical card heights have been measured into the view.
+                if apply_mindmap_layout(
+                    &mut self.store,
+                    Some(&self.canvas.engine.view),
+                    self.layout_mode,
+                ) {
                     self.store.clear_history();
                     self.canvas.engine.sync(&self.store);
                 }
@@ -1039,33 +1057,54 @@ fn build_seed_study_store() -> GraphStore<StudyCard, String, ()> {
     GraphStore::new(graph)
 }
 
-fn apply_mindmap_layout(
+fn mindmap_branch_scope(store: &GraphStore<StudyCard, String, ()>) -> Vec<NodeId> {
+    store
+        .graph()
+        .nodes
+        .values()
+        .filter(|n| !n.data.is_frame && n.container.is_none())
+        .map(|n| n.id)
+        .collect()
+}
+
+pub(crate) fn apply_mindmap_layout(
     store: &mut GraphStore<StudyCard, String, ()>,
+    view: Option<&CanvasView>,
     mode: StudyLayoutMode,
 ) -> bool {
+    let scope = mindmap_branch_scope(store);
+    let base = match view {
+        Some(v) => LayoutOptions::from_view(store, v),
+        None => LayoutOptions::default(),
+    }
+    .with_default_node_size(CanvasSize::new(240.0, 136.0))
+    .with_scope(scope);
+
     let opts = match mode {
-        StudyLayoutMode::Bilateral => LayoutOptions::default()
-            .with_mindmap_mode(MindMapMode::Bilateral)
-            .with_spacing(LayoutSpacing {
-                nodesep: 26.0,
-                ranksep: 68.0,
-                edgesep: 20.0,
-            }),
-        StudyLayoutMode::Right => LayoutOptions::default()
-            .with_mindmap_mode(MindMapMode::Right)
-            .with_spacing(LayoutSpacing {
-                nodesep: 26.0,
-                ranksep: 68.0,
-                edgesep: 20.0,
-            }),
-        StudyLayoutMode::Outline => LayoutOptions::default()
+        StudyLayoutMode::Bilateral => {
+            base.with_mindmap_mode(MindMapMode::Bilateral)
+                .with_spacing(LayoutSpacing {
+                    nodesep: 28.0,
+                    ranksep: 68.0,
+                    edgesep: 20.0,
+                })
+        }
+        StudyLayoutMode::Right => {
+            base.with_mindmap_mode(MindMapMode::Right)
+                .with_spacing(LayoutSpacing {
+                    nodesep: 28.0,
+                    ranksep: 68.0,
+                    edgesep: 20.0,
+                })
+        }
+        StudyLayoutMode::Outline => base
             .with_mindmap_mode(MindMapMode::IndentOutline)
             .with_spacing(LayoutSpacing {
-                nodesep: 20.0,
-                ranksep: 44.0,
+                nodesep: 22.0,
+                ranksep: 52.0,
                 edgesep: 16.0,
             }),
-        StudyLayoutMode::Shoal => LayoutOptions::default().with_spacing(LayoutSpacing {
+        StudyLayoutMode::Shoal => base.with_spacing(LayoutSpacing {
             nodesep: 32.0,
             ranksep: 72.0,
             edgesep: 22.0,
@@ -1078,11 +1117,16 @@ fn apply_mindmap_layout(
     let Ok(res) = result else {
         return false;
     };
-    let mut changes = res.into_geometry_changes(store);
-    let applied = store
-        .apply_change_batch(&ChangeBatch::new(changes.split_off(0), None))
-        .applied;
-    // Keep the Synthesis Frame and its member cards arranged side-by-side cleanly beneath the tree.
+
+    let mut moves: Vec<(NodeId, CanvasPoint)> = res
+        .nodes
+        .iter()
+        .map(|placed| (placed.node, placed.pos))
+        .collect();
+    let mut extra_changes: Vec<GraphChange> = Vec::new();
+
+    // Keep the Synthesis Frame and its member cards arranged side-by-side cleanly beneath the tree
+    // using live measured card sizes so the frame never clips its members on any layout mode.
     let frame_id = store
         .graph()
         .nodes
@@ -1093,42 +1137,70 @@ fn apply_mindmap_layout(
         let mut tree_min_x = f32::INFINITY;
         let mut tree_max_x = f32::NEG_INFINITY;
         let mut tree_max_y = f32::NEG_INFINITY;
-        let mut members = Vec::new();
-        for n in store.graph().nodes.values() {
-            if n.id == fid {
-                continue;
-            }
-            if n.container == Some(fid) {
-                members.push(n.id);
-            } else {
-                tree_min_x = tree_min_x.min(n.pos.x);
-                tree_max_x = tree_max_x.max(n.pos.x + 240.0);
-                tree_max_y = tree_max_y.max(n.pos.y + 130.0);
-            }
+        for placed in &res.nodes {
+            tree_min_x = tree_min_x.min(placed.pos.x);
+            tree_max_x = tree_max_x.max(placed.pos.x + placed.size.width);
+            tree_max_y = tree_max_y.max(placed.pos.y + placed.size.height);
         }
+
+        let mut members: Vec<NodeId> = store
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| n.container == Some(fid))
+            .map(|n| n.id)
+            .collect();
         members.sort();
+
         if tree_min_x.is_finite() && !members.is_empty() {
-            let center_x = (tree_min_x + tree_max_x) * 0.5;
-            let total_w = members.len() as f32 * 235.0;
-            let start_x = center_x - total_w * 0.5;
-            let member_y = tree_max_y + 84.0;
-            let mut reposition = Vec::new();
-            for (ix, mid) in members.iter().enumerate() {
-                reposition.push(jellyflow::GraphChange::MoveNodes(vec![(
-                    *mid,
-                    CanvasPoint::new(start_x + ix as f32 * 235.0, member_y),
-                )]));
+            let member_gap = 24.0_f32;
+            let member_sizes: Vec<CanvasSize> = members
+                .iter()
+                .map(|&mid| {
+                    view.and_then(|v| v.node_size(mid))
+                        .unwrap_or(CanvasSize::new(215.0, 124.0))
+                })
+                .collect();
+            let total_w: f32 = member_sizes.iter().map(|s| s.width).sum::<f32>()
+                + member_gap * (members.len().saturating_sub(1) as f32);
+            let max_h: f32 = member_sizes
+                .iter()
+                .map(|s| s.height)
+                .fold(100.0_f32, f32::max);
+
+            let pad = GroupPadding::default();
+            let start_x = if mode == StudyLayoutMode::Outline {
+                tree_min_x + pad.left
+            } else {
+                (tree_min_x + tree_max_x) * 0.5 - total_w * 0.5
+            };
+            let member_y = tree_max_y + 76.0;
+
+            let mut cursor_x = start_x;
+            for (&mid, size) in members.iter().zip(&member_sizes) {
+                moves.push((mid, CanvasPoint::new(cursor_x, member_y)));
+                cursor_x += size.width + member_gap;
             }
-            reposition.push(jellyflow::GraphChange::MoveNodes(vec![(
+            moves.push((
                 fid,
-                CanvasPoint::new(start_x - 24.0, member_y - 44.0),
-            )]));
-            reposition.push(jellyflow::GraphChange::ResizeNode {
+                CanvasPoint::new(start_x - pad.left, member_y - pad.top),
+            ));
+            extra_changes.push(GraphChange::ResizeNode {
                 node: fid,
-                sizing: NodeSizing::fixed(total_w + 40.0, 170.0),
+                sizing: NodeSizing::fixed(
+                    total_w + pad.left + pad.right,
+                    max_h + pad.top + pad.bottom,
+                ),
             });
-            let _ = store.apply_change_batch(&ChangeBatch::new(reposition, None));
         }
     }
-    applied
+
+    let mut changes = Vec::with_capacity(1 + extra_changes.len());
+    if !moves.is_empty() {
+        changes.push(GraphChange::MoveNodes(moves));
+    }
+    changes.extend(extra_changes);
+    store
+        .apply_change_batch(&ChangeBatch::new(changes, None))
+        .applied
 }
