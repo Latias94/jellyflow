@@ -1540,3 +1540,85 @@ fn stress_shoal_120_node_multi_container_port_ratio_dag() {
         }
     }
 }
+
+#[cfg(feature = "shoal")]
+#[test]
+fn into_fitted_geometry_changes_deduplicates_and_hugs_compound_frames_symmetrically() {
+    use jellyflow::{CanvasView, GraphChange, NodeSizing, Port, PortDirection};
+
+    let mut graph: Graph = Graph::new();
+    let mut frame = Node::new("group", CanvasPoint::new(0.0, 0.0), ())
+        .with_fixed_size(CanvasSize::new(500.0, 300.0));
+    frame.is_container = true;
+    let fid = graph.add_node(frame);
+
+    let mut a = Node::new("n", CanvasPoint::new(20.0, 40.0), ())
+        .with_fixed_size(CanvasSize::new(150.0, 80.0));
+    a.container = Some(fid);
+    let aid = graph.add_node(a);
+
+    let mut b = Node::new("n", CanvasPoint::new(260.0, 40.0), ())
+        .with_fixed_size(CanvasSize::new(150.0, 80.0));
+    b.container = Some(fid);
+    let bid = graph.add_node(b);
+
+    let out_a = graph.add_port(Port::new(aid, "out", PortDirection::Out));
+    let in_b = graph.add_port(Port::new(bid, "in", PortDirection::In));
+    graph.add_edge(Edge::between_ports(aid, out_a, bid, in_b));
+
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+
+    let opts = LayoutOptions::shader_graph(&store, &view);
+    let pad = GroupPadding::default();
+    let res = layout(&store, LayoutAlgorithm::Dag, &opts).expect("Shoal DAG should succeed");
+    let changes = res.into_fitted_geometry_changes(&store, &opts, pad);
+
+    // Exactly one `MoveNodes` (with unique node IDs) and at most one `ResizeNode` per frame.
+    let move_batches = changes
+        .iter()
+        .filter(|c| matches!(c, GraphChange::MoveNodes(_)))
+        .count();
+    let frame_resizes = changes
+        .iter()
+        .filter(|c| matches!(c, GraphChange::ResizeNode { node, .. } if *node == fid))
+        .count();
+    assert_eq!(move_batches, 1);
+    assert!(frame_resizes <= 1);
+    if let GraphChange::MoveNodes(pairs) = &changes[0] {
+        let unique: std::collections::BTreeSet<_> = pairs.iter().map(|(id, _)| *id).collect();
+        assert_eq!(unique.len(), pairs.len(), "no duplicate node moves");
+    }
+
+    assert!(store.apply_changes(&changes).unwrap().changed);
+    let g = store.graph();
+    let fa = g.nodes[&aid].pos;
+    let fb = g.nodes[&bid].pos;
+    let ff = &g.nodes[&fid];
+    let min_x = fa.x.min(fb.x);
+    let max_x = (fa.x + 150.0).max(fb.x + 150.0);
+    let min_y = fa.y.min(fb.y);
+    let max_y = (fa.y + 80.0).max(fb.y + 80.0);
+    assert!((ff.pos.x - (min_x - pad.left)).abs() < 0.5);
+    assert!((ff.pos.y - (min_y - pad.top)).abs() < 0.5);
+    assert_eq!(
+        ff.sizing,
+        NodeSizing::fixed(
+            (max_x - min_x) + pad.left + pad.right,
+            (max_y - min_y) + pad.top + pad.bottom,
+        )
+    );
+
+    // Running a second pass with the same options is 100% idempotent.
+    view.sync_graph(&store);
+    let opts2 = LayoutOptions::shader_graph(&store, &view);
+    let res2 = layout(&store, LayoutAlgorithm::Dag, &opts2).expect("second Shoal DAG");
+    let changes2 = res2.into_fitted_geometry_changes(&store, &opts2, pad);
+    assert!(
+        !changes2
+            .iter()
+            .any(|c| matches!(c, GraphChange::ResizeNode { .. })),
+        "second pass must not resize frame again: {changes2:?}"
+    );
+}

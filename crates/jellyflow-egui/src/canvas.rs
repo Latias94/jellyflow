@@ -47,6 +47,8 @@ pub struct FlowCanvasState {
     editing_node: Option<NodeId>,
     capture: Option<ActiveCapture>,
     last_layout_plan: RenderLayoutPlan,
+    last_nodrag_rects: Vec<Rect>,
+    last_measured_doc: Option<(jellyflow::GraphId, u64, u64)>,
     last_viewport_rect: Option<Rect>,
     last_time: Option<f64>,
     last_click: Option<(f64, Pos2)>,
@@ -72,6 +74,8 @@ impl FlowCanvasState {
             editing_node: None,
             capture: None,
             last_layout_plan: RenderLayoutPlan::default(),
+            last_nodrag_rects: Vec::new(),
+            last_measured_doc: None,
             last_viewport_rect: None,
             last_time: None,
             last_click: None,
@@ -308,6 +312,32 @@ impl FlowCanvasState {
         }
     }
 
+    /// Centers the camera on `world` at `zoom` (clamped to the active interaction config).
+    pub fn center_on(
+        &mut self,
+        world: CanvasPoint,
+        zoom: f32,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(rect) = self.last_viewport_rect else {
+            return false;
+        };
+        if !world.x.is_finite() || !world.y.is_finite() || !zoom.is_finite() {
+            return false;
+        }
+        let cfg = self.engine.session.controller().config;
+        let zoom = zoom.clamp(cfg.min_zoom, cfg.max_zoom);
+        let pan = CanvasPoint::new(
+            rect.width() * 0.5 / zoom - world.x,
+            rect.height() * 0.5 / zoom - world.y,
+        );
+        let Some(target) = ViewportTransform::new(pan, zoom) else {
+            return false;
+        };
+        self.navigate_to(target, transition);
+        true
+    }
+
     pub fn set_view_collapsed<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -425,7 +455,7 @@ impl FlowCanvasState {
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
     ) -> FlowCanvasResponse {
         let available = ui.available_size().max(Vec2::splat(1.0));
-        let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
+        let (rect, response) = ui.allocate_exact_size(available, Sense::hover());
         self.last_viewport_rect = Some(rect);
 
         let now = ui.ctx().input(|i| i.time);
@@ -504,10 +534,18 @@ impl FlowCanvasState {
 
         // Paint backdrop nodes (containers / frames) behind edges.
         let mut measured_nodes = Vec::new();
+        let mut nodrag_rects = Vec::new();
         for item in &plan.backdrop_nodes {
-            if let Some(m) =
-                self.render_node_item(ui, rect, projection, target, &policy, item, callbacks)
-            {
+            if let Some(m) = self.render_node_item(
+                ui,
+                rect,
+                projection,
+                target,
+                &policy,
+                item,
+                callbacks,
+                &mut nodrag_rects,
+            ) {
                 measured_nodes.push(m);
             }
         }
@@ -517,9 +555,16 @@ impl FlowCanvasState {
 
         // Paint foreground nodes above edges while collecting same-frame measurements & ports.
         for item in &plan.foreground_nodes {
-            if let Some(m) =
-                self.render_node_item(ui, rect, projection, target, &policy, item, callbacks)
-            {
+            if let Some(m) = self.render_node_item(
+                ui,
+                rect,
+                projection,
+                target,
+                &policy,
+                item,
+                callbacks,
+                &mut nodrag_rects,
+            ) {
                 measured_nodes.push(m);
             }
         }
@@ -534,7 +579,24 @@ impl FlowCanvasState {
         }
 
         // Flush canonical Full-LOD resting measurements and port sockets BEFORE Phase B edge routing.
+        // When document `(source_id, topology_rev, content_rev)` is unchanged and a node already
+        // has canonical measurements, ignore sub-2.5px zoom-quantization jitter from egui font
+        // pixel snapping so mouse-wheel zooming never destabilizes canonical sizes or layout passes.
+        let doc_key = target
+            .revisions()
+            .map(|r| (target.source_id(), r.topology, r.content));
+        let content_stable = doc_key.is_some() && self.last_measured_doc == doc_key;
         for (node_id, bounds, ports) in measured_nodes {
+            if content_stable
+                && let Some(existing) = self.engine.view.node_size(node_id)
+                && (bounds.size.width - existing.width).abs() <= 2.5
+                && (bounds.size.height - existing.height).abs() <= 2.5
+                && ports
+                    .iter()
+                    .all(|p| self.engine.view.port_geometry(p.id).is_some())
+            {
+                continue;
+            }
             let ports_slice = if ports.is_empty() {
                 None
             } else {
@@ -548,6 +610,7 @@ impl FlowCanvasState {
                 MeasurementKind::Canonical,
             );
         }
+        self.last_measured_doc = doc_key;
 
         // 4. Phase B: route and paint edges into the reserved mid-layer slot on the VERY SAME frame.
         let edge_plan =
@@ -581,6 +644,7 @@ impl FlowCanvasState {
             &plan,
             &presentation,
             callbacks,
+            &mut nodrag_rects,
         );
 
         // 7. Paint semantic minimap on top.
@@ -595,8 +659,24 @@ impl FlowCanvasState {
         );
 
         self.last_layout_plan = plan;
+        self.last_nodrag_rects = nodrag_rects;
 
-        if response.hovered() || self.capture.is_some() {
+        let canvas_claims_primary = self.engine.session.should_intercept_canvas_left_down()
+            || matches!(
+                self.engine.session.tool_mode(),
+                ToolMode::Lasso | ToolMode::Cut
+            );
+        let pointer_over_nodrag = !canvas_claims_primary
+            && ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| self.last_nodrag_rects.iter().any(|r| r.contains(p)));
+        let egui_owns_drag = ui.ctx().dragged_id().is_some();
+        if self.capture.is_some()
+            || ((response.hovered() || response.contains_pointer())
+                && !pointer_over_nodrag
+                && !egui_owns_drag)
+        {
             ui.ctx().set_cursor_icon(input::cursor_icon(self.cursor));
         }
 
@@ -625,6 +705,7 @@ impl FlowCanvasState {
         policy: &jellyflow::GraphPolicy,
         item: &NodeLayoutItem,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
+        nodrag_rects: &mut Vec<Rect>,
     ) -> Option<(NodeId, CanvasRect, Vec<jellyflow::MeasuredPort>)> {
         let origin = projection.screen(item.screen_top_left);
         let init_size = vec2(
@@ -652,6 +733,7 @@ impl FlowCanvasState {
             rect: node_rect,
             editing: self.editing_node == Some(item.id),
             ports: Vec::new(),
+            nodrag_rects: Vec::new(),
             compatibility: &compat_fn,
         };
 
@@ -678,16 +760,37 @@ impl FlowCanvasState {
                 .id_salt(("jellyflow-node", item.id))
                 .max_rect(child_rect),
         );
-        child_ui.set_clip_rect(canvas_rect.intersect(ui.clip_rect()));
+        // Scale egui layout spacing with canvas zoom so canonical Full-LOD measurements
+        // (`used / zoom`) stay zoom-invariant instead of inflating at sub-100% zoom.
+        {
+            let sp = child_ui.spacing_mut();
+            sp.item_spacing *= zoom;
+            sp.button_padding *= zoom;
+            sp.interact_size *= zoom;
+            sp.indent *= zoom;
+        }
+        let clip_rect = canvas_rect.intersect(ui.clip_rect());
+        child_ui.set_clip_rect(clip_rect);
         (callbacks.node)(&mut child_ui, source, &mut ctx);
         let used = child_ui.min_rect();
+        for rect in ctx.nodrag_rects {
+            let clipped = rect.intersect(clip_rect);
+            if clipped.is_positive() {
+                nodrag_rects.push(clipped);
+            }
+        }
 
         // Canonical measurement protection: only Full-LOD resting nodes update canonical sizes & ports.
         if item.lod == NodeLod::Full && !item.resizing {
-            let measured = CanvasSize::new(
-                (used.width() / zoom).max(1.0),
-                (used.height() / zoom).max(1.0),
-            );
+            let width = match item.sizing.width {
+                AxisSize::Fixed { value } => value,
+                _ => (used.width() / zoom).max(1.0),
+            };
+            let height = match item.sizing.height {
+                AxisSize::Fixed { value } => value,
+                _ => (used.height() / zoom).max(1.0),
+            };
+            let measured = CanvasSize::new(width, height);
             let bounds = CanvasRect::new(item.canonical_pos, measured);
             if bounds.is_positive_finite() {
                 return Some((item.id, bounds, ctx.ports));
@@ -735,6 +838,7 @@ impl FlowCanvasState {
             rect: node_rect,
             editing: false,
             ports: Vec::new(),
+            nodrag_rects: Vec::new(),
             compatibility: &compat_fn,
         };
         let mut child_ui = ui.new_child(
@@ -747,13 +851,25 @@ impl FlowCanvasState {
                 .sizing_pass()
                 .invisible(),
         );
+        {
+            let sp = child_ui.spacing_mut();
+            sp.item_spacing *= zoom;
+            sp.button_padding *= zoom;
+            sp.interact_size *= zoom;
+            sp.indent *= zoom;
+        }
         child_ui.set_clip_rect(Rect::NOTHING);
         (callbacks.node)(&mut child_ui, source, &mut ctx);
         let used = child_ui.min_rect();
-        let measured = CanvasSize::new(
-            (used.width() / zoom).max(1.0),
-            (used.height() / zoom).max(1.0),
-        );
+        let width = match item.sizing.width {
+            AxisSize::Fixed { value } => value,
+            _ => (used.width() / zoom).max(1.0),
+        };
+        let height = match item.sizing.height {
+            AxisSize::Fixed { value } => value,
+            _ => (used.height() / zoom).max(1.0),
+        };
+        let measured = CanvasSize::new(width, height);
         let bounds = CanvasRect::new(item.canonical_pos, measured);
         bounds
             .is_positive_finite()
@@ -770,6 +886,7 @@ impl FlowCanvasState {
         plan: &RenderLayoutPlan,
         presentation: &jellyflow::InteractionPresentation,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
+        nodrag_rects: &mut Vec<Rect>,
     ) {
         let zoom = plan.viewport.zoom;
         let base_id = ui.scope_id();
@@ -783,6 +900,7 @@ impl FlowCanvasState {
                     canvas_rect,
                     4.0,
                 );
+                nodrag_rects.push(rect);
                 paint_overlay(
                     ui,
                     canvas_rect,
@@ -820,6 +938,7 @@ impl FlowCanvasState {
                     overlay.size,
                 );
                 let rect = clamp_overlay(desired, canvas_rect, 6.0);
+                nodrag_rects.push(rect);
                 paint_overlay(
                     ui,
                     canvas_rect,
@@ -860,6 +979,7 @@ impl FlowCanvasState {
                 overlay.size,
             );
             let rect = clamp_overlay(desired, canvas_rect, 6.0);
+            nodrag_rects.push(rect);
             paint_overlay(
                 ui,
                 canvas_rect,
@@ -883,6 +1003,7 @@ impl FlowCanvasState {
             let screen_pos = projection.screen(midpoint);
             let desired = Rect::from_center_size(screen_pos, overlay.size);
             let rect = clamp_overlay(desired, canvas_rect, 6.0);
+            nodrag_rects.push(rect);
             paint_overlay(
                 ui,
                 canvas_rect,
@@ -930,10 +1051,8 @@ impl FlowCanvasState {
         let over_canvas = pointer_pos.is_some_and(|p| projection.rect.contains(p))
             && (response.hovered() || response.contains_pointer() || self.capture.is_some());
 
-        // Track focus when user clicks inside canvas; release focus when clicking outside.
-        if response.clicked() || response.drag_started() {
-            self.focused = true;
-        } else if ctx.input(|i| i.pointer.any_pressed())
+        // Release focus when clicking outside the canvas viewport.
+        if ctx.input(|i| i.pointer.any_pressed())
             && pointer_pos.is_some_and(|p| !projection.rect.contains(p))
         {
             self.focused = false;
@@ -953,6 +1072,11 @@ impl FlowCanvasState {
         }
 
         // Pointer events (down / up / move).
+        let canvas_claims_primary = self.engine.session.should_intercept_canvas_left_down()
+            || matches!(
+                self.engine.session.tool_mode(),
+                ToolMode::Lasso | ToolMode::Cut
+            );
         let mut saw_pointer_move = false;
         for ev in &input_events {
             match *ev {
@@ -979,6 +1103,19 @@ impl FlowCanvasState {
                     if !response.hovered() && !response.contains_pointer() && self.capture.is_none()
                     {
                         continue;
+                    }
+                    // Yield primary clicks/drags over explicit interactive child widgets
+                    // (`nodrag` buttons, tags, inline editors, selectable text) unless a canvas
+                    // tool mode (Space-pan, Hand, Lasso, Cut) explicitly claims primary drag.
+                    let over_nodrag = self.last_nodrag_rects.iter().any(|r| r.contains(pos));
+                    if button == EguiPointerButton::Primary {
+                        if !canvas_claims_primary && over_nodrag {
+                            continue;
+                        }
+                        self.editing_node = None;
+                        ctx.plugin::<egui::text_selection::LabelSelectionState>()
+                            .lock()
+                            .clear_selection();
                     }
                     let Some(btn) = input::pointer_button(button) else {
                         continue;
@@ -1039,7 +1176,9 @@ impl FlowCanvasState {
                         continue;
                     };
                     if self.capture != Some(ActiveCapture::Canvas(btn))
-                        && !projection.rect.contains(pos)
+                        && (!projection.rect.contains(pos)
+                            || (btn == PointerButton::Left
+                                && self.last_nodrag_rects.iter().any(|r| r.contains(pos))))
                     {
                         continue;
                     }
@@ -1226,6 +1365,13 @@ impl FlowCanvasState {
                         }
                     }
                     CanvasKeyInput::Shortcut(HostShortcut::Copy) => {
+                        if ctx
+                            .plugin::<egui::text_selection::LabelSelectionState>()
+                            .lock()
+                            .has_selection()
+                        {
+                            continue;
+                        }
                         let nodes: Vec<NodeId> =
                             self.engine.view.selection.nodes.iter().copied().collect();
                         if !nodes.is_empty() && target.copy_selection(&nodes) {
@@ -1280,6 +1426,15 @@ impl FlowCanvasState {
                         }
                     }
                     CanvasKeyInput::Action(action) => {
+                        if action == jellyflow::CanvasKeyAction::Escape {
+                            let label_sel =
+                                ctx.plugin::<egui::text_selection::LabelSelectionState>();
+                            let mut guard = label_sel.lock();
+                            if guard.has_selection() {
+                                guard.clear_selection();
+                                continue;
+                            }
+                        }
                         let effects = {
                             let CanvasEngine { view, session } = &mut self.engine;
                             session.on_key_action(target, view, action, &policy)
@@ -1405,11 +1560,8 @@ impl FlowCanvasState {
         };
         let local = projection.local(pos);
         let world = map.minimap_to_canvas(local);
-        let zoom = self.engine.view.viewport.zoom;
-        let half_w = projection.rect.width() * 0.5 / zoom;
-        let half_h = projection.rect.height() * 0.5 / zoom;
-        let origin = CanvasPoint::new(world.x - half_w, world.y - half_h);
-        if let Some(vp) = ViewportTransform::new(origin, zoom) {
+        let pan = map.viewport_pan_for_center(world, self.engine.view.viewport, projection.size());
+        if let Some(vp) = ViewportTransform::new(pan, self.engine.view.viewport.zoom) {
             let _ = self.engine.session.set_viewport(&mut self.engine.view, vp);
         }
     }

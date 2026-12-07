@@ -403,6 +403,77 @@ impl LayoutResult {
             }))
             .collect()
     }
+
+    /// Creates a single deduplicated set of move and resize edits that applies layout positions to
+    /// non-container nodes (and empty frames) while fitting occupied container frames tightly
+    /// around their laid-out members with `padding`.
+    ///
+    /// Prefer this over chaining [`Self::into_geometry_changes`] with
+    /// [`fit_containers_to_members`] when edges render as curves (such as Shader Graph noodles or
+    /// Mindmap branches) rather than orthogonal corridor channels, so each occupied frame receives
+    /// at most one move and one symmetric resize edit.
+    #[must_use]
+    pub fn into_fitted_geometry_changes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        options: &LayoutOptions,
+        padding: GroupPadding,
+    ) -> Vec<GraphChange> {
+        let mut occupied_containers = BTreeSet::new();
+        source.for_each_node(&mut |node| {
+            if !node.hidden
+                && let Some(parent) = node.container
+            {
+                occupied_containers.insert(parent);
+            }
+        });
+
+        let members_only = LayoutResult::default().with_nodes(
+            self.nodes
+                .iter()
+                .copied()
+                .filter(|placed| !occupied_containers.contains(&placed.node)),
+        );
+        let fit_edits = fit_containers_to_members(source, &members_only, options, padding);
+
+        let mut moves: Vec<(NodeId, CanvasPoint)> = self
+            .nodes
+            .iter()
+            .filter(|placed| !occupied_containers.contains(&placed.node))
+            .map(|placed| (placed.node, placed.pos))
+            .collect();
+        let mut resizes: Vec<GraphChange> = self
+            .nodes
+            .iter()
+            .filter_map(|placed| {
+                if occupied_containers.contains(&placed.node)
+                    || !self.solved_containers.contains(&placed.node)
+                {
+                    return None;
+                }
+                let node = source.node(placed.node)?;
+                let sizing = NodeSizing::fixed(placed.size.width, placed.size.height);
+                (node.is_container && node.sizing != sizing).then_some(GraphChange::ResizeNode {
+                    node: placed.node,
+                    sizing,
+                })
+            })
+            .collect();
+
+        for change in fit_edits {
+            match change {
+                GraphChange::MoveNodes(pairs) => moves.extend(pairs),
+                other => resizes.push(other),
+            }
+        }
+
+        let mut out = Vec::with_capacity(usize::from(!moves.is_empty()) + resizes.len());
+        if !moves.is_empty() {
+            out.push(GraphChange::MoveNodes(moves));
+        }
+        out.extend(resizes);
+        out
+    }
 }
 
 /// Layout failure reasons.

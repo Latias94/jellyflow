@@ -14,6 +14,7 @@ pub struct NodeRenderContext<'a> {
     pub rect: Rect,
     pub(crate) editing: bool,
     pub(crate) ports: Vec<MeasuredPort>,
+    pub(crate) nodrag_rects: Vec<Rect>,
     pub(crate) compatibility: &'a dyn Fn(PortId) -> Option<bool>,
 }
 
@@ -44,6 +45,36 @@ impl NodeRenderContext<'_> {
 
     pub fn port_compatibility(&self, port: PortId) -> Option<bool> {
         (self.compatibility)(port)
+    }
+
+    /// Marks `rect` (in screen points) as an interactive child control region (buttons, tags,
+    /// sliders, inline editors) so primary clicks/drags inside it interact with the child widget
+    /// without selecting or dragging the enclosing node card.
+    pub fn nodrag(&mut self, rect: Rect) {
+        if rect.is_positive() {
+            self.nodrag_rects.push(rect);
+        }
+    }
+
+    /// Marks the full interactive hit area (`rect | interact_rect`) of an egui widget [`Response`]
+    /// as a `nodrag` region so clicks near padded button edges never leak through to card selection.
+    pub fn nodrag_response(&mut self, response: &Response) {
+        self.nodrag(response.rect.union(response.interact_rect));
+    }
+
+    /// Renders a non-selectable label inside a node card so drag-handle regions keep a normal
+    /// pointer/grab cursor instead of misleadingly showing an I-beam text cursor.
+    pub fn label(&self, ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
+        ui.add(egui::Label::new(text).selectable(false))
+    }
+
+    /// Renders genuinely selectable text inside a node card and registers its bounds as a
+    /// `nodrag` region so dragging over it selects characters (and `Cmd/Ctrl+C` copies the text)
+    /// without dragging the parent card.
+    pub fn selectable_text(&mut self, ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
+        let resp = ui.add(egui::Label::new(text).selectable(true));
+        self.nodrag_response(&resp);
+        resp
     }
 
     pub fn track_port(

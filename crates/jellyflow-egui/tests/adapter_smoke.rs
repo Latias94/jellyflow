@@ -403,3 +403,297 @@ fn layer_2c_chrome_f2_edit_history_bookmarks_and_branch_unfold() {
     assert!(!store.graph().nodes.contains_key(&mid));
     assert_eq!(store.graph().edges.len(), 1);
 }
+
+#[test]
+fn selectable_text_and_nodrag_buttons_do_not_drag_or_select_parent_card() {
+    let mut graph: Graph = Graph::new();
+    let card = graph.add_node(
+        Node::new("card", CanvasPoint::new(80.0, 80.0), ())
+            .with_sizing(jellyflow::NodeSizing::fixed_width(240.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default()
+        .with_mindmap_preset()
+        .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
+    let egui = egui::Context::default();
+
+    struct StepOut {
+        header: Rect,
+        excerpt: Rect,
+        btn: Rect,
+        clicked: bool,
+    }
+
+    fn step_card(
+        egui: &egui::Context,
+        canvas: &mut FlowCanvasState,
+        store: &mut GraphStore,
+        time: f64,
+        events: Vec<Event>,
+    ) -> StepOut {
+        let mut out = StepOut {
+            header: Rect::NOTHING,
+            excerpt: Rect::NOTHING,
+            btn: Rect::NOTHING,
+            clicked: false,
+        };
+        let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+            egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(224.0);
+                let h = ctx.label(ui, "Drag Header Title");
+                out.header = h.rect;
+                let ex = ctx.selectable_text(ui, "Selectable quote excerpt text inside card.");
+                out.excerpt = ex.rect;
+                let btn = ui.button("#Core");
+                ctx.nodrag(btn.rect);
+                out.btn = btn.rect;
+                if btn.clicked() {
+                    out.clicked = true;
+                }
+            });
+        };
+        let mut cb = FlowCanvasCallbacks::new(&mut draw);
+        let _ = run_frame(egui, raw_frame(time, events), |ui| {
+            canvas.show(ui, store, &mut cb);
+        });
+        out
+    }
+
+    // Frame 0 measures card and populates `last_nodrag_rects`.
+    let f0 = step_card(&egui, &mut canvas, &mut store, 0.0, Vec::new());
+    assert!(f0.header.is_positive());
+    assert!(f0.excerpt.is_positive());
+    assert!(f0.btn.is_positive());
+    let initial_pos = store.graph().nodes[&card].pos;
+
+    // 1. Clicking a `nodrag` button triggers the button WITHOUT selecting or dragging the card.
+    let _ = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![
+            Event::PointerMoved(f0.btn.center()),
+            Event::PointerButton {
+                pos: f0.btn.center(),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let f2 = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.10,
+        vec![Event::PointerButton {
+            pos: f0.btn.center(),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(f2.clicked, "nodrag button must fire click");
+    assert!(
+        canvas.engine.view.selection.is_empty(),
+        "clicking a nodrag child button must not select the parent card"
+    );
+    assert_eq!(store.graph().nodes[&card].pos, initial_pos);
+
+    // 2. Dragging across `selectable_text` selects text WITHOUT dragging the card.
+    let sel_start = pos2(f0.excerpt.left() + 4.0, f0.excerpt.center().y);
+    let sel_end = pos2(f0.excerpt.right() - 4.0, f0.excerpt.center().y);
+    let _ = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec![
+            Event::PointerMoved(sel_start),
+            Event::PointerButton {
+                pos: sel_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.20,
+        vec![Event::PointerMoved(sel_end)],
+    );
+    let _ = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.25,
+        vec![Event::PointerButton {
+            pos: sel_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        store.graph().nodes[&card].pos,
+        initial_pos,
+        "dragging selectable excerpt text must not move the parent card"
+    );
+    assert!(
+        egui.plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection(),
+        "dragging across selectable_text must produce an active egui text selection"
+    );
+
+    // 3. Pressing Escape clears the active text selection first.
+    let _ = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.30,
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        !egui
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection(),
+        "Escape must clear active label text selection"
+    );
+
+    // 4. Dragging the non-selectable header label moves the card cleanly.
+    let drag_start = f0.header.center();
+    let drag_end = drag_start + vec2(60.0, 40.0);
+    let _ = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.35,
+        vec![
+            Event::PointerMoved(drag_start),
+            Event::PointerButton {
+                pos: drag_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.40,
+        vec![Event::PointerMoved(drag_end)],
+    );
+    let _ = step_card(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.45,
+        vec![Event::PointerButton {
+            pos: drag_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let moved_pos = store.graph().nodes[&card].pos;
+    assert!(
+        (moved_pos.x - (initial_pos.x + 60.0)).abs() < 2.0
+            && (moved_pos.y - (initial_pos.y + 40.0)).abs() < 2.0,
+        "dragging card header must move node by (60, 40), got {moved_pos:?} from {initial_pos:?}"
+    );
+}
+
+#[test]
+fn center_on_and_minimap_click_center_target_world_point() {
+    let mut graph: Graph = Graph::new();
+    let _near = graph.add_node(
+        Node::new("n", CanvasPoint::new(0.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let _far = graph.add_node(
+        Node::new("n", CanvasPoint::new(2000.0, 1200.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default().with_appearance(
+        CanvasAppearance::default()
+            .with_minimap(jellyflow_egui::MiniMapPlacement::BottomRight)
+            .with_minimap_size(vec2(160.0, 100.0)),
+    );
+    let egui = egui::Context::default();
+    let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+        ui.allocate_exact_size(vec2(100.0, 60.0) * ctx.zoom, Sense::hover());
+    };
+
+    let _ = run_frame(&egui, raw_frame(0.0, Vec::new()), |ui| {
+        let mut cb = FlowCanvasCallbacks::new(&mut draw);
+        canvas.show(ui, &mut store, &mut cb);
+    });
+
+    // `center_on` places the target world coordinate exactly at the viewport center (320, 240).
+    let target = CanvasPoint::new(2050.0, 1230.0);
+    assert!(canvas.center_on(target, 1.0, None));
+    let screen = canvas
+        .engine
+        .view
+        .viewport
+        .screen_point_for_canvas(target)
+        .unwrap();
+    assert!(
+        (screen.x - 320.0).abs() < 0.5 && (screen.y - 240.0).abs() < 0.5,
+        "center_on should place {target:?} at viewport center (320, 240), got {screen:?}"
+    );
+
+    // Clicking the bottom-right corner of the minimap (near `_far` at (2000, 1200)) must pan
+    // to positive world coordinates near `_far`, NOT inverted negative space.
+    let mm_click = pos2(640.0 - 16.0 - 20.0, 480.0 - 16.0 - 18.0);
+    let _ = run_frame(
+        &egui,
+        raw_frame(
+            0.05,
+            vec![
+                Event::PointerMoved(mm_click),
+                Event::PointerButton {
+                    pos: mm_click,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: mm_click,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ),
+        |ui| {
+            let mut cb = FlowCanvasCallbacks::new(&mut draw);
+            canvas.show(ui, &mut store, &mut cb);
+        },
+    );
+    let center_world = canvas
+        .engine
+        .view
+        .viewport
+        .canvas_point_at_screen(jellyflow::ViewPoint::new(320.0, 240.0))
+        .unwrap();
+    assert!(
+        center_world.x > 1200.0 && center_world.y > 700.0,
+        "clicking near far-right node on minimap must center in positive far world space, got {center_world:?}"
+    );
+}
