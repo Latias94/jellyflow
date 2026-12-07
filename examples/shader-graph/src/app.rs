@@ -4,19 +4,22 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::base::SelectableText;
+use gpui_kit::base::input::{Input, InputEditorStyle, InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla, prelude::FluentBuilder as _,
     px,
 };
 use jellyflow::{
-    CanvasEvent, CanvasPoint, CanvasSize, ConnectionEndpoint, EdgeAnchor, EdgeId, EdgeKind,
-    EdgePathAnchor, EdgeRoute, EmphasisMode, GraphChange, Node, NodeId, NodeSizing, PortCapacity,
-    PortDirection, ToolMode, ViewPoint, ViewSize, ViewportTransition, WireDrop,
+    CanvasEvent, CanvasHitTarget, CanvasPoint, CanvasSize, ConnectionEndpoint, ContextMenuRequest,
+    EdgeAnchor, EdgeId, EdgeKind, EdgePathAnchor, EdgeRoute, EmphasisMode, GraphChange, Node,
+    NodeId, NodeSizing, PortCapacity, PortDirection, ToolMode, ViewPoint, ViewSize,
+    ViewportTransition, WireDrop,
 };
 use jellyflow_gpui::{
-    FlowCanvas, FlowCanvasEvent, MiniMapNodeStyle, edge_splice_resolver, minimap_style_resolver,
+    FlowCanvas, FlowCanvasEvent, MiniMapNodeStyle, edge_hover_action_renderer,
+    edge_splice_resolver, minimap_style_resolver, selection_overlay_renderer,
 };
 use jellyflow_layout::{
     DistributeAxis, GroupPadding, LayoutAlgorithm, LayoutOptions, NodeAlignment, align_nodes,
@@ -25,8 +28,8 @@ use jellyflow_layout::{
 };
 
 use crate::model::{
-    NodeTemplate, PortType, ShaderNode, ShaderNodeKind, ShaderStore, build_initial_shader_graph,
-    evaluate_pbr_preview_sphere, generate_wgsl_with_diagnostics,
+    NodeTemplate, PortType, ShaderGraph, ShaderNode, ShaderNodeKind, ShaderStore,
+    build_initial_shader_graph, evaluate_pbr_preview_sphere, generate_wgsl_with_diagnostics,
 };
 use crate::nodes::{AnimateFlowCell, build_shader_edge_style_resolver, build_shader_node_renderer};
 
@@ -109,6 +112,27 @@ impl QuickAddMenu {
     }
 }
 
+#[derive(Default)]
+struct NodeSearch {
+    hits: Vec<NodeId>,
+    next: usize,
+}
+
+enum StudioAction {
+    Rename(NodeId),
+    Mute(Vec<NodeId>, bool),
+    Lock(Vec<NodeId>, bool),
+    Dissolve(Vec<NodeId>),
+    DeleteNodes(Vec<NodeId>),
+    InsertReroute(EdgeId, ViewPoint),
+    DeleteWire(EdgeId),
+    AddNode(NodeTemplate, CanvasPoint),
+    Align,
+    Group,
+    Layout,
+    Fit,
+}
+
 pub struct ShaderGraphWorkspace {
     store: Entity<ShaderStore>,
     canvas: Entity<FlowCanvas<ShaderStore>>,
@@ -117,6 +141,12 @@ pub struct ShaderGraphWorkspace {
     selected_node: Option<NodeId>,
     quick_add: Option<QuickAddMenu>,
     quick_add_focus: FocusHandle,
+    context_menu: Option<ContextMenuRequest>,
+    context_menu_focus: FocusHandle,
+    search: Option<NodeSearch>,
+    search_input: Entity<InputState>,
+    rename_input: Entity<InputState>,
+    lineage_emphasis: bool,
     status_banner: String,
     initial_settle_pass: u8,
     demo_state: ShaderDemoState,
@@ -146,7 +176,9 @@ impl ShaderGraphWorkspace {
         let initial_codegen = generate_wgsl_with_diagnostics(seed.store.graph());
 
         let store = cx.new(|_| seed.store);
-        let renderer = build_shader_node_renderer();
+        let search_input = cx.new(|cx| studio_input("Title, subtitle, or socket", window, cx));
+        let rename_input = cx.new(|cx| studio_input("Node title", window, cx));
+        let renderer = build_shader_node_renderer(rename_input.clone());
         let edge_resolver = build_shader_edge_style_resolver(animate_flow.clone());
         let splice_resolver =
             edge_splice_resolver(|src: &Entity<ShaderStore>, edge_id, node_id, cx| {
@@ -178,12 +210,61 @@ impl ShaderGraphWorkspace {
             }
         });
 
+        let workspace = cx.weak_entity();
+        let selection_renderer = selection_overlay_renderer({
+            let workspace = workspace.clone();
+            move |src: &Entity<ShaderStore>, ctx, _, app| {
+                let graph = src.read(app).graph();
+                let nodes = &ctx.selected_nodes;
+                let mut actions = Vec::from(node_state_actions(graph, nodes));
+                if nodes.iter().filter(|id| is_shader_node(graph, id)).count() >= 2 {
+                    actions.extend([
+                        ("Align", StudioAction::Align),
+                        ("Group", StudioAction::Group),
+                    ]);
+                }
+                studio_panel()
+                    .mb(px(5.0))
+                    .p(px(3.0))
+                    .flex()
+                    .gap(px(2.0))
+                    .children(actions.into_iter().map(|(label, action)| {
+                        let workspace = workspace.clone();
+                        chrome_button(label, label).on_click(move |_, window, app| {
+                            let _ = workspace
+                                .update(app, |this, cx| this.run_action(&action, window, cx));
+                        })
+                    }))
+            }
+        });
+        let wire_renderer =
+            edge_hover_action_renderer(move |_: &Entity<ShaderStore>, ctx, _, _| {
+                let workspace = workspace.clone();
+                let action = StudioAction::InsertReroute(ctx.edge, ctx.screen_pos);
+                chrome_button("wire-add-reroute", "+")
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .px(px(0.0))
+                    .rounded_full()
+                    .bg(hsla(0.62, 0.25, 0.13, 1.0))
+                    .border_1()
+                    .border_color(hsla(0.54, 0.62, 0.54, 0.95))
+                    .text_size(px(15.0))
+                    .on_click(move |_, window, app| {
+                        let _ =
+                            workspace.update(app, |this, cx| this.run_action(&action, window, cx));
+                    })
+            });
+
         let canvas = cx.new(|cx| {
             let mut c = FlowCanvas::new("shader-graph-canvas", store.clone(), renderer, cx)
                 .with_shader_graph_preset()
                 .with_edge_style_resolver(edge_resolver)
                 .with_edge_splice_resolver(splice_resolver)
-                .with_minimap_style_resolver(minimap_resolver);
+                .with_minimap_style_resolver(minimap_resolver)
+                .with_context_menu(true)
+                .with_selection_overlay_renderer(selection_renderer)
+                .with_edge_hover_action_renderer(wire_renderer);
             // Slightly deeper studio charcoal tone for strong colored-wire contrast.
             c.update_appearance(
                 |a| {
@@ -197,8 +278,18 @@ impl ShaderGraphWorkspace {
 
         cx.subscribe_in(&canvas, window, Self::on_canvas_event)
             .detach();
+        cx.subscribe_in(&search_input, window, Self::on_search_input)
+            .detach();
+        cx.subscribe_in(&rename_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.finish_rename(true, window, cx);
+            }
+        })
+        .detach();
+        window.focus(&canvas.read(cx).focus_handle(cx), cx);
 
         let quick_add_focus = cx.focus_handle();
+        let context_menu_focus = cx.focus_handle();
 
         Self {
             store,
@@ -208,6 +299,12 @@ impl ShaderGraphWorkspace {
             selected_node: Some(seed.color_ramp_node),
             quick_add: None,
             quick_add_focus,
+            context_menu: None,
+            context_menu_focus,
+            search: None,
+            search_input,
+            rename_input,
+            lineage_emphasis: false,
             status_banner: "Drag typed sockets to wire (incompatible ports dim live), double-click wires for Reroute knots, drop nodes onto wires to splice (1 Undo), or slice with Cut / Ctrl+RightDrag.".into(),
             initial_settle_pass: 0,
             demo_state,
@@ -234,6 +331,7 @@ impl ShaderGraphWorkspace {
             self.cached_wgsl = codegen.source;
             self.cached_has_cycle = codegen.has_cycle;
             self.cached_rev = rev;
+            self.refresh_search(cx);
         }
     }
 
@@ -259,7 +357,9 @@ impl ShaderGraphWorkspace {
         // Fit viewport cleanly with generous breathing room.
         self.canvas.update(cx, |c, cx| {
             c.fit_view(46.0, None, window, cx);
-            let _ = c.select_node(Some(self.color_ramp_node), cx);
+            if self.demo_state != ShaderDemoState::Default {
+                let _ = c.select_node(Some(self.color_ramp_node), cx);
+            }
         });
 
         match self.demo_state {
@@ -452,24 +552,41 @@ impl ShaderGraphWorkspace {
             }
             FlowCanvasEvent::GraphMutated | FlowCanvasEvent::ClipboardPasted { .. } => {
                 self.quick_add = None;
+                self.context_menu = None;
+                self.prune_inspector_node(cx);
                 self.refresh_shader_outputs(cx);
                 cx.notify();
             }
             FlowCanvasEvent::WireDropped(wire) => {
                 self.open_quick_add_for_wire(*wire, window, cx);
             }
+            FlowCanvasEvent::ContextMenu(request) => {
+                self.finish_rename(false, window, cx);
+                self.quick_add = None;
+                self.context_menu = Some(*request);
+                window.focus(&self.context_menu_focus, cx);
+                cx.notify();
+            }
             FlowCanvasEvent::Engine(ev) => match ev {
                 CanvasEvent::SelectionChanged { selection, .. } => {
                     self.quick_add = None;
+                    if self
+                        .canvas
+                        .read(cx)
+                        .editing_node()
+                        .is_some_and(|id| !selection.nodes.contains(&id))
+                    {
+                        self.finish_rename(false, window, cx);
+                    }
                     // Update inspector unconditionally so deselecting clears stale node state.
                     self.selected_node = selection.nodes.iter().copied().next();
                     cx.notify();
                 }
                 CanvasEvent::EdgeDoubleClicked { edge, view_pos } => {
-                    let viewport = self.canvas.read(cx).viewport();
-                    let canvas_pos = view_pos.to_canvas_point(viewport).unwrap_or_default();
-                    self.insert_reroute_on_edge(*edge, canvas_pos, cx);
+                    self.run_action(&StudioAction::InsertReroute(*edge, *view_pos), window, cx);
                 }
+                CanvasEvent::EditRequested(node) => self.begin_rename(*node, window, cx),
+                CanvasEvent::ViewportChanged { .. } => cx.notify(),
                 CanvasEvent::EdgesCut { edges } => {
                     self.status_banner = format!(
                         "Knife sliced {} wire(s) cleanly — press Ctrl+Z to restore atomically.",
@@ -505,6 +622,255 @@ impl ShaderGraphWorkspace {
             },
             _ => {}
         }
+    }
+
+    fn focus_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.canvas.read(cx).focus_handle(cx), cx);
+    }
+
+    fn prune_inspector_node(&mut self, cx: &Context<Self>) {
+        if self
+            .selected_node
+            .is_some_and(|id| !self.store.read(cx).graph().nodes.contains_key(&id))
+        {
+            self.selected_node = None;
+        }
+    }
+
+    fn handle_workspace_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = event.keystroke.modifiers;
+        match event.keystroke.key.as_str() {
+            "f" if (mods.platform || mods.control) && !mods.shift && !mods.alt => {
+                self.toggle_search(window, cx);
+            }
+            "escape" if self.context_menu.is_some() => {
+                self.context_menu = None;
+                self.focus_canvas(window, cx);
+                cx.notify();
+            }
+            "escape" if self.canvas.read(cx).editing_node().is_some() => {
+                self.finish_rename(false, window, cx);
+            }
+            "escape" if self.search.is_some() && self.quick_add.is_none() => {
+                self.toggle_search(window, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.quick_add = None;
+        self.finish_rename(false, window, cx);
+        if self.search.take().is_some() {
+            self.set_lineage_emphasis(cx);
+            self.focus_canvas(window, cx);
+        } else {
+            self.search = Some(NodeSearch::default());
+            self.search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+            self.refresh_search(cx);
+        }
+        cx.notify();
+    }
+
+    fn set_lineage_emphasis(&mut self, cx: &mut Context<Self>) {
+        let mode = if self.lineage_emphasis {
+            EmphasisMode::selection_lineage(true, true)
+        } else {
+            EmphasisMode::None
+        };
+        self.canvas
+            .update(cx, |canvas, cx| canvas.set_emphasis_mode(mode, cx));
+    }
+
+    fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let query = self.search_input.read(cx).value();
+        let hits = shader_search_hits(self.store.read(cx).graph(), query.as_ref());
+        if hits != search.hits {
+            search.hits = hits;
+            search.next = 0;
+        }
+        if query.trim().is_empty() {
+            self.set_lineage_emphasis(cx);
+        } else {
+            let mode = EmphasisMode::custom_nodes(search.hits.iter().copied());
+            self.canvas
+                .update(cx, |canvas, cx| canvas.set_emphasis_mode(mode, cx));
+        }
+    }
+
+    fn on_search_input(
+        &mut self,
+        _: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        match event {
+            InputEvent::Change => {
+                search.next = 0;
+                self.refresh_search(cx);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                if let Some(&node) = search.hits.get(search.next) {
+                    search.next = (search.next + 1) % search.hits.len();
+                    self.canvas.update(cx, |canvas, cx| {
+                        canvas.focus_node(node, true, Some(ViewportTransition::FAST), window, cx);
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn begin_rename(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self
+            .store
+            .read(cx)
+            .graph()
+            .nodes
+            .get(&node)
+            .map(|n| n.data.title.clone())
+        else {
+            return;
+        };
+        self.canvas.update(cx, |canvas, cx| {
+            if canvas.viewport().zoom < 0.50 {
+                canvas.focus_node(node, true, None, window, cx);
+            } else if !canvas.selection().nodes.contains(&node) {
+                let _ = canvas.select_node(Some(node), cx);
+            }
+            canvas.begin_edit(node, cx);
+        });
+        if self.canvas.read(cx).editing_node() == Some(node) {
+            self.rename_input.update(cx, |input, cx| {
+                input.set_value(title, window, cx);
+                input.select_all(window, cx);
+                input.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node) = self.canvas.read(cx).editing_node() else {
+            return;
+        };
+        if commit {
+            let value = self.rename_input.read(cx).value();
+            let updated = self.store.update(cx, |store, cx| {
+                let result = rename_shader_node(store, node, value.as_ref());
+                if matches!(result, Ok(true)) {
+                    cx.notify();
+                }
+                result
+            });
+            match updated {
+                Ok(true) => self.refresh_shader_outputs(cx),
+                Err(error) => self.status_banner = format!("Cannot rename node: {error}"),
+                Ok(false) => {}
+            }
+        }
+        self.canvas
+            .update(cx, |canvas, cx| canvas.end_edit(window, cx));
+        cx.notify();
+    }
+
+    fn run_action(&mut self, action: &StudioAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.focus_canvas(window, cx);
+        match action {
+            StudioAction::Rename(node) => self.begin_rename(*node, window, cx),
+            StudioAction::Mute(nodes, muted) => {
+                let result = self.store.update(cx, |store, cx| {
+                    let result = store.set_nodes_muted(nodes.iter().copied(), *muted);
+                    if matches!(result, Ok(true)) {
+                        cx.notify();
+                    }
+                    result
+                });
+                if let Err(error) = result {
+                    self.status_banner = format!("Cannot change bypass: {error}");
+                }
+            }
+            StudioAction::Lock(nodes, locked) => {
+                let result = self.store.update(cx, |store, cx| {
+                    let result = store.set_nodes_locked(nodes.iter().copied(), *locked);
+                    if matches!(result, Ok(true)) {
+                        cx.notify();
+                    }
+                    result
+                });
+                if let Err(error) = result {
+                    self.status_banner = format!("Cannot change lock: {error}");
+                }
+            }
+            StudioAction::Dissolve(nodes) => {
+                let result = self.store.update(cx, |store, cx| {
+                    let result = dissolve_shader_nodes(store, nodes);
+                    if result.is_ok() {
+                        cx.notify();
+                    }
+                    result
+                });
+                self.status_banner = match result {
+                    Ok(()) => format!(
+                        "Dissolved {} node(s). Undo restores the original wiring.",
+                        nodes.len()
+                    ),
+                    Err(error) => format!("Cannot dissolve node: {error}"),
+                };
+            }
+            StudioAction::DeleteNodes(nodes) => {
+                self.delete_graph_items(nodes.iter().copied(), [], cx)
+            }
+            StudioAction::DeleteWire(edge) => self.delete_graph_items([], [*edge], cx),
+            StudioAction::InsertReroute(edge, pos) => {
+                if let Some(pos) = pos.to_canvas_point(self.canvas.read(cx).viewport()) {
+                    self.insert_reroute_on_edge(*edge, pos, cx);
+                }
+            }
+            StudioAction::AddNode(template, pos) => self.spawn_node(*template, *pos, cx),
+            StudioAction::Align => self.run_alignment(NodeAlignment::Left, window, cx),
+            StudioAction::Group => self.wrap_selection_in_group(cx),
+            StudioAction::Layout => self.run_shoal_dag_layout(window, cx),
+            StudioAction::Fit => self.canvas.update(cx, |canvas, cx| {
+                canvas.fit_view(46.0, Some(ViewportTransition::FAST), window, cx);
+            }),
+        }
+        self.canvas.update(cx, |canvas, cx| canvas.sync_now(cx));
+        self.prune_inspector_node(cx);
+        self.refresh_shader_outputs(cx);
+        cx.notify();
+    }
+
+    fn delete_graph_items(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        edges: impl IntoIterator<Item = EdgeId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update(cx, |store, cx| {
+            if store.delete(nodes, edges).changed {
+                cx.notify();
+            }
+        });
     }
 
     fn insert_reroute_on_edge(
@@ -577,6 +943,7 @@ impl ShaderGraphWorkspace {
         let Some((origin_dir, origin_ty)) = origin_info else {
             return;
         };
+        self.context_menu = None;
         let mut templates: Vec<NodeTemplate> = NodeTemplate::ALL
             .iter()
             .copied()
@@ -733,6 +1100,10 @@ impl ShaderGraphWorkspace {
         self.spawn_counter += 1;
         let offset = (self.spawn_counter % 6) as f32 * 28.0;
         let pos = CanvasPoint::new(620.0 + offset, 430.0 + offset * 0.6);
+        self.spawn_node(template, pos, cx);
+    }
+
+    fn spawn_node(&mut self, template: NodeTemplate, pos: CanvasPoint, cx: &mut Context<Self>) {
         let (node, ports) = template.build_node_and_ports(pos);
         let new_nid = node.id;
         let res = self.store.update(cx, |s, src_cx| {
@@ -928,7 +1299,7 @@ impl ShaderGraphWorkspace {
             .nodes
             .iter()
             .copied()
-            .filter(|id| g.nodes.get(id).is_some_and(|n| !n.data.is_comment_group()))
+            .filter(|id| is_shader_node(g, id))
             .collect()
     }
 
@@ -963,9 +1334,12 @@ impl ShaderGraphWorkspace {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_tool = self.canvas.read(cx).tool_mode();
+        let canvas = self.canvas.read(cx);
+        let active_tool = canvas.tool_mode();
         let flow_on = self.animate_flow.get();
-        let zoom_pct = (self.canvas.read(cx).viewport().zoom * 100.0).round() as i32;
+        let zoom_pct = (canvas.viewport().zoom * 100.0).round() as i32;
+        let can_back = canvas.can_navigate_back();
+        let can_forward = canvas.can_navigate_forward();
         let can_undo = self.store.read(cx).can_undo();
         let can_redo = self.store.read(cx).can_redo();
 
@@ -1014,8 +1388,9 @@ impl ShaderGraphWorkspace {
 
         div()
             .w_full()
-            .h(px(46.0))
+            .min_h(px(46.0))
             .px(px(12.0))
+            .py(px(6.0))
             .bg(hsla(0.62, 0.24, 0.105, 1.0))
             .border_b_1()
             .border_color(hsla(0.62, 0.18, 0.22, 0.95))
@@ -1025,7 +1400,10 @@ impl ShaderGraphWorkspace {
             .gap(px(6.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(5.0))
                     // Studio title
@@ -1137,68 +1515,38 @@ impl ShaderGraphWorkspace {
                         },
                     )))
                     .child(
-                        btn(
-                            "toggle-lineage",
-                            "Lineage",
-                            !matches!(self.canvas.read(cx).emphasis_mode(), EmphasisMode::None),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let active = !matches!(
-                                this.canvas.read(cx).emphasis_mode(),
-                                EmphasisMode::None
-                            );
-                            let next = if active {
-                                EmphasisMode::None
-                            } else {
-                                EmphasisMode::selection_lineage(true, true)
-                            };
-                            this.canvas.update(cx, |c, cx| c.set_emphasis_mode(next, cx));
-                            this.status_banner = if active {
-                                "Lineage Emphasis OFF — full shader graph illuminated.".into()
-                            } else {
-                                "Lineage Emphasis ON — upstream & downstream signal chain highlighted for the selected node.".into()
-                            };
-                            cx.notify();
-                        })),
+                        btn("toggle-lineage", "Lineage", self.lineage_emphasis)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lineage_emphasis = !this.lineage_emphasis;
+                                if this.search.is_some() {
+                                    this.refresh_search(cx);
+                                } else {
+                                    this.set_lineage_emphasis(cx);
+                                }
+                                cx.notify();
+                            })),
                     )
                     .child(btn("btn-dissolve", "Dissolve", false).on_click(cx.listener(
-                        |this, _, _, cx| {
+                        |this, _, window, cx| {
                             let Some(nid) = this.selected_node else {
                                 this.status_banner =
                                     "Select a shader node or Reroute knot to dissolve without breaking wires.".into();
                                 cx.notify();
                                 return;
                             };
-                            let res = this.store.update(cx, |s, src_cx| {
-                                let r = s.dissolve_node(nid);
-                                if r.is_ok() {
-                                    src_cx.notify();
-                                }
-                                r
-                            });
-                            match res {
-                                Ok(bridged) => {
-                                    this.selected_node = None;
-                                    this.canvas.update(cx, |c, cx| c.sync_now(cx));
-                                    this.status_banner = format!(
-                                        "Dissolved node cleanly & bridged {} wire(s) in 1 atomic Undo.",
-                                        bridged.len()
-                                    );
-                                    this.refresh_shader_outputs(cx);
-                                }
-                                Err(err) => {
-                                    this.status_banner = format!("Cannot dissolve node: {err}");
-                                }
-                            }
-                            cx.notify();
+                            this.run_action(&StudioAction::Dissolve(vec![nid]), window, cx);
                         },
                     ))),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
+                    .child(btn("btn-find", "Find", self.search.is_some()).on_click(cx.listener(
+                        |this, _, window, cx| this.toggle_search(window, cx),
+                    )))
                     .child(
                         btn("btn-undo", "Undo", false)
                             .opacity(if can_undo { 1.0 } else { 0.42 })
@@ -1220,12 +1568,26 @@ impl ShaderGraphWorkspace {
                             })),
                     )
                     .child(btn("btn-fit", "Fit", false).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.canvas.update(cx, |c, cx| {
-                                c.fit_view(46.0, Some(ViewportTransition::FAST), window, cx);
-                            });
-                        },
+                        |this, _, window, cx| this.run_action(&StudioAction::Fit, window, cx),
                     )))
+                    .child(
+                        btn("camera-back", "←", false)
+                            .aria_label("Previous camera view")
+                            .opacity(if can_back { 1.0 } else { 0.42 })
+                            .when(can_back, |button| button.on_click(cx.listener(|this, _, window, cx| {
+                                this.canvas.update(cx, |canvas, cx| canvas.navigate_back(Some(ViewportTransition::FAST), window, cx));
+                                cx.notify();
+                            }))),
+                    )
+                    .child(
+                        btn("camera-forward", "→", false)
+                            .aria_label("Next camera view")
+                            .opacity(if can_forward { 1.0 } else { 0.42 })
+                            .when(can_forward, |button| button.on_click(cx.listener(|this, _, window, cx| {
+                                this.canvas.update(cx, |canvas, cx| canvas.navigate_forward(Some(ViewportTransition::FAST), window, cx));
+                                cx.notify();
+                            }))),
+                    )
                     .child(
                         div()
                             .px(px(7.0))
@@ -1764,6 +2126,151 @@ impl ShaderGraphWorkspace {
                     )
             }))
     }
+
+    fn render_search(&self, search: &NodeSearch, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = search.hits.len();
+        studio_panel()
+            .occlude()
+            .absolute()
+            .right(px(12.0))
+            .top(px(12.0))
+            .w(px(316.0))
+            .p(px(5.0))
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(25.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .bg(hsla(0.62, 0.26, 0.08, 1.0))
+                    .border_1()
+                    .border_color(hsla(0.54, 0.36, 0.36, 0.95))
+                    .text_size(px(11.0))
+                    .child(Input::new(&self.search_input)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(10.0))
+                    .text_color(hsla(0.60, 0.16, 0.76, 1.0))
+                    .child(if count == 1 {
+                        "1 match".into()
+                    } else {
+                        format!("{count} matches")
+                    }),
+            )
+            .child(
+                chrome_button("close-find", "×")
+                    .text_size(px(14.0))
+                    .aria_label("Close search")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_search(window, cx))),
+            )
+    }
+
+    fn render_context_menu(
+        &self,
+        request: ContextMenuRequest,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let graph = self.store.read(cx).graph();
+        let node = match request.target {
+            CanvasHitTarget::ForegroundNode(node) | CanvasHitTarget::BackdropNode(node) => {
+                Some(node)
+            }
+            CanvasHitTarget::Port(port) => graph.ports.get(&port).map(|port| port.node),
+            _ => None,
+        };
+        let (heading, rows): (&str, Vec<(&str, Option<StudioAction>)>) = if let Some(node) = node {
+            let mut rows: Vec<_> = [("Rename  F2", Some(StudioAction::Rename(node)))]
+                .into_iter()
+                .chain(
+                    node_state_actions(graph, &[node])
+                        .into_iter()
+                        .map(|(label, action)| (label, Some(action))),
+                )
+                .collect();
+            let group = (!self.alignment_targets(cx).is_empty()).then_some(StudioAction::Group);
+            rows.insert(rows.len() - 1, ("Group Selected", group));
+            ("Node", rows)
+        } else if let CanvasHitTarget::Edge(edge) = request.target {
+            (
+                "Wire",
+                vec![
+                    (
+                        "Insert Reroute Knot",
+                        Some(StudioAction::InsertReroute(edge, request.view_pos)),
+                    ),
+                    ("Delete Wire", Some(StudioAction::DeleteWire(edge))),
+                ],
+            )
+        } else {
+            (
+                "Quick Add Node",
+                NodeTemplate::ALL
+                    .iter()
+                    .map(|&template| {
+                        (
+                            template.label(),
+                            Some(StudioAction::AddNode(template, request.canvas_pos)),
+                        )
+                    })
+                    .chain([
+                        ("Shoal DAG Layout", Some(StudioAction::Layout)),
+                        ("Fit View", Some(StudioAction::Fit)),
+                    ])
+                    .collect(),
+            )
+        };
+        let pos = self.canvas.read(cx).clamp_overlay_pos(
+            request.view_pos,
+            ViewSize::new(204.0, 36.0 + rows.len() as f32 * 26.0),
+            8.0,
+        );
+        studio_panel()
+            .id("shader-context-menu")
+            .occlude()
+            .track_focus(&self.context_menu_focus)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }))
+            .absolute()
+            .left(px(pos.x))
+            .top(px(pos.y))
+            .w(px(204.0))
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(hsla(0.62, 0.18, 0.28, 1.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(0.60, 0.16, 0.68, 1.0))
+                    .child(heading.to_owned()),
+            )
+            .children(rows.into_iter().map(|(label, action)| {
+                chrome_button(label.to_owned(), label.to_owned())
+                    .h(px(26.0))
+                    .justify_start()
+                    .when(action.is_none(), |row| row.opacity(0.40))
+                    .when_some(action, |row, action| {
+                        row.on_click(cx.listener(move |this, _, window, cx| {
+                            this.run_action(&action, window, cx)
+                        }))
+                    })
+            }))
+    }
 }
 
 impl Render for ShaderGraphWorkspace {
@@ -1772,6 +2279,7 @@ impl Render for ShaderGraphWorkspace {
 
         div()
             .size_full()
+            .capture_key_down(cx.listener(Self::handle_workspace_key))
             .bg(hsla(0.62, 0.24, 0.085, 1.0))
             .flex()
             .flex_col()
@@ -1791,6 +2299,12 @@ impl Render for ShaderGraphWorkspace {
                             .child(self.canvas.clone())
                             .when_some(self.quick_add.as_ref(), |pane, menu| {
                                 pane.child(self.render_quick_add_popup(menu, cx))
+                            })
+                            .when_some(self.search.as_ref(), |pane, search| {
+                                pane.child(self.render_search(search, cx))
+                            })
+                            .when_some(self.context_menu, |pane, request| {
+                                pane.child(self.render_context_menu(request, cx))
                             }),
                     )
                     .child(self.render_inspector(cx)),
@@ -1820,6 +2334,143 @@ impl Render for ShaderGraphWorkspace {
                     ),
             )
     }
+}
+
+fn studio_input(
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+) -> InputState {
+    let mut input = InputState::new(window, cx).placeholder(placeholder);
+    input.set_editor_style(InputEditorStyle {
+        foreground: hsla(0.60, 0.14, 0.95, 1.0),
+        muted_foreground: hsla(0.60, 0.16, 0.67, 1.0),
+        selection: hsla(0.53, 0.61, 0.47, 0.45),
+        caret: hsla(0.53, 0.80, 0.74, 1.0),
+        ..Default::default()
+    });
+    input
+}
+
+fn studio_panel() -> Div {
+    div()
+        .rounded(px(8.0))
+        .bg(hsla(0.62, 0.23, 0.135, 0.99))
+        .border_1()
+        .border_color(hsla(0.62, 0.19, 0.35, 0.95))
+        .shadow_md()
+}
+
+fn chrome_button(
+    id: impl Into<gpui_kit::ElementId>,
+    label: impl Into<gpui_kit::SharedString>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .justify_center()
+        .items_center()
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .text_size(px(11.0))
+        .text_color(hsla(0.60, 0.14, 0.90, 1.0))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|style| style.bg(hsla(0.54, 0.37, 0.24, 1.0)))
+        .child(label.into())
+}
+
+fn is_shader_node(graph: &ShaderGraph, id: &NodeId) -> bool {
+    graph
+        .nodes
+        .get(id)
+        .is_some_and(|node| !node.data.is_comment_group())
+}
+
+fn node_state_actions(graph: &ShaderGraph, nodes: &[NodeId]) -> [(&'static str, StudioAction); 4] {
+    let all_muted = nodes
+        .iter()
+        .all(|id| graph.nodes.get(id).is_some_and(|node| node.muted));
+    let all_locked = nodes.iter().all(|id| {
+        graph
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.draggable == Some(false))
+    });
+    [
+        (
+            if all_muted { "Unmute" } else { "Mute" },
+            StudioAction::Mute(nodes.to_vec(), !all_muted),
+        ),
+        (
+            if all_locked { "Unlock" } else { "Lock" },
+            StudioAction::Lock(nodes.to_vec(), !all_locked),
+        ),
+        ("Dissolve", StudioAction::Dissolve(nodes.to_vec())),
+        ("Delete", StudioAction::DeleteNodes(nodes.to_vec())),
+    ]
+}
+
+fn shader_search_hits(graph: &ShaderGraph, query: &str) -> Vec<NodeId> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let matches = |text: &str| text.to_lowercase().contains(&query);
+    let mut hits: Vec<_> = graph
+        .nodes
+        .values()
+        .filter(|node| matches(&node.data.title) || matches(&node.data.subtitle))
+        .map(|node| node.id)
+        .chain(
+            graph
+                .ports
+                .values()
+                .filter(|port| matches(&port.data.label))
+                .map(|port| port.node),
+        )
+        .collect();
+    hits.sort_unstable();
+    hits.dedup();
+    hits.sort_by_cached_key(|id| graph.nodes[id].data.title.to_lowercase());
+    hits
+}
+
+fn rename_shader_node(
+    store: &mut ShaderStore,
+    node: NodeId,
+    draft: &str,
+) -> Result<bool, jellyflow::StoreError> {
+    let title = draft.trim();
+    if title.is_empty()
+        || store
+            .graph()
+            .nodes
+            .get(&node)
+            .is_some_and(|node| node.data.title == title)
+    {
+        return Ok(false);
+    }
+    store.update_node_data(node, |data| title.clone_into(&mut data.title))?;
+    Ok(true)
+}
+
+fn dissolve_shader_nodes(
+    store: &mut ShaderStore,
+    nodes: &[NodeId],
+) -> Result<(), jellyflow::StoreError> {
+    if let [node] = nodes {
+        store.dissolve_node(*node)?;
+        return Ok(());
+    }
+    store.transaction(|tx| {
+        for &node in nodes {
+            tx.dissolve_node(node)?;
+        }
+        Ok(())
+    })
 }
 
 /// Finds a non-destructive, slot-ordered compatible `(in_port, out_port)` pair on `node_id` for
@@ -2016,6 +2667,112 @@ mod tests {
             wgsl.contains(".rgb"),
             "WGSL must emit Vec4->Vec3 implicit cast"
         );
+    }
+
+    #[test]
+    fn search_matches_titles_subtitles_and_socket_labels() {
+        let seed = build_initial_shader_graph();
+        let graph = seed.store.graph();
+        let master = graph
+            .nodes
+            .values()
+            .find(|node| node.data.kind == ShaderNodeKind::PbrMaster)
+            .unwrap();
+        assert_eq!(
+            shader_search_hits(graph, "  cOLOr rAMp  "),
+            vec![seed.color_ramp_node]
+        );
+        assert_eq!(
+            shader_search_hits(graph, "fragment output"),
+            vec![master.id]
+        );
+        assert_eq!(shader_search_hits(graph, "BASE COLOR"), vec![master.id]);
+        assert!(shader_search_hits(graph, " ").is_empty());
+        assert!(shader_search_hits(graph, "not present").is_empty());
+    }
+
+    #[test]
+    fn rename_commit_trims_draft_and_records_only_actual_changes() {
+        let mut seed = build_initial_shader_graph();
+        let node = seed.color_ramp_node;
+        let original = seed.store.graph().nodes[&node].data.title.clone();
+        assert!(!rename_shader_node(&mut seed.store, node, "   ").unwrap());
+        assert!(!rename_shader_node(&mut seed.store, node, &original).unwrap());
+        assert!(!seed.store.can_undo());
+
+        assert!(rename_shader_node(&mut seed.store, node, "  New Ramp  ").unwrap());
+        assert_eq!(seed.store.graph().nodes[&node].data.title, "New Ramp");
+        assert!(seed.store.undo());
+        assert_eq!(seed.store.graph().nodes[&node].data.title, original);
+        assert!(!seed.store.can_undo());
+    }
+
+    #[test]
+    fn multi_node_mute_lock_and_dissolve_each_use_one_undo_step() {
+        let mut seed = build_initial_shader_graph();
+        let edge = seed.cut_target_edges[0];
+        let (node, ports) = NodeTemplate::Reroute(PortType::Float)
+            .build_node_and_ports(CanvasPoint::new(760.0, 120.0));
+        let in_anchor = EdgeAnchor::Port(
+            ports
+                .iter()
+                .find(|p| p.direction == PortDirection::In)
+                .unwrap()
+                .id,
+        );
+        let out_anchor = EdgeAnchor::Port(
+            ports
+                .iter()
+                .find(|p| p.direction == PortDirection::Out)
+                .unwrap()
+                .id,
+        );
+        let (knot, upstream, downstream) = seed
+            .store
+            .insert_node_onto_edge(edge, node, ports, in_anchor, out_anchor)
+            .unwrap();
+        let nodes = [seed.color_ramp_node, knot];
+        seed.store.set_nodes_muted([knot], true).unwrap();
+        seed.store
+            .set_nodes_locked([seed.color_ramp_node], true)
+            .unwrap();
+        seed.store.clear_history();
+        let wired = seed.store.graph().edges.clone();
+        let ports = seed.store.graph().ports.clone();
+
+        assert!(seed.store.set_nodes_muted(nodes, true).unwrap());
+        assert!(seed.store.set_nodes_locked(nodes, true).unwrap());
+        assert!(nodes.iter().all(|id| {
+            let n = &seed.store.graph().nodes[id];
+            n.muted && n.draggable == Some(false) && n.resizable == Some(false)
+        }));
+        assert!(seed.store.undo());
+        assert_eq!(
+            seed.store.graph().nodes[&seed.color_ramp_node].draggable,
+            Some(false)
+        );
+        assert_ne!(seed.store.graph().nodes[&knot].draggable, Some(false));
+        assert!(nodes.iter().all(|id| seed.store.graph().nodes[id].muted));
+        assert!(seed.store.undo());
+        assert!(!seed.store.graph().nodes[&seed.color_ramp_node].muted);
+        assert!(seed.store.graph().nodes[&knot].muted);
+        assert!(!seed.store.can_undo());
+
+        dissolve_shader_nodes(&mut seed.store, &[knot]).unwrap();
+        assert!(!seed.store.graph().nodes.contains_key(&knot));
+        assert!(!seed.store.graph().edges.contains_key(&upstream));
+        assert!(!seed.store.graph().edges.contains_key(&downstream));
+        assert!(seed.store.graph().edges.values().any(|edge| {
+            edge.source_anchor == wired[&upstream].source_anchor
+                && edge.target_anchor == wired[&downstream].target_anchor
+        }));
+        assert!(seed.store.undo());
+        assert_eq!(seed.store.graph().edges, wired);
+        assert_eq!(seed.store.graph().ports, ports);
+        assert!(seed.store.graph().nodes[&knot].muted);
+        assert!(!seed.store.can_undo());
+        assert!(seed.store.redo());
+        assert!(!seed.store.graph().nodes.contains_key(&knot));
     }
 
     #[test]

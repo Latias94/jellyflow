@@ -6,9 +6,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui_kit::base::input::{Input, InputState};
 use gpui_kit::{
-    Entity, FontWeight, Hsla, IntoElement, ParentElement as _, Styled as _, div, hsla,
-    prelude::FluentBuilder as _, px,
+    Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Styled as _, div, hsla, prelude::FluentBuilder as _, px,
 };
 use jellyflow::{EdgeAnchor, HandlePosition, NodeLod, PortDirection, PortId};
 use jellyflow_gpui::{
@@ -93,15 +94,16 @@ pub fn build_shader_edge_style_resolver(
 
 /// Builds the custom GPUI node renderer for Shader Graph cards, Reroute knots, and Comment Groups.
 #[must_use]
-pub fn build_shader_node_renderer() -> NodeRenderer<ShaderStore> {
+pub fn build_shader_node_renderer(rename_input: Entity<InputState>) -> NodeRenderer<ShaderStore> {
     node_renderer(move |store: &Entity<ShaderStore>, ctx, _window, cx| {
         let graph = store.read(cx).graph();
         let Some(node) = graph.nodes.get(&ctx.id()) else {
             return div().into_any_element();
         };
 
+        let editor = ctx.is_editing().then_some(&rename_input);
         if node.data.is_comment_group() {
-            return render_comment_group(&node.data, ctx);
+            return render_comment_group(&node.data, ctx, editor);
         }
         if let ShaderNodeKind::Reroute(ty) = node.data.kind {
             let ports: Vec<(PortId, PortDirection)> = graph
@@ -110,12 +112,12 @@ pub fn build_shader_node_renderer() -> NodeRenderer<ShaderStore> {
                 .filter(|p| p.node == ctx.id())
                 .map(|p| (p.id, p.direction))
                 .collect();
-            return render_reroute_knot(ty, &ports, ctx);
+            return render_reroute_knot(&node.data, ty, &ports, ctx, editor);
         }
 
         match ctx.item.lod {
             NodeLod::Overview => render_overview_node(&node.data, ctx),
-            NodeLod::Compact => render_compact_node(&node.data, ctx),
+            NodeLod::Compact => render_compact_node(&node.data, ctx, editor),
             NodeLod::Full => {
                 let mut inputs: Vec<(u16, PortId, String, PortType)> = Vec::new();
                 let mut outputs: Vec<(u16, PortId, String, PortType)> = Vec::new();
@@ -132,13 +134,75 @@ pub fn build_shader_node_renderer() -> NodeRenderer<ShaderStore> {
                 // Deterministic slot-based ordering matching vertical lane layout.
                 inputs.sort_by_key(|&(slot, pid, _, _)| (slot, pid));
                 outputs.sort_by_key(|&(slot, pid, _, _)| (slot, pid));
-                render_full_shader_node(&node.data, &inputs, &outputs, ctx)
+                render_full_shader_node(&node.data, &inputs, &outputs, ctx, editor)
             }
         }
     })
 }
 
-fn render_comment_group(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit::AnyElement {
+fn node_opacity(ctx: &NodeRenderContext) -> f32 {
+    if ctx.is_editing() {
+        1.0
+    } else if ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed {
+        if ctx.is_muted() { 0.22 } else { 0.32 }
+    } else if ctx.is_muted() {
+        0.45
+    } else {
+        1.0
+    }
+}
+
+fn title_field(data: &ShaderNode, editor: Option<&Entity<InputState>>, font_size: f32) -> Div {
+    let field = div()
+        .flex_1()
+        .min_w_0()
+        .text_size(px(font_size))
+        .text_color(hsla(0.60, 0.12, 0.94, 1.0));
+    if let Some(editor) = editor {
+        field
+            .h(px((font_size + 5.0).max(17.0)))
+            .px(px(4.0))
+            .rounded(px(3.0))
+            .bg(hsla(0.62, 0.23, 0.09, 1.0))
+            .border_1()
+            .border_color(hsla(0.54, 0.64, 0.53, 0.95))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(Input::new(editor))
+    } else {
+        field
+            .font_weight(FontWeight::SEMIBOLD)
+            .truncate()
+            .child(data.title.clone())
+    }
+}
+
+fn state_badge(label: &'static str, accent: Hsla, z: f32) -> Div {
+    div()
+        .flex_none()
+        .px(px(4.0 * z))
+        .py(px(z))
+        .rounded_full()
+        .bg(hsla(accent.h, 0.42, 0.16, 1.0))
+        .text_size(px((8.0 * z).max(7.0)))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(accent)
+        .whitespace_nowrap()
+        .child(label)
+}
+
+fn bypass_badge(z: f32) -> Div {
+    state_badge("BYPASS", hsla(0.11, 0.93, 0.72, 1.0), z)
+}
+
+fn lock_badge(z: f32) -> Div {
+    state_badge("LOCK", hsla(0.60, 0.27, 0.79, 1.0), z)
+}
+
+fn render_comment_group(
+    data: &ShaderNode,
+    ctx: &NodeRenderContext,
+    editor: Option<&Entity<InputState>>,
+) -> gpui_kit::AnyElement {
     let w = ctx.item.screen_size.width.max(40.0);
     let h = ctx.item.screen_size.height.max(40.0);
     let z = ctx.zoom.clamp(0.42, 1.45);
@@ -174,6 +238,7 @@ fn render_comment_group(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit:
         .bg(bg)
         .border_1()
         .border_color(border)
+        .opacity(node_opacity(ctx))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -191,31 +256,31 @@ fn render_comment_group(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit:
                 .justify_between()
                 .gap(px(8.0 * z))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px((11.5 * z).max(8.0)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla(0.60, 0.16, 0.90, 0.95))
-                        .whitespace_nowrap()
-                        .child(data.title.clone()),
-                )
-                .when(ctx.zoom >= 0.55 && !data.subtitle.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .text_size(px((9.5 * z).max(7.5)))
-                            .text_color(hsla(0.60, 0.14, 0.70, 0.82))
-                            .whitespace_nowrap()
-                            .child(data.subtitle.clone()),
-                    )
-                }),
+                .child(title_field(data, editor, (11.5 * z).max(8.0)))
+                .when(ctx.is_muted(), |row| row.child(bypass_badge(z)))
+                .when(ctx.is_locked(), |row| row.child(lock_badge(z)))
+                .when(
+                    editor.is_none() && ctx.zoom >= 0.55 && !data.subtitle.is_empty(),
+                    |row| {
+                        row.child(
+                            div()
+                                .text_size(px((9.5 * z).max(7.5)))
+                                .text_color(hsla(0.60, 0.14, 0.70, 0.82))
+                                .whitespace_nowrap()
+                                .child(data.subtitle.clone()),
+                        )
+                    },
+                ),
         )
         .into_any_element()
 }
 
 fn render_reroute_knot(
+    data: &ShaderNode,
     ty: PortType,
     ports: &[(PortId, PortDirection)],
     ctx: &NodeRenderContext,
+    editor: Option<&Entity<InputState>>,
 ) -> gpui_kit::AnyElement {
     let diameter = ctx.item.screen_size.width.max(12.0);
     let col = ty.color();
@@ -245,6 +310,7 @@ fn render_reroute_knot(
     let dot_size = (diameter * 0.45).max(4.0);
 
     let mut root = div()
+        .relative()
         .w(px(diameter))
         .h(px(diameter))
         .rounded_full()
@@ -254,7 +320,25 @@ fn render_reroute_knot(
         .flex()
         .items_center()
         .justify_between()
-        .opacity(if dimmed { 0.26 } else { 1.0 });
+        .opacity(if dimmed { 0.26 } else { node_opacity(ctx) })
+        .when(ctx.is_muted() && editor.is_none(), |knot| {
+            knot.child(
+                div()
+                    .absolute()
+                    .bottom(px(diameter + 1.0))
+                    .child(bypass_badge(0.9)),
+            )
+        })
+        .when_some(editor, |knot, editor| {
+            knot.child(
+                div()
+                    .absolute()
+                    .left(px(diameter + 6.0))
+                    .w(px(148.0))
+                    .flex()
+                    .child(title_field(data, Some(editor), 11.0)),
+            )
+        });
 
     if let Some(pid) = in_port {
         root = root.child(ctx.track_port(
@@ -289,10 +373,15 @@ fn render_overview_node(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit:
         .bg(data.category().header_tint())
         .border_1()
         .border_color(border)
+        .opacity(node_opacity(ctx))
         .into_any_element()
 }
 
-fn render_compact_node(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit::AnyElement {
+fn render_compact_node(
+    data: &ShaderNode,
+    ctx: &NodeRenderContext,
+    editor: Option<&Entity<InputState>>,
+) -> gpui_kit::AnyElement {
     let w = ctx.item.screen_size.width.max(36.0);
     let h = ctx.item.screen_size.height.max(18.0);
     let cat = data.category();
@@ -304,7 +393,6 @@ fn render_compact_node(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit::
         hsla(0.62, 0.18, 0.28, 0.88)
     };
 
-    let dimmed = ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed && !ctx.item.selected;
     div()
         .w(px(w))
         .h(px(h))
@@ -313,7 +401,7 @@ fn render_compact_node(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit::
         .border_1()
         .border_color(border)
         .overflow_hidden()
-        .when(dimmed, |d| d.opacity(0.32))
+        .opacity(node_opacity(ctx))
         .flex()
         .items_center()
         // Inset vertical accent pill stays cleanly inside compact card rounded corners.
@@ -326,19 +414,13 @@ fn render_compact_node(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit::
                 .flex_none()
                 .bg(cat.badge_color()),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .px(px(5.0))
-                .py(px(2.0))
-                .overflow_hidden()
-                .text_size(px(8.6))
-                .line_height(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(hsla(0.0, 0.0, 0.94, 0.96))
-                .child(data.title.clone()),
-        )
+        .child(title_field(data, editor, 8.6).mx(px(5.0)))
+        .when(ctx.is_muted() && w >= 62.0, |row| {
+            row.child(bypass_badge(0.8).mr(px(3.0)))
+        })
+        .when(ctx.is_locked() && w >= 92.0, |row| {
+            row.child(lock_badge(0.8).mr(px(3.0)))
+        })
         .into_any_element()
 }
 
@@ -347,6 +429,7 @@ fn render_full_shader_node(
     inputs: &[(u16, PortId, String, PortType)],
     outputs: &[(u16, PortId, String, PortType)],
     ctx: &NodeRenderContext,
+    editor: Option<&Entity<InputState>>,
 ) -> gpui_kit::AnyElement {
     let z = ctx.zoom.max(0.05);
     let radius = 9.0 * z;
@@ -360,10 +443,8 @@ fn render_full_shader_node(
         hsla(0.62, 0.20, 0.27, 0.92)
     };
     let card_bg = hsla(0.62, 0.22, 0.125, 0.97);
-    let text_primary = hsla(0.60, 0.12, 0.94, 1.0);
     let text_muted = hsla(0.60, 0.12, 0.66, 0.92);
 
-    let dimmed = ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed && !ctx.item.selected;
     let mut card = div()
         .w_full()
         .rounded(px(radius))
@@ -371,7 +452,7 @@ fn render_full_shader_node(
         .border_1()
         .border_color(border_col)
         .overflow_hidden()
-        .when(dimmed, |d| d.opacity(0.30))
+        .opacity(node_opacity(ctx))
         .flex()
         .flex_col()
         // Header bar matched strictly to the card's inner top corner radius (zero corner bleed).
@@ -386,36 +467,30 @@ fn render_full_shader_node(
                 .border_color(hsla(0.62, 0.20, 0.26, 0.75))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(6.0 * z))
+                .gap(px(5.0 * z))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0 * z))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(6.0 * z))
-                                .h(px(6.0 * z))
-                                .rounded_full()
-                                .bg(cat.badge_color()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0 * z))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(text_primary)
-                                .whitespace_nowrap()
-                                .child(data.title.clone()),
-                        ),
+                        .flex_none()
+                        .w(px(6.0 * z))
+                        .h(px(6.0 * z))
+                        .rounded_full()
+                        .bg(cat.badge_color()),
                 )
-                .child(
-                    div()
-                        .text_size(px(8.5 * z))
-                        .text_color(hsla(0.60, 0.18, 0.76, 0.85))
-                        .whitespace_nowrap()
-                        .child(data.subtitle.clone()),
+                .child(title_field(data, editor, (11.0 * z).max(8.0)))
+                .when(ctx.is_muted(), |row| row.child(bypass_badge(z)))
+                .when(ctx.is_locked(), |row| row.child(lock_badge(z)))
+                .when(
+                    editor.is_none() && !ctx.is_muted() && !ctx.is_locked(),
+                    |row| {
+                        row.child(
+                            div()
+                                .max_w(px(87.0 * z))
+                                .text_size(px(8.5 * z))
+                                .text_color(hsla(0.60, 0.18, 0.76, 0.85))
+                                .truncate()
+                                .child(data.subtitle.clone()),
+                        )
+                    },
                 ),
         );
 

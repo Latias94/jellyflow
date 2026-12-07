@@ -2,7 +2,8 @@
 //! non-crossing procedural PBR graph, real-time CPU material sphere evaluator,
 //! and topological WGSL fragment shader generator with cycle diagnostics.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
+use std::fmt::Write as _;
 
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
@@ -1022,12 +1023,34 @@ enum EvalVal {
     Vec2([f32; 2]),
     Vec3([f32; 3]),
     Vec4([f32; 4]),
+    Texture2D(f32),
 }
 
 impl EvalVal {
+    fn zero(ty: PortType) -> Self {
+        match ty {
+            PortType::Float => Self::Float(0.0),
+            PortType::Vec2 => Self::Vec2([0.0; 2]),
+            PortType::Vec3 => Self::Vec3([0.0; 3]),
+            PortType::Vec4 => Self::Vec4([0.0; 4]),
+            PortType::Texture2D => Self::Texture2D(1.0),
+        }
+    }
+
+    fn cast(self, target: PortType) -> Self {
+        match (self, target) {
+            (Self::Float(value), PortType::Vec2) => Self::Vec2([value; 2]),
+            (Self::Float(value), PortType::Vec3) => Self::Vec3([value; 3]),
+            (Self::Float(value), PortType::Vec4) => Self::Vec4([value; 4]),
+            (Self::Vec4([red, green, blue, _]), PortType::Vec3) => Self::Vec3([red, green, blue]),
+            (Self::Vec3([red, green, blue]), PortType::Vec4) => Self::Vec4([red, green, blue, 1.0]),
+            _ => self,
+        }
+    }
+
     fn as_f32(self) -> f32 {
         match self {
-            Self::Float(v) => v,
+            Self::Float(v) | Self::Texture2D(v) => v,
             Self::Vec2(v) => v[0],
             Self::Vec3(v) => 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2],
             Self::Vec4(v) => 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2],
@@ -1036,7 +1059,7 @@ impl EvalVal {
 
     fn as_vec2(self) -> [f32; 2] {
         match self {
-            Self::Float(v) => [v, v],
+            Self::Float(v) | Self::Texture2D(v) => [v, v],
             Self::Vec2(v) => v,
             Self::Vec3(v) => [v[0], v[1]],
             Self::Vec4(v) => [v[0], v[1]],
@@ -1045,11 +1068,100 @@ impl EvalVal {
 
     fn as_vec3(self) -> [f32; 3] {
         match self {
-            Self::Float(v) => [v, v, v],
+            Self::Float(v) | Self::Texture2D(v) => [v, v, v],
             Self::Vec2(v) => [v[0], v[1], 0.0],
             Self::Vec3(v) => v,
             Self::Vec4(v) => [v[0], v[1], v[2]],
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ShaderInput<'graph> {
+    source: &'graph Port<ShaderPort>,
+    target: &'graph Port<ShaderPort>,
+}
+
+impl ShaderInput<'_> {
+    fn evaluate(self, values: &FxHashMap<PortId, EvalVal>) -> Option<EvalVal> {
+        Some(values.get(&self.source.id)?.cast(self.target.data.ty))
+    }
+
+    fn wgsl(self, var_names: &FxHashMap<PortId, String>) -> Option<String> {
+        Some(cast_wgsl(
+            var_names.get(&self.source.id)?,
+            self.source.data.ty,
+            self.target.data.ty,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct ShaderWiring<'graph> {
+    inputs: FxHashMap<NodeId, FxHashMap<&'graph str, ShaderInput<'graph>>>,
+    outputs: FxHashMap<NodeId, Vec<&'graph Port<ShaderPort>>>,
+    bypass: FxHashMap<PortId, ShaderInput<'graph>>,
+}
+
+impl<'graph> ShaderWiring<'graph> {
+    fn new(graph: &'graph ShaderGraph) -> Self {
+        let mut wiring = Self::default();
+        for edge in graph
+            .edges
+            .values()
+            .filter(|edge| edge.kind == EdgeKind::Flow)
+        {
+            if let (EdgeAnchor::Port(source_id), EdgeAnchor::Port(target_id)) =
+                (edge.source_anchor, edge.target_anchor)
+                && let (Some(source), Some(target)) =
+                    (graph.ports.get(&source_id), graph.ports.get(&target_id))
+                && source.node == edge.source
+                && target.node == edge.target
+                && source.direction == PortDirection::Out
+                && target.direction == PortDirection::In
+                && source.data.ty.can_connect_to(target.data.ty)
+            {
+                wiring
+                    .inputs
+                    .entry(target.node)
+                    .or_default()
+                    .entry(target.key.as_str())
+                    .or_insert(ShaderInput { source, target });
+            }
+        }
+        for port in graph
+            .ports
+            .values()
+            .filter(|port| port.direction == PortDirection::Out)
+        {
+            wiring.outputs.entry(port.node).or_default().push(port);
+        }
+        for (&node_id, outputs) in &mut wiring.outputs {
+            outputs.sort_by_key(|port| (port.data.slot, port.id));
+            if graph.nodes.get(&node_id).is_some_and(|node| node.muted)
+                && let Some(inputs) = wiring.inputs.get(&node_id)
+            {
+                for output in outputs {
+                    if let Some(input) = inputs
+                        .values()
+                        .copied()
+                        .filter(|input| input.target.data.ty.can_connect_to(output.data.ty))
+                        .min_by_key(|input| (input.target.data.slot, input.target.id))
+                    {
+                        wiring.bypass.insert(output.id, input);
+                    }
+                }
+            }
+        }
+        wiring
+    }
+
+    fn input(&self, node: NodeId, key: &str) -> Option<ShaderInput<'graph>> {
+        self.inputs.get(&node)?.get(key).copied()
+    }
+
+    fn outputs(&self, node: NodeId) -> &[&'graph Port<ShaderPort>] {
+        self.outputs.get(&node).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -1167,28 +1279,17 @@ pub fn topological_shader_order(graph: &ShaderGraph) -> (Vec<NodeId>, bool) {
 
 /// Shared deterministic selection of the active `PbrMaster` node used by both CPU preview and WGSL.
 fn active_pbr_master(graph: &ShaderGraph, order: &[NodeId]) -> Option<NodeId> {
-    order
-        .iter()
-        .copied()
-        .find(|id| graph.nodes[id].data.kind == ShaderNodeKind::PbrMaster)
+    order.iter().copied().find(|id| {
+        let node = &graph.nodes[id];
+        node.data.kind == ShaderNodeKind::PbrMaster && !node.muted
+    })
 }
 
 /// Evaluates the live PBR Shader Graph on a `grid_size x grid_size` lit sphere swatch.
 #[must_use]
 pub fn evaluate_pbr_preview_sphere(graph: &ShaderGraph, grid_size: usize) -> Vec<Option<Hsla>> {
     let (order, _has_cycle) = topological_shader_order(graph);
-    // Map `(target_node, target_port_key) -> source_node` strictly across Flow edges.
-    let mut incoming: FxHashMap<(NodeId, String), NodeId> = FxHashMap::default();
-    for edge in graph.edges.values() {
-        if edge.kind != EdgeKind::Flow {
-            continue;
-        }
-        if let EdgeAnchor::Port(dst_pid) = edge.target_anchor
-            && let Some(dst_port) = graph.ports.get(&dst_pid)
-        {
-            incoming.insert((edge.target, dst_port.key.clone()), edge.source);
-        }
-    }
+    let wiring = ShaderWiring::new(graph);
 
     let master_id = active_pbr_master(graph, &order);
     let mut pixels = Vec::with_capacity(grid_size * grid_size);
@@ -1211,28 +1312,43 @@ pub fn evaluate_pbr_preview_sphere(graph: &ShaderGraph, grid_size: usize) -> Vec
             let v = 0.5 + ny.asin() / std::f32::consts::PI;
             let ndotv = dot3(normal, view_dir).clamp(0.0, 1.0);
 
-            let mut values: FxHashMap<NodeId, EvalVal> = FxHashMap::default();
+            let mut values: FxHashMap<PortId, EvalVal> = FxHashMap::default();
             for &nid in &order {
                 let node = &graph.nodes[&nid];
-                let read_in = |key: &str, vals: &FxHashMap<NodeId, EvalVal>| -> Option<EvalVal> {
-                    incoming
-                        .get(&(nid, key.to_owned()))
-                        .and_then(|src| vals.get(src).copied())
+                let outputs = wiring.outputs(nid);
+                if node.muted {
+                    for output in outputs {
+                        let ty = output.data.ty;
+                        let value = wiring
+                            .bypass
+                            .get(&output.id)
+                            .and_then(|input| input.evaluate(&values))
+                            .map_or_else(|| EvalVal::zero(ty), |value| value.cast(ty));
+                        values.insert(output.id, value);
+                    }
+                    continue;
+                }
+                let Some((output, remaining)) = outputs.split_first() else {
+                    continue;
+                };
+                let read_in = |key: &str| {
+                    wiring
+                        .input(nid, key)
+                        .and_then(|input| input.evaluate(&values))
                 };
                 let val = match node.data.kind {
                     ShaderNodeKind::UvCoords => EvalVal::Vec2([u, v]),
                     ShaderNodeKind::Time => EvalVal::Float(1.25 * node.data.param_a),
-                    ShaderNodeKind::TextureAsset => EvalVal::Float(node.data.param_a),
+                    ShaderNodeKind::TextureAsset => EvalVal::Texture2D(node.data.param_a),
                     ShaderNodeKind::UvScroll => {
-                        let uv = read_in("uv_in", &values).map_or([u, v], EvalVal::as_vec2);
-                        let t = read_in("time", &values).map_or(0.0, EvalVal::as_f32);
+                        let uv = read_in("uv_in").map_or([u, v], EvalVal::as_vec2);
+                        let t = read_in("time").map_or(0.0, EvalVal::as_f32);
                         let s = node.data.param_a;
                         let scroll = node.data.param_b * t;
                         EvalVal::Vec2([uv[0] * s + scroll, uv[1] * s - scroll * 0.6])
                     }
                     ShaderNodeKind::SimplexNoise => {
-                        let uv =
-                            read_in("uv", &values).map_or([u * 3.0, v * 3.0], EvalVal::as_vec2);
+                        let uv = read_in("uv").map_or([u * 3.0, v * 3.0], EvalVal::as_vec2);
                         let n = fbm(
                             uv[0],
                             uv[1],
@@ -1242,9 +1358,8 @@ pub fn evaluate_pbr_preview_sphere(graph: &ShaderGraph, grid_size: usize) -> Vec
                         EvalVal::Float(n)
                     }
                     ShaderNodeKind::SampleTexture => {
-                        let contrast = read_in("tex", &values).map_or(1.0, EvalVal::as_f32);
-                        let uv =
-                            read_in("uv", &values).map_or([u * 4.0, v * 4.0], EvalVal::as_vec2);
+                        let contrast = read_in("tex").map_or(1.0, EvalVal::as_f32);
+                        let uv = read_in("uv").map_or([u * 4.0, v * 4.0], EvalVal::as_vec2);
                         let wave = 0.5 + 0.5 * ((uv[0] * 3.1).sin() * (uv[1] * 2.7).cos());
                         let bands = (wave * contrast * node.data.param_a).clamp(0.0, 1.0);
                         EvalVal::Vec4([
@@ -1255,12 +1370,11 @@ pub fn evaluate_pbr_preview_sphere(graph: &ShaderGraph, grid_size: usize) -> Vec
                         ])
                     }
                     ShaderNodeKind::Fresnel => {
-                        let power =
-                            read_in("pow", &values).map_or(node.data.param_a, EvalVal::as_f32);
+                        let power = read_in("pow").map_or(node.data.param_a, EvalVal::as_f32);
                         EvalVal::Float((1.0 - ndotv).powf(power.clamp(0.4, 8.0)))
                     }
                     ShaderNodeKind::ColorRamp => {
-                        let fac = read_in("fac", &values).map_or(0.5, EvalVal::as_f32);
+                        let fac = read_in("fac").map_or(0.5, EvalVal::as_f32);
                         EvalVal::Vec3(sample_color_ramp_rgb(
                             fac,
                             node.data.param_a,
@@ -1268,9 +1382,9 @@ pub fn evaluate_pbr_preview_sphere(graph: &ShaderGraph, grid_size: usize) -> Vec
                         ))
                     }
                     ShaderNodeKind::MixRgb => {
-                        let a = read_in("a", &values).map_or([0.2, 0.4, 0.8], EvalVal::as_vec3);
-                        let b = read_in("b", &values).map_or([0.9, 0.5, 0.2], EvalVal::as_vec3);
-                        let f = read_in("fac", &values)
+                        let a = read_in("a").map_or([0.2, 0.4, 0.8], EvalVal::as_vec3);
+                        let b = read_in("b").map_or([0.9, 0.5, 0.2], EvalVal::as_vec3);
+                        let f = read_in("fac")
                             .map_or(node.data.param_a, EvalVal::as_f32)
                             .clamp(0.0, 1.0);
                         EvalVal::Vec3([
@@ -1280,33 +1394,30 @@ pub fn evaluate_pbr_preview_sphere(graph: &ShaderGraph, grid_size: usize) -> Vec
                         ])
                     }
                     ShaderNodeKind::Multiply => {
-                        let a = read_in("a", &values).map_or(0.5, EvalVal::as_f32);
-                        let b = read_in("b", &values).map_or(node.data.param_a, EvalVal::as_f32);
+                        let a = read_in("a").map_or(0.5, EvalVal::as_f32);
+                        let b = read_in("b").map_or(node.data.param_a, EvalVal::as_f32);
                         EvalVal::Float((a * b).clamp(0.0, 1.0))
                     }
                     ShaderNodeKind::Invert => {
-                        let x = read_in("in", &values).map_or(0.5, EvalVal::as_f32);
+                        let x = read_in("in").map_or(0.5, EvalVal::as_f32);
                         EvalVal::Float((1.0 - x).clamp(0.0, 1.0))
                     }
-                    ShaderNodeKind::Reroute(ty) => read_in("in", &values).unwrap_or(match ty {
-                        PortType::Texture2D => EvalVal::Float(1.0),
-                        PortType::Vec2 => EvalVal::Vec2([0.0, 0.0]),
-                        PortType::Vec3 => EvalVal::Vec3([0.0, 0.0, 0.0]),
-                        PortType::Vec4 => EvalVal::Vec4([0.0, 0.0, 0.0, 1.0]),
-                        PortType::Float => EvalVal::Float(0.0),
-                    }),
+                    ShaderNodeKind::Reroute(ty) => read_in("in").unwrap_or(EvalVal::zero(ty)),
                     ShaderNodeKind::PbrMaster | ShaderNodeKind::CommentGroup => EvalVal::Float(0.0),
                 };
-                values.insert(nid, val);
+                values.insert(output.id, val);
+                for output in remaining {
+                    values.insert(output.id, EvalVal::zero(output.data.ty));
+                }
             }
 
             let (albedo, emission, roughness, metallic, emission_gain) =
                 if let Some(mid) = master_id {
                     let m = &graph.nodes[&mid].data;
                     let read_m = |key: &str| {
-                        incoming
-                            .get(&(mid, key.to_owned()))
-                            .and_then(|src| values.get(src).copied())
+                        wiring
+                            .input(mid, key)
+                            .and_then(|input| input.evaluate(&values))
                     };
                     let albedo = read_m("albedo").map_or([0.22, 0.25, 0.32], EvalVal::as_vec3);
                     let emission = read_m("emission").map_or([0.0, 0.0, 0.0], EvalVal::as_vec3);
@@ -1382,25 +1493,25 @@ pub struct WgslCodegen {
     pub has_cycle: bool,
 }
 
+fn cast_wgsl(value: &str, source: PortType, target: PortType) -> String {
+    match (source, target) {
+        (PortType::Float, PortType::Vec2) => format!("vec2({value})"),
+        (PortType::Float, PortType::Vec3) => format!("vec3({value})"),
+        (PortType::Float, PortType::Vec4) => format!("vec4({value})"),
+        (PortType::Vec4, PortType::Vec3) => format!("{value}.rgb"),
+        (PortType::Vec3, PortType::Vec4) => format!("vec4({value}, 1.0)"),
+        _ => value.to_owned(),
+    }
+}
+
 /// Generates live topological WGSL fragment shader code from the current graph wiring.
 #[must_use]
 pub fn generate_wgsl_with_diagnostics(graph: &ShaderGraph) -> WgslCodegen {
     let (order, has_cycle) = topological_shader_order(graph);
-    let mut incoming: BTreeMap<(NodeId, String), (NodeId, PortType)> = BTreeMap::new();
-    for edge in graph.edges.values() {
-        if edge.kind != EdgeKind::Flow {
-            continue;
-        }
-        if let (EdgeAnchor::Port(src_pid), EdgeAnchor::Port(dst_pid)) =
-            (edge.source_anchor, edge.target_anchor)
-            && let (Some(sp), Some(dp)) = (graph.ports.get(&src_pid), graph.ports.get(&dst_pid))
-        {
-            incoming.insert((edge.target, dp.key.clone()), (edge.source, sp.data.ty));
-        }
-    }
+    let wiring = ShaderWiring::new(graph);
 
     // Compact, readable SSA variable names so WGSL stays cleanly within the inspector column.
-    let mut var_names: FxHashMap<NodeId, String> = FxHashMap::default();
+    let mut var_names = FxHashMap::default();
     for (idx, &nid) in order.iter().enumerate() {
         let prefix = match graph.nodes[&nid].data.kind {
             ShaderNodeKind::UvCoords => "uv",
@@ -1417,44 +1528,44 @@ pub fn generate_wgsl_with_diagnostics(graph: &ShaderGraph) -> WgslCodegen {
             ShaderNodeKind::Reroute(_) => "rr",
             ShaderNodeKind::PbrMaster | ShaderNodeKind::CommentGroup => "out",
         };
-        var_names.insert(nid, format!("{prefix}{idx}"));
+        for (output_idx, port) in wiring.outputs(nid).iter().enumerate() {
+            let name = if output_idx == 0 {
+                format!("{prefix}{idx}")
+            } else {
+                format!("{prefix}{idx}_{output_idx}")
+            };
+            var_names.insert(port.id, name);
+        }
     }
 
     // Resolve Texture2D chains through any Reroute(Texture2D) knots to the bound texture binding
     // (WGSL forbids assigning `texture_2d<f32>` handles to local `let` variables).
-    let resolve_texture_binding = |start: NodeId| -> (&'static str, f32) {
-        let mut cur = start;
+    let resolve_texture_binding = |start: &Port<ShaderPort>| -> (&'static str, f32) {
+        let mut current = start;
         let mut visited = FxHashSet::default();
-        while visited.insert(cur) {
-            let Some(node) = graph.nodes.get(&cur) else {
+        while visited.insert(current.id) {
+            let Some(node) = graph.nodes.get(&current.node) else {
                 break;
             };
-            match node.data.kind {
-                ShaderNodeKind::TextureAsset => return ("t_plasma", node.data.param_a),
-                ShaderNodeKind::Reroute(PortType::Texture2D) => {
-                    if let Some(&(prev, _)) = incoming.get(&(cur, "in".to_owned())) {
-                        cur = prev;
-                        continue;
-                    }
-                    break;
+            let input = if node.muted {
+                wiring.bypass.get(&current.id).copied()
+            } else {
+                match node.data.kind {
+                    ShaderNodeKind::TextureAsset => return ("t_plasma", node.data.param_a),
+                    ShaderNodeKind::Reroute(PortType::Texture2D) => wiring.input(node.id, "in"),
+                    _ => None,
                 }
-                _ => break,
-            }
+            };
+            let Some(input) = input else { break };
+            current = input.source;
         }
         ("t_plasma", 1.0)
     };
 
-    let cast_expr = |src: NodeId, src_ty: PortType, want: PortType| -> String {
-        let v = &var_names[&src];
-        match (src_ty, want) {
-            (a, b) if a == b => v.clone(),
-            (PortType::Float, PortType::Vec2) => format!("vec2({v})"),
-            (PortType::Float, PortType::Vec3) => format!("vec3({v})"),
-            (PortType::Float, PortType::Vec4) => format!("vec4({v})"),
-            (PortType::Vec4, PortType::Vec3) => format!("{v}.rgb"),
-            (PortType::Vec3, PortType::Vec4) => format!("vec4({v}, 1.0)"),
-            _ => v.clone(),
-        }
+    let input_expression = |node: NodeId, key: &str| {
+        wiring
+            .input(node, key)
+            .and_then(|input| input.wgsl(&var_names))
     };
 
     let mut out = String::new();
@@ -1466,12 +1577,36 @@ pub fn generate_wgsl_with_diagnostics(graph: &ShaderGraph) -> WgslCodegen {
     let master_id = active_pbr_master(graph, &order);
     for &nid in &order {
         let node = &graph.nodes[&nid];
-        let vname = &var_names[&nid];
-        let read_wgsl = |key: &str, want: PortType, fallback: &str| -> String {
-            incoming.get(&(nid, key.to_owned())).map_or_else(
-                || fallback.to_owned(),
-                |&(src, ty)| cast_expr(src, ty, want),
-            )
+        let outputs = wiring.outputs(nid);
+        if node.muted {
+            let title = node.data.title.replace(
+                [
+                    '\n', '\r', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+                ],
+                " ",
+            );
+            let _ = writeln!(out, "  // bypassed {title}");
+            for output in outputs
+                .iter()
+                .filter(|port| port.data.ty != PortType::Texture2D)
+            {
+                let ty = output.data.ty;
+                let value = wiring.bypass.get(&output.id).and_then(|input| {
+                    let expr = input.wgsl(&var_names)?;
+                    Some(cast_wgsl(&expr, input.target.data.ty, ty))
+                });
+                let vname = &var_names[&output.id];
+                let expr = value.as_deref().unwrap_or(ty.wgsl_zero());
+                let _ = writeln!(out, "  let {vname}: {} = {expr};", ty.wgsl_type());
+            }
+            continue;
+        }
+        let Some((output, remaining)) = outputs.split_first() else {
+            continue;
+        };
+        let vname = &var_names[&output.id];
+        let read_wgsl = |key: &str, fallback: &str| -> String {
+            input_expression(nid, key).unwrap_or_else(|| fallback.to_owned())
         };
         match node.data.kind {
             ShaderNodeKind::UvCoords => {
@@ -1490,8 +1625,8 @@ pub fn generate_wgsl_with_diagnostics(graph: &ShaderGraph) -> WgslCodegen {
                 ));
             }
             ShaderNodeKind::UvScroll => {
-                let uv = read_wgsl("uv_in", PortType::Vec2, "input.uv");
-                let t = read_wgsl("time", PortType::Float, "0.0");
+                let uv = read_wgsl("uv_in", "input.uv");
+                let t = read_wgsl("time", "0.0");
                 let sc = format!("({t} * {:.2})", node.data.param_b);
                 out.push_str(&format!(
                     "  let {vname} = {uv} * {:.2} + vec2({sc}, -{sc} * 0.6);\n",
@@ -1499,7 +1634,7 @@ pub fn generate_wgsl_with_diagnostics(graph: &ShaderGraph) -> WgslCodegen {
                 ));
             }
             ShaderNodeKind::SimplexNoise => {
-                let uv = read_wgsl("uv", PortType::Vec2, "input.uv");
+                let uv = read_wgsl("uv", "input.uv");
                 out.push_str(&format!(
                     "  let {vname}: f32 = fbm({uv}, {}u, {:.2});\n",
                     node.data.param_a.round() as u32,
@@ -1507,43 +1642,44 @@ pub fn generate_wgsl_with_diagnostics(graph: &ShaderGraph) -> WgslCodegen {
                 ));
             }
             ShaderNodeKind::SampleTexture => {
-                let uv = read_wgsl("uv", PortType::Vec2, "input.uv");
-                let (tex_ident, contrast) = incoming
-                    .get(&(nid, "tex".to_owned()))
-                    .map_or(("t_plasma", 1.0), |&(src, _)| resolve_texture_binding(src));
+                let uv = read_wgsl("uv", "input.uv");
+                let (tex_ident, contrast) =
+                    wiring.input(nid, "tex").map_or(("t_plasma", 1.0), |input| {
+                        resolve_texture_binding(input.source)
+                    });
                 let gain = contrast * node.data.param_a;
                 out.push_str(&format!(
                     "  let {vname} = textureSample({tex_ident}, s_lin, {uv}) * {gain:.2};\n",
                 ));
             }
             ShaderNodeKind::Fresnel => {
-                let pow = read_wgsl("pow", PortType::Float, &format!("{:.2}", node.data.param_a));
+                let pow = read_wgsl("pow", &format!("{:.2}", node.data.param_a));
                 out.push_str(&format!(
                     "  let {vname}: f32 = pow(1.0 - max(dot(input.n, input.v), 0.0), {pow});\n"
                 ));
             }
             ShaderNodeKind::ColorRamp => {
-                let fac = read_wgsl("fac", PortType::Float, "0.5");
+                let fac = read_wgsl("fac", "0.5");
                 out.push_str(&format!(
                     "  let {vname} = irid_ramp({fac}, {:.2}, {:.2});\n",
                     node.data.param_a, node.data.param_b
                 ));
             }
             ShaderNodeKind::MixRgb => {
-                let a = read_wgsl("a", PortType::Vec3, "vec3(0.2, 0.4, 0.8)");
-                let b = read_wgsl("b", PortType::Vec3, "vec3(0.9, 0.5, 0.2)");
-                let f = read_wgsl("fac", PortType::Float, &format!("{:.2}", node.data.param_a));
+                let a = read_wgsl("a", "vec3(0.2, 0.4, 0.8)");
+                let b = read_wgsl("b", "vec3(0.9, 0.5, 0.2)");
+                let f = read_wgsl("fac", &format!("{:.2}", node.data.param_a));
                 out.push_str(&format!("  let {vname}: vec3<f32> = mix({a}, {b}, {f});\n"));
             }
             ShaderNodeKind::Multiply => {
-                let a = read_wgsl("a", PortType::Float, "0.5");
-                let b = read_wgsl("b", PortType::Float, &format!("{:.2}", node.data.param_a));
+                let a = read_wgsl("a", "0.5");
+                let b = read_wgsl("b", &format!("{:.2}", node.data.param_a));
                 out.push_str(&format!(
                     "  let {vname}: f32 = clamp({a} * {b}, 0.0, 1.0);\n"
                 ));
             }
             ShaderNodeKind::Invert => {
-                let x = read_wgsl("in", PortType::Float, "0.5");
+                let x = read_wgsl("in", "0.5");
                 out.push_str(&format!(
                     "  let {vname}: f32 = clamp(1.0 - {x}, 0.0, 1.0);\n"
                 ));
@@ -1553,31 +1689,38 @@ pub fn generate_wgsl_with_diagnostics(graph: &ShaderGraph) -> WgslCodegen {
                 out.push_str("  // reroute texture_2d<f32> binding pass-through\n");
             }
             ShaderNodeKind::Reroute(ty) => {
-                let src = read_wgsl("in", ty, ty.wgsl_zero());
+                let src = read_wgsl("in", ty.wgsl_zero());
                 out.push_str(&format!("  let {vname}: {} = {src};\n", ty.wgsl_type()));
             }
             ShaderNodeKind::PbrMaster | ShaderNodeKind::CommentGroup => {}
+        }
+        for port in remaining
+            .iter()
+            .filter(|port| port.data.ty != PortType::Texture2D)
+        {
+            let ty = port.data.ty;
+            let name = &var_names[&port.id];
+            let _ = writeln!(
+                out,
+                "  let {name}: {} = {};",
+                ty.wgsl_type(),
+                ty.wgsl_zero()
+            );
         }
     }
 
     if let Some(mid) = master_id {
         let m = &graph.nodes[&mid].data;
-        let read_m = |key: &str, want: PortType, fallback: &str| -> String {
-            incoming.get(&(mid, key.to_owned())).map_or_else(
-                || fallback.to_owned(),
-                |&(src, ty)| cast_expr(src, ty, want),
-            )
+        let read_m = |key: &str, fallback: &str| -> String {
+            input_expression(mid, key).unwrap_or_else(|| fallback.to_owned())
         };
-        let albedo = read_m("albedo", PortType::Vec3, "vec3(0.22, 0.25, 0.32)");
-        let emission = read_m("emission", PortType::Vec3, "vec3(0.0)");
-        let rough = incoming.get(&(mid, "roughness".to_owned())).map_or_else(
+        let albedo = read_m("albedo", "vec3(0.22, 0.25, 0.32)");
+        let emission = read_m("emission", "vec3(0.0)");
+        let rough = input_expression(mid, "roughness").map_or_else(
             || format!("{:.2}", m.param_a),
-            |&(src, ty)| {
-                let r_in = cast_expr(src, ty, PortType::Float);
-                format!("clamp({r_in} * 0.65 + {:.2} * 0.35, 0.06, 0.96)", m.param_a)
-            },
+            |r_in| format!("clamp({r_in} * 0.65 + {:.2} * 0.35, 0.06, 0.96)", m.param_a),
         );
-        let metal = read_m("metallic", PortType::Float, "0.25");
+        let metal = read_m("metallic", "0.25");
         out.push_str(&format!("  let r = {rough};\n"));
         out.push_str(&format!(
             "  let lit = pbr_brdf({albedo}, r, {metal}, input.n, input.v);\n"
@@ -1601,4 +1744,175 @@ pub fn generate_wgsl_with_diagnostics(graph: &ShaderGraph) -> WgslCodegen {
 #[must_use]
 pub fn generate_wgsl(graph: &ShaderGraph) -> String {
     generate_wgsl_with_diagnostics(graph).source
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output_port(graph: &ShaderGraph, node: NodeId) -> PortId {
+        graph
+            .ports
+            .values()
+            .filter(|port| port.node == node && port.direction == PortDirection::Out)
+            .min_by_key(|port| (port.data.slot, port.id))
+            .unwrap()
+            .id
+    }
+
+    fn first_wgsl_assignment<'a>(wgsl: &'a str, prefix: &str) -> (&'a str, &'a str) {
+        let line = wgsl
+            .lines()
+            .find_map(|line| {
+                line.trim_start()
+                    .strip_prefix("let ")
+                    .filter(|line| line.starts_with(prefix))
+            })
+            .unwrap();
+        let (declaration, expr) = line.split_once(" = ").unwrap();
+        let name = declaration
+            .split_once(':')
+            .map_or(declaration, |(name, _)| name);
+        (name, expr.strip_suffix(';').unwrap())
+    }
+
+    #[test]
+    fn muted_color_ramp_matches_a_direct_float_to_color_connection_in_preview_and_wgsl() {
+        let mut seed = build_initial_shader_graph();
+        let ramp = seed.color_ramp_node;
+        let original = evaluate_pbr_preview_sphere(seed.store.graph(), 16);
+        let mut direct = seed.store.graph().clone();
+        let noise = direct.ports[&seed.noise_out_port].node;
+        let downstream: Vec<_> = direct
+            .edges
+            .values()
+            .filter(|edge| edge.source == ramp)
+            .cloned()
+            .collect();
+        direct.remove_node(ramp).unwrap();
+        for mut edge in downstream {
+            edge.source = noise;
+            edge.source_anchor = EdgeAnchor::Port(seed.noise_out_port);
+            direct.add_edge(edge);
+        }
+        let expected = evaluate_pbr_preview_sphere(&direct, 16);
+        assert_ne!(original, expected);
+
+        assert!(seed.store.set_nodes_muted([ramp], true).unwrap());
+        let muted = seed.store.graph();
+        assert_eq!(evaluate_pbr_preview_sphere(muted, 16), expected);
+        let generated = generate_wgsl_with_diagnostics(muted);
+        assert!(!generated.has_cycle);
+        let wgsl = &generated.source;
+        assert!(wgsl.contains("// bypassed Color Ramp"));
+        assert!(!wgsl.contains("irid_ramp("));
+        let (noise_name, _) = first_wgsl_assignment(wgsl, "n");
+        let (ramp_name, expression) = first_wgsl_assignment(wgsl, "ramp");
+        assert_eq!(expression, format!("vec3({noise_name})"));
+        assert!(wgsl.contains(&format!("pbr_brdf({ramp_name},")));
+        assert!(wgsl.contains(&format!("mix({ramp_name},")));
+        assert!(seed.store.undo());
+        assert_eq!(
+            evaluate_pbr_preview_sphere(seed.store.graph(), 16),
+            original
+        );
+    }
+
+    #[test]
+    fn bypass_uses_the_first_compatible_wired_slot_for_each_output() {
+        let mut seed = build_initial_shader_graph();
+        let mix = seed
+            .store
+            .graph()
+            .nodes
+            .values()
+            .find(|node| node.data.kind == ShaderNodeKind::MixRgb)
+            .unwrap()
+            .id;
+        let mut graph = seed.store.graph().clone();
+        let ramp_output = output_port(&graph, seed.color_ramp_node);
+        let color_a = graph
+            .edges
+            .values()
+            .find(|edge| edge.source == seed.color_ramp_node && edge.target == mix)
+            .unwrap()
+            .id;
+        let alternate_output = graph.add_port(Port::with_data(
+            mix,
+            "scalar",
+            PortDirection::Out,
+            ShaderPort::new("Scalar", PortType::Float, 1),
+        ));
+        graph.nodes.get_mut(&mix).unwrap().muted = true;
+
+        let wiring = ShaderWiring::new(&graph);
+        assert_eq!(
+            wiring.bypass[&output_port(&graph, mix)].source.id,
+            ramp_output
+        );
+        assert_eq!(wiring.bypass[&alternate_output].target.key, "fac");
+
+        graph.remove_edge(color_a).unwrap();
+        let generated = generate_wgsl_with_diagnostics(&graph);
+        let wgsl = &generated.source;
+        let (sample, _) = first_wgsl_assignment(wgsl, "smp");
+        let (mix_name, expr) = first_wgsl_assignment(wgsl, "mix");
+        assert_eq!(expr, format!("{sample}.rgb"));
+        let (_, scalar) = first_wgsl_assignment(wgsl, &format!("{mix_name}_1"));
+        assert!(scalar.starts_with("rr"));
+
+        seed.store.set_nodes_muted([mix], true).unwrap();
+        let muted = evaluate_pbr_preview_sphere(seed.store.graph(), 16);
+        assert_ne!(evaluate_pbr_preview_sphere(&graph, 16), muted);
+    }
+
+    #[test]
+    fn muted_texture_knot_forwards_the_upstream_binding_without_a_local_handle() {
+        let mut seed = build_initial_shader_graph();
+        let graph = seed.store.graph();
+        let tex_edge = graph
+            .edges
+            .values()
+            .find(|edge| graph.nodes[&edge.source].data.kind == ShaderNodeKind::TextureAsset)
+            .unwrap()
+            .id;
+        let (node, ports) = NodeTemplate::Reroute(PortType::Texture2D)
+            .build_node_and_ports(CanvasPoint::new(400.0, 300.0));
+        let in_anchor = EdgeAnchor::Port(
+            ports
+                .iter()
+                .find(|p| p.direction == PortDirection::In)
+                .unwrap()
+                .id,
+        );
+        let out_anchor = EdgeAnchor::Port(
+            ports
+                .iter()
+                .find(|p| p.direction == PortDirection::Out)
+                .unwrap()
+                .id,
+        );
+        let original_sphere = evaluate_pbr_preview_sphere(graph, 16);
+        let original_wgsl = generate_wgsl(graph);
+        let (knot, _, _) = seed
+            .store
+            .insert_node_onto_edge(tex_edge, node, ports, in_anchor, out_anchor)
+            .unwrap();
+        assert!(seed.store.set_nodes_muted([knot], true).unwrap());
+        let graph = seed.store.graph();
+        assert_eq!(evaluate_pbr_preview_sphere(graph, 16), original_sphere);
+        let wgsl = generate_wgsl(graph);
+        assert!(wgsl.contains("// bypassed Reroute"));
+        assert!(!wgsl.contains(": texture_2d<f32> ="));
+        let gain = |wgsl: &str| {
+            wgsl.lines()
+                .find(|line| line.contains("textureSample(t_plasma,"))
+                .unwrap()
+                .rsplit_once(" * ")
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        assert_eq!(gain(&wgsl), gain(&original_wgsl));
+    }
 }
