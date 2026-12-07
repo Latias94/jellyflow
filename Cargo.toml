@@ -2,13 +2,13 @@
 members = [
     "crates/jellyflow",
     "crates/jellyflow-layout",
-    "crates/jellyflow-open-gpui",
+    "crates/jellyflow-gpui",
 ]
-exclude = ["examples/canvas-jellyflow", "repo-ref/*"]
+exclude = ["repo-ref/*", "examples/study-canvas", "examples/shader-graph"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
@@ -16,10 +16,12 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/jellyflow"
 
 [workspace.dependencies]
-dugong = { git = "https://github.com/Latias94/merman", rev = "58955d95969ec7371a091e764bde12252abe9676" }
-jellyflow = { version = "0.5.0", path = "crates/jellyflow" }
-open_gpui = { package = "open-gpui", git = "https://github.com/Latias94/open-gpui", rev = "37afec30fb6b4919e4e542e5eacf9d6822328987", default-features = false }
-open_gpui_ui_components = { package = "open-gpui-ui-components", git = "https://github.com/Latias94/open-gpui", rev = "37afec30fb6b4919e4e542e5eacf9d6822328987" }
+dugong = "0.12.1"
+gpui-kit = { version = "0.12.0", default-features = false }
+jellyflow = { version = "0.7.0", path = "crates/jellyflow" }
+manatee = "0.12.1"
+merman-layout-shoal = "0.12.1"
+rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

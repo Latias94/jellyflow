@@ -1,0 +1,541 @@
+//! Node/edge-label/edge-style rendering contracts, per-frame port measurement recording,
+//! active-connection port compatibility queries, viewport-aware entity LRU cache, and cross-pane
+//! drag payload.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use gpui_kit::base::{ElementExt as _, SelectableText};
+use gpui_kit::{
+    AnyElement, App, Bounds, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, SharedString, Window, div,
+};
+use jellyflow::{
+    ConnectionPreview, DropIntent, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, HandlePosition,
+    NodeEmphasis, NodeId, NodeLayoutItem, PortId, ViewportTransform,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+pub(crate) type RecordedPortBounds = (PortId, HandlePosition, Bounds<Pixels>);
+
+/// Per-node collector populated during `prepaint` for port elements wrapped via
+/// [`NodeRenderContext::track_port`] or reported via [`NodeRenderContext::record_port_bounds`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PortRecorder {
+    entries: Rc<RefCell<Vec<RecordedPortBounds>>>,
+}
+
+impl PortRecorder {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record(&self, port: PortId, side: HandlePosition, bounds: Bounds<Pixels>) {
+        self.entries.borrow_mut().push((port, side, bounds));
+    }
+
+    pub(crate) fn take(&self) -> Vec<RecordedPortBounds> {
+        std::mem::take(&mut *self.entries.borrow_mut())
+    }
+}
+
+/// Per-frame context passed to a [`NodeRenderer`] for every mounted card or container.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct NodeRenderContext {
+    pub item: NodeLayoutItem,
+    pub zoom: f32,
+    pub viewport: ViewportTransform,
+    pub selected_count: usize,
+    pub is_dragged: bool,
+    pub drop_intent: Option<DropIntent>,
+    /// Populated while the user is dragging or arming a connection wire anywhere on the canvas.
+    pub active_connection: Option<ConnectionPreview>,
+    port_compat: Rc<FxHashMap<PortId, bool>>,
+    port_recorder: PortRecorder,
+    selection_highlight: Hsla,
+    canvas_claims_primary_drag: bool,
+}
+
+impl NodeRenderContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        item: NodeLayoutItem,
+        viewport: ViewportTransform,
+        selected_count: usize,
+        is_dragged: bool,
+        drop_intent: Option<DropIntent>,
+        active_connection: Option<ConnectionPreview>,
+        port_compat: Rc<FxHashMap<PortId, bool>>,
+        port_recorder: PortRecorder,
+        selection_highlight: Hsla,
+        canvas_claims_primary_drag: bool,
+    ) -> Self {
+        Self {
+            item,
+            zoom: viewport.zoom,
+            viewport,
+            selected_count,
+            is_dragged,
+            drop_intent,
+            active_connection,
+            port_compat,
+            port_recorder,
+            selection_highlight,
+            canvas_claims_primary_drag,
+        }
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> NodeId {
+        self.item.id
+    }
+
+    #[must_use]
+    pub const fn is_drop_target(&self) -> bool {
+        self.drop_intent.is_some()
+    }
+
+    /// Returns the view-scoped emphasis tier (`Normal`, `Highlighted`, or `Dimmed`) for this card.
+    #[must_use]
+    pub const fn emphasis(&self) -> NodeEmphasis {
+        self.item.emphasis
+    }
+
+    /// Returns `true` if this node has at least one branch child (convenient for rendering an
+    /// expanded collapse button without querying the graph store).
+    #[must_use]
+    pub const fn has_branch_children(&self) -> bool {
+        self.item.has_branch_children
+    }
+
+    /// Returns `true` if the active policy prevents dragging this node.
+    #[must_use]
+    pub const fn is_locked(&self) -> bool {
+        self.item.locked
+    }
+
+    /// Returns `true` when a connection wire is currently active on the canvas.
+    #[must_use]
+    pub const fn is_connecting(&self) -> bool {
+        self.active_connection.is_some()
+    }
+
+    /// Returns live compatibility for `port` against the currently dragged connection wire:
+    /// - `None`: no connection active, or `port` is the source endpoint being dragged from.
+    /// - `Some(true)`: valid target (highlight/expand slot).
+    /// - `Some(false)`: rejected by policy, cycles, capacity, or custom validator (dim slot).
+    #[must_use]
+    pub fn port_compatibility(&self, port: PortId) -> Option<bool> {
+        self.port_compat.get(&port).copied()
+    }
+
+    /// Manually records the window-space `bounds` of a port handle rendered inside this node.
+    ///
+    /// Prefer [`Self::track_port`] when rendering ports as GPUI elements so bounds are captured
+    /// automatically during `prepaint` before Phase B edge routing.
+    pub fn record_port_bounds(&self, port: PortId, side: HandlePosition, bounds: Bounds<Pixels>) {
+        self.port_recorder.record(port, side, bounds);
+    }
+
+    /// Wraps a port element so its exact post-layout bounds are flushed into
+    /// `CanvasView::set_node_geometry` before Phase B edge routing on the same frame.
+    #[must_use]
+    pub fn track_port(
+        &self,
+        port: PortId,
+        side: HandlePosition,
+        element: impl IntoElement,
+    ) -> AnyElement {
+        let recorder = self.port_recorder.clone();
+        div()
+            .on_prepaint(move |bounds, _window, _cx| {
+                recorder.record(port, side, bounds);
+            })
+            .child(element)
+            .into_any_element()
+    }
+
+    /// Wraps an interactive child inside a node card (buttons, clickable tags, sliders, inputs)
+    /// so primary pointer presses operate the child instead of dragging the parent card.
+    ///
+    /// Automatically yields to canvas-wide Space-pan, Pan, Cut, and Lasso gestures.
+    #[must_use]
+    pub fn nodrag(&self, element: impl IntoElement) -> AnyElement {
+        let claims_drag = self.canvas_claims_primary_drag;
+        div()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if !claims_drag {
+                    cx.stop_propagation();
+                }
+            })
+            .child(element)
+            .into_any_element()
+    }
+
+    /// Wraps a scrollable inner region inside a node card so wheel events scroll that region
+    /// instead of zooming or panning the enclosing canvas.
+    #[must_use]
+    pub fn nowheel(&self, element: impl IntoElement) -> AnyElement {
+        div()
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(element)
+            .into_any_element()
+    }
+
+    /// Creates a window-selectable text run pre-tinted with the canvas selection highlight.
+    ///
+    /// Dragging or double-clicking over text created with this helper selects characters and
+    /// words without dragging the parent card, and `Cmd/Ctrl+C` copies the highlighted text to
+    /// the OS clipboard automatically (falling back to node-graph copy when no text is selected).
+    /// Wrap in a `.cursor_text()` container to show an I-beam cursor on hover.
+    #[must_use]
+    pub fn selectable_text(
+        &self,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+    ) -> SelectableText {
+        SelectableText::new(id, text).selection_color(self.selection_highlight)
+    }
+}
+
+/// Callback rendering one node (at `Full`, `Compact`, or `Overview` LOD) into an unstyled GPUI
+/// element.
+pub type NodeRenderer<S> =
+    Rc<dyn Fn(&Entity<S>, &NodeRenderContext, &mut Window, &mut App) -> AnyElement>;
+
+/// Wraps a closure as a [`NodeRenderer`].
+#[must_use]
+pub fn node_renderer<S, F, E>(render: F) -> NodeRenderer<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &NodeRenderContext, &mut Window, &mut App) -> E + 'static,
+    E: IntoElement,
+{
+    Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())
+}
+
+/// Per-frame context passed to an optional [`EdgeLabelRenderer`] for every visible edge label
+/// anchor resolved after Phase B post-flush routing.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeLabelRenderContext {
+    pub item: EdgeLabelItem,
+    pub label: Option<String>,
+    pub zoom: f32,
+}
+
+/// Optional callback rendering an edge label pill or badge centered at `item.screen_pos`.
+pub type EdgeLabelRenderer<S> =
+    Rc<dyn Fn(&Entity<S>, &EdgeLabelRenderContext, &mut Window, &mut App) -> AnyElement>;
+
+/// Wraps a closure as an [`EdgeLabelRenderer`].
+#[must_use]
+pub fn edge_label_renderer<S, F, E>(render: F) -> EdgeLabelRenderer<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &EdgeLabelRenderContext, &mut Window, &mut App) -> E + 'static,
+    E: IntoElement,
+{
+    Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())
+}
+
+/// Custom per-edge or live-wire visual override returned by [`EdgeStyleResolver`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeStyle {
+    /// Overrides the primary stroke color (or source-end color when `target_color` is set).
+    pub stroke_color: Option<Hsla>,
+    /// Optional target-end color for smooth source→target type-cast gradients.
+    pub target_color: Option<Hsla>,
+    /// Overrides the base stroke width in screen pixels at zoom 1.0.
+    pub stroke_width: Option<f32>,
+    /// `Some(Some((dash_px, gap_px)))` forces dashed, `Some(None)` forces solid, `None` keeps default.
+    pub dash: Option<Option<(f32, f32)>>,
+    /// Enables smooth marching-dash flow animation along the wire.
+    pub animated: bool,
+    /// Flow animation speed in screen pixels per second (default `36.0`).
+    pub animation_speed_px_per_sec: f32,
+}
+
+impl Default for EdgeStyle {
+    fn default() -> Self {
+        Self {
+            stroke_color: None,
+            target_color: None,
+            stroke_width: None,
+            dash: None,
+            animated: false,
+            animation_speed_px_per_sec: 36.0,
+        }
+    }
+}
+
+impl EdgeStyle {
+    #[must_use]
+    pub const fn with_color(mut self, color: Hsla) -> Self {
+        self.stroke_color = Some(color);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_gradient(mut self, source_color: Hsla, target_color: Hsla) -> Self {
+        self.stroke_color = Some(source_color);
+        self.target_color = Some(target_color);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_width(mut self, width_px: f32) -> Self {
+        self.stroke_width = Some(width_px);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_dash(mut self, dash_px: f32, gap_px: f32) -> Self {
+        self.dash = Some(Some((dash_px, gap_px)));
+        self
+    }
+
+    #[must_use]
+    pub const fn with_solid(mut self) -> Self {
+        self.dash = Some(None);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_animated(mut self, speed_px_per_sec: f32) -> Self {
+        self.animated = true;
+        self.animation_speed_px_per_sec = speed_px_per_sec;
+        self
+    }
+}
+
+/// Target passed to [`EdgeStyleResolver`] for either a committed edge or a live wire drag.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum EdgeStyleTarget {
+    Edge {
+        edge: EdgeId,
+        kind: EdgeKind,
+        selected: bool,
+        hovered: bool,
+        proxied: bool,
+        marked_for_cut: bool,
+        splice_target: bool,
+        emphasis: NodeEmphasis,
+    },
+    ConnectionPreview(ConnectionPreview),
+}
+
+/// Optional callback customizing per-edge colors, gradients, widths, dashes, and flow animation
+/// (e.g. coloring Shader Graph wires by port data type).
+pub type EdgeStyleResolver<S> = Rc<dyn Fn(&Entity<S>, &EdgeStyleTarget, &App) -> EdgeStyle>;
+
+/// Wraps a closure as an [`EdgeStyleResolver`].
+#[must_use]
+pub fn edge_style_resolver<S, F>(resolve: F) -> EdgeStyleResolver<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &EdgeStyleTarget, &App) -> EdgeStyle + 'static,
+{
+    Rc::new(resolve)
+}
+
+/// Custom per-node minimap fill/border colors returned by [`MiniMapStyleResolver`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct MiniMapNodeStyle {
+    pub fill: Option<Hsla>,
+    pub border: Option<Hsla>,
+}
+
+impl MiniMapNodeStyle {
+    #[must_use]
+    pub const fn with_fill(mut self, color: Hsla) -> Self {
+        self.fill = Some(color);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_border(mut self, color: Hsla) -> Self {
+        self.border = Some(color);
+        self
+    }
+}
+
+/// Target passed to [`MiniMapStyleResolver`] for each visible node or backdrop container in the
+/// minimap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MiniMapNodeTarget {
+    pub node: NodeId,
+    pub selected: bool,
+    pub is_container: bool,
+    pub emphasis: NodeEmphasis,
+}
+
+/// Optional borrow-safe callback customizing per-node colors in the interactive minimap
+/// (for example, semantic mindmap branch accents or Shader Graph category colors).
+pub type MiniMapStyleResolver<S> =
+    Rc<dyn Fn(&Entity<S>, &MiniMapNodeTarget, &App) -> MiniMapNodeStyle>;
+
+/// Wraps a closure as a [`MiniMapStyleResolver`].
+#[must_use]
+pub fn minimap_style_resolver<S, F>(resolve: F) -> MiniMapStyleResolver<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &MiniMapNodeTarget, &App) -> MiniMapNodeStyle + 'static,
+{
+    Rc::new(resolve)
+}
+
+/// Optional callback resolving `(in_anchor, out_anchor)` when a dragged node is dropped onto
+/// an existing edge (`DropIntent::SpliceEdge`).
+///
+/// Returning `Some((in_anchor, out_anchor))` appends `GraphChange::SpliceNodeOntoEdge` into the
+/// exact same [`jellyflow::ChangeBatch`] as the drag move so node movement and wire splicing
+/// commit and undo in a single atomic transaction.
+pub type EdgeSpliceResolver<S> =
+    Rc<dyn Fn(&Entity<S>, EdgeId, NodeId, &App) -> Option<(EdgeAnchor, EdgeAnchor)>>;
+
+/// Wraps a closure as an [`EdgeSpliceResolver`].
+#[must_use]
+pub fn edge_splice_resolver<S, F>(resolve: F) -> EdgeSpliceResolver<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, EdgeId, NodeId, &App) -> Option<(EdgeAnchor, EdgeAnchor)> + 'static,
+{
+    Rc::new(resolve)
+}
+
+/// Cross-pane GPUI drag payload recognized natively by [`crate::FlowCanvas`].
+///
+/// Any sibling GPUI pane (for example, a document reader or outline tree) can attach
+/// `.on_drag(ExternalDragPayload::new(...), ...)` to draggable blocks. Dragging over a
+/// [`crate::FlowCanvas`] automatically drives `CanvasInputSession::on_external_drag_*`, displays
+/// live semantic drop previews (`InsertSibling`, `AsChild`, `MergeInto`, `SpliceEdge`,
+/// `InsideContainer`, `Canvas`), and emits [`crate::FlowCanvasEvent::ExternalDrop`] on release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExternalDragPayload {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub source_ref: Option<String>,
+}
+
+impl ExternalDragPayload {
+    #[must_use]
+    pub fn new(id: impl Into<String>, title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            body: body.into(),
+            source_ref: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_source_ref(mut self, source_ref: impl Into<String>) -> Self {
+        self.source_ref = Some(source_ref.into());
+        self
+    }
+}
+
+/// Viewport-aware LRU cache for stateful GPUI card views (`Entity<V>`).
+///
+/// Keeps recently visible, selected, focused, and explicitly pinned node views mounted while
+/// evicting distant offscreen entries once the cache exceeds `capacity`, preventing entity bloat
+/// on 5,000+ node graphs.
+#[derive(Debug)]
+pub struct NodeViewCache<V: 'static> {
+    capacity: usize,
+    entries: FxHashMap<NodeId, Entity<V>>,
+    lru: VecDeque<NodeId>,
+    pinned: FxHashSet<NodeId>,
+}
+
+impl<V: 'static> NodeViewCache<V> {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(16),
+            entries: FxHashMap::default(),
+            lru: VecDeque::new(),
+            pinned: FxHashSet::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Prevents `node` (e.g. an actively edited inline card) from being evicted.
+    pub fn pin(&mut self, node: NodeId) {
+        self.pinned.insert(node);
+    }
+
+    pub fn unpin(&mut self, node: NodeId) {
+        self.pinned.remove(&node);
+    }
+
+    /// Returns an existing view entity for `node` or creates and caches a new one.
+    pub fn get_or_insert_with(
+        &mut self,
+        node: NodeId,
+        build: impl FnOnce() -> Entity<V>,
+    ) -> Entity<V> {
+        if let Some(existing) = self.entries.get(&node).cloned() {
+            self.touch(node);
+            return existing;
+        }
+        let entity = build();
+        self.entries.insert(node, entity.clone());
+        self.touch(node);
+        entity
+    }
+
+    /// Evicts cold offscreen entities beyond `capacity`, preserving `protected` (visible/selected)
+    /// and pinned nodes.
+    pub fn evict_unprotected(&mut self, protected: &FxHashSet<NodeId>) {
+        if self.entries.len() <= self.capacity {
+            return;
+        }
+        let mut attempts = self.lru.len();
+        while self.entries.len() > self.capacity && attempts > 0 {
+            attempts -= 1;
+            let Some(candidate) = self.lru.pop_front() else {
+                break;
+            };
+            if protected.contains(&candidate) || self.pinned.contains(&candidate) {
+                self.lru.push_back(candidate);
+            } else {
+                self.entries.remove(&candidate);
+            }
+        }
+    }
+
+    /// Drops entries whose nodes no longer exist in the graph.
+    pub fn retain_nodes(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
+        self.entries.retain(|&id, _| keep(id));
+        self.pinned.retain(|&id| self.entries.contains_key(&id));
+        self.lru.retain(|&id| self.entries.contains_key(&id));
+    }
+
+    fn touch(&mut self, node: NodeId) {
+        if let Some(idx) = self.lru.iter().position(|&id| id == node) {
+            self.lru.remove(idx);
+        }
+        self.lru.push_back(node);
+    }
+}
