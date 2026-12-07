@@ -480,6 +480,8 @@ pub struct InteractionPresentation {
     pub hovered_edge: Option<EdgeId>,
     pub hovered_port: Option<PortId>,
     pub node_visual_overrides: BTreeMap<NodeId, CanvasPoint>,
+    /// Active interpolated visual sizes (e.g. smooth container frame reflow transitions).
+    pub node_size_overrides: BTreeMap<NodeId, CanvasSize>,
     pub cursor: CursorHint,
 }
 

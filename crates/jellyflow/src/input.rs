@@ -349,6 +349,7 @@ impl CanvasInputSession {
         pres.gesture_active |= self.pointer.is_some();
         if self.layout_animator.is_active() {
             pres.node_visual_overrides = self.layout_animator.visual_overrides();
+            pres.node_size_overrides = self.layout_animator.size_overrides();
         }
         pres
     }
@@ -1059,6 +1060,47 @@ impl CanvasInputSession {
                 return effects;
             }
             self.space_held = false;
+        }
+        if action == CanvasKeyAction::ToggleCollapse {
+            let candidates: Vec<(NodeId, bool, Vec<NodeId>)> = view
+                .selection
+                .nodes
+                .iter()
+                .copied()
+                .filter(|&id| view.has_branch_children(id))
+                .map(|id| {
+                    let was_collapsed = view.is_collapsed(id);
+                    let mut desc = view.descendants(id);
+                    if was_collapsed {
+                        desc.retain(|&d| !view.is_node_effectively_visible(d));
+                    }
+                    (id, was_collapsed, desc)
+                })
+                .collect();
+            let output = self.controller.on_key(source, view, action, policy);
+            let mut effects = self.finish(output);
+            for (parent_id, was_collapsed, desc) in candidates {
+                let now_collapsed = view.is_collapsed(parent_id);
+                if was_collapsed && !now_collapsed {
+                    if let Some(parent) = source.node(parent_id) {
+                        let anchor = self.layout_animator.visual_pos(parent_id, parent.pos);
+                        let revealed = desc
+                            .into_iter()
+                            .filter(|&d| view.is_node_effectively_visible(d))
+                            .filter_map(|d| source.node(d).map(|n| (d, n.pos)));
+                        if self.layout_animator.animate_spawn_from(anchor, revealed) {
+                            effects.needs_redraw = true;
+                        }
+                    }
+                } else if !was_collapsed && now_collapsed {
+                    for d in desc {
+                        if !view.is_node_effectively_visible(d) {
+                            self.layout_animator.cancel_node(d);
+                        }
+                    }
+                }
+            }
+            return effects;
         }
         let output = self.controller.on_key(source, view, action, policy);
         self.finish(output)

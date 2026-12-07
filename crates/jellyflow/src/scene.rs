@@ -150,6 +150,8 @@ pub struct NodeLayoutItem {
     pub resizable: bool,
     /// Whether this item is showing an active resize preview.
     pub resizing: bool,
+    /// Whether this item is showing an in-flight visual size animation from [`crate::LayoutAnimator`].
+    pub animating_size: bool,
     pub is_container: bool,
     pub collapsed: bool,
     pub collapsed_descendant_count: usize,
@@ -169,7 +171,7 @@ impl NodeLayoutItem {
     /// Returns whether this item is eligible to report canonical (`Full`, resting) measurements.
     #[must_use]
     pub const fn accepts_canonical_measurement(&self) -> bool {
-        matches!(self.lod, NodeLod::Full) && !self.resizing
+        matches!(self.lod, NodeLod::Full) && !self.resizing && !self.animating_size
     }
 }
 
@@ -318,6 +320,7 @@ impl CanvasView {
                 .copied()
                 .chain(presentation.resizing_node.map(|r| r.node))
                 .chain(presentation.node_visual_overrides.keys().copied())
+                .chain(presentation.node_size_overrides.keys().copied())
             {
                 if seen.insert(id)
                     && self.is_node_effectively_visible(id)
@@ -376,12 +379,24 @@ impl CanvasView {
                 canonical_pos
             };
 
-            let effective_sizing = resize.map_or(node.sizing, |r| r.sizing);
+            let animated_size = if resize.is_none() {
+                presentation.node_size_overrides.get(&id).copied()
+            } else {
+                None
+            };
+            let effective_sizing = if let Some(sz) = animated_size {
+                NodeSizing::fixed_size(sz)
+            } else {
+                resize.map_or(node.sizing, |r| r.sizing)
+            };
             let explicit_size = resize
                 .map(|r| r.rect.size)
+                .or(animated_size)
                 .or_else(|| effective_sizing.explicit_size());
             let known_size = if let Some(r) = resize {
                 r.rect.size
+            } else if let Some(sz) = animated_size {
+                sz
             } else {
                 effective_sizing.resolve(self.node_size(id), self.default_node_size)
             };
@@ -419,6 +434,7 @@ impl CanvasView {
                 hovered: presentation.hovered_node == Some(id),
                 resizable: policy.node_resizable(&node),
                 resizing: resize.is_some(),
+                animating_size: animated_size.is_some(),
                 is_container: node.is_container,
                 collapsed: self.is_collapsed(id),
                 collapsed_descendant_count: self.collapsed_descendant_count(id),
@@ -611,6 +627,7 @@ impl CanvasView {
             active_nodes.insert(r.node);
         }
         active_nodes.extend(presentation.node_visual_overrides.keys().copied());
+        active_nodes.extend(presentation.node_size_overrides.keys().copied());
 
         let extra = (!active_nodes.is_empty()).then_some(&active_nodes);
         let mut edges = self.visible_edge_ids(source, viewport, extra);
@@ -642,10 +659,14 @@ impl CanvasView {
             .resizing_node
             .is_some_and(|r| r.node == eff_src || r.node == eff_dst);
         let has_anim = presentation.node_visual_overrides.contains_key(&eff_src)
-            || presentation.node_visual_overrides.contains_key(&eff_dst);
+            || presentation.node_visual_overrides.contains_key(&eff_dst)
+            || presentation.node_size_overrides.contains_key(&eff_src)
+            || presentation.node_size_overrides.contains_key(&eff_dst);
 
         let translation = |nid| {
-            if presentation.resizing_node.is_some_and(|r| r.node == nid) {
+            if presentation.resizing_node.is_some_and(|r| r.node == nid)
+                || presentation.node_size_overrides.contains_key(&nid)
+            {
                 None
             } else if presentation.dragging_nodes.contains(&nid) {
                 Some(presentation.drag_delta)
@@ -777,13 +798,23 @@ fn live_node_rect<S: GraphSource + ?Sized>(
         return Some(resize.rect);
     }
     let rect = view.node_rect(source, node)?;
+    let anim_size = presentation.node_size_overrides.get(&node).copied();
+    let pos_override = presentation.node_visual_overrides.get(&node).copied();
     if presentation.dragging_nodes.contains(&node) {
         rect.translated(presentation.drag_delta)
-    } else if let Some(&anim_pos) = presentation.node_visual_overrides.get(&node) {
-        let delta = source
-            .node(node)
-            .map_or(CanvasPoint::default(), |n| anim_pos - n.pos);
-        rect.translated(delta)
+    } else if anim_size.is_some() || pos_override.is_some() {
+        let facts = source.node(node)?;
+        let pos = pos_override.unwrap_or(facts.pos);
+        let size = anim_size.unwrap_or(rect.size);
+        let origin = normalized_origin(facts.origin);
+        let out = CanvasRect::new(
+            CanvasPoint::new(
+                pos.x - size.width * origin.0,
+                pos.y - size.height * origin.1,
+            ),
+            size,
+        );
+        out.is_positive_finite().then_some(out)
     } else {
         Some(rect)
     }
@@ -841,7 +872,8 @@ impl MiniMapProjection {
     ) -> Option<CanvasRect> {
         let has_live_motion = !presentation.dragging_nodes.is_empty()
             || presentation.resizing_node.is_some()
-            || !presentation.node_visual_overrides.is_empty();
+            || !presentation.node_visual_overrides.is_empty()
+            || !presentation.node_size_overrides.is_empty();
 
         let content = if !has_live_motion {
             view.content_bounds(source, false)

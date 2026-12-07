@@ -14,9 +14,7 @@ use crate::projection::{
     Route64, checked_f32, checked_point, resolved_rect, validate_options, visit_nodes,
 };
 use crate::work::WorkBudget;
-use crate::{
-    GroupPadding, LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutOptions, LayoutResult,
-};
+use crate::{LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutOptions, LayoutResult};
 
 /// Reusable Shoal DAG solver storage for repeated layout passes.
 #[derive(Default)]
@@ -142,7 +140,7 @@ impl<'a> CompoundGraph<'a> {
                 group_has_members[group.0 as usize] = true;
             }
         }
-        let padding = GroupPadding::default();
+        let padding = input.group_padding;
         for (seq, node) in (0..limit).zip(&input.nodes) {
             let parent = match node.container.and_then(|id| endpoints.get(&id)) {
                 Some(kernel::Endpoint::Group(group)) => Some(*group),

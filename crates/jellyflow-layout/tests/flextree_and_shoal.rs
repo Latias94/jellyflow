@@ -1622,3 +1622,36 @@ fn into_fitted_geometry_changes_deduplicates_and_hugs_compound_frames_symmetrica
         "second pass must not resize frame again: {changes2:?}"
     );
 }
+
+#[cfg(feature = "shoal")]
+#[test]
+fn layout_options_group_padding_is_honored_and_validated() {
+    let mut graph: Graph = Graph::new();
+    let mut frame = Node::new("group", CanvasPoint::new(0.0, 0.0), ())
+        .with_fixed_size(CanvasSize::new(200.0, 120.0));
+    frame.is_container = true;
+    let fid = graph.add_node(frame);
+    let mut child = Node::new("n", CanvasPoint::new(40.0, 40.0), ())
+        .with_fixed_size(CanvasSize::new(100.0, 50.0));
+    child.container = Some(fid);
+    let cid = graph.add_node(child);
+
+    let tight =
+        LayoutOptions::default().with_group_padding(GroupPadding::new(10.0, 10.0, 10.0, 10.0));
+    let wide =
+        LayoutOptions::default().with_group_padding(GroupPadding::new(60.0, 60.0, 60.0, 60.0));
+    let r_tight = layout(&graph, LayoutAlgorithm::Dag, &tight).expect("tight padding layout");
+    let r_wide = layout(&graph, LayoutAlgorithm::Dag, &wide).expect("wide padding layout");
+    let tight_frame = rect(&r_tight, fid);
+    let wide_frame = rect(&r_wide, fid);
+    assert!(wide_frame.size.width > tight_frame.size.width + 50.0);
+    assert!(wide_frame.size.height > tight_frame.size.height + 50.0);
+    assert_encloses(wide_frame, rect(&r_wide, cid));
+
+    let invalid =
+        LayoutOptions::default().with_group_padding(GroupPadding::new(-4.0, 10.0, 10.0, 10.0));
+    assert!(matches!(
+        layout(&graph, LayoutAlgorithm::Dag, &invalid),
+        Err(LayoutError::InvalidOptions(_))
+    ));
+}

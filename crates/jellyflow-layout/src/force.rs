@@ -161,7 +161,7 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
             }
         })
         .collect();
-    let padding = GroupPadding::default();
+    let padding = input.group_padding;
     let (centers, frame) = if pinned {
         let interiors = shift_into_pinned_frames(
             &mut cards,

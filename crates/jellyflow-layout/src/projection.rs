@@ -7,8 +7,8 @@ use jellyflow::{
 
 use crate::work::WorkBudget;
 use crate::{
-    LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutNodePosition, LayoutOptions, LayoutResult,
-    LayoutSpacing,
+    GroupPadding, LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutNodePosition, LayoutOptions,
+    LayoutResult, LayoutSpacing,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +55,8 @@ pub(crate) struct PreparedInput {
     pub direction: LayoutDirection,
     pub spacing: LayoutSpacing,
     pub margin: CanvasSize,
+    #[cfg(any(feature = "shoal", feature = "force"))]
+    pub group_padding: GroupPadding,
     pub nodes: Vec<PreparedNode>,
     pub edges: Vec<PreparedEdge>,
     pub anchor: Option<NodeId>,
@@ -277,6 +279,8 @@ impl PreparedRun {
                 direction: options.direction,
                 spacing: options.spacing,
                 margin: options.margin,
+                #[cfg(any(feature = "shoal", feature = "force"))]
+                group_padding: options.group_padding,
                 nodes: prepared,
                 edges,
                 anchor: options.anchor_node,
@@ -539,6 +543,11 @@ pub(crate) fn validate_options(options: &LayoutOptions) -> Result<(), LayoutErro
     {
         return Err(LayoutError::InvalidOptions(
             "spacing must be non-negative finite",
+        ));
+    }
+    if !options.group_padding.is_valid() {
+        return Err(LayoutError::InvalidOptions(
+            "group_padding must be non-negative finite",
         ));
     }
     Ok(())

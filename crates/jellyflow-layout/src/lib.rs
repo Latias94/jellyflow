@@ -142,6 +142,8 @@ pub struct LayoutOptions {
     /// Preserve this node's exact authored position when it participates in layout.
     pub anchor_node: Option<NodeId>,
     pub mindmap_mode: MindMapMode,
+    /// Padding applied around members of compound container frames during layout.
+    pub group_padding: GroupPadding,
     /// Include standalone container frames, which whole-canvas layout normally skips.
     /// Compound backends include membership and edge endpoints automatically.
     pub include_containers: bool,
@@ -165,6 +167,7 @@ impl Default for LayoutOptions {
             pinned_nodes: BTreeSet::new(),
             anchor_node: None,
             mindmap_mode: MindMapMode::default(),
+            group_padding: GroupPadding::default(),
             include_containers: false,
             swimlane_order: Vec::new(),
             max_work_steps: None,
@@ -297,6 +300,12 @@ impl LayoutOptions {
     #[must_use]
     pub const fn with_mindmap_mode(mut self, mode: MindMapMode) -> Self {
         self.mindmap_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_group_padding(mut self, padding: GroupPadding) -> Self {
+        self.group_padding = padding;
         self
     }
 

@@ -24,7 +24,7 @@ pub mod store;
 pub mod view;
 pub mod viewport;
 
-pub use animation::LayoutAnimator;
+pub use animation::{LayoutAnimator, LayoutSnapshot};
 pub use engine::CanvasEngine;
 pub use geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewRect, ViewSize};
 pub use ids::{EdgeId, GraphId, NodeId, PortId};

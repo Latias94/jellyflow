@@ -2800,3 +2800,151 @@ fn restored_folded_ancestor_keeps_proxy_edges_live_through_drag_resize_and_anima
         false,
     );
 }
+
+#[test]
+fn container_size_animation_protects_canonical_measurements_and_settles_without_idle_ticks() {
+    let mut graph = Graph::<(), (), ()>::new();
+    let mut frame = Node::new("frame", CanvasPoint::new(40.0, 40.0), ())
+        .with_fixed_size(CanvasSize::new(300.0, 200.0))
+        .with_z_index(-1);
+    frame.is_container = true;
+    let fid = graph.add_node(frame);
+    let mut store = GraphStore::new(graph);
+
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    engine.session.layout_animator_mut().duration_secs = 0.20;
+
+    let before = engine.capture_layout_rect_snapshot(&store);
+    assert!(
+        store
+            .apply_change_batch(&ChangeBatch::new(
+                vec![
+                    GraphChange::MoveNodes(vec![(fid, CanvasPoint::new(80.0, 60.0))]),
+                    GraphChange::ResizeNode {
+                        node: fid,
+                        sizing: NodeSizing::fixed(500.0, 320.0),
+                    },
+                ],
+                None,
+            ))
+            .applied
+    );
+    engine.sync(&store);
+    assert!(engine.animate_layout_from_rect_snapshot(&before, &store));
+    assert!(engine.session.needs_tick());
+
+    // Halfway through animation: size smoothly interpolated and canonical measurement protected.
+    let tick = engine.session.on_tick(
+        &store,
+        &mut engine.view,
+        0.10,
+        VIEWPORT,
+        &store.policy(),
+        None,
+    );
+    assert!(tick.needs_tick);
+    let (pres, plan) = engine.plan_frame(
+        &store,
+        &store.policy(),
+        RenderLayoutOptions::default().with_viewport_size(VIEWPORT),
+    );
+    let anim_size = pres
+        .node_size_overrides
+        .get(&fid)
+        .copied()
+        .expect("frame size override active mid-animation");
+    assert!(anim_size.width > 300.0 && anim_size.width < 500.0);
+    assert!(anim_size.height > 200.0 && anim_size.height < 320.0);
+    let item = plan
+        .backdrop_nodes
+        .iter()
+        .find(|n| n.id == fid)
+        .expect("frame in backdrop_nodes");
+    assert!(item.animating_size);
+    assert!(
+        !item.accepts_canonical_measurement(),
+        "animating container must not overwrite canonical measurements"
+    );
+
+    // Completing animation settles cleanly with zero idle ticks.
+    let done = engine.session.on_tick(
+        &store,
+        &mut engine.view,
+        0.15,
+        VIEWPORT,
+        &store.policy(),
+        None,
+    );
+    assert!(!done.needs_tick);
+    assert!(!engine.session.needs_tick());
+    let (_, settled_plan) = engine.plan_frame(
+        &store,
+        &store.policy(),
+        RenderLayoutOptions::default().with_viewport_size(VIEWPORT),
+    );
+    let settled_item = settled_plan
+        .backdrop_nodes
+        .iter()
+        .find(|n| n.id == fid)
+        .unwrap();
+    assert!(!settled_item.animating_size);
+    assert!(settled_item.accepts_canonical_measurement());
+    assert_eq!(settled_item.known_size, CanvasSize::new(500.0, 320.0));
+}
+
+#[test]
+fn keyboard_toggle_collapse_triggers_spawn_animation_and_engine_commands_work() {
+    let mut graph = Graph::<(), (), ()>::new();
+    let root = graph.add_node(card(1, 80.0, 100.0));
+    let mut child_node = card(2, 340.0, 100.0);
+    child_node.branch_parent = Some(root);
+    child_node.branch_side = BranchSide::Right;
+    let child = graph.add_node(child_node);
+    graph.add_edge(Edge::between_nodes(root, child).with_kind(EdgeKind::Structural));
+    let mut store = GraphStore::new(graph);
+
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    engine.select_node(&store, Some(root));
+
+    // Press F to fold -> child becomes hidden.
+    let _ = engine.session.on_key_action(
+        &store,
+        &mut engine.view,
+        CanvasKeyAction::ToggleCollapse,
+        &store.policy(),
+    );
+    assert!(!engine.view.is_node_effectively_visible(child));
+
+    // Press F again to unfold -> child reveals with spawn animation starting from parent anchor.
+    let effects = engine.session.on_key_action(
+        &store,
+        &mut engine.view,
+        CanvasKeyAction::ToggleCollapse,
+        &store.policy(),
+    );
+    assert!(engine.view.is_node_effectively_visible(child));
+    assert!(effects.needs_redraw);
+    assert!(
+        engine.session.needs_tick(),
+        "keyboard F unfold must animate revealed descendants"
+    );
+    assert_eq!(
+        engine
+            .session
+            .layout_animator()
+            .visual_pos(child, CanvasPoint::new(340.0, 100.0)),
+        CanvasPoint::new(80.0, 100.0)
+    );
+
+    // High-level CanvasEngine command helpers auto-sync and are atomic Undo steps.
+    assert!(engine.set_nodes_muted(&mut store, vec![child], true));
+    assert!(store.graph().nodes[&child].muted);
+    assert!(engine.set_nodes_locked(&mut store, vec![child], true));
+    assert_eq!(store.graph().nodes[&child].draggable, Some(false));
+    assert!(engine.dissolve_node(&mut store, child));
+    assert!(!store.graph().nodes.contains_key(&child));
+    assert!(store.undo());
+    assert!(store.graph().nodes.contains_key(&child));
+}
