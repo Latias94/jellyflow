@@ -1134,50 +1134,18 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
     /// Toggles the view-local collapse override for `node` and emits
     /// [`CanvasEvent::NodeFoldToggled`].
     pub fn toggle_collapse(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        let (collapsed, started) = {
+        let (changed, collapsed, started) = {
             let mut engine = self.engine.borrow_mut();
             let src = self.source.read(cx);
-            let Some(parent) = src.node(node) else {
-                return;
-            };
-            engine.sync(src);
-            let CanvasEngine { view, session } = &mut *engine;
-            let expanding = view.is_collapsed(node);
-            let reduce_motion = cx.reduce_motion();
-            let mut descendants = if (expanding && !reduce_motion)
-                || (!expanding && session.layout_animator().is_active())
-            {
-                view.descendants(node)
-            } else {
-                Vec::new()
-            };
-            if expanding {
-                descendants.retain(|&id| !view.is_node_effectively_visible(id));
-            }
-            if !view.set_view_collapsed(src, node, Some(!expanding)) {
-                return;
-            }
-            session.controller_mut().prune_hover(src, view);
-
-            let animator = session.layout_animator_mut();
-            animator.reduce_motion = reduce_motion;
-            let started = if expanding {
-                let anchor = animator.visual_pos(node, parent.pos);
-                let revealed = descendants
-                    .into_iter()
-                    .filter(|&id| view.is_node_effectively_visible(id))
-                    .filter_map(|id| src.node(id).map(|node| (id, node.pos)));
-                animator.animate_spawn_from(anchor, revealed)
-            } else {
-                for id in descendants {
-                    if !view.is_node_effectively_visible(id) {
-                        animator.cancel_node(id);
-                    }
-                }
-                false
-            };
-            (!expanding, started)
+            engine.set_reduce_motion(cx.reduce_motion());
+            let changed = engine.toggle_view_collapsed(src, node);
+            let collapsed = engine.view.is_collapsed(node);
+            let started = engine.session.needs_tick();
+            (changed, collapsed, started)
         };
+        if !changed {
+            return;
+        }
         self.prune_editing_node();
         if started {
             self.ensure_tick_scheduled(window, cx);
@@ -1240,7 +1208,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             let mut engine = self.engine.borrow_mut();
             let src = self.source.read(cx);
             engine.sync(src);
-            let before = engine.capture_layout_snapshot(src);
+            let before = engine.capture_layout_rect_snapshot(src);
             let changes = compute(src, &engine.view)?;
             (before, changes)
         };
@@ -1268,10 +1236,10 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
 
         let started = {
             let mut engine = self.engine.borrow_mut();
-            engine.session.layout_animator_mut().reduce_motion = cx.reduce_motion();
+            engine.set_reduce_motion(cx.reduce_motion());
             let src = self.source.read(cx);
             engine.sync(src);
-            engine.animate_layout_from(&before, src)
+            engine.animate_layout_from_rect_snapshot(&before, src)
         };
         cx.emit(FlowCanvasEvent::GraphMutated);
         if started {

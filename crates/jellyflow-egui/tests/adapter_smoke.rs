@@ -697,3 +697,90 @@ fn center_on_and_minimap_click_center_target_world_point() {
         "clicking near far-right node on minimap must center in positive far world space, got {center_world:?}"
     );
 }
+
+#[test]
+fn external_drag_and_drop_emits_splice_edge_or_canvas_drop_with_preview() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(40.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(340.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default().with_shader_graph_preset();
+    let egui = egui::Context::default();
+    let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+        ui.allocate_exact_size(vec2(100.0, 60.0) * ctx.zoom, Sense::hover());
+    };
+
+    // Frame 0 initializes viewport rect & routes.
+    let _ = run_frame(&egui, raw_frame(0.0, Vec::new()), |ui| {
+        let mut cb = FlowCanvasCallbacks::new(&mut draw);
+        canvas.show(ui, &mut store, &mut cb);
+    });
+
+    // Begin external drag from a palette chip and drag right onto the midpoint of `edge` (240, 150).
+    canvas.begin_external_drag(jellyflow_egui::ExternalDragPayload::new(
+        "mul",
+        "Multiply (f32)",
+    ));
+    let mid = pos2(240.0, 150.0);
+    let _ = run_frame(
+        &egui,
+        raw_frame(
+            0.05,
+            vec![
+                Event::PointerButton {
+                    pos: pos2(10.0, 10.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(mid),
+            ],
+        ),
+        |ui| {
+            let mut cb = FlowCanvasCallbacks::new(&mut draw);
+            canvas.show(ui, &mut store, &mut cb);
+        },
+    );
+    assert!(
+        canvas
+            .engine
+            .session
+            .drop_preview(&store, &canvas.engine.view)
+            .is_some(),
+        "hovering a wire during external drag must expose a live drop preview"
+    );
+
+    // Release primary button at edge midpoint -> emits authoritative ExternalDrop with SpliceEdge.
+    let mut got_drop = None;
+    let _ = run_frame(
+        &egui,
+        raw_frame(
+            0.10,
+            vec![Event::PointerButton {
+                pos: mid,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ),
+        |ui| {
+            let mut cb = FlowCanvasCallbacks::new(&mut draw);
+            got_drop = canvas.show(ui, &mut store, &mut cb).external_drop;
+        },
+    );
+    let drop = got_drop.expect("releasing external drag over canvas must emit ExternalDrop");
+    assert_eq!(drop.payload.id, "mul");
+    assert!(
+        matches!(drop.intent, jellyflow::DropIntent::SpliceEdge { edge: e, .. } if e == edge),
+        "expected DropIntent::SpliceEdge on {edge:?}, got {:?}",
+        drop.intent
+    );
+    assert!(canvas.active_external_drag().is_none());
+}

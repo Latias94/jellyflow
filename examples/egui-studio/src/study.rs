@@ -166,10 +166,11 @@ impl StudyScene {
 
     pub(crate) fn apply_layout(&mut self, mode: StudyLayoutMode) {
         self.layout_mode = mode;
-        let before = self.canvas.capture_layout_snapshot(&self.store);
+        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         if apply_mindmap_layout(&mut self.store, Some(&self.canvas.engine.view), mode) {
             self.canvas.engine.sync(&self.store);
-            self.canvas.animate_layout_from(&before, &self.store);
+            self.canvas
+                .animate_layout_from_rect_snapshot(&before, &self.store);
             let _ = self
                 .canvas
                 .fit_view(&self.store, 48.0, Some(ViewportTransition::millis(220)));

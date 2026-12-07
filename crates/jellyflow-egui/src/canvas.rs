@@ -1,14 +1,15 @@
 use egui::{
-    Align2, Area, Event, Id, Key, Order, PointerButton as EguiPointerButton, Pos2, Rect, Response,
-    Sense, Shape, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align2, Area, Color32, Event, FontId, Id, Key, Order, PointerButton as EguiPointerButton, Pos2,
+    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use jellyflow::{
     AxisSize, CanvasEngine, CanvasEvent, CanvasHitTarget, CanvasPoint, CanvasRect, CanvasSize,
     ChangeBatch, ConnectionEndpoint, ContextMenuRequest, CursorHint, DropIntent, EdgeId, EdgeKind,
     EmphasisMode, GraphChange, GraphCommandTarget, GraphSource, InputPreset, InteractionConfig,
-    MeasurementKind, NodeId, NodeLayoutItem, NodeLod, PointerButton, PointerCaptureEffect, PortId,
-    RenderLayoutOptions, RenderLayoutPlan, SelectionMode, SessionEffects, ToolMode, ViewDelta,
-    ViewPoint, ViewSize, ViewportBookmark, ViewportTransform, ViewportTransition, WireDrop,
+    MeasurementKind, MiniMapProjection, NodeId, NodeLayoutItem, PointerButton,
+    PointerCaptureEffect, PortId, RenderLayoutOptions, RenderLayoutPlan, SelectionMode,
+    SessionEffects, ToolMode, ViewDelta, ViewPoint, ViewSize, ViewportBookmark, ViewportTransform,
+    ViewportTransition, WireDrop,
 };
 use rustc_hash::FxHashMap;
 
@@ -20,6 +21,32 @@ use crate::node::{
 use crate::paint::{self, EdgePainter, Projection};
 use crate::theme::CanvasAppearance;
 
+/// Payload describing an external item dragged from a palette or sidebar into the canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalDragPayload {
+    pub id: String,
+    pub label: String,
+}
+
+impl ExternalDragPayload {
+    #[must_use]
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// Authoritative semantic drop emitted when an external drag payload is released over the canvas.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ExternalDrop {
+    pub payload: ExternalDragPayload,
+    pub intent: DropIntent,
+    pub canvas_pos: CanvasPoint,
+}
+
 /// Result emitted by [`FlowCanvasState::show`] for one immediate-mode frame.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -28,14 +55,17 @@ pub struct FlowCanvasResponse {
     pub events: Vec<CanvasEvent>,
     pub context_menu: Option<ContextMenuRequest>,
     pub dropped_wire: Option<WireDrop>,
+    pub external_drop: Option<ExternalDrop>,
     pub changed: bool,
     pub animated: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum ActiveCapture {
     Canvas(PointerButton),
-    MiniMap,
+    /// Frozen minimap world-to-panel projection captured at drag start so dragging near world
+    /// edges never jitters or drifts.
+    MiniMap(MiniMapProjection),
 }
 
 /// Persistent view, interaction, and animation state for an egui Jellyflow canvas.
@@ -45,6 +75,7 @@ pub struct FlowCanvasState {
     pub render_options: RenderLayoutOptions,
     pub reduce_motion: bool,
     editing_node: Option<NodeId>,
+    active_external_drag: Option<ExternalDragPayload>,
     capture: Option<ActiveCapture>,
     last_layout_plan: RenderLayoutPlan,
     last_nodrag_rects: Vec<Rect>,
@@ -72,6 +103,7 @@ impl FlowCanvasState {
             render_options: RenderLayoutOptions::default(),
             reduce_motion: false,
             editing_node: None,
+            active_external_drag: None,
             capture: None,
             last_layout_plan: RenderLayoutPlan::default(),
             last_nodrag_rects: Vec::new(),
@@ -190,14 +222,34 @@ impl FlowCanvasState {
         self.editing_node = None;
     }
 
+    /// Starts an external drag-and-drop operation (e.g. dragging an item from a side palette or
+    /// toolbar onto the canvas). While active, the canvas displays live drop-zone & edge-splice
+    /// previews and emits [`FlowCanvasResponse::external_drop`] upon primary button release.
+    pub fn begin_external_drag(&mut self, payload: ExternalDragPayload) {
+        self.editing_node = None;
+        self.active_external_drag = Some(payload);
+    }
+
+    /// Cancels any active external drag operation without emitting a drop.
+    pub fn cancel_external_drag(&mut self) {
+        if self.active_external_drag.take().is_some() {
+            let _ = self.engine.session.on_external_drag_cancel();
+        }
+    }
+
+    #[must_use]
+    pub fn active_external_drag(&self) -> Option<&ExternalDragPayload> {
+        self.active_external_drag.as_ref()
+    }
+
     #[must_use]
     pub fn can_navigate_back(&self) -> bool {
-        self.engine.session.viewport_history().can_go_back()
+        self.engine.can_navigate_back()
     }
 
     #[must_use]
     pub fn can_navigate_forward(&self) -> bool {
-        self.engine.session.viewport_history().can_go_forward()
+        self.engine.can_navigate_forward()
     }
 
     pub fn navigate_to(
@@ -205,41 +257,23 @@ impl FlowCanvasState {
         target: ViewportTransform,
         transition: Option<ViewportTransition>,
     ) {
-        let transition = if self.reduce_motion { None } else { transition };
-        let _ = self
-            .engine
-            .session
-            .navigate_to(&mut self.engine.view, target, transition);
+        self.engine.set_reduce_motion(self.reduce_motion);
+        let _ = self.engine.navigate_to(target, transition);
     }
 
     pub fn navigate_back(&mut self, transition: Option<ViewportTransition>) -> bool {
-        if !self.can_navigate_back() {
-            return false;
-        }
-        let transition = if self.reduce_motion { None } else { transition };
-        let _ = self
-            .engine
-            .session
-            .navigate_back(&mut self.engine.view, transition);
-        true
+        self.engine.set_reduce_motion(self.reduce_motion);
+        self.engine.navigate_back(transition)
     }
 
     pub fn navigate_forward(&mut self, transition: Option<ViewportTransition>) -> bool {
-        if !self.can_navigate_forward() {
-            return false;
-        }
-        let transition = if self.reduce_motion { None } else { transition };
-        let _ = self
-            .engine
-            .session
-            .navigate_forward(&mut self.engine.view, transition);
-        true
+        self.engine.set_reduce_motion(self.reduce_motion);
+        self.engine.navigate_forward(transition)
     }
 
     #[must_use]
     pub fn capture_bookmark(&self, name: impl Into<String>) -> ViewportBookmark {
-        ViewportBookmark::new(name, self.engine.view.viewport)
-            .with_focus_root(self.engine.view.focus_root())
+        self.engine.capture_bookmark(name)
     }
 
     pub fn restore_bookmark<S: GraphSource + ?Sized>(
@@ -248,8 +282,8 @@ impl FlowCanvasState {
         bookmark: &ViewportBookmark,
         transition: Option<ViewportTransition>,
     ) {
-        let _ = self.engine.view.set_focus_root(source, bookmark.focus_root);
-        self.navigate_to(bookmark.viewport, transition);
+        self.engine.set_reduce_motion(self.reduce_motion);
+        self.engine.restore_bookmark(source, bookmark, transition);
     }
 
     pub fn fit_view<S: GraphSource + ?Sized>(
@@ -261,55 +295,25 @@ impl FlowCanvasState {
         let Some(rect) = self.last_viewport_rect else {
             return false;
         };
-        let size = ViewSize::new(rect.width(), rect.height());
-        if !size.is_positive_finite() {
-            return false;
-        }
-        self.engine.sync(source);
-        let cfg = self.engine.session.controller().config;
-        let prev = self.engine.view.viewport;
-        if !self
-            .engine
-            .view
-            .fit_view(source, size, padding_px, cfg.min_zoom, cfg.max_zoom, false)
-        {
-            return false;
-        }
-        let target = self.engine.view.viewport;
-        self.engine.view.viewport = prev;
-        self.navigate_to(target, transition);
-        true
+        self.engine.set_reduce_motion(self.reduce_motion);
+        self.engine.fit_view(
+            source,
+            ViewSize::new(rect.width(), rect.height()),
+            padding_px,
+            transition,
+        )
     }
 
     pub fn zoom_by(&mut self, factor: f32, transition: Option<ViewportTransition>) {
         let Some(rect) = self.last_viewport_rect else {
             return;
         };
-        let center = ViewPoint::new(rect.width() * 0.5, rect.height() * 0.5);
-        let cfg = self.engine.session.controller().config;
-        let current = self.engine.view.viewport;
-        let next_zoom = (current.zoom * factor).clamp(cfg.min_zoom, cfg.max_zoom);
-        if let Some(target) = jellyflow::zoom_viewport(
-            current,
-            center,
-            next_zoom,
-            cfg.min_zoom,
-            cfg.max_zoom,
-            jellyflow::ViewportConstraints::default(),
-        ) {
-            let transition = if self.reduce_motion { None } else { transition };
-            if let Some(tr) = transition {
-                let _ = self
-                    .engine
-                    .session
-                    .animate_viewport_to(&mut self.engine.view, target, tr);
-            } else {
-                let _ = self
-                    .engine
-                    .session
-                    .set_viewport(&mut self.engine.view, target);
-            }
-        }
+        self.engine.set_reduce_motion(self.reduce_motion);
+        let _ = self.engine.zoom_by(
+            ViewSize::new(rect.width(), rect.height()),
+            factor,
+            transition,
+        );
     }
 
     /// Centers the camera on `world` at `zoom` (clamped to the active interaction config).
@@ -322,20 +326,13 @@ impl FlowCanvasState {
         let Some(rect) = self.last_viewport_rect else {
             return false;
         };
-        if !world.x.is_finite() || !world.y.is_finite() || !zoom.is_finite() {
-            return false;
-        }
-        let cfg = self.engine.session.controller().config;
-        let zoom = zoom.clamp(cfg.min_zoom, cfg.max_zoom);
-        let pan = CanvasPoint::new(
-            rect.width() * 0.5 / zoom - world.x,
-            rect.height() * 0.5 / zoom - world.y,
-        );
-        let Some(target) = ViewportTransform::new(pan, zoom) else {
-            return false;
-        };
-        self.navigate_to(target, transition);
-        true
+        self.engine.set_reduce_motion(self.reduce_motion);
+        self.engine.center_on(
+            ViewSize::new(rect.width(), rect.height()),
+            world,
+            zoom,
+            transition,
+        )
     }
 
     pub fn set_view_collapsed<S: GraphSource + ?Sized>(
@@ -344,47 +341,12 @@ impl FlowCanvasState {
         node: NodeId,
         collapsed: Option<bool>,
     ) -> bool {
-        self.engine.sync(source);
-        let Some(parent) = source.node(node) else {
-            return false;
-        };
-        let was_collapsed = self.engine.view.is_collapsed(node);
-        let target_collapsed = collapsed.unwrap_or(parent.collapsed);
-        let expanding = was_collapsed && !target_collapsed;
-        let mut descendants = if expanding || target_collapsed {
-            self.engine.view.descendants(node)
-        } else {
-            Vec::new()
-        };
-        if expanding {
-            descendants.retain(|&id| !self.engine.view.is_node_effectively_visible(id));
+        self.engine.set_reduce_motion(self.reduce_motion);
+        let changed = self.engine.set_view_collapsed(source, node, collapsed);
+        if changed {
+            self.prune_editing_node(source);
         }
-        if !self.engine.view.set_view_collapsed(source, node, collapsed) {
-            return false;
-        }
-        self.engine
-            .session
-            .controller_mut()
-            .prune_hover(source, &self.engine.view);
-
-        let animator = self.engine.session.layout_animator_mut();
-        animator.reduce_motion = self.reduce_motion;
-        if expanding {
-            let anchor = animator.visual_pos(node, parent.pos);
-            let revealed = descendants
-                .into_iter()
-                .filter(|&id| self.engine.view.is_node_effectively_visible(id))
-                .filter_map(|id| source.node(id).map(|n| (id, n.pos)));
-            animator.animate_spawn_from(anchor, revealed);
-        } else {
-            for id in descendants {
-                if !self.engine.view.is_node_effectively_visible(id) {
-                    animator.cancel_node(id);
-                }
-            }
-        }
-        self.prune_editing_node(source);
-        true
+        changed
     }
 
     pub fn toggle_view_collapsed<S: GraphSource + ?Sized>(
@@ -392,9 +354,12 @@ impl FlowCanvasState {
         source: &S,
         node: NodeId,
     ) -> bool {
-        self.engine.sync(source);
-        let collapsed = self.engine.view.is_collapsed(node);
-        self.set_view_collapsed(source, node, Some(!collapsed))
+        self.engine.set_reduce_motion(self.reduce_motion);
+        let changed = self.engine.toggle_view_collapsed(source, node);
+        if changed {
+            self.prune_editing_node(source);
+        }
+        changed
     }
 
     pub fn set_focus_root<S: GraphSource + ?Sized>(
@@ -402,8 +367,7 @@ impl FlowCanvasState {
         source: &S,
         root: Option<NodeId>,
     ) -> bool {
-        self.engine.sync(source);
-        let changed = self.engine.view.set_focus_root(source, root);
+        let changed = self.engine.set_focus_root(source, root);
         if changed {
             self.prune_editing_node(source);
         }
@@ -411,15 +375,7 @@ impl FlowCanvasState {
     }
 
     pub fn select_node<S: GraphSource + ?Sized>(&mut self, source: &S, node: Option<NodeId>) {
-        self.engine.sync(source);
-        if let Some(id) = node {
-            self.engine
-                .view
-                .selection
-                .select_node(id, SelectionMode::Replace);
-        } else {
-            self.engine.view.selection.clear();
-        }
+        self.engine.select_node(source, node);
     }
 
     #[must_use]
@@ -430,13 +386,31 @@ impl FlowCanvasState {
         self.engine.capture_layout_snapshot(source)
     }
 
+    #[must_use]
+    pub fn capture_layout_rect_snapshot<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> jellyflow::LayoutSnapshot {
+        self.engine.capture_layout_rect_snapshot(source)
+    }
+
     pub fn animate_layout_from<S: GraphSource + ?Sized>(
         &mut self,
         before: &FxHashMap<NodeId, CanvasPoint>,
         source: &S,
     ) -> bool {
-        self.engine.session.layout_animator_mut().reduce_motion = self.reduce_motion;
+        self.engine.set_reduce_motion(self.reduce_motion);
         self.engine.animate_layout_from(before, source)
+    }
+
+    pub fn animate_layout_from_rect_snapshot<S: GraphSource + ?Sized>(
+        &mut self,
+        before: &jellyflow::LayoutSnapshot,
+        source: &S,
+    ) -> bool {
+        self.engine.set_reduce_motion(self.reduce_motion);
+        self.engine
+            .animate_layout_from_rect_snapshot(before, source)
     }
 
     fn prune_editing_node<S: GraphSource + ?Sized>(&mut self, source: &S) {
@@ -470,6 +444,7 @@ impl FlowCanvasState {
         let mut events = Vec::new();
         let mut context_menu = None;
         let mut dropped_wire = None;
+        let mut external_drop = None;
         let mut changed = false;
 
         // 1. Advance active camera / layout / auto-pan animations before planning the frame.
@@ -516,6 +491,7 @@ impl FlowCanvasState {
             &mut events,
             &mut context_menu,
             &mut dropped_wire,
+            &mut external_drop,
             &mut changed,
         );
 
@@ -658,6 +634,30 @@ impl FlowCanvasState {
             callbacks,
         );
 
+        // 8. Paint floating ghost chip at cursor while an external drag payload is in flight.
+        if let Some(payload) = &self.active_external_drag
+            && let Some(pos) = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+        {
+            let ghost_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                Order::Tooltip,
+                ui.make_persistent_id("jellyflow-external-drag-ghost"),
+            ));
+            let font = FontId::proportional(11.5);
+            let galley = ghost_painter.layout_no_wrap(payload.label.clone(), font, Color32::WHITE);
+            let pill_size = galley.size() + vec2(18.0, 10.0);
+            let pill_rect = Rect::from_min_size(pos + vec2(14.0, 14.0), pill_size);
+            ghost_painter.rect(
+                pill_rect,
+                6,
+                Color32::from_rgba_unmultiplied(30, 42, 66, 232),
+                Stroke::new(1.2, self.appearance.theme.accent),
+                StrokeKind::Inside,
+            );
+            ghost_painter.galley(pill_rect.min + vec2(9.0, 5.0), galley, Color32::WHITE);
+        }
+
         self.last_layout_plan = plan;
         self.last_nodrag_rects = nodrag_rects;
 
@@ -673,6 +673,7 @@ impl FlowCanvasState {
                 .is_some_and(|p| self.last_nodrag_rects.iter().any(|r| r.contains(p)));
         let egui_owns_drag = ui.ctx().dragged_id().is_some();
         if self.capture.is_some()
+            || self.active_external_drag.is_some()
             || ((response.hovered() || response.contains_pointer())
                 && !pointer_over_nodrag
                 && !egui_owns_drag)
@@ -690,6 +691,7 @@ impl FlowCanvasState {
             events,
             context_menu,
             dropped_wire,
+            external_drop,
             changed,
             animated,
         }
@@ -739,15 +741,16 @@ impl FlowCanvasState {
 
         let fixed_w = matches!(item.sizing.width, AxisSize::Fixed { .. });
         let fixed_h = matches!(item.sizing.height, AxisSize::Fixed { .. });
+        let canonical = item.accepts_canonical_measurement();
         let child_rect = Rect::from_min_size(
             origin,
             vec2(
-                if fixed_w || item.lod != NodeLod::Full || item.resizing {
+                if fixed_w || !canonical {
                     init_size.x
                 } else {
                     canvas_rect.width().max(init_size.x)
                 },
-                if fixed_h || item.lod != NodeLod::Full || item.resizing {
+                if fixed_h || !canonical {
                     init_size.y
                 } else {
                     canvas_rect.height().max(init_size.y)
@@ -781,7 +784,7 @@ impl FlowCanvasState {
         }
 
         // Canonical measurement protection: only Full-LOD resting nodes update canonical sizes & ports.
-        if item.lod == NodeLod::Full && !item.resizing {
+        if item.accepts_canonical_measurement() {
             let width = match item.sizing.width {
                 AxisSize::Fixed { value } => value,
                 _ => (used.width() / zoom).max(1.0),
@@ -810,7 +813,7 @@ impl FlowCanvasState {
         item: &NodeLayoutItem,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
     ) -> Option<(NodeId, CanvasRect, Vec<jellyflow::MeasuredPort>)> {
-        if item.lod != NodeLod::Full || item.resizing {
+        if !item.accepts_canonical_measurement() {
             return None;
         }
         let origin = pos2(canvas_rect.right() + 64.0, canvas_rect.bottom() + 64.0);
@@ -1033,23 +1036,154 @@ impl FlowCanvasState {
         events: &mut Vec<CanvasEvent>,
         context_menu: &mut Option<ContextMenuRequest>,
         dropped_wire: &mut Option<WireDrop>,
+        external_drop: &mut Option<ExternalDrop>,
         changed: &mut bool,
     ) {
         let ctx = ui.ctx().clone();
-        let (input_events, pointer_pos, egui_mods, scroll_delta, zoom_delta) = ctx.input(|i| {
-            (
-                i.events.clone(),
-                i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
-                i.modifiers,
-                i.smooth_scroll_delta,
-                i.zoom_delta(),
-            )
-        });
+        let (input_events, pointer_pos, primary_down, egui_mods, scroll_delta, zoom_delta) = ctx
+            .input(|i| {
+                (
+                    i.events.clone(),
+                    i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
+                    i.pointer.primary_down(),
+                    i.modifiers,
+                    i.smooth_scroll_delta,
+                    i.zoom_delta(),
+                )
+            });
         let mods = input::modifiers(egui_mods);
         let policy = target.policy();
         let viewport_size = projection.size();
         let over_canvas = pointer_pos.is_some_and(|p| projection.rect.contains(p))
             && (response.hovered() || response.contains_pointer() || self.capture.is_some());
+
+        // Handle active external drag-and-drop (e.g. palette -> canvas wire splice / container drop).
+        if self.active_external_drag.is_some() {
+            if input_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            }) {
+                self.cancel_external_drag();
+                return;
+            }
+            let release_pos = input_events.iter().find_map(|ev| match *ev {
+                Event::PointerButton {
+                    pos,
+                    button: EguiPointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some(pos),
+                _ => None,
+            });
+            if release_pos.is_some() || !primary_down {
+                let payload = self.active_external_drag.take();
+                let drop_pos = release_pos.or(pointer_pos);
+                if let (Some(payload), Some(pos)) = (payload, drop_pos)
+                    && projection.rect.contains(pos)
+                {
+                    let view_pos = projection.local(pos);
+                    let canvas_pos = self
+                        .engine
+                        .view
+                        .viewport
+                        .canvas_point_at_screen(view_pos)
+                        .unwrap_or_default();
+                    let effects = {
+                        let CanvasEngine { view, session } = &mut self.engine;
+                        if !session.controller().is_external_dragging() {
+                            let _ = session.on_external_drag_enter(
+                                target,
+                                view,
+                                view_pos,
+                                Some(payload.id.clone()),
+                            );
+                        }
+                        session.on_external_drag_drop(target, view, view_pos)
+                    };
+                    let committed = effects.events.iter().find_map(|ev| match ev {
+                        CanvasEvent::DropCommitted {
+                            preview,
+                            external_payload_id: Some(_),
+                            ..
+                        } => Some(*preview),
+                        _ => None,
+                    });
+                    self.apply_session_effects(
+                        target,
+                        callbacks,
+                        effects,
+                        events,
+                        context_menu,
+                        dropped_wire,
+                        changed,
+                    );
+                    if let Some(preview) = committed {
+                        let final_canvas_pos = match preview.intent {
+                            DropIntent::Canvas { pos: p } => p,
+                            _ => canvas_pos,
+                        };
+                        *external_drop = Some(ExternalDrop {
+                            payload,
+                            intent: preview.intent,
+                            canvas_pos: final_canvas_pos,
+                        });
+                    }
+                } else {
+                    let effects = self.engine.session.on_external_drag_cancel();
+                    self.apply_session_effects(
+                        target,
+                        callbacks,
+                        effects,
+                        events,
+                        context_menu,
+                        dropped_wire,
+                        changed,
+                    );
+                }
+                return;
+            }
+            if let Some(pos) = pointer_pos {
+                if projection.rect.contains(pos) {
+                    let view_pos = projection.local(pos);
+                    let payload_id = self.active_external_drag.as_ref().map(|p| p.id.clone());
+                    let effects = {
+                        let CanvasEngine { view, session } = &mut self.engine;
+                        if !session.controller().is_external_dragging() {
+                            let _ =
+                                session.on_external_drag_enter(target, view, view_pos, payload_id);
+                        }
+                        session.on_external_drag_move(target, view, view_pos, viewport_size)
+                    };
+                    self.apply_session_effects(
+                        target,
+                        callbacks,
+                        effects,
+                        events,
+                        context_menu,
+                        dropped_wire,
+                        changed,
+                    );
+                } else if self.engine.session.controller().is_external_dragging() {
+                    let effects = self.engine.session.on_external_drag_cancel();
+                    self.apply_session_effects(
+                        target,
+                        callbacks,
+                        effects,
+                        events,
+                        context_menu,
+                        dropped_wire,
+                        changed,
+                    );
+                }
+            }
+            return;
+        }
 
         // Release focus when clicking outside the canvas viewport.
         if ctx.input(|i| i.pointer.any_pressed())
@@ -1090,13 +1224,23 @@ impl FlowCanvasState {
                         continue;
                     }
                     self.focused = true;
-                    // Minimap click/drag pans camera immediately.
+                    // Minimap click/drag freezes projection for the duration of the gesture.
                     if button == EguiPointerButton::Primary
                         && let Some(mm_rect) = paint::minimap_rect(projection.rect, self.appearance)
                         && mm_rect.contains(pos)
                     {
-                        self.capture = Some(ActiveCapture::MiniMap);
-                        self.pan_via_minimap(target, projection, mm_rect, pos);
+                        let presentation =
+                            self.engine.session.presentation(target, &self.engine.view);
+                        if let Some(map) = paint::minimap_projection(
+                            target,
+                            &self.engine.view,
+                            &presentation,
+                            projection,
+                            mm_rect,
+                        ) {
+                            self.capture = Some(ActiveCapture::MiniMap(map));
+                            self.pan_via_minimap_projection(map, projection, pos);
+                        }
                         continue;
                     }
                     // Avoid intercepting clicks meant for floating foreground widgets / popups.
@@ -1166,7 +1310,7 @@ impl FlowCanvasState {
                     pressed: false,
                     ..
                 } => {
-                    if self.capture == Some(ActiveCapture::MiniMap)
+                    if matches!(self.capture, Some(ActiveCapture::MiniMap(_)))
                         && button == EguiPointerButton::Primary
                     {
                         self.capture = None;
@@ -1210,11 +1354,8 @@ impl FlowCanvasState {
                 }
                 Event::PointerMoved(pos) => {
                     saw_pointer_move = true;
-                    if self.capture == Some(ActiveCapture::MiniMap) {
-                        if let Some(mm_rect) = paint::minimap_rect(projection.rect, self.appearance)
-                        {
-                            self.pan_via_minimap(target, projection, mm_rect, pos);
-                        }
+                    if let Some(ActiveCapture::MiniMap(frozen)) = self.capture {
+                        self.pan_via_minimap_projection(frozen, projection, pos);
                         continue;
                     }
                     if self.capture.is_none() && !projection.rect.contains(pos) {
@@ -1541,23 +1682,12 @@ impl FlowCanvasState {
         session.on_canvas_pointer_down(target, view, button, view_pos, mods, policy)
     }
 
-    fn pan_via_minimap<T: GraphSource + ?Sized>(
+    fn pan_via_minimap_projection(
         &mut self,
-        source: &T,
+        map: MiniMapProjection,
         projection: Projection,
-        mm_rect: Rect,
         pos: Pos2,
     ) {
-        let presentation = self.engine.session.presentation(source, &self.engine.view);
-        let Some(map) = paint::minimap_projection(
-            source,
-            &self.engine.view,
-            &presentation,
-            projection,
-            mm_rect,
-        ) else {
-            return;
-        };
         let local = projection.local(pos);
         let world = map.minimap_to_canvas(local);
         let pan = map.viewport_pan_for_center(world, self.engine.view.viewport, projection.size());
@@ -1590,35 +1720,17 @@ impl FlowCanvasState {
         }
         self.cursor = effects.cursor;
 
-        // Atomic drop-on-edge splicing in the exact same ChangeBatch / Undo step.
-        let mut batch: ChangeBatch = effects.batch;
-        if let Some(resolver) = callbacks.edge_splice.as_mut() {
-            for ev in &effects.events {
-                if let CanvasEvent::DropCommitted {
-                    preview,
-                    dragged_nodes,
-                    external_payload_id: None,
-                } = ev
-                    && let DropIntent::SpliceEdge { edge, .. } = preview.intent
-                    && dragged_nodes.len() == 1
-                    && let Some((in_anchor, out_anchor)) = resolver(target, edge, dragged_nodes[0])
-                {
-                    batch.changes.push(GraphChange::SpliceNodeOntoEdge {
-                        edge,
-                        node: dragged_nodes[0],
-                        in_anchor,
-                        out_anchor,
-                    });
-                }
-            }
-        }
-
-        if !batch.is_empty() {
-            let report = target.apply_change_batch(&batch);
-            if report.applied {
-                self.engine.sync(target);
-                *changed = true;
-            }
+        // Atomic drop-on-edge splicing in the exact same ChangeBatch / Undo step via `CanvasEngine`.
+        let report = match callbacks.edge_splice.as_mut() {
+            Some(resolver) => self.engine.apply_effects_with_splice(
+                target,
+                &effects,
+                Some(|t: &T, e, n| resolver(t, e, n)),
+            ),
+            None => self.engine.apply_effects(target, &effects),
+        };
+        if report.is_some_and(|r| r.applied) {
+            *changed = true;
         }
 
         for ev in effects.events {

@@ -6,15 +6,16 @@ use egui::{
 };
 use jellyflow::{
     CanvasEvent, CanvasPoint, CanvasSize, ChangeBatch, ConnectionEndpoint, ContextMenuRequest,
-    Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph,
+    DropIntent, Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph,
     GraphChange, GraphPolicy, GraphStore, HandlePosition, Node, NodeEmphasis, NodeId, NodeLod,
     NodeSizing, Port, PortDirection, PortId, ToolMode, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget,
-    FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
-    dissolve_node_in_target, set_nodes_locked_in_target, set_nodes_muted_in_target,
+    ExternalDragPayload, ExternalDrop, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext, ScreenOverlay,
+    SelectionOverlayContext, dissolve_node_in_target, set_nodes_locked_in_target,
+    set_nodes_muted_in_target,
 };
 use jellyflow_layout::{
     GroupPadding, LayoutAlgorithm, LayoutDirection, LayoutOptions, LayoutSpacing,
@@ -250,7 +251,7 @@ impl ShaderScene {
     }
 
     pub(crate) fn run_shoal_layout(&mut self, animate: bool) -> bool {
-        let before = self.canvas.capture_layout_snapshot(&self.store);
+        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         let opts = LayoutOptions::from_view(&self.store, &self.canvas.engine.view)
             .with_direction(LayoutDirection::LeftToRight)
             .with_spacing(LayoutSpacing {
@@ -294,7 +295,8 @@ impl ShaderScene {
         if applied {
             self.canvas.engine.sync(&self.store);
             if animate {
-                self.canvas.animate_layout_from(&before, &self.store);
+                self.canvas
+                    .animate_layout_from_rect_snapshot(&before, &self.store);
                 let _ =
                     self.canvas
                         .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
@@ -306,7 +308,7 @@ impl ShaderScene {
     }
 
     pub(crate) fn scramble_nodes(&mut self) {
-        let before = self.canvas.capture_layout_snapshot(&self.store);
+        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         let mut ids: Vec<NodeId> = self
             .store
             .graph()
@@ -344,7 +346,8 @@ impl ShaderScene {
             .applied
         {
             self.canvas.engine.sync(&self.store);
-            self.canvas.animate_layout_from(&before, &self.store);
+            self.canvas
+                .animate_layout_from_rect_snapshot(&before, &self.store);
             let _ = self
                 .canvas
                 .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
@@ -354,13 +357,13 @@ impl ShaderScene {
         }
     }
 
-    fn spawn_math_node(&mut self, kind: ShaderKind, title: &str) {
-        self.spawn_counter += 1;
-        let pos = CanvasPoint::new(
-            420.0 + (self.spawn_counter % 4) as f32 * 30.0,
-            260.0 + (self.spawn_counter % 3) as f32 * 24.0,
-        );
-        let node = Node::new(
+    fn make_math_node(
+        kind: ShaderKind,
+        title: &str,
+        pos: CanvasPoint,
+        container: Option<NodeId>,
+    ) -> (Node<ShaderNode>, [Port<ShaderPort>; 2]) {
+        let mut node = Node::new(
             "shader",
             pos,
             ShaderNode {
@@ -372,6 +375,7 @@ impl ShaderScene {
             },
         )
         .with_sizing(NodeSizing::fixed_width(150.0));
+        node.container = container;
         let nid = node.id;
         let in_port = Port::with_data(
             nid,
@@ -393,14 +397,85 @@ impl ShaderScene {
                 slot: 0,
             },
         );
-        if self
-            .store
-            .add_node_with_ports(node, [in_port, out_port])
-            .is_ok()
-        {
+        (node, [in_port, out_port])
+    }
+
+    fn spawn_math_node(&mut self, kind: ShaderKind, title: &str) {
+        self.spawn_counter += 1;
+        let pos = CanvasPoint::new(
+            420.0 + (self.spawn_counter % 4) as f32 * 30.0,
+            260.0 + (self.spawn_counter % 3) as f32 * 24.0,
+        );
+        let (node, ports) = Self::make_math_node(kind, title, pos, None);
+        let nid = node.id;
+        if self.store.add_node_with_ports(node, ports).is_ok() {
             self.canvas.select_node(&self.store, Some(nid));
             self.status =
                 format!("Spawned {title} — drag it onto any f32 wire to splice atomically.");
+        }
+    }
+
+    fn handle_external_drop(&mut self, drop: ExternalDrop) {
+        let (kind, title) = match drop.payload.id.as_str() {
+            "inv" => (ShaderKind::Invert, "One Minus"),
+            _ => (ShaderKind::Multiply, "Multiply"),
+        };
+        let pos = CanvasPoint::new(drop.canvas_pos.x - 75.0, drop.canvas_pos.y - 36.0);
+        if let DropIntent::SpliceEdge { edge, .. } = drop.intent {
+            let can_splice = self.store.graph().edges.get(&edge).is_some_and(|e| {
+                let g = self.store.graph();
+                let src_ok = match e.source_anchor {
+                    EdgeAnchor::Port(p) => g
+                        .ports
+                        .get(&p)
+                        .is_some_and(|pt| PortType::can_connect(pt.data.ty, PortType::Float)),
+                    _ => false,
+                };
+                let dst_ok = match e.target_anchor {
+                    EdgeAnchor::Port(p) => g
+                        .ports
+                        .get(&p)
+                        .is_some_and(|pt| PortType::can_connect(PortType::Float, pt.data.ty)),
+                    _ => false,
+                };
+                src_ok && dst_ok
+            });
+            if can_splice {
+                let (node, ports) = Self::make_math_node(kind, title, pos, None);
+                let nid = node.id;
+                let in_id = ports[0].id;
+                let out_id = ports[1].id;
+                if self
+                    .store
+                    .insert_node_onto_edge(
+                        edge,
+                        node,
+                        ports,
+                        EdgeAnchor::Port(in_id),
+                        EdgeAnchor::Port(out_id),
+                    )
+                    .is_ok()
+                {
+                    self.canvas.select_node(&self.store, Some(nid));
+                    self.status =
+                        format!("Dropped & spliced {title} directly onto wire (1 atomic Undo).");
+                    return;
+                }
+            }
+        }
+        let container = match drop.intent {
+            DropIntent::InsideContainer { container } => Some(container),
+            _ => None,
+        };
+        let (node, ports) = Self::make_math_node(kind, title, pos, container);
+        let nid = node.id;
+        if self.store.add_node_with_ports(node, ports).is_ok() {
+            self.canvas.select_node(&self.store, Some(nid));
+            self.status = if container.is_some() {
+                format!("Dropped {title} inside comment frame.")
+            } else {
+                format!("Dropped {title} onto canvas.")
+            };
         }
     }
 
@@ -528,10 +603,26 @@ impl ShaderScene {
             {
                 self.scramble_nodes();
             }
-            if ui.button("+ Mul").clicked() {
+            let mul_resp = ui
+                .add(egui::Button::new("+ Mul").sense(Sense::click_and_drag()))
+                .on_hover_text(
+                    "Click to spawn Multiply, or drag directly onto any f32 wire to splice",
+                );
+            if mul_resp.drag_started() {
+                self.canvas
+                    .begin_external_drag(ExternalDragPayload::new("mul", "Multiply (f32)"));
+            } else if mul_resp.clicked() {
                 self.spawn_math_node(ShaderKind::Multiply, "Multiply");
             }
-            if ui.button("+ Inv").clicked() {
+            let inv_resp = ui
+                .add(egui::Button::new("+ Inv").sense(Sense::click_and_drag()))
+                .on_hover_text(
+                    "Click to spawn One Minus, or drag directly onto any f32 wire to splice",
+                );
+            if inv_resp.drag_started() {
+                self.canvas
+                    .begin_external_drag(ExternalDragPayload::new("inv", "One Minus (f32)"));
+            } else if inv_resp.clicked() {
                 self.spawn_math_node(ShaderKind::Invert, "One Minus");
             }
             if ui.selectable_label(self.animate_flow, "Flow").clicked() {
@@ -1086,6 +1177,9 @@ impl ShaderScene {
             ctx.request_repaint();
         }
 
+        if let Some(ext_drop) = resp.external_drop {
+            self.handle_external_drop(ext_drop);
+        }
         if let Some(commit) = rename_commit {
             self.commit_rename(commit);
         }
