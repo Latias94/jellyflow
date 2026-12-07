@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui_kit::base::TextSelection;
+use gpui_kit::base::{ElementExt as _, TextSelection};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, InteractiveElement as _,
     Keystroke, Modifiers, ParentElement as _, Point, StatefulInteractiveElement as _, Styled as _,
@@ -11,12 +11,13 @@ use jellyflow::{
     CanvasEvent, CanvasPoint, ChangeApplyReport, ChangeBatch, ConnectionEndpoint, Edge, EdgeAnchor,
     EdgeFacts, EdgeKind, Graph, GraphChange, GraphCommandTarget, GraphRevisions, GraphSource,
     GraphStore, HandlePosition, Node, NodeFacts, NodeId, NodeSizing, Port, PortDirection,
-    PortFacts, PortId, ToolMode, ViewportTransform,
+    PortFacts, PortId, ToolMode, ViewportTransform, ViewportTransition,
 };
 use jellyflow_gpui::{
     CanvasAppearance, CanvasDataSource, CanvasTheme, EdgeStyle, EdgeStyleTarget,
     ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapPlacement, NodeViewCache,
-    edge_splice_resolver, edge_style_resolver, node_renderer,
+    edge_hover_action_renderer, edge_splice_resolver, edge_style_resolver,
+    node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,
 };
 use rustc_hash::FxHashSet;
 
@@ -1425,4 +1426,310 @@ fn stress_gpui_2000_node_virtualization_minimap_resolver_and_interaction_churn(
         !vcx.read(|cx| canvas.read(cx).engine().session.needs_tick()),
         "2,000-node GPUI canvas must maintain zero idle frame ticks at rest"
     );
+}
+
+#[gpui_kit::test]
+fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(Node::new("card", CanvasPoint::new(24.0, 12.0), ()));
+    let b = graph.add_node(Node::new("card", CanvasPoint::new(324.0, 12.0), ()));
+    let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(jellyflow::EdgeRoute::Straight));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let renderer =
+        node_renderer(|_src: &Entity<GraphStore>, _, _, _| div().w(px(120.0)).h(px(64.0)));
+    let toolbar_bounds = Rc::new(Cell::new(None::<Bounds<gpui_kit::Pixels>>));
+    let toolbar_clicks = Rc::new(Cell::new(0));
+    let edge_clicks = Rc::new(Cell::new(0));
+    let node_chrome = Rc::new(Cell::new(None));
+    let (_, mut vcx, canvas) = mount_canvas(cx, {
+        let toolbar_bounds = toolbar_bounds.clone();
+        let toolbar_clicks = toolbar_clicks.clone();
+        let edge_clicks = edge_clicks.clone();
+        let node_chrome = node_chrome.clone();
+        move |cx| {
+            let canvas = cx.entity().downgrade();
+            FlowCanvas::new("screen-chrome", store, renderer, cx)
+                .with_selection_overlay_renderer(selection_overlay_renderer(
+                    move |_, ctx, _, app| {
+                        let canvas = canvas.upgrade().unwrap();
+                        assert!(canvas.read(app).engine().view.selection.nodes.contains(&a));
+                        assert_eq!(ctx.selected_nodes, [a]);
+                        assert_eq!(ctx.zoom, 1.0);
+                        assert_eq!(ctx.bounds.size, jellyflow::ViewSize::new(120.0, 64.0));
+                        let bounds = toolbar_bounds.clone();
+                        let clicks = toolbar_clicks.clone();
+                        div()
+                            .on_prepaint(move |rect, _, _| bounds.set(Some(rect)))
+                            .child(div().id("toolbar").w(px(240.0)).h(px(24.0)).on_click(
+                                move |_, _, _| {
+                                    clicks.set(clicks.get() + 1);
+                                },
+                            ))
+                    },
+                ))
+                .with_edge_hover_action_renderer(edge_hover_action_renderer(move |_, ctx, _, _| {
+                    assert_eq!(ctx.edge, edge);
+                    assert_eq!(ctx.screen_pos, jellyflow::ViewPoint::new(234.0, 44.0));
+                    let clicks = edge_clicks.clone();
+                    div().id("splice").size(px(32.0)).on_click(move |_, _, _| {
+                        clicks.set(clicks.get() + 1);
+                    })
+                }))
+                .with_node_hover_chrome_renderer(node_hover_chrome_renderer(move |_, ctx, _, _| {
+                    node_chrome.set(Some(ctx.item.screen_rect()));
+                    div().size(px(24.0))
+                }))
+        }
+    });
+    let measured = vcx.read(|cx| canvas.read(cx).engine().view.measured_node_sizes());
+    assert_eq!(measured[&a], jellyflow::CanvasSize::new(120.0, 64.0));
+    vcx.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.select_node(Some(a), cx))));
+    vcx.refresh().unwrap();
+    assert_eq!(toolbar_bounds.get().unwrap().origin, Point::default());
+
+    let empty_corner = Point::new(px(8.0), px(8.0));
+    vcx.simulate_mouse_move(empty_corner, None, Modifiers::default());
+    vcx.simulate_mouse_down(
+        empty_corner,
+        gpui_kit::MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert!(vcx.read(|cx| canvas.read(cx).engine().session.captured_button().is_none()));
+    vcx.simulate_mouse_up(
+        empty_corner,
+        gpui_kit::MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert_eq!(toolbar_clicks.get(), 1);
+
+    let node_point = Point::new(px(60.0), px(45.0));
+    vcx.simulate_mouse_move(node_point, None, Modifiers::default());
+    vcx.refresh().unwrap();
+    let rect = node_chrome.get().expect("node hover chrome rendered");
+    assert_eq!(rect.origin, jellyflow::ViewPoint::new(24.0, 12.0));
+    assert_eq!(rect.size, jellyflow::ViewSize::new(120.0, 64.0));
+
+    let midpoint = Point::new(px(234.0), px(44.0));
+    vcx.simulate_mouse_move(midpoint, None, Modifiers::default());
+    vcx.refresh().unwrap();
+    let button_corner = Point::new(px(222.0), px(56.0));
+    vcx.simulate_mouse_move(button_corner, None, Modifiers::default());
+    vcx.refresh().unwrap();
+    vcx.simulate_click(button_corner, Modifiers::default());
+    assert_eq!(edge_clicks.get(), 1);
+    vcx.read(|cx| {
+        let engine = canvas.read(cx).engine();
+        assert!(engine.view.selection.nodes.contains(&a));
+        assert!(engine.view.selection.edges.is_empty());
+        assert_eq!(engine.view.measured_node_sizes(), measured);
+        assert!(!engine.session.needs_tick());
+    });
+}
+
+#[gpui_kit::test]
+fn inline_edit_requests_suspend_shortcuts_and_restore_canvas_focus(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let node =
+        graph.add_node(Node::new("card", CanvasPoint::new(120.0, 100.0), ()).with_muted(true));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let editor_focus = cx.update(|cx| cx.focus_handle());
+    let rendered_editing = Rc::new(Cell::new(false));
+    let renderer = node_renderer({
+        let editor_focus = editor_focus.clone();
+        let rendered_editing = rendered_editing.clone();
+        move |_: &Entity<GraphStore>, ctx, _, _| {
+            assert!(ctx.is_muted());
+            rendered_editing.set(ctx.is_editing());
+            div().size(px(100.0)).track_focus(&editor_focus)
+        }
+    });
+    let (window, mut vcx, canvas) = mount_canvas(cx, {
+        let store = store.clone();
+        move |cx| FlowCanvas::new("edit", store, renderer, cx)
+    });
+    let requested = Rc::new(Cell::new(None));
+    vcx.update(|window, cx| {
+        let request = requested.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            if let FlowCanvasEvent::Engine(CanvasEvent::EditRequested(node)) = event {
+                request.set(Some(*node));
+            }
+        })
+        .detach();
+        window.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |c, cx| assert!(c.select_node(Some(node), cx)));
+    });
+    vcx.refresh().unwrap();
+    vcx.dispatch_keystroke(window, Keystroke::parse("f2").unwrap());
+    assert_eq!(requested.get(), Some(node));
+
+    vcx.update(|_, cx| canvas.update(cx, |c, cx| c.begin_edit(node, cx)));
+    vcx.refresh().unwrap();
+    assert!(rendered_editing.get());
+    vcx.dispatch_keystroke(window, Keystroke::parse("space").unwrap());
+    vcx.dispatch_keystroke(window, Keystroke::parse("backspace").unwrap());
+    assert!(vcx.read(|cx| store.read(cx).node(node).is_some()));
+    assert!(!vcx.read(|cx| canvas.read(cx).engine().session.space_held()));
+
+    vcx.update(|window, cx| {
+        window.focus(&editor_focus, cx);
+        assert!(editor_focus.is_focused(window));
+        canvas.update(cx, |c, cx| c.end_edit(window, cx));
+        assert!(canvas.read(cx).focus_handle(cx).is_focused(window));
+        assert_eq!(canvas.read(cx).editing_node(), None);
+    });
+    vcx.refresh().unwrap();
+    assert!(!rendered_editing.get());
+    vcx.dispatch_keystroke(window, Keystroke::parse("space").unwrap());
+    assert!(vcx.read(|cx| canvas.read(cx).engine().session.space_held()));
+
+    vcx.update(|_, cx| {
+        canvas.update(cx, |c, cx| c.begin_edit(node, cx));
+        store.update(cx, |store, cx| {
+            store
+                .mutate(|graph| graph.nodes.get_mut(&node).unwrap().hidden = true)
+                .unwrap();
+            cx.notify();
+        });
+    });
+    assert_eq!(vcx.read(|cx| canvas.read(cx).editing_node()), None);
+    vcx.update(|_, cx| {
+        store.update(cx, |store, cx| {
+            assert!(store.undo());
+            cx.notify();
+        });
+    });
+    vcx.update(|_, cx| {
+        canvas.update(cx, |c, cx| c.begin_edit(node, cx));
+        assert_eq!(canvas.read(cx).editing_node(), Some(node));
+        store.update(cx, |store, cx| {
+            store.delete([node], []);
+            cx.notify();
+        });
+    });
+    assert_eq!(vcx.read(|cx| canvas.read(cx).editing_node()), None);
+}
+
+#[gpui_kit::test]
+fn camera_navigation_records_discrete_moves_and_restores_bookmark_focus(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(Node::new("card", CanvasPoint::new(80.0, 120.0), ()));
+    let b = graph.add_node(Node::new("card", CanvasPoint::new(1000.0, 400.0), ()));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size(px(100.0)));
+    let (window, mut vcx, canvas) =
+        mount_canvas(cx, move |cx| FlowCanvas::new("camera", store, renderer, cx));
+    let branch_viewport = vcx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |c, cx| {
+            c.save_bookmark("overview", cx);
+            assert!(!c.can_navigate_back());
+            c.fit_view(40.0, None, window, cx);
+            let fitted_all = c.viewport();
+            c.fit_nodes(&[a], 40.0, None, window, cx);
+            let fitted_a = c.viewport();
+            assert_ne!(fitted_all, fitted_a);
+            c.fit_nodes(&[a], 40.0, None, window, cx);
+            c.focus_node(b, false, None, window, cx);
+            let focused_b = c.viewport();
+            assert_ne!(focused_b, fitted_a);
+            c.navigate_back(None, window, cx);
+            assert_eq!(c.viewport(), fitted_a);
+            c.navigate_back(None, window, cx);
+            assert_eq!(c.viewport(), fitted_all);
+            assert!(c.can_navigate_forward());
+            c.navigate_forward(None, window, cx);
+            assert_eq!(c.viewport(), fitted_a);
+            c.navigate_forward(None, window, cx);
+            assert_eq!(c.viewport(), focused_b);
+            assert!(!c.can_navigate_forward());
+
+            c.set_focus_root(Some(a), false, window, cx);
+            c.fit_view(50.0, None, window, cx);
+            c.save_bookmark("branch", cx);
+            let branch = c.viewport();
+            assert!(c.goto_bookmark("overview", None, window, cx));
+            assert_eq!(c.viewport(), ViewportTransform::default());
+            assert_eq!(c.engine().view.focus_root(), None);
+            assert!(c.goto_bookmark("branch", Some(ViewportTransition::FAST), window, cx));
+            assert_eq!(c.viewport(), branch);
+            assert_eq!(c.engine().view.focus_root(), Some(a));
+            assert!(c.remove_bookmark("branch", cx));
+            assert!(!c.goto_bookmark("branch", None, window, cx));
+            branch
+        })
+    });
+    vcx.refresh().unwrap();
+    vcx.dispatch_keystroke(window, Keystroke::parse("alt-left").unwrap());
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).viewport()),
+        ViewportTransform::default()
+    );
+    vcx.dispatch_keystroke(window, Keystroke::parse("alt-right").unwrap());
+    assert_eq!(vcx.read(|cx| canvas.read(cx).viewport()), branch_viewport);
+    assert!(!vcx.read(|cx| canvas.read(cx).engine().session.needs_tick()));
+}
+
+#[gpui_kit::test]
+fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let anchor = CanvasPoint::new(120.0, 100.0);
+    let target = CanvasPoint::new(340.0, 160.0);
+    let root = graph.add_node(Node::new("root", anchor, ()).with_collapsed(true));
+    let child = graph.add_node(
+        Node::new("child", target, ())
+            .with_branch_parent(root, 0)
+            .with_collapsed(true),
+    );
+    let folded = graph.add_node(
+        Node::new("grandchild", CanvasPoint::new(560.0, 180.0), ()).with_branch_parent(child, 0),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size(px(100.0)));
+    let (_, mut vcx, canvas) =
+        mount_canvas(cx, move |cx| FlowCanvas::new("spawn", store, renderer, cx));
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        canvas.update(cx, |c, cx| {
+            c.engine_mut().session.layout_animator_mut().duration_secs = 0.01;
+            c.toggle_collapse(root, window, cx);
+            let engine = c.engine();
+            assert!(engine.view.is_node_effectively_visible(child));
+            assert!(!engine.view.is_node_effectively_visible(folded));
+            assert_eq!(engine.session.layout_animator().active_count(), 1);
+            assert_eq!(
+                engine.session.layout_animator().visual_pos(child, target),
+                anchor
+            );
+            assert!(engine.session.needs_tick());
+        });
+    });
+    for _ in 0..20 {
+        if !vcx.read(|cx| canvas.read(cx).engine().session.needs_tick()) {
+            break;
+        }
+        assert!(vcx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    }
+    vcx.read(|cx| {
+        let engine = canvas.read(cx).engine();
+        assert!(!engine.session.needs_tick());
+        assert_eq!(
+            engine.session.layout_animator().visual_pos(child, target),
+            target
+        );
+    });
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        assert_eq!(window.simulate_next_frame(cx), 0);
+    });
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        canvas.update(cx, |c, cx| {
+            c.toggle_collapse(root, window, cx);
+            c.toggle_collapse(root, window, cx);
+            assert!(c.engine().view.is_node_effectively_visible(child));
+            assert!(!c.engine().session.needs_tick());
+        });
+    });
 }

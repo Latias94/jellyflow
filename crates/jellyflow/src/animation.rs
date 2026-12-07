@@ -122,6 +122,24 @@ impl LayoutAnimator {
         started
     }
 
+    /// Animates newly visible nodes from a shared canvas-space anchor to their target positions.
+    pub fn animate_spawn_from(
+        &mut self,
+        anchor: CanvasPoint,
+        nodes: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
+    ) -> bool {
+        if self.reduce_motion || !self.duration_secs.is_finite() || self.duration_secs <= 0.0 {
+            self.clear();
+            return false;
+        }
+        let mut started = false;
+        for (node, target) in nodes {
+            self.cancel_node(node);
+            started |= self.animate_node(node, anchor, target);
+        }
+        started
+    }
+
     /// Starts or retargets an animation for a single node from `from` to `to`.
     pub fn animate_node(&mut self, node: NodeId, from: CanvasPoint, to: CanvasPoint) -> bool {
         if self.reduce_motion

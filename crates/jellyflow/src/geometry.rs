@@ -444,6 +444,25 @@ impl ViewRect {
     }
 
     #[must_use]
+    pub fn intersects(self, other: Self) -> bool {
+        self.is_positive_finite()
+            && other.is_positive_finite()
+            && self.origin.x < other.origin.x + other.size.width
+            && other.origin.x < self.origin.x + self.size.width
+            && self.origin.y < other.origin.y + other.size.height
+            && other.origin.y < self.origin.y + self.size.height
+    }
+
+    pub(crate) fn union(self, other: Self) -> Option<Self> {
+        let x = self.origin.x.min(other.origin.x);
+        let y = self.origin.y.min(other.origin.y);
+        let right = (self.origin.x + self.size.width).max(other.origin.x + other.size.width);
+        let bottom = (self.origin.y + self.size.height).max(other.origin.y + other.size.height);
+        let rect = Self::new(ViewPoint::new(x, y), ViewSize::new(right - x, bottom - y));
+        rect.is_positive_finite().then_some(rect)
+    }
+
+    #[must_use]
     pub fn to_canvas_rect(self, transform: ViewportTransform) -> Option<CanvasRect> {
         if !self.is_positive_finite() || !transform.is_valid() {
             return None;

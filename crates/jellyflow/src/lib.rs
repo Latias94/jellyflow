@@ -73,6 +73,7 @@ pub use view::{
     OutlineRow, PortGeometry, Selection, SelectionMode, SubgraphReach, ViewState,
 };
 pub use viewport::{
-    TranslateExtent, ViewportAnimator, ViewportConstraints, ViewportTransform, ViewportTransition,
-    constrain_viewport, fit_viewport, pan_viewport, zoom_viewport,
+    TranslateExtent, ViewportAnimator, ViewportBookmark, ViewportConstraints, ViewportHistory,
+    ViewportTransform, ViewportTransition, constrain_viewport, fit_viewport, pan_viewport,
+    zoom_viewport,
 };

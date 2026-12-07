@@ -21,7 +21,7 @@ use crate::routing::{
 use crate::scene::CanvasHitTarget;
 use crate::spatial::HierarchicalSpatialIndex;
 use crate::store::{EdgeFacts, GraphDelta, GraphSource, NodeFacts, PortFacts};
-use crate::viewport::{ViewportTransform, fit_viewport};
+use crate::viewport::{ViewportBookmark, ViewportTransform, fit_viewport};
 
 const DEFAULT_FALLBACK_NODE_SIZE: CanvasSize = CanvasSize::new(220.0, 120.0);
 const SYNC_GEOMETRY_EPSILON: f32 = 1e-3;
@@ -208,7 +208,7 @@ pub enum MeasurementKind {
 }
 
 /// Serializable view state separate from graph documents (viewport, selection, draw order,
-/// view-local fold overrides, and hoist focus root).
+/// view-local fold overrides, hoist focus root, and viewport bookmarks).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewState {
     pub viewport: ViewportTransform,
@@ -218,6 +218,16 @@ pub struct ViewState {
     pub fold_overrides: BTreeMap<NodeId, bool>,
     #[serde(default)]
     pub focus_root: Option<NodeId>,
+    #[serde(default)]
+    pub bookmarks: Vec<ViewportBookmark>,
+}
+
+impl ViewState {
+    #[must_use]
+    pub fn with_bookmarks(mut self, bookmarks: Vec<ViewportBookmark>) -> Self {
+        self.bookmarks = bookmarks;
+        self
+    }
 }
 
 /// One row of a synchronized flat outline projection derived from the visible mindmap branch tree.
@@ -364,6 +374,7 @@ pub struct CanvasView {
     container_children: FxHashMap<NodeId, Vec<NodeId>>,
     fold_overrides: FxHashMap<NodeId, bool>,
     focus_root: Option<NodeId>,
+    bookmarks: Vec<ViewportBookmark>,
     next_draw_rank: u64,
     node_ports: FxHashMap<NodeId, Vec<PortId>>,
     port_geometry: FxHashMap<PortId, CachedPortGeometry>,
@@ -404,6 +415,7 @@ impl CanvasView {
             container_children: FxHashMap::default(),
             fold_overrides: FxHashMap::default(),
             focus_root: None,
+            bookmarks: Vec::new(),
             next_draw_rank: 0,
             node_ports: FxHashMap::default(),
             port_geometry: FxHashMap::default(),
@@ -435,6 +447,7 @@ impl CanvasView {
             draw_order: self.draw_order.clone(),
             fold_overrides,
             focus_root: self.focus_root,
+            bookmarks: self.bookmarks.clone(),
         }
     }
 
@@ -452,8 +465,35 @@ impl CanvasView {
             .filter(|(id, _)| self.nodes.contains_key(id))
             .collect();
         self.focus_root = state.focus_root.filter(|id| self.nodes.contains_key(id));
+        self.bookmarks = state.bookmarks;
         self.sync_draw_order();
         self.recompute_visibility_and_folds(source);
+    }
+
+    #[must_use]
+    pub fn bookmarks(&self) -> &[ViewportBookmark] {
+        &self.bookmarks
+    }
+
+    /// Saves the current viewport and focus root under `name`, replacing a bookmark of that name.
+    pub fn save_bookmark(&mut self, name: impl Into<String>) {
+        let bookmark = ViewportBookmark::new(name, self.viewport).with_focus_root(self.focus_root);
+        if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.name == bookmark.name) {
+            *existing = bookmark;
+        } else {
+            self.bookmarks.push(bookmark);
+        }
+    }
+
+    pub fn remove_bookmark(&mut self, name: &str) -> bool {
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|bookmark| bookmark.name != name);
+        self.bookmarks.len() != before
+    }
+
+    #[must_use]
+    pub fn bookmark(&self, name: &str) -> Option<&ViewportBookmark> {
+        self.bookmarks.iter().find(|bookmark| bookmark.name == name)
     }
 
     // -----------------------------------------------------------------------
@@ -1272,6 +1312,7 @@ impl CanvasView {
         self.container_children.clear();
         self.fold_overrides.clear();
         self.focus_root = None;
+        self.bookmarks.clear();
         self.draw_order.clear();
         self.selection.clear();
         if matches!(self.emphasis_mode, EmphasisMode::Custom { .. }) {

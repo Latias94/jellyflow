@@ -7,7 +7,7 @@ use crate::{
     DropPreview, EdgeAnchor, EdgeEndpoint, EdgeId, EdgeKind, GraphChange, GraphPolicy, GraphSource,
     InteractionConfig, InteractionOutput, InteractionPresentation, LayoutAnimator, NodeId, PortId,
     ResizeHandle, SelectionMode, ToolMode, ViewDelta, ViewPoint, ViewSize, ViewportAnimator,
-    ViewportTransform, ViewportTransition, WireDrop,
+    ViewportHistory, ViewportTransform, ViewportTransition, WireDrop,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -224,6 +224,7 @@ pub struct CanvasInputSession {
     auto_pan_active: bool,
     context_menu_enabled: bool,
     animator: ViewportAnimator,
+    viewport_history: ViewportHistory,
     layout_animator: LayoutAnimator,
 }
 
@@ -248,6 +249,7 @@ impl CanvasInputSession {
             auto_pan_active: false,
             context_menu_enabled: false,
             animator: ViewportAnimator::default(),
+            viewport_history: ViewportHistory::default(),
             layout_animator: LayoutAnimator::default(),
         }
     }
@@ -344,6 +346,7 @@ impl CanvasInputSession {
         view: &CanvasView,
     ) -> InteractionPresentation {
         let mut pres = self.controller.presentation(source, view);
+        pres.gesture_active |= self.pointer.is_some();
         if self.layout_animator.is_active() {
             pres.node_visual_overrides = self.layout_animator.visual_overrides();
         }
@@ -415,6 +418,75 @@ impl CanvasInputSession {
             needs_redraw: view.viewport != before || self.animator.is_active(),
             ..self.unchanged()
         }
+    }
+
+    #[must_use]
+    pub fn viewport_history(&self) -> &ViewportHistory {
+        &self.viewport_history
+    }
+
+    pub fn record_viewport_history(&mut self, viewport: ViewportTransform) {
+        self.viewport_history.push(viewport);
+    }
+
+    /// Moves to a camera destination, recording the previous stop if the destination changes.
+    /// Use this for discrete navigation such as framing nodes or visiting a bookmark.
+    pub fn navigate_to(
+        &mut self,
+        view: &mut CanvasView,
+        target: ViewportTransform,
+        transition: Option<ViewportTransition>,
+    ) -> SessionEffects {
+        let previous = self.viewport_destination(view);
+        let effects = self.move_viewport(view, target, transition);
+        if !previous.nearly_equals(self.viewport_destination(view)) {
+            self.record_viewport_history(previous);
+        }
+        effects
+    }
+
+    pub fn navigate_back(
+        &mut self,
+        view: &mut CanvasView,
+        transition: Option<ViewportTransition>,
+    ) -> SessionEffects {
+        let Some(target) = self
+            .viewport_history
+            .go_back(self.viewport_destination(view))
+        else {
+            return self.unchanged();
+        };
+        self.move_viewport(view, target, transition)
+    }
+
+    pub fn navigate_forward(
+        &mut self,
+        view: &mut CanvasView,
+        transition: Option<ViewportTransition>,
+    ) -> SessionEffects {
+        let Some(target) = self
+            .viewport_history
+            .go_forward(self.viewport_destination(view))
+        else {
+            return self.unchanged();
+        };
+        self.move_viewport(view, target, transition)
+    }
+
+    fn move_viewport(
+        &mut self,
+        view: &mut CanvasView,
+        target: ViewportTransform,
+        transition: Option<ViewportTransition>,
+    ) -> SessionEffects {
+        match transition {
+            Some(transition) => self.animate_viewport_to(view, target, transition),
+            None => self.set_viewport(view, target),
+        }
+    }
+
+    fn viewport_destination(&self, view: &CanvasView) -> ViewportTransform {
+        self.animator.target().unwrap_or(view.viewport)
     }
 
     /// Returns `true` when this key press arms Space+Left panning.
@@ -572,7 +644,7 @@ impl CanvasInputSession {
                 self.pointer = Some(HeldPointer::BlueprintRightPress(pos));
                 return SessionEffects {
                     capture: PointerCaptureEffect::Capture(button),
-                    needs_redraw: canceled,
+                    needs_redraw: true,
                     ..self.unchanged()
                 };
             }
@@ -860,6 +932,7 @@ impl CanvasInputSession {
             return SessionEffects {
                 capture: PointerCaptureEffect::Release,
                 context_menu: self.context_menu(source, view, start),
+                needs_redraw: true,
                 ..self.unchanged()
             };
         }
@@ -868,6 +941,7 @@ impl CanvasInputSession {
             .on_pointer_up(source, view, pos, policy, validator);
         let mut effects = self.finish(output);
         effects.capture = PointerCaptureEffect::Release;
+        effects.needs_redraw = true;
         effects
     }
 
@@ -889,7 +963,7 @@ impl CanvasInputSession {
                 PointerCaptureEffect::NoChange
             },
             cursor: self.controller.cursor_hint(),
-            needs_redraw: canceled.needs_redraw,
+            needs_redraw: had_pointer || canceled.needs_redraw,
             ..self.unchanged()
         }
     }
@@ -968,6 +1042,15 @@ impl CanvasInputSession {
         action: CanvasKeyAction,
         policy: &GraphPolicy,
     ) -> SessionEffects {
+        match action {
+            CanvasKeyAction::NavigateBack => {
+                return self.navigate_back(view, Some(ViewportTransition::FAST));
+            }
+            CanvasKeyAction::NavigateForward => {
+                return self.navigate_forward(view, Some(ViewportTransition::FAST));
+            }
+            _ => {}
+        }
         if action == CanvasKeyAction::Escape {
             let stopped = self.animator.cancel();
             if self.pointer.is_some() || stopped {
@@ -1040,6 +1123,7 @@ impl CanvasInputSession {
         let mut effects = self.finish(output);
         if captured {
             effects.capture = PointerCaptureEffect::Capture(button);
+            effects.needs_redraw = true;
         }
         effects
     }
@@ -1060,7 +1144,7 @@ impl CanvasInputSession {
             dropped_wire: output.dropped_wire,
             cursor: self.controller.cursor_hint(),
             needs_tick: self.needs_tick(),
-            needs_redraw: output.needs_redraw,
+            needs_redraw: output.needs_redraw || capture == PointerCaptureEffect::Release,
             ..SessionEffects::default()
         }
     }

@@ -102,6 +102,7 @@ pub enum CanvasEvent {
         node: NodeId,
         view_pos: ViewPoint,
     },
+    EditRequested(NodeId),
     EdgeClicked {
         edge: EdgeId,
         view_pos: ViewPoint,
@@ -391,6 +392,7 @@ pub enum CanvasPressAction {
 pub enum CanvasKeyAction {
     Escape,
     DeleteSelection,
+    EditSelection,
     SelectAll,
     Nudge {
         dx: i8,
@@ -401,6 +403,8 @@ pub enum CanvasKeyAction {
     NavigateFirstChild,
     NavigatePrevSibling,
     NavigateNextSibling,
+    NavigateBack,
+    NavigateForward,
     /// Cycles focus to the next (or previous when `reverse = true`) selectable node on the canvas.
     FocusNext {
         reverse: bool,
@@ -458,6 +462,7 @@ pub struct ConnectionPreview {
 #[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct InteractionPresentation {
+    pub(crate) gesture_active: bool,
     pub dragging_nodes: BTreeSet<NodeId>,
     pub drag_delta: CanvasPoint,
     pub resizing_node: Option<NodeResizePreview>,
@@ -476,6 +481,22 @@ pub struct InteractionPresentation {
     pub hovered_port: Option<PortId>,
     pub node_visual_overrides: BTreeMap<NodeId, CanvasPoint>,
     pub cursor: CursorHint,
+}
+
+impl InteractionPresentation {
+    /// Whether a pointer gesture owns the canvas, including panning and pending drags.
+    #[must_use]
+    pub fn has_active_gesture(&self) -> bool {
+        self.gesture_active
+            || !self.dragging_nodes.is_empty()
+            || self.resizing_node.is_some()
+            || self.bending_edge.is_some()
+            || self.marquee_rect.is_some()
+            || !self.lasso_polygon.is_empty()
+            || !self.cut_polyline.is_empty()
+            || self.connection_preview.is_some()
+            || self.drop_preview.is_some()
+    }
 }
 
 /// Result returned synchronously by every [`CanvasController`] input method.
@@ -2998,6 +3019,19 @@ impl CanvasController {
                     ..InteractionOutput::default()
                 }
             }
+            CanvasKeyAction::EditSelection => {
+                let mut selected = view.selection.nodes.iter().copied().filter(|&id| {
+                    view.is_node_effectively_visible(id) && source.node(id).is_some()
+                });
+                let mut output = self.idle_output();
+                if let Some(node) = selected.next()
+                    && selected.next().is_none()
+                {
+                    output.events.push(CanvasEvent::EditRequested(node));
+                }
+                output
+            }
+            CanvasKeyAction::NavigateBack | CanvasKeyAction::NavigateForward => self.idle_output(),
             CanvasKeyAction::SelectAll => {
                 let before = view.selection.clone();
                 source.for_each_node(&mut |node| {
@@ -3268,6 +3302,7 @@ impl CanvasController {
     ) -> InteractionPresentation {
         let (hovered_node, hovered_edge, hovered_port) = self.visible_hover(source, view);
         let mut out = InteractionPresentation {
+            gesture_active: !self.is_idle(),
             hovered_node,
             hovered_edge,
             hovered_port,

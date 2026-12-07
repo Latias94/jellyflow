@@ -76,6 +76,7 @@ pub struct NodeFacts<'a> {
     pub expand_container: bool,
     pub is_container: bool,
     pub hidden: bool,
+    pub muted: bool,
     pub draggable: Option<bool>,
     pub selectable: Option<bool>,
     pub deletable: Option<bool>,
@@ -101,6 +102,7 @@ impl<'a> NodeFacts<'a> {
             expand_container: false,
             is_container: false,
             hidden: false,
+            muted: false,
             draggable: None,
             selectable: None,
             deletable: None,
@@ -287,6 +289,7 @@ fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
         expand_container: node.expand_container,
         is_container: node.is_container,
         hidden: node.hidden,
+        muted: node.muted,
         draggable: node.draggable,
         selectable: node.selectable,
         deletable: node.deletable,
@@ -394,6 +397,14 @@ pub enum GraphChange {
     SetCollapsed {
         node: NodeId,
         collapsed: bool,
+    },
+    SetNodesMuted {
+        nodes: Vec<NodeId>,
+        muted: bool,
+    },
+    SetNodesLocked {
+        nodes: Vec<NodeId>,
+        locked: bool,
     },
     Connect {
         source: NodeId,
@@ -718,6 +729,13 @@ enum RevisionBump {
 }
 
 #[derive(Clone)]
+struct NodeLockState {
+    node: NodeId,
+    draggable: Option<bool>,
+    resizable: Option<bool>,
+}
+
+#[derive(Clone)]
 enum UndoOp<N, E, P> {
     MoveNodes(Vec<(NodeId, CanvasPoint, CanvasPoint)>),
     ResizeNode {
@@ -752,6 +770,14 @@ enum UndoOp<N, E, P> {
         node: NodeId,
         before: bool,
         after: bool,
+    },
+    SetNodesMuted {
+        nodes: Vec<NodeId>,
+        muted: bool,
+    },
+    SetNodesLocked {
+        before: Vec<NodeLockState>,
+        locked: bool,
     },
     AddSubgraph {
         nodes: Vec<Node<N>>,
@@ -1306,6 +1332,24 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         self.push_undo_op(op, None);
         self.bump_revision(RevisionBump::Topology);
         Ok(true)
+    }
+
+    /// Sets the application bypass flag on all specified nodes in one undo step.
+    pub fn set_nodes_muted(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        muted: bool,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_nodes_muted(nodes, muted))
+    }
+
+    /// Overrides both drag and resize permissions in one undo step.
+    pub fn set_nodes_locked(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        locked: bool,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_nodes_locked(nodes, locked))
     }
 
     pub fn connect_with_data(
@@ -1999,6 +2043,62 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok(Some(op))
     }
 
+    fn collect_node_changes<T>(
+        &self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        record: impl Fn(&Node<N>) -> Option<T>,
+    ) -> Result<Vec<T>, StoreError> {
+        let mut seen = FxHashSet::default();
+        let mut records = Vec::new();
+        for id in nodes {
+            if seen.insert(id) {
+                let node = self
+                    .graph
+                    .nodes
+                    .get(&id)
+                    .ok_or(StoreError::MissingNode(id))?;
+                records.extend(record(node));
+            }
+        }
+        Ok(records)
+    }
+
+    fn exec_set_nodes_muted(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        muted: bool,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        let nodes =
+            self.collect_node_changes(nodes, |node| (node.muted != muted).then_some(node.id))?;
+        if nodes.is_empty() {
+            return Ok(None);
+        }
+        let op = UndoOp::SetNodesMuted { nodes, muted };
+        self.apply_redo_op(&op);
+        Ok(Some(op))
+    }
+
+    fn exec_set_nodes_locked(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        locked: bool,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        let allowed = Some(!locked);
+        let before = self.collect_node_changes(nodes, |node| {
+            (node.draggable != allowed || node.resizable != allowed).then_some(NodeLockState {
+                node: node.id,
+                draggable: node.draggable,
+                resizable: node.resizable,
+            })
+        })?;
+        if before.is_empty() {
+            return Ok(None);
+        }
+        let op = UndoOp::SetNodesLocked { before, locked };
+        self.apply_redo_op(&op);
+        Ok(Some(op))
+    }
+
     fn exec_connect_with_data(
         &mut self,
         a: ConnectionEndpoint,
@@ -2395,6 +2495,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     n.collapsed = *after;
                 }
             }
+            UndoOp::SetNodesMuted { nodes, muted } => {
+                for id in nodes {
+                    if let Some(node) = self.graph.nodes.get_mut(id) {
+                        node.muted = *muted;
+                    }
+                }
+            }
+            UndoOp::SetNodesLocked { before, locked } => {
+                for state in before {
+                    if let Some(node) = self.graph.nodes.get_mut(&state.node) {
+                        node.draggable = Some(!locked);
+                        node.resizable = Some(!locked);
+                    }
+                }
+            }
             UndoOp::AddSubgraph {
                 nodes,
                 ports,
@@ -2557,6 +2672,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetCollapsed { node, before, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(node) {
                     n.collapsed = *before;
+                }
+            }
+            UndoOp::SetNodesMuted { nodes, muted } => {
+                for id in nodes {
+                    if let Some(node) = self.graph.nodes.get_mut(id) {
+                        node.muted = !muted;
+                    }
+                }
+            }
+            UndoOp::SetNodesLocked { before, .. } => {
+                for state in before {
+                    if let Some(node) = self.graph.nodes.get_mut(&state.node) {
+                        node.draggable = state.draggable;
+                        node.resizable = state.resizable;
+                    }
                 }
             }
             UndoOp::AddSubgraph {
@@ -2817,6 +2947,32 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
 
     pub fn set_collapsed(&mut self, node: NodeId, collapsed: bool) -> Result<bool, StoreError> {
         if let Some(op) = self.store.exec_set_collapsed(node, collapsed)? {
+            self.ops.push(op);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Sets the application bypass flag as part of this transaction.
+    pub fn set_nodes_muted(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        muted: bool,
+    ) -> Result<bool, StoreError> {
+        if let Some(op) = self.store.exec_set_nodes_muted(nodes, muted)? {
+            self.ops.push(op);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Overrides both drag and resize permissions as part of this transaction.
+    pub fn set_nodes_locked(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        locked: bool,
+    ) -> Result<bool, StoreError> {
+        if let Some(op) = self.store.exec_set_nodes_locked(nodes, locked)? {
             self.ops.push(op);
             return Ok(true);
         }
@@ -3226,6 +3382,12 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
                         if tx.set_collapsed(*node, *collapsed)? {
                             total.changed = true;
                         }
+                    }
+                    GraphChange::SetNodesMuted { nodes, muted } => {
+                        total.changed |= tx.set_nodes_muted(nodes.iter().copied(), *muted)?;
+                    }
+                    GraphChange::SetNodesLocked { nodes, locked } => {
+                        total.changed |= tx.set_nodes_locked(nodes.iter().copied(), *locked)?;
                     }
                     GraphChange::Connect {
                         source,

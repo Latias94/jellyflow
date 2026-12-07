@@ -721,6 +721,9 @@ pub struct Node<N = ()> {
     pub is_container: bool,
     #[serde(default)]
     pub hidden: bool,
+    /// Application-level bypass flag. The node and its connections remain in the graph.
+    #[serde(default)]
+    pub muted: bool,
     #[serde(default)]
     pub draggable: Option<bool>,
     #[serde(default)]
@@ -753,6 +756,7 @@ impl<N> Node<N> {
             expand_container: false,
             is_container: false,
             hidden: false,
+            muted: false,
             draggable: None,
             selectable: None,
             deletable: None,
@@ -848,6 +852,12 @@ impl<N> Node<N> {
     #[must_use]
     pub const fn with_is_container(mut self, is_container: bool) -> Self {
         self.is_container = is_container;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_muted(mut self, muted: bool) -> Self {
+        self.muted = muted;
         self
     }
 

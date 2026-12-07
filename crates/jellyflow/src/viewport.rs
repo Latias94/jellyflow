@@ -1,6 +1,12 @@
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{CanvasPoint, CanvasRect, ViewDelta, ViewPoint, ViewSize};
+use crate::ids::NodeId;
+
+const VIEWPORT_HISTORY_CAPACITY: usize = 32;
+const VIEWPORT_HISTORY_EPSILON: f32 = 1e-4;
 
 /// Current viewport transform.
 ///
@@ -33,6 +39,13 @@ impl ViewportTransform {
         self.pan.is_finite() && valid_zoom(self.zoom)
     }
 
+    pub(crate) fn nearly_equals(self, other: Self) -> bool {
+        let epsilon = VIEWPORT_HISTORY_EPSILON;
+        (self.pan.x - other.pan.x).abs() <= epsilon
+            && (self.pan.y - other.pan.y).abs() <= epsilon
+            && (self.zoom - other.zoom).abs() <= epsilon * self.zoom.max(other.zoom)
+    }
+
     /// Projects a canvas point into logical screen pixels.
     #[must_use]
     pub fn screen_point_for_canvas(self, canvas: CanvasPoint) -> Option<ViewPoint> {
@@ -57,6 +70,101 @@ impl ViewportTransform {
             y: screen.y / self.zoom - self.pan.y,
         };
         canvas.is_finite().then_some(canvas)
+    }
+}
+
+/// Named viewport and view-local focus to restore together.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ViewportBookmark {
+    pub name: String,
+    pub viewport: ViewportTransform,
+    pub focus_root: Option<NodeId>,
+}
+
+impl ViewportBookmark {
+    #[must_use]
+    pub fn new(name: impl Into<String>, viewport: ViewportTransform) -> Self {
+        Self {
+            name: name.into(),
+            viewport,
+            focus_root: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_focus_root(mut self, focus_root: Option<NodeId>) -> Self {
+        self.focus_root = focus_root;
+        self
+    }
+}
+
+/// Back and forward camera stops, bounded to 32 entries per direction.
+#[derive(Debug, Default, Clone)]
+pub struct ViewportHistory {
+    back: VecDeque<ViewportTransform>,
+    forward: VecDeque<ViewportTransform>,
+}
+
+impl ViewportHistory {
+    /// Records a valid, distinct stop and clears any forward stops.
+    pub fn push(&mut self, viewport: ViewportTransform) {
+        if Self::push_distinct(&mut self.back, viewport) {
+            self.forward.clear();
+        }
+    }
+
+    pub fn go_back(&mut self, current: ViewportTransform) -> Option<ViewportTransform> {
+        let target = Self::pop_distinct(&mut self.back, current)?;
+        Self::push_distinct(&mut self.forward, current);
+        Some(target)
+    }
+
+    pub fn go_forward(&mut self, current: ViewportTransform) -> Option<ViewportTransform> {
+        let target = Self::pop_distinct(&mut self.forward, current)?;
+        Self::push_distinct(&mut self.back, current);
+        Some(target)
+    }
+
+    #[must_use]
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.back.clear();
+        self.forward.clear();
+    }
+
+    fn push_distinct(stack: &mut VecDeque<ViewportTransform>, viewport: ViewportTransform) -> bool {
+        if !viewport.is_valid()
+            || stack
+                .back()
+                .is_some_and(|last| last.nearly_equals(viewport))
+        {
+            return false;
+        }
+        if stack.len() == VIEWPORT_HISTORY_CAPACITY {
+            stack.pop_front();
+        }
+        stack.push_back(viewport);
+        true
+    }
+
+    fn pop_distinct(
+        stack: &mut VecDeque<ViewportTransform>,
+        current: ViewportTransform,
+    ) -> Option<ViewportTransform> {
+        while let Some(target) = stack.pop_back() {
+            if !target.nearly_equals(current) {
+                return Some(target);
+            }
+        }
+        None
     }
 }
 

@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use jellyflow::{
     ConnectionPreview, DropIntent, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, HandlePosition,
-    NodeEmphasis, NodeId, NodeLayoutItem, PortId, ViewportTransform,
+    NodeEmphasis, NodeId, NodeLayoutItem, PortId, ViewPoint, ViewRect, ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -56,6 +56,7 @@ pub struct NodeRenderContext {
     port_recorder: PortRecorder,
     selection_highlight: Hsla,
     canvas_claims_primary_drag: bool,
+    editing: bool,
 }
 
 impl NodeRenderContext {
@@ -71,6 +72,7 @@ impl NodeRenderContext {
         port_recorder: PortRecorder,
         selection_highlight: Hsla,
         canvas_claims_primary_drag: bool,
+        editing: bool,
     ) -> Self {
         Self {
             item,
@@ -84,6 +86,7 @@ impl NodeRenderContext {
             port_recorder,
             selection_highlight,
             canvas_claims_primary_drag,
+            editing,
         }
     }
 
@@ -114,6 +117,18 @@ impl NodeRenderContext {
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         self.item.locked
+    }
+
+    /// Whether the host has entered inline edit mode for this node.
+    #[must_use]
+    pub const fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    /// Whether this node carries the application's bypass flag.
+    #[must_use]
+    pub const fn is_muted(&self) -> bool {
+        self.item.muted
     }
 
     /// Returns `true` when a connection wire is currently active on the canvas.
@@ -238,6 +253,78 @@ pub fn edge_label_renderer<S, F, E>(render: F) -> EdgeLabelRenderer<S>
 where
     S: 'static,
     F: Fn(&Entity<S>, &EdgeLabelRenderContext, &mut Window, &mut App) -> E + 'static,
+    E: IntoElement,
+{
+    Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())
+}
+
+/// Frame context for screen-space chrome above the visible selection.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SelectionOverlayContext {
+    pub bounds: ViewRect,
+    /// The current node selection, including selected nodes outside the viewport.
+    pub selected_nodes: Vec<NodeId>,
+    pub zoom: f32,
+}
+
+/// Optional callback rendering an overlay above the selection's screen-space bounds.
+pub type SelectionOverlayRenderer<S> =
+    Rc<dyn Fn(&Entity<S>, &SelectionOverlayContext, &mut Window, &mut App) -> AnyElement>;
+
+/// Wraps a closure as a [`SelectionOverlayRenderer`].
+#[must_use]
+pub fn selection_overlay_renderer<S, F, E>(render: F) -> SelectionOverlayRenderer<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &SelectionOverlayContext, &mut Window, &mut App) -> E + 'static,
+    E: IntoElement,
+{
+    Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())
+}
+
+/// Frame context for screen-space chrome on the hovered card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct NodeHoverChromeContext {
+    pub item: NodeLayoutItem,
+    pub zoom: f32,
+}
+
+/// Optional callback rendering chrome at the top-right of the hovered card's screen rectangle.
+pub type NodeHoverChromeRenderer<S> =
+    Rc<dyn Fn(&Entity<S>, &NodeHoverChromeContext, &mut Window, &mut App) -> AnyElement>;
+
+/// Wraps a closure as a [`NodeHoverChromeRenderer`].
+#[must_use]
+pub fn node_hover_chrome_renderer<S, F, E>(render: F) -> NodeHoverChromeRenderer<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &NodeHoverChromeContext, &mut Window, &mut App) -> E + 'static,
+    E: IntoElement,
+{
+    Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())
+}
+
+/// Frame context for a screen-space action on the hovered edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeHoverActionContext {
+    pub edge: EdgeId,
+    pub screen_pos: ViewPoint,
+    pub zoom: f32,
+}
+
+/// Optional callback rendering an action centered on the hovered edge's label point.
+pub type EdgeHoverActionRenderer<S> =
+    Rc<dyn Fn(&Entity<S>, &EdgeHoverActionContext, &mut Window, &mut App) -> AnyElement>;
+
+/// Wraps a closure as an [`EdgeHoverActionRenderer`].
+#[must_use]
+pub fn edge_hover_action_renderer<S, F, E>(render: F) -> EdgeHoverActionRenderer<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &EdgeHoverActionContext, &mut Window, &mut App) -> E + 'static,
     E: IntoElement,
 {
     Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())

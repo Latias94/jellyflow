@@ -155,6 +155,7 @@ pub struct NodeLayoutItem {
     pub collapsed_descendant_count: usize,
     pub has_branch_children: bool,
     pub locked: bool,
+    pub muted: bool,
     pub is_focus_root: bool,
     pub emphasis: NodeEmphasis,
 }
@@ -225,6 +226,10 @@ pub struct RenderLayoutPlan {
     pub edge_labels: Vec<EdgeLabelItem>,
     pub bend_handles: Vec<BendHandleItem>,
     pub reconnect_knobs: Vec<ReconnectKnobItem>,
+    /// Screen-space union of selected cards intersecting the viewport at rest.
+    pub selection_screen_bounds: Option<ViewRect>,
+    /// Screen-space label point of the hovered, visible, non-proxied edge at rest.
+    pub hovered_edge_midpoint: Option<(EdgeId, ViewPoint)>,
 }
 
 impl RenderLayoutPlan {
@@ -289,6 +294,9 @@ impl CanvasView {
         let view_rect = ViewRect::new(ViewPoint::default(), options.viewport_size);
         let lod = options.resolve_lod(viewport.zoom);
         let overview_mode = lod == NodeLod::Overview;
+        let show_chrome = viewport.is_valid()
+            && view_rect.is_positive_finite()
+            && !presentation.has_active_gesture();
 
         let mut plan = RenderLayoutPlan {
             viewport,
@@ -416,6 +424,7 @@ impl CanvasView {
                 collapsed_descendant_count: self.collapsed_descendant_count(id),
                 has_branch_children: self.has_branch_children(id),
                 locked: !policy.node_draggable(&node),
+                muted: node.muted,
                 is_focus_root: self.focus_root() == Some(id),
                 emphasis: emphasis_reach
                     .as_ref()
@@ -425,6 +434,15 @@ impl CanvasView {
                 NodeLayer::Backdrop => plan.backdrop_nodes.push(item),
                 NodeLayer::Foreground => plan.foreground_nodes.push(item),
                 NodeLayer::MeasureOnly => plan.measure_only_nodes.push(item),
+            }
+            if show_chrome && !measure_only && item.selected {
+                let rect = item.screen_rect();
+                if rect.intersects(view_rect) {
+                    plan.selection_screen_bounds = Some(
+                        plan.selection_screen_bounds
+                            .map_or(rect, |bounds| bounds.union(rect).unwrap_or(bounds)),
+                    );
+                }
             }
             let min_extent = options.min_resize_handle_extent_px;
             if !measure_only
@@ -454,9 +472,10 @@ impl CanvasView {
                 continue;
             };
             let selected = self.selection.edges.contains(&edge);
+            let hovered = presentation.hovered_edge == Some(edge);
             let has_label = options.include_unlabeled_edge_labels
                 || facts.label.as_deref().is_some_and(|text| !text.is_empty());
-            if !selected && !has_label {
+            if !(selected || has_label || (show_chrome && hovered)) {
                 continue;
             }
             let Some(route) = self.scene_edge_route(source, &facts, presentation) else {
@@ -469,12 +488,15 @@ impl CanvasView {
             let has_bend_handle =
                 selected && !route.proxied && effective_route.supports_bend_handle();
             if let Some(screen_pos) = viewport.screen_point_for_canvas(route.path.label.point) {
+                if show_chrome && hovered && !route.proxied {
+                    plan.hovered_edge_midpoint = Some((edge, screen_pos));
+                }
                 if has_label {
                     plan.edge_labels.push(EdgeLabelItem {
                         edge,
                         screen_pos,
                         selected,
-                        hovered: presentation.hovered_edge == Some(edge),
+                        hovered,
                         proxied: route.proxied,
                         has_bend_handle,
                         emphasis: emphasis_reach

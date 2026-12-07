@@ -24,15 +24,17 @@ use jellyflow::{
     InputBindings, InputPreset, InteractionConfig, InteractionPresentation, MeasuredPort,
     MeasurementKind, MiniMapProjection, ModifiersState, NodeEmphasis, NodeId, NodeLayoutItem,
     PointerButton, PointerCaptureEffect, PortId, RenderLayoutOptions, RenderLayoutPlan,
-    SessionEffects, ToolMode, ViewDelta, ViewPoint, ViewSize, ViewportTransform,
+    SessionEffects, ToolMode, ViewDelta, ViewPoint, ViewRect, ViewSize, ViewportTransform,
     ViewportTransition, WireDrop, fit_viewport, zoom_viewport,
 };
 use rustc_hash::FxHashMap;
 
 use crate::node::{
-    EdgeLabelRenderContext, EdgeLabelRenderer, EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver,
-    EdgeStyleTarget, ExternalDragPayload, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapStyleResolver, NodeRenderContext, NodeRenderer, PortRecorder,
+    EdgeHoverActionContext, EdgeHoverActionRenderer, EdgeLabelRenderContext, EdgeLabelRenderer,
+    EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, ExternalDragPayload,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapStyleResolver, NodeHoverChromeContext,
+    NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer, PortRecorder,
+    SelectionOverlayContext, SelectionOverlayRenderer,
 };
 use crate::paint::{minimap_panel_rect, paint_background_and_grid, paint_edges, paint_overlays};
 use crate::source::{CanvasAppearance, CanvasDataSource, CanvasTheme, GridStyle, MiniMapPlacement};
@@ -79,6 +81,10 @@ pub struct FlowCanvas<S: CanvasDataSource> {
     render_options: RenderLayoutOptions,
     renderer: NodeRenderer<S>,
     edge_label_renderer: Option<EdgeLabelRenderer<S>>,
+    selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
+    node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
+    edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
+    editing_node: Option<NodeId>,
     edge_style_resolver: Option<EdgeStyleResolver<S>>,
     edge_splice_resolver: Option<EdgeSpliceResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
@@ -135,6 +141,10 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             render_options: RenderLayoutOptions::default(),
             renderer,
             edge_label_renderer: None,
+            selection_overlay_renderer: None,
+            node_hover_chrome_renderer: None,
+            edge_hover_action_renderer: None,
+            editing_node: None,
             edge_style_resolver: None,
             edge_splice_resolver: None,
             minimap_style_resolver: None,
@@ -192,6 +202,30 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
     #[must_use]
     pub fn with_edge_label_renderer(mut self, renderer: EdgeLabelRenderer<S>) -> Self {
         self.edge_label_renderer = Some(renderer);
+        self
+    }
+
+    /// Supplies a screen-space renderer for a floating selection toolbar.
+    #[must_use]
+    pub fn with_selection_overlay_renderer(
+        mut self,
+        renderer: SelectionOverlayRenderer<S>,
+    ) -> Self {
+        self.selection_overlay_renderer = Some(renderer);
+        self
+    }
+
+    /// Supplies a screen-space renderer for chrome at the hovered card's top-right corner.
+    #[must_use]
+    pub fn with_node_hover_chrome_renderer(mut self, renderer: NodeHoverChromeRenderer<S>) -> Self {
+        self.node_hover_chrome_renderer = Some(renderer);
+        self
+    }
+
+    /// Supplies a screen-space renderer for an action at the hovered edge's midpoint.
+    #[must_use]
+    pub fn with_edge_hover_action_renderer(mut self, renderer: EdgeHoverActionRenderer<S>) -> Self {
+        self.edge_hover_action_renderer = Some(renderer);
         self
     }
 
@@ -714,9 +748,111 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
         false
     }
 
+    /// Returns the node currently being edited inline, if any.
+    #[must_use]
+    pub fn editing_node(&self) -> Option<NodeId> {
+        self.editing_node
+    }
+
+    /// Marks a visible node for inline editing. The host supplies and focuses the editor.
+    pub fn begin_edit(&mut self, node: NodeId, cx: &mut Context<Self>) {
+        let mut engine = self.engine.borrow_mut();
+        if self.editing_node != Some(node) && engine.view.is_node_effectively_visible(node) {
+            self.editing_node = Some(node);
+            engine.session.on_space_key_up();
+            cx.notify();
+        }
+    }
+
+    /// Ends inline editing and returns keyboard focus to the canvas.
+    pub fn end_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_node.take().is_some() {
+            cx.notify();
+        }
+        window.focus(&self.focus_handle, cx);
+    }
+
     /// Deletes the current node/edge selection honoring `GraphPolicy::default_deletable`.
     pub fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dispatch_key_action(CanvasKeyAction::DeleteSelection, window, cx);
+    }
+
+    /// Returns whether an earlier camera stop is available.
+    #[must_use]
+    pub fn can_navigate_back(&self) -> bool {
+        self.engine
+            .borrow()
+            .session
+            .viewport_history()
+            .can_go_back()
+    }
+
+    /// Returns whether a later camera stop is available.
+    #[must_use]
+    pub fn can_navigate_forward(&self) -> bool {
+        self.engine
+            .borrow()
+            .session
+            .viewport_history()
+            .can_go_forward()
+    }
+
+    /// Restores the previous camera stop.
+    pub fn navigate_back(
+        &mut self,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_viewport_history(false, transition, window, cx);
+    }
+
+    /// Restores the next camera stop.
+    pub fn navigate_forward(
+        &mut self,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_viewport_history(true, transition, window, cx);
+    }
+
+    /// Saves the current camera and focus root under `name`.
+    pub fn save_bookmark(&mut self, name: impl Into<String>, cx: &mut Context<Self>) {
+        self.engine.borrow_mut().view.save_bookmark(name);
+        cx.notify();
+    }
+
+    /// Removes a saved bookmark and returns whether it existed.
+    pub fn remove_bookmark(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let removed = self.engine.borrow_mut().view.remove_bookmark(name);
+        if removed {
+            cx.notify();
+        }
+        removed
+    }
+
+    /// Restores a named camera and its focus root, clearing focus if the saved node is gone.
+    pub fn goto_bookmark(
+        &mut self,
+        name: &str,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = self
+            .engine
+            .borrow()
+            .view
+            .bookmark(name)
+            .map(|bookmark| (bookmark.viewport, bookmark.focus_root));
+        let Some((target, focus_root)) = saved.filter(|(target, _)| target.is_valid()) else {
+            return false;
+        };
+        let focus_root = focus_root.filter(|&root| self.source.read(cx).node(root).is_some());
+        self.set_focus_root(focus_root, false, window, cx);
+        self.navigate_to_viewport(target, transition, window, cx);
+        true
     }
 
     /// Fits all visible nodes in the current viewport, optionally animating smoothly.
@@ -743,7 +879,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
                 .and_then(|bounds| fit_viewport(bounds, vp_size, padding_px, lo, hi))
         };
         if let Some(target) = target {
-            self.set_or_animate_viewport(target, transition, window, cx);
+            self.navigate_to_viewport(target, transition, window, cx);
         }
     }
 
@@ -778,7 +914,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             combined.and_then(|bounds| fit_viewport(bounds, vp_size, padding_px, lo, hi))
         };
         if let Some(target) = target {
-            self.set_or_animate_viewport(target, transition, window, cx);
+            self.navigate_to_viewport(target, transition, window, cx);
         }
     }
 
@@ -930,6 +1066,9 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             (unfolded, selection_changed, target)
         };
 
+        if !unfolded.is_empty() || selection_changed.is_some() {
+            cx.notify();
+        }
         for anc in unfolded {
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled {
                 node: anc,
@@ -944,7 +1083,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             }));
         }
         if let Some(target) = target {
-            self.set_or_animate_viewport(target, transition, window, cx);
+            self.navigate_to_viewport(target, transition, window, cx);
         } else {
             cx.notify();
         }
@@ -995,21 +1134,57 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
     /// Toggles the view-local collapse override for `node` and emits
     /// [`CanvasEvent::NodeFoldToggled`].
     pub fn toggle_collapse(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = window;
-        let toggled = {
+        let (collapsed, started) = {
             let mut engine = self.engine.borrow_mut();
             let src = self.source.read(cx);
-            if src.node(node).is_none() {
+            let Some(parent) = src.node(node) else {
+                return;
+            };
+            engine.sync(src);
+            let CanvasEngine { view, session } = &mut *engine;
+            let expanding = view.is_collapsed(node);
+            let reduce_motion = cx.reduce_motion();
+            let mut descendants = if (expanding && !reduce_motion)
+                || (!expanding && session.layout_animator().is_active())
+            {
+                view.descendants(node)
+            } else {
+                Vec::new()
+            };
+            if expanding {
+                descendants.retain(|&id| !view.is_node_effectively_visible(id));
+            }
+            if !view.set_view_collapsed(src, node, Some(!expanding)) {
                 return;
             }
-            let next = !engine.view.is_collapsed(node);
-            engine.view.set_view_collapsed(src, node, Some(next));
-            engine.sync(src);
-            next
+            session.controller_mut().prune_hover(src, view);
+
+            let animator = session.layout_animator_mut();
+            animator.reduce_motion = reduce_motion;
+            let started = if expanding {
+                let anchor = animator.visual_pos(node, parent.pos);
+                let revealed = descendants
+                    .into_iter()
+                    .filter(|&id| view.is_node_effectively_visible(id))
+                    .filter_map(|id| src.node(id).map(|node| (id, node.pos)));
+                animator.animate_spawn_from(anchor, revealed)
+            } else {
+                for id in descendants {
+                    if !view.is_node_effectively_visible(id) {
+                        animator.cancel_node(id);
+                    }
+                }
+                false
+            };
+            (!expanding, started)
         };
+        self.prune_editing_node();
+        if started {
+            self.ensure_tick_scheduled(window, cx);
+        }
         cx.emit(FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled {
             node,
-            collapsed: toggled,
+            collapsed,
             view_local: true,
         }));
         cx.notify();
@@ -1037,6 +1212,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             engine.sync(src);
             prev != engine.view.focus_root()
         };
+        self.prune_editing_node();
         if changed {
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::FocusRootChanged {
                 root,
@@ -1128,6 +1304,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             engine.sync(src);
             (engine.view.selection != prev).then(|| engine.view.selection.clone())
         };
+        self.prune_editing_node();
         if let Some(selection) = sel_changed {
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
                 selection,
@@ -1135,6 +1312,15 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             }));
         }
         cx.notify();
+    }
+
+    fn prune_editing_node(&mut self) {
+        if self
+            .editing_node
+            .is_some_and(|node| !self.engine.borrow().view.is_node_effectively_visible(node))
+        {
+            self.editing_node = None;
+        }
     }
 
     fn effective_policy(&self, src: &S) -> GraphPolicy {
@@ -1183,6 +1369,42 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             match transition {
                 Some(tr) if !reduce => session.animate_viewport_to(view, target, tr),
                 _ => session.set_viewport(view, target),
+            }
+        };
+        self.apply_session_effects(effects, window, cx);
+    }
+
+    fn navigate_to_viewport(
+        &mut self,
+        target: ViewportTransform,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let transition = transition.filter(|_| !cx.reduce_motion());
+        let effects = {
+            let mut engine = self.engine.borrow_mut();
+            let CanvasEngine { view, session } = &mut *engine;
+            session.navigate_to(view, target, transition)
+        };
+        self.apply_session_effects(effects, window, cx);
+    }
+
+    fn navigate_viewport_history(
+        &mut self,
+        forward: bool,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let transition = transition.filter(|_| !cx.reduce_motion());
+        let effects = {
+            let mut engine = self.engine.borrow_mut();
+            let CanvasEngine { view, session } = &mut *engine;
+            if forward {
+                session.navigate_forward(view, transition)
+            } else {
+                session.navigate_back(view, transition)
             }
         };
         self.apply_session_effects(effects, window, cx);
@@ -1265,6 +1487,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             }
         }
 
+        self.prune_editing_node();
         let mut emitted_selection = false;
         for ev in effects.events {
             if !mutation_applied
@@ -1462,6 +1685,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
                 if let Some(proj) = proj_opt {
                     self.minimap_drag = Some(proj);
                     self.pan_viewport_from_minimap(proj, pos, vp_size, window, cx);
+                    cx.notify();
                     return;
                 }
             }
@@ -1868,9 +2092,8 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Respect focusable child editors inside cards: only handle canvas shortcuts when the
-        // canvas itself owns keyboard focus.
-        if !self.focus_handle.is_focused(window) {
+        // Host editors can enter inline edit mode before the embedded input takes keyboard focus.
+        if self.editing_node.is_some() || !self.focus_handle.is_focused(window) {
             return;
         }
         let mods = convert_modifiers(event.keystroke.modifiers, cx);
@@ -2024,10 +2247,17 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
         let branch_shortcuts = self.engine.borrow().session.bindings().branch_shortcuts;
         let action = match key {
             "escape" => Some(CanvasKeyAction::Escape),
+            "f2" if !mods.any() => Some(CanvasKeyAction::EditSelection),
             "delete" | "backspace" => Some(CanvasKeyAction::DeleteSelection),
             "tab" if !mods.control && !mods.meta && !mods.alt => Some(CanvasKeyAction::FocusNext {
                 reverse: mods.shift,
             }),
+            "left" if mods.alt && !mods.shift && !mods.control && !mods.meta => {
+                Some(CanvasKeyAction::NavigateBack)
+            }
+            "right" if mods.alt && !mods.shift && !mods.control && !mods.meta => {
+                Some(CanvasKeyAction::NavigateForward)
+            }
             "left" if mods.alt => Some(CanvasKeyAction::Nudge {
                 dx: -1,
                 dy: 0,
@@ -2089,6 +2319,22 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match action {
+            CanvasKeyAction::NavigateBack => {
+                return self.navigate_back(Some(ViewportTransition::FAST), window, cx);
+            }
+            CanvasKeyAction::NavigateForward => {
+                return self.navigate_forward(Some(ViewportTransition::FAST), window, cx);
+            }
+            CanvasKeyAction::ToggleCollapse => {
+                let selected = self.engine.borrow().view.selection.nodes.first().copied();
+                if let Some(node) = selected {
+                    self.toggle_collapse(node, window, cx);
+                }
+                return;
+            }
+            _ => {}
+        }
         let effects = {
             let mut engine = self.engine.borrow_mut();
             let src = self.source.read(cx);
@@ -2329,6 +2575,10 @@ impl<S: CanvasDataSource> Render for FlowCanvas<S> {
             render_options: self.render_options,
             renderer: self.renderer.clone(),
             edge_label_renderer: self.edge_label_renderer.clone(),
+            selection_overlay_renderer: self.selection_overlay_renderer.clone(),
+            node_hover_chrome_renderer: self.node_hover_chrome_renderer.clone(),
+            edge_hover_action_renderer: self.edge_hover_action_renderer.clone(),
+            editing_node: self.editing_node,
             edge_style_resolver: self.edge_style_resolver.clone(),
             minimap_style_resolver: self.minimap_style_resolver.clone(),
             viewport_bounds: self.viewport_bounds.clone(),
@@ -2385,6 +2635,10 @@ struct FlowCanvasViewport<S: CanvasDataSource> {
     render_options: RenderLayoutOptions,
     renderer: NodeRenderer<S>,
     edge_label_renderer: Option<EdgeLabelRenderer<S>>,
+    selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
+    node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
+    edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
+    editing_node: Option<NodeId>,
     edge_style_resolver: Option<EdgeStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -2403,6 +2657,7 @@ struct ViewportPrepaintState {
     backdrop_elements: Vec<AnyElement>,
     foreground_elements: Vec<AnyElement>,
     edge_label_elements: Vec<AnyElement>,
+    chrome_elements: Vec<AnyElement>,
     edge_plan: EdgePaintPlan,
     layout_plan: RenderLayoutPlan,
     presentation: InteractionPresentation,
@@ -2449,6 +2704,7 @@ impl<S: CanvasDataSource> Element for FlowCanvasViewport<S> {
                 backdrop_elements: Vec::new(),
                 foreground_elements: Vec::new(),
                 edge_label_elements: Vec::new(),
+                chrome_elements: Vec::new(),
                 edge_plan: EdgePaintPlan::default(),
                 layout_plan: RenderLayoutPlan::default(),
                 presentation: InteractionPresentation::default(),
@@ -2536,6 +2792,7 @@ impl<S: CanvasDataSource> Element for FlowCanvasViewport<S> {
                     port_recorder.clone(),
                     selection_highlight,
                     canvas_claims_primary_drag,
+                    self.editing_node == Some(item.id),
                 );
 
                 // Invoke host `NodeRenderer` while neither `FlowCanvas` nor `engine` is borrowed!
@@ -2724,6 +2981,13 @@ impl<S: CanvasDataSource> Element for FlowCanvasViewport<S> {
             edge_label_elements.push(label_el);
         }
 
+        let chrome_elements = self.prepaint_screen_chrome(
+            &post_layout_plan,
+            &post_presentation,
+            content_mask,
+            window,
+            cx,
+        );
         *self.last_layout_plan.borrow_mut() = post_layout_plan.clone();
         *self.last_presentation.borrow_mut() = post_presentation.clone();
 
@@ -2741,6 +3005,7 @@ impl<S: CanvasDataSource> Element for FlowCanvasViewport<S> {
             backdrop_elements,
             foreground_elements,
             edge_label_elements,
+            chrome_elements,
             edge_plan,
             layout_plan: post_layout_plan,
             presentation: post_presentation,
@@ -2834,9 +3099,9 @@ impl<S: CanvasDataSource> Element for FlowCanvasViewport<S> {
             }
         }
 
-        // 5-layer render stack clipped strictly to canvas viewport bounds:
-        // 0A Grid -> 0B Backdrop containers -> 0C Phase B Edges -> 1 Foreground cards
-        // -> 2A Edge labels -> 2B Overlays & MiniMap.
+        // Render stack clipped to the canvas viewport: 0A Grid -> 0B Backdrop containers
+        // -> 0C Phase B Edges -> 1 Foreground cards -> 2A Edge labels -> 2B Overlays & MiniMap
+        // -> 2C Screen-space chrome.
         let content_mask = ContentMask { bounds };
         let mut any_visible_animated = false;
         window.with_content_mask(Some(content_mask), |window| {
@@ -2896,6 +3161,11 @@ impl<S: CanvasDataSource> Element for FlowCanvasViewport<S> {
                 )
             };
             any_visible_animated |= preview_animated;
+
+            // Layer 2C: Host chrome using the post-flush screen-space anchors.
+            for el in &mut state.chrome_elements {
+                el.paint(window, cx);
+            }
         });
 
         // Paint-driven single-shot decorative flow animation pump:
@@ -2997,6 +3267,134 @@ impl<S: CanvasDataSource> Element for FlowCanvasViewport<S> {
             }
         }
     }
+}
+
+impl<S: CanvasDataSource> FlowCanvasViewport<S> {
+    fn prepaint_screen_chrome(
+        &self,
+        plan: &RenderLayoutPlan,
+        presentation: &InteractionPresentation,
+        mask: ContentMask<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        let mut elements = Vec::new();
+        if self.minimap_drag.is_some() || presentation.has_active_gesture() {
+            return elements;
+        }
+        let zoom = plan.viewport.zoom;
+        let view_rect = ViewRect::new(ViewPoint::default(), plan.viewport_size);
+        if let Some(render) = &self.node_hover_chrome_renderer
+            && let Some(item) = plan
+                .foreground_nodes
+                .iter()
+                .chain(&plan.backdrop_nodes)
+                .find(|item| item.hovered && item.screen_rect().intersects(view_rect))
+        {
+            let context = NodeHoverChromeContext { item: *item, zoom };
+            let rect = item.screen_rect();
+            elements.push(prepaint_chrome(
+                render(&self.source, &context, window, cx),
+                mask,
+                |size| {
+                    point(
+                        px(rect.origin.x + rect.size.width) - size.width,
+                        px(rect.origin.y),
+                    )
+                },
+                window,
+                cx,
+            ));
+        }
+        if let Some(render) = &self.edge_hover_action_renderer
+            && let Some((edge, screen_pos)) = plan.hovered_edge_midpoint
+        {
+            let context = EdgeHoverActionContext {
+                edge,
+                screen_pos,
+                zoom,
+            };
+            elements.push(prepaint_chrome(
+                render(&self.source, &context, window, cx),
+                mask,
+                |size| {
+                    point(
+                        px(screen_pos.x) - size.width * 0.5,
+                        px(screen_pos.y) - size.height * 0.5,
+                    )
+                },
+                window,
+                cx,
+            ));
+        }
+        if let Some(render) = &self.selection_overlay_renderer
+            && let Some(bounds) = plan.selection_screen_bounds
+        {
+            let selected_nodes = self
+                .engine
+                .borrow()
+                .view
+                .selection
+                .nodes
+                .iter()
+                .copied()
+                .collect();
+            let context = SelectionOverlayContext {
+                bounds,
+                selected_nodes,
+                zoom,
+            };
+            elements.push(prepaint_chrome(
+                render(&self.source, &context, window, cx),
+                mask,
+                |size| {
+                    point(
+                        px(bounds.origin.x + bounds.size.width * 0.5) - size.width * 0.5,
+                        px(bounds.origin.y) - size.height,
+                    )
+                },
+                window,
+                cx,
+            ));
+        }
+        elements
+    }
+}
+
+fn prepaint_chrome(
+    content: AnyElement,
+    mask: ContentMask<Pixels>,
+    placement: impl FnOnce(Size<Pixels>) -> Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let bounds = mask.bounds;
+    let mut element = div()
+        .max_w(bounds.size.width)
+        .max_h(bounds.size.height)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_move(|event, _, cx| {
+            // Keep the hover target alive while an idle pointer is inside its chrome.
+            if event.pressed_button.is_none() {
+                cx.stop_propagation();
+            }
+        })
+        .child(content)
+        .into_any_element();
+    let measured = element.layout_as_root(
+        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+        window,
+        cx,
+    );
+    let desired = placement(measured);
+    let clamp =
+        |offset: Pixels, extent: Pixels, element: Pixels| offset.min(extent - element).max(px(0.0));
+    let origin = point(
+        bounds.origin.x + clamp(desired.x, bounds.size.width, measured.width),
+        bounds.origin.y + clamp(desired.y, bounds.size.height, measured.height),
+    );
+    window.with_content_mask(Some(mask), |window| element.prepaint_at(origin, window, cx));
+    element
 }
 
 fn render_default_edge_label(

@@ -12,8 +12,9 @@ use jellyflow::{
     MiniMapProjection, ModifiersState, Node, NodeExtent, NodeFacts, NodeId, NodeLod, NodeSizing,
     PathCommand, PointerButton, PointerCaptureEffect, Port, PortCapacity, PortDirection, PortId,
     RenderLayoutOptions, ResizeHandle, SelectionMode, SessionEffects, ToolMode, ViewPoint,
-    ViewRect, ViewSize, ViewState, ViewportTransform, ViewportTransition, build_minimap_scene,
-    edge_path_distance, evaluate_drop_zone, resolve_edge_path, resolve_edge_path_ex,
+    ViewRect, ViewSize, ViewState, ViewportHistory, ViewportTransform, ViewportTransition,
+    build_minimap_scene, edge_path_distance, evaluate_drop_zone, resolve_edge_path,
+    resolve_edge_path_ex,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -49,6 +50,380 @@ fn release<N>(engine: &mut CanvasEngine, store: &GraphStore<N>, pos: ViewPoint) 
         &store.policy(),
         None,
     )
+}
+
+#[test]
+fn mute_and_lock_are_atomic_undo_steps_and_reach_the_scene() {
+    let mut graph = Graph::new();
+    let a = graph.add_node(card(1, 100.0, 100.0));
+    let mut custom = card(2, 300.0, 100.0).with_resizable(true);
+    custom.draggable = Some(true);
+    let b = graph.add_node(custom);
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let mut store: GraphStore = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    let policy = store.policy();
+    let options = RenderLayoutOptions::default().with_viewport_size(VIEWPORT);
+    engine.sync(&store);
+
+    let missing = NodeId::from_u64(3);
+    let original_revisions = store.revisions();
+    assert!(store.set_nodes_muted([a, missing], true).is_err());
+    assert!(store.set_nodes_locked([b, missing], true).is_err());
+    assert!(!store.node(a).unwrap().muted);
+    assert_eq!(store.node(b).unwrap().resizable, Some(true));
+    assert!(!store.undo());
+    assert_eq!(store.revisions(), original_revisions);
+
+    assert!(store.set_nodes_muted([a, b, a], true).unwrap());
+    let muted_revisions = store.revisions();
+    assert_ne!(
+        muted_revisions.spatial_key(),
+        original_revisions.spatial_key()
+    );
+    assert!(!store.set_nodes_muted([a, b], true).unwrap());
+    assert_eq!(store.revisions(), muted_revisions);
+    assert!(store.set_nodes_locked([a, b], true).unwrap());
+    assert!(!store.set_nodes_locked([a, b], true).unwrap());
+    let (_, plan) = engine.plan_frame(&store, &policy, options);
+    assert_eq!(plan.foreground_nodes.len(), 2);
+    assert!(
+        plan.foreground_nodes
+            .iter()
+            .all(|item| { item.muted && item.locked && !item.resizable })
+    );
+    assert_eq!(plan.visible_edges, [edge]);
+
+    assert!(store.undo());
+    assert_eq!(store.node(a).unwrap().draggable, None);
+    assert_eq!(store.node(a).unwrap().resizable, None);
+    assert_eq!(store.node(b).unwrap().draggable, Some(true));
+    assert_eq!(store.node(b).unwrap().resizable, Some(true));
+    let (_, unlocked) = engine.plan_frame(&store, &policy, options);
+    assert!(
+        unlocked
+            .foreground_nodes
+            .iter()
+            .all(|item| item.muted && !item.locked)
+    );
+    assert!(store.undo());
+    assert!(!store.node(a).unwrap().muted && !store.node(b).unwrap().muted);
+    assert!(!store.undo());
+    assert!(store.redo() && store.redo());
+    let (_, restored) = engine.plan_frame(&store, &policy, options);
+    assert!(
+        restored
+            .foreground_nodes
+            .iter()
+            .all(|item| item.muted && item.locked)
+    );
+
+    let edits = json_roundtrip(&[
+        GraphChange::SetNodesMuted {
+            nodes: vec![a, b],
+            muted: false,
+        },
+        GraphChange::SetNodesLocked {
+            nodes: vec![a, b],
+            locked: false,
+        },
+    ]);
+    assert!(store.apply_changes(&edits).unwrap().changed);
+    assert!(!store.node(a).unwrap().muted);
+    assert_eq!(store.node(a).unwrap().draggable, Some(true));
+    assert_eq!(store.node(a).unwrap().resizable, Some(true));
+    assert!(store.undo());
+    assert!(store.node(a).unwrap().muted && store.node(b).unwrap().muted);
+    assert_eq!(store.node(a).unwrap().draggable, Some(false));
+    assert_eq!(store.node(b).unwrap().resizable, Some(false));
+    assert!(
+        store
+            .apply_changes(&[
+                GraphChange::SetNodesMuted {
+                    nodes: vec![a, b],
+                    muted: false
+                },
+                GraphChange::SetNodesLocked {
+                    nodes: vec![missing],
+                    locked: false
+                },
+            ])
+            .is_err()
+    );
+    assert!(store.node(a).unwrap().muted && store.node(b).unwrap().muted);
+
+    let mut clipboard = store.copy_subgraph([a, b]);
+    let (pasted, edges) = store
+        .paste_subgraph(&mut clipboard, CanvasPoint::new(0.0, 100.0))
+        .unwrap();
+    assert_eq!(edges.len(), 1);
+    assert!(pasted.iter().all(|&id| store.node(id).unwrap().muted));
+
+    let mut legacy = serde_json::to_value(card(4, 0.0, 0.0).with_muted(true)).unwrap();
+    assert_eq!(
+        legacy.as_object_mut().unwrap().remove("muted"),
+        Some(true.into())
+    );
+    assert!(!serde_json::from_value::<Node>(legacy).unwrap().muted);
+}
+
+#[test]
+fn screen_chrome_anchors_use_visible_geometry_and_hide_during_gestures() {
+    let mut graph = Graph::new();
+    let a = graph.add_node(card(1, 100.0, 100.0));
+    let b = graph.add_node(card(2, 380.0, 100.0));
+    let offscreen = graph.add_node(card(3, 1040.0, 100.0));
+    let child = graph.add_node(card(4, 100.0, 180.0).with_branch_parent(a, 0));
+    let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
+    let proxy_edge = graph.add_edge(Edge::between_nodes(child, b));
+    let store: GraphStore = GraphStore::new(graph);
+    let policy = store.policy();
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    engine.view.selection.nodes.extend([a, b, offscreen]);
+    let midpoint = ViewPoint::new(280.0, 120.0);
+    engine
+        .session
+        .on_pointer_move(&store, &mut engine.view, midpoint, VIEWPORT, &policy, None);
+    let options = RenderLayoutOptions::default().with_viewport_size(VIEWPORT);
+    let (_, idle) = engine.plan_frame(&store, &policy, options);
+    assert_eq!(
+        idle.selection_screen_bounds,
+        Some(ViewRect::new(
+            ViewPoint::new(100.0, 100.0),
+            ViewSize::new(360.0, 40.0),
+        ))
+    );
+    assert_eq!(idle.hovered_edge_midpoint, Some((edge, midpoint)));
+    assert!(idle.edge_labels.is_empty());
+
+    start_drag(&mut engine, &store, a, ViewPoint::new(140.0, 120.0));
+    drag_move(&mut engine, &store, ViewPoint::new(200.0, 120.0));
+    let mut presentation = engine.session.presentation(&store, &engine.view);
+    assert!(presentation.dragging_nodes.contains(&a));
+    presentation.hovered_edge = Some(edge);
+    let drag = engine
+        .view
+        .build_render_layout_plan(&store, &presentation, &policy, options);
+    assert_eq!(drag.selection_screen_bounds, None);
+    assert_eq!(drag.hovered_edge_midpoint, None);
+
+    engine.session.on_cancel();
+    engine.session.on_pointer_leave();
+    engine.session.set_tool_mode(ToolMode::Hand);
+    let down = engine.session.on_canvas_pointer_down(
+        &store,
+        &mut engine.view,
+        PointerButton::Left,
+        midpoint,
+        ModifiersState::default(),
+        &policy,
+    );
+    assert!(down.needs_redraw && !down.needs_tick);
+    let (_, pan) = engine.plan_frame(&store, &policy, options);
+    assert_eq!(pan.selection_screen_bounds, None);
+    assert_eq!(pan.hovered_edge_midpoint, None);
+
+    let up = release(&mut engine, &store, midpoint);
+    assert!(up.needs_redraw && !up.needs_tick);
+    let (_, stationary) = engine.plan_frame(&store, &policy, options);
+    assert_eq!(
+        stationary.selection_screen_bounds,
+        idle.selection_screen_bounds
+    );
+    assert!(engine.view.toggle_view_collapsed(&store, a));
+    let mut presentation = InteractionPresentation::default();
+    presentation.hovered_edge = Some(proxy_edge);
+    let proxy = engine
+        .view
+        .build_render_layout_plan(&store, &presentation, &policy, options);
+    assert!(proxy.visible_edges.contains(&proxy_edge));
+    assert_eq!(proxy.hovered_edge_midpoint, None);
+}
+
+#[test]
+fn viewport_history_deduplicates_valid_stops_and_bounds_backtracking() {
+    let first = ViewportTransform::default();
+    let second = ViewportTransform::new(CanvasPoint::new(60.0, 20.0), 1.5).unwrap();
+    let third = ViewportTransform::new(CanvasPoint::new(100.0, -20.0), 2.0).unwrap();
+    let mut history = ViewportHistory::default();
+    assert!(!history.can_go_back() && !history.can_go_forward());
+    history.push(first);
+    history.push(ViewportTransform::new(CanvasPoint::new(0.000_001, 0.0), 1.0).unwrap());
+    history.push(ViewportTransform {
+        pan: CanvasPoint::default(),
+        zoom: f32::NAN,
+    });
+    history.push(second);
+    assert_eq!(history.go_back(third), Some(second));
+    assert_eq!(history.go_back(second), Some(first));
+    assert!(!history.can_go_back() && history.can_go_forward());
+    assert_eq!(history.go_forward(first), Some(second));
+    assert_eq!(history.go_forward(second), Some(third));
+    assert!(!history.can_go_forward());
+    assert_eq!(history.go_back(third), Some(second));
+    history.push(second);
+    assert!(!history.can_go_forward());
+    history.clear();
+    for x in 1..=40 {
+        history.push(ViewportTransform::new(CanvasPoint::new(x as f32, 0.0), 1.0).unwrap());
+    }
+    let mut current = first;
+    for x in (9..=40).rev() {
+        current = history.go_back(current).unwrap();
+        assert_eq!(current.pan.x, x as f32);
+    }
+    assert_eq!(history.go_back(current), None);
+}
+
+#[test]
+fn camera_history_navigation_uses_the_destination_of_in_flight_motion() {
+    let mut engine = CanvasEngine::default();
+    let store = GraphStore::<(), (), ()>::new(Graph::new());
+    let first = engine.view.viewport;
+    let second = ViewportTransform::new(CanvasPoint::new(180.0, 120.0), 2.0).unwrap();
+    let policy = store.policy();
+    assert!(
+        !engine
+            .session
+            .navigate_to(&mut engine.view, first, None)
+            .needs_redraw
+    );
+    assert!(!engine.session.viewport_history().can_go_back());
+    assert!(
+        engine
+            .session
+            .navigate_to(&mut engine.view, second, Some(ViewportTransition::FAST))
+            .needs_tick
+    );
+    assert_eq!(engine.view.viewport, first);
+    let back = engine.session.on_key_action(
+        &store,
+        &mut engine.view,
+        CanvasKeyAction::NavigateBack,
+        &policy,
+    );
+    assert!(!back.needs_tick);
+    assert_eq!(engine.view.viewport, first);
+    assert!(engine.session.viewport_history().can_go_forward());
+    let forward = engine.session.on_key_action(
+        &store,
+        &mut engine.view,
+        CanvasKeyAction::NavigateForward,
+        &policy,
+    );
+    assert!(forward.needs_tick);
+    let settled = engine
+        .session
+        .on_tick(&store, &mut engine.view, 1.0, VIEWPORT, &policy, None);
+    assert!(!settled.needs_tick);
+    assert_eq!(engine.view.viewport, second);
+}
+
+#[test]
+fn bookmarks_round_trip_with_the_view_and_default_in_older_states() {
+    let mut graph = Graph::<(), (), ()>::new();
+    let root = graph.add_node(card(1, 20.0, 30.0));
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    view.save_bookmark("overview");
+    assert!(view.set_focus_root(&graph, Some(root)));
+    view.viewport = ViewportTransform::new(CanvasPoint::new(120.0, 70.0), 1.75).unwrap();
+    view.save_bookmark("detail");
+    view.save_bookmark("detail");
+    assert_eq!(view.bookmarks().len(), 2);
+    let bookmark = view.bookmark("detail").unwrap();
+    assert_eq!(bookmark.focus_root, Some(root));
+    assert_eq!(bookmark.viewport, view.viewport);
+    assert_eq!(json_roundtrip(bookmark), *bookmark);
+
+    let state = view.save_state();
+    let mut restored = CanvasView::new();
+    restored.restore_state(json_roundtrip(&state), &graph);
+    assert_eq!(restored.save_state(), state);
+    assert!(restored.remove_bookmark("detail"));
+    assert!(!restored.remove_bookmark("detail"));
+    let mut legacy = serde_json::to_value(state).unwrap();
+    legacy.as_object_mut().unwrap().remove("bookmarks");
+    assert!(
+        serde_json::from_value::<ViewState>(legacy)
+            .unwrap()
+            .bookmarks
+            .is_empty()
+    );
+}
+
+#[test]
+fn spawn_motion_starts_at_the_anchor_and_settles_without_idle_ticks() {
+    let mut graph = Graph::<(), (), ()>::new();
+    let target = CanvasPoint::new(250.0, 100.0);
+    let node = graph.add_node(card(1, target.x, target.y));
+    let anchor = CanvasPoint::new(50.0, 100.0);
+    let mut engine = CanvasEngine::default();
+    engine.sync(&graph);
+    let animator = engine.session.layout_animator_mut();
+    animator.duration_secs = 0.25;
+    assert!(animator.animate_node(node, CanvasPoint::new(100.0, 100.0), target));
+    assert!(animator.animate_spawn_from(anchor, [(node, target)]));
+    assert_eq!(animator.visual_pos(node, target), anchor);
+    assert!(engine.session.needs_tick());
+
+    let advance = |engine: &mut CanvasEngine, dt| {
+        engine.session.on_tick(
+            &graph,
+            &mut engine.view,
+            dt,
+            VIEWPORT,
+            &GraphPolicy::default(),
+            None,
+        )
+    };
+    assert!(advance(&mut engine, 0.125).needs_tick);
+    let halfway = engine.session.layout_animator().visual_pos(node, target);
+    assert!(anchor.x < halfway.x && halfway.x < target.x);
+    assert_eq!(graph.node(node).unwrap().pos, target);
+    assert!(!advance(&mut engine, 0.125).needs_tick);
+    assert_eq!(
+        engine.session.layout_animator().visual_pos(node, target),
+        target
+    );
+    assert!(!advance(&mut engine, 0.125).needs_redraw);
+    for reduce_motion in [true, false] {
+        let animator = engine.session.layout_animator_mut();
+        animator.reduce_motion = reduce_motion;
+        animator.duration_secs = if reduce_motion { 0.25 } else { 0.0 };
+        assert!(!animator.animate_spawn_from(anchor, [(node, target)]));
+        assert!(!engine.session.needs_tick());
+    }
+}
+
+#[test]
+fn edit_selection_requests_the_only_visible_selected_node() {
+    let mut graph = Graph::<(), (), ()>::new();
+    let a = graph.add_node(card(1, 20.0, 30.0));
+    let b = graph.add_node(card(2, 220.0, 30.0));
+    let mut child = card(3, 400.0, 30.0);
+    child.hidden = true;
+    let hidden = graph.add_node(child);
+    let store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    let edit = |engine: &mut CanvasEngine| {
+        engine.session.on_key_action(
+            &store,
+            &mut engine.view,
+            CanvasKeyAction::EditSelection,
+            &store.policy(),
+        )
+    };
+    engine.view.selection.nodes.insert(hidden);
+    assert!(edit(&mut engine).events.is_empty());
+    engine.view.selection.nodes.insert(a);
+    let effects = edit(&mut engine);
+    assert_eq!(effects.events, [CanvasEvent::EditRequested(a)]);
+    assert!(effects.changes().is_empty() && !effects.needs_tick);
+    engine.view.selection.nodes.insert(b);
+    assert!(edit(&mut engine).events.is_empty());
 }
 
 fn drag_move<N>(engine: &mut CanvasEngine, store: &GraphStore<N>, pos: ViewPoint) {
