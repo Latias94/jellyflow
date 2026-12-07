@@ -1,32 +1,53 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, HierarchicalSpatialIndex, NodeId};
+use jellyflow::{CanvasRect, CanvasSize, HierarchicalSpatialIndex, NodeId};
 
 use crate::projection::{
-    CoordinateFrame, Placements, PreparedInput, checked_f32, checked_point, placements_from_centers,
+    Centers, CoordinateFrame, Placements, Point64, PreparedInput, PreparedNode, checked_f32,
+    placements_from_centers, rect_at_center,
 };
+use crate::work::WorkBudget;
 use crate::{LayoutDirection, LayoutError};
 
 #[derive(Debug, Clone, Copy)]
 struct NodeInfo {
     size: CanvasSize,
-    current_center: CanvasPoint,
+    current_center: Point64,
     pinned: bool,
 }
 
-pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
-    if input.nodes.is_empty() {
-        return Ok(Placements {
-            nodes: BTreeMap::new(),
-            edge_routes: Vec::new(),
-            frame: CoordinateFrame::PreserveCanvasCoordinates,
-        });
-    }
+pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placements, LayoutError> {
+    let centers = resolve_overlaps(
+        input
+            .nodes
+            .iter()
+            .copied()
+            .map(|node| input.pin_anchor(node)),
+        input.spacing.nodesep,
+        input.direction,
+        |_| input.direction,
+        work,
+    )?;
+    let mut placements = placements_from_centers(
+        centers,
+        &input.edges,
+        CoordinateFrame::PreserveCanvasCoordinates,
+    )?;
+    placements.keep_pins = true;
+    Ok(placements)
+}
 
-    let infos: BTreeMap<NodeId, NodeInfo> = input
-        .nodes
-        .iter()
+pub(crate) fn resolve_overlaps(
+    nodes: impl ExactSizeIterator<Item = PreparedNode>,
+    gap: f32,
+    direction: LayoutDirection,
+    push_direction: impl Fn(NodeId) -> LayoutDirection,
+    work: &mut WorkBudget,
+) -> Result<Centers, LayoutError> {
+    let count = nodes.len();
+    work.charge(count)?;
+    let infos: BTreeMap<NodeId, NodeInfo> = nodes
         .map(|n| {
             (
                 n.id,
@@ -39,11 +60,10 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
         })
         .collect();
 
-    let gap = input.spacing.nodesep.max(0.0);
     let mut order: Vec<NodeId> = infos.keys().copied().collect();
-    order.sort_by(|a, b| compare_nodes(&infos, *a, *b, input.direction));
+    order.sort_by(|left, right| compare_nodes(&infos, *left, *right, direction));
 
-    let mut placements: BTreeMap<NodeId, CanvasPoint> = BTreeMap::new();
+    let mut placements = Centers::with_capacity(count);
     let mut placed_rects: BTreeMap<NodeId, CanvasRect> = BTreeMap::new();
     let mut spatial: HierarchicalSpatialIndex<NodeId> = HierarchicalSpatialIndex::default();
 
@@ -52,10 +72,17 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
         let center = if info.pinned {
             info.current_center
         } else {
-            resolve_center(node, info, &placed_rects, &spatial, gap, input.direction)?
+            resolve_center(
+                node,
+                info,
+                &placed_rects,
+                &spatial,
+                (gap, push_direction(node)),
+                work,
+            )?
         };
         let rect =
-            rect_from_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
+            rect_at_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
         let expanded = rect
             .expand(gap)
             .ok_or(LayoutError::InvalidNodeGeometry(node))?;
@@ -64,11 +91,7 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
         spatial.upsert(node, expanded);
     }
 
-    placements_from_centers(
-        placements,
-        &input.edges,
-        CoordinateFrame::PreserveCanvasCoordinates,
-    )
+    Ok(placements)
 }
 
 fn compare_nodes(
@@ -110,19 +133,21 @@ fn resolve_center(
     info: NodeInfo,
     placed_rects: &BTreeMap<NodeId, CanvasRect>,
     spatial: &HierarchicalSpatialIndex<NodeId>,
-    gap: f32,
-    direction: LayoutDirection,
-) -> Result<CanvasPoint, LayoutError> {
+    (gap, direction): (f32, LayoutDirection),
+    work: &mut WorkBudget,
+) -> Result<Point64, LayoutError> {
     let mut center = info.current_center;
     let max_shifts = placed_rects.len() * 2 + 2;
     for attempt in 0..=max_shifts {
+        work.charge(1)?;
         let rect =
-            rect_from_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
+            rect_at_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
         let candidates = spatial.query_rect(rect);
+        work.charge(candidates.len())?;
 
         // Jump past the FARTHEST colliding rect along `direction` so stacked nodes resolve in
         // near-linear time instead of stepping one colliding neighbor per pass.
-        let mut farthest_shift: Option<CanvasPoint> = None;
+        let mut farthest_shift: Option<Point64> = None;
         for placed_id in candidates {
             let Some(&other) = placed_rects.get(&placed_id) else {
                 continue;
@@ -152,17 +177,6 @@ fn resolve_center(
     Err(LayoutError::UnresolvedOverlap(node))
 }
 
-fn rect_from_center(center: CanvasPoint, size: CanvasSize) -> Option<CanvasRect> {
-    let rect = CanvasRect::new(
-        checked_point(
-            f64::from(center.x) - f64::from(size.width) * 0.5,
-            f64::from(center.y) - f64::from(size.height) * 0.5,
-        )?,
-        size,
-    );
-    rect.is_positive_finite().then_some(rect)
-}
-
 fn overlaps_with_gap(candidate: CanvasRect, other: CanvasRect, gap: f32) -> Option<bool> {
     let expanded = other.expand(gap)?;
     let cmax = candidate.checked_max()?;
@@ -176,47 +190,37 @@ fn overlaps_with_gap(candidate: CanvasRect, other: CanvasRect, gap: f32) -> Opti
 }
 
 fn shift_out(
-    center: CanvasPoint,
+    mut center: Point64,
     size: CanvasSize,
     other: CanvasRect,
     direction: LayoutDirection,
     gap: f32,
-) -> Option<CanvasPoint> {
+) -> Option<Point64> {
     let expanded = other.expand(gap)?;
     let emax = expanded.checked_max()?;
-    let mut next = match direction {
-        LayoutDirection::TopToBottom => {
-            let y = checked_f32(f64::from(emax.y) + f64::from(size.height) * 0.5)?;
-            CanvasPoint::new(center.x, y)
-        }
-        LayoutDirection::BottomToTop => {
-            let y = checked_f32(f64::from(expanded.origin.y) - f64::from(size.height) * 0.5)?;
-            CanvasPoint::new(center.x, y)
-        }
-        LayoutDirection::LeftToRight => {
-            let x = checked_f32(f64::from(emax.x) + f64::from(size.width) * 0.5)?;
-            CanvasPoint::new(x, center.y)
-        }
-        LayoutDirection::RightToLeft => {
-            let x = checked_f32(f64::from(expanded.origin.x) - f64::from(size.width) * 0.5)?;
-            CanvasPoint::new(x, center.y)
-        }
+    let (axis, edge, extent, sign) = match direction {
+        LayoutDirection::TopToBottom => (&mut center.y, emax.y, size.height, 1.0),
+        LayoutDirection::BottomToTop => (&mut center.y, expanded.origin.y, size.height, -1.0),
+        LayoutDirection::LeftToRight => (&mut center.x, emax.x, size.width, 1.0),
+        LayoutDirection::RightToLeft => (&mut center.x, expanded.origin.x, size.width, -1.0),
     };
+    *axis = f64::from(edge) + f64::from(extent) * 0.5 * sign;
 
     for _ in 0..4 {
-        let rect = rect_from_center(next, size)?;
+        let rect = rect_at_center(center, size)?;
         if !overlaps_with_gap(rect, other, gap)? {
             break;
         }
-        match direction {
-            LayoutDirection::TopToBottom => next.y = next.y.next_up(),
-            LayoutDirection::BottomToTop => next.y = next.y.next_down(),
-            LayoutDirection::LeftToRight => next.x = next.x.next_up(),
-            LayoutDirection::RightToLeft => next.x = next.x.next_down(),
-        }
-        if !next.is_finite() {
-            return None;
-        }
+        let axis = match direction {
+            LayoutDirection::TopToBottom | LayoutDirection::BottomToTop => &mut center.y,
+            _ => &mut center.x,
+        };
+        let rounded = checked_f32(*axis)?;
+        *axis = f64::from(if sign > 0.0 {
+            rounded.next_up()
+        } else {
+            rounded.next_down()
+        });
     }
-    Some(next)
+    center.is_finite().then_some(center)
 }

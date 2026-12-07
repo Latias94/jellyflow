@@ -2,12 +2,15 @@ use std::collections::BTreeMap;
 
 use dugong::graphlib::{Graph as DugongGraph, GraphOptions};
 use dugong::{EdgeLabel, GraphLabel, NodeLabel, RankDir};
-use jellyflow::{CanvasPoint, EdgeId, NodeId};
+use jellyflow::{EdgeId, NodeId};
 
-use crate::projection::{CoordinateFrame, Placements, PreparedInput, checked_f32};
-use crate::{LayoutDirection, LayoutEdgeRoute, LayoutError};
+use crate::projection::{Centers, CoordinateFrame, Placements, Point64, PreparedInput, Route64};
+use crate::work::WorkBudget;
+use crate::{LayoutDirection, LayoutError};
 
-pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
+pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placements, LayoutError> {
+    work.charge(input.nodes.len())?;
+    work.charge(input.edges.len())?;
     let mut projected = DugongGraph::with_capacity(
         GraphOptions {
             multigraph: true,
@@ -61,40 +64,37 @@ pub(crate) fn run(input: &PreparedInput) -> Result<Placements, LayoutError> {
         edge_keys.push((edge.id, src.clone(), dst.clone(), name));
     }
 
-    dugong::layout(&mut projected).map_err(|err| LayoutError::AlgorithmFailed(err.to_string()))?;
+    dugong::layout_controlled(&mut projected, work).map_err(|error| match error {
+        dugong::LayoutError::Work(dugong::WorkError::Interrupted) => {
+            LayoutError::WorkBudgetExceeded
+        }
+        _ => LayoutError::AlgorithmFailed(error.to_string()),
+    })?;
 
-    let mut nodes = BTreeMap::new();
+    let mut nodes = Centers::with_capacity(input.nodes.len());
     for (id, key) in &node_keys {
         let label = projected
             .node(key)
             .ok_or(LayoutError::MissingNodePosition(*id))?;
         let x = label.x.ok_or(LayoutError::MissingNodePosition(*id))?;
         let y = label.y.ok_or(LayoutError::MissingNodePosition(*id))?;
-        let center = CanvasPoint::new(
-            checked_f32(x).ok_or(LayoutError::InvalidNodeGeometry(*id))?,
-            checked_f32(y).ok_or(LayoutError::InvalidNodeGeometry(*id))?,
-        );
-        nodes.insert(*id, center);
+        nodes.insert(*id, Point64::new(x, y));
     }
 
-    let mut edge_routes = Vec::new();
+    let mut placements = Placements::new(nodes, CoordinateFrame::NormalizeToMargin);
     for (id, src, dst, name) in edge_keys {
         let Some(label) = projected.edge(&src, &dst, Some(&name)) else {
             continue;
         };
-        let points = label
-            .points
-            .iter()
-            .filter_map(|p| Some(CanvasPoint::new(checked_f32(p.x)?, checked_f32(p.y)?)))
-            .collect::<Vec<_>>();
-        if points.len() >= 2 {
-            edge_routes.push(LayoutEdgeRoute { edge: id, points });
+        if label.points.len() >= 2 {
+            let points = label
+                .points
+                .iter()
+                .map(|point| Point64::new(point.x, point.y))
+                .collect();
+            placements.edge_routes.push(Route64 { edge: id, points });
         }
     }
 
-    Ok(Placements {
-        nodes,
-        edge_routes,
-        frame: CoordinateFrame::NormalizeToMargin,
-    })
+    Ok(placements)
 }

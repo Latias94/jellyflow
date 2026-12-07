@@ -1,15 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, EdgeId, GraphSource, NodeId, model::normalized_origin,
+    BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeFacts, EdgeId, EdgeKind, GraphSource,
+    NodeExtent, NodeFacts, NodeId, model::normalized_origin,
 };
 
+use crate::work::WorkBudget;
 use crate::{
     LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutNodePosition, LayoutOptions, LayoutResult,
     LayoutSpacing,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum CoordinateFrame {
     NormalizeToMargin,
     PreserveCanvasCoordinates,
@@ -20,8 +22,16 @@ pub(crate) struct PreparedNode {
     pub id: NodeId,
     pub size: CanvasSize,
     pub origin: (f32, f32),
-    pub current_center: CanvasPoint,
+    pub pos: CanvasPoint,
+    pub current_center: Point64,
     pub pinned: bool,
+    pub branch_parent: Option<NodeId>,
+    pub sibling_order: i64,
+    pub branch_side: BranchSide,
+    #[cfg(any(feature = "shoal", feature = "force"))]
+    pub container: Option<NodeId>,
+    #[cfg(any(feature = "shoal", feature = "force"))]
+    pub is_container: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -29,6 +39,16 @@ pub(crate) struct PreparedEdge {
     pub id: EdgeId,
     pub source: NodeId,
     pub target: NodeId,
+    pub kind: EdgeKind,
+    #[cfg(feature = "shoal")]
+    pub ports: (Option<PortConstraint>, Option<PortConstraint>),
+}
+
+#[cfg(feature = "shoal")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PortConstraint {
+    pub side: jellyflow::HandlePosition,
+    pub ratio: Option<f64>,
 }
 
 pub(crate) struct PreparedInput {
@@ -37,19 +57,74 @@ pub(crate) struct PreparedInput {
     pub margin: CanvasSize,
     pub nodes: Vec<PreparedNode>,
     pub edges: Vec<PreparedEdge>,
-    pub outgoing: BTreeMap<NodeId, Vec<NodeId>>,
+    pub anchor: Option<NodeId>,
+    pub scoped: bool,
 }
 
 impl PreparedInput {
-    pub fn has_pinned_nodes(&self) -> bool {
-        self.nodes.iter().any(|n| n.pinned)
+    pub fn pin_anchor(&self, node: PreparedNode) -> PreparedNode {
+        PreparedNode {
+            pinned: node.pinned || self.anchor == Some(node.id),
+            ..node
+        }
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Point64 {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point64 {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+
+    pub fn offset(self, delta: Self) -> Self {
+        Self::new(self.x + delta.x, self.y + delta.y)
+    }
+
+    pub fn difference(self, other: Self) -> Self {
+        Self::new(self.x - other.x, self.y - other.y)
+    }
+}
+
+impl From<CanvasPoint> for Point64 {
+    fn from(point: CanvasPoint) -> Self {
+        Self::new(f64::from(point.x), f64::from(point.y))
+    }
+}
+
+pub(crate) type Centers = HashMap<NodeId, Point64>;
+
+pub(crate) struct Route64 {
+    pub edge: EdgeId,
+    pub points: Vec<Point64>,
+}
+
 pub(crate) struct Placements {
-    pub nodes: BTreeMap<NodeId, CanvasPoint>,
-    pub edge_routes: Vec<LayoutEdgeRoute>,
+    pub nodes: Centers,
+    pub sizes: HashMap<NodeId, CanvasSize>,
+    pub edge_routes: Vec<Route64>,
     pub frame: CoordinateFrame,
+    pub keep_pins: bool,
+}
+
+impl Placements {
+    pub fn new(nodes: Centers, frame: CoordinateFrame) -> Self {
+        Self {
+            nodes,
+            sizes: HashMap::new(),
+            edge_routes: Vec::new(),
+            frame,
+            keep_pins: false,
+        }
+    }
 }
 
 pub(crate) struct PreparedRun {
@@ -60,103 +135,141 @@ impl PreparedRun {
     pub fn prepare<S: GraphSource + ?Sized>(
         source: &S,
         options: &LayoutOptions,
+        compound: bool,
+        work: &mut WorkBudget,
     ) -> Result<Self, LayoutError> {
-        if !options.default_node_size.is_positive_finite() {
-            return Err(LayoutError::InvalidOptions(
-                "default_node_size must be positive finite",
-            ));
-        }
-        if !options.margin.is_finite() || options.margin.width < 0.0 || options.margin.height < 0.0
-        {
-            return Err(LayoutError::InvalidOptions(
-                "margin must be non-negative finite",
-            ));
-        }
-        if !options.spacing.nodesep.is_finite()
-            || !options.spacing.ranksep.is_finite()
-            || !options.spacing.edgesep.is_finite()
-            || options.spacing.nodesep < 0.0
-            || options.spacing.ranksep < 0.0
-            || options.spacing.edgesep < 0.0
-        {
-            return Err(LayoutError::InvalidOptions(
-                "spacing must be non-negative finite",
-            ));
-        }
+        validate_options(options)?;
 
-        let mut nodes = Vec::new();
-        let mut visible = BTreeSet::new();
-        let mut error = None;
-
-        source.for_each_node(&mut |node| {
-            if error.is_some() || node.hidden {
-                return;
-            }
-            if let Some(scope) = &options.scope {
-                if !scope.contains(&node.id) {
-                    return;
+        let mut occupied_containers = HashSet::new();
+        if compound && options.scope.is_none() && !options.include_containers {
+            work.charge(options.swimlane_order.len())?;
+            occupied_containers.extend(options.swimlane_order.iter().copied());
+            let mut root_frames = HashSet::new();
+            visit_nodes(source, None, work, |node| {
+                if let Some(container) = node.container {
+                    occupied_containers.insert(container);
+                } else if node.is_container {
+                    root_frames.insert(node.id);
                 }
-            } else if node.group {
-                // Skip decorative/backdrop group frames during whole-graph auto-layout unless
-                // explicitly requested via `options.scope`.
-                return;
+                Ok(())
+            })?;
+            root_frames.retain(|id| !occupied_containers.contains(id));
+            if !root_frames.is_empty() {
+                visit_edges(source, work, |edge| {
+                    if !edge.hidden {
+                        for (frame, other) in
+                            [(edge.source, edge.target), (edge.target, edge.source)]
+                        {
+                            if root_frames.contains(&frame)
+                                && source.node(other).is_some_and(|node| !node.hidden)
+                            {
+                                occupied_containers.insert(frame);
+                            }
+                        }
+                    }
+                })?;
             }
-            // Match CanvasView precedence: explicit authored node.size wins, else measured size,
-            // else default_node_size.
-            let size = node
-                .size
-                .filter(|s| s.is_positive_finite())
-                .or_else(|| {
-                    options
-                        .node_sizes
-                        .get(&node.id)
-                        .copied()
-                        .filter(|s| s.is_positive_finite())
-                })
-                .unwrap_or(options.default_node_size);
-            let origin = normalized_origin(node.origin);
-            let Some(current_center) = checked_point(
-                f64::from(node.pos.x) + f64::from(size.width) * (0.5 - f64::from(origin.0)),
-                f64::from(node.pos.y) + f64::from(size.height) * (0.5 - f64::from(origin.1)),
-            ) else {
-                error = Some(LayoutError::InvalidNodeGeometry(node.id));
-                return;
-            };
-            visible.insert(node.id);
-            nodes.push(PreparedNode {
-                id: node.id,
-                size,
-                origin,
-                current_center,
-                pinned: options.pinned_nodes.contains(&node.id),
-            });
-        });
-        if let Some(err) = error {
-            return Err(err);
         }
+        let scoped = options.scope.is_some();
+        let mut scoped_frames = Vec::new();
+        let mut constrained_parents = Vec::new();
+        let sizes = prepare_sizes(options, work)?;
+        let mut visible = HashSet::new();
+        let mut prepared = Vec::new();
+        visit_nodes(source, options.scope.as_ref(), work, |node| {
+            if !node.is_container
+                || options.include_containers
+                || scoped
+                || occupied_containers.contains(&node.id)
+                || (compound && node.container.is_some())
+            {
+                if !visible.insert(node.id) {
+                    return Err(LayoutError::InvalidNodeGeometry(node.id));
+                }
+                if compound && scoped {
+                    if node.is_container {
+                        scoped_frames.push(node.id);
+                    }
+                    if node.extent == NodeExtent::Container {
+                        constrained_parents.push(node.container);
+                    }
+                }
+                let (rect, origin) = resolve_node_rect(
+                    &node,
+                    sizes.get(&node.id).copied(),
+                    options.default_node_size,
+                )?;
+                let current_center =
+                    Point64::from(node.pos).difference(origin_offset(rect.size, origin));
+                prepared.push(PreparedNode {
+                    id: node.id,
+                    size: rect.size,
+                    origin,
+                    pos: node.pos,
+                    current_center,
+                    pinned: options.pinned_nodes.contains(&node.id),
+                    branch_parent: node.branch_parent,
+                    sibling_order: node.sibling_order,
+                    branch_side: node.branch_side,
+                    #[cfg(any(feature = "shoal", feature = "force"))]
+                    container: node.container,
+                    #[cfg(any(feature = "shoal", feature = "force"))]
+                    is_container: node.is_container,
+                });
+            }
+            Ok(())
+        })?;
 
-        let mut outgoing: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for parent in constrained_parents {
+            work.charge(1)?;
+            if !parent.is_some_and(|parent| {
+                visible.contains(&parent)
+                    && source.node(parent).is_some_and(|node| node.is_container)
+            }) {
+                return Err(LayoutError::InvalidOptions(
+                    "compound scope must include the container of each constrained member",
+                ));
+            }
+        }
+        validate_scoped_members(source, scoped_frames, &visible, work)?;
+
         let mut edges = Vec::new();
-        source.for_each_edge(&mut |edge| {
-            if edge.hidden {
-                return;
+        let mut add_edge = |edge: EdgeFacts<'_>| {
+            if !edge.hidden && visible.contains(&edge.source) && visible.contains(&edge.target) {
+                edges.push(PreparedEdge {
+                    id: edge.id,
+                    source: edge.source,
+                    target: edge.target,
+                    kind: edge.kind,
+                    #[cfg(feature = "shoal")]
+                    ports: (
+                        port_constraint(source, edge.source_anchor, &options.port_ratios),
+                        port_constraint(source, edge.target_anchor, &options.port_ratios),
+                    ),
+                });
             }
-            let (Some(src), Some(dst)) = (source.port(edge.from), source.port(edge.to)) else {
-                return;
-            };
-            if !visible.contains(&src.node) || !visible.contains(&dst.node) {
-                return;
+        };
+        if scoped {
+            let mut ids = BTreeSet::new();
+            for node in &prepared {
+                let mut result = Ok(());
+                source.for_each_node_edge(node.id, &mut |edge| {
+                    if result.is_ok() {
+                        result = work.charge(1);
+                        if result.is_ok() {
+                            ids.insert(edge);
+                        }
+                    }
+                });
+                result?;
             }
-            outgoing.entry(src.node).or_default().push(dst.node);
-            edges.push(PreparedEdge {
-                id: edge.id,
-                source: src.node,
-                target: dst.node,
-            });
-        });
-        for children in outgoing.values_mut() {
-            children.sort();
-            children.dedup();
+            for id in ids {
+                if let Some(edge) = source.edge(id) {
+                    add_edge(edge);
+                }
+            }
+        } else if !visible.is_empty() {
+            visit_edges(source, work, add_edge)?;
         }
 
         Ok(Self {
@@ -164,40 +277,78 @@ impl PreparedRun {
                 direction: options.direction,
                 spacing: options.spacing,
                 margin: options.margin,
-                nodes,
+                nodes: prepared,
                 edges,
-                outgoing,
+                anchor: options.anchor_node,
+                scoped,
             },
         })
     }
 
     pub fn finish(self, placements: Placements) -> Result<LayoutResult, LayoutError> {
-        let mut nodes_out = Vec::with_capacity(self.input.nodes.len());
-        let mut bounds: Option<CanvasRect> = None;
-
-        for node in &self.input.nodes {
+        let mut origin = (f64::INFINITY, f64::INFINITY);
+        let mut old_origin = origin;
+        let mut anchor = None;
+        let mut nodes = Vec::with_capacity(self.input.nodes.len());
+        for node in self.input.nodes {
             let center = placements
                 .nodes
                 .get(&node.id)
                 .copied()
                 .ok_or(LayoutError::MissingNodePosition(node.id))?;
-            if !center.is_finite() {
+            let size = placements.sizes.get(&node.id).copied().unwrap_or(node.size);
+            if !center.is_finite() || !size.is_positive_finite() {
                 return Err(LayoutError::InvalidNodeGeometry(node.id));
             }
-            let pos = checked_point(
-                f64::from(center.x) - f64::from(node.size.width) * (0.5 - f64::from(node.origin.0)),
-                f64::from(center.y)
-                    - f64::from(node.size.height) * (0.5 - f64::from(node.origin.1)),
-            )
-            .ok_or(LayoutError::InvalidNodeGeometry(node.id))?;
-            let rect = CanvasRect::new(
-                checked_point(
-                    f64::from(center.x) - f64::from(node.size.width) * 0.5,
-                    f64::from(center.y) - f64::from(node.size.height) * 0.5,
-                )
-                .ok_or(LayoutError::InvalidNodeGeometry(node.id))?,
-                node.size,
-            );
+            let left = center.x - f64::from(size.width) * 0.5;
+            let top = center.y - f64::from(size.height) * 0.5;
+            origin.0 = origin.0.min(left);
+            origin.1 = origin.1.min(top);
+            if self.input.scoped {
+                old_origin.0 = old_origin.0.min(
+                    f64::from(node.pos.x) - f64::from(node.size.width) * f64::from(node.origin.0),
+                );
+                old_origin.1 = old_origin.1.min(
+                    f64::from(node.pos.y) - f64::from(node.size.height) * f64::from(node.origin.1),
+                );
+            }
+            if self.input.anchor == Some(node.id)
+                && matches!(placements.frame, CoordinateFrame::NormalizeToMargin)
+            {
+                let pos = center.offset(origin_offset(size, node.origin));
+                anchor = Some(Point64::from(node.pos).difference(pos));
+            }
+            nodes.push((node, center, size));
+        }
+
+        let shift = anchor.unwrap_or_else(|| match placements.frame {
+            CoordinateFrame::NormalizeToMargin if !nodes.is_empty() => {
+                let (x, y) = if self.input.scoped {
+                    old_origin
+                } else {
+                    (
+                        f64::from(self.input.margin.width),
+                        f64::from(self.input.margin.height),
+                    )
+                };
+                Point64::new(x - origin.0, y - origin.1)
+            }
+            _ => Point64::default(),
+        });
+        let mut bounds: Option<CanvasRect> = None;
+        let mut nodes_out = Vec::with_capacity(nodes.len());
+        for (node, center, size) in nodes {
+            let pinned = placements.keep_pins && node.pinned;
+            let geometry_error = || LayoutError::InvalidNodeGeometry(node.id);
+            let pos = if pinned || self.input.anchor == Some(node.id) {
+                node.pos
+            } else {
+                let pos = center
+                    .offset(shift)
+                    .offset(origin_offset(size, node.origin));
+                checked_point(pos.x, pos.y).ok_or_else(geometry_error)?
+            };
+            let rect = rect_at(pos, size, node.origin).ok_or_else(geometry_error)?;
             bounds = Some(match bounds {
                 Some(acc) => acc.union(rect).ok_or(LayoutError::InvalidBounds)?,
                 None => rect,
@@ -205,161 +356,270 @@ impl PreparedRun {
             nodes_out.push(LayoutNodePosition {
                 node: node.id,
                 pos,
-                center,
-                size: node.size,
+                center: rect.center().ok_or_else(geometry_error)?,
+                size,
             });
         }
 
-        let shift = match (placements.frame, bounds) {
-            (CoordinateFrame::NormalizeToMargin, Some(b)) => checked_point(
-                f64::from(self.input.margin.width) - f64::from(b.origin.x),
-                f64::from(self.input.margin.height) - f64::from(b.origin.y),
-            )
-            .ok_or(LayoutError::InvalidBounds)?,
-            _ => CanvasPoint::default(),
-        };
-
-        let mut edge_routes = placements.edge_routes;
-        if shift.x != 0.0 || shift.y != 0.0 {
-            for item in &mut nodes_out {
-                item.pos = checked_point(
-                    f64::from(item.pos.x) + f64::from(shift.x),
-                    f64::from(item.pos.y) + f64::from(shift.y),
-                )
-                .ok_or(LayoutError::InvalidBounds)?;
-                item.center = checked_point(
-                    f64::from(item.center.x) + f64::from(shift.x),
-                    f64::from(item.center.y) + f64::from(shift.y),
-                )
-                .ok_or(LayoutError::InvalidBounds)?;
-            }
-            for route in &mut edge_routes {
-                for p in &mut route.points {
-                    *p = checked_point(
-                        f64::from(p.x) + f64::from(shift.x),
-                        f64::from(p.y) + f64::from(shift.y),
-                    )
-                    .ok_or(LayoutError::InvalidBounds)?;
-                }
-            }
-            if let Some(b) = bounds.as_mut() {
-                b.origin = checked_point(
-                    f64::from(b.origin.x) + f64::from(shift.x),
-                    f64::from(b.origin.y) + f64::from(shift.y),
-                )
-                .ok_or(LayoutError::InvalidBounds)?;
-                if !b.is_positive_finite() {
-                    return Err(LayoutError::InvalidBounds);
-                }
-            }
-        }
-
+        let edge_routes = placements
+            .edge_routes
+            .into_iter()
+            .map(|route| {
+                let points = route
+                    .points
+                    .into_iter()
+                    .map(|point| {
+                        let point = point.offset(shift);
+                        checked_point(point.x, point.y).ok_or(LayoutError::InvalidBounds)
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(LayoutEdgeRoute {
+                    edge: route.edge,
+                    points,
+                })
+            })
+            .collect::<Result<_, LayoutError>>()?;
         Ok(LayoutResult {
             nodes: nodes_out,
             edge_routes,
             bounds,
+            solved_containers: placements.sizes.into_keys().collect(),
         })
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SpanningForestComponent {
-    pub root: NodeId,
-    pub children: BTreeMap<NodeId, Vec<NodeId>>,
-    pub depth: BTreeMap<NodeId, usize>,
-}
-
-pub(crate) fn build_spanning_forest(input: &PreparedInput) -> Vec<SpanningForestComponent> {
-    let visible_nodes: BTreeSet<NodeId> = input.nodes.iter().map(|n| n.id).collect();
-    let mut incoming: BTreeMap<NodeId, usize> = visible_nodes.iter().map(|&n| (n, 0)).collect();
-    for (src, children) in &input.outgoing {
-        if !visible_nodes.contains(src) {
-            continue;
-        }
-        for child in children {
-            if child == src {
-                continue;
-            }
-            if let Some(count) = incoming.get_mut(child) {
-                *count = count.saturating_add(1);
-            }
-        }
-    }
-
-    let mut roots: Vec<NodeId> = visible_nodes
-        .iter()
-        .copied()
-        .filter(|n| incoming.get(n).copied() == Some(0))
-        .collect();
-    let root_set: BTreeSet<NodeId> = roots.iter().copied().collect();
-    roots.extend(
-        visible_nodes
+fn prepare_sizes(
+    options: &LayoutOptions,
+    work: &mut WorkBudget,
+) -> Result<HashMap<NodeId, CanvasSize>, LayoutError> {
+    let sizes = &options.node_sizes;
+    if let Some(scope) = options
+        .scope
+        .as_ref()
+        .filter(|scope| scope.len() < sizes.len())
+    {
+        work.charge(scope.len())?;
+        return Ok(scope
             .iter()
-            .copied()
-            .filter(|n| !root_set.contains(n)),
-    );
-
-    let mut visited = BTreeSet::new();
-    let mut components = Vec::new();
-    for root in roots {
-        if !visited.insert(root) {
-            continue;
-        }
-        let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-        let mut depth: BTreeMap<NodeId, usize> = BTreeMap::from([(root, 0)]);
-        let mut queue = VecDeque::from([root]);
-        while let Some(node) = queue.pop_front() {
-            let next_depth = depth.get(&node).copied().unwrap_or(0) + 1;
-            if let Some(neighbors) = input.outgoing.get(&node) {
-                for &child in neighbors {
-                    if visible_nodes.contains(&child) && visited.insert(child) {
-                        children.entry(node).or_default().push(child);
-                        depth.insert(child, next_depth);
-                        queue.push_back(child);
-                    }
-                }
-            }
-        }
-        components.push(SpanningForestComponent {
-            root,
-            children,
-            depth,
-        });
+            .filter_map(|id| sizes.get(id).map(|&size| (*id, size)))
+            .collect());
     }
-    components
+    work.charge(sizes.len())?;
+    Ok(sizes.iter().map(|(&id, &size)| (id, size)).collect())
 }
 
-pub(crate) fn placements_from_centers(
-    centers: BTreeMap<NodeId, CanvasPoint>,
-    edges: &[PreparedEdge],
+fn validate_scoped_members<S: GraphSource + ?Sized>(
+    source: &S,
+    frames: Vec<NodeId>,
+    selected: &HashSet<NodeId>,
+    work: &mut WorkBudget,
+) -> Result<(), LayoutError> {
+    let mut pending: Vec<_> = frames.into_iter().map(|frame| (frame, false)).collect();
+    let mut hidden = HashSet::new();
+    while let Some((frame, hidden_parent)) = pending.pop() {
+        let mut result = Ok(());
+        source.for_each_container_child(frame, &mut |child| {
+            if result.is_ok() {
+                result = work.charge(1).and_then(|()| {
+                    if !hidden_parent && selected.contains(&child) {
+                        return Ok(());
+                    }
+                    if let Some(node) = source.node(child) {
+                        if !node.hidden {
+                            return Err(LayoutError::InvalidOptions(
+                                "compound scope must include all visible members and their container chains",
+                            ));
+                        }
+                        if node.is_container && hidden.insert(child) {
+                            pending.push((child, true));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        });
+        result?;
+    }
+    Ok(())
+}
+
+fn visit_edges<S: GraphSource + ?Sized>(
+    source: &S,
+    work: &mut WorkBudget,
+    mut visit: impl FnMut(EdgeFacts<'_>),
+) -> Result<(), LayoutError> {
+    let mut result = Ok(());
+    source.for_each_edge(&mut |edge| {
+        if result.is_ok() {
+            result = work.charge(1);
+            if result.is_ok() {
+                visit(edge);
+            }
+        }
+    });
+    result
+}
+
+pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
+    source: &S,
+    scope: Option<&BTreeSet<NodeId>>,
+    work: &mut WorkBudget,
+    mut visit: impl FnMut(NodeFacts<'_>) -> Result<(), LayoutError>,
+) -> Result<(), LayoutError> {
+    if let Some(scope) = scope {
+        work.charge(scope.len())?;
+        for &id in scope {
+            if let Some(node) = source.node(id).filter(|node| !node.hidden) {
+                visit(node)?;
+            }
+        }
+        return Ok(());
+    }
+    let mut result = Ok(());
+    source.for_each_node(&mut |node| {
+        if result.is_ok() {
+            result = work
+                .charge(1)
+                .and_then(|()| if node.hidden { Ok(()) } else { visit(node) });
+        }
+    });
+    result
+}
+
+#[cfg(feature = "shoal")]
+fn port_constraint<S: GraphSource + ?Sized>(
+    source: &S,
+    anchor: jellyflow::EdgeAnchor,
+    port_ratios: &BTreeMap<jellyflow::PortId, f32>,
+) -> Option<PortConstraint> {
+    use jellyflow::EdgeAnchor;
+
+    match anchor {
+        EdgeAnchor::NodeSide { side, ratio } => Some(PortConstraint {
+            side,
+            ratio: Some(if ratio.is_finite() {
+                f64::from(ratio.clamp(0.0, 1.0))
+            } else {
+                0.5
+            }),
+        }),
+        EdgeAnchor::Port(id) => source.port(id).map(|port| PortConstraint {
+            side: port.resolved_side(),
+            ratio: port_ratios
+                .get(&id)
+                .copied()
+                .filter(|r| r.is_finite())
+                .map(|r| f64::from(r.clamp(0.0, 1.0))),
+        }),
+        EdgeAnchor::Floating(_) => None,
+    }
+}
+
+pub(crate) fn validate_options(options: &LayoutOptions) -> Result<(), LayoutError> {
+    if !options.default_node_size.is_positive_finite() {
+        return Err(LayoutError::InvalidOptions(
+            "default_node_size must be positive finite",
+        ));
+    }
+    if ![options.margin.width, options.margin.height]
+        .into_iter()
+        .all(non_negative)
+    {
+        return Err(LayoutError::InvalidOptions(
+            "margin must be non-negative finite",
+        ));
+    }
+    if ![
+        options.spacing.nodesep,
+        options.spacing.ranksep,
+        options.spacing.edgesep,
+    ]
+    .into_iter()
+    .all(non_negative)
+    {
+        return Err(LayoutError::InvalidOptions(
+            "spacing must be non-negative finite",
+        ));
+    }
+    Ok(())
+}
+
+fn non_negative(value: f32) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+pub(crate) fn resolved_rect(
+    node: &NodeFacts<'_>,
+    node_sizes: &BTreeMap<NodeId, CanvasSize>,
+    fallback: CanvasSize,
+) -> Result<(CanvasRect, (f32, f32)), LayoutError> {
+    resolve_node_rect(node, node_sizes.get(&node.id).copied(), fallback)
+}
+
+fn resolve_node_rect(
+    node: &NodeFacts<'_>,
+    measured: Option<CanvasSize>,
+    fallback: CanvasSize,
+) -> Result<(CanvasRect, (f32, f32)), LayoutError> {
+    let measured = measured.filter(|size| size.is_positive_finite());
+    let size = node.sizing.resolve(measured, fallback);
+    let origin = normalized_origin(node.origin);
+    let rect = rect_at(node.pos, size, origin).ok_or(LayoutError::InvalidNodeGeometry(node.id))?;
+    Ok((rect, origin))
+}
+
+fn origin_offset(size: CanvasSize, origin: (f32, f32)) -> Point64 {
+    Point64::new(
+        f64::from(size.width) * (f64::from(origin.0) - 0.5),
+        f64::from(size.height) * (f64::from(origin.1) - 0.5),
+    )
+}
+
+pub(crate) fn rect_at_center(center: Point64, size: CanvasSize) -> Option<CanvasRect> {
+    let top_left = center.offset(origin_offset(size, (0.0, 0.0)));
+    let rect = CanvasRect::new(checked_point(top_left.x, top_left.y)?, size);
+    rect.is_positive_finite().then_some(rect)
+}
+
+pub(crate) fn rect_at(
+    pos: CanvasPoint,
+    size: CanvasSize,
+    origin: (f32, f32),
+) -> Option<CanvasRect> {
+    let top_left = checked_point(
+        f64::from(pos.x) - f64::from(size.width) * f64::from(origin.0),
+        f64::from(pos.y) - f64::from(size.height) * f64::from(origin.1),
+    )?;
+    let rect = CanvasRect::new(top_left, size);
+    rect.is_positive_finite().then_some(rect)
+}
+
+pub(crate) fn placements_from_centers<'a>(
+    centers: Centers,
+    edges: impl IntoIterator<Item = &'a PreparedEdge>,
     frame: CoordinateFrame,
 ) -> Result<Placements, LayoutError> {
-    let edge_routes = edges
-        .iter()
-        .map(|edge| {
-            let source = centers
-                .get(&edge.source)
-                .copied()
-                .ok_or(LayoutError::MissingNodePosition(edge.source))?;
-            let target = centers
-                .get(&edge.target)
-                .copied()
-                .ok_or(LayoutError::MissingNodePosition(edge.target))?;
-            Ok(LayoutEdgeRoute {
-                edge: edge.id,
-                points: vec![source, target],
-            })
-        })
-        .collect::<Result<Vec<_>, LayoutError>>()?;
-    Ok(Placements {
-        nodes: centers,
-        edge_routes,
-        frame,
-    })
+    let mut placements = Placements::new(centers, frame);
+    for edge in edges {
+        let source = *placements
+            .nodes
+            .get(&edge.source)
+            .ok_or(LayoutError::MissingNodePosition(edge.source))?;
+        let target = *placements
+            .nodes
+            .get(&edge.target)
+            .ok_or(LayoutError::MissingNodePosition(edge.target))?;
+        placements.edge_routes.push(Route64 {
+            edge: edge.id,
+            points: vec![source, target],
+        });
+    }
+    Ok(placements)
 }
 
-pub(crate) fn checked_f32(v: f64) -> Option<f32> {
-    (v.is_finite() && v >= f64::from(f32::MIN) && v <= f64::from(f32::MAX)).then_some(v as f32)
+pub(crate) fn checked_f32(value: f64) -> Option<f32> {
+    (value.is_finite() && value >= f64::from(f32::MIN) && value <= f64::from(f32::MAX))
+        .then_some(value as f32)
 }
 
 pub(crate) fn checked_point(x: f64, y: f64) -> Option<CanvasPoint> {

@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, GraphChange, GraphSource, NodeId, model::normalized_origin,
-};
+use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, GraphChange, GraphSource, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::projection::checked_f32;
+use crate::containers::padded_bounds;
+use crate::projection::{checked_f32, resolved_rect};
 
 /// Edge or center alignment target for [`align_nodes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,25 +101,7 @@ fn resolve_boxes<S: GraphSource + ?Sized>(
         if facts.hidden || !facts.pos.is_finite() {
             continue;
         }
-        let size = facts
-            .size
-            .filter(|s| s.is_positive_finite())
-            .or_else(|| {
-                node_sizes
-                    .get(&id)
-                    .copied()
-                    .filter(|s| s.is_positive_finite())
-            })
-            .unwrap_or(fallback);
-        let origin = normalized_origin(facts.origin);
-        let rect = CanvasRect::new(
-            CanvasPoint::new(
-                facts.pos.x - size.width * origin.0,
-                facts.pos.y - size.height * origin.1,
-            ),
-            size,
-        );
-        if rect.is_positive_finite() {
+        if let Ok((rect, origin)) = resolved_rect(&facts, node_sizes, fallback) {
             out.push(ResolvedNodeBox {
                 id,
                 pos: facts.pos,
@@ -286,13 +267,41 @@ pub fn group_bounds_for_nodes<S: GraphSource + ?Sized>(
             None => b.rect,
         });
     }
-    let inner = union?;
-    let rect = CanvasRect::new(
-        CanvasPoint::new(inner.origin.x - padding.left, inner.origin.y - padding.top),
-        CanvasSize::new(
-            inner.size.width + padding.left + padding.right,
-            inner.size.height + padding.top + padding.bottom,
-        ),
-    );
-    rect.is_positive_finite().then_some(rect)
+    padded_bounds(union?, padding)
+}
+
+/// Convenience wrapper around [`align_nodes`] reading measured sizes directly from `view`.
+#[must_use]
+pub fn align_nodes_in_view<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &jellyflow::CanvasView,
+    nodes: impl IntoIterator<Item = NodeId>,
+    alignment: NodeAlignment,
+) -> Option<GraphChange> {
+    let sizes = view.measured_node_sizes();
+    align_nodes(source, nodes, alignment, &sizes, view.default_node_size)
+}
+
+/// Convenience wrapper around [`distribute_nodes`] reading measured sizes directly from `view`.
+#[must_use]
+pub fn distribute_nodes_in_view<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &jellyflow::CanvasView,
+    nodes: impl IntoIterator<Item = NodeId>,
+    axis: DistributeAxis,
+) -> Option<GraphChange> {
+    let sizes = view.measured_node_sizes();
+    distribute_nodes(source, nodes, axis, &sizes, view.default_node_size)
+}
+
+/// Convenience wrapper around [`group_bounds_for_nodes`] reading measured sizes directly from `view`.
+#[must_use]
+pub fn group_bounds_in_view<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &jellyflow::CanvasView,
+    nodes: impl IntoIterator<Item = NodeId>,
+    padding: GroupPadding,
+) -> Option<CanvasRect> {
+    let sizes = view.measured_node_sizes();
+    group_bounds_for_nodes(source, nodes, &sizes, view.default_node_size, padding)
 }

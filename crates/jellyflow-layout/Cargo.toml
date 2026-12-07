@@ -7,12 +7,20 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Optional headless graph layout algorithms (DAG, tidy tree, radial mind-map, freeform) for Jellyflow."
+description = "Headless graph layout and obstacle routing for Jellyflow."
 keywords = ["graph", "node-graph", "layout", "dagre", "headless"]
 categories = ["algorithms", "gui"]
 
+[features]
+default = ["shoal"]
+shoal = ["dep:merman-layout-shoal"]
+dagre = ["dep:dugong"]
+force = ["dep:manatee"]
+
 [dependencies]
-dugong.workspace = true
+dugong = { workspace = true, optional = true }
 jellyflow.workspace = true
+manatee = { workspace = true, optional = true }
+merman-layout-shoal = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
