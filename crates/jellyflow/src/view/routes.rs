@@ -1,0 +1,540 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+use rustc_hash::FxHashSet;
+
+use crate::geometry::{CanvasPoint, CanvasRect};
+use crate::ids::{EdgeId, NodeId, PortId};
+use crate::model::{EdgeAnchor, EdgeRoute, FloatingStrategy, HandlePosition};
+use crate::routing::{
+    DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
+    EdgeFlattenOptions, EdgePosition, flatten_edge_path, handle_anchor_position,
+    resolve_anchor_position, resolve_edge_path_ex,
+};
+use crate::store::{EdgeFacts, GraphSource};
+
+use super::geometry::sizes_close;
+use super::{CachedEdgeRoute, CanvasView, EdgeRouteFingerprint};
+
+const SYNC_GEOMETRY_EPSILON: f32 = 1e-3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct ParallelAnchor {
+    node: NodeId,
+    port: Option<PortId>,
+}
+
+impl ParallelAnchor {
+    fn effective(node: NodeId, document_node: NodeId, anchor: EdgeAnchor) -> Self {
+        Self {
+            node,
+            port: if node == document_node {
+                anchor.port_id()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+pub(super) type ParallelPair = (ParallelAnchor, ParallelAnchor);
+
+impl CanvasView {
+    /// Borrows a cached route for `edge`.
+    #[must_use]
+    pub fn edge_route(&self, edge: EdgeId) -> Option<&CachedEdgeRoute> {
+        self.routes.get(&edge)
+    }
+
+    /// Flushes any pending dirty edge routes immediately.
+    pub fn refresh_routes<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.refresh_dirty_routes(source);
+    }
+
+    /// Returns `true` when `edge` is currently routed via a collapsed-ancestor proxy endpoint.
+    #[must_use]
+    pub fn is_edge_proxied(&self, edge: EdgeId) -> bool {
+        self.routes.get(&edge).is_some_and(|r| r.proxied)
+    }
+
+    /// Resolves a live route for `edge` using an ephemeral `route_override` (e.g. while dragging
+    /// a bend handle).
+    #[must_use]
+    pub fn resolve_edge_with_route<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        route_override: EdgeRoute,
+    ) -> Option<CachedEdgeRoute> {
+        self.resolve_edge_live(
+            source,
+            edge,
+            Some(route_override),
+            |id| self.node_rect(source, id),
+            |_| None,
+        )
+    }
+
+    /// Resolves a route for `edge` with arbitrary per-node live rectangle overrides (supporting
+    /// simultaneous node drags, live resize previews, and `LayoutAnimator` visual interpolation).
+    #[must_use]
+    pub(crate) fn resolve_edge_live<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        route_override: Option<EdgeRoute>,
+        rect_for_node: impl Fn(NodeId) -> Option<CanvasRect>,
+        delta_for_node: impl Fn(NodeId) -> Option<CanvasPoint>,
+    ) -> Option<CachedEdgeRoute> {
+        let (eff_src, eff_dst, hidden) = self.resolve_effective_edge_endpoints(edge);
+        if hidden {
+            return None;
+        }
+        let eff_src = eff_src?;
+        let eff_dst = eff_dst?;
+        let proxied_src = eff_src != edge.source;
+        let proxied_dst = eff_dst != edge.target;
+        let proxied = proxied_src || proxied_dst;
+
+        let src_rect = rect_for_node(eff_src)?;
+        let dst_rect = rect_for_node(eff_dst)?;
+
+        let src_anchor_spec = if proxied_src {
+            EdgeAnchor::Floating(FloatingStrategy::NearestSide)
+        } else {
+            edge.source_anchor
+        };
+        let dst_anchor_spec = if proxied_dst {
+            EdgeAnchor::Floating(FloatingStrategy::NearestSide)
+        } else {
+            edge.target_anchor
+        };
+
+        let src_port_anchor = src_anchor_spec.port_id().and_then(|pid| {
+            self.resolved_port_anchor_for_rect(
+                source,
+                pid,
+                eff_src,
+                src_rect,
+                delta_for_node(eff_src),
+            )
+        });
+        let dst_port_anchor = dst_anchor_spec.port_id().and_then(|pid| {
+            self.resolved_port_anchor_for_rect(
+                source,
+                pid,
+                eff_dst,
+                dst_rect,
+                delta_for_node(eff_dst),
+            )
+        });
+
+        let src_fallback = src_anchor_spec
+            .port_id()
+            .and_then(|pid| source.port(pid))
+            .map_or(HandlePosition::Right, |p| p.resolved_side());
+        let dst_fallback = dst_anchor_spec
+            .port_id()
+            .and_then(|pid| source.port(pid))
+            .map_or(HandlePosition::Left, |p| p.resolved_side());
+
+        let src_ep = resolve_anchor_position(
+            src_rect,
+            src_anchor_spec,
+            dst_rect,
+            src_port_anchor,
+            src_fallback,
+        )?;
+        let dst_ep = resolve_anchor_position(
+            dst_rect,
+            dst_anchor_spec,
+            src_rect,
+            dst_port_anchor,
+            dst_fallback,
+        )?;
+
+        let endpoints = EdgePosition {
+            source: src_ep,
+            target: dst_ep,
+        };
+
+        let mut route = route_override.unwrap_or(edge.route);
+        let translation = shared_edge_translation(edge, delta_for_node);
+        if route_override.is_none()
+            && let Some(delta) = translation
+            && let Some(center) = route
+                .center()
+                .map(|point| point + delta)
+                .filter(|p| p.is_finite())
+        {
+            route = route.with_center(Some(center));
+        }
+
+        let parallel_offset = self.parallel_offset_for_edge(
+            edge.id,
+            ParallelAnchor::effective(eff_src, edge.source, edge.source_anchor),
+        );
+        let waypoints = translated_waypoints(&edge.waypoints, translation);
+
+        let path = resolve_edge_path_ex(route, endpoints, &waypoints, parallel_offset)?;
+        let flattened = flatten_edge_path(&path, EdgeFlattenOptions::default()).unwrap_or_default();
+        let bounds = flattened
+            .conservative_bounds
+            .or_else(|| path.conservative_bounds())?;
+
+        Some(CachedEdgeRoute {
+            edge: edge.id,
+            effective_source: eff_src,
+            effective_target: eff_dst,
+            proxied,
+            endpoints,
+            path,
+            flattened,
+            bounds,
+            interaction_width: edge
+                .interaction_width
+                .unwrap_or(DEFAULT_EDGE_INTERACTION_WIDTH),
+        })
+    }
+
+    fn resolved_port_anchor_for_rect<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        port_id: PortId,
+        node_id: NodeId,
+        live_rect: CanvasRect,
+        pure_translation: Option<CanvasPoint>,
+    ) -> Option<EdgeEndpointPosition> {
+        if let Some(cached) = self.port_geometry.get(&port_id)
+            && cached.geometry.node == node_id
+        {
+            if let Some(delta) = pure_translation {
+                let mut anchor = cached.geometry.anchor;
+                anchor.point = anchor.point.offset(delta);
+                return anchor.point.is_finite().then_some(anchor);
+            }
+            if let Some(orig) = self.nodes.get(&node_id).map(|n| n.rect)
+                && sizes_close(orig.size, live_rect.size, SYNC_GEOMETRY_EPSILON)
+            {
+                let delta = CanvasPoint::new(
+                    live_rect.origin.x - orig.origin.x,
+                    live_rect.origin.y - orig.origin.y,
+                );
+                let mut anchor = cached.geometry.anchor;
+                anchor.point = anchor.point.offset(delta);
+                return anchor.point.is_finite().then_some(anchor);
+            }
+            // During live node resize, project port proportionally along its side on `live_rect`.
+            let side = cached.geometry.anchor.position;
+            return handle_anchor_position(live_rect, None, side);
+        }
+        let side = source
+            .port(port_id)
+            .map_or(HandlePosition::Right, |p| p.resolved_side());
+        handle_anchor_position(live_rect, None, side)
+    }
+
+    /// Computes a live edge route when a nonzero `delta` translates an effective endpoint
+    /// or translates both document endpoints of an edge with persisted bends.
+    #[must_use]
+    pub fn resolve_edge_if_moved<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        moving_nodes: &BTreeSet<NodeId>,
+        delta: CanvasPoint,
+    ) -> Option<CachedEdgeRoute> {
+        if moving_nodes.is_empty() || (delta.x == 0.0 && delta.y == 0.0) || edge.hidden {
+            return None;
+        }
+        let (eff_src, eff_dst, hidden) = self.resolve_effective_edge_endpoints(edge);
+        if hidden {
+            return None;
+        }
+        let eff_src = eff_src?;
+        let eff_dst = eff_dst?;
+        let translation = |node| moving_nodes.contains(&node).then_some(delta);
+        if !moving_nodes.contains(&eff_src)
+            && !moving_nodes.contains(&eff_dst)
+            && shared_edge_translation(edge, translation).is_none()
+        {
+            return None;
+        }
+        self.resolve_edge_live(
+            source,
+            edge,
+            None,
+            |nid| {
+                let rect = self.node_rect(source, nid)?;
+                if moving_nodes.contains(&nid) {
+                    rect.translated(delta)
+                } else {
+                    Some(rect)
+                }
+            },
+            translation,
+        )
+    }
+
+    pub(crate) fn refresh_dirty_routes<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        if self.dirty_edges.is_empty() {
+            return;
+        }
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+        let dirty: Vec<EdgeId> = std::mem::take(&mut self.dirty_edges).into_iter().collect();
+        for edge_id in dirty {
+            let Some(edge) = source.edge(edge_id) else {
+                self.routes.remove(&edge_id);
+                self.edge_index.remove(edge_id);
+                continue;
+            };
+            if let Some(route) = self.resolve_edge_live(
+                source,
+                &edge,
+                None,
+                |id| self.node_rect(source, id),
+                |_| None,
+            ) {
+                let padded = route
+                    .bounds
+                    .expand(route.interaction_width * 0.5)
+                    .unwrap_or(route.bounds);
+                self.edge_index.upsert(edge_id, padded);
+                self.routes.insert(edge_id, route);
+            } else {
+                self.routes.remove(&edge_id);
+                self.edge_index.remove(edge_id);
+            }
+        }
+    }
+
+    pub(super) fn resolve_effective_edge_endpoints(
+        &self,
+        edge: &EdgeFacts<'_>,
+    ) -> (Option<NodeId>, Option<NodeId>, bool) {
+        if edge.hidden {
+            return (None, None, true);
+        }
+        let Some(eff_src) = self.visible_endpoint_or_proxy(edge.source) else {
+            return (None, None, true);
+        };
+        let Some(eff_dst) = self.visible_endpoint_or_proxy(edge.target) else {
+            return (None, None, true);
+        };
+        let proxied = eff_src != edge.source || eff_dst != edge.target;
+        // Hide edges whose endpoints both collapsed into the exact same ancestor node.
+        if proxied && eff_src == eff_dst {
+            return (None, None, true);
+        }
+        (Some(eff_src), Some(eff_dst), false)
+    }
+
+    pub(super) fn edge_fingerprint<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+    ) -> EdgeRouteFingerprint {
+        let (effective_source, effective_target, hidden) =
+            self.resolve_effective_edge_endpoints(edge);
+        let port_side = |anchor: EdgeAnchor| {
+            anchor
+                .port_id()
+                .and_then(|id| source.port(id))
+                .map(|port| port.resolved_side())
+        };
+        EdgeRouteFingerprint {
+            source: edge.source,
+            target: edge.target,
+            effective_source,
+            effective_target,
+            source_anchor: edge.source_anchor,
+            target_anchor: edge.target_anchor,
+            route: edge.route,
+            waypoints: edge.waypoints.to_vec(),
+            interaction_width: edge.interaction_width,
+            hidden,
+            src_port_side: port_side(edge.source_anchor),
+            dst_port_side: port_side(edge.target_anchor),
+        }
+    }
+
+    pub(super) fn update_edge_projection(
+        &mut self,
+        edge: &EdgeFacts<'_>,
+        endpoints: Option<(NodeId, NodeId)>,
+        changed: &mut FxHashSet<ParallelPair>,
+    ) {
+        let pair = endpoints.map(|(src, dst)| {
+            let source = ParallelAnchor::effective(src, edge.source, edge.source_anchor);
+            let target = ParallelAnchor::effective(dst, edge.target, edge.target_anchor);
+            (source.min(target), source.max(target))
+        });
+        let next_nodes = projection_nodes(
+            endpoints,
+            [edge.source, edge.target],
+            edge.route.center().is_some() || !edge.waypoints.is_empty(),
+        );
+        self.update_edge_pair(edge.id, pair, changed);
+        self.update_route_nodes(edge.id, next_nodes);
+    }
+
+    fn update_route_nodes(&mut self, edge: EdgeId, next_nodes: [Option<NodeId>; 4]) {
+        let previous = self.edge_fingerprints.get(&edge).map_or([None; 4], |fp| {
+            projection_nodes(
+                fp.effective_source.zip(fp.effective_target),
+                [fp.source, fp.target],
+                fp.route.center().is_some() || !fp.waypoints.is_empty(),
+            )
+        });
+        if previous == next_nodes {
+            return;
+        }
+        for node in previous.into_iter().flatten() {
+            if !next_nodes.contains(&Some(node))
+                && let Some(edges) = self.node_route_edges.get_mut(&node)
+            {
+                edges.remove(&edge);
+                if edges.is_empty() {
+                    self.node_route_edges.remove(&node);
+                }
+            }
+        }
+        for node in next_nodes.into_iter().flatten() {
+            if !previous.contains(&Some(node)) {
+                self.node_route_edges.entry(node).or_default().insert(edge);
+            }
+        }
+    }
+
+    fn update_edge_pair(
+        &mut self,
+        id: EdgeId,
+        next: Option<ParallelPair>,
+        changed: &mut FxHashSet<ParallelPair>,
+    ) {
+        let previous = self.edge_pair_of.get(&id).copied();
+        if previous == next {
+            return;
+        }
+        if let Some(pair) = previous {
+            self.remove_edge_from_pair(id, pair);
+            changed.insert(pair);
+        }
+        if let Some(pair) = next {
+            self.insert_edge_into_pair(id, pair);
+            changed.insert(pair);
+        }
+    }
+
+    pub(super) fn remove_synced_edge(&mut self, id: EdgeId, changed: &mut FxHashSet<ParallelPair>) {
+        self.update_edge_pair(id, None, changed);
+        self.update_route_nodes(id, [None; 4]);
+        self.routes.remove(&id);
+        self.edge_fingerprints.remove(&id);
+        self.edge_index.remove(id);
+        self.dirty_edges.remove(&id);
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+        self.selection.edges.remove(&id);
+    }
+
+    pub(super) fn invalidate_parallel_routes(&mut self, changed: FxHashSet<ParallelPair>) {
+        for pair in changed {
+            self.dirty_edges
+                .extend(self.edge_pairs.get(&pair).into_iter().flatten().copied());
+        }
+    }
+
+    pub(super) fn prune_edge_selection(&mut self) {
+        self.selection
+            .edges
+            .retain(|id| self.edge_fingerprints.get(id).is_some_and(|fp| !fp.hidden));
+    }
+
+    fn insert_edge_into_pair(&mut self, edge: EdgeId, pair: ParallelPair) {
+        self.edge_pair_of.insert(edge, pair);
+        let group = self.edge_pairs.entry(pair).or_default();
+        if let Err(idx) = group.binary_search(&edge) {
+            group.insert(idx, edge);
+        }
+    }
+
+    fn remove_edge_from_pair(&mut self, edge: EdgeId, pair: ParallelPair) {
+        self.edge_pair_of.remove(&edge);
+        let remove_entry = self.edge_pairs.get_mut(&pair).is_some_and(|group| {
+            if let Ok(idx) = group.binary_search(&edge) {
+                group.remove(idx);
+            }
+            group.is_empty()
+        });
+        if remove_entry {
+            self.edge_pairs.remove(&pair);
+        }
+    }
+
+    fn parallel_offset_for_edge(&self, edge: EdgeId, source: ParallelAnchor) -> f32 {
+        let Some(pair) = self.edge_pair_of.get(&edge) else {
+            return 0.0;
+        };
+        let Some(group) = self.edge_pairs.get(pair) else {
+            return 0.0;
+        };
+        if group.len() <= 1 {
+            return 0.0;
+        }
+        let Ok(index) = group.binary_search(&edge) else {
+            return 0.0;
+        };
+        let centered = index as f32 - (group.len() - 1) as f32 * 0.5;
+        let sign = if source == pair.0 { 1.0 } else { -1.0 };
+        centered * DEFAULT_PARALLEL_EDGE_SPACING * sign
+    }
+}
+
+fn projection_nodes(
+    endpoints: Option<(NodeId, NodeId)>,
+    [source, target]: [NodeId; 2],
+    has_bends: bool,
+) -> [Option<NodeId>; 4] {
+    match endpoints {
+        Some((src, dst)) => [
+            Some(src),
+            Some(dst),
+            has_bends.then_some(source),
+            has_bends.then_some(target),
+        ],
+        None => [None; 4],
+    }
+}
+
+pub(crate) fn shared_edge_translation(
+    edge: &EdgeFacts<'_>,
+    translation: impl Fn(NodeId) -> Option<CanvasPoint>,
+) -> Option<CanvasPoint> {
+    if edge.waypoints.is_empty() && edge.route.center().is_none() {
+        return None;
+    }
+    let delta = translation(edge.source)?;
+    (delta.is_finite()
+        && delta != CanvasPoint::default()
+        && translation(edge.target) == Some(delta))
+    .then_some(delta)
+}
+
+pub(super) fn translated_waypoints(
+    waypoints: &[CanvasPoint],
+    translation: Option<CanvasPoint>,
+) -> Cow<'_, [CanvasPoint]> {
+    match translation {
+        Some(delta) if !waypoints.is_empty() => {
+            Cow::Owned(waypoints.iter().map(|&point| point + delta).collect())
+        }
+        _ => Cow::Borrowed(waypoints),
+    }
+}
+
+pub(super) fn edge_query_width(width: Option<f32>) -> f32 {
+    width
+        .filter(|width| width.is_finite())
+        .unwrap_or_default()
+        .max(DEFAULT_EDGE_INTERACTION_WIDTH)
+}

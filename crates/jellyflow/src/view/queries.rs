@@ -1,0 +1,796 @@
+use rustc_hash::FxHashSet;
+
+use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint, ViewRect};
+use crate::ids::{EdgeId, NodeId, PortId};
+use crate::policy::GraphPolicy;
+use crate::routing::{FlattenedEdgePath, flattened_edge_distance};
+use crate::scene::CanvasHitTarget;
+use crate::store::{GraphSource, PortFacts};
+
+use super::{CachedEdgeRoute, CanvasView, InternalNode};
+
+const PORT_OVERHANG_MARGIN_CANVAS: f32 = 24.0;
+
+impl CanvasView {
+    /// Returns effectively visible node IDs intersecting `viewport` (expanded by `overscan_px`),
+    /// sorted in `draw_order` (back to front) in `O(k log k)` over spatially visible candidates.
+    #[must_use]
+    pub fn visible_nodes<S: GraphSource + ?Sized>(
+        &self,
+        _source: &S,
+        viewport: ViewRect,
+        overscan_px: f32,
+    ) -> Vec<NodeId> {
+        let Some(canvas_rect) = viewport.to_canvas_rect(self.viewport) else {
+            return Vec::new();
+        };
+        let query_rect = canvas_rect
+            .expand((overscan_px.max(0.0)) / self.viewport.zoom)
+            .unwrap_or(canvas_rect);
+        let candidates = self.node_index.query_rect(query_rect);
+        let mut out: Vec<NodeId> = candidates
+            .into_iter()
+            .filter(|&node_id| {
+                self.nodes
+                    .get(&node_id)
+                    .is_some_and(|n| n.effectively_visible && n.rect.intersects(query_rect))
+            })
+            .collect();
+        self.sort_nodes_for_paint(&mut out);
+        out
+    }
+
+    /// Returns all effectively visible nodes owned by `container` (via `Node::container`) plus
+    /// spatial higher-`z_index` nodes whose center lies inside `container`'s rectangle.
+    #[must_use]
+    pub fn nodes_contained_in<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        container: NodeId,
+    ) -> Vec<NodeId> {
+        let Some(container_facts) = source.node(container) else {
+            return Vec::new();
+        };
+        let Some(container_rect) = self.node_rect(source, container) else {
+            return Vec::new();
+        };
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+
+        // Explicit container children first.
+        if let Some(explicit) = self.container_children.get(&container) {
+            for &child in explicit {
+                if child != container
+                    && self.is_node_effectively_visible(child)
+                    && seen.insert(child)
+                {
+                    out.push(child);
+                }
+            }
+        }
+
+        // Spatial members (higher z_index whose center lies inside container rect).
+        let candidates = self.node_index.query_rect(container_rect);
+        for id in candidates {
+            if id == container || !seen.insert(id) {
+                continue;
+            }
+            let Some(internal) = self.nodes.get(&id) else {
+                continue;
+            };
+            if !internal.effectively_visible || internal.z_index <= container_facts.z_index {
+                continue;
+            }
+            if internal
+                .rect
+                .center()
+                .is_some_and(|center| container_rect.contains_point(center))
+            {
+                out.push(id);
+            }
+        }
+        self.sort_nodes_for_paint(&mut out);
+        out
+    }
+
+    /// Returns all visible edge IDs intersecting `viewport`, plus any edges incident to
+    /// `extra_active_nodes` (so moving/resizing/animating wires never pop out mid-frame).
+    pub fn visible_edge_ids<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport: ViewRect,
+        extra_active_nodes: Option<&FxHashSet<NodeId>>,
+    ) -> Vec<EdgeId> {
+        self.refresh_dirty_routes(source);
+        let Some(canvas_rect) = viewport.to_canvas_rect(self.viewport) else {
+            return Vec::new();
+        };
+        let query_rect = canvas_rect
+            .expand(32.0 / self.viewport.zoom)
+            .unwrap_or(canvas_rect);
+        let mut ids: Vec<EdgeId> = self
+            .edge_index
+            .query_rect(query_rect)
+            .into_iter()
+            .filter(|eid| {
+                self.routes
+                    .get(eid)
+                    .is_some_and(|r| r.bounds.intersects(query_rect))
+            })
+            .collect();
+        if let Some(active_nodes) = extra_active_nodes
+            && !active_nodes.is_empty()
+        {
+            let mut seen: FxHashSet<EdgeId> = ids.iter().copied().collect();
+            // Include active effective endpoints even when the resting route is culled or
+            // cannot be built. Phase B resolves the live path from the new geometry.
+            for &nid in active_nodes {
+                ids.extend(
+                    self.node_route_edges
+                        .get(&nid)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&id| seen.insert(id)),
+                );
+            }
+        }
+        ids.sort();
+        ids
+    }
+
+    /// Recomputes any dirty edge routes and returns references to all visible edges in `viewport`.
+    pub fn visible_edges<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport: ViewRect,
+    ) -> Vec<&CachedEdgeRoute> {
+        let ids = self.visible_edge_ids(source, viewport, None);
+        ids.into_iter()
+            .filter_map(|id| self.routes.get(&id))
+            .collect()
+    }
+
+    /// Returns the topmost effectively visible node containing `view_point`.
+    #[must_use]
+    pub fn pick_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+    ) -> Option<NodeId> {
+        self.pick_node_filtered(source, view_point, |_| true)
+    }
+
+    /// Returns the topmost effectively visible foreground node (`z_index >= 0`) containing `view_point`.
+    #[must_use]
+    pub fn pick_foreground_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+    ) -> Option<NodeId> {
+        self.pick_node_filtered(source, view_point, |n| n.z_index >= 0)
+    }
+
+    /// Returns the topmost effectively visible backdrop node (`z_index < 0`) containing `view_point`.
+    #[must_use]
+    pub fn pick_backdrop_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+    ) -> Option<NodeId> {
+        self.pick_node_filtered(source, view_point, |n| n.z_index < 0)
+    }
+
+    fn pick_node_filtered<S: GraphSource + ?Sized>(
+        &self,
+        _source: &S,
+        view_point: ViewPoint,
+        mut pred: impl FnMut(&InternalNode) -> bool,
+    ) -> Option<NodeId> {
+        let canvas_pt = view_point.to_canvas_point(self.viewport)?;
+        let zoom = self.viewport.zoom.max(1e-4);
+        let min_size = self
+            .min_node_hit_size
+            .map_or(0.0, |screen_px| screen_px / zoom);
+        let pad = min_size * 0.5;
+        let query = CanvasRect::new(
+            CanvasPoint::new(canvas_pt.x - pad, canvas_pt.y - pad),
+            CanvasSize::new(pad * 2.0, pad * 2.0),
+        );
+        let candidates = self.node_index.query_rect(query);
+        candidates
+            .into_iter()
+            .filter(|&node_id| {
+                self.nodes.get(&node_id).is_some_and(|n| {
+                    n.effectively_visible
+                        && pred(n)
+                        && node_hit_contains(n.rect, canvas_pt, min_size)
+                })
+            })
+            .max_by_key(|id| {
+                let n = &self.nodes[id];
+                (n.z_index, n.draw_rank, *id)
+            })
+    }
+
+    /// Picks in paint-layer order, using both port anchor distance and measured hit rectangles.
+    #[must_use]
+    pub fn pick_layer<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        port_radius_px: f32,
+        edge_radius_px: f32,
+    ) -> CanvasHitTarget {
+        self.pick_layer_with_port_filter(source, point, port_radius_px, edge_radius_px, |_| true)
+    }
+
+    /// Picks in paint-layer order, considering only ports accepted by `filter`.
+    #[must_use]
+    pub fn pick_layer_with_port_filter<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        port_radius_px: f32,
+        edge_radius_px: f32,
+        filter: impl FnMut(&PortFacts<'_>) -> bool,
+    ) -> CanvasHitTarget {
+        if let Some(&(port, _)) = self
+            .ports_near(source, point, port_radius_px, filter)
+            .first()
+        {
+            CanvasHitTarget::Port(port)
+        } else if let Some(node) = self.pick_foreground_node(source, point) {
+            CanvasHitTarget::ForegroundNode(node)
+        } else if let Some(edge) = self.pick_edge_at(source, point, edge_radius_px) {
+            CanvasHitTarget::Edge(edge)
+        } else if let Some(node) = self.pick_backdrop_node(source, point) {
+            CanvasHitTarget::BackdropNode(node)
+        } else {
+            CanvasHitTarget::Background
+        }
+    }
+
+    /// Collects visible ports within `radius_px` screen pixels of `view_point` or whose enabled
+    /// measured hit area contains it, paired with their anchor distance and sorted nearest-first.
+    #[must_use]
+    pub fn ports_near<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+        radius_px: f32,
+        mut filter: impl FnMut(&PortFacts<'_>) -> bool,
+    ) -> Vec<(PortId, f32)> {
+        if !view_point.is_finite() || !radius_px.is_finite() || radius_px < 0.0 {
+            return Vec::new();
+        }
+        let Some(canvas_pt) = view_point.to_canvas_point(self.viewport) else {
+            return Vec::new();
+        };
+        let hit_radius = self.min_measured_port_hit_size.unwrap_or_default() * 0.5;
+        let radius_canvas =
+            (radius_px / self.viewport.zoom).max(hit_radius) + PORT_OVERHANG_MARGIN_CANVAS;
+        let query = CanvasRect::new(
+            CanvasPoint::new(canvas_pt.x - radius_canvas, canvas_pt.y - radius_canvas),
+            CanvasSize::new(radius_canvas * 2.0, radius_canvas * 2.0),
+        );
+        let candidate_nodes = self.node_index.query_rect(query);
+
+        let mut hits = Vec::new();
+        for node_id in candidate_nodes {
+            if !self.is_node_effectively_visible(node_id) {
+                continue;
+            }
+            source.for_each_node_port(node_id, &mut |port| {
+                if !filter(&port) {
+                    return;
+                }
+                let Some(anchor) = self.port_anchor(source, port.id) else {
+                    return;
+                };
+                let Some(screen) = self.viewport.screen_point_for_canvas(anchor.point) else {
+                    return;
+                };
+                let dist = screen.distance_to(view_point);
+                if dist <= radius_px || self.measured_port_hit_contains(port.id, canvas_pt) {
+                    hits.push((port.id, dist));
+                }
+            });
+        }
+        hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        hits
+    }
+
+    /// Returns the closest port admitted by [`Self::ports_near`].
+    #[must_use]
+    pub fn pick_port<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+        radius_px: f32,
+        filter: impl FnMut(&PortFacts<'_>) -> bool,
+    ) -> Option<PortId> {
+        self.ports_near(source, view_point, radius_px, filter)
+            .first()
+            .map(|&(id, _)| id)
+    }
+
+    /// Returns the closest visible edge within `radius_px` screen pixels of `view_point`.
+    pub fn pick_edge<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view_point: ViewPoint,
+        radius_px: f32,
+    ) -> Option<EdgeId> {
+        if !view_point.is_finite() || !radius_px.is_finite() || radius_px <= 0.0 {
+            return None;
+        }
+        self.refresh_dirty_routes(source);
+        self.pick_edge_at(source, view_point, radius_px)
+    }
+
+    fn pick_edge_at<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+        radius_px: f32,
+    ) -> Option<EdgeId> {
+        if !radius_px.is_finite() || radius_px <= 0.0 {
+            return None;
+        }
+        let canvas_pt = view_point.to_canvas_point(self.viewport)?;
+        let pad_canvas = radius_px.max(self.max_edge_interaction_width * 0.5) / self.viewport.zoom;
+        let query = CanvasRect::new(
+            CanvasPoint::new(canvas_pt.x - pad_canvas, canvas_pt.y - pad_canvas),
+            CanvasSize::new(pad_canvas * 2.0, pad_canvas * 2.0),
+        );
+        let mut candidates = self.edge_index.query_rect(query);
+        if !self.dirty_edges.is_empty() {
+            let mut seen: FxHashSet<EdgeId> = candidates.iter().copied().collect();
+            for &eid in &self.dirty_edges {
+                if seen.insert(eid) {
+                    candidates.push(eid);
+                }
+            }
+        }
+
+        let mut best: Option<(EdgeId, f32)> = None;
+        for edge_id in candidates {
+            let dynamic;
+            let route = if self.dirty_edges.contains(&edge_id) {
+                dynamic = source
+                    .edge(edge_id)
+                    .and_then(|edge| self.resolve_edge_with_route(source, &edge, edge.route));
+                dynamic.as_ref().filter(|r| r.bounds.intersects(query))
+            } else {
+                self.routes.get(&edge_id)
+            };
+            let Some(route) = route else {
+                continue;
+            };
+            let hit_radius_canvas =
+                (route.interaction_width.max(radius_px * 2.0) * 0.5) / self.viewport.zoom;
+            if !hit_radius_canvas.is_finite() || hit_radius_canvas <= 0.0 {
+                continue;
+            }
+            // Zero-allocation hit test directly against pre-flattened segments!
+            if let Ok(Some(dist)) = flattened_edge_distance(&route.flattened, canvas_pt)
+                && dist <= hit_radius_canvas
+                && best.is_none_or(|(best_id, best_dist)| {
+                    dist < best_dist || (dist == best_dist && edge_id < best_id)
+                })
+            {
+                best = Some((edge_id, dist));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    /// Returns the closest visible edge within `radius_px` screen pixels of `canvas_pt`, ignoring
+    /// any edge whose source or target belongs to `excluded_nodes` (used for Drop-on-Edge Splice).
+    #[must_use]
+    pub(crate) fn pick_edge_excluding<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        canvas_pt: CanvasPoint,
+        radius_px: f32,
+        excluded_nodes: &FxHashSet<NodeId>,
+    ) -> Option<EdgeId> {
+        if !canvas_pt.is_finite() || !radius_px.is_finite() || radius_px <= 0.0 {
+            return None;
+        }
+        let zoom = self.viewport.zoom;
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return None;
+        }
+        let pad_canvas = radius_px.max(self.max_edge_interaction_width * 0.5) / zoom;
+        let query = CanvasRect::new(
+            CanvasPoint::new(canvas_pt.x - pad_canvas, canvas_pt.y - pad_canvas),
+            CanvasSize::new(pad_canvas * 2.0, pad_canvas * 2.0),
+        );
+        let mut candidates = self.edge_index.query_rect(query);
+        if !self.dirty_edges.is_empty() {
+            let mut seen: FxHashSet<EdgeId> = candidates.iter().copied().collect();
+            for &eid in &self.dirty_edges {
+                if seen.insert(eid) {
+                    candidates.push(eid);
+                }
+            }
+        }
+
+        let mut best: Option<(EdgeId, f32)> = None;
+        for edge_id in candidates {
+            let Some(edge) = source.edge(edge_id) else {
+                continue;
+            };
+            if edge.hidden
+                || excluded_nodes.contains(&edge.source)
+                || excluded_nodes.contains(&edge.target)
+            {
+                continue;
+            }
+            let dynamic;
+            let route = if self.dirty_edges.contains(&edge_id) {
+                dynamic = self.resolve_edge_with_route(source, &edge, edge.route);
+                dynamic.as_ref().filter(|r| r.bounds.intersects(query))
+            } else {
+                self.routes.get(&edge_id)
+            };
+            let Some(route) = route else {
+                continue;
+            };
+            if route.proxied {
+                continue;
+            }
+            let hit_radius_canvas = (route.interaction_width.max(radius_px * 2.0) * 0.5) / zoom;
+            if !hit_radius_canvas.is_finite() || hit_radius_canvas <= 0.0 {
+                continue;
+            }
+            if let Ok(Some(dist)) = flattened_edge_distance(&route.flattened, canvas_pt)
+                && dist <= hit_radius_canvas
+                && best.is_none_or(|(best_id, best_dist)| {
+                    dist < best_dist || (dist == best_dist && edge_id < best_id)
+                })
+            {
+                best = Some((edge_id, dist));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    /// Returns all visible non-proxied edges whose flattened curve intersects the canvas segment
+    /// `a -> b` (used by the Knife / Edge-Cut gesture).
+    pub fn edges_crossing_segment<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        a: CanvasPoint,
+        b: CanvasPoint,
+    ) -> Vec<EdgeId> {
+        if !a.is_finite() || !b.is_finite() {
+            return Vec::new();
+        }
+        self.refresh_dirty_routes(source);
+        let min_x = a.x.min(b.x);
+        let min_y = a.y.min(b.y);
+        let max_x = a.x.max(b.x);
+        let max_y = a.y.max(b.y);
+        let query = CanvasRect::new(
+            CanvasPoint::new(min_x - 2.0, min_y - 2.0),
+            CanvasSize::new((max_x - min_x) + 4.0, (max_y - min_y) + 4.0),
+        );
+        let candidates = self.edge_index.query_rect(query);
+        let mut crossed = Vec::new();
+        for edge_id in candidates {
+            let Some(route) = self.routes.get(&edge_id) else {
+                continue;
+            };
+            if route.proxied || !route.bounds.intersects(query) {
+                continue;
+            }
+            if route
+                .flattened
+                .segments
+                .iter()
+                .any(|seg| segments_intersect(a, b, seg.from, seg.to))
+            {
+                crossed.push(edge_id);
+            }
+        }
+        crossed.sort();
+        crossed.dedup();
+        crossed
+    }
+
+    /// Returns all effectively visible nodes whose bounding box intersects `rect`.
+    #[must_use]
+    pub fn nodes_in_rect<S: GraphSource + ?Sized>(
+        &self,
+        _source: &S,
+        rect: CanvasRect,
+    ) -> Vec<NodeId> {
+        let candidates = self.node_index.query_rect(rect);
+        let mut out: Vec<NodeId> = candidates
+            .into_iter()
+            .filter(|&id| {
+                self.nodes
+                    .get(&id)
+                    .is_some_and(|n| n.effectively_visible && n.rect.intersects(rect))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Returns all effectively visible edges whose route bounds intersect `rect` (or whose curve
+    /// touches it), reusing cached flattened polylines.
+    pub fn edges_in_rect<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        rect: CanvasRect,
+    ) -> Vec<EdgeId> {
+        self.refresh_dirty_routes(source);
+        let candidates = self.edge_index.query_rect(rect);
+        let mut out: Vec<EdgeId> = candidates
+            .into_iter()
+            .filter(|&id| {
+                self.routes.get(&id).is_some_and(|route| {
+                    route.bounds.intersects(rect)
+                        && (rect.contains_point(route.endpoints.source.point)
+                            || rect.contains_point(route.endpoints.target.point)
+                            || flattened_touches_rect(&route.flattened, rect))
+                })
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Returns effectively visible nodes whose bounding box intersects `node`'s bounding box.
+    #[must_use]
+    pub fn intersecting_nodes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        node: NodeId,
+    ) -> Vec<NodeId> {
+        let Some(rect) = self.node_rect(source, node) else {
+            return Vec::new();
+        };
+        let mut hits = self.nodes_in_rect(source, rect);
+        hits.retain(|&id| id != node);
+        hits
+    }
+
+    /// Includes measured port rectangles in hit testing, expanding them to at least `size`
+    /// canvas units on each axis. Pass `None` for anchor-distance-only hit testing.
+    pub fn set_min_measured_port_hit_size(&mut self, size: Option<f32>) {
+        self.min_measured_port_hit_size = size.filter(|size| size.is_finite() && *size >= 0.0);
+    }
+
+    /// Expands tiny node hit boxes (such as Shader Graph reroute knots) to at least `size`
+    /// canvas units on each axis during node picking. Pass `None` to use exact node bounds.
+    pub fn set_min_node_hit_size(&mut self, size: Option<f32>) {
+        self.min_node_hit_size = size.filter(|size| size.is_finite() && *size >= 0.0);
+    }
+
+    #[must_use]
+    pub fn min_node_hit_size(&self) -> Option<f32> {
+        self.min_node_hit_size
+    }
+
+    pub(crate) fn measured_port_hit_contains(&self, port: PortId, point: CanvasPoint) -> bool {
+        self.min_measured_port_hit_size
+            .is_some_and(|size| self.port_rect_contains(port, point, size))
+    }
+
+    fn port_rect_contains(&self, port: PortId, point: CanvasPoint, min_size: f32) -> bool {
+        let Some(port) = self.port_geometry(port) else {
+            return false;
+        };
+        let bounds = port.bounds;
+        let width = bounds.size.width.max(min_size);
+        let height = bounds.size.height.max(min_size);
+        CanvasRect::new(
+            CanvasPoint::new(
+                bounds.origin.x - (width - bounds.size.width) * 0.5,
+                bounds.origin.y - (height - bounds.size.height) * 0.5,
+            ),
+            CanvasSize::new(width, height),
+        )
+        .contains_point(point)
+    }
+
+    /// Cycles selectable visible nodes in reading order.
+    #[must_use]
+    pub fn focus_next_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        policy: &GraphPolicy,
+        reverse: bool,
+    ) -> Option<NodeId> {
+        let mut nodes = self.navigation_nodes(source, policy);
+        if reverse {
+            nodes.reverse();
+        }
+        let next = nodes
+            .iter()
+            .position(|(id, _, _)| self.selection.nodes.contains(id))
+            .and_then(|index| nodes.get(index + 1))
+            .or_else(|| nodes.first())?;
+        Some(next.0)
+    }
+
+    /// Finds the closest selectable visible node center within 45 degrees of `(dx, dy)`.
+    #[must_use]
+    pub fn focus_directional_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        policy: &GraphPolicy,
+        dx: f32,
+        dy: f32,
+    ) -> Option<NodeId> {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return None;
+        }
+        let nodes = self.navigation_nodes(source, policy);
+        let selected = nodes
+            .iter()
+            .find(|(id, _, _)| self.selection.nodes.contains(id))
+            .and_then(|(_, rect, _)| rect.center())
+            .or_else(|| {
+                self.selection.nodes.iter().find_map(|&id| {
+                    let node = source.node(id)?;
+                    if policy.node_selectable(&node) && self.is_node_effectively_visible(id) {
+                        self.node_rect(source, id)?.center()
+                    } else {
+                        None
+                    }
+                })
+            });
+        let Some(origin) = selected else {
+            return nodes.first().map(|item| item.0);
+        };
+        let (dx, dy) = (f64::from(dx), f64::from(dy));
+        nodes
+            .into_iter()
+            .filter_map(|(node, rect, _)| {
+                let point = rect.center()?;
+                let x = f64::from(point.x) - f64::from(origin.x);
+                let y = f64::from(point.y) - f64::from(origin.y);
+                let forward = x * dx + y * dy;
+                let perpendicular = (x * dy - y * dx).abs();
+                (forward > 0.0 && perpendicular <= forward).then_some((node, x * x + y * y))
+            })
+            .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.cmp(b)))
+            .map(|(id, _)| id)
+    }
+
+    fn navigation_nodes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        policy: &GraphPolicy,
+    ) -> Vec<(NodeId, CanvasRect, bool)> {
+        let mut nodes = Vec::new();
+        for (&id, internal) in &self.nodes {
+            if !internal.effectively_visible || !internal.rect.is_positive_finite() {
+                continue;
+            }
+            if source
+                .node(id)
+                .is_some_and(|facts| policy.node_selectable(&facts))
+            {
+                nodes.push((id, internal.rect, internal.z_index >= 0));
+            }
+        }
+        if nodes.iter().any(|(_, _, foreground)| *foreground) {
+            nodes.retain(|(_, _, foreground)| *foreground);
+        }
+        nodes.sort_by(|(a, ar, _), (b, br, _)| {
+            (ar.origin.y / 32.0)
+                .floor()
+                .total_cmp(&(br.origin.y / 32.0).floor())
+                .then_with(|| ar.origin.x.total_cmp(&br.origin.x))
+                .then_with(|| a.cmp(b))
+        });
+        nodes
+    }
+}
+
+fn flattened_touches_rect(flattened: &FlattenedEdgePath, rect: CanvasRect) -> bool {
+    let Some(rmax) = rect.checked_max() else {
+        return false;
+    };
+    for seg in &flattened.segments {
+        if rect.contains_point(seg.from) || rect.contains_point(seg.to) {
+            return true;
+        }
+        if segment_intersects_rect(seg.from, seg.to, rect.origin, rmax) {
+            return true;
+        }
+    }
+    false
+}
+
+fn segment_intersects_rect(
+    a: CanvasPoint,
+    b: CanvasPoint,
+    min: CanvasPoint,
+    max: CanvasPoint,
+) -> bool {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    for (p, q) in [
+        (-dx, a.x - min.x),
+        (dx, max.x - a.x),
+        (-dy, a.y - min.y),
+        (dy, max.y - a.y),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    t0 <= t1
+}
+
+fn node_hit_contains(rect: CanvasRect, pt: CanvasPoint, min_size: f32) -> bool {
+    if min_size <= 0.0 || (rect.size.width >= min_size && rect.size.height >= min_size) {
+        return rect.contains_point(pt);
+    }
+    let width = rect.size.width.max(min_size);
+    let height = rect.size.height.max(min_size);
+    CanvasRect::new(
+        CanvasPoint::new(
+            rect.origin.x - (width - rect.size.width) * 0.5,
+            rect.origin.y - (height - rect.size.height) * 0.5,
+        ),
+        CanvasSize::new(width, height),
+    )
+    .contains_point(pt)
+}
+
+fn segments_intersect(p1: CanvasPoint, p2: CanvasPoint, q1: CanvasPoint, q2: CanvasPoint) -> bool {
+    let orient = |a: CanvasPoint, b: CanvasPoint, c: CanvasPoint| -> f64 {
+        let abx = f64::from(b.x) - f64::from(a.x);
+        let aby = f64::from(b.y) - f64::from(a.y);
+        let acx = f64::from(c.x) - f64::from(a.x);
+        let acy = f64::from(c.y) - f64::from(a.y);
+        abx * acy - aby * acx
+    };
+    let on_segment = |a: CanvasPoint, b: CanvasPoint, p: CanvasPoint| -> bool {
+        p.x >= a.x.min(b.x) - 1e-4
+            && p.x <= a.x.max(b.x) + 1e-4
+            && p.y >= a.y.min(b.y) - 1e-4
+            && p.y <= a.y.max(b.y) + 1e-4
+    };
+    let o1 = orient(p1, p2, q1);
+    let o2 = orient(p1, p2, q2);
+    let o3 = orient(q1, q2, p1);
+    let o4 = orient(q1, q2, p2);
+    const EPS: f64 = 1e-6;
+
+    if ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
+        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
+    {
+        return true;
+    }
+    (o1.abs() <= EPS && on_segment(p1, p2, q1))
+        || (o2.abs() <= EPS && on_segment(p1, p2, q2))
+        || (o3.abs() <= EPS && on_segment(q1, q2, p1))
+        || (o4.abs() <= EPS && on_segment(q1, q2, p2))
+}

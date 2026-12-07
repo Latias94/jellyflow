@@ -1,0 +1,441 @@
+mod geometry;
+mod hierarchy;
+mod queries;
+mod routes;
+mod selection;
+mod sync;
+
+#[cfg(test)]
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+
+use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
+use crate::ids::{EdgeId, GraphId, NodeId, PortId};
+use crate::model::{BranchSide, EdgeAnchor, EdgeRoute, HandlePosition, NodeSizing};
+use crate::routing::{
+    DEFAULT_EDGE_INTERACTION_WIDTH, EdgeEndpointPosition, EdgePath, EdgePosition, FlattenedEdgePath,
+};
+use crate::spatial::HierarchicalSpatialIndex;
+use crate::store::GraphSource;
+use crate::viewport::{ViewportBookmark, ViewportTransform};
+
+use self::routes::ParallelPair;
+pub(crate) use self::routes::shared_edge_translation;
+#[cfg(test)]
+use self::routes::translated_waypoints;
+
+const DEFAULT_FALLBACK_NODE_SIZE: CanvasSize = CanvasSize::new(220.0, 120.0);
+
+/// Selection update mode driven by native modifier keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SelectionMode {
+    #[default]
+    Replace,
+    Add,
+    Toggle,
+}
+
+/// Visual emphasis tier computed per visible node, edge, label, and minimap entry from
+/// [`EmphasisMode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum NodeEmphasis {
+    /// Default unweighted presentation (when [`EmphasisMode::None`] is active).
+    #[default]
+    Normal,
+    /// Part of the active focus set (selection neighborhood, upstream/downstream lineage, search
+    /// hits, or custom filter).
+    Highlighted,
+    /// Outside the active focus set; adapters typically dim opacity so highlighted subgraphs pop.
+    Dimmed,
+}
+
+/// Result of a headless subgraph traversal (`upstream_subgraph`, `downstream_subgraph`, or
+/// `connected_neighborhood`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubgraphReach {
+    pub nodes: BTreeSet<NodeId>,
+    pub edges: BTreeSet<EdgeId>,
+}
+
+/// View-scoped focus/emphasis policy projecting [`NodeEmphasis`] onto nodes, edges, labels, and
+/// minimap rects without mutating the underlying graph or Undo history.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EmphasisMode {
+    /// No emphasis filtering (`O(1)` zero-allocation fast path; every element is `Normal`).
+    #[default]
+    None,
+    /// Highlights the active selection and all connected nodes/edges within `hops` undirected steps.
+    SelectionNeighborhood { hops: usize },
+    /// Highlights directed upstream/downstream dataflow or hierarchy chains from the selection.
+    SelectionLineage { upstream: bool, downstream: bool },
+    /// Highlights an explicit set of nodes and edges (ideal for search, `#tag` filters, or
+    /// workflow execution traces). When `edges` is empty, visible edges whose endpoints are both
+    /// in `nodes` are highlighted automatically.
+    Custom {
+        nodes: BTreeSet<NodeId>,
+        edges: BTreeSet<EdgeId>,
+    },
+}
+
+/// View-local selected nodes and edges.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    pub nodes: BTreeSet<NodeId>,
+    pub edges: BTreeSet<EdgeId>,
+}
+
+/// Distinguishes canonical (`Full` resting) layout measurements from transient presentation-only
+/// measurements (`Compact`/`Overview` LOD cards or active resize previews).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MeasurementKind {
+    /// Authoritative measurement from a resting `Full`-LOD card; updates `canonical_size`.
+    #[default]
+    Canonical,
+    /// Presentation-only measurement (LOD summary card or live preview); never corrupts canonical
+    /// cached dimensions or routes.
+    PresentationOnly,
+}
+
+/// Serializable view state separate from graph documents (viewport, selection, draw order,
+/// view-local fold overrides, hoist focus root, and viewport bookmarks).
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewState {
+    pub viewport: ViewportTransform,
+    pub selection: Selection,
+    pub draw_order: Vec<NodeId>,
+    #[serde(default)]
+    pub fold_overrides: BTreeMap<NodeId, bool>,
+    #[serde(default)]
+    pub focus_root: Option<NodeId>,
+    #[serde(default)]
+    pub bookmarks: Vec<ViewportBookmark>,
+}
+
+impl ViewState {
+    #[must_use]
+    pub fn with_bookmarks(mut self, bookmarks: Vec<ViewportBookmark>) -> Self {
+        self.bookmarks = bookmarks;
+        self
+    }
+}
+
+/// One row of a synchronized flat outline projection derived from the visible mindmap branch tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutlineRow {
+    pub node: NodeId,
+    pub depth: usize,
+    pub parent: Option<NodeId>,
+    pub sibling_index: usize,
+    pub has_children: bool,
+    pub collapsed: bool,
+    pub collapsed_descendant_count: usize,
+    pub selected: bool,
+    pub is_focus_root: bool,
+}
+
+/// Port bounds reported by a native UI layout pass in node-local canvas coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasuredPort {
+    pub id: PortId,
+    /// Port rectangle relative to the owning node's top-left corner, in canvas units.
+    pub rect_in_node: CanvasRect,
+    pub side: HandlePosition,
+}
+
+/// Cached canvas-space geometry for one port.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PortGeometry {
+    pub id: PortId,
+    pub node: NodeId,
+    pub rect_in_node: CanvasRect,
+    pub bounds: CanvasRect,
+    pub anchor: EdgeEndpointPosition,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedPortGeometry {
+    geometry: PortGeometry,
+    graph_side_at_measurement: (Option<HandlePosition>, HandlePosition),
+}
+
+/// Cached resolved route for one visible edge, including pre-flattened segments for zero-alloc
+/// hover hit-testing and collapsed-branch proxy metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedEdgeRoute {
+    pub edge: EdgeId,
+    /// Effective source node (differs from `edge.source` when redirected to a collapsed ancestor).
+    pub effective_source: NodeId,
+    /// Effective target node (differs from `edge.target` when redirected to a collapsed ancestor).
+    pub effective_target: NodeId,
+    /// `true` when either endpoint is proxied onto a visible collapsed ancestor node.
+    pub proxied: bool,
+    pub endpoints: EdgePosition,
+    pub path: EdgePath,
+    pub flattened: FlattenedEdgePath,
+    pub bounds: CanvasRect,
+    pub interaction_width: f32,
+}
+
+#[derive(Debug, Clone)]
+struct InternalNode {
+    rect: CanvasRect,
+    canonical_size: Option<CanvasSize>,
+    sizing: NodeSizing,
+    origin: (f32, f32),
+    z_index: i32,
+    draw_rank: u64,
+    branch_parent: Option<NodeId>,
+    sibling_order: i64,
+    branch_side: BranchSide,
+    doc_collapsed: bool,
+    container: Option<NodeId>,
+    is_container: bool,
+    doc_hidden: bool,
+    in_focus_scope: bool,
+    effectively_visible: bool,
+    collapsed_descendant_count: usize,
+    visible_ancestor_proxy: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct EdgeRouteFingerprint {
+    source: NodeId,
+    target: NodeId,
+    effective_source: Option<NodeId>,
+    effective_target: Option<NodeId>,
+    source_anchor: EdgeAnchor,
+    target_anchor: EdgeAnchor,
+    route: EdgeRoute,
+    waypoints: Vec<CanvasPoint>,
+    interaction_width: Option<f32>,
+    hidden: bool,
+    src_port_side: Option<HandlePosition>,
+    dst_port_side: Option<HandlePosition>,
+}
+
+/// Per-canvas view state and ephemeral geometry, fold/hoist, route, and spatial caches.
+///
+/// Measured node sizes and port positions live strictly here and are never written back into the
+/// authoritative graph document.
+#[derive(Debug, Clone)]
+pub struct CanvasView {
+    pub viewport: ViewportTransform,
+    pub selection: Selection,
+    pub emphasis_mode: EmphasisMode,
+    pub draw_order: Vec<NodeId>,
+    pub default_node_size: CanvasSize,
+    nodes: FxHashMap<NodeId, InternalNode>,
+    branch_children: FxHashMap<Option<NodeId>, Vec<NodeId>>,
+    outline_cycle_roots: Vec<NodeId>,
+    container_children: FxHashMap<NodeId, Vec<NodeId>>,
+    fold_overrides: FxHashMap<NodeId, bool>,
+    focus_root: Option<NodeId>,
+    bookmarks: Vec<ViewportBookmark>,
+    next_draw_rank: u64,
+    node_ports: FxHashMap<NodeId, Vec<PortId>>,
+    port_geometry: FxHashMap<PortId, CachedPortGeometry>,
+    min_measured_port_hit_size: Option<f32>,
+    min_node_hit_size: Option<f32>,
+    routes: FxHashMap<EdgeId, CachedEdgeRoute>,
+    edge_fingerprints: FxHashMap<EdgeId, EdgeRouteFingerprint>,
+    edge_pairs: FxHashMap<ParallelPair, Vec<EdgeId>>,
+    edge_pair_of: FxHashMap<EdgeId, ParallelPair>,
+    node_route_edges: FxHashMap<NodeId, FxHashSet<EdgeId>>,
+    max_edge_interaction_width: f32,
+    node_index: HierarchicalSpatialIndex<NodeId>,
+    edge_index: HierarchicalSpatialIndex<EdgeId>,
+    dirty_edges: FxHashSet<EdgeId>,
+    scene_rev: u64,
+    cached_content_bounds: Option<Option<CanvasRect>>,
+    last_sync: Option<(GraphId, Option<(u64, u64)>)>,
+}
+
+impl Default for CanvasView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CanvasView {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            viewport: ViewportTransform::default(),
+            selection: Selection::default(),
+            emphasis_mode: EmphasisMode::None,
+            draw_order: Vec::new(),
+            default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
+            nodes: FxHashMap::default(),
+            branch_children: FxHashMap::default(),
+            outline_cycle_roots: Vec::new(),
+            container_children: FxHashMap::default(),
+            fold_overrides: FxHashMap::default(),
+            focus_root: None,
+            bookmarks: Vec::new(),
+            next_draw_rank: 0,
+            node_ports: FxHashMap::default(),
+            port_geometry: FxHashMap::default(),
+            min_measured_port_hit_size: None,
+            min_node_hit_size: None,
+            routes: FxHashMap::default(),
+            edge_fingerprints: FxHashMap::default(),
+            edge_pairs: FxHashMap::default(),
+            edge_pair_of: FxHashMap::default(),
+            node_route_edges: FxHashMap::default(),
+            max_edge_interaction_width: DEFAULT_EDGE_INTERACTION_WIDTH,
+            node_index: HierarchicalSpatialIndex::default(),
+            edge_index: HierarchicalSpatialIndex::default(),
+            dirty_edges: FxHashSet::default(),
+            scene_rev: 0,
+            cached_content_bounds: None,
+            last_sync: None,
+        }
+    }
+
+    /// Exports sanitized persistent view state.
+    #[must_use]
+    pub fn save_state(&self) -> ViewState {
+        let fold_overrides: BTreeMap<NodeId, bool> =
+            self.fold_overrides.iter().map(|(&k, &v)| (k, v)).collect();
+        ViewState {
+            viewport: self.viewport,
+            selection: self.selection.clone(),
+            draw_order: self.draw_order.clone(),
+            fold_overrides,
+            focus_root: self.focus_root,
+            bookmarks: self.bookmarks.clone(),
+        }
+    }
+
+    /// Restores view state and prunes any IDs missing from `source`.
+    pub fn restore_state<S: GraphSource + ?Sized>(&mut self, state: ViewState, source: &S) {
+        self.sync_graph(source);
+        if state.viewport.is_valid() {
+            self.viewport = state.viewport;
+        }
+        self.selection = state.selection;
+        self.draw_order = state.draw_order;
+        self.fold_overrides = state
+            .fold_overrides
+            .into_iter()
+            .filter(|(id, _)| self.nodes.contains_key(id))
+            .collect();
+        self.focus_root = state.focus_root.filter(|id| self.nodes.contains_key(id));
+        self.bookmarks = state.bookmarks;
+        self.sync_draw_order();
+        self.recompute_visibility_and_folds(source);
+    }
+
+    #[must_use]
+    pub fn bookmarks(&self) -> &[ViewportBookmark] {
+        &self.bookmarks
+    }
+
+    /// Saves the current viewport and focus root under `name`, replacing a bookmark of that name.
+    pub fn save_bookmark(&mut self, name: impl Into<String>) {
+        let bookmark = ViewportBookmark::new(name, self.viewport).with_focus_root(self.focus_root);
+        if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.name == bookmark.name) {
+            *existing = bookmark;
+        } else {
+            self.bookmarks.push(bookmark);
+        }
+    }
+
+    pub fn remove_bookmark(&mut self, name: &str) -> bool {
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|bookmark| bookmark.name != name);
+        self.bookmarks.len() != before
+    }
+
+    #[must_use]
+    pub fn bookmark(&self, name: &str) -> Option<&ViewportBookmark> {
+        self.bookmarks.iter().find(|bookmark| bookmark.name == name)
+    }
+
+    /// Brings `node` to the top of `draw_order`. Returns `true` if the order changed.
+    pub fn bring_to_front(&mut self, node: NodeId) -> bool {
+        if let Some(pos) = self.draw_order.iter().position(|&id| id == node)
+            && pos + 1 < self.draw_order.len()
+        {
+            let id = self.draw_order.remove(pos);
+            self.draw_order.push(id);
+            let rank = self.next_draw_rank;
+            self.next_draw_rank = self.next_draw_rank.saturating_add(1);
+            if let Some(internal) = self.nodes.get_mut(&id) {
+                internal.draw_rank = rank;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn rebuild_draw_ranks(&mut self) {
+        for (idx, &id) in self.draw_order.iter().enumerate() {
+            if let Some(internal) = self.nodes.get_mut(&id) {
+                internal.draw_rank = idx as u64;
+            }
+        }
+        self.next_draw_rank = self.draw_order.len() as u64;
+    }
+
+    fn sync_draw_order(&mut self) {
+        let mut seen = FxHashSet::default();
+        self.draw_order
+            .retain(|id| self.nodes.contains_key(id) && seen.insert(*id));
+        let mut added: Vec<_> = self
+            .nodes
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .copied()
+            .collect();
+        added.sort_unstable();
+        self.draw_order.extend(added);
+        self.rebuild_draw_ranks();
+    }
+
+    pub(crate) fn sort_nodes_for_paint(&self, nodes: &mut [NodeId]) {
+        nodes.sort_by_key(|id| {
+            let internal = self.nodes.get(id);
+            (
+                internal.map_or(0, |n| n.z_index),
+                internal.map_or(u64::MAX, |n| n.draw_rank),
+                *id,
+            )
+        });
+    }
+
+    pub(crate) const fn scene_rev(&self) -> u64 {
+        self.scene_rev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unshifted_waypoints_borrow_the_document_slice() {
+        let waypoints = [
+            CanvasPoint::new(100.0, 90.0),
+            CanvasPoint::new(210.0, 170.0),
+        ];
+        let shift = CanvasPoint::new(20.0, 15.0);
+        let Cow::Borrowed(original) = translated_waypoints(&waypoints, None) else {
+            panic!("Unchanged waypoints were allocated");
+        };
+        assert!(std::ptr::eq(original, waypoints.as_slice()));
+        assert!(matches!(
+            translated_waypoints(&[], Some(shift)),
+            Cow::Borrowed([])
+        ));
+        let Cow::Owned(shifted) = translated_waypoints(&waypoints, Some(shift)) else {
+            panic!("Translated waypoints must be owned");
+        };
+        assert_eq!(shifted, waypoints.map(|point| point + shift));
+    }
+}

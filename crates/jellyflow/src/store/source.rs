@@ -1,0 +1,419 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+use rustc_hash::FxHashMap;
+
+use crate::geometry::CanvasPoint;
+use crate::ids::{EdgeId, GraphId, NodeId, PortId};
+use crate::model::{
+    BranchSide, Edge, EdgeAnchor, EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, HandlePosition, Node,
+    NodeExtent, NodeSizing, Port, PortCapacity, PortDirection,
+};
+
+use super::{EdgeFacts, GraphDelta, GraphRevisions, GraphSource, GraphStore, NodeFacts, PortFacts};
+
+impl GraphRevisions {
+    #[must_use]
+    pub const fn spatial_key(self) -> (u64, u64) {
+        (self.topology, self.geometry)
+    }
+}
+
+impl GraphDelta {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dirty_nodes.is_empty()
+            && self.removed_nodes.is_empty()
+            && self.dirty_edges.is_empty()
+            && self.removed_edges.is_empty()
+            && !self.hierarchy_changed
+    }
+}
+
+impl<'a> NodeFacts<'a> {
+    #[must_use]
+    pub fn new(id: NodeId, kind: impl Into<Cow<'a, str>>, pos: CanvasPoint) -> Self {
+        Self {
+            id,
+            kind: kind.into(),
+            pos,
+            sizing: NodeSizing::auto(),
+            origin: (0.0, 0.0),
+            branch_parent: None,
+            sibling_order: 0,
+            branch_side: BranchSide::Auto,
+            collapsed: false,
+            container: None,
+            extent: NodeExtent::Unbounded,
+            expand_container: false,
+            is_container: false,
+            hidden: false,
+            muted: false,
+            draggable: None,
+            selectable: None,
+            deletable: None,
+            resizable: None,
+            z_index: 0,
+        }
+    }
+}
+
+impl<'a> PortFacts<'a> {
+    #[must_use]
+    pub fn new(
+        id: PortId,
+        node: NodeId,
+        key: impl Into<Cow<'a, str>>,
+        direction: PortDirection,
+    ) -> Self {
+        Self {
+            id,
+            node,
+            key: key.into(),
+            direction,
+            capacity: PortCapacity::default_for_direction(direction),
+            side: None,
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_side(&self) -> HandlePosition {
+        self.side
+            .unwrap_or_else(|| HandlePosition::fallback_for_direction(self.direction))
+    }
+}
+
+impl<'a> EdgeFacts<'a> {
+    #[must_use]
+    pub fn new(id: EdgeId, source: NodeId, target: NodeId) -> Self {
+        Self {
+            id,
+            source,
+            target,
+            source_anchor: EdgeAnchor::default(),
+            target_anchor: EdgeAnchor::default(),
+            kind: EdgeKind::Flow,
+            route: EdgeRoute::default(),
+            waypoints: Cow::Borrowed(&[]),
+            source_marker: EdgeMarkerKind::None,
+            target_marker: EdgeMarkerKind::Arrow,
+            label: None,
+            hidden: false,
+            selectable: None,
+            deletable: None,
+            reconnectable: None,
+            interaction_width: None,
+            z_index: None,
+        }
+    }
+}
+
+fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
+    NodeFacts {
+        id: node.id,
+        kind: Cow::Borrowed(&node.kind),
+        pos: node.pos,
+        sizing: node.sizing,
+        origin: node.origin,
+        branch_parent: node.branch_parent,
+        sibling_order: node.sibling_order,
+        branch_side: node.branch_side,
+        collapsed: node.collapsed,
+        container: node.container,
+        extent: node.extent,
+        expand_container: node.expand_container,
+        is_container: node.is_container,
+        hidden: node.hidden,
+        muted: node.muted,
+        draggable: node.draggable,
+        selectable: node.selectable,
+        deletable: node.deletable,
+        resizable: node.resizable,
+        z_index: node.z_index,
+    }
+}
+
+fn port_to_facts<P>(port: &Port<P>) -> PortFacts<'_> {
+    PortFacts {
+        id: port.id,
+        node: port.node,
+        key: Cow::Borrowed(&port.key),
+        direction: port.direction,
+        capacity: port.capacity,
+        side: port.side,
+    }
+}
+
+fn edge_to_facts<E>(edge: &Edge<E>) -> EdgeFacts<'_> {
+    EdgeFacts {
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        source_anchor: edge.source_anchor,
+        target_anchor: edge.target_anchor,
+        kind: edge.kind,
+        route: edge.route,
+        waypoints: Cow::Borrowed(&edge.waypoints),
+        source_marker: edge.source_marker,
+        target_marker: edge.target_marker,
+        label: edge.label.as_deref().map(Cow::Borrowed),
+        hidden: edge.hidden,
+        selectable: edge.selectable,
+        deletable: edge.deletable,
+        reconnectable: edge.reconnectable,
+        interaction_width: edge.interaction_width,
+        z_index: edge.z_index,
+    }
+}
+
+impl<N, E, P> GraphSource for Graph<N, E, P> {
+    fn source_id(&self) -> GraphId {
+        self.id
+    }
+
+    fn revisions(&self) -> Option<GraphRevisions> {
+        None
+    }
+
+    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+        self.nodes.get(&id).map(node_to_facts)
+    }
+
+    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+        for node in self.nodes.values() {
+            f(node_to_facts(node));
+        }
+    }
+
+    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
+        self.ports.get(&id).map(port_to_facts)
+    }
+
+    fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
+        for port in self.ports.values().filter(|p| p.node == node) {
+            f(port_to_facts(port));
+        }
+    }
+
+    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
+        self.edges.get(&id).map(edge_to_facts)
+    }
+
+    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
+        for edge in self.edges.values() {
+            f(edge_to_facts(edge));
+        }
+    }
+}
+
+impl<N, E, P> GraphSource for GraphStore<N, E, P> {
+    fn source_id(&self) -> GraphId {
+        self.graph.id
+    }
+
+    fn revisions(&self) -> Option<GraphRevisions> {
+        Some(self.revisions)
+    }
+
+    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+        self.graph.nodes.get(&id).map(node_to_facts)
+    }
+
+    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+        for node in self.graph.nodes.values() {
+            f(node_to_facts(node));
+        }
+    }
+
+    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
+        self.graph.ports.get(&id).map(port_to_facts)
+    }
+
+    fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
+        if let Some(ports) = self.index.node_ports.get(&node) {
+            for port_id in ports {
+                if let Some(port) = self.graph.ports.get(port_id) {
+                    f(port_to_facts(port));
+                }
+            }
+        }
+    }
+
+    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
+        self.graph.edges.get(&id).map(edge_to_facts)
+    }
+
+    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
+        for edge in self.graph.edges.values() {
+            f(edge_to_facts(edge));
+        }
+    }
+
+    fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {
+        if let Some(edges) = self.index.port_edges.get(&port) {
+            for &edge_id in edges {
+                f(edge_id);
+            }
+        }
+    }
+
+    fn for_each_node_edge(&self, node: NodeId, f: &mut dyn FnMut(EdgeId)) {
+        if let Some(edges) = self.index.node_edges.get(&node) {
+            for &edge_id in edges {
+                f(edge_id);
+            }
+        }
+    }
+
+    fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
+        if let Some(children) = self.index.branch_children.get(&parent) {
+            for &(_, node_id) in children {
+                f(node_id);
+            }
+        }
+    }
+
+    fn for_each_container_child(&self, container: NodeId, f: &mut dyn FnMut(NodeId)) {
+        if let Some(children) = self.index.container_children.get(&container) {
+            for &node_id in children {
+                f(node_id);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct GraphIndex {
+    pub(super) node_ports: FxHashMap<NodeId, BTreeSet<PortId>>,
+    pub(super) port_edges: FxHashMap<PortId, BTreeSet<EdgeId>>,
+    pub(super) node_edges: FxHashMap<NodeId, BTreeSet<EdgeId>>,
+    branch_children: FxHashMap<Option<NodeId>, BTreeSet<(i64, NodeId)>>,
+    container_children: FxHashMap<NodeId, BTreeSet<NodeId>>,
+}
+
+impl GraphIndex {
+    pub(super) fn rebuild<N, E, P>(graph: &Graph<N, E, P>) -> Self {
+        let mut index = Self::default();
+        for node in graph.nodes.values() {
+            index.insert_node_hierarchy(
+                node.id,
+                node.branch_parent,
+                node.sibling_order,
+                node.container,
+            );
+        }
+        for port in graph.ports.values() {
+            index.insert_port(port.node, port.id);
+        }
+        for edge in graph.edges.values() {
+            index.insert_edge(
+                edge.id,
+                edge.source,
+                edge.target,
+                edge.source_anchor,
+                edge.target_anchor,
+            );
+        }
+        index
+    }
+
+    pub(super) fn insert_node_hierarchy(
+        &mut self,
+        node: NodeId,
+        branch_parent: Option<NodeId>,
+        sibling_order: i64,
+        container: Option<NodeId>,
+    ) {
+        self.branch_children
+            .entry(branch_parent)
+            .or_default()
+            .insert((sibling_order, node));
+        if let Some(cid) = container {
+            self.container_children.entry(cid).or_default().insert(node);
+        }
+    }
+
+    pub(super) fn remove_node_hierarchy(
+        &mut self,
+        node: NodeId,
+        branch_parent: Option<NodeId>,
+        sibling_order: i64,
+        container: Option<NodeId>,
+    ) {
+        if let Some(set) = self.branch_children.get_mut(&branch_parent) {
+            set.remove(&(sibling_order, node));
+            if set.is_empty() {
+                self.branch_children.remove(&branch_parent);
+            }
+        }
+        if let Some(cid) = container
+            && let Some(set) = self.container_children.get_mut(&cid)
+        {
+            set.remove(&node);
+            if set.is_empty() {
+                self.container_children.remove(&cid);
+            }
+        }
+    }
+
+    pub(super) fn insert_port(&mut self, node: NodeId, port: PortId) {
+        self.node_ports.entry(node).or_default().insert(port);
+    }
+
+    pub(super) fn remove_port(&mut self, node: NodeId, port: PortId) {
+        if let Some(ports) = self.node_ports.get_mut(&node) {
+            ports.remove(&port);
+            if ports.is_empty() {
+                self.node_ports.remove(&node);
+            }
+        }
+        self.port_edges.remove(&port);
+    }
+
+    pub(super) fn insert_edge(
+        &mut self,
+        edge: EdgeId,
+        source: NodeId,
+        target: NodeId,
+        source_anchor: EdgeAnchor,
+        target_anchor: EdgeAnchor,
+    ) {
+        self.node_edges.entry(source).or_default().insert(edge);
+        self.node_edges.entry(target).or_default().insert(edge);
+        if let Some(pid) = source_anchor.port_id() {
+            self.port_edges.entry(pid).or_default().insert(edge);
+        }
+        if let Some(pid) = target_anchor.port_id() {
+            self.port_edges.entry(pid).or_default().insert(edge);
+        }
+    }
+
+    pub(super) fn remove_edge(
+        &mut self,
+        edge: EdgeId,
+        source: NodeId,
+        target: NodeId,
+        source_anchor: EdgeAnchor,
+        target_anchor: EdgeAnchor,
+    ) {
+        for nid in [source, target] {
+            if let Some(set) = self.node_edges.get_mut(&nid) {
+                set.remove(&edge);
+                if set.is_empty() {
+                    self.node_edges.remove(&nid);
+                }
+            }
+        }
+        for pid in [source_anchor.port_id(), target_anchor.port_id()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(set) = self.port_edges.get_mut(&pid) {
+                set.remove(&edge);
+                if set.is_empty() {
+                    self.port_edges.remove(&pid);
+                }
+            }
+        }
+    }
+}
