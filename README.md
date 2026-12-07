@@ -1,120 +1,122 @@
 # Jellyflow
 
-Headless Rust node-graph engine and native Open GPUI canvas adapter. [Open GPUI](https://github.com/Latias94/open-gpui)
-
-This overview covers the v0.6 architecture. The workspace crates and showcase currently declare package version `0.5.0`. [Workspace manifest](Cargo.toml) · [Showcase manifest](examples/canvas-jellyflow/Cargo.toml)
+Renderer-agnostic, synchronous Rust node-graph and spatial-knowledge canvas engine with an unstyled [`gpui-kit`](https://github.com/longbridge/gpui-kit) adapter and hybrid `FlexTree` + `merman-layout-shoal` layout stack.
 
 ```text
-Graph / GraphSource -> CanvasView + CanvasInputSession -> GraphCanvas<S> (or any UI adapter)
+Graph / GraphSource -> CanvasView + CanvasInputSession (CanvasEngine) -> FlowCanvas<S> (or any UI adapter)
 ```
+
+## Flagship Showcases
+
+### Split-Pane Study & Mindmap Studio (`examples/study-canvas`)
+Three-pane reading workspace combining a drag-out Document Reader, bilateral `FlexTree` mindmap + spatial synthesis frames, 3-tier semantic LOD, clickable card tags/fold/copy controls, and native selectable/copyable card text.
+
+![Jellyflow Study Studio](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/study-canvas.png)
+
+### PBR Shader Graph Studio (`examples/shader-graph`)
+Dark-studio node editor (`InputPreset::Blueprint`) with typed colored sockets (`Float`/`Vec2`/`Vec3`/`Vec4`/`Texture2D`), two-tone type-cast gradients, live port compatibility dimming, double-click Reroute knots, atomic drop-on-edge splicing, keyboard-filterable wire-drop Quick Search, Knife Cut tool, port-aware Shoal DAG layout, live CPU PBR sphere preview, and real-time WGSL fragment shader generation.
+
+![Jellyflow PBR Shader Graph Studio](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/shader-graph-studio.png)
 
 ## Workspace
 
 | Crate | Role |
 | --- | --- |
-| `jellyflow` | Typed `Graph<N, E, P>`, synchronous `GraphStore` with atomic transactions and delta undo/redo, and the `GraphSource` / `GraphChange` contract. `CanvasView` caches geometry and routes, `scene` plans node layout, edge paint, and minimap projection, `input` handles gesture arbitration, and `viewport` supplies `ViewportAnimator`. |
-| `jellyflow-layout` | Optional headless layout algorithms (`Dag` via `dugong`, `TidyTree`, `RadialMindMap`, `Freeform`) plus `align_nodes`, `distribute_nodes`, and `group_bounds_for_nodes`. |
-| `jellyflow-open-gpui` | Retained `GraphCanvas<S>` with a typed `NodeRegistry<S>`, `NodeCard` and `GroupFrame` widgets, and zoom-invariant handles. Separate modules handle native input, focus, and same-frame rendering. Compose `MiniMap`, `CanvasControls`, and slots for the background, edge labels, node toolbars, HUDs, and connection preview styling. |
-
-Camera commands are instant by default. Opt into `ViewportTransition` for fit, focus, or zoom. With canvas focus, `Tab` and `Shift+Tab` cycle through selectable nodes. New UI adapters can use the same two-phase frame plans, input session, and navigation APIs with a typed store or application domain. [Architecture](docs/architecture.md) · [Building a new UI adapter](docs/architecture.md#6-building-a-new-ui-adapter)
+| `jellyflow` | `#![forbid(unsafe_code)]` headless core: typed `Graph<N, E, P>`, synchronous `GraphStore` with atomic transactions, delta undo/redo, atomic edge splicing (`splice_node_onto_edge` / `insert_node_onto_edge`) and inverse node dissolving (`dissolve_node`), tri-axis topology (ordered mindmap branches, spatial containers, port/side/floating edges), per-axis `NodeSizing`, 3-tier semantic `NodeLod` (`Full`/`Compact`/`Overview`), ergonomic routing & interaction presets (`EdgeRoute::shader_noodle/shader_taut/mindmap_branch/reference_link/workflow_smooth_step`, `InteractionConfig::mindmap/shader_graph/workflow`), view-scoped `EmphasisMode` + `O(k)` upstream/downstream/neighborhood subgraph queries, `Shift` axis-lock drag / aspect-lock resize & `Alt` snap bypass, two-phase same-frame planning (`build_render_layout_plan` -> `set_node_geometry` -> `plan_edges_from_layout`), `CanvasView` with O(1) content-typing sync, `sync_delta`, knife-cut intersection, dual-layer fold & `focus_root` hoist with proxied cross-links, `DropZoneArbitrator` + external drag-in, `OutlineProjection`, `LayoutAnimator`, and `CanvasEngine`. |
+| `jellyflow-layout` | `#![forbid(unsafe_code)]` headless layout engine: zero-dep O(N) non-layered variable-size `FlexTree` mindmaps (`Right`, `Left`, `Bilateral`, `TopDown`, `BottomUp`, `IndentOutline`) with anchor-stable incremental reflow, port-ratio-aware `merman-layout-shoal` compound DAGs (`LayoutOptions::shader_graph/from_view/mindmap`), swimlanes (`swimlane_order`), `CardGrid`, obstacle-avoiding orthogonal routing (`route_obstacles`), multi-selection `align_nodes` / `distribute_nodes` / `group_bounds_for_nodes` (`*_in_view` helpers), plus opt-in `dagre` (`dugong`) and `force` (`manatee`) backends and `fit_containers_to_members` / `fit_containers_in_view` / `fit_containers_after_moves`. |
+| `jellyflow-gpui` | `#![forbid(unsafe_code)]` unstyled behavioral GPUI canvas adapter over `gpui-kit` (`gpui-base`, dual-engine `gpui-pre` / `gpui-fast`) with 1-line presets (`with_mindmap_preset`, `with_shader_graph_preset`, `with_workflow_preset`), zero-lag same-frame prepaint measurement, card interaction helpers (`ctx.nodrag`, `ctx.nowheel`, `ctx.selectable_text` with OS clipboard `Cmd/Ctrl+C`), custom `EdgeStyleResolver` (typed wire colors, two-tone source→target cast gradients, marching-dash flow animation, emphasis dimming), semantic `MiniMapStyleResolver`, atomic `EdgeSpliceResolver`, live per-port compatibility queries (`ctx.port_compatibility`), knife-cut & edge-splice vector painting, clipboard/undo/redo shortcuts, cross-pane `ExternalDragPayload` drop arbitration, viewport-aware `NodeViewCache`, and zero-idle animation pumping. |
+| `examples/study-canvas` | Standalone 3-pane split study studio (`Document Reader` + `FlowCanvas` bilateral mindmap & synthesis frame + synchronized `Outline` sidebar) built on `gpui-kit`, `jellyflow-gpui`, and `jellyflow-layout`. |
+| `examples/shader-graph` | Standalone PBR Shader Graph Studio built on `gpui-kit`, `jellyflow-gpui`, and `jellyflow-layout`. |
 
 ## Feature Matrix
 
 | Package | Default features | Opt-in features |
 | --- | --- | --- |
 | `jellyflow` | None | `json` enables `GraphStore::from_json` and `to_json_pretty`. |
-| `jellyflow-layout` | None | None. |
-| `jellyflow-open-gpui` | None | `ui-components` enables theming through `ThemeProvider::ui_components()`. |
-| `open-gpui-canvas-jellyflow` | None | `real-window-smoke` enables the smoke binary. The showcase enables `jellyflow-open-gpui/ui-components` in its dependencies. |
+| `jellyflow-layout` | `shoal` (`merman-layout-shoal`) | `dagre` (`dugong`), `force` (`manatee`). Disabling default features keeps zero-dep `FlexTree`, `TidyTree`, `MindMap`, `RadialMindMap`, `Freeform`, alignment, and container fitting. |
+| `jellyflow-gpui` | `gpui-pre` | `gpui-fast` switches the GPUI backend via `--no-default-features --features gpui-fast`. |
+| `study-canvas` | `gpui-pre` | `gpui-fast` switches the showcase to GPUI Fast. |
+| `shader-graph` | `gpui-pre` | `gpui-fast` switches the showcase to GPUI Fast. |
 
-The headless crates deny unsafe code and have UI-free, JSON-free normal dependency trees with default features disabled. [CI boundary check](.github/workflows/ci.yml)
+Both headless crates (`jellyflow` and `jellyflow-layout`) enforce `#![forbid(unsafe_code)]`, compile on `wasm32-unknown-unknown`, and keep their normal dependency trees strictly free of UI frameworks, `serde_json`, and copyleft (EPL/GPL) crates.
 
-## Quickstart (Headless)
+- **Architecture & ADRs**: [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/adr/](docs/adr/)
+- **Integration & Visual Best Practices** (presets, wire curvature, crossing elimination, card controls, zero-idle hygiene): [docs/best-practices.md](docs/best-practices.md)
+
+## Quickstart (Headless Tri-Axis Mindmap + Layout)
 
 ```rust
-use jellyflow::{CanvasPoint, Graph, GraphStore, Node, Port, PortDirection};
+use jellyflow::{
+    BranchSide, CanvasPoint, Edge, EdgeKind, EdgeRoute, Graph, GraphStore, Node, NodeSizing,
+};
+use jellyflow_layout::{LayoutOptions, MindMapMode, layout_mindmap_tree};
 
-#[derive(Clone, Debug, PartialEq)]
-struct MulNode { factor: f32 }
+let mut graph: Graph<String> = Graph::new();
+let root = graph.add_node(
+    Node::new("note", CanvasPoint::default(), "Root Topic".to_owned())
+        .with_sizing(NodeSizing::fixed_width(240.0)),
+);
+let mut child = Node::new("note", CanvasPoint::default(), "Excerpt Card".to_owned())
+    .with_sizing(NodeSizing::fixed_width(260.0));
+child.branch_parent = Some(root);
+child.branch_side = BranchSide::Right;
+child.sibling_order = 10;
+let child_id = graph.add_node(child);
 
-let mut graph: Graph<MulNode> = Graph::new();
-let a = graph.add_node(Node::new("math.const", CanvasPoint::new(0.0, 0.0), MulNode { factor: 2.0 }));
-let b = graph.add_node(Node::new("math.mul", CanvasPoint::new(300.0, 0.0), MulNode { factor: 1.5 }));
-let out = graph.add_port(Port::new(a, "out", PortDirection::Out));
-let inp = graph.add_port(Port::new(b, "in", PortDirection::In));
+let mut edge = Edge::between_nodes(root, child_id);
+edge.kind = EdgeKind::Structural;
+edge.route = EdgeRoute::mindmap_branch();
+graph.add_edge(edge);
 
 let mut store = GraphStore::new(graph);
-store.connect(out, inp)?;
-assert_eq!(store.graph().edges.len(), 1);
-assert!(store.undo());
-assert!(store.graph().edges.is_empty());
+let result = layout_mindmap_tree(
+    &store,
+    &LayoutOptions::default().with_mindmap_mode(MindMapMode::Bilateral),
+)?;
+store.apply_changes(&[result.into_move_change()])?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Strongly Typed Open GPUI Node
-
-Use `GraphCanvas<S>`, `NodeRegistry<S>`, and `NodeContext<S>` with a typed `GraphStore<MyNode, MyEdge, MyPort>` or a domain type implementing `CanvasDataSource`. The canvas takes an `Entity<S>`, and node views access the typed source through their context. [GPUI data source](crates/jellyflow-open-gpui/src/canvas/data.rs) · [Node context](crates/jellyflow-open-gpui/src/node/context.rs)
-
-```rust,ignore
-type AppStore = GraphStore<MyNode, (), SignalType>;
-
-registry.register(
-    NodeDef::new("shader.multiply", "Multiply", |ctx, _, cx| {
-        cx.new(|_| MultiplyNode { ctx })
-    })
-    .input("a", "A")
-    .input("b", "B")
-    .output("result", "Result"),
-);
-```
-
-Inside `Render`, use the typed context to read node data and build port handles.
-
-- Borrow node data directly with `ctx.node_data(cx)`.
-- Apply synchronous edits with coalesced undo using `ctx.update_node_data_coalesced(cx, "factor", |d| ...)`.
-- Batch edits into one undo step with `ctx.transaction(cx, |tx| { ... })`.
-- Render a self-measuring, zoom-invariant port handle with `ctx.port("a", cx)`.
-
-## Run the Flagship Example
+## Run the Flagship Showcases
 
 ```sh
-# Shader Graph mode (typed SignalType ports, cycle prevention, Blueprint input preset)
-cargo run --manifest-path examples/canvas-jellyflow/Cargo.toml
+# Split-pane study & mindmap studio (full | folded | compact | overview | dark | focus)
+cargo run --manifest-path examples/study-canvas/Cargo.toml
+cargo run --manifest-path examples/study-canvas/Cargo.toml -- --state folded
 
-# Dify-style Workflow mode (live TextInput, Select, dynamic Condition branches, Dify preset)
-cargo run --manifest-path examples/canvas-jellyflow/Cargo.toml -- --workflow
+# PBR Shader Graph Studio (default | connect | cut | compact | animated | shoal)
+cargo run --manifest-path examples/shader-graph/Cargo.toml
+cargo run --manifest-path examples/shader-graph/Cargo.toml -- --state animated
 ```
 
-Use the grid button to cycle through **Grid Lines**, **Grid Dots**, and **Grid Cross**. Quick Search jumps (`Cmd/Ctrl+K`) and **Fit View** use `ViewportTransition::FAST`. The selected-node toolbar offers **Duplicate Node**, **Wrap in Group**, and **Delete Node** where applicable. In Workflow mode, a condition chip on a hovered or selected edge offers **Reset Edge Bend** for a custom bend or **Delete Edge** for a deletable, unbent edge. [Showcase app](examples/canvas-jellyflow/src/app.rs)
-
-## Development Gates
-
-The all-features nextest suites contain **88 workspace tests** and **6 showcase tests**.
+## Verification Gates
 
 ```sh
 cargo fmt --all --check
-cargo fmt --manifest-path examples/canvas-jellyflow/Cargo.toml --check
-cargo nextest run --workspace --all-features --locked
-cargo test --workspace --doc --all-features --locked
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
-cargo nextest run --manifest-path examples/canvas-jellyflow/Cargo.toml --all-features --locked
-cargo clippy --manifest-path examples/canvas-jellyflow/Cargo.toml --all-targets --all-features --locked -- -D warnings
-cargo bench --no-run --locked
+cargo fmt --manifest-path examples/study-canvas/Cargo.toml --check
+cargo fmt --manifest-path examples/shader-graph/Cargo.toml --check
+cargo nextest run --workspace --all-features
+cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features
+cargo test --workspace --doc --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features -- -D warnings
+cargo check -p jellyflow-gpui --no-default-features --features gpui-fast
+cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features
+cargo check -p jellyflow-layout --target wasm32-unknown-unknown
+cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features
+cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path examples/study-canvas/Cargo.toml --locked
+cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path examples/shader-graph/Cargo.toml --locked
+cargo bench -p jellyflow --no-run
 ```
 
-Check that the normal dependency trees of both headless crates exclude `open-gpui`, `egui`, `iced`, `winit`, and `serde_json`. [CI boundary check](.github/workflows/ci.yml)
+Headless boundary check (all 4 default & `--no-default-features` `--target all --edges normal` trees exclude GPUI, UI frameworks, `serde_json`, and copyleft-only EPL/GPL crates):
 
 ```sh
-cargo tree --locked --no-default-features --edges normal -p jellyflow
-cargo tree --locked --no-default-features --edges normal -p jellyflow-layout
-```
-
-Run both real-window smoke modes on a machine with an active display. [Showcase manifest](examples/canvas-jellyflow/Cargo.toml)
-
-```sh
-cargo build --manifest-path examples/canvas-jellyflow/Cargo.toml --bin open-gpui-real-window-smoke --locked --features real-window-smoke
-examples/canvas-jellyflow/target/debug/open-gpui-real-window-smoke
-examples/canvas-jellyflow/target/debug/open-gpui-real-window-smoke --workflow
+cargo tree --target all --edges normal --format "{p} {l}" -p jellyflow
+cargo tree --target all --no-default-features --edges normal --format "{p} {l}" -p jellyflow
+cargo tree --target all --edges normal --format "{p} {l}" -p jellyflow-layout
+cargo tree --target all --no-default-features --edges normal --format "{p} {l}" -p jellyflow-layout
 ```

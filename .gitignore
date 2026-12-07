@@ -2,7 +2,8 @@
 target/
 Cargo.lock
 !/Cargo.lock
-!/examples/canvas-jellyflow/Cargo.lock
+!/examples/study-canvas/Cargo.lock
+!/examples/shader-graph/Cargo.lock
 repo-ref/
 __pycache__/
 *.pyc

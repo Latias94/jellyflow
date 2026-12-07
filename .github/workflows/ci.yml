@@ -31,6 +31,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
+          targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
 
@@ -38,10 +39,14 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: |
           cargo fmt --all --check
-          cargo fmt --manifest-path examples/canvas-jellyflow/Cargo.toml --check
+          cargo fmt --manifest-path examples/study-canvas/Cargo.toml --check
+          cargo fmt --manifest-path examples/shader-graph/Cargo.toml --check
 
-      - name: Workspace tests
+      - name: Workspace tests (all-features)
         run: cargo nextest run --workspace --all-features --locked --cargo-quiet
+
+      - name: Headless tests (no-default-features)
+        run: cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --cargo-quiet
 
       - name: Workspace doctests and rustdoc
         if: matrix.os == 'ubuntu-24.04'
@@ -49,39 +54,115 @@ jobs:
           cargo test --workspace --doc --all-features --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 
-      - name: Workspace clippy (all-features and no-default-features)
+      - name: Workspace clippy and dual GPUI backend check
         if: matrix.os == 'ubuntu-24.04'
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-          cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
+          cargo check -p jellyflow-gpui --no-default-features --features gpui-fast --locked
 
-      - name: Headless boundary check
+      - name: WASM32 headless check
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
+          cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
+
+      - name: Headless dependency and license boundary check
         if: matrix.os == 'ubuntu-24.04'
         shell: bash
         run: |
-          check_headless_dependencies() {
-            local tree
-            tree=$(cargo tree --locked --no-default-features --edges normal -p "$1") || return
-            if grep -E "$2" <<< "$tree"; then
-              return 1
-            else
-              test "$?" -eq 1
-            fi
-          }
-          forbidden='open-gpui|egui|iced|winit|serde_json'
-          check_headless_dependencies jellyflow "$forbidden"
-          check_headless_dependencies jellyflow-layout "$forbidden"
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
 
-      - name: Showcase tests (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          cargo nextest run --manifest-path examples/canvas-jellyflow/Cargo.toml --all-features --locked
-          cargo clippy --manifest-path examples/canvas-jellyflow/Cargo.toml --all-targets --all-features --locked -- -D warnings
+          FORBIDDEN_CRATES = re.compile(
+              r"\b(gpui|gpui-kit|gpui-pre|gpui-fast|open-gpui|egui|iced|winit|serde_json|merman-elk-layered)\b"
+          )
+          COPYLEFT_TOKEN = re.compile(r"\b(EPL|GPL|AGPL|LGPL)\b", re.IGNORECASE)
 
-      - name: Real-window smoke (macOS)
-        if: runner.os == 'macOS'
-        timeout-minutes: 3
-        run: |
-          cargo build --manifest-path examples/canvas-jellyflow/Cargo.toml --bin open-gpui-real-window-smoke --locked --features real-window-smoke
-          examples/canvas-jellyflow/target/debug/open-gpui-real-window-smoke
-          examples/canvas-jellyflow/target/debug/open-gpui-real-window-smoke --workflow
+          CONFIGS = [
+              ["-p", "jellyflow"],
+              ["-p", "jellyflow", "--no-default-features"],
+              ["-p", "jellyflow-layout"],
+              ["-p", "jellyflow-layout", "--no-default-features"],
+          ]
+
+          def has_permissive_choice(expr: str) -> bool:
+              # Recursive-descent SPDX evaluator: every AND term must be satisfied by at least one
+              # permissive (non-copyleft) OR alternative.
+              tokens = re.findall(r"\(|\)|\bAND\b|\bOR\b|[^\s()]+", expr)
+              pos = 0
+
+              def parse_or() -> bool:
+                  nonlocal pos
+                  val = parse_and()
+                  while pos < len(tokens) and tokens[pos] == "OR":
+                      pos += 1
+                      rhs = parse_and()
+                      val = val or rhs
+                  return val
+
+              def parse_and() -> bool:
+                  nonlocal pos
+                  val = parse_atom()
+                  while pos < len(tokens) and tokens[pos] == "AND":
+                      pos += 1
+                      rhs = parse_atom()
+                      val = val and rhs
+                  return val
+
+              def parse_atom() -> bool:
+                  nonlocal pos
+                  if pos >= len(tokens):
+                      return True
+                  tok = tokens[pos]
+                  if tok == "(":
+                      pos += 1
+                      val = parse_or()
+                      if pos < len(tokens) and tokens[pos] == ")":
+                          pos += 1
+                      return val
+                  pos += 1
+                  # Consume license exceptions (e.g. WITH ...)
+                  while pos + 1 < len(tokens) and tokens[pos] == "WITH":
+                      pos += 2
+                  return COPYLEFT_TOKEN.search(tok) is None
+
+              return parse_or()
+
+          for cfg in CONFIGS:
+              cmd = [
+                  "cargo", "tree", "--locked", "--target", "all",
+                  "--edges", "normal", "--prefix", "none", "--format", "{p} ||| {l}",
+                  *cfg,
+              ]
+              out = subprocess.check_output(cmd, text=True)
+              for raw in out.splitlines():
+                  line = raw.strip()
+                  if not line:
+                      continue
+                  pkg, _, lic = line.partition("|||")
+                  pkg = pkg.strip()
+                  lic = lic.strip()
+                  if FORBIDDEN_CRATES.search(pkg):
+                      print(f"FAIL [{cfg}]: forbidden dependency: {pkg}", file=sys.stderr)
+                      sys.exit(1)
+                  if lic and not has_permissive_choice(lic):
+                      print(f"FAIL [{cfg}]: copyleft-only license on {pkg}: {lic}", file=sys.stderr)
+                      sys.exit(1)
+              print(f"OK {cfg}")
+          PY
+
+      - name: Study Canvas showcase clippy
+        run: cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Study Canvas showcase unit tests
+        run: cargo test --manifest-path examples/study-canvas/Cargo.toml --locked
+
+      - name: Shader Graph showcase clippy
+        run: cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Shader Graph showcase unit tests
+        run: cargo test --manifest-path examples/shader-graph/Cargo.toml --locked
