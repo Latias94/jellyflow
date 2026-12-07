@@ -1,4 +1,4 @@
-use egui::{Color32, Pos2, Rect, Response, Sense, Ui, Vec2};
+use egui::{Color32, Id, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
 use jellyflow::{
     CanvasPoint, CanvasRect, CanvasSize, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem,
     HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, PortId,
@@ -15,6 +15,8 @@ pub struct NodeRenderContext<'a> {
     pub(crate) editing: bool,
     pub(crate) ports: Vec<MeasuredPort>,
     pub(crate) nodrag_rects: Vec<Rect>,
+    pub(crate) nodrag_ids: Vec<Id>,
+    pub(crate) accessible_label: Option<String>,
     pub(crate) compatibility: &'a dyn Fn(PortId) -> Option<bool>,
 }
 
@@ -47,6 +49,12 @@ impl NodeRenderContext<'_> {
         (self.compatibility)(port)
     }
 
+    /// Sets a human-readable accessibility label for this node (exposed to AccessKit and screen
+    /// readers). Selection, collapse, mute, and lock state descriptions are appended automatically.
+    pub fn set_accessible_label(&mut self, label: impl Into<String>) {
+        self.accessible_label = Some(label.into());
+    }
+
     /// Marks `rect` (in screen points) as an interactive child control region (buttons, tags,
     /// sliders, inline editors) so primary clicks/drags inside it interact with the child widget
     /// without selecting or dragging the enclosing node card.
@@ -56,10 +64,12 @@ impl NodeRenderContext<'_> {
         }
     }
 
-    /// Marks the full interactive hit area (`rect | interact_rect`) of an egui widget [`Response`]
-    /// as a `nodrag` region so clicks near padded button edges never leak through to card selection.
+    /// Marks the full interactive hit area (`rect | interact_rect`) and widget ID of an egui
+    /// [`Response`] as a `nodrag` region so clicks anywhere within egui's hit radius
+    /// (`style.interaction.interact_radius`) never leak through to card selection or dragging.
     pub fn nodrag_response(&mut self, response: &Response) {
         self.nodrag(response.rect.union(response.interact_rect));
+        self.nodrag_ids.push(response.id);
     }
 
     /// Renders a non-selectable label inside a node card so drag-handle regions keep a normal
@@ -84,6 +94,29 @@ impl NodeRenderContext<'_> {
         side: HandlePosition,
         rect: Rect,
     ) -> Response {
+        self.track_port_with_label(ui, port, side, rect, None)
+    }
+
+    /// Registers a port socket with an explicit accessibility label (e.g. `"Base Color input"`).
+    pub fn track_port_labeled(
+        &mut self,
+        ui: &Ui,
+        port: PortId,
+        side: HandlePosition,
+        rect: Rect,
+        label: impl Into<String>,
+    ) -> Response {
+        self.track_port_with_label(ui, port, side, rect, Some(label.into()))
+    }
+
+    fn track_port_with_label(
+        &mut self,
+        ui: &Ui,
+        port: PortId,
+        side: HandlePosition,
+        rect: Rect,
+        label: Option<String>,
+    ) -> Response {
         let offset = (rect.min - self.rect.min) / self.zoom;
         let size = rect.size() / self.zoom;
         let bounds = CanvasRect::new(
@@ -97,7 +130,21 @@ impl NodeRenderContext<'_> {
                 rect_in_node: bounds,
             });
         }
-        ui.interact(rect, ui.scope_id().with(port), Sense::hover())
+        let resp = ui.interact(rect, ui.scope_id().with(port), Sense::hover());
+        let side_name = match side {
+            HandlePosition::Left => "left",
+            HandlePosition::Right => "right",
+            HandlePosition::Top => "top",
+            HandlePosition::Bottom => "bottom",
+        };
+        let a11y_label = match label.filter(|s| !s.is_empty()) {
+            Some(name) => format!("{name}, {side_name} port"),
+            None => format!("{side_name} port"),
+        };
+        resp.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, !self.item.locked, a11y_label.clone())
+        });
+        resp
     }
 }
 

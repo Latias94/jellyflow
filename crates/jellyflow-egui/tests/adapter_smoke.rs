@@ -784,3 +784,294 @@ fn external_drag_and_drop_emits_splice_edge_or_canvas_drop_with_preview() {
     );
     assert!(canvas.active_external_drag().is_none());
 }
+
+#[test]
+fn nodrag_response_fuzzy_edge_click_aligns_with_egui_interact_radius() {
+    let mut graph: Graph = Graph::new();
+    let _card = graph.add_node(
+        Node::new("card", CanvasPoint::new(80.0, 80.0), ())
+            .with_sizing(jellyflow::NodeSizing::fixed_width(220.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default().with_mindmap_preset();
+    let egui = egui::Context::default();
+
+    let mut run_step = |time: f64, events: Vec<Event>| -> (Rect, bool) {
+        let mut btn_rect = Rect::NOTHING;
+        let mut clicked = false;
+        let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+            egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(200.0);
+                let _ = ctx.label(ui, "Header");
+                let btn = ui.small_button("− Fold");
+                ctx.nodrag_response(&btn);
+                btn_rect = btn.rect;
+                if btn.clicked() {
+                    clicked = true;
+                }
+                ui.add_space(12.0);
+            });
+        };
+        let mut cb = FlowCanvasCallbacks::new(&mut draw);
+        let _ = run_frame(&egui, raw_frame(time, events), |ui| {
+            canvas.show(ui, &mut store, &mut cb);
+        });
+        (btn_rect, clicked)
+    };
+
+    let (btn_rect, _) = run_step(0.0, Vec::new());
+    assert!(btn_rect.is_positive());
+
+    // Click 3px below the visual bottom edge of `− Fold`: outside `btn_rect`,
+    // yet inside egui's default 5px `interact_radius`.
+    let edge_pt = pos2(btn_rect.center().x, btn_rect.bottom() + 3.0);
+    assert!(!btn_rect.contains(edge_pt));
+    let _ = run_step(
+        0.05,
+        vec![
+            Event::PointerMoved(edge_pt),
+            Event::PointerButton {
+                pos: edge_pt,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let (_, clicked) = run_step(
+        0.10,
+        vec![Event::PointerButton {
+            pos: edge_pt,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        clicked,
+        "clicking 3px below − Fold within interact_radius must trigger the button click"
+    );
+    assert!(
+        canvas.engine.view.selection.is_empty(),
+        "fuzzy edge click on − Fold must not leak selection onto the parent card"
+    );
+}
+
+#[test]
+fn multi_touch_pan_and_pinch_zoom_suppress_single_pointer_drag() {
+    let mut graph: Graph = Graph::new();
+    let card = graph.add_node(
+        Node::new("card", CanvasPoint::new(180.0, 150.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 80.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default().with_shader_graph_preset();
+    let egui = egui::Context::default();
+    fn step(
+        egui: &egui::Context,
+        canvas: &mut FlowCanvasState,
+        store: &mut GraphStore,
+        time: f64,
+        events: Vec<Event>,
+    ) {
+        let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+            ui.allocate_exact_size(vec2(140.0, 80.0) * ctx.zoom, Sense::hover());
+        };
+        let _ = run_frame(egui, raw_frame(time, events), |ui| {
+            let mut cb = FlowCanvasCallbacks::new(&mut draw);
+            canvas.show(ui, store, &mut cb);
+        });
+    }
+
+    step(&egui, &mut canvas, &mut store, 0.0, Vec::new());
+    let initial_pos = store.graph().nodes[&card].pos;
+    let dev = egui::TouchDeviceId(1);
+    let f1 = egui::TouchId(1);
+    let f2 = egui::TouchId(2);
+
+    // Finger 1 lands on card (and OS emits primary pointer down -> begins card capture).
+    step(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![
+            Event::PointerMoved(pos2(220.0, 180.0)),
+            Event::PointerButton {
+                pos: pos2(220.0, 180.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Touch {
+                device_id: dev,
+                id: f1,
+                phase: egui::TouchPhase::Start,
+                pos: pos2(220.0, 180.0),
+                force: None,
+            },
+        ],
+    );
+
+    // Finger 2 lands -> egui activates multi_touch, which cancels the single-finger card capture.
+    step(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.08,
+        vec![Event::Touch {
+            device_id: dev,
+            id: f2,
+            phase: egui::TouchPhase::Start,
+            pos: pos2(300.0, 180.0),
+            force: None,
+        }],
+    );
+
+    // Both fingers spread outward and translate right/down -> pinch zoom + pan, zero card drag.
+    let pan_before = canvas.engine.view.viewport.pan;
+    step(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.12,
+        vec![
+            Event::Touch {
+                device_id: dev,
+                id: f1,
+                phase: egui::TouchPhase::Move,
+                pos: pos2(220.0, 210.0),
+                force: None,
+            },
+            Event::Touch {
+                device_id: dev,
+                id: f2,
+                phase: egui::TouchPhase::Move,
+                pos: pos2(380.0, 210.0),
+                force: None,
+            },
+            Event::PointerMoved(pos2(300.0, 210.0)),
+        ],
+    );
+
+    assert!(
+        canvas.engine.view.viewport.zoom > 1.5,
+        "two-finger spread must zoom in, got {}",
+        canvas.engine.view.viewport.zoom
+    );
+    assert_ne!(
+        canvas.engine.view.viewport.pan, pan_before,
+        "two-finger translation must pan the viewport"
+    );
+    assert_eq!(
+        store.graph().nodes[&card].pos,
+        initial_pos,
+        "multi-touch gesture must cancel any single-finger node drag"
+    );
+
+    // Lift finger 2 while finger 1 moves slightly -> lingering touch must NOT drag the card.
+    step(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec![
+            Event::Touch {
+                device_id: dev,
+                id: f2,
+                phase: egui::TouchPhase::End,
+                pos: pos2(380.0, 200.0),
+                force: None,
+            },
+            Event::Touch {
+                device_id: dev,
+                id: f1,
+                phase: egui::TouchPhase::Move,
+                pos: pos2(240.0, 220.0),
+                force: None,
+            },
+            Event::PointerMoved(pos2(240.0, 220.0)),
+        ],
+    );
+    step(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.20,
+        vec![
+            Event::Touch {
+                device_id: dev,
+                id: f1,
+                phase: egui::TouchPhase::End,
+                pos: pos2(240.0, 220.0),
+                force: None,
+            },
+            Event::PointerButton {
+                pos: pos2(240.0, 220.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(
+        store.graph().nodes[&card].pos,
+        initial_pos,
+        "staggered finger lift after multi-touch must not drag the card"
+    );
+}
+
+#[test]
+fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(
+        Node::new("shader", CanvasPoint::new(100.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 80.0)),
+    );
+    let port = graph.add_port(Port::new(node, "base_color", PortDirection::In));
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default().with_shader_graph_preset();
+    canvas.select_node(&store, Some(node));
+
+    let egui = egui::Context::default();
+    egui.enable_accesskit();
+
+    let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+        ctx.set_accessible_label("PBR Material");
+        let (rect, _) = ui.allocate_exact_size(vec2(160.0, 80.0) * ctx.zoom, Sense::hover());
+        ctx.track_port_labeled(
+            ui,
+            port,
+            HandlePosition::Left,
+            Rect::from_center_size(rect.left_center(), Vec2::splat(10.0)),
+            "Base Color",
+        );
+    };
+    let mut cb = FlowCanvasCallbacks::new(&mut draw);
+    let out = run_frame(&egui, raw_frame(0.0, Vec::new()), |ui| {
+        canvas.show(ui, &mut store, &mut cb);
+    });
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit update must be emitted when enabled");
+    let labels: Vec<String> = update
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Jellyflow canvas, 1 visible nodes, 1 selected")),
+        "expected canvas region label in AccessKit tree, got {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "PBR Material (selected)"),
+        "expected node group label with state suffix in AccessKit tree, got {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "Base Color, left port"),
+        "expected labeled port button in AccessKit tree, got {labels:?}"
+    );
+}

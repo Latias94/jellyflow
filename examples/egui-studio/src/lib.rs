@@ -458,4 +458,105 @@ mod tests {
             "100% Full LOD preset must center on Cluster #0 with >=20 visible cards, got {visible_count}"
         );
     }
+
+    #[test]
+    fn study_external_drop_handles_child_sibling_merge_and_frame_atomically() {
+        let mut scene = StudyScene::new(false);
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            run_headless_ui(&ctx, step as f64 * 0.05, |ui| {
+                scene.ui_canvas(&ctx, ui);
+            });
+        }
+        let base_nodes = scene.store.graph().nodes.len();
+        let base_edges = scene.store.graph().edges.len();
+
+        let root_id = scene
+            .store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| !n.data.is_frame && n.branch_parent.is_none() && n.container.is_none())
+            .expect("root study card")
+            .id;
+        let frame_id = scene
+            .store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.data.is_frame)
+            .expect("Synthesis Frame")
+            .id;
+
+        // 1. Drop AsChild -> adds child card + structural edge + reflows in 1 atomic Undo step.
+        scene.commit_external_drop(
+            jellyflow::DropIntent::AsChild {
+                parent: root_id,
+                side: jellyflow::BranchSide::Right,
+            },
+            jellyflow::CanvasPoint::new(120.0, 40.0),
+        );
+        assert_eq!(scene.store.graph().nodes.len(), base_nodes + 1);
+        assert_eq!(scene.store.graph().edges.len(), base_edges + 1);
+        assert!(scene.store.undo());
+        assert_eq!(scene.store.graph().nodes.len(), base_nodes);
+        assert_eq!(scene.store.graph().edges.len(), base_edges);
+
+        // 2. Drop InsertSibling -> inserts sibling card cleanly and reverts in 1 atomic Undo.
+        scene.commit_external_drop(
+            jellyflow::DropIntent::InsertSibling {
+                parent: Some(root_id),
+                before_node: None,
+                after_node: None,
+                sibling_order: 50,
+                indicator_start: jellyflow::CanvasPoint::default(),
+                indicator_end: jellyflow::CanvasPoint::default(),
+            },
+            jellyflow::CanvasPoint::new(140.0, 90.0),
+        );
+        assert_eq!(scene.store.graph().nodes.len(), base_nodes + 1);
+        assert!(scene.store.undo());
+        assert_eq!(scene.store.graph().nodes.len(), base_nodes);
+
+        // 3. Drop MergeInto -> appends note text into target card and reverts in 1 Undo.
+        let orig_excerpt = scene.store.graph().nodes[&root_id].data.excerpt.clone();
+        scene.commit_external_drop(
+            jellyflow::DropIntent::MergeInto { target: root_id },
+            jellyflow::CanvasPoint::default(),
+        );
+        assert!(
+            scene.store.graph().nodes[&root_id].data.excerpt.len() > orig_excerpt.len(),
+            "MergeInto must append note into target excerpt"
+        );
+        assert!(scene.store.undo());
+        assert_eq!(
+            scene.store.graph().nodes[&root_id].data.excerpt,
+            orig_excerpt
+        );
+
+        // 4. Drop InsideContainer -> adds card inside Synthesis Frame and expands frame in 1 Undo.
+        let frame_w_before = scene.store.graph().nodes[&frame_id]
+            .sizing
+            .width
+            .fixed_value()
+            .unwrap_or(0.0);
+        scene.commit_external_drop(
+            jellyflow::DropIntent::InsideContainer {
+                container: frame_id,
+            },
+            jellyflow::CanvasPoint::new(0.0, 360.0),
+        );
+        assert_eq!(scene.store.graph().nodes.len(), base_nodes + 1);
+        let frame_w_after = scene.store.graph().nodes[&frame_id]
+            .sizing
+            .width
+            .fixed_value()
+            .unwrap_or(0.0);
+        assert!(
+            frame_w_after > frame_w_before,
+            "dropping a 3rd card into Synthesis Frame must expand frame width ({frame_w_before} -> {frame_w_after})"
+        );
+        assert!(scene.store.undo());
+        assert_eq!(scene.store.graph().nodes.len(), base_nodes);
+    }
 }

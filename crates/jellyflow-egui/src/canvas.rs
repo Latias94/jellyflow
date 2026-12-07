@@ -1,6 +1,7 @@
 use egui::{
     Align2, Area, Color32, Event, FontId, Id, Key, Order, PointerButton as EguiPointerButton, Pos2,
-    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2,
+    vec2,
 };
 use jellyflow::{
     AxisSize, CanvasEngine, CanvasEvent, CanvasHitTarget, CanvasPoint, CanvasRect, CanvasSize,
@@ -79,12 +80,14 @@ pub struct FlowCanvasState {
     capture: Option<ActiveCapture>,
     last_layout_plan: RenderLayoutPlan,
     last_nodrag_rects: Vec<Rect>,
+    last_nodrag_ids: Vec<Id>,
     last_measured_doc: Option<(jellyflow::GraphId, u64, u64)>,
     last_viewport_rect: Option<Rect>,
     last_time: Option<f64>,
     last_click: Option<(f64, Pos2)>,
     cursor: CursorHint,
     focused: bool,
+    multi_touch_active: bool,
     paste_count: u32,
 }
 
@@ -107,12 +110,14 @@ impl FlowCanvasState {
             capture: None,
             last_layout_plan: RenderLayoutPlan::default(),
             last_nodrag_rects: Vec::new(),
+            last_nodrag_ids: Vec::new(),
             last_measured_doc: None,
             last_viewport_rect: None,
             last_time: None,
             last_click: None,
             cursor: CursorHint::Default,
             focused: false,
+            multi_touch_active: false,
             paste_count: 0,
         }
     }
@@ -413,6 +418,20 @@ impl FlowCanvasState {
             .animate_layout_from_rect_snapshot(before, source)
     }
 
+    fn is_nodrag_widget_active(&self, ctx: &egui::Context) -> bool {
+        !self.last_nodrag_ids.is_empty()
+            && ctx.interaction_snapshot(|snap| {
+                self.last_nodrag_ids.iter().any(|id| {
+                    snap.clicked == Some(*id)
+                        || snap.drag_started == Some(*id)
+                        || snap.dragged == Some(*id)
+                        || snap.drag_stopped == Some(*id)
+                        || snap.hovered.contains(id)
+                        || snap.contains_pointer.contains(id)
+                })
+            })
+    }
+
     fn prune_editing_node<S: GraphSource + ?Sized>(&mut self, source: &S) {
         if let Some(id) = self.editing_node
             && (source.node(id).is_none() || !self.engine.view.is_node_effectively_visible(id))
@@ -511,6 +530,7 @@ impl FlowCanvasState {
         // Paint backdrop nodes (containers / frames) behind edges.
         let mut measured_nodes = Vec::new();
         let mut nodrag_rects = Vec::new();
+        let mut nodrag_ids = Vec::new();
         for item in &plan.backdrop_nodes {
             if let Some(m) = self.render_node_item(
                 ui,
@@ -521,6 +541,7 @@ impl FlowCanvasState {
                 item,
                 callbacks,
                 &mut nodrag_rects,
+                &mut nodrag_ids,
             ) {
                 measured_nodes.push(m);
             }
@@ -540,6 +561,7 @@ impl FlowCanvasState {
                 item,
                 callbacks,
                 &mut nodrag_rects,
+                &mut nodrag_ids,
             ) {
                 measured_nodes.push(m);
             }
@@ -658,8 +680,22 @@ impl FlowCanvasState {
             ghost_painter.galley(pill_rect.min + vec2(9.0, 5.0), galley, Color32::WHITE);
         }
 
+        // Expose semantic AccessKit / ARIA region info for the canvas viewport.
+        let visible_nodes = plan.backdrop_nodes.len() + plan.foreground_nodes.len();
+        let selected_nodes = self.engine.view.selection.nodes.len();
+        response.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Region,
+                true,
+                format!(
+                    "Jellyflow canvas, {visible_nodes} visible nodes, {selected_nodes} selected"
+                ),
+            )
+        });
+
         self.last_layout_plan = plan;
         self.last_nodrag_rects = nodrag_rects;
+        self.last_nodrag_ids = nodrag_ids;
 
         let canvas_claims_primary = self.engine.session.should_intercept_canvas_left_down()
             || matches!(
@@ -667,10 +703,11 @@ impl FlowCanvasState {
                 ToolMode::Lasso | ToolMode::Cut
             );
         let pointer_over_nodrag = !canvas_claims_primary
-            && ui
-                .ctx()
-                .input(|i| i.pointer.hover_pos())
-                .is_some_and(|p| self.last_nodrag_rects.iter().any(|r| r.contains(p)));
+            && (self.is_nodrag_widget_active(ui.ctx())
+                || ui
+                    .ctx()
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| self.last_nodrag_rects.iter().any(|r| r.contains(p))));
         let egui_owns_drag = ui.ctx().dragged_id().is_some();
         if self.capture.is_some()
             || self.active_external_drag.is_some()
@@ -708,6 +745,7 @@ impl FlowCanvasState {
         item: &NodeLayoutItem,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
         nodrag_rects: &mut Vec<Rect>,
+        nodrag_ids: &mut Vec<Id>,
     ) -> Option<(NodeId, CanvasRect, Vec<jellyflow::MeasuredPort>)> {
         let origin = projection.screen(item.screen_top_left);
         let init_size = vec2(
@@ -736,6 +774,8 @@ impl FlowCanvasState {
             editing: self.editing_node == Some(item.id),
             ports: Vec::new(),
             nodrag_rects: Vec::new(),
+            nodrag_ids: Vec::new(),
+            accessible_label: None,
             compatibility: &compat_fn,
         };
 
@@ -776,12 +816,29 @@ impl FlowCanvasState {
         child_ui.set_clip_rect(clip_rect);
         (callbacks.node)(&mut child_ui, source, &mut ctx);
         let used = child_ui.min_rect();
+        let child_id = child_ui.unique_id();
+        drop(child_ui);
+
+        if let Some(node_resp) = ui.ctx().read_response(child_id) {
+            let base_label = ctx
+                .accessible_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Node {}", item.id));
+            let label = format_node_accessible_label(&base_label, item);
+            node_resp.widget_info(|| {
+                WidgetInfo::selected(Role::Group, !item.locked, item.selected, label.clone())
+            });
+        }
+
         for rect in ctx.nodrag_rects {
             let clipped = rect.intersect(clip_rect);
             if clipped.is_positive() {
                 nodrag_rects.push(clipped);
             }
         }
+        nodrag_ids.extend(ctx.nodrag_ids);
 
         // Canonical measurement protection: only Full-LOD resting nodes update canonical sizes & ports.
         if item.accepts_canonical_measurement() {
@@ -842,6 +899,8 @@ impl FlowCanvasState {
             editing: false,
             ports: Vec::new(),
             nodrag_rects: Vec::new(),
+            nodrag_ids: Vec::new(),
+            accessible_label: None,
             compatibility: &compat_fn,
         };
         let mut child_ui = ui.new_child(
@@ -1040,22 +1099,102 @@ impl FlowCanvasState {
         changed: &mut bool,
     ) {
         let ctx = ui.ctx().clone();
-        let (input_events, pointer_pos, primary_down, egui_mods, scroll_delta, zoom_delta) = ctx
-            .input(|i| {
-                (
-                    i.events.clone(),
-                    i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
-                    i.pointer.primary_down(),
-                    i.modifiers,
-                    i.smooth_scroll_delta,
-                    i.zoom_delta(),
-                )
-            });
+        let (
+            input_events,
+            pointer_pos,
+            primary_down,
+            egui_mods,
+            scroll_delta,
+            zoom_delta,
+            multi_touch,
+            any_touches,
+        ) = ctx.input(|i| {
+            (
+                i.events.clone(),
+                i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
+                i.pointer.primary_down(),
+                i.modifiers,
+                i.smooth_scroll_delta,
+                i.zoom_delta(),
+                i.multi_touch(),
+                i.any_touches(),
+            )
+        });
         let mods = input::modifiers(egui_mods);
         let policy = target.policy();
         let viewport_size = projection.size();
         let over_canvas = pointer_pos.is_some_and(|p| projection.rect.contains(p))
             && (response.hovered() || response.contains_pointer() || self.capture.is_some());
+
+        // Multi-touch (two-finger pan + pinch-zoom) takes priority over single-pointer drags and
+        // stays latched until all fingers lift so staggered finger lift never starts a stray drag.
+        if let Some(mt) = multi_touch {
+            let mt_in_canvas = self.multi_touch_active
+                || self.capture.is_some()
+                || projection.rect.contains(mt.center_pos)
+                || projection.rect.contains(mt.start_pos);
+            if mt_in_canvas {
+                self.multi_touch_active = true;
+                self.focused = true;
+                if self.active_external_drag.is_some() {
+                    self.cancel_external_drag();
+                }
+                if self.capture.is_some() || self.engine.session.controller().is_pointer_captured()
+                {
+                    self.capture = None;
+                    let cancel_effects = self.engine.session.on_cancel();
+                    self.apply_session_effects(
+                        target,
+                        callbacks,
+                        cancel_effects,
+                        events,
+                        context_menu,
+                        dropped_wire,
+                        changed,
+                    );
+                }
+                if mt.translation_delta.length_sq() > 1e-4 {
+                    let effects = {
+                        let CanvasEngine { view, session } = &mut self.engine;
+                        session.on_pan(
+                            view,
+                            ViewDelta::new(mt.translation_delta.x, mt.translation_delta.y),
+                        )
+                    };
+                    self.apply_session_effects(
+                        target,
+                        callbacks,
+                        effects,
+                        events,
+                        context_menu,
+                        dropped_wire,
+                        changed,
+                    );
+                }
+                if (mt.zoom_delta - 1.0).abs() > 1e-4 {
+                    let anchor = projection.local(mt.center_pos);
+                    let effects = {
+                        let CanvasEngine { view, session } = &mut self.engine;
+                        session.on_pinch(view, mt.zoom_delta, anchor)
+                    };
+                    self.apply_session_effects(
+                        target,
+                        callbacks,
+                        effects,
+                        events,
+                        context_menu,
+                        dropped_wire,
+                        changed,
+                    );
+                }
+                return;
+            }
+        } else if self.multi_touch_active {
+            if any_touches {
+                return;
+            }
+            self.multi_touch_active = false;
+        }
 
         // Handle active external drag-and-drop (e.g. palette -> canvas wire splice / container drop).
         if self.active_external_drag.is_some() {
@@ -1211,6 +1350,7 @@ impl FlowCanvasState {
                 self.engine.session.tool_mode(),
                 ToolMode::Lasso | ToolMode::Cut
             );
+        let nodrag_widget_active = self.is_nodrag_widget_active(&ctx);
         let mut saw_pointer_move = false;
         for ev in &input_events {
             match *ev {
@@ -1249,9 +1389,11 @@ impl FlowCanvasState {
                         continue;
                     }
                     // Yield primary clicks/drags over explicit interactive child widgets
-                    // (`nodrag` buttons, tags, inline editors, selectable text) unless a canvas
-                    // tool mode (Space-pan, Hand, Lasso, Cut) explicitly claims primary drag.
-                    let over_nodrag = self.last_nodrag_rects.iter().any(|r| r.contains(pos));
+                    // (`nodrag` buttons, tags, inline editors, selectable text) — matching both
+                    // geometric bounds and egui's `interact_radius` fuzzy hit test — unless a
+                    // canvas tool mode (Space-pan, Hand, Lasso, Cut) explicitly claims primary drag.
+                    let over_nodrag = nodrag_widget_active
+                        || self.last_nodrag_rects.iter().any(|r| r.contains(pos));
                     if button == EguiPointerButton::Primary {
                         if !canvas_claims_primary && over_nodrag {
                             continue;
@@ -1322,7 +1464,8 @@ impl FlowCanvasState {
                     if self.capture != Some(ActiveCapture::Canvas(btn))
                         && (!projection.rect.contains(pos)
                             || (btn == PointerButton::Left
-                                && self.last_nodrag_rects.iter().any(|r| r.contains(pos))))
+                                && (nodrag_widget_active
+                                    || self.last_nodrag_rects.iter().any(|r| r.contains(pos)))))
                     {
                         continue;
                     }
@@ -1745,6 +1888,27 @@ impl FlowCanvasState {
         if let Some(wire) = effects.dropped_wire {
             *dropped_wire = Some(wire);
         }
+    }
+}
+
+fn format_node_accessible_label(base: &str, item: &NodeLayoutItem) -> String {
+    let mut parts = Vec::new();
+    if item.selected {
+        parts.push("selected");
+    }
+    if item.collapsed {
+        parts.push("collapsed");
+    }
+    if item.muted {
+        parts.push("muted");
+    }
+    if item.locked {
+        parts.push("locked");
+    }
+    if parts.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base} ({})", parts.join(", "))
     }
 }
 

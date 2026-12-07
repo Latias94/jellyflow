@@ -746,6 +746,11 @@ impl ShaderScene {
                 return;
             };
             let data = &node.data;
+            nc.set_accessible_label(if data.subtitle.is_empty() {
+                data.title.clone()
+            } else {
+                format!("{} ({})", data.title, data.subtitle)
+            });
             let zoom = nc.zoom;
             let dimmed = nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected;
             let alpha = if nc.is_editing() {
@@ -1334,7 +1339,7 @@ fn paint_socket(
         ty.color().gamma_multiply(sock_alpha),
         dot_stroke,
     );
-    nc.track_port(ui, port_id, side, rect);
+    nc.track_port_labeled(ui, port_id, side, rect, format!("{label} ({})", ty.label()));
 
     nc.label(
         ui,

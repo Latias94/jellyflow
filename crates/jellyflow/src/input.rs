@@ -1018,6 +1018,19 @@ impl CanvasInputSession {
         self.zoom_from_input(view, pos, f64::from(scale_factor.clamp(0.25, 4.0)))
     }
 
+    /// Applies a direct screen-pixel pan delta (such as two-finger touch translation),
+    /// independent of the active [`WheelMode`] preset.
+    pub fn on_pan(&mut self, view: &mut CanvasView, delta_px: ViewDelta) -> SessionEffects {
+        if !delta_px.is_finite() || delta_px.is_zero() {
+            return self.unchanged();
+        }
+        let output = self.controller.on_wheel_pan(view, delta_px);
+        if output.needs_redraw {
+            self.animator.cancel();
+        }
+        self.finish(output)
+    }
+
     fn zoom_from_input(
         &mut self,
         view: &mut CanvasView,

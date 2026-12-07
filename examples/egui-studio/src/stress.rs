@@ -216,6 +216,10 @@ impl StressScene {
             let Some(node) = store.graph().nodes.get(&nc.item.id) else {
                 return;
             };
+            nc.set_accessible_label(format!(
+                "{} (Cluster #{})",
+                node.data.title, node.data.cluster
+            ));
             let col = node.data.color();
             let alpha = if nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected {
                 0.22

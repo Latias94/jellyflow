@@ -5,15 +5,16 @@ use egui::{
     TextEdit, Ui, pos2, vec2,
 };
 use jellyflow::{
-    BranchSide, CanvasEvent, CanvasPoint, CanvasSize, CanvasView, ChangeBatch, ContextMenuRequest,
-    Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, GraphStore, Node, NodeEmphasis,
-    NodeId, NodeLod, NodeSizing, ViewportBookmark, ViewportTransition,
+    BranchSide, CanvasEvent, CanvasPoint, CanvasSize, CanvasView, ChangeBatch, ConnectionEndpoint,
+    ContextMenuRequest, DropIntent, Edge, EdgeAnchor, EdgeKind, EdgeRoute, EmphasisMode, Graph,
+    GraphChange, GraphStore, GraphTransaction, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing,
+    StoreError, ViewportBookmark, ViewportTransition,
 };
 use jellyflow_egui::{
-    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
-    FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
-    NodeRenderContext, ScreenOverlay, SelectionOverlayContext, set_nodes_locked_in_target,
-    set_nodes_muted_in_target,
+    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload, ExternalDrop,
+    FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget,
+    MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    set_nodes_locked_in_target, set_nodes_muted_in_target,
 };
 use jellyflow_layout::{
     GroupPadding, LayoutAlgorithm, LayoutOptions, LayoutSpacing, MindMapMode, layout,
@@ -89,6 +90,7 @@ pub struct StudyScene {
     rename_needs_focus: bool,
     context_menu: Option<(ContextMenuRequest, Pos2)>,
     settle_pass: u8,
+    spawn_counter: u32,
 }
 
 impl StudyScene {
@@ -119,11 +121,12 @@ impl StudyScene {
             search_query: String::new(),
             active_tag: None,
             bookmarks: Vec::new(),
-            status: "Study Mindmap — Drag card header to move · Drag quote excerpt to select text · Click #tags or Fold · Double-click / F2 to rename.".to_owned(),
+            status: "Study Mindmap — Drag + Card onto any card or frame · Drag quote text to select · Click #tags or Fold · F2 to rename.".to_owned(),
             rename_draft: String::new(),
             rename_needs_focus: false,
             context_menu: None,
             settle_pass: 0,
+            spawn_counter: 0,
         }
     }
 
@@ -203,6 +206,291 @@ impl StudyScene {
         }
     }
 
+    fn next_card_data(&mut self, subtitle: &str, excerpt: &str, tag: &str) -> StudyCard {
+        self.spawn_counter += 1;
+        const ACCENTS: [StudyAccent; 6] = [
+            StudyAccent::Cyan,
+            StudyAccent::Emerald,
+            StudyAccent::Amber,
+            StudyAccent::Violet,
+            StudyAccent::Rose,
+            StudyAccent::Indigo,
+        ];
+        let accent = ACCENTS[(self.spawn_counter as usize) % ACCENTS.len()];
+        StudyCard {
+            title: format!("Study Note #{}", self.spawn_counter),
+            citation: subtitle.to_owned(),
+            excerpt: excerpt.to_owned(),
+            tags: vec![tag.to_owned()],
+            accent,
+            is_frame: false,
+        }
+    }
+
+    fn spawn_quick_card(&mut self) {
+        let parent = self
+            .canvas
+            .engine
+            .view
+            .selection
+            .nodes
+            .iter()
+            .copied()
+            .find(|id| {
+                self.store
+                    .graph()
+                    .nodes
+                    .get(id)
+                    .is_some_and(|n| !n.data.is_frame && n.container.is_none())
+            })
+            .or_else(|| {
+                self.store
+                    .graph()
+                    .nodes
+                    .values()
+                    .find(|n| {
+                        !n.data.is_frame && n.branch_parent.is_none() && n.container.is_none()
+                    })
+                    .map(|n| n.id)
+            });
+        if let Some(parent_id) = parent {
+            let side = self
+                .store
+                .graph()
+                .nodes
+                .get(&parent_id)
+                .map_or(BranchSide::Right, |n| n.branch_side);
+            let pos = self
+                .store
+                .graph()
+                .nodes
+                .get(&parent_id)
+                .map_or(CanvasPoint::default(), |n| n.pos);
+            self.commit_external_drop(
+                DropIntent::AsChild {
+                    parent: parent_id,
+                    side,
+                },
+                pos,
+            );
+        }
+    }
+
+    pub(crate) fn handle_external_drop(&mut self, drop: ExternalDrop) {
+        self.commit_external_drop(drop.intent, drop.canvas_pos);
+    }
+
+    pub(crate) fn commit_external_drop(&mut self, intent: DropIntent, canvas_pos: CanvasPoint) {
+        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
+        let mode = self.layout_mode;
+
+        match intent {
+            DropIntent::MergeInto { target } => {
+                self.spawn_counter += 1;
+                let note_num = self.spawn_counter;
+                let merged = self
+                    .store
+                    .update_node_data(target, |card| {
+                        if !card.excerpt.is_empty() {
+                            card.excerpt.push('\n');
+                        }
+                        card.excerpt
+                            .push_str(&format!("• Merged drop note #{note_num} into this card."));
+                    })
+                    .is_ok();
+                if merged {
+                    self.canvas.select_node(&self.store, Some(target));
+                    self.status =
+                        "Merged dropped note into target card (1 atomic Undo).".to_owned();
+                }
+            }
+            DropIntent::AsChild { parent, side } => {
+                let next_order = self
+                    .store
+                    .graph()
+                    .nodes
+                    .values()
+                    .filter(|n| n.branch_parent == Some(parent) && n.branch_side == side)
+                    .map(|n| n.sibling_order)
+                    .max()
+                    .map_or(0, |m| m.saturating_add(1));
+                let card = self.next_card_data(
+                    "Attached",
+                    "Dropped onto outer flank as a branch child — press Undo to revert atomically.",
+                    "Branch",
+                );
+                let mut node =
+                    Node::new("card", canvas_pos, card).with_sizing(NodeSizing::fixed_width(225.0));
+                node.branch_parent = Some(parent);
+                node.branch_side = side;
+                node.sibling_order = next_order;
+                let nid = node.id;
+                let view_ref = &self.canvas.engine.view;
+                let ok = self
+                    .store
+                    .transaction(|tx| {
+                        let _ = tx.add_node_with_ports(node, [])?;
+                        let (eid, _) = tx.connect_with_data(
+                            ConnectionEndpoint::floating(parent),
+                            ConnectionEndpoint::floating(nid),
+                            EdgeKind::Structural,
+                            String::new(),
+                        )?;
+                        let _ = tx.set_edge_route(eid, EdgeRoute::mindmap_branch(), None)?;
+                        let changes =
+                            compute_mindmap_layout_changes(tx.graph(), Some(view_ref), mode);
+                        apply_layout_changes_in_tx(tx, changes)?;
+                        Ok(())
+                    })
+                    .is_ok();
+                if ok {
+                    self.canvas.engine.sync(&self.store);
+                    self.canvas
+                        .animate_layout_from_rect_snapshot(&before, &self.store);
+                    self.canvas.select_node(&self.store, Some(nid));
+                    self.status =
+                        "Dropped & attached new child card with smooth reflow (1 atomic Undo)."
+                            .to_owned();
+                }
+            }
+            DropIntent::InsertSibling {
+                parent,
+                before_node,
+                after_node,
+                sibling_order,
+                ..
+            } => {
+                let side = before_node
+                    .or(after_node)
+                    .and_then(|id| self.store.graph().nodes.get(&id))
+                    .map_or(BranchSide::Right, |n| n.branch_side);
+                let card = self.next_card_data(
+                    "Sibling",
+                    "Inserted between sibling cards via edge-band drop zone (1 atomic Undo).",
+                    "Sibling",
+                );
+                let mut node =
+                    Node::new("card", canvas_pos, card).with_sizing(NodeSizing::fixed_width(225.0));
+                node.branch_parent = parent;
+                node.branch_side = side;
+                node.sibling_order = sibling_order;
+                let nid = node.id;
+                let view_ref = &self.canvas.engine.view;
+                let ok = self
+                    .store
+                    .transaction(|tx| {
+                        let _ = tx.add_node_with_ports(node, [])?;
+                        if let Some(p) = parent {
+                            let (eid, _) = tx.connect_with_data(
+                                ConnectionEndpoint::floating(p),
+                                ConnectionEndpoint::floating(nid),
+                                EdgeKind::Structural,
+                                String::new(),
+                            )?;
+                            let _ = tx.set_edge_route(eid, EdgeRoute::mindmap_branch(), None)?;
+                        }
+                        let changes =
+                            compute_mindmap_layout_changes(tx.graph(), Some(view_ref), mode);
+                        apply_layout_changes_in_tx(tx, changes)?;
+                        Ok(())
+                    })
+                    .is_ok();
+                if ok {
+                    self.canvas.engine.sync(&self.store);
+                    self.canvas
+                        .animate_layout_from_rect_snapshot(&before, &self.store);
+                    self.canvas.select_node(&self.store, Some(nid));
+                    self.status =
+                        "Inserted sibling card into branch order with smooth reflow (1 atomic Undo)."
+                            .to_owned();
+                }
+            }
+            DropIntent::InsideContainer { container } => {
+                let card = self.next_card_data(
+                    "Framed",
+                    "Dropped inside spatial container frame — frame resized cleanly in 1 Undo.",
+                    "Frame",
+                );
+                let pos = CanvasPoint::new(canvas_pos.x - 108.0, canvas_pos.y - 48.0);
+                let mut node =
+                    Node::new("card", pos, card).with_sizing(NodeSizing::fixed_width(215.0));
+                node.container = Some(container);
+                let nid = node.id;
+                let view_ref = &self.canvas.engine.view;
+                let ok = self
+                    .store
+                    .transaction(|tx| {
+                        let _ = tx.add_node_with_ports(node, [])?;
+                        let changes =
+                            compute_mindmap_layout_changes(tx.graph(), Some(view_ref), mode);
+                        apply_layout_changes_in_tx(tx, changes)?;
+                        Ok(())
+                    })
+                    .is_ok();
+                if ok {
+                    self.canvas.engine.sync(&self.store);
+                    self.canvas
+                        .animate_layout_from_rect_snapshot(&before, &self.store);
+                    self.canvas.select_node(&self.store, Some(nid));
+                    self.status =
+                        "Dropped card inside Synthesis Frame and resized frame (1 atomic Undo)."
+                            .to_owned();
+                }
+            }
+            DropIntent::SpliceEdge { edge, canvas_pos } => {
+                let card = self.next_card_data(
+                    "Spliced",
+                    "Spliced directly onto an existing connection in 1 atomic Undo step.",
+                    "Splice",
+                );
+                let pos = CanvasPoint::new(canvas_pos.x - 110.0, canvas_pos.y - 48.0);
+                let node = Node::new("card", pos, card).with_sizing(NodeSizing::fixed_width(220.0));
+                if let Ok((nid, _, _)) = self.store.insert_node_onto_edge(
+                    edge,
+                    node,
+                    [],
+                    EdgeAnchor::default(),
+                    EdgeAnchor::default(),
+                ) {
+                    self.canvas.select_node(&self.store, Some(nid));
+                    self.status = "Spliced study card onto link (1 atomic Undo).".to_owned();
+                }
+            }
+            DropIntent::Canvas { pos } => {
+                let card = self.next_card_data(
+                    "Draft",
+                    "Dropped onto open canvas — drag onto another card to attach or merge.",
+                    "Note",
+                );
+                let node = Node::new("card", CanvasPoint::new(pos.x - 110.0, pos.y - 48.0), card)
+                    .with_sizing(NodeSizing::fixed_width(220.0));
+                let nid = node.id;
+                if self.store.add_node(node).is_ok() {
+                    self.canvas.select_node(&self.store, Some(nid));
+                    self.status = "Dropped new study card onto canvas (1 atomic Undo).".to_owned();
+                }
+            }
+            _ => {
+                let card = self.next_card_data(
+                    "Draft",
+                    "Dropped onto open canvas — drag onto another card to attach or merge.",
+                    "Note",
+                );
+                let node = Node::new(
+                    "card",
+                    CanvasPoint::new(canvas_pos.x - 110.0, canvas_pos.y - 48.0),
+                    card,
+                )
+                .with_sizing(NodeSizing::fixed_width(220.0));
+                let nid = node.id;
+                if self.store.add_node(node).is_ok() {
+                    self.canvas.select_node(&self.store, Some(nid));
+                    self.status = "Dropped new study card onto canvas (1 atomic Undo).".to_owned();
+                }
+            }
+        }
+    }
+
     pub fn ui_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             for (label, mode) in [
@@ -219,6 +507,19 @@ impl StudyScene {
                 }
             }
             ui.separator();
+            let card_resp = ui
+                .add(egui::Button::new("+ Card").sense(Sense::click_and_drag()))
+                .on_hover_text(
+                    "Click to add a child card, or drag onto any card/frame for live drop-zone previews",
+                );
+            if card_resp.drag_started() {
+                self.canvas.begin_external_drag(ExternalDragPayload::new(
+                    "study-card",
+                    "New Study Card",
+                ));
+            } else if card_resp.clicked() {
+                self.spawn_quick_card();
+            }
             if ui.button("Undo").clicked() && self.store.undo() {
                 self.canvas.engine.sync(&self.store);
                 self.status = "Undo".to_owned();
@@ -316,6 +617,11 @@ impl StudyScene {
                 return;
             };
             let card = &node.data;
+            nc.set_accessible_label(if card.citation.is_empty() {
+                card.title.clone()
+            } else {
+                format!("{} ({})", card.title, card.citation)
+            });
             let accent = card.accent.color(dark);
             let zoom = nc.zoom;
             let dimmed = nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected;
@@ -714,6 +1020,9 @@ impl StudyScene {
                 self.start_rename(node);
             }
         }
+        if let Some(ext_drop) = resp.external_drop {
+            self.handle_external_drop(ext_drop);
+        }
         if let Some(menu) = resp.context_menu {
             let pos = resp.response.rect.min + vec2(menu.view_pos.x, menu.view_pos.y);
             self.context_menu = Some((menu, pos));
@@ -1058,9 +1367,8 @@ fn build_seed_study_store() -> GraphStore<StudyCard, String, ()> {
     GraphStore::new(graph)
 }
 
-fn mindmap_branch_scope(store: &GraphStore<StudyCard, String, ()>) -> Vec<NodeId> {
-    store
-        .graph()
+fn mindmap_branch_scope(graph: &Graph<StudyCard, String, ()>) -> Vec<NodeId> {
+    graph
         .nodes
         .values()
         .filter(|n| !n.data.is_frame && n.container.is_none())
@@ -1068,14 +1376,14 @@ fn mindmap_branch_scope(store: &GraphStore<StudyCard, String, ()>) -> Vec<NodeId
         .collect()
 }
 
-pub(crate) fn apply_mindmap_layout(
-    store: &mut GraphStore<StudyCard, String, ()>,
+pub(crate) fn compute_mindmap_layout_changes(
+    graph: &Graph<StudyCard, String, ()>,
     view: Option<&CanvasView>,
     mode: StudyLayoutMode,
-) -> bool {
-    let scope = mindmap_branch_scope(store);
+) -> Vec<GraphChange> {
+    let scope = mindmap_branch_scope(graph);
     let base = match view {
-        Some(v) => LayoutOptions::from_view(store, v),
+        Some(v) => LayoutOptions::from_view(graph, v),
         None => LayoutOptions::default(),
     }
     .with_default_node_size(CanvasSize::new(240.0, 136.0))
@@ -1112,11 +1420,11 @@ pub(crate) fn apply_mindmap_layout(
         }),
     };
     let result = match mode {
-        StudyLayoutMode::Shoal => layout(store, LayoutAlgorithm::Dag, &opts),
-        _ => layout_mindmap_tree(store, &opts),
+        StudyLayoutMode::Shoal => layout(graph, LayoutAlgorithm::Dag, &opts),
+        _ => layout_mindmap_tree(graph, &opts),
     };
     let Ok(res) = result else {
-        return false;
+        return Vec::new();
     };
 
     let mut moves: Vec<(NodeId, CanvasPoint)> = res
@@ -1128,12 +1436,7 @@ pub(crate) fn apply_mindmap_layout(
 
     // Keep the Synthesis Frame and its member cards arranged side-by-side cleanly beneath the tree
     // using live measured card sizes so the frame never clips its members on any layout mode.
-    let frame_id = store
-        .graph()
-        .nodes
-        .values()
-        .find(|n| n.data.is_frame)
-        .map(|n| n.id);
+    let frame_id = graph.nodes.values().find(|n| n.data.is_frame).map(|n| n.id);
     if let Some(fid) = frame_id {
         let mut tree_min_x = f32::INFINITY;
         let mut tree_max_x = f32::NEG_INFINITY;
@@ -1144,8 +1447,7 @@ pub(crate) fn apply_mindmap_layout(
             tree_max_y = tree_max_y.max(placed.pos.y + placed.size.height);
         }
 
-        let mut members: Vec<NodeId> = store
-            .graph()
+        let mut members: Vec<NodeId> = graph
             .nodes
             .values()
             .filter(|n| n.container == Some(fid))
@@ -1201,6 +1503,36 @@ pub(crate) fn apply_mindmap_layout(
         changes.push(GraphChange::MoveNodes(moves));
     }
     changes.extend(extra_changes);
+    changes
+}
+
+fn apply_layout_changes_in_tx(
+    tx: &mut GraphTransaction<'_, StudyCard, String, ()>,
+    changes: Vec<GraphChange>,
+) -> Result<(), StoreError> {
+    for change in changes {
+        match change {
+            GraphChange::MoveNodes(pairs) => {
+                let _ = tx.move_nodes(pairs)?;
+            }
+            GraphChange::ResizeNode { node, sizing } => {
+                let _ = tx.resize_node(node, sizing)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_mindmap_layout(
+    store: &mut GraphStore<StudyCard, String, ()>,
+    view: Option<&CanvasView>,
+    mode: StudyLayoutMode,
+) -> bool {
+    let changes = compute_mindmap_layout_changes(store.graph(), view, mode);
+    if changes.is_empty() {
+        return false;
+    }
     store
         .apply_change_batch(&ChangeBatch::new(changes, None))
         .applied
