@@ -5,9 +5,9 @@ use jellyflow::{
     NodeExtent, NodeFacts, NodeId, model::normalized_origin,
 };
 
-use crate::work::WorkBudget;
 #[cfg(any(feature = "shoal", feature = "force"))]
 use crate::GroupPadding;
+use crate::work::WorkBudget;
 use crate::{
     LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutNodePosition, LayoutOptions, LayoutResult,
     LayoutSpacing,
