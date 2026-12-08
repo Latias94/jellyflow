@@ -190,7 +190,23 @@ pub(super) fn apply_marquee_selection<S: GraphSource + ?Sized>(
     let hit_nodes: BTreeSet<NodeId> = view
         .nodes_in_rect(source, rect)
         .into_iter()
-        .filter(|&id| source.node(id).is_some_and(|n| policy.node_selectable(&n)))
+        .filter(|&id| {
+            source.node(id).is_some_and(|n| {
+                if !policy.node_selectable(&n) {
+                    return false;
+                }
+                // A marquee dragged wholly inside a container/backdrop frame selects cards inside
+                // it rather than accidentally capturing the enclosing frame itself.
+                if (n.is_container || n.z_index < 0)
+                    && view
+                        .node_rect(source, id)
+                        .is_some_and(|nr| nr.contains_rect(rect))
+                {
+                    return false;
+                }
+                true
+            })
+        })
         .collect();
     let hit_edges: BTreeSet<EdgeId> = view
         .edges_in_rect(source, rect)

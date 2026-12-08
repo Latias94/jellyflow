@@ -6,9 +6,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
 use crate::ids::{EdgeId, NodeId};
+use crate::input::ModifiersState;
 use crate::model::BranchSide;
 use crate::store::GraphSource;
 use crate::view::CanvasView;
+
+/// Controls when hovering the center of a target card activates [`DropIntent::MergeInto`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum DropMergeMode {
+    /// Hovering the center target of a card directly activates `MergeInto`.
+    #[default]
+    CenterZone,
+    /// Requires holding the `Alt` (`Option`) modifier while hovering the center target;
+    /// without `Alt`, the center falls back cleanly to `AsChild` (left/right by pointer half).
+    AltOnly,
+    /// Never activates `MergeInto` (center falls back to `AsChild`).
+    Disabled,
+}
 
 /// Configurable geometric thresholds governing [`evaluate_drop_zone`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -17,6 +33,8 @@ use crate::view::CanvasView;
 pub struct DropZoneConfig {
     /// Enable merging into the central band of a target card (`DropIntent::MergeInto`).
     pub enable_merge: bool,
+    /// Trigger policy for [`DropIntent::MergeInto`] (`CenterZone`, `AltOnly`, or `Disabled`).
+    pub merge_mode: DropMergeMode,
     /// Enable attaching as a branch child when hovering the outer left/right edge of a card.
     pub enable_branch_reparent: bool,
     /// Enable sibling insertion lines in card edge bands and between sibling cards.
@@ -40,13 +58,14 @@ impl Default for DropZoneConfig {
     fn default() -> Self {
         Self {
             enable_merge: true,
+            merge_mode: DropMergeMode::CenterZone,
             enable_branch_reparent: true,
             enable_sibling_reorder: true,
             enable_container_drop: true,
             enable_edge_splice: false,
             edge_splice_radius_px: 18.0,
             sibling_band_ratio: 0.24,
-            child_edge_ratio: 0.28,
+            child_edge_ratio: 0.36,
             gap_probe_margin: 48.0,
         }
     }
@@ -64,6 +83,7 @@ impl DropZoneConfig {
     pub fn shader_graph() -> Self {
         Self {
             enable_merge: false,
+            merge_mode: DropMergeMode::Disabled,
             enable_branch_reparent: false,
             enable_sibling_reorder: false,
             enable_container_drop: true,
@@ -78,6 +98,7 @@ impl DropZoneConfig {
     pub fn workflow() -> Self {
         Self {
             enable_merge: false,
+            merge_mode: DropMergeMode::Disabled,
             enable_branch_reparent: false,
             enable_sibling_reorder: false,
             enable_container_drop: true,
@@ -90,6 +111,36 @@ impl DropZoneConfig {
     #[must_use]
     pub const fn with_merge(mut self, enabled: bool) -> Self {
         self.enable_merge = enabled;
+        if !enabled {
+            self.merge_mode = DropMergeMode::Disabled;
+        } else if matches!(self.merge_mode, DropMergeMode::Disabled) {
+            self.merge_mode = DropMergeMode::CenterZone;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn with_merge_mode(mut self, mode: DropMergeMode) -> Self {
+        self.merge_mode = mode;
+        self.enable_merge = !matches!(mode, DropMergeMode::Disabled);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_sibling_band_ratio(mut self, ratio: f32) -> Self {
+        self.sibling_band_ratio = ratio;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_child_edge_ratio(mut self, ratio: f32) -> Self {
+        self.child_edge_ratio = ratio;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_gap_probe_margin(mut self, margin: f32) -> Self {
+        self.gap_probe_margin = margin;
         self
     }
 
@@ -207,6 +258,27 @@ pub fn evaluate_drop_zone<S: GraphSource + ?Sized>(
     excluded_nodes: &FxHashSet<NodeId>,
     config: DropZoneConfig,
 ) -> DropPreview {
+    evaluate_drop_zone_with_modifiers(
+        source,
+        view,
+        canvas_pos,
+        excluded_nodes,
+        config,
+        ModifiersState::default(),
+    )
+}
+
+/// Evaluates the semantic drop intent at `canvas_pos` with live keyboard `modifiers`
+/// (used by [`DropMergeMode::AltOnly`]).
+#[must_use]
+pub fn evaluate_drop_zone_with_modifiers<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    canvas_pos: CanvasPoint,
+    excluded_nodes: &FxHashSet<NodeId>,
+    config: DropZoneConfig,
+    modifiers: ModifiersState,
+) -> DropPreview {
     evaluate_drop_zone_with_exclusions(
         source,
         view,
@@ -215,9 +287,11 @@ pub fn evaluate_drop_zone<S: GraphSource + ?Sized>(
         excluded_nodes,
         excluded_nodes,
         config,
+        modifiers,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_drop_zone_with_exclusions<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
@@ -226,6 +300,7 @@ pub(super) fn evaluate_drop_zone_with_exclusions<S: GraphSource + ?Sized>(
     branch_excluded: &FxHashSet<NodeId>,
     container_excluded: &FxHashSet<NodeId>,
     config: DropZoneConfig,
+    modifiers: ModifiersState,
 ) -> DropPreview {
     if !canvas_pos.is_finite() {
         return DropPreview::canvas(CanvasPoint::default());
@@ -339,8 +414,14 @@ pub(super) fn evaluate_drop_zone_with_exclusions<S: GraphSource + ?Sized>(
             );
         }
 
-        // 3. Center zone -> MergeInto (if enabled), else fallback to AsChild.
-        if config.enable_merge {
+        // 3. Center zone -> MergeInto (when active under `merge_mode`), else fallback to AsChild.
+        let merge_active = config.enable_merge
+            && match config.merge_mode {
+                DropMergeMode::CenterZone => true,
+                DropMergeMode::AltOnly => modifiers.alt,
+                DropMergeMode::Disabled => false,
+            };
+        if merge_active {
             return DropPreview::new(
                 DropIntent::MergeInto { target: target_id },
                 Some(target_id),

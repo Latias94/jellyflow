@@ -4,22 +4,47 @@ use jellyflow::{
     CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphChange, GraphSource, NodeId, NodeSizing,
     model::valid_origin,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::projection::{checked_f32, checked_point, rect_at, resolved_rect};
 use crate::{GroupPadding, LayoutNodePosition, LayoutOptions, LayoutResult};
 
-/// Fits all visible container frames around their current measured members in `view` without
-/// requiring the caller to construct a synthetic [`LayoutResult`].
+/// Sizing policy governing how container frames are fitted around their members.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ContainerFitMode {
+    /// Tightly wrap members + padding, both expanding and shrinking containers (ideal for Auto Layout).
+    #[default]
+    Tight,
+    /// Expand only along edges where members + padding protrude outside the container's current
+    /// bounds; preserves any extra room manually resized by the user (never shrinks).
+    ExpandOnly,
+}
+
+/// Fits all visible container frames tightly around their current measured members in `view`
+/// without requiring the caller to construct a synthetic [`LayoutResult`].
 #[must_use]
 pub fn fit_containers_in_view<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     padding: GroupPadding,
 ) -> Vec<GraphChange> {
-    fit_containers_after_moves(source, view, &[], padding)
+    fit_containers_after_moves_with_mode(source, view, &[], padding, ContainerFitMode::Tight)
 }
 
-/// Fits all visible container frames around their measured members after applying `moves`
+/// Fits all visible container frames around their current measured members in `view` using `mode`.
+#[must_use]
+pub fn fit_containers_in_view_with_mode<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    padding: GroupPadding,
+    mode: ContainerFitMode,
+) -> Vec<GraphChange> {
+    fit_containers_after_moves_with_mode(source, view, &[], padding, mode)
+}
+
+/// Fits all visible container frames tightly around their measured members after applying `moves`
 /// (e.g. immediately after `align_nodes` or `distribute_nodes`) in a single atomic batch.
 #[must_use]
 pub fn fit_containers_after_moves<S: GraphSource + ?Sized>(
@@ -27,6 +52,20 @@ pub fn fit_containers_after_moves<S: GraphSource + ?Sized>(
     view: &CanvasView,
     moves: &[(NodeId, CanvasPoint)],
     padding: GroupPadding,
+) -> Vec<GraphChange> {
+    fit_containers_after_moves_with_mode(source, view, moves, padding, ContainerFitMode::Tight)
+}
+
+/// Fits all visible container frames around their measured members after applying `moves` using
+/// `mode` (use [`ContainerFitMode::ExpandOnly`] after interactive card drags so user-resized
+/// frames never snap back).
+#[must_use]
+pub fn fit_containers_after_moves_with_mode<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    moves: &[(NodeId, CanvasPoint)],
+    padding: GroupPadding,
+    mode: ContainerFitMode,
 ) -> Vec<GraphChange> {
     let options = LayoutOptions::from_view(source, view);
     let moved: HashMap<NodeId, CanvasPoint> = moves.iter().copied().collect();
@@ -50,10 +89,10 @@ pub fn fit_containers_after_moves<S: GraphSource + ?Sized>(
         }
     });
     let current = LayoutResult::default().with_nodes(placed);
-    fit_containers_to_members(source, &current, &options, padding)
+    fit_containers_to_members_with_mode(source, &current, &options, padding, mode)
 }
 
-/// Fits all visible container frames around their current members using an explicit
+/// Fits all visible container frames tightly around their current members using an explicit
 /// `node_sizes` map (ideal for headless pre-mount setup or pure graph mutations).
 #[must_use]
 pub fn fit_containers_with_sizes<S: GraphSource + ?Sized>(
@@ -61,6 +100,25 @@ pub fn fit_containers_with_sizes<S: GraphSource + ?Sized>(
     node_sizes: &BTreeMap<NodeId, CanvasSize>,
     default_node_size: CanvasSize,
     padding: GroupPadding,
+) -> Vec<GraphChange> {
+    fit_containers_with_sizes_with_mode(
+        source,
+        node_sizes,
+        default_node_size,
+        padding,
+        ContainerFitMode::Tight,
+    )
+}
+
+/// Fits all visible container frames around their current members using an explicit `node_sizes`
+/// map and [`ContainerFitMode`].
+#[must_use]
+pub fn fit_containers_with_sizes_with_mode<S: GraphSource + ?Sized>(
+    source: &S,
+    node_sizes: &BTreeMap<NodeId, CanvasSize>,
+    default_node_size: CanvasSize,
+    padding: GroupPadding,
+    mode: ContainerFitMode,
 ) -> Vec<GraphChange> {
     let options = LayoutOptions::default()
         .with_node_sizes(node_sizes.clone())
@@ -82,12 +140,12 @@ pub fn fit_containers_with_sizes<S: GraphSource + ?Sized>(
         }
     });
     let current = LayoutResult::default().with_nodes(placed);
-    fit_containers_to_members(source, &current, &options, padding)
+    fit_containers_to_members_with_mode(source, &current, &options, padding, mode)
 }
 
-/// Fits visible frames around their members, innermost first, using the proposed layout positions.
-/// Append these edits after [`LayoutResult::into_move_change`]. Unmoved members still contribute
-/// their current bounds. Fits are limited to frames affected by the proposed layout.
+/// Fits visible frames tightly around their members, innermost first, using the proposed layout
+/// positions. Append these edits after [`LayoutResult::into_move_change`]. Unmoved members still
+/// contribute their current bounds. Fits are limited to frames affected by the proposed layout.
 /// Frames with invalid member geometry and their ancestors are left unchanged.
 #[must_use]
 pub fn fit_containers_to_members<S: GraphSource + ?Sized>(
@@ -95,6 +153,18 @@ pub fn fit_containers_to_members<S: GraphSource + ?Sized>(
     layout: &LayoutResult,
     options: &LayoutOptions,
     padding: GroupPadding,
+) -> Vec<GraphChange> {
+    fit_containers_to_members_with_mode(source, layout, options, padding, ContainerFitMode::Tight)
+}
+
+/// Fits visible frames around their members, innermost first, using `mode` (`Tight` or `ExpandOnly`).
+#[must_use]
+pub fn fit_containers_to_members_with_mode<S: GraphSource + ?Sized>(
+    source: &S,
+    layout: &LayoutResult,
+    options: &LayoutOptions,
+    padding: GroupPadding,
+    mode: ContainerFitMode,
 ) -> Vec<GraphChange> {
     if layout.nodes.is_empty()
         || !padding.is_valid()
@@ -167,7 +237,7 @@ pub fn fit_containers_to_members<S: GraphSource + ?Sized>(
         if !frame.hidden
             && frame.members.dirty
             && !frame.members.invalid
-            && let Some((fit, pos)) = frame.fit(padding)
+            && let Some((fit, pos)) = frame.fit(padding, mode)
         {
             rect = Some(fit);
             if frame.pos != pos {
@@ -213,8 +283,25 @@ struct Frame {
 }
 
 impl Frame {
-    fn fit(&self, padding: GroupPadding) -> Option<(CanvasRect, CanvasPoint)> {
-        let fit = padded_bounds(self.members.rect?, padding)?;
+    fn fit(
+        &self,
+        padding: GroupPadding,
+        mode: ContainerFitMode,
+    ) -> Option<(CanvasRect, CanvasPoint)> {
+        let padded = padded_bounds(self.members.rect?, padding)?;
+        let fit = match mode {
+            ContainerFitMode::Tight => padded,
+            ContainerFitMode::ExpandOnly => match self.rect {
+                Some(current) => {
+                    let expanded = current.union(padded)?;
+                    if expanded == current {
+                        return None;
+                    }
+                    expanded
+                }
+                None => padded,
+            },
+        };
         if self.anchored {
             let fitted = anchored_bounds(self.pos, self.origin, self.rect?.size, fit)?;
             Some((fitted, self.pos))

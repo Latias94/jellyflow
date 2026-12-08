@@ -23,6 +23,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
     pub(super) fn cancel_all_gestures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut needs_notify = self.minimap_drag.take().is_some();
         self.captured_button = None;
+        self.pending_double_click = None;
 
         if self.active_external_drag.take().is_some() {
             let ext_effects = self.engine.borrow_mut().session.on_external_drag_cancel();
@@ -288,6 +289,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_double_click = None;
         let prev_focus = self.focus_before_press.borrow_mut().take();
         let now_focus = window.focused(cx);
         if now_focus.is_some()
@@ -467,16 +469,13 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             }
         }
 
-        // 3. Double-click event.
-        if button == PointerButton::Left && event.click_count >= 2 {
-            let effects = {
-                let mut engine = self.engine.borrow_mut();
-                let src = self.source.read(cx);
-                let CanvasEngine { view, session } = &mut *engine;
-                session.on_double_click(src, view, pos)
-            };
-            self.apply_session_effects(effects, window, cx);
-            return;
+        // 3. Arm deferred double-click so it fires on button release ONLY after confirming
+        // the pointer did not transition into a drag (preventing accidental triggers during
+        // rapid click-then-drag gestures).
+        self.pending_double_click = None;
+        if button == PointerButton::Left && event.click_count >= 2 && !intercept && !modifiers.any()
+        {
+            self.pending_double_click = Some(pos);
         }
 
         // 4. Unified layered hit testing (Port -> ForegroundNode -> Edge -> BackdropNode -> Background).
@@ -571,6 +570,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             let expected = pointer_to_mouse_button(captured);
             if event.pressed_button != Some(expected) {
                 // Button was released outside OS delivery; finish gesture cleanly.
+                self.pending_double_click = None;
                 let effects = {
                     let mut engine = self.engine.borrow_mut();
                     let src = self.source.read(cx);
@@ -597,9 +597,18 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             };
             let validator: Option<ConnectionValidator<'_>> = Some(&validate);
             let CanvasEngine { view, session } = &mut *engine;
-            session.on_pointer_move_with_modifiers(
+            let eff = session.on_pointer_move_with_modifiers(
                 src, view, pos, vp_size, modifiers, &policy, validator,
-            )
+            );
+            if let Some(down_pos) = self.pending_double_click {
+                let threshold = session.controller().config.node_drag_threshold_px.max(4.0);
+                if down_pos.distance_to(pos) >= threshold
+                    || !session.controller().is_pending_click_or_idle()
+                {
+                    self.pending_double_click = None;
+                }
+            }
+            eff
         };
         self.apply_session_effects(effects, window, cx);
 
@@ -658,11 +667,17 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
     ) {
         let button = convert_mouse_button(event.button);
         if button == PointerButton::Left && self.minimap_drag.take().is_some() {
+            self.pending_double_click = None;
             cx.notify();
             return;
         }
         let pos = self.local_point(event.position);
-        let effects = {
+        let pending_dbl = if button == PointerButton::Left {
+            self.pending_double_click.take()
+        } else {
+            None
+        };
+        let (effects, fire_dbl) = {
             let mut engine = self.engine.borrow_mut();
             let src = self.source.read(cx);
             let policy = self.effective_policy(src);
@@ -671,9 +686,24 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             };
             let validator: Option<ConnectionValidator<'_>> = Some(&validate);
             let CanvasEngine { view, session } = &mut *engine;
-            session.on_pointer_up(src, view, Some(button), pos, &policy, validator)
+            let threshold = session.controller().config.node_drag_threshold_px.max(4.0);
+            let was_click = session.controller().is_pending_click_or_idle();
+            let effects = session.on_pointer_up(src, view, Some(button), pos, &policy, validator);
+            let fire_dbl = was_click
+                && effects.batch.is_empty()
+                && pending_dbl.is_some_and(|down| down.distance_to(pos) < threshold);
+            (effects, fire_dbl)
         };
         self.apply_session_effects(effects, window, cx);
+        if fire_dbl {
+            let dbl_effects = {
+                let mut engine = self.engine.borrow_mut();
+                let src = self.source.read(cx);
+                let CanvasEngine { view, session } = &mut *engine;
+                session.on_double_click(src, view, pos)
+            };
+            self.apply_session_effects(dbl_effects, window, cx);
+        }
     }
 
     pub(super) fn handle_mouse_up_out(
@@ -682,6 +712,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_double_click = None;
         self.cancel_external_drag(window, cx);
         self.handle_mouse_up(event, window, cx);
     }
@@ -693,6 +724,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         if !*hovered {
+            self.pending_double_click = None;
             let effects = self.engine.borrow_mut().session.on_pointer_leave();
             self.apply_session_effects(effects, window, cx);
         }
@@ -767,6 +799,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             .is_none_or(|prev| prev.id != payload.id);
         self.active_external_drag = Some(payload.clone());
 
+        let modifiers = convert_modifiers(event.event.modifiers, cx);
         let effects = {
             let mut engine = self.engine.borrow_mut();
             let src = self.source.read(cx);
@@ -774,7 +807,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             if entering {
                 let _ = session.on_external_drag_enter(src, view, pos, Some(payload.id));
             }
-            session.on_external_drag_move(src, view, pos, vp_size)
+            session.on_external_drag_move_with_modifiers(src, view, pos, vp_size, modifiers)
         };
         self.apply_session_effects(effects, window, cx);
     }
@@ -798,6 +831,7 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
             .as_ref()
             .is_some_and(|p| p.id == payload.id);
         self.active_external_drag = None;
+        let modifiers = convert_modifiers(window.modifiers(), cx);
 
         let (effects, canvas_pos) = {
             let mut engine = self.engine.borrow_mut();
@@ -807,7 +841,10 @@ impl<S: CanvasDataSource> FlowCanvas<S> {
                 let _ = session.on_external_drag_enter(src, view, pos, Some(payload.id.clone()));
             }
             let canvas_pos = pos.to_canvas_point(view.viewport).unwrap_or_default();
-            (session.on_external_drag_drop(src, view, pos), canvas_pos)
+            (
+                session.on_external_drag_drop_with_modifiers(src, view, pos, modifiers),
+                canvas_pos,
+            )
         };
 
         // Derive `ExternalDrop` strictly from the authoritative `DropCommitted` emitted by

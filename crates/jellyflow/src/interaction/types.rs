@@ -149,14 +149,25 @@ pub struct InteractionConfig {
     pub default_port_edge_kind: EdgeKind,
     /// Default [`EdgeKind`] for node-to-node portless connections (e.g. mindmap cross-links).
     pub default_node_edge_kind: EdgeKind,
+    /// Optional top header height (in canvas units) acting as the drag handle on container /
+    /// backdrop frames (`is_container || z_index < 0`).
+    ///
+    /// When `Some(height)` (default `Some(36.0)`), dragging the top header strip or outer border
+    /// band moves the container frame (and its members), whereas dragging inside the empty
+    /// interior initiates Marquee box selection (plain clicks still select the frame). Set to
+    /// `None` to allow dragging from anywhere inside a backdrop frame.
+    pub container_drag_header_height: Option<f32>,
+    /// Outer border width (in screen pixels) around a container / backdrop frame that also starts
+    /// a container drag when [`Self::container_drag_header_height`] is `Some(_)`. Defaults to `8.0`.
+    pub container_drag_border_px: f32,
 }
 
 impl Default for InteractionConfig {
     fn default() -> Self {
         Self {
-            node_drag_threshold_px: 2.0,
-            connection_drag_threshold_px: 2.0,
-            canvas_drag_threshold_px: 3.0,
+            node_drag_threshold_px: 4.0,
+            connection_drag_threshold_px: 4.0,
+            canvas_drag_threshold_px: 5.0,
             connection_acquire_radius_px: 20.0,
             connection_release_radius_px: 26.0,
             edge_pick_radius_px: 12.0,
@@ -175,6 +186,8 @@ impl Default for InteractionConfig {
             drop_zone: DropZoneConfig::default(),
             default_port_edge_kind: EdgeKind::Flow,
             default_node_edge_kind: EdgeKind::Reference,
+            container_drag_header_height: Some(36.0),
+            container_drag_border_px: 8.0,
         }
     }
 }
@@ -251,6 +264,57 @@ impl InteractionConfig {
     pub const fn with_drop_zone(mut self, drop_zone: DropZoneConfig) -> Self {
         self.drop_zone = drop_zone;
         self
+    }
+
+    #[must_use]
+    pub const fn with_container_drag_header_height(mut self, height: Option<f32>) -> Self {
+        self.container_drag_header_height = height;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_container_drag_border_px(mut self, px: f32) -> Self {
+        self.container_drag_border_px = px;
+        self
+    }
+
+    /// Returns `true` if pressing `view_pos` on a backdrop/container frame with `rect` hits its
+    /// drag handle (top header strip or outer border band) rather than its empty interior.
+    #[must_use]
+    pub fn hits_container_drag_handle(
+        self,
+        rect: CanvasRect,
+        view_pos: ViewPoint,
+        viewport: ViewportTransform,
+    ) -> bool {
+        let Some(header_h) = self.container_drag_header_height else {
+            return true;
+        };
+        if !header_h.is_finite() || header_h <= 0.0 || !rect.is_positive_finite() {
+            return true;
+        }
+        let Some(canvas_pos) = view_pos.to_canvas_point(viewport) else {
+            return true;
+        };
+        let header_h = header_h.min(rect.size.height);
+        if canvas_pos.y <= rect.top() + header_h {
+            return true;
+        }
+        let border_px = if self.container_drag_border_px.is_finite() {
+            self.container_drag_border_px.max(0.0)
+        } else {
+            0.0
+        };
+        if border_px > 0.0 {
+            let border_canvas = border_px / viewport.zoom.max(0.001);
+            if canvas_pos.x <= rect.left() + border_canvas
+                || canvas_pos.x >= rect.right() - border_canvas
+                || canvas_pos.y >= rect.bottom() - border_canvas
+            {
+                return true;
+            }
+        }
+        false
     }
 
     #[must_use]

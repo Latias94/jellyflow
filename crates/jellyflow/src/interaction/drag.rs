@@ -4,6 +4,7 @@ use rustc_hash::FxHashSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect, ViewPoint, ViewSize};
 use crate::ids::NodeId;
+use crate::input::ModifiersState;
 use crate::model::{
     BranchSide, EdgeAnchor, FloatingStrategy, NodeExtent, NodeSizing, normalized_origin,
 };
@@ -16,7 +17,7 @@ use super::DropPreview;
 use super::snap::auto_pan_velocity;
 use super::{
     CanvasController, CanvasEvent, ChangeOrigin, InteractionConfig, InteractionMode,
-    InteractionOutput, ToolMode, evaluate_drop_zone,
+    InteractionOutput, ToolMode, evaluate_drop_zone, evaluate_drop_zone_with_modifiers,
 };
 
 impl CanvasController {
@@ -187,6 +188,25 @@ impl CanvasController {
         pos: ViewPoint,
         viewport_size: ViewSize,
     ) -> InteractionOutput {
+        self.on_external_drag_move_with_modifiers(
+            source,
+            view,
+            pos,
+            viewport_size,
+            ModifiersState::default(),
+        )
+    }
+
+    /// Updates an active external drag-in session with live keyboard `modifiers` (e.g. `Alt` for
+    /// [`crate::DropMergeMode::AltOnly`]).
+    pub fn on_external_drag_move_with_modifiers<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+        viewport_size: ViewSize,
+        modifiers: ModifiersState,
+    ) -> InteractionOutput {
         let Some(canvas_pos) = pos.to_canvas_point(view.viewport) else {
             return self.idle_output();
         };
@@ -194,7 +214,14 @@ impl CanvasController {
             return self.on_external_drag_enter(source, view, pos, None);
         }
         let empty = FxHashSet::default();
-        let preview = evaluate_drop_zone(source, view, canvas_pos, &empty, self.config.drop_zone);
+        let preview = evaluate_drop_zone_with_modifiers(
+            source,
+            view,
+            canvas_pos,
+            &empty,
+            self.config.drop_zone,
+            modifiers,
+        );
         if let InteractionMode::ExternalDragging {
             current_view,
             current_canvas,
@@ -221,6 +248,17 @@ impl CanvasController {
         view: &CanvasView,
         pos: ViewPoint,
     ) -> InteractionOutput {
+        self.on_external_drag_drop_with_modifiers(source, view, pos, ModifiersState::default())
+    }
+
+    /// Commits an active external drag-in session at `pos` with live `modifiers`.
+    pub fn on_external_drag_drop_with_modifiers<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+        modifiers: ModifiersState,
+    ) -> InteractionOutput {
         let mode = std::mem::replace(&mut self.mode, InteractionMode::Idle);
         let InteractionMode::ExternalDragging {
             payload_id,
@@ -234,7 +272,14 @@ impl CanvasController {
             .to_canvas_point(view.viewport)
             .map(|canvas_pos| {
                 let empty = FxHashSet::default();
-                evaluate_drop_zone(source, view, canvas_pos, &empty, self.config.drop_zone)
+                evaluate_drop_zone_with_modifiers(
+                    source,
+                    view,
+                    canvas_pos,
+                    &empty,
+                    self.config.drop_zone,
+                    modifiers,
+                )
             })
             .unwrap_or(drop_preview);
         InteractionOutput {

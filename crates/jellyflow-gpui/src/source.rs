@@ -235,6 +235,9 @@ pub struct CanvasAppearance {
     pub minimap_size: (f32, f32),
     /// Outer margin between the minimap panel and canvas edge in screen pixels.
     pub minimap_margin_px: f32,
+    /// Minimum canvas viewport `(width, height)` in screen pixels required to display the minimap.
+    /// Automatically hides the minimap in cramped split panes (defaults to `(420.0, 260.0)`).
+    pub minimap_min_viewport: (f32, f32),
     /// Maximum number of edges drawn inside the minimap panel.
     pub minimap_max_edges: Option<usize>,
     pub show_resize_handles: bool,
@@ -252,6 +255,7 @@ impl Default for CanvasAppearance {
             minimap: MiniMapPlacement::BottomRight,
             minimap_size: (196.0, 132.0),
             minimap_margin_px: 16.0,
+            minimap_min_viewport: (420.0, 260.0),
             minimap_max_edges: Some(300),
             show_resize_handles: true,
             show_bend_handles: true,
@@ -294,6 +298,13 @@ impl CanvasAppearance {
     #[must_use]
     pub const fn with_minimap_size(mut self, width: f32, height: f32) -> Self {
         self.minimap_size = (width, height);
+        self
+    }
+
+    /// Configures the minimum viewport `(width, height)` in pixels required to show the minimap.
+    #[must_use]
+    pub const fn with_minimap_min_viewport(mut self, width: f32, height: f32) -> Self {
+        self.minimap_min_viewport = (width, height);
         self
     }
 

@@ -5,9 +5,10 @@ use jellyflow::{
     NodeId,
 };
 use jellyflow_layout::{
-    FlexTreeScratch, GroupPadding, LayoutAlgorithm, LayoutError, LayoutNodePosition, LayoutOptions,
-    LayoutResult, MindMapMode, fit_containers_to_members, layout, layout_flex_tree,
-    layout_mindmap_tree,
+    ContainerFitMode, FlexTreeScratch, GroupPadding, LayoutAlgorithm, LayoutError,
+    LayoutNodePosition, LayoutOptions, LayoutResult, MindMapMode,
+    fit_containers_after_moves_with_mode, fit_containers_in_view_with_mode,
+    fit_containers_to_members, layout, layout_flex_tree, layout_mindmap_tree,
 };
 
 fn node(id: u64, width: f32, height: f32) -> Node {
@@ -1654,4 +1655,75 @@ fn layout_options_group_padding_is_honored_and_validated() {
         layout(&graph, LayoutAlgorithm::Dag, &invalid),
         Err(LayoutError::InvalidOptions(_))
     ));
+}
+
+#[test]
+fn fit_containers_expand_only_preserves_manual_resize_and_expands_protruding_edges() {
+    use jellyflow::{CanvasView, GraphChange, NodeSizing};
+
+    let mut graph: Graph = Graph::new();
+    let mut frame = Node::new("frame", CanvasPoint::new(0.0, 0.0), ())
+        .with_fixed_size(CanvasSize::new(500.0, 400.0));
+    frame.is_container = true;
+    let fid = graph.add_node(frame);
+
+    let mut child = Node::new("card", CanvasPoint::new(100.0, 100.0), ())
+        .with_fixed_size(CanvasSize::new(120.0, 80.0));
+    child.container = Some(fid);
+    let cid = graph.add_node(child);
+
+    let store = GraphStore::new(graph);
+    let mut view = CanvasView::default();
+    view.sync_graph(&store);
+    let pad = GroupPadding::new(48.0, 24.0, 24.0, 24.0);
+
+    // 1. Manually enlarged frame already encloses member + padding: ExpandOnly emits ZERO changes.
+    let expand_noop =
+        fit_containers_in_view_with_mode(&store, &view, pad, ContainerFitMode::ExpandOnly);
+    assert!(
+        expand_noop.is_empty(),
+        "ExpandOnly must never shrink a manually enlarged frame, got {expand_noop:?}"
+    );
+
+    // Tight mode still shrinks tightly around member + padding.
+    let tight = fit_containers_in_view_with_mode(&store, &view, pad, ContainerFitMode::Tight);
+    assert!(
+        tight
+            .iter()
+            .any(|c| matches!(c, GraphChange::ResizeNode { node, .. } if *node == fid)),
+        "Tight mode must shrink the frame tightly: {tight:?}"
+    );
+
+    // 2. Moving the member past the right edge expands ONLY the right side; left/top/height stay intact.
+    let moved_changes = fit_containers_after_moves_with_mode(
+        &store,
+        &view,
+        &[(cid, CanvasPoint::new(450.0, 100.0))],
+        pad,
+        ContainerFitMode::ExpandOnly,
+    );
+    assert!(
+        !moved_changes
+            .iter()
+            .any(|c| matches!(c, GraphChange::MoveNodes(_))),
+        "expanding only the right edge must not shift frame origin: {moved_changes:?}"
+    );
+    let resize = moved_changes.iter().find_map(|c| match c {
+        GraphChange::ResizeNode { node, sizing } if *node == fid => Some(*sizing),
+        _ => None,
+    });
+    // Expected right = 450 + 120 + 24 = 594, height stays 400 (not shrunk!).
+    assert_eq!(resize, Some(NodeSizing::fixed(594.0, 400.0)));
+
+    // 3. LayoutOptions::with_container_fit_mode(ExpandOnly) is honored by into_fitted_geometry_changes.
+    let opts = LayoutOptions::from_view(&store, &view)
+        .with_container_fit_mode(ContainerFitMode::ExpandOnly);
+    let result = layout(&store, LayoutAlgorithm::Freeform, &opts).expect("freeform layout");
+    let fitted = result.into_fitted_geometry_changes(&store, &opts, pad);
+    assert!(
+        !fitted
+            .iter()
+            .any(|c| matches!(c, GraphChange::ResizeNode { node, .. } if *node == fid)),
+        "LayoutOptions ExpandOnly must preserve frame size during into_fitted_geometry_changes: {fitted:?}"
+    );
 }

@@ -85,6 +85,7 @@ pub struct FlowCanvasState {
     last_viewport_rect: Option<Rect>,
     last_time: Option<f64>,
     last_click: Option<(f64, Pos2)>,
+    pending_double_click: Option<Pos2>,
     cursor: CursorHint,
     focused: bool,
     multi_touch_active: bool,
@@ -115,6 +116,7 @@ impl FlowCanvasState {
             last_viewport_rect: None,
             last_time: None,
             last_click: None,
+            pending_double_click: None,
             cursor: CursorHint::Default,
             focused: false,
             multi_touch_active: false,
@@ -1136,6 +1138,8 @@ impl FlowCanvasState {
             if mt_in_canvas {
                 self.multi_touch_active = true;
                 self.focused = true;
+                self.pending_double_click = None;
+                self.last_click = None;
                 if self.active_external_drag.is_some() {
                     self.cancel_external_drag();
                 }
@@ -1243,7 +1247,7 @@ impl FlowCanvasState {
                                 Some(payload.id.clone()),
                             );
                         }
-                        session.on_external_drag_drop(target, view, view_pos)
+                        session.on_external_drag_drop_with_modifiers(target, view, view_pos, mods)
                     };
                     let committed = effects.events.iter().find_map(|ev| match ev {
                         CanvasEvent::DropCommitted {
@@ -1297,7 +1301,13 @@ impl FlowCanvasState {
                             let _ =
                                 session.on_external_drag_enter(target, view, view_pos, payload_id);
                         }
-                        session.on_external_drag_move(target, view, view_pos, viewport_size)
+                        session.on_external_drag_move_with_modifiers(
+                            target,
+                            view,
+                            view_pos,
+                            viewport_size,
+                            mods,
+                        )
                     };
                     self.apply_session_effects(
                         target,
@@ -1360,6 +1370,7 @@ impl FlowCanvasState {
                     pressed: true,
                     modifiers: ev_mods,
                 } => {
+                    self.pending_double_click = None;
                     if !projection.rect.contains(pos) {
                         continue;
                     }
@@ -1409,29 +1420,19 @@ impl FlowCanvasState {
                     let view_pos = projection.local(pos);
                     let ev_mods = input::modifiers(ev_mods);
 
-                    // Double-click detection on primary press.
-                    if btn == PointerButton::Left {
+                    // Arm deferred double-click so it fires on button release ONLY after
+                    // confirming the gesture did not turn into a drag.
+                    self.pending_double_click = None;
+                    if btn == PointerButton::Left && !canvas_claims_primary && !ev_mods.any() {
                         let is_double = self
                             .last_click
                             .is_some_and(|(t, p)| (now - t) <= 0.35 && p.distance(pos) <= 6.0);
                         if is_double {
                             self.last_click = None;
-                            let effects = {
-                                let CanvasEngine { view, session } = &mut self.engine;
-                                session.on_double_click(target, view, view_pos)
-                            };
-                            self.apply_session_effects(
-                                target,
-                                callbacks,
-                                effects,
-                                events,
-                                context_menu,
-                                dropped_wire,
-                                changed,
-                            );
-                            continue;
+                            self.pending_double_click = Some(pos);
+                        } else {
+                            self.last_click = Some((now, pos));
                         }
-                        self.last_click = Some((now, pos));
                     }
 
                     let effects = self
@@ -1456,10 +1457,16 @@ impl FlowCanvasState {
                         && button == EguiPointerButton::Primary
                     {
                         self.capture = None;
+                        self.pending_double_click = None;
                         continue;
                     }
                     let Some(btn) = input::pointer_button(button) else {
                         continue;
+                    };
+                    let pending_dbl = if btn == PointerButton::Left {
+                        self.pending_double_click.take()
+                    } else {
+                        None
                     };
                     if self.capture != Some(ActiveCapture::Canvas(btn))
                         && (!projection.rect.contains(pos)
@@ -1470,20 +1477,26 @@ impl FlowCanvasState {
                         continue;
                     }
                     let view_pos = projection.local(pos);
-                    let effects = {
+                    let (effects, fire_dbl) = {
                         let CanvasEngine { view, session } = &mut self.engine;
                         let validate =
                             |from: ConnectionEndpoint, to: ConnectionEndpoint, kind: EdgeKind| {
                                 target.validate_custom_connection(from, to, kind)
                             };
-                        session.on_pointer_up(
+                        let threshold = session.controller().config.node_drag_threshold_px.max(4.0);
+                        let was_click = session.controller().is_pending_click_or_idle();
+                        let effects = session.on_pointer_up(
                             target,
                             view,
                             Some(btn),
                             view_pos,
                             &policy,
                             Some(&validate),
-                        )
+                        );
+                        let fire_dbl = was_click
+                            && effects.batch.is_empty()
+                            && pending_dbl.is_some_and(|down| down.distance(pos) < threshold);
+                        (effects, fire_dbl)
                     };
                     self.apply_session_effects(
                         target,
@@ -1494,6 +1507,21 @@ impl FlowCanvasState {
                         dropped_wire,
                         changed,
                     );
+                    if fire_dbl {
+                        let dbl_effects = {
+                            let CanvasEngine { view, session } = &mut self.engine;
+                            session.on_double_click(target, view, view_pos)
+                        };
+                        self.apply_session_effects(
+                            target,
+                            callbacks,
+                            dbl_effects,
+                            events,
+                            context_menu,
+                            dropped_wire,
+                            changed,
+                        );
+                    }
                 }
                 Event::PointerMoved(pos) => {
                     saw_pointer_move = true;
@@ -1511,7 +1539,7 @@ impl FlowCanvasState {
                             |from: ConnectionEndpoint, to: ConnectionEndpoint, kind: EdgeKind| {
                                 target.validate_custom_connection(from, to, kind)
                             };
-                        session.on_pointer_move_with_modifiers(
+                        let eff = session.on_pointer_move_with_modifiers(
                             target,
                             view,
                             view_pos,
@@ -1519,7 +1547,17 @@ impl FlowCanvasState {
                             mods,
                             &policy,
                             Some(&validate),
-                        )
+                        );
+                        if let Some(down_pos) = self.pending_double_click {
+                            let threshold =
+                                session.controller().config.node_drag_threshold_px.max(4.0);
+                            if down_pos.distance(pos) >= threshold
+                                || !session.controller().is_pending_click_or_idle()
+                            {
+                                self.pending_double_click = None;
+                            }
+                        }
+                        eff
                     };
                     self.apply_session_effects(
                         target,
@@ -1532,6 +1570,7 @@ impl FlowCanvasState {
                     );
                 }
                 Event::PointerGone if self.capture.is_none() => {
+                    self.pending_double_click = None;
                     let effects = self.engine.session.on_pointer_leave();
                     self.cursor = effects.cursor;
                 }
@@ -1711,6 +1750,7 @@ impl FlowCanvasState {
                     }
                     CanvasKeyInput::Action(action) => {
                         if action == jellyflow::CanvasKeyAction::Escape {
+                            self.pending_double_click = None;
                             let label_sel =
                                 ctx.plugin::<egui::text_selection::LabelSelectionState>();
                             let mut guard = label_sel.lock();

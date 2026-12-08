@@ -40,10 +40,20 @@ pub(crate) fn minimap_panel_rect(
     viewport_size: ViewSize,
     appearance: &CanvasAppearance,
 ) -> Option<ViewRect> {
+    let min_w = if appearance.minimap_min_viewport.0.is_finite() {
+        appearance.minimap_min_viewport.0.max(120.0)
+    } else {
+        120.0
+    };
+    let min_h = if appearance.minimap_min_viewport.1.is_finite() {
+        appearance.minimap_min_viewport.1.max(90.0)
+    } else {
+        90.0
+    };
     if appearance.minimap == MiniMapPlacement::Hidden
         || !viewport_size.is_positive_finite()
-        || viewport_size.width < 120.0
-        || viewport_size.height < 90.0
+        || viewport_size.width < min_w
+        || viewport_size.height < min_h
     {
         return None;
     }
@@ -1695,5 +1705,24 @@ fn paint_minimap<S: GraphSource + ?Sized>(
             border_color: theme.minimap_viewport_stroke,
             border_style: BorderStyle::Solid,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimap_panel_rect_respects_min_viewport_threshold() {
+        let default_app = CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight);
+        assert_eq!(default_app.minimap_min_viewport, (420.0, 260.0));
+        assert!(minimap_panel_rect(ViewSize::new(419.0, 300.0), &default_app).is_none());
+        assert!(minimap_panel_rect(ViewSize::new(500.0, 259.0), &default_app).is_none());
+        assert!(minimap_panel_rect(ViewSize::new(420.0, 260.0), &default_app).is_some());
+
+        let custom_app = default_app.with_minimap_min_viewport(560.0, 300.0);
+        assert!(minimap_panel_rect(ViewSize::new(550.0, 400.0), &custom_app).is_none());
+        assert!(minimap_panel_rect(ViewSize::new(600.0, 290.0), &custom_app).is_none());
+        assert!(minimap_panel_rect(ViewSize::new(560.0, 300.0), &custom_app).is_some());
     }
 }

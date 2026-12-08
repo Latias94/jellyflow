@@ -455,9 +455,7 @@ pub(crate) fn interaction(
                     painter.circle(point, 7.0, theme.surface, Stroke::new(2.0, theme.valid));
                 }
             }
-            DropIntent::AsChild { .. }
-            | DropIntent::InsideContainer { .. }
-            | DropIntent::MergeInto { .. } => {
+            DropIntent::AsChild { side, .. } => {
                 if let Some(rect) = drop
                     .target_rect
                     .and_then(|rect| project_rect(projection, rect))
@@ -465,8 +463,53 @@ pub(crate) fn interaction(
                     painter.rect(
                         rect.expand(3.0),
                         5,
-                        theme.valid.gamma_multiply(0.14),
+                        theme.valid.gamma_multiply(0.12),
                         Stroke::new(2.0, theme.valid),
+                        StrokeKind::Inside,
+                    );
+                    let (ax, sx) = match side {
+                        jellyflow::BranchSide::Left => (rect.left(), rect.left() - 22.0),
+                        jellyflow::BranchSide::Right | jellyflow::BranchSide::Auto => {
+                            (rect.right(), rect.right() + 22.0)
+                        }
+                    };
+                    let cy = rect.center().y;
+                    painter
+                        .line_segment([pos2(ax, cy), pos2(sx, cy)], Stroke::new(2.5, theme.valid));
+                    painter.circle_filled(pos2(sx, cy), 4.5, theme.valid);
+                }
+            }
+            DropIntent::MergeInto { .. } => {
+                if let Some(rect) = drop
+                    .target_rect
+                    .and_then(|rect| project_rect(projection, rect))
+                {
+                    let merge_col = theme.invalid;
+                    painter.rect(
+                        rect.expand(2.0),
+                        6,
+                        merge_col.gamma_multiply(0.18),
+                        Stroke::new(2.2, merge_col),
+                        StrokeKind::Inside,
+                    );
+                    painter.rect_stroke(
+                        rect.shrink(4.0),
+                        4,
+                        Stroke::new(1.4, merge_col.gamma_multiply(0.85)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            DropIntent::InsideContainer { .. } => {
+                if let Some(rect) = drop
+                    .target_rect
+                    .and_then(|rect| project_rect(projection, rect))
+                {
+                    painter.rect(
+                        rect.expand(3.0),
+                        7,
+                        theme.accent.gamma_multiply(0.12),
+                        Stroke::new(2.0, theme.accent),
                         StrokeKind::Inside,
                     );
                 }
@@ -516,6 +559,19 @@ fn project_rect(projection: Projection, world: jellyflow::CanvasRect) -> Option<
 }
 
 pub(crate) fn minimap_rect(rect: Rect, appearance: CanvasAppearance) -> Option<Rect> {
+    let min_w = if appearance.minimap_min_viewport.x.is_finite() {
+        appearance.minimap_min_viewport.x.max(80.0)
+    } else {
+        80.0
+    };
+    let min_h = if appearance.minimap_min_viewport.y.is_finite() {
+        appearance.minimap_min_viewport.y.max(60.0)
+    } else {
+        60.0
+    };
+    if rect.width() < min_w || rect.height() < min_h {
+        return None;
+    }
     let margin = 12.0;
     let size = appearance
         .minimap_size

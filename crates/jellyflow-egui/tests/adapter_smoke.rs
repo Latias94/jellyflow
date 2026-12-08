@@ -8,7 +8,7 @@ use jellyflow::{
     RenderLayoutOptions, ViewportTransform, ViewportTransition,
 };
 use jellyflow_egui::{
-    CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
+    CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapPlacement,
     NodeRenderContext, ScreenOverlay, dissolve_node_in_target, set_nodes_locked_in_target,
     set_nodes_muted_in_target,
 };
@@ -1073,5 +1073,227 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
     assert!(
         labels.iter().any(|l| l == "Base Color, left port"),
         "expected labeled port button in AccessKit tree, got {labels:?}"
+    );
+}
+
+#[test]
+fn double_click_defers_to_release_cancels_on_drag_and_minimap_hides_in_narrow_viewport() {
+    let mut graph: Graph = Graph::new();
+    let card = graph.add_node(
+        Node::new("card", CanvasPoint::new(100.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 70.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default().with_appearance(
+        CanvasAppearance::default()
+            .with_grid(GridStyle::None)
+            .with_minimap(MiniMapPlacement::BottomRight)
+            .with_minimap_min_viewport(vec2(560.0, 300.0)),
+    );
+    let egui = egui::Context::default();
+
+    let run_sized = |canvas: &mut FlowCanvasState,
+                     store: &mut GraphStore,
+                     time: f64,
+                     size: Vec2,
+                     events: Vec<Event>|
+     -> Vec<CanvasEvent> {
+        let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+            ui.allocate_exact_size(vec2(140.0, 70.0) * ctx.zoom, Sense::hover());
+        };
+        let mut out_events = Vec::new();
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let _ = run_frame(&egui, raw, |ui| {
+            let mut cb = FlowCanvasCallbacks::new(&mut draw);
+            out_events = canvas.show(ui, store, &mut cb).events;
+        });
+        out_events
+    };
+
+    // Frame 0 measures card in wide 640x480 viewport.
+    let _ = run_sized(&mut canvas, &mut store, 0.0, vec2(640.0, 480.0), Vec::new());
+
+    // 1. Rapid double-click followed by a drag (>= 4px) moves the card and must NOT emit NodeDoubleClicked.
+    let p = pos2(150.0, 130.0);
+    let _ = run_sized(
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec2(640.0, 480.0),
+        vec![
+            Event::PointerMoved(p),
+            Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let ev_down = run_sized(
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec2(640.0, 480.0),
+        vec![Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let is_card_dbl = |events: &[CanvasEvent]| {
+        events
+            .iter()
+            .any(|e| matches!(e, CanvasEvent::NodeDoubleClicked { node, .. } if *node == card))
+    };
+    assert!(
+        !is_card_dbl(&ev_down),
+        "double-click must not fire prematurely on mouse_down"
+    );
+    let p_drag = pos2(180.0, 150.0);
+    let ev_drag = run_sized(
+        &mut canvas,
+        &mut store,
+        0.20,
+        vec2(640.0, 480.0),
+        vec![
+            Event::PointerMoved(p_drag),
+            Event::PointerButton {
+                pos: p_drag,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        !is_card_dbl(&ev_drag),
+        "double-click that transitions into a drag must cancel NodeDoubleClicked"
+    );
+    assert_eq!(
+        store.graph().nodes[&card].pos,
+        CanvasPoint::new(130.0, 120.0)
+    );
+
+    // 2. Clean non-drag double-click fires NodeDoubleClicked strictly on release.
+    let p2 = pos2(180.0, 150.0);
+    let _ = run_sized(
+        &mut canvas,
+        &mut store,
+        1.00,
+        vec2(640.0, 480.0),
+        vec![
+            Event::PointerMoved(p2),
+            Event::PointerButton {
+                pos: p2,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: p2,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let ev_press2 = run_sized(
+        &mut canvas,
+        &mut store,
+        1.10,
+        vec2(640.0, 480.0),
+        vec![Event::PointerButton {
+            pos: p2,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(!is_card_dbl(&ev_press2));
+    let ev_rel2 = run_sized(
+        &mut canvas,
+        &mut store,
+        1.15,
+        vec2(640.0, 480.0),
+        vec![Event::PointerButton {
+            pos: p2,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        is_card_dbl(&ev_rel2),
+        "clean double-click must emit NodeDoubleClicked on release: {ev_rel2:?}"
+    );
+
+    // 3. Narrow viewport (500x480 < 560x300) auto-hides the minimap so bottom-right clicks do not pan.
+    let vp_before = canvas.engine.view.viewport;
+    let mm_narrow_click = pos2(440.0, 420.0);
+    let _ = run_sized(
+        &mut canvas,
+        &mut store,
+        1.30,
+        vec2(500.0, 480.0),
+        vec![
+            Event::PointerMoved(mm_narrow_click),
+            Event::PointerButton {
+                pos: mm_narrow_click,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: mm_narrow_click,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(
+        canvas.engine.view.viewport, vp_before,
+        "hidden minimap in narrow viewport must not intercept bottom-right clicks"
+    );
+
+    // Wide viewport (640x480 >= 560x300) displays minimap and intercepts bottom-right clicks to pan.
+    let mm_wide_click = pos2(580.0, 430.0);
+    let _ = run_sized(
+        &mut canvas,
+        &mut store,
+        1.40,
+        vec2(640.0, 480.0),
+        vec![
+            Event::PointerMoved(mm_wide_click),
+            Event::PointerButton {
+                pos: mm_wide_click,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: mm_wide_click,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_ne!(
+        canvas.engine.view.viewport, vp_before,
+        "visible minimap in wide viewport must pan on bottom-right click"
     );
 }

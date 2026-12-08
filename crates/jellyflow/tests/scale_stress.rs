@@ -163,7 +163,7 @@ fn large_graph_2000_nodes_viewport_culling_typing_fast_path_and_stationary_edge_
         let out = ctrl.on_pointer_move(
             &store,
             &mut view,
-            ViewPoint::new(40.0 + step as f32 * 3.0, 40.0 + step as f32 * 2.0),
+            ViewPoint::new(40.0 + step as f32 * 5.0, 40.0 + step as f32 * 3.0),
             viewport.size,
             &policy,
             None,
@@ -178,7 +178,7 @@ fn large_graph_2000_nodes_viewport_culling_typing_fast_path_and_stationary_edge_
     let up = ctrl.on_pointer_up(
         &store,
         &mut view,
-        ViewPoint::new(100.0, 80.0),
+        ViewPoint::new(140.0, 100.0),
         &policy,
         None,
     );

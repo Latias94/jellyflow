@@ -91,6 +91,9 @@ pub struct CanvasAppearance {
     pub edge_width: f32,
     pub minimap: MiniMapPlacement,
     pub minimap_size: Vec2,
+    /// Minimum canvas viewport size in screen points required to display the minimap
+    /// (defaults to `420 × 260`). Automatically hides the minimap in cramped split panes.
+    pub minimap_min_viewport: Vec2,
     pub minimap_options: MiniMapOptions,
     pub show_resize_handles: bool,
     pub show_bend_handles: bool,
@@ -106,6 +109,7 @@ impl Default for CanvasAppearance {
             edge_width: 2.0,
             minimap: MiniMapPlacement::Hidden,
             minimap_size: vec2(154.0, 98.0),
+            minimap_min_viewport: vec2(420.0, 260.0),
             minimap_options: MiniMapOptions::default(),
             show_resize_handles: true,
             show_bend_handles: true,
@@ -142,6 +146,11 @@ impl CanvasAppearance {
 
     pub const fn with_minimap_size(mut self, size: Vec2) -> Self {
         self.minimap_size = size;
+        self
+    }
+
+    pub const fn with_minimap_min_viewport(mut self, min_size: Vec2) -> Self {
+        self.minimap_min_viewport = min_size;
         self
     }
 }

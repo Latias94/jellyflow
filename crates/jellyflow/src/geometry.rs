@@ -206,6 +206,18 @@ impl CanvasRect {
             && a_max.y >= other.origin.y
     }
 
+    /// Returns `true` when `other` lies completely within this rectangle (inclusive of edges).
+    #[must_use]
+    pub fn contains_rect(self, other: Self) -> bool {
+        let (Some(a_max), Some(b_max)) = (self.checked_max(), other.checked_max()) else {
+            return false;
+        };
+        self.origin.x <= other.origin.x
+            && self.origin.y <= other.origin.y
+            && a_max.x >= b_max.x
+            && a_max.y >= b_max.y
+    }
+
     #[must_use]
     pub fn expand(self, padding: f32) -> Option<Self> {
         if !padding.is_finite() || padding < 0.0 || !self.is_finite() {

@@ -25,7 +25,10 @@ use crate::view::{CanvasView, Selection, SelectionMode};
 use crate::viewport::{ViewportConstraints, pan_viewport, zoom_viewport};
 
 use self::connect::CycleReachCache;
-pub use self::drop_zone::{DropIntent, DropPreview, DropZoneConfig, evaluate_drop_zone};
+pub use self::drop_zone::{
+    DropIntent, DropMergeMode, DropPreview, DropZoneConfig, evaluate_drop_zone,
+    evaluate_drop_zone_with_modifiers,
+};
 use self::snap::{AlignmentSnapLocks, auto_pan_velocity, opposite_side};
 pub use self::types::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, CanvasPressAction, ChangeOrigin,
@@ -155,6 +158,7 @@ pub struct CanvasController {
     pub tool_mode: ToolMode,
     mode: InteractionMode,
     hovered_node: Option<NodeId>,
+    hovered_backdrop_interior: bool,
     hovered_edge: Option<EdgeId>,
     hovered_port: Option<PortId>,
 }
@@ -174,6 +178,7 @@ impl CanvasController {
             tool_mode: ToolMode::Select,
             mode: InteractionMode::Idle,
             hovered_node: None,
+            hovered_backdrop_interior: false,
             hovered_edge: None,
             hovered_port: None,
         }
@@ -182,6 +187,18 @@ impl CanvasController {
     #[must_use]
     pub fn is_idle(&self) -> bool {
         matches!(self.mode, InteractionMode::Idle)
+    }
+
+    /// True when no drag/marquee/resize/connect gesture has crossed its activation threshold yet.
+    #[must_use]
+    pub fn is_pending_click_or_idle(&self) -> bool {
+        matches!(
+            self.mode,
+            InteractionMode::Idle
+                | InteractionMode::PendingNodeDrag { .. }
+                | InteractionMode::PendingMarquee { .. }
+                | InteractionMode::PendingLasso { .. }
+        )
     }
 
     /// True when the controller is actively capturing a held pointer gesture.
@@ -239,7 +256,9 @@ impl CanvasController {
                 ToolMode::Select => {
                     if self.hovered_port.is_some() {
                         CursorHint::Crosshair
-                    } else if self.hovered_node.is_some() || self.hovered_edge.is_some() {
+                    } else if (self.hovered_node.is_some() && !self.hovered_backdrop_interior)
+                        || self.hovered_edge.is_some()
+                    {
                         CursorHint::Pointer
                     } else {
                         CursorHint::Default
@@ -272,6 +291,9 @@ impl CanvasController {
         let changed =
             self.hovered_node != node || self.hovered_edge != edge || self.hovered_port != port;
         self.hovered_node = node;
+        if node.is_none() {
+            self.hovered_backdrop_interior = false;
+        }
         self.hovered_edge = edge;
         self.hovered_port = port;
         changed
@@ -281,6 +303,9 @@ impl CanvasController {
     pub fn prune_hover<S: GraphSource + ?Sized>(&mut self, source: &S, view: &CanvasView) {
         (self.hovered_node, self.hovered_edge, self.hovered_port) =
             self.visible_hover(source, view);
+        if self.hovered_node.is_none() {
+            self.hovered_backdrop_interior = false;
+        }
     }
 
     fn visible_hover<S: GraphSource + ?Sized>(

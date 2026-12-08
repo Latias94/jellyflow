@@ -3,13 +3,14 @@
 
 use jellyflow::{
     AxisSize, BranchSide, CanvasEngine, CanvasEvent, CanvasKeyAction, CanvasPoint, CanvasRect,
-    CanvasSize, CanvasView, ChangeOrigin, DropIntent, DropZoneConfig, Edge, EdgeAnchor,
-    EdgeEndpointPosition, EdgeId, EdgeKind, EdgeMarkerKind, EdgePathRef, EdgePosition, EdgeRoute,
-    FloatingStrategy, Graph, GraphPolicy, GraphSource, GraphStore, HandlePosition,
-    InteractionConfig, LayoutAnimator, MeasurementKind, ModifiersState, Node, NodeExtent, NodeLod,
-    NodeSizing, PathCommand, PointerButton, PointerCaptureEffect, Port, PortCapacity,
-    PortDirection, PortId, RenderLayoutOptions, ResizeHandle, SelectionMode, ToolMode, ViewPoint,
-    ViewSize, ViewportTransform, evaluate_drop_zone, resolve_edge_path,
+    CanvasSize, CanvasView, ChangeOrigin, CursorHint, DropIntent, DropMergeMode, DropZoneConfig,
+    Edge, EdgeAnchor, EdgeEndpointPosition, EdgeId, EdgeKind, EdgeMarkerKind, EdgePathRef,
+    EdgePosition, EdgeRoute, FloatingStrategy, Graph, GraphPolicy, GraphSource, GraphStore,
+    HandlePosition, InputPreset, InteractionConfig, LayoutAnimator, MeasurementKind,
+    ModifiersState, Node, NodeExtent, NodeLod, NodeSizing, PathCommand, PointerButton,
+    PointerCaptureEffect, Port, PortCapacity, PortDirection, PortId, RenderLayoutOptions,
+    ResizeHandle, SelectionMode, ToolMode, ViewPoint, ViewSize, ViewportTransform,
+    evaluate_drop_zone, evaluate_drop_zone_with_modifiers, resolve_edge_path,
 };
 
 const VP: ViewSize = ViewSize::new(1200.0, 800.0);
@@ -1032,4 +1033,462 @@ fn knife_release_flick_slices_final_segment_and_skips_proxied_edges() {
         vec![direct_edge],
         "release flick must cut direct_edge and ignore proxied_edge"
     );
+}
+
+#[test]
+fn container_frame_header_drag_and_interior_marquee_excludes_enclosing_frame() {
+    let mut graph = Graph::<&str, (), ()>::new();
+    let mut frame_node = Node::new("frame", CanvasPoint::new(40.0, 40.0), "Section")
+        .with_z_index(-1)
+        .with_sizing(NodeSizing::fixed(460.0, 340.0));
+    frame_node.is_container = true;
+    let frame = graph.add_node(frame_node);
+    let card_a = graph.add_node(
+        Node::new("card", CanvasPoint::new(100.0, 120.0), "Card A")
+            .with_container(frame)
+            .with_sizing(NodeSizing::fixed(120.0, 70.0)),
+    );
+    let card_b = graph.add_node(
+        Node::new("card", CanvasPoint::new(260.0, 120.0), "Card B")
+            .with_container(frame)
+            .with_sizing(NodeSizing::fixed(120.0, 70.0)),
+    );
+
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    let policy = GraphPolicy::default();
+
+    // 1. Hovering header vs. empty interior updates CursorHint accurately.
+    let _ = engine.session.on_pointer_move(
+        &store,
+        &mut engine.view,
+        ViewPoint::new(120.0, 56.0),
+        VP,
+        &policy,
+        None,
+    );
+    assert_eq!(
+        engine.session.controller().cursor_hint(),
+        CursorHint::Pointer
+    );
+
+    let _ = engine.session.on_pointer_move(
+        &store,
+        &mut engine.view,
+        ViewPoint::new(120.0, 260.0),
+        VP,
+        &policy,
+        None,
+    );
+    assert_eq!(
+        engine.session.controller().cursor_hint(),
+        CursorHint::Default
+    );
+
+    // 2. Plain click in interior still selects the frame without moving it.
+    let _ = engine.session.on_node_drag_down(
+        &store,
+        &mut engine.view,
+        frame,
+        ViewPoint::new(120.0, 260.0),
+        ModifiersState::default(),
+        &policy,
+    );
+    let up = engine.session.on_pointer_up(
+        &store,
+        &mut engine.view,
+        Some(PointerButton::Left),
+        ViewPoint::new(120.0, 260.0),
+        &policy,
+        None,
+    );
+    assert!(up.batch.is_empty());
+    assert!(engine.view.selection.nodes.contains(&frame));
+    assert_eq!(
+        store.graph().nodes[&frame].pos,
+        CanvasPoint::new(40.0, 40.0)
+    );
+
+    // 3. Dragging inside interior starts Marquee and selects inner cards ONLY (excludes enclosing frame).
+    let _ = engine.session.on_node_drag_down(
+        &store,
+        &mut engine.view,
+        frame,
+        ViewPoint::new(80.0, 100.0),
+        ModifiersState::default(),
+        &policy,
+    );
+    let _ = engine.session.on_pointer_move(
+        &store,
+        &mut engine.view,
+        ViewPoint::new(400.0, 220.0),
+        VP,
+        &policy,
+        None,
+    );
+    assert!(
+        engine
+            .session
+            .presentation(&store, &engine.view)
+            .marquee_rect
+            .is_some()
+    );
+    let up_marquee = engine.session.on_pointer_up(
+        &store,
+        &mut engine.view,
+        Some(PointerButton::Left),
+        ViewPoint::new(400.0, 220.0),
+        &policy,
+        None,
+    );
+    assert!(up_marquee.batch.is_empty());
+    assert!(engine.view.selection.nodes.contains(&card_a));
+    assert!(engine.view.selection.nodes.contains(&card_b));
+    assert!(
+        !engine.view.selection.nodes.contains(&frame),
+        "marquee completely inside an enclosing frame must not select the frame itself"
+    );
+    assert_eq!(
+        store.graph().nodes[&frame].pos,
+        CanvasPoint::new(40.0, 40.0)
+    );
+
+    // 4. Dragging the frame header (y = 54) moves the frame and its members together.
+    let _ = engine.session.on_node_drag_down(
+        &store,
+        &mut engine.view,
+        frame,
+        ViewPoint::new(120.0, 54.0),
+        ModifiersState::default(),
+        &policy,
+    );
+    let _ = engine.session.on_pointer_move(
+        &store,
+        &mut engine.view,
+        ViewPoint::new(170.0, 84.0),
+        VP,
+        &policy,
+        None,
+    );
+    let up_header = engine.session.on_pointer_up(
+        &store,
+        &mut engine.view,
+        Some(PointerButton::Left),
+        ViewPoint::new(170.0, 84.0),
+        &policy,
+        None,
+    );
+    assert!(!up_header.batch.is_empty());
+    store.apply_changes(up_header.changes()).unwrap();
+    engine.sync(&store);
+    assert_eq!(
+        store.graph().nodes[&frame].pos,
+        CanvasPoint::new(90.0, 70.0)
+    );
+    assert_eq!(
+        store.graph().nodes[&card_a].pos,
+        CanvasPoint::new(150.0, 150.0)
+    );
+    assert_eq!(
+        store.graph().nodes[&card_b].pos,
+        CanvasPoint::new(310.0, 150.0)
+    );
+
+    // 5. Dragging the frame's outer right border strip (x = 90 + 460 - 4 = 546) also moves the frame.
+    let _ = engine.session.on_node_drag_down(
+        &store,
+        &mut engine.view,
+        frame,
+        ViewPoint::new(546.0, 260.0),
+        ModifiersState::default(),
+        &policy,
+    );
+    let _ = engine.session.on_pointer_move(
+        &store,
+        &mut engine.view,
+        ViewPoint::new(566.0, 260.0),
+        VP,
+        &policy,
+        None,
+    );
+    let up_border = engine.session.on_pointer_up(
+        &store,
+        &mut engine.view,
+        Some(PointerButton::Left),
+        ViewPoint::new(566.0, 260.0),
+        &policy,
+        None,
+    );
+    store.apply_changes(up_border.changes()).unwrap();
+    engine.sync(&store);
+    assert_eq!(
+        store.graph().nodes[&frame].pos,
+        CanvasPoint::new(110.0, 70.0)
+    );
+
+    // 6. Opt-out (`container_drag_header_height = None`): plain interior drags frame, Shift+Drag forces marquee.
+    engine.session.controller_mut().config = engine
+        .session
+        .controller()
+        .config
+        .with_container_drag_header_height(None);
+    engine.view.selection.clear();
+    let shift = ModifiersState {
+        shift: true,
+        ..Default::default()
+    };
+    let _ = engine.session.on_node_drag_down(
+        &store,
+        &mut engine.view,
+        frame,
+        ViewPoint::new(150.0, 130.0),
+        shift,
+        &policy,
+    );
+    let _ = engine.session.on_pointer_move(
+        &store,
+        &mut engine.view,
+        ViewPoint::new(470.0, 260.0),
+        VP,
+        &policy,
+        None,
+    );
+    assert!(
+        engine
+            .session
+            .presentation(&store, &engine.view)
+            .marquee_rect
+            .is_some(),
+        "Shift+Drag inside frame must force marquee even when header-only drag is disabled"
+    );
+    let _ = engine.session.on_pointer_up(
+        &store,
+        &mut engine.view,
+        Some(PointerButton::Left),
+        ViewPoint::new(470.0, 260.0),
+        &policy,
+        None,
+    );
+    assert!(engine.view.selection.nodes.contains(&card_a));
+    assert!(engine.view.selection.nodes.contains(&card_b));
+    assert!(!engine.view.selection.nodes.contains(&frame));
+}
+
+#[test]
+fn drop_zone_tightened_merge_alt_only_and_dify_right_ctrl_cut() {
+    let mut graph = Graph::<&str, (), ()>::new();
+    let target = graph.add_node(
+        Node::new("card", CanvasPoint::new(200.0, 100.0), "Target")
+            .with_sizing(NodeSizing::fixed(200.0, 100.0)),
+    );
+    let dragged = graph.add_node(
+        Node::new("card", CanvasPoint::new(20.0, 100.0), "Dragged")
+            .with_sizing(NodeSizing::fixed(100.0, 60.0)),
+    );
+    let wire_dst = graph.add_node(
+        Node::new("card", CanvasPoint::new(520.0, 100.0), "WireDst")
+            .with_sizing(NodeSizing::fixed(100.0, 60.0)),
+    );
+    let wire = graph.add_edge(Edge::between_nodes(target, wire_dst));
+
+    let store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+
+    // 1. Default drag thresholds are raised (4px node/connection, 5px canvas).
+    let defaults = InteractionConfig::default();
+    assert_eq!(defaults.node_drag_threshold_px, 4.0);
+    assert_eq!(defaults.connection_drag_threshold_px, 4.0);
+    assert_eq!(defaults.canvas_drag_threshold_px, 5.0);
+
+    // 2. Default DropZoneConfig::mindmap() shrinks center MergeInto to [0.36, 0.64] (28% wide).
+    let dragged_set: rustc_hash::FxHashSet<_> = [dragged].into_iter().collect();
+    let mindmap_cfg = DropZoneConfig::mindmap();
+    assert!((mindmap_cfg.child_edge_ratio - 0.36).abs() < 1e-6);
+    assert_eq!(mindmap_cfg.merge_mode, DropMergeMode::CenterZone);
+    // u = 0.32 -> x = 200 + 64 = 264, y = 150 (middle vertically) => AsChild Left (previously MergeInto).
+    let left_child = evaluate_drop_zone(
+        &store,
+        &engine.view,
+        CanvasPoint::new(264.0, 150.0),
+        &dragged_set,
+        mindmap_cfg,
+    );
+    assert_eq!(
+        left_child.intent,
+        DropIntent::AsChild {
+            parent: target,
+            side: BranchSide::Left,
+        }
+    );
+    // u = 0.68 -> x = 200 + 136 = 336 => AsChild Right (previously MergeInto).
+    let right_child = evaluate_drop_zone(
+        &store,
+        &engine.view,
+        CanvasPoint::new(336.0, 150.0),
+        &dragged_set,
+        mindmap_cfg,
+    );
+    assert_eq!(
+        right_child.intent,
+        DropIntent::AsChild {
+            parent: target,
+            side: BranchSide::Right,
+        }
+    );
+    // u = 0.50 -> x = 300 => MergeInto.
+    let center_merge = evaluate_drop_zone(
+        &store,
+        &engine.view,
+        CanvasPoint::new(300.0, 150.0),
+        &dragged_set,
+        mindmap_cfg,
+    );
+    assert_eq!(center_merge.intent, DropIntent::MergeInto { target });
+
+    // 3. DropMergeMode::AltOnly requires Alt for MergeInto (both node drag & external drag).
+    let alt_cfg = DropZoneConfig::mindmap().with_merge_mode(DropMergeMode::AltOnly);
+    let center_no_alt = evaluate_drop_zone_with_modifiers(
+        &store,
+        &engine.view,
+        CanvasPoint::new(305.0, 150.0),
+        &dragged_set,
+        alt_cfg,
+        ModifiersState::default(),
+    );
+    assert_eq!(
+        center_no_alt.intent,
+        DropIntent::AsChild {
+            parent: target,
+            side: BranchSide::Right,
+        }
+    );
+    let alt_mods = ModifiersState {
+        alt: true,
+        ..Default::default()
+    };
+    let center_with_alt = evaluate_drop_zone_with_modifiers(
+        &store,
+        &engine.view,
+        CanvasPoint::new(305.0, 150.0),
+        &dragged_set,
+        alt_cfg,
+        alt_mods,
+    );
+    assert_eq!(center_with_alt.intent, DropIntent::MergeInto { target });
+
+    // Verify modifier-aware live external drag move & drop honor AltOnly.
+    engine.session.controller_mut().config.drop_zone = alt_cfg;
+    let _ = engine.session.on_external_drag_enter(
+        &store,
+        &engine.view,
+        ViewPoint::new(305.0, 150.0),
+        Some("excerpt-1".into()),
+    );
+    let _ = engine.session.on_external_drag_move_with_modifiers(
+        &store,
+        &engine.view,
+        ViewPoint::new(305.0, 150.0),
+        VP,
+        ModifiersState::default(),
+    );
+    assert_eq!(
+        engine
+            .session
+            .drop_preview(&store, &engine.view)
+            .unwrap()
+            .intent,
+        DropIntent::AsChild {
+            parent: target,
+            side: BranchSide::Right,
+        }
+    );
+    let _ = engine.session.on_external_drag_move_with_modifiers(
+        &store,
+        &engine.view,
+        ViewPoint::new(305.0, 150.0),
+        VP,
+        alt_mods,
+    );
+    assert_eq!(
+        engine
+            .session
+            .drop_preview(&store, &engine.view)
+            .unwrap()
+            .intent,
+        DropIntent::MergeInto { target }
+    );
+    let ext_drop = engine.session.on_external_drag_drop_with_modifiers(
+        &store,
+        &engine.view,
+        ViewPoint::new(305.0, 150.0),
+        alt_mods,
+    );
+    assert!(ext_drop.events.iter().any(|ev| matches!(
+        ev,
+        CanvasEvent::DropCommitted {
+            preview,
+            external_payload_id: Some(id),
+            ..
+        } if preview.intent == DropIntent::MergeInto { target } && id == "excerpt-1"
+    )));
+
+    // 4. InputPreset::Dify disables implicit Ctrl+RightDrag edge cutting by default;
+    //    `set_right_ctrl_cut(true)` re-enables it, while Blueprint keeps it enabled.
+    let policy = GraphPolicy::default();
+    let ctrl_mods = ModifiersState {
+        control: true,
+        ..Default::default()
+    };
+    engine.session.set_preset(InputPreset::Dify);
+    assert!(!engine.session.bindings().right_ctrl_cut);
+    let _ = engine.session.on_canvas_pointer_down(
+        &store,
+        &mut engine.view,
+        PointerButton::Right,
+        ViewPoint::new(460.0, 40.0),
+        ctrl_mods,
+        &policy,
+    );
+    let dify_up = engine.session.on_pointer_up(
+        &store,
+        &mut engine.view,
+        Some(PointerButton::Right),
+        ViewPoint::new(460.0, 220.0),
+        &policy,
+        None,
+    );
+    assert!(
+        !dify_up
+            .events
+            .iter()
+            .any(|e| matches!(e, CanvasEvent::EdgesCut { .. })),
+        "Dify preset must not implicitly cut edges on Ctrl+RightDrag"
+    );
+
+    engine.session.set_right_ctrl_cut(true);
+    let _ = engine.session.on_canvas_pointer_down(
+        &store,
+        &mut engine.view,
+        PointerButton::Right,
+        ViewPoint::new(460.0, 40.0),
+        ctrl_mods,
+        &policy,
+    );
+    let enabled_up = engine.session.on_pointer_up(
+        &store,
+        &mut engine.view,
+        Some(PointerButton::Right),
+        ViewPoint::new(460.0, 220.0),
+        &policy,
+        None,
+    );
+    assert!(enabled_up.events.iter().any(|e| matches!(
+        e,
+        CanvasEvent::EdgesCut { edges } if edges.contains(&wire)
+    )));
+
+    engine.session.set_preset(InputPreset::Blueprint);
+    assert!(engine.session.bindings().right_ctrl_cut);
 }

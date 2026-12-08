@@ -79,19 +79,27 @@ impl CanvasController {
                     self.config.connection_acquire_radius_px * 0.7,
                     self.config.edge_pick_radius_px,
                 );
-                let (next_node, next_edge, next_port) = match target {
+                let (next_node, next_edge, next_port, next_backdrop_interior) = match target {
                     CanvasHitTarget::Port(port) => {
                         let owner = source.port(port).map(|p| p.node);
-                        (owner, None, Some(port))
+                        (owner, None, Some(port), false)
                     }
-                    CanvasHitTarget::ForegroundNode(node) | CanvasHitTarget::BackdropNode(node) => {
-                        (Some(node), None, None)
+                    CanvasHitTarget::ForegroundNode(node) => (Some(node), None, None, false),
+                    CanvasHitTarget::BackdropNode(node) => {
+                        let interior = view.node_rect(source, node).is_some_and(|rect| {
+                            !self
+                                .config
+                                .hits_container_drag_handle(rect, pos, view.viewport)
+                        });
+                        (Some(node), None, None, interior)
                     }
-                    CanvasHitTarget::Edge(edge) => (None, Some(edge), None),
-                    CanvasHitTarget::Background => (None, None, None),
+                    CanvasHitTarget::Edge(edge) => (None, Some(edge), None, false),
+                    CanvasHitTarget::Background => (None, None, None, false),
                 };
-                let changed = self.set_hover(next_node, next_edge, next_port);
-                let events = if changed {
+                let hover_changed = self.set_hover(next_node, next_edge, next_port);
+                let interior_changed = self.hovered_backdrop_interior != next_backdrop_interior;
+                self.hovered_backdrop_interior = next_backdrop_interior;
+                let events = if hover_changed {
                     vec![CanvasEvent::HoverChanged {
                         node: next_node,
                         edge: next_edge,
@@ -103,7 +111,7 @@ impl CanvasController {
                 InteractionOutput {
                     events,
                     cursor: self.cursor_hint(),
-                    needs_redraw: changed,
+                    needs_redraw: hover_changed || interior_changed,
                     ..InteractionOutput::default()
                 }
             }
@@ -230,6 +238,7 @@ impl CanvasController {
                         &branch_excluded,
                         &container_excluded,
                         self.config.drop_zone,
+                        modifiers,
                     )
                 });
                 self.mode = InteractionMode::DraggingNodes {
@@ -341,6 +350,7 @@ impl CanvasController {
                         branch_excluded,
                         container_excluded,
                         self.config.drop_zone,
+                        modifiers,
                     )
                 });
                 InteractionOutput {

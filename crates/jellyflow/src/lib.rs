@@ -34,9 +34,10 @@ pub use input::{
 };
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, CanvasKeyAction,
-    CanvasPressAction, ChangeOrigin, ConnectionPreview, CursorHint, DropIntent, DropPreview,
-    DropZoneConfig, EdgeBendPreview, InteractionConfig, InteractionOutput, InteractionPresentation,
-    NodeResizePreview, ResizeHandle, ToolMode, WireDrop, evaluate_drop_zone,
+    CanvasPressAction, ChangeOrigin, ConnectionPreview, CursorHint, DropIntent, DropMergeMode,
+    DropPreview, DropZoneConfig, EdgeBendPreview, InteractionConfig, InteractionOutput,
+    InteractionPresentation, NodeResizePreview, ResizeHandle, ToolMode, WireDrop,
+    evaluate_drop_zone, evaluate_drop_zone_with_modifiers,
 };
 pub use model::{
     AxisSize, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,

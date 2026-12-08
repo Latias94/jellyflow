@@ -24,8 +24,10 @@ pub use align::{
     distribute_nodes, distribute_nodes_in_view, group_bounds_for_nodes, group_bounds_in_view,
 };
 pub use containers::{
-    fit_containers_after_moves, fit_containers_in_view, fit_containers_to_members,
-    fit_containers_with_sizes,
+    ContainerFitMode, fit_containers_after_moves, fit_containers_after_moves_with_mode,
+    fit_containers_in_view, fit_containers_in_view_with_mode, fit_containers_to_members,
+    fit_containers_to_members_with_mode, fit_containers_with_sizes,
+    fit_containers_with_sizes_with_mode,
 };
 pub use flextree::FlexTreeScratch;
 #[cfg(feature = "shoal")]
@@ -144,6 +146,8 @@ pub struct LayoutOptions {
     pub mindmap_mode: MindMapMode,
     /// Padding applied around members of compound container frames during layout.
     pub group_padding: GroupPadding,
+    /// Sizing policy applied by [`LayoutResult::into_fitted_geometry_changes`] (`Tight` or `ExpandOnly`).
+    pub container_fit_mode: ContainerFitMode,
     /// Include standalone container frames, which whole-canvas layout normally skips.
     /// Compound backends include membership and edge endpoints automatically.
     pub include_containers: bool,
@@ -168,6 +172,7 @@ impl Default for LayoutOptions {
             anchor_node: None,
             mindmap_mode: MindMapMode::default(),
             group_padding: GroupPadding::default(),
+            container_fit_mode: ContainerFitMode::default(),
             include_containers: false,
             swimlane_order: Vec::new(),
             max_work_steps: None,
@@ -310,6 +315,12 @@ impl LayoutOptions {
     }
 
     #[must_use]
+    pub const fn with_container_fit_mode(mut self, mode: ContainerFitMode) -> Self {
+        self.container_fit_mode = mode;
+        self
+    }
+
+    #[must_use]
     pub const fn with_include_containers(mut self, include: bool) -> Self {
         self.include_containers = include;
         self
@@ -443,7 +454,13 @@ impl LayoutResult {
                 .copied()
                 .filter(|placed| !occupied_containers.contains(&placed.node)),
         );
-        let fit_edits = fit_containers_to_members(source, &members_only, options, padding);
+        let fit_edits = fit_containers_to_members_with_mode(
+            source,
+            &members_only,
+            options,
+            padding,
+            options.container_fit_mode,
+        );
 
         let mut moves: Vec<(NodeId, CanvasPoint)> = self
             .nodes

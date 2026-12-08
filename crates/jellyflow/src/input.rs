@@ -132,7 +132,7 @@ impl InputBindings {
                 middle_button_pan: true,
                 right_button_pan: false,
                 space_left_pan: true,
-                right_ctrl_cut: true,
+                right_ctrl_cut: false,
                 connect_on_click: true,
                 branch_shortcuts: true,
                 wheel_zoom_sensitivity: 0.005,
@@ -299,6 +299,11 @@ impl CanvasInputSession {
 
     pub fn set_context_menu_enabled(&mut self, enabled: bool) {
         self.context_menu_enabled = enabled;
+    }
+
+    /// Enables or disables implicit `Ctrl + RightDrag` edge-cutting knife gestures.
+    pub fn set_right_ctrl_cut(&mut self, enabled: bool) {
+        self.bindings.right_ctrl_cut = enabled;
     }
 
     #[must_use]
@@ -579,9 +584,30 @@ impl CanvasInputSession {
         pos: ViewPoint,
         viewport_size: ViewSize,
     ) -> SessionEffects {
-        let output = self
-            .controller
-            .on_external_drag_move(source, view, pos, viewport_size);
+        self.on_external_drag_move_with_modifiers(
+            source,
+            view,
+            pos,
+            viewport_size,
+            ModifiersState::default(),
+        )
+    }
+
+    pub fn on_external_drag_move_with_modifiers<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+        viewport_size: ViewSize,
+        modifiers: ModifiersState,
+    ) -> SessionEffects {
+        let output = self.controller.on_external_drag_move_with_modifiers(
+            source,
+            view,
+            pos,
+            viewport_size,
+            modifiers,
+        );
         self.auto_pan_active = output.needs_tick;
         self.finish(output)
     }
@@ -592,8 +618,20 @@ impl CanvasInputSession {
         view: &CanvasView,
         pos: ViewPoint,
     ) -> SessionEffects {
+        self.on_external_drag_drop_with_modifiers(source, view, pos, ModifiersState::default())
+    }
+
+    pub fn on_external_drag_drop_with_modifiers<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+        modifiers: ModifiersState,
+    ) -> SessionEffects {
         self.auto_pan_active = false;
-        let output = self.controller.on_external_drag_drop(source, view, pos);
+        let output = self
+            .controller
+            .on_external_drag_drop_with_modifiers(source, view, pos, modifiers);
         self.finish(output)
     }
 
@@ -736,6 +774,35 @@ impl CanvasInputSession {
                 policy,
                 None,
             );
+        }
+        if let Some(facts) = source.node(node)
+            && (facts.is_container || facts.z_index < 0)
+        {
+            let in_handle = view.node_rect(source, node).is_none_or(|rect| {
+                self.controller
+                    .config
+                    .hits_container_drag_handle(rect, pos, view.viewport)
+            });
+            // Pressing inside a container/backdrop frame's empty interior (or Shift+press when
+            // full-body frame drag is enabled) enters PendingMarquee: plain clicks still select
+            // the frame, while dragging box-selects cards inside the frame.
+            let interior_marquee = !in_handle
+                || (modifiers.shift
+                    && self
+                        .controller
+                        .config
+                        .container_drag_header_height
+                        .is_none());
+            if interior_marquee {
+                return self.on_canvas_pointer_down(
+                    source,
+                    view,
+                    PointerButton::Left,
+                    pos,
+                    modifiers,
+                    policy,
+                );
+            }
         }
         let mode = self.bindings.selection_mode(modifiers);
         let carry_members = (self.controller.config.carry_container_members
