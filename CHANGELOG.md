@@ -4,6 +4,33 @@ All notable changes to Jellyflow are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-08
+
+Backward-compatible interaction polish and layout ergonomics across `jellyflow`, `jellyflow-layout`, `jellyflow-gpui`, and `jellyflow-egui`.
+
+### Added
+- **Header/border frame drag & interior marquee** (`jellyflow`):
+  - Added `InteractionConfig::container_drag_header_height` (default `Some(36.0)`), `container_drag_border_px` (default `8.0`), builders `with_container_drag_header_height` / `with_container_drag_border_px`, `hits_container_drag_handle`, and `CanvasRect::contains_rect`.
+  - Dragging a container frame's header or outer border moves the frame and its members; clicking empty interior space selects the frame while dragging starts Marquee selection excluding the enclosing frame; `Shift+Drag` forces marquee even when header-only drag is disabled.
+- **Modifier-aware drop-zone merging** (`jellyflow`, `jellyflow-gpui`, `jellyflow-egui`):
+  - Added `DropMergeMode::{CenterZone, AltOnly, Disabled}`, `DropZoneConfig` builders (`with_merge_mode`, `with_sibling_band_ratio`, `with_child_edge_ratio`, `with_gap_probe_margin`), `evaluate_drop_zone_with_modifiers`, and `on_external_drag_move_with_modifiers` / `on_external_drag_drop_with_modifiers` with live modifier forwarding in both GPUI and egui adapters.
+- **Expand-only container fitting** (`jellyflow-layout`):
+  - Added `ContainerFitMode::{Tight, ExpandOnly}`, `fit_containers_{in_view,after_moves,with_sizes,to_members}_with_mode`, and `LayoutOptions::with_container_fit_mode` so user-resized non-empty frames expand only along protruding edges without snapping back.
+- **Configurable minimap narrow-viewport auto-hide** (`jellyflow-gpui`, `jellyflow-egui`):
+  - Added `CanvasAppearance::minimap_min_viewport` (default `420x260`) and `.with_minimap_min_viewport(...)` in both adapters.
+- **Explicit right-ctrl cut toggle** (`jellyflow`):
+  - Added `CanvasInputSession::set_right_ctrl_cut(bool)` so hosts can enable or disable `Ctrl+RightDrag` knife cutting independently of input presets.
+
+### Changed
+- **Higher default drag thresholds** (`jellyflow`): raised `InteractionConfig::default()` thresholds to `4.0px` (`node_drag_threshold_px`, `connection_drag_threshold_px`) and `5.0px` (`canvas_drag_threshold_px`) to prevent jitter-induced accidental drags.
+- **Tighter `DropZoneConfig::mindmap()` merge target** (`jellyflow`): increased default `child_edge_ratio` from `0.28` to `0.36`, narrowing the center `MergeInto` zone from `44%x52%` to `28%x52%` so child-reparent drops rarely mis-trigger card merges; differentiated `AsChild` vs. `MergeInto` drop preview visuals in `jellyflow-egui`.
+- **Safer `InputPreset::Dify` right-drag default** (`jellyflow`): defaulted `right_ctrl_cut` to `false` in `InputPreset::Dify` (keeping `InputPreset::Blueprint` at `true`).
+
+### Fixed
+- **Release-confirmed double-click** (`jellyflow-gpui`, `jellyflow-egui`): deferred `NodeDoubleClicked` and `CanvasDoubleClicked` dispatch from `mouse_down` to `mouse_up` after verifying no drag, multi-touch, or gesture cancellation occurred, eliminating false double-clicks on rapid click-then-drag gestures.
+
+---
+
 ## [0.7.0] - 2026-12-07
 
 Major architectural generation introducing tri-axis topology, native `O(N)` `FlexTree` + `Shoal` layout, unstyled `jellyflow-gpui` (`gpui-kit`) and `jellyflow-egui` (`egui 0.38`, Native + WebAssembly) adapters, and the live WebAssembly playground at <https://frankorz.com/jellyflow/demo/>.
@@ -99,6 +126,7 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
+[0.7.1]: https://github.com/Latias94/jellyflow/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Latias94/jellyflow/compare/v0.4.0...v0.7.0
 [0.4.0]: https://github.com/Latias94/jellyflow/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Latias94/jellyflow/compare/v0.2.0...v0.3.0
