@@ -4,6 +4,19 @@ All notable changes to Jellyflow are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-09
+
+Upgrades the GPUI stack to `gpui-kit 0.13.0` (`gpui-pre 0.3.16` and `gpui-fast 0.1.22`) across `jellyflow-gpui` and the GPUI showcases.
+
+### Breaking Changes
+- **`gpui-kit 0.13.0` public dependency upgrade** (`jellyflow-gpui`): upgraded `gpui-kit` from `0.12.0` to `0.13.0` (`gpui-pre 0.3.16` / `gpui-fast 0.1.22`). Downstream apps using `jellyflow-gpui` should upgrade their `gpui-kit` dependency to `0.13` (notably adapting `gpui_kit::open_window` calls to its new async `Task` API).
+
+### Changed
+- **Async window startup in GPUI showcases** (`examples/study-canvas`, `examples/shader-graph`): updated `gpui_kit::open_window` callers to await the returned `Task` and activate the window asynchronously.
+- **Headless GPUI test mounting** (`jellyflow-gpui`): migrated `adapter_smoke` window setup to synchronous `TestAppContext::open_window` for parity across `gpui-pre 0.3.16` and `gpui-fast 0.1.22`.
+
+---
+
 ## [0.7.1] - 2026-12-08
 
 Backward-compatible interaction polish and layout ergonomics across `jellyflow`, `jellyflow-layout`, `jellyflow-gpui`, and `jellyflow-egui`.

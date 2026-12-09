@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "egui-studio"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "egui",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "jellyflow"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "rustc-hash 2.1.4",
  "serde",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "jellyflow-egui"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "egui",
  "jellyflow",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "jellyflow-layout"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "jellyflow",
  "merman-layout-shoal",

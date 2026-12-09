@@ -5,7 +5,7 @@ use gpui_kit::base::{ElementExt as _, TextSelection};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, InteractiveElement as _,
     Keystroke, Modifiers, ParentElement as _, Point, StatefulInteractiveElement as _, Styled as _,
-    TestAppContext, VisualTestContext, WindowBounds, WindowOptions, div, hsla, px, size,
+    TestAppContext, VisualTestContext, div, hsla, px, size,
 };
 use jellyflow::{
     CanvasEvent, CanvasPoint, ChangeApplyReport, ChangeBatch, ConnectionEndpoint, Edge, EdgeAnchor,
@@ -27,27 +27,8 @@ fn mount_canvas<S: CanvasDataSource>(
     cx: &mut TestAppContext,
     canvas_builder: impl FnOnce(&mut gpui_kit::Context<FlowCanvas<S>>) -> FlowCanvas<S> + 'static,
 ) -> (AnyWindowHandle, VisualTestContext, Entity<FlowCanvas<S>>) {
-    let bounds = Bounds {
-        origin: Point::default(),
-        size: size(px(900.0), px(640.0)),
-    };
-    let (window, canvas) = cx.update(|cx| {
-        let mut canvas_slot: Option<Entity<FlowCanvas<S>>> = None;
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |_window, cx| {
-                    let entity = cx.new(canvas_builder);
-                    canvas_slot = Some(entity.clone());
-                    entity
-                },
-            )
-            .expect("open headless test window");
-        (window, canvas_slot.expect("canvas created"))
-    });
+    let window = cx.open_window(size(px(900.0), px(640.0)), |_window, cx| canvas_builder(cx));
+    let canvas = window.root(cx).expect("canvas created");
     let handle: AnyWindowHandle = window.into();
     let mut vcx = VisualTestContext::from_window(handle, cx);
     vcx.refresh().expect("refresh test window");

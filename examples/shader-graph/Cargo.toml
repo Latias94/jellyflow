@@ -1,7 +1,7 @@
 [package]
 name = "shader-graph"
 description = "Interactive PBR Shader Graph Studio showcase for Jellyflow over gpui-kit"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -12,7 +12,7 @@ gpui-pre = ["gpui-kit/gpui-pre", "jellyflow-gpui/gpui-pre"]
 gpui-fast = ["gpui-kit/gpui-fast", "jellyflow-gpui/gpui-fast"]
 
 [dependencies]
-gpui-kit = { version = "0.12.0", default-features = false, features = ["component", "assets"] }
+gpui-kit = { version = "0.13.0", default-features = false, features = ["component", "assets"] }
 jellyflow = { path = "../../crates/jellyflow" }
 jellyflow-gpui = { path = "../../crates/jellyflow-gpui", default-features = false }
 jellyflow-layout = { path = "../../crates/jellyflow-layout" }

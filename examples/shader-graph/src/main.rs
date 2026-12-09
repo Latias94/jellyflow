@@ -81,15 +81,22 @@ fn main() {
                 ..WindowOptions::default()
             };
 
-            let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
+            let state = cli.state;
+            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Jellyflow Shader Studio — PBR Shader Graph Showcase");
-                cx.new(|cx| ShaderGraphWorkspace::new(cli.state, window, cx))
-            })
-            .expect("failed to open Shader Graph showcase window");
-
-            let _ = window.update(cx, |_, window, _| {
-                window.activate_window();
+                cx.new(|cx| ShaderGraphWorkspace::new(state, window, cx))
             });
+            cx.spawn(async move |cx| {
+                let (window, _) = open_task
+                    .await
+                    .expect("failed to open Shader Graph showcase window");
+                cx.update(|cx| {
+                    let _ = window.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                });
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

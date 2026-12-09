@@ -81,15 +81,22 @@ fn main() {
                 ..WindowOptions::default()
             };
 
-            let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
+            let state = cli.state;
+            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Jellyflow Study Studio — Reading & Mindmap Showcase");
-                cx.new(|cx| StudyCanvasWorkspace::new(cli.state, window, cx))
-            })
-            .expect("failed to open Study Studio showcase window");
-
-            let _ = window.update(cx, |_, window, _| {
-                window.activate_window();
+                cx.new(|cx| StudyCanvasWorkspace::new(state, window, cx))
             });
+            cx.spawn(async move |cx| {
+                let (window, _) = open_task
+                    .await
+                    .expect("failed to open Study Studio showcase window");
+                cx.update(|cx| {
+                    let _ = window.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                });
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
