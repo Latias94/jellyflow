@@ -1,9 +1,11 @@
-use egui::{Color32, Id, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
+use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem,
-    HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, PortId,
-    ViewportTransform,
+    CanvasEvent, CanvasPoint, CanvasRect, CanvasSize, ChangeBatch, CommitError, EdgeAnchor, EdgeId,
+    EdgeKind, EdgeLabelItem, HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId,
+    NodeLayoutItem, PortId, PortMeasurement, ViewportTransform,
 };
+
+use crate::input::WidgetRegions;
 
 /// Cards use egui screen points. Scale card dimensions by `zoom` and pass the
 /// resulting socket rectangles to `track_port`.
@@ -13,9 +15,9 @@ pub struct NodeRenderContext<'a> {
     pub viewport: ViewportTransform,
     pub rect: Rect,
     pub(crate) editing: bool,
-    pub(crate) ports: Vec<MeasuredPort>,
-    pub(crate) nodrag_rects: Vec<Rect>,
-    pub(crate) nodrag_ids: Vec<Id>,
+    pub(crate) suppress_text: bool,
+    pub(crate) ports: PortMeasurement,
+    pub(crate) widgets: WidgetRegions,
     pub(crate) accessible_label: Option<String>,
     pub(crate) compatibility: &'a dyn Fn(PortId) -> Option<bool>,
 }
@@ -59,17 +61,15 @@ impl NodeRenderContext<'_> {
     /// sliders, inline editors) so primary clicks/drags inside it interact with the child widget
     /// without selecting or dragging the enclosing node card.
     pub fn nodrag(&mut self, rect: Rect) {
-        if rect.is_positive() {
-            self.nodrag_rects.push(rect);
-        }
+        self.widgets.push(rect, None, false);
     }
 
     /// Marks the full interactive hit area (`rect | interact_rect`) and widget ID of an egui
     /// [`Response`] as a `nodrag` region so clicks anywhere within egui's hit radius
     /// (`style.interaction.interact_radius`) never leak through to card selection or dragging.
     pub fn nodrag_response(&mut self, response: &Response) {
-        self.nodrag(response.rect.union(response.interact_rect));
-        self.nodrag_ids.push(response.id);
+        self.widgets
+            .push(response.interact_rect, Some(response.id), false);
     }
 
     /// Renders a non-selectable label inside a node card so drag-handle regions keep a normal
@@ -78,12 +78,11 @@ impl NodeRenderContext<'_> {
         ui.add(egui::Label::new(text).selectable(false))
     }
 
-    /// Renders genuinely selectable text inside a node card and registers its bounds as a
-    /// `nodrag` region so dragging over it selects characters (and `Cmd/Ctrl+C` copies the text)
-    /// without dragging the parent card.
+    /// Renders a text region governed by the canvas profile's `TextDragPolicy`. When the engine
+    /// grants the gesture to egui, the user can select and copy characters from the label.
     pub fn selectable_text(&mut self, ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
-        let resp = ui.add(egui::Label::new(text).selectable(true));
-        self.nodrag_response(&resp);
+        let resp = ui.add(egui::Label::new(text).selectable(!self.suppress_text));
+        self.widgets.push(resp.interact_rect, Some(resp.id), true);
         resp
     }
 
@@ -95,6 +94,12 @@ impl NodeRenderContext<'_> {
         rect: Rect,
     ) -> Response {
         self.track_port_with_label(ui, port, side, rect, None)
+    }
+
+    /// Keeps the previous socket measurements when this pass cannot report a complete port set.
+    /// A normal full card render with no `track_port` calls clears the previous set.
+    pub fn skip_port_measurement(&mut self) {
+        self.ports = PortMeasurement::Unreported;
     }
 
     /// Registers a port socket with an explicit accessibility label (e.g. `"Base Color input"`).
@@ -124,11 +129,16 @@ impl NodeRenderContext<'_> {
             CanvasSize::new(size.x, size.y),
         );
         if bounds.is_positive_finite() {
-            self.ports.push(MeasuredPort {
+            let measured = MeasuredPort {
                 id: port,
                 side,
                 rect_in_node: bounds,
-            });
+            };
+            match &mut self.ports {
+                PortMeasurement::Empty => self.ports = PortMeasurement::Measured(vec![measured]),
+                PortMeasurement::Measured(ports) => ports.push(measured),
+                _ => {}
+            }
         }
         let resp = ui.interact(rect, ui.scope_id().with(port), Sense::hover());
         let side_name = match side {
@@ -237,6 +247,8 @@ pub type EdgeStyleResolver<'a, S> = dyn FnMut(&S, EdgeStyleTarget) -> EdgeStyle 
 pub type MiniMapStyleResolver<'a, S> = dyn FnMut(&S, MiniMapNodeTarget) -> MiniMapNodeStyle + 'a;
 pub type EdgeSpliceResolver<'a, S> =
     dyn FnMut(&S, EdgeId, NodeId) -> Option<(EdgeAnchor, EdgeAnchor)> + 'a;
+pub type DropHook<'a, S> =
+    dyn FnMut(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError> + 'a;
 type OverlayRenderer<'a, S, T> = dyn FnMut(&mut Ui, &S, T) + 'a;
 
 /// An overlay's extent in unzoomed screen points and its renderer. The canvas
@@ -294,6 +306,8 @@ pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub edge_style: Option<&'a mut EdgeStyleResolver<'a, S>>,
     pub minimap_style: Option<&'a mut MiniMapStyleResolver<'a, S>>,
     pub edge_splice: Option<&'a mut EdgeSpliceResolver<'a, S>>,
+    /// Extends or rejects the engine's semantic drop batch before it reaches the command target.
+    pub before_drop: Option<&'a mut DropHook<'a, S>>,
     pub edge_label: Option<ScreenOverlay<'a, S, EdgeLabelContext>>,
     pub selection_overlay: Option<ScreenOverlay<'a, S, SelectionOverlayContext>>,
     pub node_hover_chrome: Option<ScreenOverlay<'a, S, NodeHoverChromeContext>>,
@@ -307,6 +321,7 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             edge_style: None,
             minimap_style: None,
             edge_splice: None,
+            before_drop: None,
             edge_label: None,
             selection_overlay: None,
             node_hover_chrome: None,

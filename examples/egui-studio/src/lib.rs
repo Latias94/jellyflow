@@ -299,12 +299,12 @@ mod tests {
         let mut scene = ShaderScene::new();
         assert!(!scene.store.graph().nodes.is_empty());
         assert!(!scene.store.graph().edges.is_empty());
-        let muted_ok = jellyflow_egui::set_nodes_muted_in_target(
+        let muted = scene.canvas.engine.set_nodes_muted(
             &mut scene.store,
             vec![scene.color_ramp_node],
             true,
         );
-        assert!(muted_ok);
+        assert!(matches!(muted, jellyflow::ApplyOutcome::Applied(_)));
         assert!(scene.store.graph().nodes[&scene.color_ramp_node].muted);
         assert!(scene.store.undo());
         assert!(!scene.store.graph().nodes[&scene.color_ramp_node].muted);
@@ -354,7 +354,7 @@ mod tests {
                 let sz = scene
                     .canvas
                     .engine
-                    .view
+                    .view()
                     .node_size(id)
                     .expect("card should have canonical measured size");
                 let r = egui::Rect::from_min_size(
@@ -430,9 +430,9 @@ mod tests {
         }
         // Fit All on 5,000 nodes should not clamp out at min_zoom=0.10.
         assert!(
-            scene.canvas.engine.view.viewport.zoom < 0.10,
+            scene.canvas.engine.viewport().zoom < 0.10,
             "5000-node Fit All should zoom out past 10%, got {}",
-            scene.canvas.engine.view.viewport.zoom
+            scene.canvas.engine.viewport().zoom
         );
 
         // 100% Full LOD preset centers on Cluster #0 with plenty of visible cards (never blank).
@@ -441,7 +441,7 @@ mod tests {
         run_headless_ui(&ctx, 0.25, |ui| {
             scene.ui_canvas(ui);
         });
-        let vp = scene.canvas.engine.view.viewport;
+        let vp = scene.canvas.engine.viewport();
         assert!((vp.zoom - 1.0).abs() < 1e-3);
         let visible_count = scene
             .store

@@ -5,21 +5,21 @@ use egui::{
     Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    CanvasEvent, CanvasPoint, CanvasSize, ChangeBatch, ConnectionEndpoint, ContextMenuRequest,
-    DropIntent, Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph,
-    GraphChange, GraphPolicy, GraphStore, HandlePosition, Node, NodeEmphasis, NodeId, NodeLod,
-    NodeSizing, Port, PortDirection, PortId, ToolMode, ViewportTransition,
+    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ConnectionEndpoint,
+    ContextMenuRequest, DropIntent, Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute,
+    EmphasisMode, Graph, GraphChange, GraphPolicy, GraphSource, GraphStore, HandlePosition,
+    HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port, PortCapacity, PortDirection,
+    PortId, ToolMode, ViewSize, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget,
     ExternalDragPayload, ExternalDrop, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
     MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext, ScreenOverlay,
-    SelectionOverlayContext, dissolve_node_in_target, set_nodes_locked_in_target,
-    set_nodes_muted_in_target,
+    SelectionOverlayContext,
 };
 use jellyflow_layout::{
-    GroupPadding, LayoutAlgorithm, LayoutDirection, LayoutOptions, LayoutSpacing,
-    fit_containers_after_moves, layout,
+    ContainerFitGeometry, ContainerFitOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry,
+    LayoutRequest, LayoutSpacing, ShoalOptions, fit_containers, layout,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +134,9 @@ impl ShaderNode {
 pub type ShaderGraph = Graph<ShaderNode, (), ShaderPort>;
 pub type ShaderStore = GraphStore<ShaderNode, (), ShaderPort>;
 
+// Fractional zoom rounds egui's card margins and font metrics to screen pixels.
+const LAYOUT_EPSILON: f32 = 3.0;
+
 fn validate_shader_connection(
     graph: &ShaderGraph,
     source: ConnectionEndpoint,
@@ -157,6 +160,39 @@ fn validate_shader_connection(
         ));
     }
     Ok(())
+}
+
+fn resolve_shader_splice(
+    store: &ShaderStore,
+    edge: EdgeId,
+    node: NodeId,
+) -> Option<(EdgeAnchor, EdgeAnchor)> {
+    let graph = store.graph();
+    let edge = graph.edges.get(&edge)?;
+    let source = graph.ports.get(&edge.source_anchor.port_id()?)?.data.ty;
+    let target = graph.ports.get(&edge.target_anchor.port_id()?)?.data.ty;
+    let choose = |direction, compatible: &dyn Fn(PortType) -> bool| {
+        graph
+            .ports
+            .values()
+            .filter(|port| {
+                port.node == node && port.direction == direction && compatible(port.data.ty)
+            })
+            .filter_map(|port| {
+                let occupied = store.is_port_connected(port.id);
+                (!occupied || port.capacity == PortCapacity::Multi).then_some((
+                    occupied,
+                    port.data.slot,
+                    port.id,
+                ))
+            })
+            .min()
+            .map(|(_, _, id)| EdgeAnchor::Port(id))
+    };
+    Some((
+        choose(PortDirection::In, &|ty| PortType::can_connect(source, ty))?,
+        choose(PortDirection::Out, &|ty| PortType::can_connect(ty, target))?,
+    ))
 }
 
 pub struct ShaderScene {
@@ -185,8 +221,12 @@ impl ShaderScene {
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_size(vec2(160.0, 96.0));
-        let canvas = FlowCanvasState::default()
-            .with_shader_graph_preset()
+        let mut profile = CanvasProfile::shader_graph();
+        profile.scene.compact_zoom = Some(0.48);
+        profile.scene.overview_zoom = Some(0.24);
+        profile.scene.include_unmeasured_offscreen = true;
+        let canvas = FlowCanvasState::new(profile)
+            .with_context_menu(true)
             .with_appearance(appearance);
         let r = store.revisions();
         let rev = (r.topology, r.geometry, r.content);
@@ -252,33 +292,36 @@ impl ShaderScene {
 
     pub(crate) fn run_shoal_layout(&mut self, animate: bool) -> bool {
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
-        let opts = LayoutOptions::from_view(&self.store, &self.canvas.engine.view)
-            .with_direction(LayoutDirection::LeftToRight)
-            .with_spacing(LayoutSpacing {
-                nodesep: 28.0,
-                ranksep: 56.0,
-                edgesep: 18.0,
-            });
-        let Ok(res) = layout(&self.store, LayoutAlgorithm::Dag, &opts) else {
+        let geometry = LayoutGeometry::from_view(&self.store, self.canvas.engine.view());
+        let mut shoal = ShoalOptions::default();
+        shoal.spacing = LayoutSpacing {
+            nodesep: 28.0,
+            ranksep: 56.0,
+            edgesep: 18.0,
+        };
+        let request = LayoutRequest::new(LayoutAlgorithm::Shoal(shoal)).with_geometry(geometry);
+        let Ok(result) = layout(&self.store, &request) else {
             return false;
         };
-
-        let changes = res.into_fitted_geometry_changes(&self.store, &opts, GroupPadding::default());
-        let has_meaningful_delta =
-            changes.iter().any(|chg| match chg {
-                GraphChange::MoveNodes(pairs) => pairs.iter().any(|&(id, pos)| {
-                    self.store.graph().nodes.get(&id).is_some_and(|n| {
-                        (n.pos.x - pos.x).abs() > 1.0 || (n.pos.y - pos.y).abs() > 1.0
-                    })
-                }),
-                GraphChange::ResizeNode { node, sizing } => self
-                    .store
-                    .graph()
-                    .nodes
-                    .get(node)
-                    .is_some_and(|n| !sizing_close(n.sizing, *sizing)),
-                _ => true,
-            });
+        let changes = result.into_changes(
+            &self.store,
+            &LayoutApplyOptions::fitted(&request.geometry, ContainerFitOptions::default()),
+        );
+        let has_meaningful_delta = changes.iter().any(|chg| match chg {
+            GraphChange::MoveNodes(pairs) => pairs.iter().any(|&(id, pos)| {
+                self.store.graph().nodes.get(&id).is_some_and(|n| {
+                    (n.pos.x - pos.x).abs() > LAYOUT_EPSILON
+                        || (n.pos.y - pos.y).abs() > LAYOUT_EPSILON
+                })
+            }),
+            GraphChange::ResizeNode { node, sizing } => self
+                .store
+                .graph()
+                .nodes
+                .get(node)
+                .is_some_and(|n| !sizing_close(n.sizing, *sizing)),
+            _ => true,
+        });
         if !has_meaningful_delta {
             if animate {
                 self.status =
@@ -288,21 +331,18 @@ impl ShaderScene {
             return false;
         }
 
-        let applied = self
-            .store
-            .apply_change_batch(&ChangeBatch::new(changes, None))
-            .applied;
-        if applied {
-            self.canvas.engine.sync(&self.store);
-            if animate {
-                self.canvas
-                    .animate_layout_from_rect_snapshot(&before, &self.store);
-                let _ =
-                    self.canvas
-                        .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
-                self.status =
-                    "Packed shader DAG + comment frames with port-aware Shoal layout.".to_owned();
-            }
+        let applied = matches!(
+            self.canvas.engine.command(&mut self.store, changes),
+            ApplyOutcome::Applied(_)
+        );
+        if applied && animate {
+            self.canvas
+                .animate_layout_from_rect_snapshot(&before, &self.store);
+            let _ = self
+                .canvas
+                .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
+            self.status =
+                "Packed shader DAG + comment frames with port-aware Shoal layout.".to_owned();
         }
         applied
     }
@@ -333,19 +373,15 @@ impl ShaderScene {
                 )
             })
             .collect();
-        let mut changes = vec![GraphChange::MoveNodes(moves.clone())];
-        changes.extend(fit_containers_after_moves(
-            &self.store,
-            &self.canvas.engine.view,
-            &moves,
-            GroupPadding::default(),
-        ));
-        if self
-            .store
-            .apply_change_batch(&ChangeBatch::new(changes, None))
-            .applied
-        {
-            self.canvas.engine.sync(&self.store);
+        let geometry =
+            ContainerFitGeometry::after_moves(&self.store, self.canvas.engine.view(), &moves);
+        let fit = fit_containers(&self.store, &geometry, &ContainerFitOptions::default());
+        let mut changes = vec![GraphChange::MoveNodes(moves)];
+        changes.extend(fit);
+        if matches!(
+            self.canvas.engine.command(&mut self.store, changes),
+            ApplyOutcome::Applied(_)
+        ) {
             self.canvas
                 .animate_layout_from_rect_snapshot(&before, &self.store);
             let _ = self
@@ -440,28 +476,24 @@ impl ShaderScene {
                 };
                 src_ok && dst_ok
             });
-            if can_splice {
-                let (node, ports) = Self::make_math_node(kind, title, pos, None);
-                let nid = node.id;
-                let in_id = ports[0].id;
-                let out_id = ports[1].id;
-                if self
-                    .store
-                    .insert_node_onto_edge(
-                        edge,
-                        node,
-                        ports,
-                        EdgeAnchor::Port(in_id),
-                        EdgeAnchor::Port(out_id),
-                    )
-                    .is_ok()
-                {
-                    self.canvas.select_node(&self.store, Some(nid));
-                    self.status =
-                        format!("Dropped & spliced {title} directly onto wire (1 atomic Undo).");
-                    return;
-                }
+            if !can_splice {
+                self.status =
+                    format!("{title} needs a wire compatible with float input and output.");
+                return;
             }
+            let (node, ports) = Self::make_math_node(kind, title, pos, None);
+            let [input, output] = ports.each_ref().map(|port| EdgeAnchor::Port(port.id));
+            match self
+                .store
+                .insert_node_onto_edge(edge, node, ports, input, output)
+            {
+                Ok((node, _, _)) => {
+                    self.canvas.select_node(&self.store, Some(node));
+                    self.status = format!("Spliced {title} onto the wire.");
+                }
+                Err(error) => self.status = format!("Splice rejected: {error}"),
+            }
+            return;
         }
         let container = match drop.intent {
             DropIntent::InsideContainer { container } => Some(container),
@@ -495,7 +527,7 @@ impl ShaderScene {
         let mid = self
             .canvas
             .engine
-            .view
+            .view()
             .edge_route(edge_id)
             .and_then(|r| r.path.sample(jellyflow::EdgePathAnchor::Center).ok())
             .map_or(CanvasPoint::new(300.0, 200.0), |s| s.point);
@@ -534,27 +566,38 @@ impl ShaderScene {
         );
         let in_id = in_port.id;
         let out_id = out_port.id;
-        if self
-            .store
-            .insert_node_onto_edge(
-                edge_id,
-                node,
-                [in_port, out_port],
-                EdgeAnchor::Port(in_id),
-                EdgeAnchor::Port(out_id),
-            )
-            .is_ok()
-        {
-            self.canvas.engine.sync(&self.store);
-            self.status = "Inserted Reroute knot onto wire (1 atomic Undo).".to_owned();
+        match self.store.insert_node_onto_edge(
+            edge_id,
+            node,
+            [in_port, out_port],
+            EdgeAnchor::Port(in_id),
+            EdgeAnchor::Port(out_id),
+        ) {
+            Ok(_) => {
+                self.canvas.engine.sync(&self.store);
+                self.status = "Inserted Reroute knot onto wire (1 atomic Undo).".to_owned();
+            }
+            Err(error) => self.status = format!("Splice rejected: {error}"),
         }
     }
 
     fn start_rename(&mut self, node: NodeId) {
-        if let Some(n) = self.store.graph().nodes.get(&node) {
+        let engine = &self.canvas.engine;
+        let lod = engine
+            .profile()
+            .scene
+            .layout_options(ViewSize::default())
+            .resolve_lod(engine.viewport().zoom);
+        if let Some(n) = self.store.graph().nodes.get(&node)
+            && !matches!(
+                n.data.kind,
+                ShaderKind::CommentGroup | ShaderKind::Reroute(_)
+            )
+            && lod == NodeLod::Full
+        {
             self.rename_draft = n.data.title.clone();
             self.rename_needs_focus = true;
-            self.canvas.begin_edit(node);
+            self.canvas.set_editing_node(Some(node));
         }
     }
 
@@ -570,7 +613,7 @@ impl ShaderScene {
                     self.status = "Renamed shader node (1 Undo).".to_owned();
                 }
             }
-            self.canvas.end_edit();
+            self.canvas.set_editing_node(None);
             self.rename_needs_focus = false;
         }
     }
@@ -635,15 +678,22 @@ impl ShaderScene {
                     .nodes
                     .get(&self.color_ramp_node)
                     .is_some_and(|n| n.muted);
-                let _ =
-                    set_nodes_muted_in_target(&mut self.store, vec![self.color_ramp_node], !muted);
-                self.canvas.engine.sync(&self.store);
-                self.status = if !muted {
-                    "Bypassed Color Ramp — PBR sphere & WGSL updated live!"
-                } else {
-                    "Restored Color Ramp evaluation."
+                match self.canvas.engine.set_nodes_muted(
+                    &mut self.store,
+                    vec![self.color_ramp_node],
+                    !muted,
+                ) {
+                    ApplyOutcome::Applied(_) => {
+                        self.status = if !muted {
+                            "Bypassed Color Ramp — PBR sphere & WGSL updated live!"
+                        } else {
+                            "Restored Color Ramp evaluation."
+                        }
+                        .to_owned();
+                    }
+                    ApplyOutcome::Rejected(error) => self.status = error.to_string(),
+                    _ => {}
                 }
-                .to_owned();
             }
             ui.separator();
             if ui.button("Undo").clicked() && self.store.undo() {
@@ -737,6 +787,7 @@ impl ShaderScene {
         let mut rename_draft = self.rename_draft.clone();
         let mut rename_needs_focus = self.rename_needs_focus;
         let mut rename_commit: Option<bool> = None;
+        let mut editor_mounted = false;
         let mut overlay_action: Option<ShaderOverlayAction> = None;
         let mut insert_reroute: Option<EdgeId> = None;
 
@@ -905,15 +956,14 @@ impl ShaderScene {
                                                 .desired_width(ui.available_width()),
                                         );
                                         nc.nodrag_response(&edit);
-                                        if rename_needs_focus {
-                                            edit.request_focus();
-                                            rename_needs_focus = false;
-                                        }
-                                        if edit.lost_focus() {
-                                            if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                                rename_commit = Some(true);
-                                            } else if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                                rename_commit = Some(false);
+                                        if !ui.is_sizing_pass() {
+                                            editor_mounted = true;
+                                            if rename_needs_focus {
+                                                edit.request_focus();
+                                                rename_needs_focus = false;
+                                            } else if edit.lost_focus() {
+                                                rename_commit =
+                                                    Some(ui.input(|i| i.key_pressed(Key::Enter)));
                                             }
                                         }
                                     } else {
@@ -1074,31 +1124,7 @@ impl ShaderScene {
                 .unwrap_or_default()
         };
 
-        let mut edge_splice = |store: &ShaderStore, edge_id: EdgeId, node_id: NodeId| {
-            let g = store.graph();
-            let edge = g.edges.get(&edge_id)?;
-            let src_ty = match edge.source_anchor {
-                EdgeAnchor::Port(pid) => g.ports.get(&pid)?.data.ty,
-                _ => return None,
-            };
-            let dst_ty = match edge.target_anchor {
-                EdgeAnchor::Port(pid) => g.ports.get(&pid)?.data.ty,
-                _ => return None,
-            };
-            let in_port = g
-                .ports
-                .values()
-                .filter(|p| p.node == node_id && p.direction == PortDirection::In)
-                .filter(|p| PortType::can_connect(src_ty, p.data.ty))
-                .min_by_key(|p| (p.data.slot, p.id))?;
-            let out_port = g
-                .ports
-                .values()
-                .filter(|p| p.node == node_id && p.direction == PortDirection::Out)
-                .filter(|p| PortType::can_connect(p.data.ty, dst_ty))
-                .min_by_key(|p| (p.data.slot, p.id))?;
-            Some((EdgeAnchor::Port(in_port.id), EdgeAnchor::Port(out_port.id)))
-        };
+        let mut edge_splice = resolve_shader_splice;
 
         let mut sel_overlay = |ui: &mut Ui, store: &ShaderStore, sc: SelectionOverlayContext| {
             let nodes = sc.selected_nodes;
@@ -1182,11 +1208,17 @@ impl ShaderScene {
             ctx.request_repaint();
         }
 
-        if let Some(ext_drop) = resp.external_drop {
+        if let Some(ext_drop) = resp.external_drop() {
             self.handle_external_drop(ext_drop);
         }
         if let Some(commit) = rename_commit {
             self.commit_rename(commit);
+            if commit || ctx.input(|i| i.key_pressed(Key::Escape)) {
+                resp.response.request_focus();
+            }
+            ctx.request_repaint();
+        } else if !editor_mounted && self.canvas.editing_node().is_some() {
+            self.commit_rename(false);
         }
         if let Some(eid) = insert_reroute {
             self.insert_reroute_on_edge(eid);
@@ -1194,16 +1226,20 @@ impl ShaderScene {
         if let Some(act) = overlay_action {
             match act {
                 ShaderOverlayAction::Mute(nodes, muted) => {
-                    let _ = set_nodes_muted_in_target(&mut self.store, nodes, muted);
-                    self.canvas.engine.sync(&self.store);
+                    self.canvas
+                        .engine
+                        .set_nodes_muted(&mut self.store, nodes, muted);
                 }
                 ShaderOverlayAction::Lock(nodes, locked) => {
-                    let _ = set_nodes_locked_in_target(&mut self.store, nodes, locked);
-                    self.canvas.engine.sync(&self.store);
+                    self.canvas
+                        .engine
+                        .set_nodes_locked(&mut self.store, nodes, locked);
                 }
                 ShaderOverlayAction::Dissolve(node) => {
-                    if dissolve_node_in_target(&mut self.store, node) {
-                        self.canvas.engine.sync(&self.store);
+                    if matches!(
+                        self.canvas.engine.dissolve_node(&mut self.store, node),
+                        ApplyOutcome::Applied(_)
+                    ) {
                         self.status =
                             "Dissolved node and stitched upstream -> downstream (1 Undo)."
                                 .to_owned();
@@ -1212,14 +1248,20 @@ impl ShaderScene {
                 ShaderOverlayAction::Rename(node) => self.start_rename(node),
             }
         }
-        for ev in resp.events {
+        for ev in &resp.events {
             match ev {
-                CanvasEvent::EditRequested(nid) => self.start_rename(nid),
-                CanvasEvent::EdgeDoubleClicked { edge, .. } => self.insert_reroute_on_edge(edge),
+                CanvasEvent::EditRequested(node) => self.start_rename(*node),
+                CanvasEvent::EdgeDoubleClicked { edge, .. } => self.insert_reroute_on_edge(*edge),
+                CanvasEvent::DropCommitted { preview, .. }
+                    if matches!(preview.intent, DropIntent::SpliceEdge { .. }) =>
+                {
+                    self.status = "Spliced the node onto the wire.".to_owned();
+                }
+                CanvasEvent::MutationRejected(error) => self.status = error.to_string(),
                 _ => {}
             }
         }
-        if let Some(menu) = resp.context_menu {
+        if let Some(menu) = resp.context_menu() {
             let pos = resp.response.rect.min + vec2(menu.view_pos.x, menu.view_pos.y);
             self.context_menu = Some((menu, pos));
         }
@@ -1233,7 +1275,9 @@ impl ShaderScene {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(150.0);
                         match menu.target {
-                            jellyflow::CanvasHitTarget::ForegroundNode(nid) => {
+                            HitTarget::Node(nid)
+                            | HitTarget::Resize(nid, _)
+                            | HitTarget::Connect(nid, _) => {
                                 if ui.button("Rename (F2)").clicked() {
                                     self.start_rename(nid);
                                     close = true;
@@ -1241,21 +1285,27 @@ impl ShaderScene {
                                 if ui.button("Toggle Mute / Bypass").clicked() {
                                     let muted =
                                         self.store.graph().nodes.get(&nid).is_some_and(|n| n.muted);
-                                    let _ = set_nodes_muted_in_target(
-                                        &mut self.store,
-                                        vec![nid],
-                                        !muted,
-                                    );
-                                    self.canvas.engine.sync(&self.store);
+                                    if let ApplyOutcome::Rejected(error) = self
+                                        .canvas
+                                        .engine
+                                        .set_nodes_muted(&mut self.store, vec![nid], !muted)
+                                    {
+                                        self.status = error.to_string();
+                                    }
                                     close = true;
                                 }
                                 if ui.button("Dissolve Node").clicked() {
-                                    let _ = dissolve_node_in_target(&mut self.store, nid);
-                                    self.canvas.engine.sync(&self.store);
+                                    if let ApplyOutcome::Rejected(error) =
+                                        self.canvas.engine.dissolve_node(&mut self.store, nid)
+                                    {
+                                        self.status = error.to_string();
+                                    }
                                     close = true;
                                 }
                             }
-                            jellyflow::CanvasHitTarget::Edge(eid) => {
+                            HitTarget::Edge(eid)
+                            | HitTarget::Bend(eid)
+                            | HitTarget::Reconnect(eid, _) => {
                                 if ui.button("Insert Reroute Knot").clicked() {
                                     self.insert_reroute_on_edge(eid);
                                     close = true;
@@ -1298,7 +1348,9 @@ enum ShaderOverlayAction {
 fn sizing_close(a: NodeSizing, b: NodeSizing) -> bool {
     use jellyflow::AxisSize;
     let axis_eq = |x: AxisSize, y: AxisSize| match (x, y) {
-        (AxisSize::Fixed { value: vx }, AxisSize::Fixed { value: vy }) => (vx - vy).abs() <= 1.0,
+        (AxisSize::Fixed { value: vx }, AxisSize::Fixed { value: vy }) => {
+            (vx - vy).abs() <= LAYOUT_EPSILON
+        }
         _ => x == y,
     };
     axis_eq(a.width, b.width) && axis_eq(a.height, b.height)
@@ -1789,4 +1841,78 @@ fn evaluate_shader(graph: &ShaderGraph) -> (Vec<u8>, String) {
         graph.edges.len(),
     );
     (rgba, wgsl)
+}
+
+#[cfg(test)]
+mod tests {
+    use jellyflow::CommitError;
+
+    use super::*;
+
+    #[test]
+    fn splice_prefers_free_ports_and_rejects_replacing_an_unrelated_wire() {
+        let mut graph = ShaderGraph::new();
+        let mut math = |title| {
+            let (node, ports) = ShaderScene::make_math_node(
+                ShaderKind::Multiply,
+                title,
+                CanvasPoint::default(),
+                None,
+            );
+            let node = graph.add_node(node);
+            (node, ports.map(|port| graph.add_port(port)))
+        };
+        let (upstream, [_, upstream_out]) = math("Upstream");
+        let (downstream, [downstream_in, _]) = math("Downstream");
+        let (feeder, [_, feeder_out]) = math("Feeder");
+        let (insert, [occupied, output]) = math("Insert");
+        let free = graph.add_port(Port::with_data(
+            insert,
+            "spare",
+            PortDirection::In,
+            ShaderPort {
+                label: "Spare".to_owned(),
+                ty: PortType::Float,
+                slot: 1,
+            },
+        ));
+        let original = graph.add_edge(Edge::between_ports(
+            upstream,
+            upstream_out,
+            downstream,
+            downstream_in,
+        ));
+        let existing = graph.add_edge(Edge::between_ports(feeder, feeder_out, insert, occupied));
+        let mut store = ShaderStore::new(graph)
+            .with_policy(GraphPolicy::dag())
+            .with_connection_validator(validate_shader_connection);
+        let before = store.graph().edges.clone();
+        let splice = |input| GraphChange::SpliceNodeOntoEdge {
+            edge: original,
+            node: insert,
+            in_anchor: EdgeAnchor::Port(input),
+            out_anchor: EdgeAnchor::Port(output),
+            allow_replace_existing: false,
+        };
+        let mut canvas = FlowCanvasState::default();
+        let rejected = canvas.engine.command(&mut store, vec![splice(occupied)]);
+        assert!(
+            matches!(rejected, ApplyOutcome::Rejected(CommitError::SpliceWouldReplaceEdge { existing_edge }) if existing_edge == existing)
+        );
+        assert_eq!(store.graph().edges, before);
+        assert!(!store.undo());
+
+        assert_eq!(
+            resolve_shader_splice(&store, original, insert),
+            Some((EdgeAnchor::Port(free), EdgeAnchor::Port(output)))
+        );
+        let committed = canvas.engine.command(&mut store, vec![splice(free)]);
+        assert!(
+            matches!(committed, ApplyOutcome::Applied(receipt) if receipt.delta.removed_edges == [original])
+        );
+        assert_eq!(store.graph().edges[&existing], before[&existing]);
+        assert_eq!(store.graph().edges.len(), 3);
+        assert!(store.undo());
+        assert_eq!(store.graph().edges, before);
+    }
 }

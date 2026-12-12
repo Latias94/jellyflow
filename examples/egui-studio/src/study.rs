@@ -1,3 +1,5 @@
+mod drop;
+
 use std::collections::BTreeSet;
 
 use egui::{
@@ -5,21 +7,28 @@ use egui::{
     TextEdit, Ui, pos2, vec2,
 };
 use jellyflow::{
-    BranchSide, CanvasEvent, CanvasPoint, CanvasSize, CanvasView, ChangeBatch, ConnectionEndpoint,
-    ContextMenuRequest, DropIntent, Edge, EdgeAnchor, EdgeKind, EdgeRoute, EmphasisMode, Graph,
-    GraphChange, GraphStore, GraphTransaction, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing,
-    StoreError, ViewportBookmark, ViewportTransition,
+    ApplyOutcome, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView,
+    ChangeBatch, ContextMenuRequest, DropIntent, DropMergeMode, Edge, EdgeAnchor, EdgeKind,
+    EdgeRoute, EmphasisMode, Graph, GraphChange, GraphPolicy, GraphStore, HitTarget, Node,
+    NodeEmphasis, NodeId, NodeLod, NodeSizing, ViewSize, ViewportBookmark, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload, ExternalDrop,
     FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget,
     MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
-    set_nodes_locked_in_target, set_nodes_muted_in_target,
 };
 use jellyflow_layout::{
-    GroupPadding, LayoutAlgorithm, LayoutOptions, LayoutSpacing, MindMapMode, layout,
-    layout_mindmap_tree,
+    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutAlgorithm,
+    LayoutApplyOptions, LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, ShoalOptions,
+    TreeMode, TreeOptions, fit_containers, layout,
 };
+
+use self::drop::{
+    StudyCanvasTarget, apply_layout_and_branch_changes, prepare_drop, sync_structural_edges,
+};
+
+type StudyGraph = Graph<StudyCard, String, ()>;
+type StudyStore = GraphStore<StudyCard, String, ()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudyAccent {
@@ -78,7 +87,7 @@ pub enum StudyLayoutMode {
 }
 
 pub struct StudyScene {
-    pub store: GraphStore<StudyCard, String, ()>,
+    pub store: StudyStore,
     pub canvas: FlowCanvasState,
     pub dark: bool,
     pub layout_mode: StudyLayoutMode,
@@ -109,8 +118,15 @@ impl StudyScene {
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_size(vec2(160.0, 102.0));
 
-        let canvas = FlowCanvasState::default()
-            .with_mindmap_preset()
+        let mut profile = CanvasProfile::spatial_hypertext();
+        profile.drop.merge_mode = DropMergeMode::AltOnly;
+        profile.drop.enable_sibling_reorder = true;
+        profile.drop.external_child_zone = Some(jellyflow::ChildDropZoneMode::BodyEdgeRatio(0.36));
+        profile.scene.compact_zoom = Some(0.45);
+        profile.scene.overview_zoom = Some(0.24);
+        profile.scene.include_unmeasured_offscreen = true;
+        let canvas = FlowCanvasState::new(profile)
+            .with_context_menu(true)
             .with_appearance(appearance);
 
         Self {
@@ -121,7 +137,7 @@ impl StudyScene {
             search_query: String::new(),
             active_tag: None,
             bookmarks: Vec::new(),
-            status: "Study Mindmap — Drag + Card onto any card or frame · Drag quote text to select · Click #tags or Fold · F2 to rename.".to_owned(),
+            status: "Drag cards to arrange them. Drop beside a card to attach it, or Alt-drop onto its center to merge. F2 renames a card.".to_owned(),
             rename_draft: String::new(),
             rename_needs_focus: false,
             context_menu: None,
@@ -170,7 +186,7 @@ impl StudyScene {
     pub(crate) fn apply_layout(&mut self, mode: StudyLayoutMode) {
         self.layout_mode = mode;
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
-        if apply_mindmap_layout(&mut self.store, Some(&self.canvas.engine.view), mode) {
+        if apply_mindmap_layout(&mut self.store, Some(self.canvas.engine.view()), mode) {
             self.canvas.engine.sync(&self.store);
             self.canvas
                 .animate_layout_from_rect_snapshot(&before, &self.store);
@@ -182,10 +198,14 @@ impl StudyScene {
     }
 
     fn start_rename(&mut self, node: NodeId) {
-        if let Some(n) = self.store.graph().nodes.get(&node) {
+        if let Some(n) = self.store.graph().nodes.get(&node)
+            && !n.data.is_frame
+            && !n.is_container
+            && self.lod() == NodeLod::Full
+        {
             self.rename_draft = n.data.title.clone();
             self.rename_needs_focus = true;
-            self.canvas.begin_edit(node);
+            self.canvas.set_editing_node(Some(node));
         }
     }
 
@@ -201,7 +221,7 @@ impl StudyScene {
                     self.status = "Renamed card in 1 atomic Undo step.".to_owned();
                 }
             }
-            self.canvas.end_edit();
+            self.canvas.set_editing_node(None);
             self.rename_needs_focus = false;
         }
     }
@@ -231,8 +251,8 @@ impl StudyScene {
         let parent = self
             .canvas
             .engine
-            .view
-            .selection
+            .view()
+            .selection()
             .nodes
             .iter()
             .copied()
@@ -281,214 +301,155 @@ impl StudyScene {
     }
 
     pub(crate) fn commit_external_drop(&mut self, intent: DropIntent, canvas_pos: CanvasPoint) {
-        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
-        let mode = self.layout_mode;
-
-        match intent {
-            DropIntent::MergeInto { target } => {
-                self.spawn_counter += 1;
-                let note_num = self.spawn_counter;
-                let merged = self
-                    .store
-                    .update_node_data(target, |card| {
-                        if !card.excerpt.is_empty() {
-                            card.excerpt.push('\n');
-                        }
-                        card.excerpt
-                            .push_str(&format!("• Merged drop note #{note_num} into this card."));
-                    })
-                    .is_ok();
-                if merged {
-                    self.canvas.select_node(&self.store, Some(target));
-                    self.status =
-                        "Merged dropped note into target card (1 atomic Undo).".to_owned();
-                }
+        if let DropIntent::MergeInto { target } = intent {
+            self.spawn_counter += 1;
+            let note_num = self.spawn_counter;
+            if self
+                .store
+                .update_node_data(target, |card| {
+                    if !card.excerpt.is_empty() {
+                        card.excerpt.push('\n');
+                    }
+                    card.excerpt
+                        .push_str(&format!("• Merged drop note #{note_num} into this card."));
+                })
+                .is_ok()
+            {
+                self.canvas.select_node(&self.store, Some(target));
+                self.status = "Merged the dropped note into the card.".to_owned();
             }
-            DropIntent::AsChild { parent, side } => {
-                let next_order = self
-                    .store
-                    .graph()
+            return;
+        }
+        if let DropIntent::SpliceEdge { edge, canvas_pos } = intent {
+            let card = self.next_card_data("Spliced", "Inserted into an existing link.", "Splice");
+            let pos = CanvasPoint::new(canvas_pos.x - 110.0, canvas_pos.y - 48.0);
+            let node = Node::new("card", pos, card).with_sizing(NodeSizing::fixed_width(220.0));
+            match self.store.insert_node_onto_edge(
+                edge,
+                node,
+                [],
+                EdgeAnchor::default(),
+                EdgeAnchor::default(),
+            ) {
+                Ok((node, _, _)) => {
+                    self.canvas.select_node(&self.store, Some(node));
+                    self.status = "Spliced the study card onto the link.".to_owned();
+                }
+                Err(error) => self.status = error.to_string(),
+            }
+            return;
+        }
+
+        let mut parent = None;
+        let mut side = BranchSide::Auto;
+        let mut order = 0;
+        let mut container = None;
+        let mut pos = CanvasPoint::new(canvas_pos.x - 110.0, canvas_pos.y - 48.0);
+        let graph = self.store.graph();
+        let reflow = match intent {
+            DropIntent::AsChild {
+                parent: id,
+                side: branch_side,
+            } => {
+                parent = Some(id);
+                side = branch_side;
+                order = graph
                     .nodes
                     .values()
-                    .filter(|n| n.branch_parent == Some(parent) && n.branch_side == side)
-                    .map(|n| n.sibling_order)
+                    .filter(|node| node.branch_parent == parent && node.branch_side == side)
+                    .map(|node| node.sibling_order)
                     .max()
-                    .map_or(0, |m| m.saturating_add(1));
-                let card = self.next_card_data(
-                    "Attached",
-                    "Dropped onto outer flank as a branch child — press Undo to revert atomically.",
-                    "Branch",
-                );
-                let mut node =
-                    Node::new("card", canvas_pos, card).with_sizing(NodeSizing::fixed_width(225.0));
-                node.branch_parent = Some(parent);
-                node.branch_side = side;
-                node.sibling_order = next_order;
-                let nid = node.id;
-                let view_ref = &self.canvas.engine.view;
-                let ok = self
-                    .store
-                    .transaction(|tx| {
-                        let _ = tx.add_node_with_ports(node, [])?;
-                        let (eid, _) = tx.connect_with_data(
-                            ConnectionEndpoint::floating(parent),
-                            ConnectionEndpoint::floating(nid),
-                            EdgeKind::Structural,
-                            String::new(),
-                        )?;
-                        let _ = tx.set_edge_route(eid, EdgeRoute::mindmap_branch(), None)?;
-                        let changes =
-                            compute_mindmap_layout_changes(tx.graph(), Some(view_ref), mode);
-                        apply_layout_changes_in_tx(tx, changes)?;
-                        Ok(())
-                    })
-                    .is_ok();
-                if ok {
-                    self.canvas.engine.sync(&self.store);
-                    self.canvas
-                        .animate_layout_from_rect_snapshot(&before, &self.store);
-                    self.canvas.select_node(&self.store, Some(nid));
-                    self.status =
-                        "Dropped & attached new child card with smooth reflow (1 atomic Undo)."
-                            .to_owned();
-                }
+                    .map_or(0, |order| order.saturating_add(1));
+                true
             }
             DropIntent::InsertSibling {
-                parent,
+                parent: id,
                 before_node,
                 after_node,
                 sibling_order,
                 ..
             } => {
-                let side = before_node
+                parent = id;
+                side = before_node
                     .or(after_node)
-                    .and_then(|id| self.store.graph().nodes.get(&id))
-                    .map_or(BranchSide::Right, |n| n.branch_side);
-                let card = self.next_card_data(
-                    "Sibling",
-                    "Inserted between sibling cards via edge-band drop zone (1 atomic Undo).",
-                    "Sibling",
-                );
-                let mut node =
-                    Node::new("card", canvas_pos, card).with_sizing(NodeSizing::fixed_width(225.0));
-                node.branch_parent = parent;
-                node.branch_side = side;
-                node.sibling_order = sibling_order;
-                let nid = node.id;
-                let view_ref = &self.canvas.engine.view;
-                let ok = self
-                    .store
-                    .transaction(|tx| {
-                        let _ = tx.add_node_with_ports(node, [])?;
-                        if let Some(p) = parent {
-                            let (eid, _) = tx.connect_with_data(
-                                ConnectionEndpoint::floating(p),
-                                ConnectionEndpoint::floating(nid),
-                                EdgeKind::Structural,
-                                String::new(),
-                            )?;
-                            let _ = tx.set_edge_route(eid, EdgeRoute::mindmap_branch(), None)?;
-                        }
-                        let changes =
-                            compute_mindmap_layout_changes(tx.graph(), Some(view_ref), mode);
-                        apply_layout_changes_in_tx(tx, changes)?;
-                        Ok(())
-                    })
-                    .is_ok();
-                if ok {
-                    self.canvas.engine.sync(&self.store);
-                    self.canvas
-                        .animate_layout_from_rect_snapshot(&before, &self.store);
-                    self.canvas.select_node(&self.store, Some(nid));
-                    self.status =
-                        "Inserted sibling card into branch order with smooth reflow (1 atomic Undo)."
-                            .to_owned();
-                }
+                    .and_then(|id| graph.nodes.get(&id))
+                    .map_or(BranchSide::Auto, |node| node.branch_side);
+                order = sibling_order;
+                true
             }
-            DropIntent::InsideContainer { container } => {
-                let card = self.next_card_data(
-                    "Framed",
-                    "Dropped inside spatial container frame — frame resized cleanly in 1 Undo.",
-                    "Frame",
-                );
-                let pos = CanvasPoint::new(canvas_pos.x - 108.0, canvas_pos.y - 48.0);
-                let mut node =
-                    Node::new("card", pos, card).with_sizing(NodeSizing::fixed_width(215.0));
-                node.container = Some(container);
-                let nid = node.id;
-                let view_ref = &self.canvas.engine.view;
-                let ok = self
-                    .store
-                    .transaction(|tx| {
-                        let _ = tx.add_node_with_ports(node, [])?;
-                        let changes =
-                            compute_mindmap_layout_changes(tx.graph(), Some(view_ref), mode);
-                        apply_layout_changes_in_tx(tx, changes)?;
-                        Ok(())
-                    })
-                    .is_ok();
-                if ok {
-                    self.canvas.engine.sync(&self.store);
-                    self.canvas
-                        .animate_layout_from_rect_snapshot(&before, &self.store);
-                    self.canvas.select_node(&self.store, Some(nid));
-                    self.status =
-                        "Dropped card inside Synthesis Frame and resized frame (1 atomic Undo)."
-                            .to_owned();
+            DropIntent::InsideContainer { container: id } => {
+                container = Some(id);
+                let view = self.canvas.engine.view();
+                if let Some(last) = graph
+                    .nodes
+                    .values()
+                    .filter(|node| node.container == Some(id))
+                    .filter_map(|node| view.node_rect(&self.store, node.id))
+                    .max_by(|left, right| left.right().total_cmp(&right.right()))
+                {
+                    pos = CanvasPoint::new(last.right() + 24.0, last.top());
                 }
+                false
             }
-            DropIntent::SpliceEdge { edge, canvas_pos } => {
-                let card = self.next_card_data(
-                    "Spliced",
-                    "Spliced directly onto an existing connection in 1 atomic Undo step.",
-                    "Splice",
-                );
-                let pos = CanvasPoint::new(canvas_pos.x - 110.0, canvas_pos.y - 48.0);
-                let node = Node::new("card", pos, card).with_sizing(NodeSizing::fixed_width(220.0));
-                if let Ok((nid, _, _)) = self.store.insert_node_onto_edge(
-                    edge,
-                    node,
-                    [],
-                    EdgeAnchor::default(),
-                    EdgeAnchor::default(),
-                ) {
-                    self.canvas.select_node(&self.store, Some(nid));
-                    self.status = "Spliced study card onto link (1 atomic Undo).".to_owned();
-                }
+            DropIntent::Canvas { pos: drop_pos } => {
+                pos = CanvasPoint::new(drop_pos.x - 110.0, drop_pos.y - 48.0);
+                false
             }
-            DropIntent::Canvas { pos } => {
-                let card = self.next_card_data(
-                    "Draft",
-                    "Dropped onto open canvas — drag onto another card to attach or merge.",
-                    "Note",
-                );
-                let node = Node::new("card", CanvasPoint::new(pos.x - 110.0, pos.y - 48.0), card)
-                    .with_sizing(NodeSizing::fixed_width(220.0));
-                let nid = node.id;
-                if self.store.add_node(node).is_ok() {
-                    self.canvas.select_node(&self.store, Some(nid));
-                    self.status = "Dropped new study card onto canvas (1 atomic Undo).".to_owned();
-                }
-            }
-            _ => {
-                let card = self.next_card_data(
-                    "Draft",
-                    "Dropped onto open canvas — drag onto another card to attach or merge.",
-                    "Note",
-                );
-                let node = Node::new(
-                    "card",
-                    CanvasPoint::new(canvas_pos.x - 110.0, canvas_pos.y - 48.0),
-                    card,
-                )
-                .with_sizing(NodeSizing::fixed_width(220.0));
-                let nid = node.id;
-                if self.store.add_node(node).is_ok() {
-                    self.canvas.select_node(&self.store, Some(nid));
-                    self.status = "Dropped new study card onto canvas (1 atomic Undo).".to_owned();
-                }
-            }
+            _ => false,
+        };
+        let (citation, tag, width) = if container.is_some() {
+            ("Framed", "Frame", 215.0)
+        } else if reflow {
+            ("Branch", "Branch", 225.0)
+        } else {
+            ("Draft", "Note", 220.0)
+        };
+        let card = self.next_card_data(citation, "", tag);
+        let mut node = Node::new("card", pos, card).with_sizing(NodeSizing::fixed_width(width));
+        node.branch_parent = parent;
+        node.branch_side = side;
+        node.sibling_order = order;
+        node.container = container;
+        let id = node.id;
+        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
+        let mut geometry = study_geometry(self.store.graph(), Some(self.canvas.engine.view()));
+        if let Some(visible) = &mut geometry.visible_nodes {
+            visible.insert(id);
         }
+        let mode = self.layout_mode;
+        match self.store.transaction(|tx| {
+            tx.add_node_with_ports(node, [])?;
+            if reflow {
+                sync_structural_edges(tx)?;
+                let changes = branch_layout_changes(tx.graph(), geometry, mode);
+                apply_layout_and_branch_changes(tx, &changes)?;
+            } else if container.is_some() {
+                let fit = ContainerFitGeometry::from_sizes(tx.graph(), &geometry.node_sizes)
+                    .with_default_node_size(geometry.default_node_size);
+                let options =
+                    ContainerFitOptions::new(ContainerFitMode::ExpandOnly, GroupPadding::default());
+                let changes = fit_containers(tx.graph(), &fit, &options);
+                apply_layout_and_branch_changes(tx, &changes)?;
+            }
+            Ok(())
+        }) {
+            Ok(()) => {
+                self.canvas.select_node(&self.store, Some(id));
+                self.canvas
+                    .animate_layout_from_rect_snapshot(&before, &self.store);
+                self.status = "Added a study card.".to_owned();
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn lod(&self) -> NodeLod {
+        self.canvas
+            .engine
+            .profile()
+            .scene
+            .layout_options(ViewSize::default())
+            .resolve_lod(self.canvas.engine.viewport().zoom)
     }
 
     pub fn ui_toolbar(&mut self, ui: &mut Ui) {
@@ -586,13 +547,11 @@ impl StudyScene {
                 self.refresh_emphasis();
             }
             ui.separator();
-            let zoom_pct = (self.canvas.engine.view.viewport.zoom * 100.0).round() as i32;
+            let zoom_pct = (self.canvas.engine.viewport().zoom * 100.0).round() as i32;
             ui.label(
                 RichText::new(format!(
                     "{:?} · {zoom_pct}%",
-                    self.canvas
-                        .render_options
-                        .resolve_lod(self.canvas.engine.view.viewport.zoom)
+                    self.lod()
                 ))
                 .monospace()
                 .weak(),
@@ -606,12 +565,13 @@ impl StudyScene {
         let mut clicked_tag: Option<String> = None;
         let mut clicked_fold: Option<NodeId> = None;
         let mut rename_commit: Option<bool> = None;
+        let mut editor_mounted = false;
         let mut overlay_action: Option<StudyOverlayAction> = None;
         let mut rename_draft = self.rename_draft.clone();
         let mut rename_needs_focus = self.rename_needs_focus;
 
         let mut draw_node = |ui: &mut Ui,
-                             store: &GraphStore<StudyCard, String, ()>,
+                             store: &StudyCanvasTarget<'_>,
                              nc: &mut NodeRenderContext<'_>| {
             let Some(node) = store.graph().nodes.get(&nc.item.id) else {
                 return;
@@ -760,17 +720,14 @@ impl StudyScene {
                                         .desired_width(ui.available_width()),
                                 );
                                 nc.nodrag_response(&edit);
-                                if rename_needs_focus {
-                                    edit.request_focus();
-                                    rename_needs_focus = false;
-                                }
-                                if edit.lost_focus() {
-                                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                                    let esc = ui.input(|i| i.key_pressed(Key::Escape));
-                                    if enter {
-                                        rename_commit = Some(true);
-                                    } else if esc {
-                                        rename_commit = Some(false);
+                                if !ui.is_sizing_pass() {
+                                    editor_mounted = true;
+                                    if rename_needs_focus {
+                                        edit.request_focus();
+                                        rename_needs_focus = false;
+                                    } else if edit.lost_focus() {
+                                        rename_commit =
+                                            Some(ui.input(|i| i.key_pressed(Key::Enter)));
                                     }
                                 }
                             } else {
@@ -883,20 +840,18 @@ impl StudyScene {
             }
         };
 
-        let mut edge_style =
-            |_: &GraphStore<StudyCard, String, ()>, target: EdgeStyleTarget| match target {
-                EdgeStyleTarget::Edge {
-                    kind: EdgeKind::Reference,
-                    ..
-                } => EdgeStyle::default()
-                    .with_color(StudyAccent::Violet.color(dark))
-                    .with_dash(6.0, 5.0)
-                    .with_width(1.9),
-                _ => EdgeStyle::default().with_width(2.0),
-            };
+        let mut edge_style = |_: &StudyCanvasTarget<'_>, target: EdgeStyleTarget| match target {
+            EdgeStyleTarget::Edge {
+                kind: EdgeKind::Reference,
+                ..
+            } => EdgeStyle::default()
+                .with_color(StudyAccent::Violet.color(dark))
+                .with_dash(6.0, 5.0)
+                .with_width(1.9),
+            _ => EdgeStyle::default().with_width(2.0),
+        };
 
-        let mut minimap_style = |store: &GraphStore<StudyCard, String, ()>,
-                                 target: MiniMapNodeTarget| {
+        let mut minimap_style = |store: &StudyCanvasTarget<'_>, target: MiniMapNodeTarget| {
             let col = store
                 .graph()
                 .nodes
@@ -908,61 +863,67 @@ impl StudyScene {
             }
         };
 
-        let mut sel_overlay = |ui: &mut Ui,
-                               store: &GraphStore<StudyCard, String, ()>,
-                               sc: SelectionOverlayContext| {
-            let nodes = sc.selected_nodes;
-            let any_muted = nodes
-                .iter()
-                .any(|id| store.graph().nodes.get(id).is_some_and(|n| n.muted));
-            let any_locked = nodes.iter().any(|id| {
-                store
-                    .graph()
-                    .nodes
-                    .get(id)
-                    .is_some_and(|n| n.draggable == Some(false))
-            });
-            egui::Frame::new()
-                .fill(if dark {
-                    Color32::from_rgb(26, 30, 40)
-                } else {
-                    Color32::from_rgb(255, 255, 255)
-                })
-                .stroke(Stroke::new(1.0, Color32::from_rgb(90, 110, 150)))
-                .corner_radius(7)
-                .inner_margin(4.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .small_button(if any_muted { "Unmute" } else { "Mute" })
-                            .clicked()
-                        {
-                            overlay_action =
-                                Some(StudyOverlayAction::Mute(nodes.clone(), !any_muted));
-                        }
-                        if ui
-                            .small_button(if any_locked { "Unlock" } else { "Lock" })
-                            .clicked()
-                        {
-                            overlay_action =
-                                Some(StudyOverlayAction::Lock(nodes.clone(), !any_locked));
-                        }
-                        if nodes.len() == 1 && ui.small_button("Rename").clicked() {
-                            overlay_action = Some(StudyOverlayAction::Rename(nodes[0]));
-                        }
-                        if nodes.len() == 1 && ui.small_button("Fold").clicked() {
-                            overlay_action = Some(StudyOverlayAction::Fold(nodes[0]));
-                        }
-                    });
+        let mut sel_overlay =
+            |ui: &mut Ui, store: &StudyCanvasTarget<'_>, sc: SelectionOverlayContext| {
+                let nodes = sc.selected_nodes;
+                let any_muted = nodes
+                    .iter()
+                    .any(|id| store.graph().nodes.get(id).is_some_and(|n| n.muted));
+                let any_locked = nodes.iter().any(|id| {
+                    store
+                        .graph()
+                        .nodes
+                        .get(id)
+                        .is_some_and(|n| n.draggable == Some(false))
                 });
-        };
+                egui::Frame::new()
+                    .fill(if dark {
+                        Color32::from_rgb(26, 30, 40)
+                    } else {
+                        Color32::from_rgb(255, 255, 255)
+                    })
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(90, 110, 150)))
+                    .corner_radius(7)
+                    .inner_margin(4.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button(if any_muted { "Unmute" } else { "Mute" })
+                                .clicked()
+                            {
+                                overlay_action =
+                                    Some(StudyOverlayAction::Mute(nodes.clone(), !any_muted));
+                            }
+                            if ui
+                                .small_button(if any_locked { "Unlock" } else { "Lock" })
+                                .clicked()
+                            {
+                                overlay_action =
+                                    Some(StudyOverlayAction::Lock(nodes.clone(), !any_locked));
+                            }
+                            if nodes.len() == 1 && ui.small_button("Rename").clicked() {
+                                overlay_action = Some(StudyOverlayAction::Rename(nodes[0]));
+                            }
+                            if nodes.len() == 1 && ui.small_button("Fold").clicked() {
+                                overlay_action = Some(StudyOverlayAction::Fold(nodes[0]));
+                            }
+                        });
+                    });
+            };
 
         let mut callbacks = FlowCanvasCallbacks::new(&mut draw_node);
         callbacks.edge_style = Some(&mut edge_style);
         callbacks.minimap_style = Some(&mut minimap_style);
         callbacks.selection_overlay = Some(ScreenOverlay::new(vec2(230.0, 30.0), &mut sel_overlay));
 
-        let resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        let release = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        let before = release.then(|| self.canvas.capture_layout_rect_snapshot(&self.store));
+        let reflow =
+            release.then(|| study_geometry(self.store.graph(), Some(self.canvas.engine.view())));
+        let mut target = StudyCanvasTarget::new(&mut self.store, self.layout_mode, reflow);
+        let mut drop_hook = prepare_drop;
+        callbacks.before_drop = Some(&mut drop_hook);
+        let resp = self.canvas.show(ui, &mut target, &mut callbacks);
         self.rename_draft = rename_draft;
         self.rename_needs_focus = rename_needs_focus;
 
@@ -971,7 +932,7 @@ impl StudyScene {
                 // Re-run layout once frame-0 canonical card heights have been measured into the view.
                 if apply_mindmap_layout(
                     &mut self.store,
-                    Some(&self.canvas.engine.view),
+                    Some(self.canvas.engine.view()),
                     self.layout_mode,
                 ) {
                     self.store.clear_history();
@@ -985,6 +946,12 @@ impl StudyScene {
 
         if let Some(commit) = rename_commit {
             self.commit_rename(commit);
+            if commit || ctx.input(|i| i.key_pressed(Key::Escape)) {
+                resp.response.request_focus();
+            }
+            ctx.request_repaint();
+        } else if !editor_mounted && self.canvas.editing_node().is_some() {
+            self.commit_rename(false);
         }
         if let Some(tag) = clicked_tag {
             self.active_tag = if self.active_tag.as_deref() == Some(tag.as_str()) {
@@ -1002,12 +969,14 @@ impl StudyScene {
         if let Some(action) = overlay_action {
             match action {
                 StudyOverlayAction::Mute(nodes, muted) => {
-                    let _ = set_nodes_muted_in_target(&mut self.store, nodes, muted);
-                    self.canvas.engine.sync(&self.store);
+                    self.canvas
+                        .engine
+                        .set_nodes_muted(&mut self.store, nodes, muted);
                 }
                 StudyOverlayAction::Lock(nodes, locked) => {
-                    let _ = set_nodes_locked_in_target(&mut self.store, nodes, locked);
-                    self.canvas.engine.sync(&self.store);
+                    self.canvas
+                        .engine
+                        .set_nodes_locked(&mut self.store, nodes, locked);
                 }
                 StudyOverlayAction::Rename(node) => self.start_rename(node),
                 StudyOverlayAction::Fold(node) => {
@@ -1015,15 +984,63 @@ impl StudyScene {
                 }
             }
         }
-        for ev in resp.events {
-            if let CanvasEvent::EditRequested(node) = ev {
-                self.start_rename(node);
+        for event in &resp.events {
+            match event {
+                CanvasEvent::EditRequested(node) | CanvasEvent::NodeDoubleClicked { node, .. } => {
+                    self.start_rename(*node);
+                    ctx.request_repaint();
+                }
+                CanvasEvent::DropCommitted {
+                    preview,
+                    external_payload_id: None,
+                    ..
+                } => {
+                    if matches!(
+                        preview.intent,
+                        DropIntent::AsChild { .. }
+                            | DropIntent::InsertSibling { .. }
+                            | DropIntent::MergeInto { .. }
+                    ) && let Some(before) = &before
+                    {
+                        self.canvas
+                            .animate_layout_from_rect_snapshot(before, &self.store);
+                        ctx.request_repaint();
+                    }
+                    if let DropIntent::MergeInto { target } = preview.intent {
+                        self.canvas.select_node(&self.store, Some(target));
+                    }
+                }
+                CanvasEvent::MutationRejected(error) => self.status = error.to_string(),
+                _ => {}
             }
         }
-        if let Some(ext_drop) = resp.external_drop {
+        if let Some(ext_drop) = resp.external_drop() {
             self.handle_external_drop(ext_drop);
         }
-        if let Some(menu) = resp.context_menu {
+        if self.canvas.is_content_offscreen(&self.store) {
+            let center = pos2(
+                resp.response.rect.center().x,
+                resp.response.rect.top() + 18.0,
+            );
+            let clicked = egui::Area::new(ui.make_persistent_id("study-back-to-content"))
+                .order(Order::Foreground)
+                .fixed_pos(center)
+                .pivot(Align2::CENTER_TOP)
+                .constrain_to(resp.response.rect)
+                .show(ctx, |ui| {
+                    ui.add(egui::Button::new("Back to content").corner_radius(14))
+                        .clicked()
+                })
+                .inner;
+            if clicked
+                && self
+                    .canvas
+                    .back_to_content(&self.store, 46.0, Some(ViewportTransition::FAST))
+            {
+                ctx.request_repaint();
+            }
+        }
+        if let Some(menu) = resp.context_menu() {
             let pos = resp.response.rect.min + vec2(menu.view_pos.x, menu.view_pos.y);
             self.context_menu = Some((menu, pos));
         }
@@ -1038,8 +1055,9 @@ impl StudyScene {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(150.0);
                         match menu.target {
-                            jellyflow::CanvasHitTarget::ForegroundNode(nid)
-                            | jellyflow::CanvasHitTarget::BackdropNode(nid) => {
+                            HitTarget::Node(nid)
+                            | HitTarget::Resize(nid, _)
+                            | HitTarget::Connect(nid, _) => {
                                 if ui.button("Rename (F2)").clicked() {
                                     self.start_rename(nid);
                                     close = true;
@@ -1112,10 +1130,10 @@ enum StudyOverlayAction {
     Fold(NodeId),
 }
 
-fn build_seed_study_store() -> GraphStore<StudyCard, String, ()> {
-    let mut graph: Graph<StudyCard, String, ()> = Graph::new();
+fn build_seed_study_store() -> StudyStore {
+    let mut graph = StudyGraph::new();
 
-    let add_card = |g: &mut Graph<StudyCard, String, ()>,
+    let add_card = |g: &mut StudyGraph,
                     parent: Option<NodeId>,
                     side: BranchSide,
                     order: i64,
@@ -1299,10 +1317,10 @@ fn build_seed_study_store() -> GraphStore<StudyCard, String, ()> {
         },
     );
 
-    // Spatial container frame below the mindmap holding synthesis cards.
+    // Authored spatial group above the branch area.
     let mut frame = Node::new(
         "frame",
-        CanvasPoint::new(-220.0, 320.0),
+        CanvasPoint::new(0.0, -233.0),
         StudyCard {
             title: "Synthesis Frame".to_owned(),
             citation: String::new(),
@@ -1312,14 +1330,14 @@ fn build_seed_study_store() -> GraphStore<StudyCard, String, ()> {
             is_frame: true,
         },
     )
-    .with_fixed_size(CanvasSize::new(500.0, 150.0))
+    .with_fixed_size(CanvasSize::new(500.0, 188.0))
     .with_z_index(-1);
     frame.is_container = true;
     let frame_id = graph.add_node(frame);
 
     let mut s1 = Node::new(
         "card",
-        CanvasPoint::new(-196.0, 362.0),
+        CanvasPoint::new(24.0, -191.0),
         StudyCard {
             title: "Core Synthesis".to_owned(),
             citation: String::new(),
@@ -1336,7 +1354,7 @@ fn build_seed_study_store() -> GraphStore<StudyCard, String, ()> {
 
     let mut s2 = Node::new(
         "card",
-        CanvasPoint::new(42.0, 362.0),
+        CanvasPoint::new(262.0, -191.0),
         StudyCard {
             title: "Cross-Link Graph".to_owned(),
             citation: String::new(),
@@ -1365,175 +1383,71 @@ fn build_seed_study_store() -> GraphStore<StudyCard, String, ()> {
     }
 
     GraphStore::new(graph)
+        .with_policy(GraphPolicy::default().with_self_loops(true))
+        .with_edge_defaults(EdgeRoute::reference_link(), jellyflow::EdgeMarkerKind::None)
 }
 
-fn mindmap_branch_scope(graph: &Graph<StudyCard, String, ()>) -> Vec<NodeId> {
-    graph
-        .nodes
-        .values()
-        .filter(|n| !n.data.is_frame && n.container.is_none())
-        .map(|n| n.id)
-        .collect()
+fn study_geometry(graph: &StudyGraph, view: Option<&CanvasView>) -> LayoutGeometry {
+    view.map_or_else(LayoutGeometry::default, |view| {
+        LayoutGeometry::from_view(graph, view)
+    })
+    .with_default_node_size(CanvasSize::new(240.0, 136.0))
 }
 
-pub(crate) fn compute_mindmap_layout_changes(
-    graph: &Graph<StudyCard, String, ()>,
-    view: Option<&CanvasView>,
+fn branch_layout_changes(
+    graph: &StudyGraph,
+    geometry: LayoutGeometry,
     mode: StudyLayoutMode,
 ) -> Vec<GraphChange> {
-    let scope = mindmap_branch_scope(graph);
-    let base = match view {
-        Some(v) => LayoutOptions::from_view(graph, v),
-        None => LayoutOptions::default(),
-    }
-    .with_default_node_size(CanvasSize::new(240.0, 136.0))
-    .with_scope(scope);
-
-    let opts = match mode {
-        StudyLayoutMode::Bilateral => {
-            base.with_mindmap_mode(MindMapMode::Bilateral)
-                .with_spacing(LayoutSpacing {
-                    nodesep: 28.0,
-                    ranksep: 68.0,
-                    edgesep: 20.0,
-                })
-        }
-        StudyLayoutMode::Right => {
-            base.with_mindmap_mode(MindMapMode::Right)
-                .with_spacing(LayoutSpacing {
-                    nodesep: 28.0,
-                    ranksep: 68.0,
-                    edgesep: 20.0,
-                })
-        }
-        StudyLayoutMode::Outline => base
-            .with_mindmap_mode(MindMapMode::IndentOutline)
-            .with_spacing(LayoutSpacing {
-                nodesep: 22.0,
-                ranksep: 52.0,
-                edgesep: 16.0,
-            }),
-        StudyLayoutMode::Shoal => base.with_spacing(LayoutSpacing {
-            nodesep: 32.0,
-            ranksep: 72.0,
-            edgesep: 22.0,
-        }),
-    };
-    let result = match mode {
-        StudyLayoutMode::Shoal => layout(graph, LayoutAlgorithm::Dag, &opts),
-        _ => layout_mindmap_tree(graph, &opts),
-    };
-    let Ok(res) = result else {
-        return Vec::new();
-    };
-
-    let mut moves: Vec<(NodeId, CanvasPoint)> = res
+    let parents: BTreeSet<_> = graph
         .nodes
-        .iter()
-        .map(|placed| (placed.node, placed.pos))
+        .values()
+        .filter_map(|node| node.branch_parent)
         .collect();
-    let mut extra_changes: Vec<GraphChange> = Vec::new();
-
-    // Keep the Synthesis Frame and its member cards arranged side-by-side cleanly beneath the tree
-    // using live measured card sizes so the frame never clips its members on any layout mode.
-    let frame_id = graph.nodes.values().find(|n| n.data.is_frame).map(|n| n.id);
-    if let Some(fid) = frame_id {
-        let mut tree_min_x = f32::INFINITY;
-        let mut tree_max_x = f32::NEG_INFINITY;
-        let mut tree_max_y = f32::NEG_INFINITY;
-        for placed in &res.nodes {
-            tree_min_x = tree_min_x.min(placed.pos.x);
-            tree_max_x = tree_max_x.max(placed.pos.x + placed.size.width);
-            tree_max_y = tree_max_y.max(placed.pos.y + placed.size.height);
-        }
-
-        let mut members: Vec<NodeId> = graph
-            .nodes
-            .values()
-            .filter(|n| n.container == Some(fid))
-            .map(|n| n.id)
-            .collect();
-        members.sort();
-
-        if tree_min_x.is_finite() && !members.is_empty() {
-            let member_gap = 24.0_f32;
-            let member_sizes: Vec<CanvasSize> = members
-                .iter()
-                .map(|&mid| {
-                    view.and_then(|v| v.node_size(mid))
-                        .unwrap_or(CanvasSize::new(215.0, 124.0))
-                })
-                .collect();
-            let total_w: f32 = member_sizes.iter().map(|s| s.width).sum::<f32>()
-                + member_gap * (members.len().saturating_sub(1) as f32);
-            let max_h: f32 = member_sizes
-                .iter()
-                .map(|s| s.height)
-                .fold(100.0_f32, f32::max);
-
-            let pad = GroupPadding::default();
-            let start_x = if mode == StudyLayoutMode::Outline {
-                tree_min_x + pad.left
-            } else {
-                (tree_min_x + tree_max_x) * 0.5 - total_w * 0.5
+    let roots = graph
+        .nodes
+        .values()
+        .filter(|node| node.branch_parent.is_none() && parents.contains(&node.id))
+        .map(|node| node.id)
+        .collect();
+    let tree = |mode, node_gap, rank_gap| {
+        LayoutAlgorithm::Tree(TreeOptions::new(mode).with_gaps(node_gap, rank_gap))
+    };
+    let algorithm = match mode {
+        StudyLayoutMode::Bilateral => tree(TreeMode::Bilateral, 28.0, 68.0),
+        StudyLayoutMode::Right => tree(TreeMode::Right, 28.0, 68.0),
+        StudyLayoutMode::Outline => tree(TreeMode::IndentOutline, 22.0, 52.0),
+        StudyLayoutMode::Shoal => {
+            let mut options = ShoalOptions::default();
+            options.spacing = LayoutSpacing {
+                nodesep: 32.0,
+                ranksep: 72.0,
+                edgesep: 22.0,
             };
-            let member_y = tree_max_y + 76.0;
-
-            let mut cursor_x = start_x;
-            for (&mid, size) in members.iter().zip(&member_sizes) {
-                moves.push((mid, CanvasPoint::new(cursor_x, member_y)));
-                cursor_x += size.width + member_gap;
-            }
-            moves.push((
-                fid,
-                CanvasPoint::new(start_x - pad.left, member_y - pad.top),
-            ));
-            extra_changes.push(GraphChange::ResizeNode {
-                node: fid,
-                sizing: NodeSizing::fixed(
-                    total_w + pad.left + pad.right,
-                    max_h + pad.top + pad.bottom,
-                ),
-            });
+            LayoutAlgorithm::Shoal(options)
         }
-    }
-
-    let mut changes = Vec::with_capacity(1 + extra_changes.len());
-    if !moves.is_empty() {
-        changes.push(GraphChange::MoveNodes(moves));
-    }
-    changes.extend(extra_changes);
-    changes
+    };
+    let request = LayoutRequest::new(algorithm)
+        .with_geometry(geometry)
+        .with_scope(LayoutScope::Branches(roots));
+    layout(graph, &request).map_or_else(
+        |_| Vec::new(),
+        |result| {
+            let fit =
+                ContainerFitOptions::new(ContainerFitMode::ExpandOnly, GroupPadding::default());
+            result.into_changes(graph, &LayoutApplyOptions::fitted(&request.geometry, fit))
+        },
+    )
 }
 
-fn apply_layout_changes_in_tx(
-    tx: &mut GraphTransaction<'_, StudyCard, String, ()>,
-    changes: Vec<GraphChange>,
-) -> Result<(), StoreError> {
-    for change in changes {
-        match change {
-            GraphChange::MoveNodes(pairs) => {
-                let _ = tx.move_nodes(pairs)?;
-            }
-            GraphChange::ResizeNode { node, sizing } => {
-                let _ = tx.resize_node(node, sizing)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn apply_mindmap_layout(
-    store: &mut GraphStore<StudyCard, String, ()>,
+fn apply_mindmap_layout(
+    store: &mut StudyStore,
     view: Option<&CanvasView>,
     mode: StudyLayoutMode,
 ) -> bool {
-    let changes = compute_mindmap_layout_changes(store.graph(), view, mode);
-    if changes.is_empty() {
-        return false;
-    }
-    store
-        .apply_change_batch(&ChangeBatch::new(changes, None))
-        .applied
+    let changes = branch_layout_changes(store.graph(), study_geometry(store.graph(), view), mode);
+    matches!(
+        store.apply_change_batch(&ChangeBatch::new(changes)),
+        ApplyOutcome::Applied(_)
+    )
 }

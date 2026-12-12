@@ -2,16 +2,17 @@ use std::collections::BTreeSet;
 
 use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use jellyflow::{
-    CanvasPoint, CanvasSize, ChangeBatch, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
-    GraphStore, InteractionConfig, Node, NodeEmphasis, NodeLod, RenderLayoutOptions,
-    ViewportTransition,
+    CanvasPoint, CanvasProfile, CanvasSize, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
+    GraphStore, Node, NodeEmphasis, NodeLod, ViewSize, ViewportTransition, ZoomRange,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
     FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
     NodeRenderContext,
 };
-use jellyflow_layout::{LayoutAlgorithm, LayoutOptions, LayoutSpacing, layout};
+use jellyflow_layout::{
+    GridOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutRequest, LayoutSpacing, layout,
+};
 
 #[derive(Debug, Clone)]
 pub struct StressCard {
@@ -54,14 +55,11 @@ impl StressScene {
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_size(vec2(170.0, 104.0));
-        let mut cfg = InteractionConfig::workflow();
-        cfg.min_zoom = 0.04;
-        let mut canvas = FlowCanvasState::default()
-            .with_workflow_preset()
-            .with_interaction_config(cfg)
-            .with_appearance(appearance);
-        canvas.render_options =
-            RenderLayoutOptions::default().with_lod_thresholds(Some(0.55), Some(0.26));
+        let mut profile = CanvasProfile::workflow();
+        profile.camera.zoom_range = ZoomRange::new(0.04, profile.camera.zoom_range.max());
+        profile.scene.compact_zoom = Some(0.55);
+        profile.scene.overview_zoom = Some(0.26);
+        let canvas = FlowCanvasState::new(profile).with_appearance(appearance);
 
         Self {
             store,
@@ -111,7 +109,13 @@ impl StressScene {
             .canvas
             .center_on(center, zoom, Some(ViewportTransition::millis(220)))
         {
-            let lod = self.canvas.render_options.resolve_lod(zoom);
+            let lod = self
+                .canvas
+                .engine
+                .profile()
+                .scene
+                .layout_options(ViewSize::default())
+                .resolve_lod(zoom);
             self.status = format!(
                 "Centered on Cluster #{target_cluster} at {:.0}% ({lod:?} LOD).",
                 zoom * 100.0
@@ -171,17 +175,16 @@ impl StressScene {
                 }
             }
             if ui.button("CardGrid Reflow").clicked() {
-                let opts = LayoutOptions::default().with_spacing(LayoutSpacing {
+                let mut grid = GridOptions::default();
+                grid.spacing = LayoutSpacing {
                     nodesep: 26.0,
                     ranksep: 32.0,
                     edgesep: 16.0,
-                });
-                if let Ok(res) = layout(&self.store, LayoutAlgorithm::CardGrid, &opts) {
-                    let changes = res.into_geometry_changes(&self.store);
-                    let _ = self
-                        .store
-                        .apply_change_batch(&ChangeBatch::new(changes, None));
-                    self.canvas.engine.sync(&self.store);
+                };
+                let request = LayoutRequest::new(LayoutAlgorithm::Grid(grid));
+                if let Ok(result) = layout(&self.store, &request) {
+                    let changes = result.into_changes(&self.store, &LayoutApplyOptions::geometry());
+                    self.canvas.engine.command(&mut self.store, changes);
                     let _ = self.canvas.fit_view(
                         &self.store,
                         36.0,
@@ -191,8 +194,14 @@ impl StressScene {
                 }
             }
             ui.separator();
-            let zoom = self.canvas.engine.view.viewport.zoom;
-            let lod = self.canvas.render_options.resolve_lod(zoom);
+            let zoom = self.canvas.engine.viewport().zoom;
+            let lod = self
+                .canvas
+                .engine
+                .profile()
+                .scene
+                .layout_options(ViewSize::default())
+                .resolve_lod(zoom);
             ui.label(
                 RichText::new(format!(
                     "{}/{} vis · {:?} {:.0}%",

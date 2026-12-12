@@ -1,13 +1,15 @@
-use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
+use egui::{
+    Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
+};
 use jellyflow::{
-    AlignmentAxis, CanvasPoint, CanvasView, DropIntent, EdgeFlattenOptions, EdgeKind,
-    EdgeMarkerKind, EdgePaintPlan, EdgePath, GraphSource, InteractionPresentation,
-    MiniMapProjection, NodeEmphasis, RenderLayoutPlan, ViewPoint, ViewRect, ViewSize,
-    ViewportTransform, build_minimap_scene, flatten_edge_path,
+    AlignmentAxis, CanvasPoint, CanvasView, ConnectionPolicy, DropIntent, EdgeAnchor,
+    EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintPlan, EdgePath, FramePlan, GraphSource,
+    HandlePosition, HitTarget, InteractionPresentation, MiniMapProjection, MiniMapScene,
+    NodeEmphasis, PathCommand, ViewPoint, ViewRect, ViewSize, ViewportTransform, flatten_edge_path,
 };
 
 use crate::{
-    CanvasAppearance, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, GridStyle, MiniMapPlacement,
+    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, GridStyle,
 };
 
 #[derive(Clone, Copy)]
@@ -30,6 +32,13 @@ impl Projection {
         Rect::from_min_size(
             self.screen(rect.origin),
             vec2(rect.size.width, rect.size.height),
+        )
+    }
+
+    pub fn local_rect(self, rect: Rect) -> ViewRect {
+        ViewRect::new(
+            self.local(rect.min),
+            ViewSize::new(rect.width(), rect.height()),
         )
     }
 
@@ -183,15 +192,22 @@ impl EdgePainter {
         };
         let theme = self.appearance.theme;
         let target = EdgeStyleTarget::Wire {
-            from_port: wire.from_port,
-            target_port: wire.target_port,
+            from_port: wire.from.anchor.port_id(),
+            target_port: wire
+                .target
+                .as_ref()
+                .and_then(|(end, _)| end.anchor.port_id()),
             kind: wire.kind,
         };
         let style = callbacks
             .edge_style
             .as_mut()
             .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
-        let color = match wire.valid {
+        let valid = wire
+            .target
+            .as_ref()
+            .map(|(_, decision)| decision.is_allowed());
+        let color = match valid {
             Some(true) => theme.valid,
             Some(false) => theme.invalid,
             None => style.color.unwrap_or(theme.accent),
@@ -203,7 +219,7 @@ impl EdgePainter {
             Ink {
                 width: style.width.unwrap_or(2.0),
                 start: color,
-                end: if wire.valid.is_some() {
+                end: if valid.is_some() {
                     color
                 } else {
                     style.target_color.unwrap_or(color)
@@ -386,9 +402,11 @@ pub(crate) fn interaction(
     painter: &Painter,
     projection: Projection,
     appearance: CanvasAppearance,
-    presentation: &InteractionPresentation,
-    layout: &RenderLayoutPlan,
+    frame: &FramePlan,
+    hovered: HitTarget,
+    connection: ConnectionPolicy,
 ) {
+    let presentation = &frame.presentation;
     let theme = appearance.theme;
     let accent = Stroke::new(1.0, theme.accent);
     for guide in &presentation.alignment_guides {
@@ -402,6 +420,7 @@ pub(crate) fn interaction(
                 AlignmentAxis::Horizontal => {
                     painter.hline(rect.x_range(), point.y, accent);
                 }
+                _ => {}
             }
         }
     }
@@ -467,16 +486,37 @@ pub(crate) fn interaction(
                         Stroke::new(2.0, theme.valid),
                         StrokeKind::Inside,
                     );
-                    let (ax, sx) = match side {
-                        jellyflow::BranchSide::Left => (rect.left(), rect.left() - 22.0),
-                        jellyflow::BranchSide::Right | jellyflow::BranchSide::Auto => {
-                            (rect.right(), rect.right() + 22.0)
-                        }
-                    };
-                    let cy = rect.center().y;
-                    painter
-                        .line_segment([pos2(ax, cy), pos2(sx, cy)], Stroke::new(2.5, theme.valid));
-                    painter.circle_filled(pos2(sx, cy), 4.5, theme.valid);
+                    if drop.badge_rect.is_none() {
+                        let (ax, sx) = match side {
+                            jellyflow::BranchSide::Left => (rect.left(), rect.left() - 22.0),
+                            _ => (rect.right(), rect.right() + 22.0),
+                        };
+                        let cy = rect.center().y;
+                        painter.line_segment(
+                            [pos2(ax, cy), pos2(sx, cy)],
+                            Stroke::new(2.5, theme.valid),
+                        );
+                        painter.circle_filled(pos2(sx, cy), 4.5, theme.valid);
+                    }
+                }
+                if let Some(rect) = drop
+                    .badge_rect
+                    .and_then(|rect| project_rect(projection, rect))
+                {
+                    painter.rect(
+                        rect,
+                        6,
+                        theme.surface,
+                        Stroke::new(1.5, theme.valid),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "+ Child",
+                        FontId::proportional(12.0),
+                        theme.valid,
+                    );
                 }
             }
             DropIntent::MergeInto { .. } => {
@@ -518,7 +558,7 @@ pub(crate) fn interaction(
         }
     }
     if appearance.show_resize_handles {
-        for handle in &layout.resize_handles {
+        for handle in &frame.resize_handles {
             painter.rect(
                 Rect::from_center_size(projection.screen(handle.screen_pos), Vec2::splat(7.0)),
                 1,
@@ -529,7 +569,7 @@ pub(crate) fn interaction(
         }
     }
     if appearance.show_bend_handles {
-        for handle in &layout.bend_handles {
+        for handle in &frame.bend_handles {
             let center = projection.screen(handle.screen_pos);
             let fill = if handle.has_custom_center {
                 theme.accent
@@ -540,7 +580,7 @@ pub(crate) fn interaction(
         }
     }
     if appearance.show_reconnect_knobs {
-        for knob in &layout.reconnect_knobs {
+        for knob in &frame.reconnect_knobs {
             painter.circle(
                 projection.screen(knob.screen_pos),
                 5.0,
@@ -548,6 +588,49 @@ pub(crate) fn interaction(
                 accent,
             );
         }
+    }
+    for handle in &frame.connect_handles {
+        connect_handle(
+            painter,
+            projection.screen(handle.screen_pos),
+            handle.radius_px,
+            theme,
+            hovered == HitTarget::Connect(handle.node, handle.side),
+        );
+    }
+    if connection.show_node_connect_handles
+        && let Some(wire) = &presentation.connection_preview
+        && wire.reconnecting_edge.is_none()
+        && let EdgeAnchor::NodeSide { side, .. } = wire.from.anchor
+        && let Some(PathCommand::MoveTo(point)) =
+            wire.path.as_ref().and_then(|path| path.commands.first())
+        && let Some(anchor) = projection.canvas(*point)
+    {
+        let direction = match side {
+            HandlePosition::Top => -Vec2::Y,
+            HandlePosition::Right => Vec2::X,
+            HandlePosition::Bottom => Vec2::Y,
+            HandlePosition::Left => -Vec2::X,
+        };
+        let radius = connection.node_connect_handle_radius_px.max(0.0);
+        let hit_radius = connection.node_connect_handle_hit_radius_px.max(radius);
+        let offset = connection
+            .node_connect_handle_offset_px
+            .max(hit_radius + 1.0);
+        connect_handle(painter, anchor + direction * offset, radius, theme, true);
+    }
+}
+
+fn connect_handle(painter: &Painter, center: Pos2, radius: f32, theme: CanvasTheme, hot: bool) {
+    let (radius, fill, ink) = if hot {
+        (radius + 2.0, theme.accent, theme.surface)
+    } else {
+        (radius, theme.surface, theme.accent)
+    };
+    painter.circle(center, radius, fill, Stroke::new(1.25, theme.accent));
+    for axis in [Vec2::X, Vec2::Y] {
+        let cross = axis * radius * 0.55;
+        painter.line_segment([center - cross, center + cross], Stroke::new(1.0, ink));
     }
 }
 
@@ -558,71 +641,16 @@ fn project_rect(projection: Projection, world: jellyflow::CanvasRect) -> Option<
     ))
 }
 
-pub(crate) fn minimap_rect(rect: Rect, appearance: CanvasAppearance) -> Option<Rect> {
-    let min_w = if appearance.minimap_min_viewport.x.is_finite() {
-        appearance.minimap_min_viewport.x.max(80.0)
-    } else {
-        80.0
-    };
-    let min_h = if appearance.minimap_min_viewport.y.is_finite() {
-        appearance.minimap_min_viewport.y.max(60.0)
-    } else {
-        60.0
-    };
-    if rect.width() < min_w || rect.height() < min_h {
-        return None;
-    }
-    let margin = 12.0;
-    let size = appearance
-        .minimap_size
-        .min(rect.size() - Vec2::splat(margin * 2.0));
-    if size.x < 20.0 || size.y < 20.0 {
-        return None;
-    }
-    let x_right = rect.right() - size.x - margin;
-    let y_bottom = rect.bottom() - size.y - margin;
-    let x_left = rect.left() + margin;
-    let y_top = rect.top() + margin;
-    let origin = match appearance.minimap {
-        MiniMapPlacement::Hidden => return None,
-        MiniMapPlacement::TopLeft => pos2(x_left, y_top),
-        MiniMapPlacement::TopRight => pos2(x_right, y_top),
-        MiniMapPlacement::BottomLeft => pos2(x_left, y_bottom),
-        MiniMapPlacement::BottomRight => pos2(x_right, y_bottom),
-    };
-    Some(Rect::from_min_size(origin, size))
-}
-
-pub(crate) fn minimap_projection<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    presentation: &InteractionPresentation,
-    projection: Projection,
-    rect: Rect,
-) -> Option<MiniMapProjection> {
-    let world = MiniMapProjection::world_bounds(source, view, presentation, projection.size())?;
-    let panel = ViewRect::new(
-        projection.local(rect.min),
-        ViewSize::new(rect.width(), rect.height()),
-    );
-    MiniMapProjection::build(world, panel, 6.0)
-}
-
 pub(crate) fn minimap<S: GraphSource + ?Sized>(
     painter: &Painter,
     source: &S,
-    view: &CanvasView,
     projection: Projection,
-    presentation: &InteractionPresentation,
+    map: MiniMapProjection,
+    scene: MiniMapScene,
     appearance: CanvasAppearance,
     callbacks: &mut FlowCanvasCallbacks<'_, S>,
 ) {
-    let Some(rect) = minimap_rect(projection.rect, appearance) else {
-        return;
-    };
-    let Some(map) = minimap_projection(source, view, presentation, projection, rect) else {
-        return;
-    };
+    let rect = projection.screen_rect(map.panel_rect);
     let painter = painter.with_clip_rect(rect);
     let theme = appearance.theme;
     painter.rect(
@@ -631,14 +659,6 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         theme.surface,
         Stroke::new(1.0, theme.grid),
         StrokeKind::Inside,
-    );
-    let scene = build_minimap_scene(
-        source,
-        view,
-        presentation,
-        projection.size(),
-        map,
-        appearance.minimap_options,
     );
     for (from, to) in scene.edges {
         painter.line_segment(
