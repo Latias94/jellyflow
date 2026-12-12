@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, EdgeAnchor, EdgeEndpointPosition, EdgeId, EdgeRoute,
-    GraphChange, GraphSource, HandlePosition, NodeId, PortId, resolve_anchor_position,
+    CanvasRect, CanvasSize, EdgeAnchor, EdgeId, GraphSource, HandlePosition, NodeId,
+    resolve_anchor_position,
 };
 use kernel::ortho::{OrthogonalSpan, SpanRouteRequest, route_spans};
 use merman_layout_shoal as kernel;
@@ -11,37 +11,33 @@ use merman_layout_shoal as kernel;
 use crate::flextree::dense_len;
 use crate::projection::{
     Centers, CoordinateFrame, Placements, Point64, PortConstraint, PreparedEdge, PreparedInput,
-    Route64, checked_f32, checked_point, resolved_rect, validate_options, visit_nodes,
+    Route64, checked_f32, checked_point, resolved_rect, visit_nodes,
 };
 use crate::work::WorkBudget;
-use crate::{LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutOptions, LayoutResult};
+use crate::{
+    EdgeRouteRequest, EdgeRouteResult, LayoutDirection, LayoutEdgeRoute, LayoutError,
+    LayoutGeometry,
+};
 
 /// Reusable Shoal DAG solver storage for repeated layout passes.
 #[derive(Default)]
-pub struct ShoalScratch {
+pub(crate) struct ShoalScratch {
     solver: kernel::LayoutScratch,
 }
 
 impl ShoalScratch {
-    /// Solves a compound DAG using the supplied node measurements and optional work budget.
-    pub fn layout_dag<S: GraphSource + ?Sized>(
+    pub(crate) fn solve(
         &mut self,
-        source: &S,
-        options: &LayoutOptions,
-    ) -> Result<LayoutResult, LayoutError> {
-        crate::solve_layout(source, options, true, |input, work| {
-            solve(
-                input,
-                &options.swimlane_order,
-                work,
-                |graph, options, work| {
-                    if graph.nodes.is_empty() && graph.groups.is_empty() {
-                        return Ok(kernel::LayoutGeometry::default());
-                    }
-                    kernel::layout_geometry_with_control(graph, options, &mut self.solver, work)
-                        .map_err(map_error)
-                },
-            )
+        input: &PreparedInput,
+        swimlanes: &[NodeId],
+        work: &mut WorkBudget,
+    ) -> Result<Placements, LayoutError> {
+        solve(input, swimlanes, work, |graph, options, work| {
+            if graph.nodes.is_empty() && graph.groups.is_empty() {
+                return Ok(kernel::LayoutGeometry::default());
+            }
+            kernel::layout_geometry_with_control(graph, options, &mut self.solver, work)
+                .map_err(map_error)
         })
     }
 }
@@ -268,8 +264,9 @@ impl<'a> CompoundGraph<'a> {
                 .ok_or(LayoutError::InvalidNodeGeometry(node))?;
             placements.sizes.insert(node, size);
         }
+        let mut obstacles = None;
         for (index, edge) in self.edges.iter().enumerate() {
-            let route = self.route(index, &solved, separation, work)?;
+            let route = self.route(index, &solved, &mut obstacles, separation, work)?;
             placements.edge_routes.push(Route64 {
                 edge: edge.id,
                 points: route
@@ -285,6 +282,7 @@ impl<'a> CompoundGraph<'a> {
         &self,
         index: usize,
         solved: &'geometry kernel::LayoutGeometry,
+        obstacles: &mut Option<Vec<kernel::Rect>>,
         separation: f64,
         work: &mut WorkBudget,
     ) -> Result<Cow<'geometry, [kernel::RoutePoint]>, LayoutError> {
@@ -312,17 +310,10 @@ impl<'a> CompoundGraph<'a> {
         if near_knot(start.point, *first) && near_knot(end.point, *last) {
             return Ok(Cow::Borrowed(&route.points));
         }
-        work.charge(solved.nodes.len())?;
-        let obstacles: Vec<_> = solved
-            .nodes
-            .iter()
-            .copied()
-            .enumerate()
-            .filter_map(|(index, rect)| {
-                let id = kernel::Endpoint::Node(kernel::NodeId(index as u32));
-                (id != spec.source && id != spec.target).then_some(rect)
-            })
-            .collect();
+        if obstacles.is_none() {
+            work.charge(solved.nodes.len())?;
+        }
+        let obstacles = obstacles.get_or_insert_with(|| solved.nodes.clone());
         let start = Terminal {
             inward: self.encloses(spec.source, spec.target, work)?,
             ..start
@@ -331,15 +322,21 @@ impl<'a> CompoundGraph<'a> {
             inward: self.encloses(spec.target, spec.source, work)?,
             ..end
         };
-        route_placed(
-            edge.id,
-            [start, end],
-            &obstacles,
-            &[],
-            separation,
-            edge.source == edge.target,
-            work,
-        )
+        let endpoints = [spec.source, spec.target].map(|endpoint| match endpoint {
+            kernel::Endpoint::Node(id) => Some(id.0 as usize),
+            kernel::Endpoint::Group(_) => None,
+        });
+        with_other_cards(obstacles, endpoints, |obstacles| {
+            route_placed(
+                edge.id,
+                [start, end],
+                obstacles,
+                &[],
+                separation,
+                edge.source == edge.target,
+                work,
+            )
+        })
         .map(Cow::Owned)
     }
 
@@ -409,74 +406,54 @@ fn shoal_side(side: HandlePosition) -> kernel::Side {
     }
 }
 
-/// View geometry for routing on an already placed canvas.
-#[derive(Debug, Clone, Default, PartialEq)]
-#[non_exhaustive]
-pub struct ObstacleRoutingOptions {
-    /// Exact drawn port contacts in canvas space and their outward sides. Use
-    /// [`jellyflow::CanvasView::port_anchor`] to match the view's rendered endpoints.
-    pub port_anchors: BTreeMap<PortId, (CanvasPoint, HandlePosition)>,
-    /// Effective visible nodes, for example after folding branches in a `CanvasView`.
-    /// By default all nodes whose document `hidden` flag is false participate.
-    pub visible_nodes: Option<BTreeSet<NodeId>>,
-}
-
-impl ObstacleRoutingOptions {
-    #[must_use]
-    pub fn with_port_anchors(
-        mut self,
-        anchors: BTreeMap<PortId, (CanvasPoint, HandlePosition)>,
-    ) -> Self {
-        self.port_anchors = anchors;
-        self
-    }
-
-    #[must_use]
-    pub fn with_visible_nodes(mut self, nodes: impl IntoIterator<Item = NodeId>) -> Self {
-        self.visible_nodes = Some(nodes.into_iter().collect());
-        self
-    }
-}
-
-/// Routes selected edges using current node geometry and document visibility.
-/// See [`route_obstacles_with_options`] for measured ports and view-local visibility.
-pub fn route_obstacles<S: GraphSource + ?Sized>(
+pub(crate) fn route_edges<S: GraphSource + ?Sized>(
     source: &S,
-    edges: &[EdgeId],
-    options: &LayoutOptions,
-) -> Result<Vec<LayoutEdgeRoute>, LayoutError> {
-    route_obstacles_with_options(source, edges, options, &ObstacleRoutingOptions::default())
-}
-
-/// Routes selected edges using exact measured port contacts and the effective visible node set.
-/// Edge separation sets the parallel spacing and twice the minimum card clearance. Visible cards
-/// outside the layout scope also block routes. Container frames act as terminal boxes for edges
-/// on their exterior. Missing or hidden edges and edges with hidden endpoints are skipped.
-/// An unroutable visible edge fails the batch. Returned polylines include both contacts.
-pub fn route_obstacles_with_options<S: GraphSource + ?Sized>(
-    source: &S,
-    edges: &[EdgeId],
-    options: &LayoutOptions,
-    routing: &ObstacleRoutingOptions,
-) -> Result<Vec<LayoutEdgeRoute>, LayoutError> {
-    validate_options(options)?;
-    if edges.is_empty() {
-        return Ok(Vec::new());
+    request: &EdgeRouteRequest,
+) -> Result<EdgeRouteResult, LayoutError> {
+    let geometry = &request.geometry;
+    if !geometry.default_node_size.is_positive_finite() {
+        return Err(LayoutError::InvalidOptions(
+            "default_node_size must be positive finite",
+        ));
     }
-    let mut work = WorkBudget::new(options.max_work_steps);
-    let mut cards = BTreeMap::new();
-    visit_nodes(source, routing.visible_nodes.as_ref(), &mut work, |node| {
-        if !node.is_container {
-            let (rect, _) = resolved_rect(&node, &options.node_sizes, options.default_node_size)?;
-            cards.insert(node.id, rect);
-        }
-        Ok(())
-    })?;
-    let separation = f64::from(options.spacing.edgesep);
+    if !request.separation.is_finite() || request.separation < 0.0 {
+        return Err(LayoutError::InvalidOptions(
+            "edge separation must be non-negative finite",
+        ));
+    }
+    if request.edges.is_empty() {
+        return Ok(EdgeRouteResult::default());
+    }
+    let mut work = WorkBudget::new(request.budget.max_work_steps);
+    let mut cards = HashMap::new();
+    let mut obstacles = Vec::new();
+    visit_nodes(
+        source,
+        geometry.visible_nodes.as_ref(),
+        geometry,
+        &mut work,
+        |node| {
+            if !node.is_container {
+                let (rect, _) =
+                    resolved_rect(&node, &geometry.node_sizes, geometry.default_node_size)?;
+                cards.insert(
+                    node.id,
+                    EndpointRect {
+                        rect,
+                        card_index: Some(obstacles.len()),
+                    },
+                );
+                obstacles.push(shoal_rect(rect));
+            }
+            Ok(())
+        },
+    )?;
+    work.charge(obstacles.len())?;
+    let separation = f64::from(request.separation);
     let mut routes = Vec::new();
     let mut trails = Vec::new();
     let mut seen = HashSet::new();
-    for &id in edges {
+    for &id in &request.edges {
         work.charge(1)?;
         let Some(edge) = source
             .edge(id)
@@ -484,14 +461,10 @@ pub fn route_obstacles_with_options<S: GraphSource + ?Sized>(
         else {
             continue;
         };
-        let Some((source_rect, source_frame)) =
-            endpoint_rect(source, &cards, edge.source, options, routing)?
-        else {
+        let Some(start_box) = endpoint_rect(source, &cards, edge.source, geometry)? else {
             continue;
         };
-        let Some((target_rect, target_frame)) =
-            endpoint_rect(source, &cards, edge.target, options, routing)?
-        else {
+        let Some(end_box) = endpoint_rect(source, &cards, edge.target, geometry)? else {
             continue;
         };
         let resolve = |rect, anchor: EdgeAnchor, other, default_side, inward| {
@@ -500,8 +473,8 @@ pub fn route_obstacles_with_options<S: GraphSource + ?Sized>(
                 .and_then(|port| source.port(port))
                 .map_or(default_side, |port| port.resolved_side());
             let measured = port
-                .and_then(|port| routing.port_anchors.get(&port))
-                .map(|&(point, position)| EdgeEndpointPosition { point, position });
+                .and_then(|port| geometry.port_anchors.get(&port))
+                .copied();
             let attachment = resolve_anchor_position(rect, anchor, other, measured, fallback)
                 .filter(|anchor| anchor.point.is_finite())
                 .ok_or_else(|| {
@@ -521,37 +494,37 @@ pub fn route_obstacles_with_options<S: GraphSource + ?Sized>(
         };
         let self_loop = edge.source == edge.target;
         let start = resolve(
-            source_rect,
+            start_box.rect,
             edge.source_anchor,
-            target_rect,
+            end_box.rect,
             HandlePosition::Right,
-            source_frame
+            start_box.card_index.is_none()
                 && !self_loop
                 && is_container_ancestor(source, edge.source, edge.target, &mut work)?,
         )?;
         let end = resolve(
-            target_rect,
+            end_box.rect,
             edge.target_anchor,
-            source_rect,
+            start_box.rect,
             HandlePosition::Left,
-            target_frame
+            end_box.card_index.is_none()
                 && !self_loop
                 && is_container_ancestor(source, edge.target, edge.source, &mut work)?,
         )?;
-        work.charge(cards.len())?;
-        let obstacles: Vec<_> = cards
-            .iter()
-            .filter(|&(node, _)| *node != edge.source && *node != edge.target)
-            .map(|(_, &rect)| shoal_rect(rect))
-            .collect();
-        let points = route_placed(
-            id,
-            [start, end],
-            &obstacles,
-            &trails,
-            separation,
-            self_loop,
-            &mut work,
+        let points = with_other_cards(
+            &mut obstacles,
+            [start_box.card_index, end_box.card_index],
+            |obstacles| {
+                route_placed(
+                    id,
+                    [start, end],
+                    obstacles,
+                    &trails,
+                    separation,
+                    self_loop,
+                    &mut work,
+                )
+            },
         )?;
         let mut canvas = points
             .iter()
@@ -567,71 +540,58 @@ pub fn route_obstacles_with_options<S: GraphSource + ?Sized>(
         });
         trails.push(points);
     }
-    Ok(routes)
+    Ok(EdgeRouteResult { routes })
 }
 
-/// Converts obstacle routes into polyline edits with intermediate canvas waypoints.
-pub fn route_obstacles_into_changes<S: GraphSource + ?Sized>(
-    source: &S,
-    edges: &[EdgeId],
-    options: &LayoutOptions,
-) -> Result<Vec<GraphChange>, LayoutError> {
-    route_obstacles_into_changes_with_options(
-        source,
-        edges,
-        options,
-        &ObstacleRoutingOptions::default(),
-    )
-}
-
-/// Converts routes that use view geometry into edits for the graph store. Supply the same
-/// measured port contacts when drawing the resulting polylines.
-pub fn route_obstacles_into_changes_with_options<S: GraphSource + ?Sized>(
-    source: &S,
-    edges: &[EdgeId],
-    options: &LayoutOptions,
-    routing: &ObstacleRoutingOptions,
-) -> Result<Vec<GraphChange>, LayoutError> {
-    Ok(
-        route_obstacles_with_options(source, edges, options, routing)?
-            .into_iter()
-            .map(|route| {
-                let interior = route.points.len() - 2;
-                GraphChange::SetEdgeRoute {
-                    edge: route.edge,
-                    route: EdgeRoute::Polyline,
-                    waypoints: Some(route.points.into_iter().skip(1).take(interior).collect()),
-                }
-            })
-            .collect(),
-    )
+#[derive(Clone, Copy)]
+struct EndpointRect {
+    rect: CanvasRect,
+    card_index: Option<usize>,
 }
 
 fn endpoint_rect<S: GraphSource + ?Sized>(
     source: &S,
-    cards: &BTreeMap<NodeId, CanvasRect>,
+    cards: &HashMap<NodeId, EndpointRect>,
     node: NodeId,
-    options: &LayoutOptions,
-    routing: &ObstacleRoutingOptions,
-) -> Result<Option<(CanvasRect, bool)>, LayoutError> {
-    if let Some(&rect) = cards.get(&node) {
-        return Ok(Some((rect, false)));
-    }
-    if routing
-        .visible_nodes
-        .as_ref()
-        .is_some_and(|nodes| !nodes.contains(&node))
-    {
-        return Ok(None);
+    geometry: &LayoutGeometry,
+) -> Result<Option<EndpointRect>, LayoutError> {
+    if let Some(&endpoint) = cards.get(&node) {
+        return Ok(Some(endpoint));
     }
     source
         .node(node)
-        .filter(|node| !node.hidden)
+        .filter(|node| node.is_container && geometry.is_visible(node))
         .map(|node| {
-            resolved_rect(&node, &options.node_sizes, options.default_node_size)
-                .map(|(rect, _)| (rect, node.is_container))
+            resolved_rect(&node, &geometry.node_sizes, geometry.default_node_size).map(
+                |(rect, _)| EndpointRect {
+                    rect,
+                    card_index: None,
+                },
+            )
         })
         .transpose()
+}
+
+// Remove terminal cards from the shared guide list for this span. Terminals get their own
+// clearance as blockers. Restore the removals in reverse order to keep both the indices and
+// the original obstacle order stable across spans, including when a span fails.
+fn with_other_cards<R>(
+    obstacles: &mut Vec<kernel::Rect>,
+    mut endpoints: [Option<usize>; 2],
+    route: impl FnOnce(&[kernel::Rect]) -> R,
+) -> R {
+    endpoints.sort_unstable_by(|a, b| b.cmp(a));
+    let [first, second] = endpoints;
+    let second = second.filter(|index| Some(*index) != first);
+    let removed =
+        [first, second].map(|index| index.map(|index| (index, obstacles.swap_remove(index))));
+    let result = route(obstacles);
+    for (index, rect) in removed.into_iter().rev().flatten() {
+        let last = obstacles.len();
+        obstacles.push(rect);
+        obstacles.swap(index, last);
+    }
+    result
 }
 
 fn is_container_ancestor<S: GraphSource + ?Sized>(

@@ -5,10 +5,10 @@ use jellyflow::{
     NodeId,
 };
 use jellyflow_layout::{
-    ContainerFitMode, FlexTreeScratch, GroupPadding, LayoutAlgorithm, LayoutError,
-    LayoutNodePosition, LayoutOptions, LayoutResult, MindMapMode,
-    fit_containers_after_moves_with_mode, fit_containers_in_view_with_mode,
-    fit_containers_to_members, layout, layout_flex_tree, layout_mindmap_tree,
+    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, EdgeRouteRequest, GroupPadding,
+    LayoutAlgorithm, LayoutApplyOptions, LayoutBudget, LayoutConstraints, LayoutError,
+    LayoutGeometry, LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope, LayoutScratch,
+    TreeMode, TreeOptions, TreeSource, fit_containers, layout, layout_with_scratch, route_edges,
 };
 
 fn node(id: u64, width: f32, height: f32) -> Node {
@@ -72,8 +72,8 @@ fn flextree_packs_500_variable_size_cards_and_preserves_authored_order() {
         }
         siblings.push(id);
     }
-    let options = LayoutOptions::default();
-    let result = layout_flex_tree(&graph, &options).unwrap();
+    let options = TreeOptions::default();
+    let result = layout(&graph, &LayoutRequest::new(LayoutAlgorithm::Tree(options))).unwrap();
     assert_eq!(result.nodes.len(), 500);
     assert_no_overlap(&result, ids);
     for siblings in children.values() {
@@ -81,7 +81,7 @@ fn flextree_packs_500_variable_size_cards_and_preserves_authored_order() {
             assert!(placed(&result, pair[0]).center.y < placed(&result, pair[1]).center.y);
         }
     }
-    let uniform_height = (leaf_count - 1) as f32 * (420.0 + options.spacing.nodesep) + 36.0;
+    let uniform_height = (leaf_count - 1) as f32 * (420.0 + options.node_gap) + 36.0;
     let height = result.bounds.unwrap().size.height;
     assert!(
         height < 0.55 * uniform_height,
@@ -96,7 +96,7 @@ fn flextree_threads_preserve_separation_on_asymmetric_trees() {
         random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
         random >> 32
     };
-    let mut scratch = FlexTreeScratch::default();
+    let mut scratch = LayoutScratch::default();
     for _ in 0..32 {
         let mut graph: Graph = Graph::new();
         let mut ids = vec![graph.add_node(node(96, 100.0, 60.0))];
@@ -109,21 +109,16 @@ fn flextree_threads_preserve_separation_on_asymmetric_trees() {
                 graph.add_node(node(96 - index, width, height).with_branch_parent(parent, order)),
             );
         }
-        for mode in [
-            MindMapMode::Right,
-            MindMapMode::TopDown,
-            MindMapMode::Bilateral,
-        ] {
-            let result = scratch
-                .layout(&graph, &LayoutOptions::default().with_mindmap_mode(mode))
-                .unwrap();
+        for mode in [TreeMode::Right, TreeMode::TopDown, TreeMode::Bilateral] {
+            let result =
+                layout_with_scratch(&graph, &LayoutRequest::tree(mode), &mut scratch).unwrap();
             assert_no_overlap(&result, ids.iter().copied());
         }
     }
 }
 
 #[test]
-fn all_mindmap_modes_follow_direction_and_bilateral_balances_subtree_weights() {
+fn all_tree_modes_follow_direction_and_bilateral_balances_subtree_weights() {
     let mut graph: Graph = Graph::new();
     let root = graph.add_node(node(10, 100.0, 72.0));
     let left = graph.add_node(
@@ -143,33 +138,33 @@ fn all_mindmap_modes_follow_direction_and_bilateral_balances_subtree_weights() {
             .with_branch_parent(heavy, 0)
             .with_branch_side(BranchSide::Left),
     );
-    let options = LayoutOptions::default();
     for mode in [
-        MindMapMode::Right,
-        MindMapMode::Left,
-        MindMapMode::Bilateral,
-        MindMapMode::TopDown,
-        MindMapMode::BottomUp,
-        MindMapMode::IndentOutline,
+        TreeMode::Right,
+        TreeMode::Left,
+        TreeMode::Bilateral,
+        TreeMode::TopDown,
+        TreeMode::BottomUp,
+        TreeMode::IndentOutline,
     ] {
-        let result = layout_mindmap_tree(&graph, &options.clone().with_mindmap_mode(mode)).unwrap();
+        let options = TreeOptions::new(mode);
+        let result = layout(&graph, &LayoutRequest::tree(mode)).unwrap();
         assert_no_overlap(&result, [root, left, right, heavy, light, leaf]);
         let root_box = rect(&result, root);
         let children = [left, right, heavy, light].map(|id| rect(&result, id));
         match mode {
-            MindMapMode::Right => {
+            TreeMode::Right => {
                 assert!(children.iter().all(|child| child.left() > root_box.right()))
             }
-            MindMapMode::Left => {
+            TreeMode::Left => {
                 assert!(children.iter().all(|child| child.right() < root_box.left()))
             }
-            MindMapMode::TopDown => {
+            TreeMode::TopDown => {
                 assert!(children.iter().all(|child| child.top() > root_box.bottom()))
             }
-            MindMapMode::BottomUp => {
+            TreeMode::BottomUp => {
                 assert!(children.iter().all(|child| child.bottom() < root_box.top()))
             }
-            MindMapMode::Bilateral => {
+            TreeMode::Bilateral => {
                 assert!(children[0].right() < root_box.left());
                 assert!(children[1].left() > root_box.right());
                 assert!(children[2].left() > root_box.right());
@@ -178,20 +173,17 @@ fn all_mindmap_modes_follow_direction_and_bilateral_balances_subtree_weights() {
                 assert!(placed(&result, left).center.y < placed(&result, light).center.y);
                 assert!(placed(&result, right).center.y < placed(&result, heavy).center.y);
             }
-            MindMapMode::IndentOutline => {
+            TreeMode::IndentOutline => {
                 assert!(
                     children
                         .iter()
-                        .all(|child| child.left() == root_box.left() + options.spacing.ranksep)
+                        .all(|child| child.left() == root_box.left() + options.rank_gap)
                 );
                 let outline = [root, left, right, heavy, leaf, light].map(|id| rect(&result, id));
                 for pair in outline.windows(2) {
-                    assert_eq!(pair[1].top() - pair[0].bottom(), options.spacing.nodesep);
+                    assert_eq!(pair[1].top() - pair[0].bottom(), options.node_gap);
                 }
-                assert_eq!(
-                    outline[4].left() - outline[3].left(),
-                    options.spacing.ranksep
-                );
+                assert_eq!(outline[4].left() - outline[3].left(), options.rank_gap);
             }
             _ => unreachable!(),
         }
@@ -199,7 +191,7 @@ fn all_mindmap_modes_follow_direction_and_bilateral_balances_subtree_weights() {
 }
 
 #[test]
-fn references_are_ignored_and_only_legacy_components_follow_flow_edges() {
+fn tree_uses_branch_hierarchy_by_default_and_flow_fallback_is_explicit() {
     let mut graph: Graph = Graph::new();
     let root = graph.add_node(node(1, 120.0, 80.0));
     let child = graph.add_node(node(2, 120.0, 80.0).with_branch_parent(root, 0));
@@ -210,8 +202,15 @@ fn references_are_ignored_and_only_legacy_components_follow_flow_edges() {
     graph.add_edge(Edge::between_nodes(root, free));
     graph.add_edge(Edge::between_nodes(leaf, root).with_kind(EdgeKind::Structural));
     graph.add_edge(Edge::between_nodes(legacy, legacy_child));
-    let options = LayoutOptions::default();
-    let original = layout_flex_tree(&graph, &options).unwrap();
+    let default = layout(&graph, &LayoutRequest::tree(TreeMode::Right)).unwrap();
+    assert!(placed(&default, child).center.x > placed(&default, root).center.x);
+    assert_eq!(
+        placed(&default, legacy_child).center.x,
+        placed(&default, legacy).center.x
+    );
+    let tree = TreeOptions::default().with_source(TreeSource::BranchWithFlowFallback);
+    let options = LayoutRequest::new(LayoutAlgorithm::Tree(tree));
+    let original = layout(&graph, &options).unwrap();
     assert!(placed(&original, child).center.x > placed(&original, root).center.x);
     assert!(placed(&original, leaf).center.x > placed(&original, child).center.x);
     assert_eq!(
@@ -227,13 +226,34 @@ fn references_are_ignored_and_only_legacy_components_follow_flow_edges() {
     ] {
         graph.add_edge(Edge::between_nodes(from, to).with_kind(EdgeKind::Reference));
     }
-    assert_eq!(layout_flex_tree(&graph, &options).unwrap(), original);
+    assert_eq!(layout(&graph, &options).unwrap(), original);
+
+    let mut view = jellyflow::CanvasView::new();
+    view.sync_graph(&graph);
+    assert!(view.set_view_collapsed(&graph, root, Some(true)));
+    let folded = layout(
+        &graph,
+        &options
+            .clone()
+            .with_geometry(LayoutGeometry::from_view(&graph, &view)),
+    )
+    .unwrap();
+    assert_eq!(
+        placed(&folded, root).center.x,
+        placed(&folded, free).center.x
+    );
+    assert!(
+        folded
+            .nodes
+            .iter()
+            .all(|node| node.node != child && node.node != leaf)
+    );
 
     let mut legacy_only: Graph = Graph::new();
     legacy_only.add_node(node(5, 120.0, 80.0));
     legacy_only.add_node(node(6, 120.0, 80.0));
     legacy_only.add_edge(Edge::between_nodes(legacy_child, legacy).with_kind(EdgeKind::Reference));
-    let result = layout_flex_tree(&legacy_only, &options).unwrap();
+    let result = layout(&legacy_only, &options).unwrap();
     assert_eq!(
         placed(&result, legacy).center.x,
         placed(&result, legacy_child).center.x
@@ -253,18 +273,25 @@ fn incremental_reflow_preserves_exact_authored_anchor_and_moves_neighbors() {
     let last = graph.add_node(node(4, 120.0, 90.0).with_branch_parent(root, 2));
     let mut store = GraphStore::new(graph);
     let sizes = |height| BTreeMap::from([(anchor, CanvasSize::new(150.0, height))]);
-    let before = layout_flex_tree(
+    let before = layout(
         &store,
-        &LayoutOptions::default().with_node_sizes(sizes(80.0)),
+        &LayoutRequest::default()
+            .with_geometry(LayoutGeometry::default().with_node_sizes(sizes(80.0))),
     )
     .unwrap();
-    store.apply_changes(&[before.into_move_change()]).unwrap();
+    store
+        .apply_changes(
+            &before
+                .clone()
+                .into_changes(&store, &LayoutApplyOptions::moves_only()),
+        )
+        .unwrap();
     let pos = store.graph().nodes[&anchor].pos;
-    let result = layout_flex_tree(
+    let result = layout(
         &store,
-        &LayoutOptions::default()
-            .with_node_sizes(sizes(360.0))
-            .with_anchor_node(anchor),
+        &LayoutRequest::default()
+            .with_geometry(LayoutGeometry::default().with_node_sizes(sizes(360.0)))
+            .with_constraints(LayoutConstraints::default().with_anchor_node(anchor)),
     )
     .unwrap();
     assert_eq!(placed(&result, anchor).pos, pos);
@@ -286,16 +313,16 @@ fn scoped_island_keeps_its_bounds_origin_and_leaves_other_islands_in_place() {
     let leaf = graph.add_node(second);
     let other = graph.add_node(node(3, 120.0, 80.0));
     let mut store = GraphStore::new(graph);
-    let options = LayoutOptions::default()
-        .with_scope([root, leaf])
-        .with_mindmap_mode(MindMapMode::Left);
-    let result = layout_flex_tree(&store, &options).unwrap();
+    let options = LayoutRequest::tree(TreeMode::Left).with_scope(LayoutScope::nodes([root, leaf]));
+    let result = layout(&store, &options).unwrap();
     assert_eq!(result.nodes.len(), 2);
     assert_eq!(
         result.bounds.unwrap().origin,
         CanvasPoint::new(-980.0, 1850.0)
     );
-    store.apply_changes(&[result.into_move_change()]).unwrap();
+    store
+        .apply_changes(&result.into_changes(&store, &LayoutApplyOptions::moves_only()))
+        .unwrap();
     assert_eq!(store.graph().nodes[&other].pos, CanvasPoint::default());
 }
 
@@ -304,21 +331,31 @@ fn scratch_survives_budget_exhaustion_and_empty_scope() {
     let mut graph: Graph = Graph::new();
     let root = graph.add_node(node(1, 140.0, 80.0));
     graph.add_node(node(2, 100.0, 40.0).with_branch_parent(root, 0));
-    let mut scratch = FlexTreeScratch::default();
-    let options = LayoutOptions::default();
-    let first = scratch.layout(&graph, &options).unwrap();
+    let mut scratch = LayoutScratch::default();
+    let options = LayoutRequest::default();
+    let first = layout_with_scratch(&graph, &options, &mut scratch).unwrap();
     assert_eq!(
-        scratch.layout(&graph, &options.clone().with_max_work_steps(6)),
+        layout_with_scratch(
+            &graph,
+            &options.clone().with_budget(LayoutBudget::steps(6)),
+            &mut scratch
+        ),
         Err(LayoutError::WorkBudgetExceeded)
     );
     assert!(
-        scratch
-            .layout(&graph, &options.clone().with_scope([]))
-            .unwrap()
-            .nodes
-            .is_empty()
+        layout_with_scratch(
+            &graph,
+            &options.clone().with_scope(LayoutScope::nodes([])),
+            &mut scratch
+        )
+        .unwrap()
+        .nodes
+        .is_empty()
     );
-    assert_eq!(scratch.layout(&graph, &options).unwrap(), first);
+    assert_eq!(
+        layout_with_scratch(&graph, &options, &mut scratch).unwrap(),
+        first
+    );
 }
 
 fn frame(id: u64) -> Node {
@@ -342,17 +379,18 @@ fn nested_frame_fitting_uses_proposed_positions_and_unchanged_members() {
     card.pos = CanvasPoint::new(620.0, 410.0);
     graph.add_node(card);
     let mut store = GraphStore::new(graph);
-    let options = LayoutOptions::default().with_scope([moved]);
-    let mut proposed = layout_flex_tree(&store, &options).unwrap();
+    let options = LayoutRequest::default().with_scope(LayoutScope::nodes([moved]));
+    let mut proposed = layout(&store, &options).unwrap();
     proposed.nodes[0].pos = CanvasPoint::new(550.0, 350.0);
     let padding = GroupPadding::new(30.0, 20.0, 10.0, 5.0);
-    let mut changes = vec![proposed.into_move_change()];
-    changes.extend(fit_containers_to_members(
-        &store, &proposed, &options, padding,
-    ));
+    let fit = ContainerFitOptions::new(ContainerFitMode::Tight, padding);
+    let changes = proposed.into_changes(
+        &store,
+        &LayoutApplyOptions::fitted(&options.geometry, fit.clone()),
+    );
     store.apply_changes(&changes).unwrap();
     let nodes = &store.graph().nodes;
-    let inner_box = nodes[&inner].rect_with_fallback(None, options.default_node_size);
+    let inner_box = nodes[&inner].rect_with_fallback(None, options.geometry.default_node_size);
     assert_eq!(inner_box.origin, CanvasPoint::new(545.0, 320.0));
     assert_eq!(
         nodes[&inner].sizing,
@@ -363,9 +401,9 @@ fn nested_frame_fitting_uses_proposed_positions_and_unchanged_members() {
         nodes[&outer].sizing,
         jellyflow::NodeSizing::fixed(180.0, 290.0)
     );
-    assert!(
-        fit_containers_to_members(&store, &LayoutResult::default(), &options, padding).is_empty()
-    );
+    let empty =
+        ContainerFitGeometry::from_layout(&store, &options.geometry, &LayoutResult::default());
+    assert!(fit_containers(&store, &empty, &fit).is_empty());
 }
 
 #[cfg(any(feature = "shoal", feature = "force"))]
@@ -395,9 +433,9 @@ fn assert_encloses(outer: CanvasRect, inner: CanvasRect) {
 #[test]
 fn shoal_dag_solves_nested_frames_routes_and_applies_container_sizes() {
     let (graph, [outer, inner], [a, b, c, out]) = compound_graph();
-    let options = LayoutOptions::default();
-    let mut scratch = jellyflow_layout::ShoalScratch::default();
-    let result = scratch.layout_dag(&graph, &options).unwrap();
+    let options = LayoutRequest::shoal();
+    let mut scratch = LayoutScratch::default();
+    let result = layout_with_scratch(&graph, &options, &mut scratch).unwrap();
     assert_eq!(result.nodes.len(), 6);
     assert_eq!(result.edge_routes.len(), 3);
     assert!(
@@ -414,16 +452,23 @@ fn shoal_dag_solves_nested_frames_routes_and_applies_container_sizes() {
     }
     assert!(rect(&result, outer).right() < rect(&result, out).left());
     assert_eq!(
-        scratch.layout_dag(&graph, &options.clone().with_max_work_steps(30)),
+        layout_with_scratch(
+            &graph,
+            &options.clone().with_budget(LayoutBudget::steps(30)),
+            &mut scratch
+        ),
         Err(LayoutError::WorkBudgetExceeded)
     );
-    assert_eq!(scratch.layout_dag(&graph, &options).unwrap(), result);
+    assert_eq!(
+        layout_with_scratch(&graph, &options, &mut scratch).unwrap(),
+        result
+    );
 
     let mut store = GraphStore::new(graph);
-    store
-        .apply_changes(&result.into_geometry_changes(&store))
-        .unwrap();
     let outer_size = placed(&result, outer).size;
+    store
+        .apply_changes(&result.into_changes(&store, &LayoutApplyOptions::geometry()))
+        .unwrap();
     assert_eq!(
         store.graph().nodes[&outer].sizing,
         jellyflow::NodeSizing::fixed(outer_size.width, outer_size.height)
@@ -437,8 +482,8 @@ fn shoal_card_grid_packs_measured_cards() {
     let ids: Vec<_> = (1..=12)
         .map(|id| graph.add_node(node(id, 120.0 + id as f32 * 12.0, 70.0)))
         .collect();
-    let options = LayoutOptions::default();
-    let grid = jellyflow_layout::layout_card_grid(&graph, &options).unwrap();
+    let options = jellyflow_layout::GridOptions::default();
+    let grid = layout(&graph, &LayoutRequest::grid()).unwrap();
     assert_eq!(grid.nodes.len(), ids.len());
     assert_no_overlap(&grid, ids.iter().copied());
     assert!(
@@ -461,7 +506,6 @@ fn shoal_card_grid_packs_measured_cards() {
 #[test]
 fn obstacle_routes_and_graph_changes_go_around_measured_cards() {
     use jellyflow::{EdgeRoute, GraphChange};
-    use jellyflow_layout::{LayoutSpacing, route_obstacles, route_obstacles_into_changes};
 
     let mut graph: Graph = Graph::new();
     let source = graph.add_node(node(1, 90.0, 80.0));
@@ -473,17 +517,15 @@ fn obstacle_routes_and_graph_changes_go_around_measured_cards() {
     card.pos = CanvasPoint::new(280.0, 0.0);
     let target = graph.add_node(card);
     let edge = graph.add_edge(Edge::between_nodes(source, target).with_kind(EdgeKind::Reference));
-    let options = LayoutOptions::default()
-        .with_node_sizes(BTreeMap::from([(blocker, CanvasSize::new(80.0, 200.0))]))
-        .with_scope([source, target])
-        .with_spacing(LayoutSpacing {
-            edgesep: 16.0,
-            ..LayoutSpacing::default()
-        });
-    let routes = route_obstacles(&graph, &[edge, edge], &options).unwrap();
-    assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].edge, edge);
-    let points = &routes[0].points;
+    let geometry = LayoutGeometry::default()
+        .with_node_sizes(BTreeMap::from([(blocker, CanvasSize::new(80.0, 200.0))]));
+    let request = EdgeRouteRequest::new([edge, edge])
+        .with_geometry(geometry)
+        .with_separation(16.0);
+    let result = route_edges(&graph, &request).unwrap();
+    assert_eq!(result.routes.len(), 1);
+    assert_eq!(result.routes[0].edge, edge);
+    let points = &result.routes[0].points;
     assert_eq!(points.first().copied(), Some(CanvasPoint::new(90.0, 40.0)));
     assert_eq!(points.last().copied(), Some(CanvasPoint::new(280.0, 40.0)));
     assert!(points.len() >= 4);
@@ -497,7 +539,7 @@ fn obstacle_routes_and_graph_changes_go_around_measured_cards() {
             && a.y.max(b.y) > -68.0;
         assert!(!crosses, "route crosses the padded blocker at {segment:?}");
     }
-    let edits = route_obstacles_into_changes(&graph, &[edge], &options).unwrap();
+    let edits = result.clone().into_changes();
     assert_eq!(
         edits,
         vec![GraphChange::SetEdgeRoute {
@@ -516,20 +558,14 @@ fn obstacle_routes_and_graph_changes_go_around_measured_cards() {
 
 #[cfg(feature = "dagre")]
 #[test]
-fn dagre_is_available_and_backs_dag_in_a_dagre_only_build() {
+fn dagre_is_available_as_an_explicit_backend() {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(node(1, 80.0, 70.0));
     let b = graph.add_node(node(2, 120.0, 40.0));
     graph.add_edge(Edge::between_nodes(a, b));
-    let options = LayoutOptions::default();
-    let result = layout(&graph, LayoutAlgorithm::Dagre, &options).unwrap();
+    let result = layout(&graph, &LayoutRequest::dagre()).unwrap();
     assert_eq!(result.edge_routes.len(), 1);
     assert!(rect(&result, a).right() < rect(&result, b).left());
-    #[cfg(not(feature = "shoal"))]
-    assert_eq!(
-        jellyflow_layout::layout_dag(&graph, &options).unwrap(),
-        result
-    );
 }
 
 #[cfg(feature = "force")]
@@ -538,8 +574,9 @@ fn force_places_nested_groups_and_keeps_multiple_authored_pins() {
     let (mut graph, [outer, inner], [a, b, c, out]) = compound_graph();
     graph.nodes.get_mut(&a).unwrap().pos = CanvasPoint::new(-300.125, 190.875);
     graph.nodes.get_mut(&out).unwrap().pos = CanvasPoint::new(480.25, 260.0);
-    let options = LayoutOptions::default().with_pinned_nodes([a, out]);
-    let result = layout(&graph, LayoutAlgorithm::Force, &options).unwrap();
+    let options = LayoutRequest::force()
+        .with_constraints(LayoutConstraints::default().with_pinned_nodes([a, out]));
+    let result = layout(&graph, &options).unwrap();
     assert_eq!(result.nodes.len(), 6);
     for id in [a, out] {
         assert_eq!(placed(&result, id).pos, graph.nodes[&id].pos);
@@ -549,30 +586,33 @@ fn force_places_nested_groups_and_keeps_multiple_authored_pins() {
     assert_encloses(rect(&result, inner), rect(&result, b));
     assert_encloses(rect(&result, outer), rect(&result, c));
     assert_no_overlap(&result, [a, b, c, out]);
-    assert_eq!(
-        layout(&graph, LayoutAlgorithm::Force, &options).unwrap(),
-        result
-    );
+    assert_eq!(layout(&graph, &options).unwrap(), result);
 }
 
 #[cfg(not(all(feature = "shoal", feature = "dagre", feature = "force")))]
 #[test]
-fn disabled_backends_keep_enum_variants_and_report_required_features() {
+fn disabled_backends_return_backend_unavailable() {
     let graph = Graph::<(), (), ()>::new();
-    for (algorithm, feature) in [
-        #[cfg(not(any(feature = "shoal", feature = "dagre")))]
-        (LayoutAlgorithm::Dag, "shoal or dagre"),
+    for (request, feature) in [
         #[cfg(not(feature = "shoal"))]
-        (LayoutAlgorithm::CardGrid, "shoal"),
+        (LayoutRequest::shoal(), "shoal"),
+        #[cfg(not(feature = "shoal"))]
+        (LayoutRequest::grid(), "shoal"),
         #[cfg(not(feature = "dagre"))]
-        (LayoutAlgorithm::Dagre, "dagre"),
+        (LayoutRequest::dagre(), "dagre"),
         #[cfg(not(feature = "force"))]
-        (LayoutAlgorithm::Force, "force"),
+        (LayoutRequest::force(), "force"),
     ] {
-        assert!(
-            matches!(layout(&graph, algorithm, &LayoutOptions::default()), Err(LayoutError::AlgorithmFailed(message)) if message.contains(feature))
+        assert_eq!(
+            layout(&graph, &request),
+            Err(LayoutError::BackendUnavailable(feature))
         );
     }
+    #[cfg(not(feature = "shoal"))]
+    assert_eq!(
+        route_edges(&graph, &EdgeRouteRequest::default()),
+        Err(LayoutError::BackendUnavailable("shoal"))
+    );
 }
 
 struct EnumeratedGraph<'a> {
@@ -633,9 +673,12 @@ fn duplicate_node_ids_are_rejected_before_forest_construction() {
         nodes: &[root, child, child],
         edges: Some(&[]),
     };
-    for algorithm in [LayoutAlgorithm::FlexTree, LayoutAlgorithm::RadialMindMap] {
+    for request in [
+        LayoutRequest::tree(TreeMode::Right),
+        LayoutRequest::radial(),
+    ] {
         assert_eq!(
-            layout(&source, algorithm, &LayoutOptions::default()),
+            layout(&source, &request),
             Err(LayoutError::InvalidNodeGeometry(child)),
         );
     }
@@ -671,15 +714,21 @@ fn scoped_bilateral_subtree_inherits_its_document_wing() {
                 .with_branch_parent(local_root, 1)
                 .with_branch_side(BranchSide::Right),
         );
-        let options = LayoutOptions::default().with_mindmap_mode(MindMapMode::Bilateral);
+        let options = LayoutRequest::tree(TreeMode::Bilateral);
         let mut store = GraphStore::new(graph);
-        let whole = layout_flex_tree(&store, &options).unwrap();
-        store.apply_changes(&[whole.into_move_change()]).unwrap();
-        let scoped = layout_flex_tree(
+        let whole = layout(&store, &options).unwrap();
+        store
+            .apply_changes(
+                &whole
+                    .clone()
+                    .into_changes(&store, &LayoutApplyOptions::moves_only()),
+            )
+            .unwrap();
+        let scoped = layout(
             &store,
             &options
-                .with_scope([local_root, left, right])
-                .with_anchor_node(local_root),
+                .with_scope(LayoutScope::nodes([local_root, left, right]))
+                .with_constraints(LayoutConstraints::default().with_anchor_node(local_root)),
         )
         .unwrap();
         assert_eq!(
@@ -706,11 +755,9 @@ fn scoped_bilateral_rejects_a_cycle_in_out_of_scope_ancestors() {
     let second = graph.add_node(node(2, 100.0, 50.0).with_branch_parent(first, 0));
     graph.nodes.get_mut(&first).unwrap().branch_parent = Some(second);
     let local = graph.add_node(node(3, 100.0, 50.0).with_branch_parent(second, 1));
-    let options = LayoutOptions::default()
-        .with_scope([local])
-        .with_mindmap_mode(MindMapMode::Bilateral);
+    let options = LayoutRequest::tree(TreeMode::Bilateral).with_scope(LayoutScope::nodes([local]));
     assert!(
-        matches!(layout_flex_tree(&graph, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains("cycle"))
+        matches!(layout(&graph, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains("cycle"))
     );
 }
 
@@ -736,18 +783,27 @@ fn scoped_tree_enumerates_incident_edges_and_ignores_flow_near_clipped_branches(
         nodes: &[],
         edges: None,
     };
-    let options = LayoutOptions::default()
-        .with_node_sizes(
-            store
-                .graph()
-                .nodes
-                .keys()
-                .map(|&node| (node, CanvasSize::new(100.0, 60.0)))
-                .collect(),
+    let tree = TreeOptions::default().with_source(TreeSource::BranchWithFlowFallback);
+    let options = LayoutRequest::new(LayoutAlgorithm::Tree(tree))
+        .with_geometry(
+            LayoutGeometry::default().with_node_sizes(
+                store
+                    .graph()
+                    .nodes
+                    .keys()
+                    .map(|&node| (node, CanvasSize::new(100.0, 60.0)))
+                    .collect(),
+            ),
         )
-        .with_max_work_steps(80);
+        .with_budget(LayoutBudget::steps(80));
     for (local, edges) in [(root, vec![earlier, early]), (child, vec![late])] {
-        let result = layout_flex_tree(&source, &options.clone().with_scope([local, free])).unwrap();
+        let result = layout(
+            &source,
+            &options
+                .clone()
+                .with_scope(LayoutScope::nodes([local, free])),
+        )
+        .unwrap();
         assert_eq!(
             result
                 .edge_routes
@@ -789,8 +845,10 @@ fn flex_tree_ties_and_legacy_parent_choice_are_stable_across_source_order() {
         nodes: &reverse_ids,
         edges: Some(&[edges[1], edges[0]]),
     };
-    let result = layout_flex_tree(&forward, &LayoutOptions::default()).unwrap();
-    let reversed = layout_flex_tree(&reverse, &LayoutOptions::default()).unwrap();
+    let tree = TreeOptions::default().with_source(TreeSource::BranchWithFlowFallback);
+    let request = LayoutRequest::new(LayoutAlgorithm::Tree(tree));
+    let result = layout(&forward, &request).unwrap();
+    let reversed = layout(&reverse, &request).unwrap();
     for id in ids {
         assert_eq!(placed(&result, id), placed(&reversed, id));
     }
@@ -816,11 +874,7 @@ fn bilateral_balance_uses_transverse_span_of_a_long_chain() {
     for id in 5..25 {
         parent = graph.add_node(node(id, 100.0, 36.0).with_branch_parent(parent, 0));
     }
-    let result = layout_flex_tree(
-        &graph,
-        &LayoutOptions::default().with_mindmap_mode(MindMapMode::Bilateral),
-    )
-    .unwrap();
+    let result = layout(&graph, &LayoutRequest::tree(TreeMode::Bilateral)).unwrap();
     assert!(rect(&result, left).right() < rect(&result, root).left());
     for id in [chain, follower] {
         assert!(rect(&result, id).left() > rect(&result, root).right());
@@ -835,13 +889,10 @@ fn anchor_translation_retains_small_gaps_and_route_points_after_wide_cards() {
     let anchor = graph.add_node(node(2, 5.0, 40.0).with_branch_parent(root, 0));
     let next = graph.add_node(node(3, 7.0, 40.0).with_branch_parent(anchor, 0));
     graph.add_edge(Edge::between_nodes(anchor, next));
-    let options = LayoutOptions::default()
-        .with_anchor_node(anchor)
-        .with_spacing(jellyflow_layout::LayoutSpacing {
-            ranksep: 3.0,
-            ..jellyflow_layout::LayoutSpacing::default()
-        });
-    let result = layout_flex_tree(&graph, &options).unwrap();
+    let tree = TreeOptions::default().with_gaps(48.0, 3.0);
+    let options = LayoutRequest::new(LayoutAlgorithm::Tree(tree))
+        .with_constraints(LayoutConstraints::default().with_anchor_node(anchor));
+    let result = layout(&graph, &options).unwrap();
     assert_eq!(placed(&result, anchor).pos, CanvasPoint::default());
     assert_eq!(placed(&result, next).pos.x, 8.0);
     assert_eq!(result.edge_routes[0].points[0].x, 2.5);
@@ -861,12 +912,11 @@ fn radial_non_root_anchor_translates_its_whole_component() {
     graph.nodes.get_mut(&root).unwrap().pos = authored;
     let other = graph.add_node(node(3, 110.0, 80.0).with_branch_parent(root, 1));
     let unrelated = graph.add_node(node(4, 110.0, 80.0));
-    let options = LayoutOptions::default();
-    let plain = layout(&graph, LayoutAlgorithm::RadialMindMap, &options).unwrap();
+    let options = LayoutRequest::radial();
+    let plain = layout(&graph, &options).unwrap();
     let anchored = layout(
         &graph,
-        LayoutAlgorithm::RadialMindMap,
-        &options.with_anchor_node(anchor),
+        &options.with_constraints(LayoutConstraints::default().with_anchor_node(anchor)),
     )
     .unwrap();
     assert_eq!(placed(&anchored, anchor).pos, authored);
@@ -892,15 +942,11 @@ fn radial_narrow_sectors_keep_small_neighbors_separate_and_charge_work() {
     for id in 5..85 {
         graph.add_node(node(id, 1_000_000.0, 36.0).with_branch_parent(heavy, id as i64));
     }
-    let options = LayoutOptions::default();
-    let result = layout(&graph, LayoutAlgorithm::RadialMindMap, &options).unwrap();
+    let options = LayoutRequest::radial();
+    let result = layout(&graph, &options).unwrap();
     assert_no_overlap(&result, [heavy, left, right]);
     assert_eq!(
-        layout(
-            &graph,
-            LayoutAlgorithm::RadialMindMap,
-            &options.with_max_work_steps(550)
-        ),
+        layout(&graph, &options.with_budget(LayoutBudget::steps(550))),
         Err(LayoutError::WorkBudgetExceeded)
     );
 }
@@ -915,35 +961,43 @@ fn container_fit_skips_empty_runs_and_invalid_member_chains_and_keeps_the_frame_
     let mut member = node(3, 100.0, 60.0).with_container(inner);
     member.pos = CanvasPoint::new(350.0, 240.0);
     let card = graph.add_node(member);
-    let options = LayoutOptions::default()
-        .with_scope([outer, inner, card])
-        .with_anchor_node(outer);
-    let padding = GroupPadding::default();
-    let empty = layout_flex_tree(&graph, &LayoutOptions::default().with_scope([])).unwrap();
-    assert!(fit_containers_to_members(&graph, &empty, &options, padding).is_empty());
-    let mut proposed = layout_flex_tree(&graph, &options).unwrap();
+    let options = LayoutRequest::default()
+        .with_scope(LayoutScope::nodes([outer, inner, card]))
+        .with_constraints(LayoutConstraints::default().with_anchor_node(outer));
+    let fit = ContainerFitOptions::default();
+    let empty = layout(
+        &graph,
+        &LayoutRequest::default().with_scope(LayoutScope::nodes([])),
+    )
+    .unwrap();
+    let edits_for = |graph: &Graph, result: &LayoutResult| {
+        fit_containers(
+            graph,
+            &ContainerFitGeometry::from_layout(graph, &options.geometry, result),
+            &fit,
+        )
+    };
+    assert!(edits_for(&graph, &empty).is_empty());
+    let mut proposed = layout(&graph, &options).unwrap();
     proposed
         .nodes
         .iter_mut()
         .find(|node| node.node == card)
         .unwrap()
         .pos = CanvasPoint::new(420.0, 300.0);
-    let edits = fit_containers_to_members(&graph, &proposed, &options, padding);
+    let edits = edits_for(&graph, &proposed);
     assert!(edits.iter().any(|change| matches!(change, GraphChange::ResizeNode { node, sizing } if *node == outer && *sizing == NodeSizing::fixed(568.0, 408.0))));
     assert!(edits.iter().all(|change| !matches!(change, GraphChange::MoveNodes(moves) if moves.iter().any(|(node, _)| *node == outer))));
 
     let mut bad = node(4, 80.0, 60.0).with_container(inner);
     bad.pos.x = f32::NAN;
     let invalid = graph.add_node(bad);
-    assert!(fit_containers_to_members(&graph, &proposed, &options, padding).is_empty());
+    assert!(edits_for(&graph, &proposed).is_empty());
     graph.nodes.get_mut(&inner).unwrap().hidden = true;
-    assert!(fit_containers_to_members(&graph, &proposed, &options, padding).is_empty());
+    assert!(edits_for(&graph, &proposed).is_empty());
     graph.nodes.get_mut(&inner).unwrap().hidden = false;
     graph.nodes.get_mut(&invalid).unwrap().hidden = true;
-    assert_eq!(
-        fit_containers_to_members(&graph, &proposed, &options, padding),
-        edits
-    );
+    assert_eq!(edits_for(&graph, &proposed), edits);
 }
 
 #[test]
@@ -954,17 +1008,22 @@ fn native_placement_does_not_persist_measured_frame_dimensions() {
     let mut backdrop = frame(1);
     backdrop.sizing = NodeSizing::auto();
     let id = graph.add_node(backdrop);
-    let result = layout_flex_tree(
+    let mut tree = TreeOptions::default();
+    tree.include_containers = true;
+    let result = layout(
         &graph,
-        &LayoutOptions::default()
-            .with_include_containers(true)
-            .with_node_sizes(BTreeMap::from([(id, CanvasSize::new(400.0, 300.0))])),
+        &LayoutRequest::new(LayoutAlgorithm::Tree(tree)).with_geometry(
+            LayoutGeometry::default()
+                .with_node_sizes(BTreeMap::from([(id, CanvasSize::new(400.0, 300.0))])),
+        ),
     )
     .unwrap();
     assert_eq!(placed(&result, id).size, CanvasSize::new(400.0, 300.0));
     assert!(result.solved_containers.is_empty());
     assert!(matches!(
-        result.into_geometry_changes(&graph).as_slice(),
+        result
+            .into_changes(&graph, &LayoutApplyOptions::geometry())
+            .as_slice(),
         [GraphChange::MoveNodes(_)]
     ));
 }
@@ -984,39 +1043,37 @@ fn compound_scope_requires_complete_visible_container_membership() {
     );
     let other = graph.add_node(node(4, 100.0, 60.0).with_container(inner));
     let empty = graph.add_node(frame(5).with_container(inner));
-    for algorithm in [
+    for options in [
         #[cfg(feature = "shoal")]
-        LayoutAlgorithm::Dag,
+        LayoutRequest::shoal(),
         #[cfg(feature = "shoal")]
-        LayoutAlgorithm::CardGrid,
+        LayoutRequest::grid(),
         #[cfg(feature = "force")]
-        LayoutAlgorithm::Force,
+        LayoutRequest::force(),
     ] {
-        let options = LayoutOptions::default();
         assert!(
-            matches!(layout(&graph, algorithm, &options.clone().with_scope([constrained])), Err(LayoutError::InvalidOptions(message)) if message.contains("constrained member"))
+            matches!(layout(&graph, &options.clone().with_scope(LayoutScope::nodes([constrained]))), Err(LayoutError::InvalidOptions(message)) if message.contains("constrained member"))
         );
         assert!(
-            matches!(layout(&graph, algorithm, &options.clone().with_scope([outer, inner, constrained, empty])), Err(LayoutError::InvalidOptions(message)) if message.contains("all visible members"))
+            matches!(layout(&graph, &options.clone().with_scope(LayoutScope::nodes([outer, inner, constrained, empty]))), Err(LayoutError::InvalidOptions(message)) if message.contains("all visible members"))
         );
         let mut hidden_frame = graph.clone();
         hidden_frame.nodes.get_mut(&inner).unwrap().hidden = true;
         assert!(
-            matches!(layout(&hidden_frame, algorithm, &options.clone().with_scope([outer])), Err(LayoutError::InvalidOptions(message)) if message.contains("container chains"))
+            matches!(layout(&hidden_frame, &options.clone().with_scope(LayoutScope::nodes([outer]))), Err(LayoutError::InvalidOptions(message)) if message.contains("container chains"))
         );
         let mut folded = graph.clone();
         folded.nodes.get_mut(&other).unwrap().hidden = true;
         let complete = layout(
             &folded,
-            algorithm,
             &options
                 .clone()
-                .with_scope([outer, inner, constrained, empty]),
+                .with_scope(LayoutScope::nodes([outer, inner, constrained, empty])),
         )
         .unwrap();
         assert_encloses(rect(&complete, outer), rect(&complete, inner));
         assert_encloses(rect(&complete, inner), rect(&complete, constrained));
-        let whole = layout(&graph, algorithm, &options).unwrap();
+        let whole = layout(&graph, &options).unwrap();
         assert_encloses(rect(&whole, inner), rect(&whole, empty));
     }
 }
@@ -1050,8 +1107,8 @@ fn shoal_dag_and_card_grid_keep_exact_relative_side_contacts() {
             },
             (),
         ));
-        for algorithm in [LayoutAlgorithm::Dag, LayoutAlgorithm::CardGrid] {
-            let result = layout(&graph, algorithm, &LayoutOptions::default()).unwrap();
+        for request in [LayoutRequest::shoal(), LayoutRequest::grid()] {
+            let result = layout(&graph, &request).unwrap();
             let route = result
                 .edge_routes
                 .iter()
@@ -1087,10 +1144,9 @@ fn shoal_reports_the_original_edge_id_when_the_border_port_cap_truncates_a_route
     let source = graph.add_node(node(40_002, 100.0, 60.0).with_container(outer));
     let target = graph.add_node(node(40_003, 100.0, 60.0));
     let edge = graph.add_edge(Edge::between_nodes(source, target));
-    let options = LayoutOptions::default();
-    for algorithm in [LayoutAlgorithm::Dag, LayoutAlgorithm::CardGrid] {
+    for request in [LayoutRequest::shoal(), LayoutRequest::grid()] {
         assert!(
-            matches!(layout(&graph, algorithm, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains(&edge.to_string()) && message.contains("truncated"))
+            matches!(layout(&graph, &request), Err(LayoutError::AlgorithmFailed(message)) if message.contains(&edge.to_string()) && message.contains("truncated"))
         );
     }
 }
@@ -1108,13 +1164,12 @@ fn shoal_swimlanes_use_physical_order_and_share_ranks_for_disconnected_cards() {
     for (from, to) in [(a, b), (c, d), (c, b)] {
         graph.add_edge(Edge::between_nodes(from, to));
     }
-    let options = LayoutOptions::default();
-    let result = layout(
-        &graph,
-        LayoutAlgorithm::Dag,
-        &options.clone().with_swimlane_order([upper, lower]),
-    )
-    .unwrap();
+    let lanes = |order| {
+        LayoutRequest::new(LayoutAlgorithm::Shoal(
+            jellyflow_layout::ShoalOptions::default().with_swimlane_order(order),
+        ))
+    };
+    let result = layout(&graph, &lanes(vec![upper, lower])).unwrap();
     assert!(
         rect(&result, upper).bottom() <= rect(&result, lower).top(),
         "{:?} {:?}",
@@ -1144,7 +1199,7 @@ fn shoal_swimlanes_use_physical_order_and_share_ranks_for_disconnected_cards() {
         vec![upper],
     ] {
         assert!(
-            matches!(layout(&graph, LayoutAlgorithm::Dag, &options.clone().with_swimlane_order(invalid)), Err(LayoutError::InvalidOptions(message)) if message.contains("swimlane_order"))
+            matches!(layout(&graph, &lanes(invalid)), Err(LayoutError::InvalidOptions(message)) if message.contains("swimlane_order"))
         );
     }
 }
@@ -1168,10 +1223,6 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
     use jellyflow::{
         CanvasView, HandlePosition, InteractionPresentation, MeasuredPort, MeasurementKind, Port,
         PortDirection, ViewSize,
-    };
-    use jellyflow_layout::{
-        LayoutSpacing, ObstacleRoutingOptions, route_obstacles,
-        route_obstacles_into_changes_with_options,
     };
 
     let mut graph: Graph = Graph::new();
@@ -1214,26 +1265,10 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
     let anchors = [out, input].map(|id| view.port_anchor(&store, id).unwrap());
     assert_eq!(anchors[0].point, CanvasPoint::new(96.0, 17.0));
     assert_eq!(anchors[1].point, CanvasPoint::new(287.0, 65.0));
-    let routing = ObstacleRoutingOptions::default()
-        .with_port_anchors(BTreeMap::from_iter(
-            [out, input]
-                .into_iter()
-                .zip(anchors)
-                .map(|(id, point)| (id, (point.point, point.position))),
-        ))
-        .with_visible_nodes(
-            [a, b, blocker, folded]
-                .into_iter()
-                .filter(|&id| view.is_node_effectively_visible(id)),
-        );
-    let options = LayoutOptions::default().with_spacing(LayoutSpacing {
-        edgesep: 16.0,
-        ..LayoutSpacing::default()
-    });
-    assert!(route_obstacles(&store, &[edge], &options).is_err());
-    let changes =
-        route_obstacles_into_changes_with_options(&store, &[edge, hidden_edge], &options, &routing)
-            .unwrap();
+    let request = EdgeRouteRequest::new([edge, hidden_edge]).with_separation(16.0);
+    assert!(route_edges(&store, &request).is_err());
+    let request = request.with_geometry(LayoutGeometry::from_view(&store, &view));
+    let changes = route_edges(&store, &request).unwrap().into_changes();
     assert_eq!(changes.len(), 1);
     store.apply_changes(&changes).unwrap();
     view.sync_graph(&store);
@@ -1265,12 +1300,7 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
         );
     }
     assert_eq!(
-        route_obstacles_into_changes_with_options(
-            &store,
-            &[edge],
-            &options.with_max_work_steps(0),
-            &routing
-        ),
+        route_edges(&store, &request.with_budget(LayoutBudget::steps(0))),
         Err(LayoutError::WorkBudgetExceeded)
     );
 }
@@ -1279,7 +1309,6 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
 #[test]
 fn obstacle_self_loop_encloses_area_outside_the_card_at_zero_separation() {
     use jellyflow::{EdgeAnchor, HandlePosition};
-    use jellyflow_layout::{LayoutSpacing, route_obstacles};
 
     let mut graph: Graph = Graph::new();
     let card = graph.add_node(node(1, 100.0, 80.0));
@@ -1288,12 +1317,9 @@ fn obstacle_self_loop_encloses_area_outside_the_card_at_zero_separation() {
         ratio: 0.35,
     };
     let edge = graph.add_edge(Edge::with_anchors(card, contact, card, contact, ()));
-    let options = LayoutOptions::default().with_spacing(LayoutSpacing {
-        edgesep: 0.0,
-        ..LayoutSpacing::default()
-    });
-    let routes = route_obstacles(&graph, &[edge], &options).unwrap();
-    let points = &routes[0].points;
+    let request = EdgeRouteRequest::new([edge]).with_separation(0.0);
+    let result = route_edges(&graph, &request).unwrap();
+    let points = &result.routes[0].points;
     assert_eq!(points.first(), points.last());
     let card_rect = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(100.0, 80.0));
     let mut double_area = 0.0;
@@ -1308,7 +1334,6 @@ fn obstacle_self_loop_encloses_area_outside_the_card_at_zero_separation() {
 #[test]
 fn obstacle_routes_can_enter_a_frame_to_reach_its_descendant() {
     use jellyflow::{EdgeAnchor, HandlePosition};
-    use jellyflow_layout::route_obstacles;
 
     let mut graph: Graph = Graph::new();
     let frame_rect = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(400.0, 280.0));
@@ -1325,7 +1350,9 @@ fn obstacle_routes_can_enter_a_frame_to_reach_its_descendant() {
     };
     let entry = graph.add_edge(Edge::with_anchors(outer, top, member, top, ()));
     let exit = graph.add_edge(Edge::with_anchors(member, top, outer, top, ()));
-    let routes = route_obstacles(&graph, &[entry, exit], &LayoutOptions::default()).unwrap();
+    let routes = route_edges(&graph, &EdgeRouteRequest::new([entry, exit]))
+        .unwrap()
+        .routes;
     assert_eq!(routes.len(), 2);
     assert_eq!(
         routes[0].points.first().copied(),
@@ -1354,17 +1381,23 @@ fn obstacle_routes_can_enter_a_frame_to_reach_its_descendant() {
 #[cfg(feature = "force")]
 #[test]
 fn force_shifts_movable_members_into_a_pinned_container_interior() {
-    use jellyflow_layout::LayoutDirection;
+    use jellyflow_layout::{ForceOptions, LayoutDirection};
 
     let (mut graph, [outer, inner], [a, b, c, out]) = compound_graph();
     let authored = CanvasPoint::new(900.0, 600.0);
-    graph.nodes.get_mut(&outer).unwrap().pos = authored;
+    let size = CanvasSize::new(800.0, 600.0);
+    let frame = graph.nodes.get_mut(&outer).unwrap();
+    frame.pos = authored;
+    frame.sizing = jellyflow::NodeSizing::fixed_size(size);
     graph.nodes.get_mut(&a).unwrap().pos = CanvasPoint::new(1000.0, 720.0);
-    let options = LayoutOptions::default()
-        .with_pinned_nodes([outer, a])
-        .with_direction(LayoutDirection::RightToLeft);
-    let result = layout(&graph, LayoutAlgorithm::Force, &options).unwrap();
+    let mut force = ForceOptions::default();
+    force.direction = LayoutDirection::RightToLeft;
+    let options = LayoutRequest::new(LayoutAlgorithm::Force(force))
+        .with_constraints(LayoutConstraints::default().with_pinned_nodes([outer, a]));
+    let result = layout(&graph, &options).unwrap();
     assert_eq!(placed(&result, outer).pos, authored);
+    assert_eq!(placed(&result, outer).size, size);
+    assert!(!result.solved_containers.contains(&outer));
     assert_eq!(placed(&result, a).pos, graph.nodes[&a].pos);
     let padding = GroupPadding::default();
     for child in [inner, c] {
@@ -1378,7 +1411,7 @@ fn force_shifts_movable_members_into_a_pinned_container_interior() {
     assert_no_overlap(&result, [a, b, c, out]);
     graph.nodes.get_mut(&a).unwrap().pos = CanvasPoint::new(-100.0, 200.0);
     assert!(
-        matches!(layout(&graph, LayoutAlgorithm::Force, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains(&a.to_string()))
+        matches!(layout(&graph, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains(&a.to_string()))
     );
 }
 
@@ -1387,10 +1420,10 @@ fn force_shifts_movable_members_into_a_pinned_container_interior() {
 fn force_uses_the_lowest_id_descendant_proxy_for_group_endpoint_edges() {
     let (mut graph, [outer, inner], [first, _, _, out]) = compound_graph();
     let edge = graph.add_edge(Edge::between_nodes(outer, out));
-    let options = LayoutOptions::default();
-    let compound = layout(&graph, LayoutAlgorithm::Force, &options).unwrap();
+    let options = LayoutRequest::force();
+    let compound = layout(&graph, &options).unwrap();
     graph.edges.get_mut(&edge).unwrap().source = first;
-    let direct = layout(&graph, LayoutAlgorithm::Force, &options).unwrap();
+    let direct = layout(&graph, &options).unwrap();
     assert_eq!(compound.nodes, direct.nodes);
     assert_eq!(
         compound
@@ -1406,7 +1439,7 @@ fn force_uses_the_lowest_id_descendant_proxy_for_group_endpoint_edges() {
     for empty in [nested, standalone] {
         graph.edges.get_mut(&edge).unwrap().source = empty;
         assert!(
-            matches!(layout(&graph, LayoutAlgorithm::Force, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains(&edge.to_string()) && message.contains("empty container"))
+            matches!(layout(&graph, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains(&edge.to_string()) && message.contains("empty container"))
         );
     }
 }
@@ -1428,10 +1461,9 @@ fn stress_flextree_5000_variable_height_nodes_bilateral_zero_overlaps() {
         ids.push(graph.add_node(n));
     }
 
-    let options = LayoutOptions::default()
-        .with_mindmap_mode(jellyflow_layout::MindMapMode::Bilateral)
-        .with_anchor_node(root);
-    let result = layout_flex_tree(&graph, &options).expect("5,000-node FlexTree must succeed");
+    let options = LayoutRequest::tree(TreeMode::Bilateral)
+        .with_constraints(LayoutConstraints::default().with_anchor_node(root));
+    let result = layout(&graph, &options).expect("5,000-node FlexTree must succeed");
     assert_eq!(result.nodes.len(), 5_000);
     assert_eq!(
         placed(&result, root).pos,
@@ -1518,9 +1550,8 @@ fn stress_shoal_120_node_multi_container_port_ratio_dag() {
 
     let mut view = CanvasView::new();
     view.sync_graph(&graph);
-    let opts = LayoutOptions::shader_graph(&graph, &view);
-    let result = layout(&graph, LayoutAlgorithm::Dag, &opts)
-        .expect("120-node multi-container Shoal DAG must succeed");
+    let opts = shader_graph_request(&graph, &view);
+    let result = layout(&graph, &opts).expect("120-node multi-container Shoal DAG must succeed");
     assert_eq!(result.nodes.len(), 124);
 
     let leaf_ids: Vec<_> = stage_nodes
@@ -1543,8 +1574,23 @@ fn stress_shoal_120_node_multi_container_port_ratio_dag() {
 }
 
 #[cfg(feature = "shoal")]
+fn shader_graph_request(
+    source: &impl jellyflow_layout::LayoutPortSource,
+    view: &jellyflow::CanvasView,
+) -> LayoutRequest {
+    let mut shoal = jellyflow_layout::ShoalOptions::default();
+    shoal.spacing = jellyflow_layout::LayoutSpacing {
+        nodesep: 32.0,
+        ranksep: 72.0,
+        edgesep: 20.0,
+    };
+    LayoutRequest::new(LayoutAlgorithm::Shoal(shoal))
+        .with_geometry(LayoutGeometry::from_view(source, view))
+}
+
+#[cfg(feature = "shoal")]
 #[test]
-fn into_fitted_geometry_changes_deduplicates_and_hugs_compound_frames_symmetrically() {
+fn into_changes_deduplicates_and_hugs_compound_frames_symmetrically() {
     use jellyflow::{CanvasView, GraphChange, NodeSizing, Port, PortDirection};
 
     let mut graph: Graph = Graph::new();
@@ -1571,10 +1617,14 @@ fn into_fitted_geometry_changes_deduplicates_and_hugs_compound_frames_symmetrica
     let mut view = CanvasView::new();
     view.sync_graph(&store);
 
-    let opts = LayoutOptions::shader_graph(&store, &view);
+    let opts = shader_graph_request(&store, &view);
     let pad = GroupPadding::default();
-    let res = layout(&store, LayoutAlgorithm::Dag, &opts).expect("Shoal DAG should succeed");
-    let changes = res.into_fitted_geometry_changes(&store, &opts, pad);
+    let fit = ContainerFitOptions::new(ContainerFitMode::Tight, pad);
+    let res = layout(&store, &opts).expect("Shoal DAG should succeed");
+    let changes = res.into_changes(
+        &store,
+        &LayoutApplyOptions::fitted(&opts.geometry, fit.clone()).with_edge_routes(true),
+    );
 
     // Exactly one `MoveNodes` (with unique node IDs) and at most one `ResizeNode` per frame.
     let move_batches = changes
@@ -1613,20 +1663,21 @@ fn into_fitted_geometry_changes_deduplicates_and_hugs_compound_frames_symmetrica
 
     // Running a second pass with the same options is 100% idempotent.
     view.sync_graph(&store);
-    let opts2 = LayoutOptions::shader_graph(&store, &view);
-    let res2 = layout(&store, LayoutAlgorithm::Dag, &opts2).expect("second Shoal DAG");
-    let changes2 = res2.into_fitted_geometry_changes(&store, &opts2, pad);
+    let opts2 = shader_graph_request(&store, &view);
+    let res2 = layout(&store, &opts2).expect("second Shoal DAG");
+    let changes2 = res2.into_changes(
+        &store,
+        &LayoutApplyOptions::fitted(&opts2.geometry, fit).with_edge_routes(true),
+    );
     assert!(
-        !changes2
-            .iter()
-            .any(|c| matches!(c, GraphChange::ResizeNode { .. })),
-        "second pass must not resize frame again: {changes2:?}"
+        changes2.is_empty(),
+        "second pass must be a no-op: {changes2:?}"
     );
 }
 
 #[cfg(feature = "shoal")]
 #[test]
-fn layout_options_group_padding_is_honored_and_validated() {
+fn layout_constraints_group_padding_is_honored_and_validated() {
     let mut graph: Graph = Graph::new();
     let mut frame = Node::new("group", CanvasPoint::new(0.0, 0.0), ())
         .with_fixed_size(CanvasSize::new(200.0, 120.0));
@@ -1637,22 +1688,23 @@ fn layout_options_group_padding_is_honored_and_validated() {
     child.container = Some(fid);
     let cid = graph.add_node(child);
 
-    let tight =
-        LayoutOptions::default().with_group_padding(GroupPadding::new(10.0, 10.0, 10.0, 10.0));
-    let wide =
-        LayoutOptions::default().with_group_padding(GroupPadding::new(60.0, 60.0, 60.0, 60.0));
-    let r_tight = layout(&graph, LayoutAlgorithm::Dag, &tight).expect("tight padding layout");
-    let r_wide = layout(&graph, LayoutAlgorithm::Dag, &wide).expect("wide padding layout");
+    let request = |padding| {
+        LayoutRequest::shoal()
+            .with_constraints(LayoutConstraints::default().with_group_padding(padding))
+    };
+    let tight = request(GroupPadding::new(10.0, 10.0, 10.0, 10.0));
+    let wide = request(GroupPadding::new(60.0, 60.0, 60.0, 60.0));
+    let r_tight = layout(&graph, &tight).expect("tight padding layout");
+    let r_wide = layout(&graph, &wide).expect("wide padding layout");
     let tight_frame = rect(&r_tight, fid);
     let wide_frame = rect(&r_wide, fid);
     assert!(wide_frame.size.width > tight_frame.size.width + 50.0);
     assert!(wide_frame.size.height > tight_frame.size.height + 50.0);
     assert_encloses(wide_frame, rect(&r_wide, cid));
 
-    let invalid =
-        LayoutOptions::default().with_group_padding(GroupPadding::new(-4.0, 10.0, 10.0, 10.0));
+    let invalid = request(GroupPadding::new(-4.0, 10.0, 10.0, 10.0));
     assert!(matches!(
-        layout(&graph, LayoutAlgorithm::Dag, &invalid),
+        layout(&graph, &invalid),
         Err(LayoutError::InvalidOptions(_))
     ));
 }
@@ -1676,17 +1728,22 @@ fn fit_containers_expand_only_preserves_manual_resize_and_expands_protruding_edg
     let mut view = CanvasView::default();
     view.sync_graph(&store);
     let pad = GroupPadding::new(48.0, 24.0, 24.0, 24.0);
+    let expand = ContainerFitOptions::new(ContainerFitMode::ExpandOnly, pad);
+    let geometry = ContainerFitGeometry::from_view(&store, &view);
 
     // 1. Manually enlarged frame already encloses member + padding: ExpandOnly emits ZERO changes.
-    let expand_noop =
-        fit_containers_in_view_with_mode(&store, &view, pad, ContainerFitMode::ExpandOnly);
+    let expand_noop = fit_containers(&store, &geometry, &expand);
     assert!(
         expand_noop.is_empty(),
         "ExpandOnly must never shrink a manually enlarged frame, got {expand_noop:?}"
     );
 
     // Tight mode still shrinks tightly around member + padding.
-    let tight = fit_containers_in_view_with_mode(&store, &view, pad, ContainerFitMode::Tight);
+    let tight = fit_containers(
+        &store,
+        &geometry,
+        &ContainerFitOptions::new(ContainerFitMode::Tight, pad),
+    );
     assert!(
         tight
             .iter()
@@ -1695,13 +1752,9 @@ fn fit_containers_expand_only_preserves_manual_resize_and_expands_protruding_edg
     );
 
     // 2. Moving the member past the right edge expands ONLY the right side; left/top/height stay intact.
-    let moved_changes = fit_containers_after_moves_with_mode(
-        &store,
-        &view,
-        &[(cid, CanvasPoint::new(450.0, 100.0))],
-        pad,
-        ContainerFitMode::ExpandOnly,
-    );
+    let moved_geometry =
+        ContainerFitGeometry::after_moves(&store, &view, &[(cid, CanvasPoint::new(450.0, 100.0))]);
+    let moved_changes = fit_containers(&store, &moved_geometry, &expand);
     assert!(
         !moved_changes
             .iter()
@@ -1715,15 +1768,15 @@ fn fit_containers_expand_only_preserves_manual_resize_and_expands_protruding_edg
     // Expected right = 450 + 120 + 24 = 594, height stays 400 (not shrunk!).
     assert_eq!(resize, Some(NodeSizing::fixed(594.0, 400.0)));
 
-    // 3. LayoutOptions::with_container_fit_mode(ExpandOnly) is honored by into_fitted_geometry_changes.
-    let opts = LayoutOptions::from_view(&store, &view)
-        .with_container_fit_mode(ContainerFitMode::ExpandOnly);
-    let result = layout(&store, LayoutAlgorithm::Freeform, &opts).expect("freeform layout");
-    let fitted = result.into_fitted_geometry_changes(&store, &opts, pad);
+    let opts = LayoutRequest::freeform()
+        .with_geometry(LayoutGeometry::from_view(&store, &view))
+        .with_constraints(LayoutConstraints::default().with_container_fit(expand));
+    let result = layout(&store, &opts).expect("freeform layout");
+    let fitted = result.into_changes(&store, &LayoutApplyOptions::geometry());
     assert!(
         !fitted
             .iter()
             .any(|c| matches!(c, GraphChange::ResizeNode { node, .. } if *node == fid)),
-        "LayoutOptions ExpandOnly must preserve frame size during into_fitted_geometry_changes: {fitted:?}"
+        "the request's ExpandOnly fit must preserve frame size: {fitted:?}"
     );
 }

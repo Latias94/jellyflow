@@ -4,12 +4,11 @@ use jellyflow::{
     CanvasPoint, CanvasRect, CanvasSize, Graph, GraphChange, GraphStore, Node, NodeId, NodeSizing,
     Port, PortDirection,
 };
-#[cfg(any(feature = "shoal", feature = "dagre"))]
-use jellyflow_layout::layout_dag;
 use jellyflow_layout::{
-    DistributeAxis, GroupPadding, LayoutAlgorithm, LayoutDirection, LayoutOptions, LayoutResult,
-    LayoutSpacing, NodeAlignment, align_nodes, distribute_nodes, group_bounds_for_nodes, layout,
-    layout_freeform, layout_mind_map, layout_tidy_tree,
+    DistributeAxis, FreeformOptions, GroupPadding, LayoutAlgorithm, LayoutApplyOptions,
+    LayoutConstraints, LayoutDirection, LayoutGeometry, LayoutRequest, LayoutResult, NodeAlignment,
+    RadialOptions, TreeMode, TreeOptions, TreeSource, align_nodes, distribute_nodes,
+    group_bounds_for_nodes, layout,
 };
 
 fn assert_no_pairwise_overlap(res: &LayoutResult, label: &str) {
@@ -65,7 +64,7 @@ fn sample_dag() -> (
 }
 
 #[test]
-fn all_four_algorithms_and_directions_produce_non_overlapping_placements() {
+fn directional_algorithms_produce_non_overlapping_placements() {
     let (mut store, a, b, c) = sample_dag();
     let sizes = BTreeMap::from([
         (a, CanvasSize::new(260.0, 80.0)),
@@ -73,61 +72,86 @@ fn all_four_algorithms_and_directions_produce_non_overlapping_placements() {
         (c, CanvasSize::new(260.0, 80.0)),
     ]);
 
-    for algo in [
-        #[cfg(any(feature = "shoal", feature = "dagre"))]
-        LayoutAlgorithm::Dag,
-        LayoutAlgorithm::TidyTree,
-        LayoutAlgorithm::RadialMindMap,
-        LayoutAlgorithm::Freeform,
+    for dir in [
+        LayoutDirection::LeftToRight,
+        LayoutDirection::RightToLeft,
+        LayoutDirection::TopToBottom,
+        LayoutDirection::BottomToTop,
     ] {
-        for dir in [
-            LayoutDirection::LeftToRight,
-            LayoutDirection::RightToLeft,
-            LayoutDirection::TopToBottom,
-            LayoutDirection::BottomToTop,
+        #[cfg(feature = "shoal")]
+        let shoal = {
+            let mut options = jellyflow_layout::ShoalOptions::default();
+            options.direction = dir;
+            LayoutAlgorithm::Shoal(options)
+        };
+        #[cfg(feature = "dagre")]
+        let dagre = {
+            let mut options = jellyflow_layout::DagreOptions::default();
+            options.direction = dir;
+            LayoutAlgorithm::Dagre(options)
+        };
+        let mut freeform = FreeformOptions::default();
+        freeform.direction = dir;
+        for algorithm in [
+            #[cfg(feature = "shoal")]
+            shoal,
+            #[cfg(feature = "dagre")]
+            dagre,
+            LayoutAlgorithm::Tree(
+                TreeOptions::new(dir.into()).with_source(TreeSource::BranchWithFlowFallback),
+            ),
+            LayoutAlgorithm::Radial(flow_radial_options(dir)),
+            LayoutAlgorithm::Freeform(freeform),
         ] {
-            let res = layout(
-                &store,
-                algo,
-                &LayoutOptions::default()
-                    .with_direction(dir)
-                    .with_node_sizes(sizes.clone()),
-            )
-            .expect("layout succeeds");
+            let request = LayoutRequest::new(algorithm)
+                .with_geometry(LayoutGeometry::default().with_node_sizes(sizes.clone()));
+            let res = layout(&store, &request).expect("layout succeeds");
             assert_eq!(res.nodes.len(), 3);
             assert!(res.bounds.is_some());
-            assert_no_pairwise_overlap(&res, &format!("{algo:?}/{dir:?}"));
+            assert_no_pairwise_overlap(&res, &format!("{:?}/{dir:?}", request.algorithm));
         }
     }
 
     #[cfg(any(feature = "shoal", feature = "dagre"))]
     {
-        let dag = layout_dag(
+        #[cfg(feature = "shoal")]
+        let request = LayoutRequest::shoal();
+        #[cfg(all(feature = "dagre", not(feature = "shoal")))]
+        let request = LayoutRequest::dagre();
+        let dag = layout(
             &store,
-            &LayoutOptions::default()
-                .with_direction(LayoutDirection::LeftToRight)
-                .with_node_sizes(sizes.clone()),
+            &request.with_geometry(LayoutGeometry::default().with_node_sizes(sizes.clone())),
         )
         .unwrap();
-        store.apply_changes(&[dag.into_move_change()]).unwrap();
-        assert_eq!(store.graph().nodes[&a].sizing, NodeSizing::auto());
         let pos_a = dag.nodes.iter().find(|n| n.node == a).unwrap().pos;
         let pos_b = dag.nodes.iter().find(|n| n.node == b).unwrap().pos;
         assert!(pos_b.x > pos_a.x);
+        store
+            .apply_changes(&dag.into_changes(&store, &LayoutApplyOptions::moves_only()))
+            .unwrap();
+        assert_eq!(store.graph().nodes[&a].sizing, NodeSizing::auto());
     }
 
-    let free = layout_freeform(
+    let free = layout(
         &store,
-        &LayoutOptions::default()
-            .with_node_sizes(sizes)
-            .with_pinned_nodes([a]),
+        &LayoutRequest::freeform()
+            .with_geometry(LayoutGeometry::default().with_node_sizes(sizes))
+            .with_constraints(LayoutConstraints::default().with_pinned_nodes([a])),
     )
     .unwrap();
     assert_no_pairwise_overlap(&free, "freeform-pinned");
     let pinned_pos = free.nodes.iter().find(|n| n.node == a).unwrap().pos;
     assert_eq!(pinned_pos, store.graph().nodes[&a].pos);
-    store.apply_changes(&[free.into_move_change()]).unwrap();
+    store
+        .apply_changes(&free.into_changes(&store, &LayoutApplyOptions::moves_only()))
+        .unwrap();
     assert_eq!(store.graph().nodes[&a].sizing, NodeSizing::auto());
+}
+
+fn flow_radial_options(direction: LayoutDirection) -> RadialOptions {
+    RadialOptions::default()
+        .with_direction(direction)
+        .with_source(TreeSource::BranchWithFlowFallback)
 }
 
 #[test]
@@ -146,13 +170,21 @@ fn mind_map_dense_fanout_and_multi_component_trees_never_overlap() {
     }
 
     let store = GraphStore::new(g);
-    let res = layout_mind_map(&store, &LayoutOptions::default()).expect("mind map succeeds");
+    let res = layout(
+        &store,
+        &LayoutRequest::new(LayoutAlgorithm::Radial(flow_radial_options(
+            LayoutDirection::LeftToRight,
+        ))),
+    )
+    .expect("radial layout succeeds");
     assert_eq!(res.nodes.len(), 19);
     assert_no_pairwise_overlap(&res, "mind_map dense + multi-component");
 
-    let tidy = layout_tidy_tree(
+    let tidy = layout(
         &store,
-        &LayoutOptions::default().with_direction(LayoutDirection::LeftToRight),
+        &LayoutRequest::new(LayoutAlgorithm::Tree(
+            TreeOptions::new(TreeMode::Right).with_source(TreeSource::BranchWithFlowFallback),
+        )),
     )
     .expect("tidy tree succeeds");
     assert_no_pairwise_overlap(&tidy, "tidy_tree multi-component LR");
@@ -179,23 +211,25 @@ fn mind_map_reserves_bands_for_pinned_components_and_shifted_descendants() {
 
     let store = GraphStore::new(g);
     for pinned_root in [None, Some(root)] {
-        let options = LayoutOptions::default()
-            .with_direction(LayoutDirection::RightToLeft)
-            .with_pinned_nodes([pin, other_pin].into_iter().chain(pinned_root));
-        let result = layout_mind_map(&store, &options).unwrap();
+        let radial = flow_radial_options(LayoutDirection::RightToLeft);
+        let request = LayoutRequest::new(LayoutAlgorithm::Radial(radial)).with_constraints(
+            LayoutConstraints::default()
+                .with_pinned_nodes([pin, other_pin].into_iter().chain(pinned_root)),
+        );
+        let result = layout(&store, &request).unwrap();
         let placed = |id| result.nodes.iter().find(|n| n.node == id).unwrap();
         for id in [pin, other_pin].into_iter().chain(pinned_root) {
             assert_eq!(placed(id).pos, store.graph().nodes[&id].pos);
         }
 
         let free_left = placed(free).center.x - placed(free).size.width * 0.5;
-        let component_gap = options.spacing.edgesep.max(options.spacing.nodesep);
+        let component_gap = radial.component_gap.max(radial.node_gap);
         for id in [descendant, other_pin] {
             let occupied_right = placed(id).center.x + placed(id).size.width * 0.5;
             assert!(free_left >= occupied_right + component_gap - 1e-3);
         }
         assert_no_pairwise_overlap(&result, "mind_map pinned descendant bands");
-        assert_eq!(layout_mind_map(&store, &options).unwrap(), result);
+        assert_eq!(layout(&store, &request).unwrap(), result);
     }
 }
 
@@ -210,8 +244,11 @@ fn mind_map_can_separate_coincident_roots_with_distinct_pinned_children() {
         pins.push(pin);
     }
     let store = GraphStore::new(graph);
-    let options = LayoutOptions::default().with_pinned_nodes(pins.iter().copied());
-    let result = layout_mind_map(&store, &options).unwrap();
+    let request = LayoutRequest::new(LayoutAlgorithm::Radial(flow_radial_options(
+        LayoutDirection::LeftToRight,
+    )))
+    .with_constraints(LayoutConstraints::default().with_pinned_nodes(pins.iter().copied()));
+    let result = layout(&store, &request).unwrap();
     for id in pins {
         assert_eq!(
             result
@@ -233,14 +270,14 @@ fn freeform_preserves_bt_rl_order_and_handles_small_spacing() {
     let b = g.add_node(Node::new("b", CanvasPoint::new(100.0, 200.0), ()));
     let store = GraphStore::new(g);
 
-    let opts = LayoutOptions::default()
-        .with_direction(LayoutDirection::BottomToTop)
-        .with_spacing(LayoutSpacing {
-            nodesep: 8.0,
-            ranksep: 40.0,
-            edgesep: 12.0,
-        });
-    let res = layout_freeform(&store, &opts).expect("freeform BT");
+    let mut options = FreeformOptions::default();
+    options.direction = LayoutDirection::BottomToTop;
+    options.node_gap = 8.0;
+    let res = layout(
+        &store,
+        &LayoutRequest::new(LayoutAlgorithm::Freeform(options)),
+    )
+    .expect("freeform BT");
     assert_no_pairwise_overlap(&res, "freeform BT");
     let ya = res.nodes.iter().find(|n| n.node == a).unwrap().center.y;
     let yb = res.nodes.iter().find(|n| n.node == b).unwrap().center.y;
@@ -306,12 +343,18 @@ fn align_distribute_group_bounds_and_auto_layout_skips_container_frames() {
     assert_eq!(bounds.origin, CanvasPoint::new(80.0, 10.0));
     assert_eq!(bounds.size, CanvasSize::new(440.0, 120.0));
 
-    #[cfg(any(feature = "shoal", feature = "dagre"))]
-    let layout = layout_dag(&store, &LayoutOptions::default()).expect("dag layout");
-    #[cfg(not(any(feature = "shoal", feature = "dagre")))]
-    let layout = layout_tidy_tree(&store, &LayoutOptions::default()).expect("tidy layout");
-    assert_eq!(layout.nodes.len(), 3);
-    assert!(layout.nodes.iter().all(|n| n.node != group_id));
+    for request in [
+        LayoutRequest::tree(TreeMode::Right),
+        LayoutRequest::freeform(),
+        #[cfg(feature = "shoal")]
+        LayoutRequest::shoal(),
+        #[cfg(feature = "dagre")]
+        LayoutRequest::dagre(),
+    ] {
+        let result = layout(&store, &request).unwrap();
+        assert_eq!(result.nodes.len(), 3);
+        assert!(result.nodes.iter().all(|n| n.node != group_id));
+    }
 }
 
 #[test]
@@ -382,10 +425,15 @@ fn self_loops_asymmetric_mind_map_and_pinned_components() {
     g.add_edge(jellyflow::Edge::between_nodes(a, a));
     g.add_edge(jellyflow::Edge::between_nodes(a, b));
     let store = GraphStore::new(g);
-    let tidy = layout_tidy_tree(&store, &LayoutOptions::default()).expect("tidy with self-loop");
+    let tree = TreeOptions::new(TreeMode::Right).with_source(TreeSource::BranchWithFlowFallback);
+    let tidy = layout(&store, &LayoutRequest::new(LayoutAlgorithm::Tree(tree)))
+        .expect("tree with self-loop");
     assert_eq!(tidy.nodes.len(), 2);
     assert_no_pairwise_overlap(&tidy, "tidy_tree self-loop");
-    let radial = layout_mind_map(&store, &LayoutOptions::default()).expect("mind_map self-loop");
+    let request = LayoutRequest::new(LayoutAlgorithm::Radial(flow_radial_options(
+        LayoutDirection::LeftToRight,
+    )));
+    let radial = layout(&store, &request).expect("radial self-loop");
     assert_eq!(radial.nodes.len(), 2);
     assert_no_pairwise_overlap(&radial, "mind_map self-loop");
 
@@ -402,7 +450,7 @@ fn self_loops_asymmetric_mind_map_and_pinned_components() {
         asym.add_edge(jellyflow::Edge::between_nodes(root, sib));
     }
     let asym_store = GraphStore::new(asym);
-    let asym_res = layout_mind_map(&asym_store, &LayoutOptions::default()).expect("asymmetric");
+    let asym_res = layout(&asym_store, &request).expect("asymmetric");
     assert_eq!(asym_res.nodes.len(), 12);
     assert_no_pairwise_overlap(&asym_res, "mind_map asymmetric fanout");
 
@@ -418,9 +466,9 @@ fn self_loops_asymmetric_mind_map_and_pinned_components() {
         multi.add_edge(jellyflow::Edge::between_nodes(free_root, ch));
     }
     let multi_store = GraphStore::new(multi);
-    let multi_res = layout_mind_map(
+    let multi_res = layout(
         &multi_store,
-        &LayoutOptions::default().with_pinned_nodes([pinned_root]),
+        &request.with_constraints(LayoutConstraints::default().with_pinned_nodes([pinned_root])),
     )
     .expect("pinned multi-component mind_map");
     assert_no_pairwise_overlap(&multi_res, "mind_map pinned + unpinned components");
@@ -487,7 +535,7 @@ fn distribute_varying_sizes_vertical_axis_group_padding_and_freeform_stack() {
         );
     }
     let stack_store = GraphStore::new(stack);
-    let free = layout_freeform(&stack_store, &LayoutOptions::default()).expect("freeform 64");
+    let free = layout(&stack_store, &LayoutRequest::freeform()).expect("freeform 64");
     assert_eq!(free.nodes.len(), 64);
     assert_no_pairwise_overlap(&free, "freeform 64 stacked nodes");
     let min_x = free

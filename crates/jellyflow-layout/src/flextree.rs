@@ -7,42 +7,20 @@ use crate::projection::{
     placements_from_centers,
 };
 use crate::work::WorkBudget;
-use crate::{LayoutError, LayoutOptions, LayoutResult, MindMapMode};
+use crate::{LayoutError, TreeMode, TreeOptions, TreeSource};
 
 const NONE: u32 = u32::MAX;
 
 /// Reusable storage for the ordered forest and non-layered contour passes.
 #[derive(Default)]
-pub struct FlexTreeScratch {
-    forest: Forest,
+pub(crate) struct FlexTreeScratch {
+    pub(crate) forest: Forest,
     contours: Vec<Contour>,
     lows: Vec<(f64, usize)>,
     wings: Vec<u32>,
     bounds: Vec<(f64, f64)>,
     indents: Vec<f64>,
     left: Vec<bool>,
-}
-
-impl FlexTreeScratch {
-    /// Reflows a tree or scoped subtree using the configured [`MindMapMode`].
-    pub fn layout<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        options: &LayoutOptions,
-    ) -> Result<LayoutResult, LayoutError> {
-        self.layout_mode(source, options, options.mindmap_mode)
-    }
-
-    pub(crate) fn layout_mode<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        options: &LayoutOptions,
-        mode: MindMapMode,
-    ) -> Result<LayoutResult, LayoutError> {
-        crate::solve_layout(source, options, false, |input, work| {
-            run_layout(source, input, mode, self, work)
-        })
-    }
 }
 
 #[derive(Default)]
@@ -86,6 +64,7 @@ impl Forest {
         &mut self,
         source: &S,
         input: &PreparedInput,
+        tree_source: TreeSource,
         work: &mut WorkBudget,
     ) -> Result<(), LayoutError> {
         let count = input.nodes.len();
@@ -121,7 +100,17 @@ impl Forest {
             |index| input.nodes[index as usize].id.as_u128(),
             work,
         )?;
-        self.choose_parents(source, input, work)?;
+        for (index, node) in input.nodes.iter().enumerate() {
+            if let Some(parent) = node
+                .branch_parent
+                .and_then(|parent| self.indices.get(&parent))
+            {
+                self.parent[index] = *parent;
+            }
+        }
+        if tree_source == TreeSource::BranchWithFlowFallback && !input.edges.is_empty() {
+            self.infer_flow_parents(source, input, work)?;
+        }
         sort_indices(
             &mut self.ordered,
             &mut self.sort_buffer,
@@ -146,7 +135,7 @@ impl Forest {
         self.build_preorder(work)
     }
 
-    fn choose_parents<S: GraphSource + ?Sized>(
+    fn infer_flow_parents<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         input: &PreparedInput,
@@ -162,15 +151,15 @@ impl Forest {
             },
         );
         for (index, node) in input.nodes.iter().enumerate() {
-            if let Some(parent_id) = node.branch_parent {
+            if node.branch_parent.is_some() {
                 self.legacy_nodes[index].visited = true;
-                if let Some(&parent) = self.indices.get(&parent_id) {
-                    self.parent[index] = parent;
+                let parent = self.parent[index];
+                if parent != NONE {
                     self.legacy_nodes[parent as usize].visited = true;
                 }
             }
         }
-        if input.edges.is_empty() || self.legacy_nodes.iter().all(|node| node.visited) {
+        if self.legacy_nodes.iter().all(|node| node.visited) {
             return Ok(());
         }
         self.legacy_edges.clear();
@@ -178,7 +167,7 @@ impl Forest {
         self.stack
             .extend((0..dense_len(input.edges.len())?).filter(|&index| {
                 let edge = input.edges[index as usize];
-                edge.kind != EdgeKind::Reference && edge.source != edge.target
+                edge.kind == EdgeKind::Flow && edge.source != edge.target
             }));
         // Prepending in reverse target order gives deterministic outgoing neighbor order.
         sort_indices(
@@ -206,6 +195,9 @@ impl Forest {
             self.legacy_nodes[source as usize].outgoing = next;
             self.legacy_nodes[target as usize].incoming = next;
         }
+        if self.legacy_edges.is_empty() {
+            return Ok(());
+        }
         if input.scoped {
             for (index, legacy) in self.legacy_nodes.iter_mut().enumerate() {
                 if legacy.visited || (legacy.incoming == NONE && legacy.outgoing == NONE) {
@@ -220,6 +212,18 @@ impl Forest {
                 });
                 result?;
             }
+        } else {
+            // Authored branches still govern a component when folding hides all of a root's children.
+            let mut result = Ok(());
+            source.for_each_node(&mut |node| {
+                if result.is_ok() {
+                    result = work.charge(1);
+                    if let Some(&parent) = node.branch_parent.and_then(|id| self.indices.get(&id)) {
+                        self.legacy_nodes[parent as usize].visited = true;
+                    }
+                }
+            });
+            result?;
         }
         self.stack.extend(
             self.ordered
@@ -437,27 +441,27 @@ impl Contour {
     }
 }
 
-fn run_layout<S: GraphSource + ?Sized>(
-    source: &S,
-    input: &PreparedInput,
-    mode: MindMapMode,
-    scratch: &mut FlexTreeScratch,
-    work: &mut WorkBudget,
-) -> Result<Placements, LayoutError> {
-    scratch.forest.prepare(source, input, work)?;
-    let centers = if mode == MindMapMode::IndentOutline {
-        scratch.outline(input, work)?
-    } else {
-        scratch.tidy(source, input, mode, work)?
-    };
-    let edges = input
-        .edges
-        .iter()
-        .filter(|edge| edge.kind != EdgeKind::Reference);
-    placements_from_centers(centers, edges, CoordinateFrame::NormalizeToMargin)
-}
-
 impl FlexTreeScratch {
+    pub(crate) fn solve<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        input: &PreparedInput,
+        options: &TreeOptions,
+        work: &mut WorkBudget,
+    ) -> Result<Placements, LayoutError> {
+        self.forest.prepare(source, input, options.source, work)?;
+        let centers = if options.mode == TreeMode::IndentOutline {
+            self.outline(input, work)?
+        } else {
+            self.tidy(source, input, options.mode, work)?
+        };
+        let edges = input
+            .edges
+            .iter()
+            .filter(|edge| edge.kind != EdgeKind::Reference);
+        placements_from_centers(centers, edges, CoordinateFrame::NormalizeToMargin)
+    }
+
     fn outline(
         &mut self,
         input: &PreparedInput,
@@ -493,10 +497,10 @@ impl FlexTreeScratch {
         &mut self,
         source: &S,
         input: &PreparedInput,
-        mode: MindMapMode,
+        mode: TreeMode,
         work: &mut WorkBudget,
     ) -> Result<Centers, LayoutError> {
-        let vertical = matches!(mode, MindMapMode::TopDown | MindMapMode::BottomUp);
+        let vertical = matches!(mode, TreeMode::TopDown | TreeMode::BottomUp);
         let rank_gap = f64::from(input.spacing.ranksep);
         let gap = f64::from(input.spacing.nodesep);
         self.contours.clear();
@@ -515,7 +519,7 @@ impl FlexTreeScratch {
                 self.forest.links[index],
             ));
         }
-        let bilateral = mode == MindMapMode::Bilateral;
+        let bilateral = mode == TreeMode::Bilateral;
         if bilateral {
             self.bounds.resize(input.nodes.len(), (0.0, 0.0));
         }
@@ -624,10 +628,10 @@ impl FlexTreeScratch {
                 let across = cursor - component_min + contour.modifier + contour.prelim;
                 let depth = (contour.depth_size - rank_gap) * 0.5 + contour.top - depth_offset;
                 let point = match mode {
-                    MindMapMode::Left => Point64::new(-depth, across),
-                    MindMapMode::TopDown => Point64::new(across, depth),
-                    MindMapMode::BottomUp => Point64::new(across, -depth),
-                    MindMapMode::Bilateral if self.left[index as usize] => {
+                    TreeMode::Left => Point64::new(-depth, across),
+                    TreeMode::TopDown => Point64::new(across, depth),
+                    TreeMode::BottomUp => Point64::new(across, -depth),
+                    TreeMode::Bilateral if self.left[index as usize] => {
                         Point64::new(-depth, across)
                     }
                     _ => Point64::new(depth, across),

@@ -279,7 +279,7 @@ pub fn align_nodes_in_view<S: GraphSource + ?Sized>(
     alignment: NodeAlignment,
 ) -> Option<GraphChange> {
     let sizes = view.measured_node_sizes();
-    align_nodes(source, nodes, alignment, &sizes, view.default_node_size)
+    align_nodes(source, nodes, alignment, &sizes, view.default_node_size())
 }
 
 /// Convenience wrapper around [`distribute_nodes`] reading measured sizes directly from `view`.
@@ -291,7 +291,7 @@ pub fn distribute_nodes_in_view<S: GraphSource + ?Sized>(
     axis: DistributeAxis,
 ) -> Option<GraphChange> {
     let sizes = view.measured_node_sizes();
-    distribute_nodes(source, nodes, axis, &sizes, view.default_node_size)
+    distribute_nodes(source, nodes, axis, &sizes, view.default_node_size())
 }
 
 /// Convenience wrapper around [`group_bounds_for_nodes`] reading measured sizes directly from `view`.
@@ -303,5 +303,5 @@ pub fn group_bounds_in_view<S: GraphSource + ?Sized>(
     padding: GroupPadding,
 ) -> Option<CanvasRect> {
     let sizes = view.measured_node_sizes();
-    group_bounds_for_nodes(source, nodes, &sizes, view.default_node_size, padding)
+    group_bounds_for_nodes(source, nodes, &sizes, view.default_node_size(), padding)
 }

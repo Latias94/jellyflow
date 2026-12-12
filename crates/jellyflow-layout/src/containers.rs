@@ -1,219 +1,260 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use jellyflow::{
     CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphChange, GraphSource, NodeId, NodeSizing,
-    model::valid_origin,
+    fit_container_rect, model::valid_origin,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::projection::{checked_f32, checked_point, rect_at, resolved_rect};
-use crate::{GroupPadding, LayoutNodePosition, LayoutOptions, LayoutResult};
+use crate::{GroupPadding, LayoutGeometry, LayoutResult};
 
 /// Sizing policy governing how container frames are fitted around their members.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ContainerFitMode {
-    /// Tightly wrap members + padding, both expanding and shrinking containers (ideal for Auto Layout).
+    /// Fit tightly around visible members and padding.
     #[default]
     Tight,
-    /// Expand only along edges where members + padding protrude outside the container's current
-    /// bounds; preserves any extra room manually resized by the user (never shrinks).
+    /// Include the frame's authored bounds in the fit, preserving manually reserved room.
     ExpandOnly,
 }
 
-/// Fits all visible container frames tightly around their current measured members in `view`
-/// without requiring the caller to construct a synthetic [`LayoutResult`].
-#[must_use]
-pub fn fit_containers_in_view<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    padding: GroupPadding,
-) -> Vec<GraphChange> {
-    fit_containers_after_moves_with_mode(source, view, &[], padding, ContainerFitMode::Tight)
+/// Controls frame fitting independently of placement.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ContainerFitOptions {
+    pub mode: ContainerFitMode,
+    pub padding: GroupPadding,
+    /// These frames retain their authored position and sizing, even with a proposed placement.
+    pub pinned_containers: BTreeSet<NodeId>,
+    /// Keep this frame's authored position and allow growth around its origin.
+    pub anchor_node: Option<NodeId>,
 }
 
-/// Fits all visible container frames around their current measured members in `view` using `mode`.
-#[must_use]
-pub fn fit_containers_in_view_with_mode<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    padding: GroupPadding,
-    mode: ContainerFitMode,
-) -> Vec<GraphChange> {
-    fit_containers_after_moves_with_mode(source, view, &[], padding, mode)
-}
-
-/// Fits all visible container frames tightly around their measured members after applying `moves`
-/// (e.g. immediately after `align_nodes` or `distribute_nodes`) in a single atomic batch.
-#[must_use]
-pub fn fit_containers_after_moves<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    moves: &[(NodeId, CanvasPoint)],
-    padding: GroupPadding,
-) -> Vec<GraphChange> {
-    fit_containers_after_moves_with_mode(source, view, moves, padding, ContainerFitMode::Tight)
-}
-
-/// Fits all visible container frames around their measured members after applying `moves` using
-/// `mode` (use [`ContainerFitMode::ExpandOnly`] after interactive card drags so user-resized
-/// frames never snap back).
-#[must_use]
-pub fn fit_containers_after_moves_with_mode<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    moves: &[(NodeId, CanvasPoint)],
-    padding: GroupPadding,
-    mode: ContainerFitMode,
-) -> Vec<GraphChange> {
-    let options = LayoutOptions::from_view(source, view);
-    let moved: HashMap<NodeId, CanvasPoint> = moves.iter().copied().collect();
-    let mut placed = Vec::new();
-    source.for_each_node(&mut |node| {
-        if node.hidden || node.is_container {
-            return;
+impl ContainerFitOptions {
+    #[must_use]
+    pub fn new(mode: ContainerFitMode, padding: GroupPadding) -> Self {
+        Self {
+            mode,
+            padding,
+            ..Self::default()
         }
-        let pos = moved.get(&node.id).copied().unwrap_or(node.pos);
-        if let Ok((base_rect, _)) =
-            resolved_rect(&node, &options.node_sizes, options.default_node_size)
-            && let Some(rect) = rect_at(pos, base_rect.size, node.origin)
-            && let Some(center) = rect.center()
-        {
-            placed.push(LayoutNodePosition {
-                node: node.id,
-                pos,
-                center,
-                size: rect.size,
-            });
-        }
-    });
-    let current = LayoutResult::default().with_nodes(placed);
-    fit_containers_to_members_with_mode(source, &current, &options, padding, mode)
-}
-
-/// Fits all visible container frames tightly around their current members using an explicit
-/// `node_sizes` map (ideal for headless pre-mount setup or pure graph mutations).
-#[must_use]
-pub fn fit_containers_with_sizes<S: GraphSource + ?Sized>(
-    source: &S,
-    node_sizes: &BTreeMap<NodeId, CanvasSize>,
-    default_node_size: CanvasSize,
-    padding: GroupPadding,
-) -> Vec<GraphChange> {
-    fit_containers_with_sizes_with_mode(
-        source,
-        node_sizes,
-        default_node_size,
-        padding,
-        ContainerFitMode::Tight,
-    )
-}
-
-/// Fits all visible container frames around their current members using an explicit `node_sizes`
-/// map and [`ContainerFitMode`].
-#[must_use]
-pub fn fit_containers_with_sizes_with_mode<S: GraphSource + ?Sized>(
-    source: &S,
-    node_sizes: &BTreeMap<NodeId, CanvasSize>,
-    default_node_size: CanvasSize,
-    padding: GroupPadding,
-    mode: ContainerFitMode,
-) -> Vec<GraphChange> {
-    let options = LayoutOptions::default()
-        .with_node_sizes(node_sizes.clone())
-        .with_default_node_size(default_node_size);
-    let mut placed = Vec::new();
-    source.for_each_node(&mut |node| {
-        if node.hidden || node.is_container {
-            return;
-        }
-        if let Ok((rect, _)) = resolved_rect(&node, &options.node_sizes, options.default_node_size)
-            && let Some(center) = rect.center()
-        {
-            placed.push(LayoutNodePosition {
-                node: node.id,
-                pos: node.pos,
-                center,
-                size: rect.size,
-            });
-        }
-    });
-    let current = LayoutResult::default().with_nodes(placed);
-    fit_containers_to_members_with_mode(source, &current, &options, padding, mode)
-}
-
-/// Fits visible frames tightly around their members, innermost first, using the proposed layout
-/// positions. Append these edits after [`LayoutResult::into_move_change`]. Unmoved members still
-/// contribute their current bounds. Fits are limited to frames affected by the proposed layout.
-/// Frames with invalid member geometry and their ancestors are left unchanged.
-#[must_use]
-pub fn fit_containers_to_members<S: GraphSource + ?Sized>(
-    source: &S,
-    layout: &LayoutResult,
-    options: &LayoutOptions,
-    padding: GroupPadding,
-) -> Vec<GraphChange> {
-    fit_containers_to_members_with_mode(source, layout, options, padding, ContainerFitMode::Tight)
-}
-
-/// Fits visible frames around their members, innermost first, using `mode` (`Tight` or `ExpandOnly`).
-#[must_use]
-pub fn fit_containers_to_members_with_mode<S: GraphSource + ?Sized>(
-    source: &S,
-    layout: &LayoutResult,
-    options: &LayoutOptions,
-    padding: GroupPadding,
-    mode: ContainerFitMode,
-) -> Vec<GraphChange> {
-    if layout.nodes.is_empty()
-        || !padding.is_valid()
-        || !options.default_node_size.is_positive_finite()
-    {
-        return Vec::new();
     }
-    let proposed: HashMap<_, _> = layout.nodes.iter().map(|node| (node.node, node)).collect();
+
+    #[must_use]
+    pub fn with_pinned_containers(mut self, frames: impl IntoIterator<Item = NodeId>) -> Self {
+        self.pinned_containers = frames.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_anchor_node(mut self, node: NodeId) -> Self {
+        self.anchor_node = Some(node);
+        self
+    }
+}
+
+/// Current measurements, effective visibility, and optional proposed node geometry for fitting.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ContainerFitGeometry {
+    base: LayoutGeometry,
+    proposed: Option<ProposedNodes>,
+    pinned_nodes: BTreeSet<NodeId>,
+    anchor_node: Option<NodeId>,
+}
+
+impl ContainerFitGeometry {
+    fn new(base: LayoutGeometry) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+
+    /// Fits against the canonical sizes and effective visibility of a synchronized view.
+    #[must_use]
+    pub fn from_view<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
+        Self::new(LayoutGeometry::from_view_nodes(source, view))
+    }
+
+    /// Fits against supplied measurements and document visibility.
+    #[must_use]
+    pub fn from_sizes<S: GraphSource + ?Sized>(
+        source: &S,
+        sizes: &BTreeMap<NodeId, CanvasSize>,
+    ) -> Self {
+        let sizes = sizes
+            .iter()
+            .filter(|&(id, _)| source.node(*id).is_some())
+            .map(|(&id, &size)| (id, size))
+            .collect();
+        Self::new(LayoutGeometry::default().with_node_sizes(sizes))
+    }
+
+    /// Fits frames affected by the proposed moves. This includes outer frames when an empty
+    /// inner frame moves. The input moves can be applied before the returned fitting edits.
+    #[must_use]
+    pub fn after_moves<S: GraphSource + ?Sized>(
+        source: &S,
+        view: &CanvasView,
+        moves: &[(NodeId, CanvasPoint)],
+    ) -> Self {
+        let mut geometry = Self::from_view(source, view);
+        geometry.proposed = Some(
+            moves
+                .iter()
+                .map(|&(id, pos)| (id, ProposedNode { pos, size: None }))
+                .collect(),
+        );
+        geometry
+    }
+
+    /// Fits frames affected by a layout result, including its pins and anchor. Use
+    /// [`LayoutResult::into_changes`] to apply placement and fitting in a single deduplicated batch.
+    #[must_use]
+    pub fn from_layout<S: GraphSource + ?Sized>(
+        source: &S,
+        base_geometry: &LayoutGeometry,
+        result: &LayoutResult,
+    ) -> Self {
+        Self {
+            base: base_geometry.nodes_only(),
+            proposed: Some(result.proposed_nodes(source)),
+            pinned_nodes: result.pinned_nodes.clone(),
+            anchor_node: result.anchor_node,
+        }
+    }
+
+    /// Sets the fallback size of nodes without authored sizes or measurements.
+    #[must_use]
+    pub fn with_default_node_size(mut self, size: CanvasSize) -> Self {
+        self.base.default_node_size = size;
+        self
+    }
+}
+
+/// Fits affected visible frames around their visible members, innermost first. Stationary members
+/// contribute their current bounds. Pinned frames contribute their authored bounds. Hidden frames
+/// carry visible member bounds through to their visible ancestors. Invalid member geometry skips
+/// fitting its frame and ancestors.
+#[must_use]
+pub fn fit_containers<S: GraphSource + ?Sized>(
+    source: &S,
+    geometry: &ContainerFitGeometry,
+    options: &ContainerFitOptions,
+) -> Vec<GraphChange> {
+    let fitted = fit_frames(
+        source,
+        &geometry.base,
+        geometry.proposed.as_ref(),
+        options,
+        &geometry.pinned_nodes,
+        geometry.anchor_node,
+        true,
+    );
+    let mut moves = Vec::new();
+    let mut sizes = Vec::new();
+    for (id, fit) in fitted {
+        let (Some(fit), Some(node)) = (fit, source.node(id)) else {
+            continue;
+        };
+        let before = geometry
+            .proposed
+            .as_ref()
+            .and_then(|proposed| proposed.get(&id))
+            .map_or(node.pos, |proposed| proposed.pos);
+        if fit.pos != before {
+            moves.push((id, fit.pos));
+        }
+        if fit.sizing != node.sizing {
+            sizes.push(GraphChange::ResizeNode {
+                node: id,
+                sizing: fit.sizing,
+            });
+        }
+    }
+    if !moves.is_empty() {
+        sizes.insert(0, GraphChange::MoveNodes(moves));
+    }
+    sizes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProposedNode {
+    pub pos: CanvasPoint,
+    pub size: Option<CanvasSize>,
+}
+
+pub(crate) type ProposedNodes = BTreeMap<NodeId, ProposedNode>;
+
+pub(crate) struct FittedFrame {
+    pub pos: CanvasPoint,
+    pub sizing: NodeSizing,
+}
+
+// An occupied frame with no valid fit suppresses its proposed layout geometry during application.
+pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
+    source: &S,
+    base: &LayoutGeometry,
+    proposed: Option<&ProposedNodes>,
+    options: &ContainerFitOptions,
+    layout_pins: &BTreeSet<NodeId>,
+    layout_anchor: Option<NodeId>,
+    include_moves: bool,
+) -> BTreeMap<NodeId, Option<FittedFrame>> {
+    if proposed.is_some_and(BTreeMap::is_empty)
+        || !options.padding.is_valid()
+        || !base.default_node_size.is_positive_finite()
+    {
+        return BTreeMap::new();
+    }
     let mut frames = Vec::new();
     let mut frame_indices = HashMap::new();
     let mut cards = Vec::new();
     source.for_each_node(&mut |node| {
-        if (!node.is_container && node.container.is_none()) || (node.hidden && !node.is_container) {
+        let visible = base.is_visible(&node);
+        if !node.is_container && (!visible || node.container.is_none()) {
             return;
         }
-        let placed = proposed.get(&node.id);
-        let anchored = options.anchor_node == Some(node.id);
-        let pos = if anchored && node.is_container {
-            node.pos
-        } else {
-            placed.map_or(node.pos, |placed| placed.pos)
-        };
-        let rect = if !node.hidden && node.sizing.is_valid() && valid_origin(node.origin) {
-            match placed {
-                Some(placed) => rect_at(pos, placed.size, node.origin),
-                None => resolved_rect(&node, &options.node_sizes, options.default_node_size)
-                    .ok()
-                    .map(|(rect, _)| rect),
-            }
+        let placed = proposed.and_then(|nodes| nodes.get(&node.id));
+        let dirty = visible && (proposed.is_none() || placed.is_some());
+        let pinned = layout_pins.contains(&node.id)
+            || (node.is_container && options.pinned_containers.contains(&node.id));
+        let anchored = !include_moves
+            || layout_anchor == Some(node.id)
+            || (node.is_container && options.anchor_node == Some(node.id));
+        let current = if visible && node.sizing.is_valid() && valid_origin(node.origin) {
+            resolved_rect(&node, &base.node_sizes, base.default_node_size)
+                .ok()
+                .map(|(rect, _)| rect)
         } else {
             None
         };
-        let dirty = !node.hidden && placed.is_some();
+        let rect = match placed {
+            Some(placed) if !pinned => current.and_then(|rect| {
+                let pos = if anchored { node.pos } else { placed.pos };
+                rect_at(pos, placed.size.unwrap_or(rect.size), node.origin)
+            }),
+            _ => current,
+        };
         if node.is_container {
             frame_indices.insert(node.id, frames.len());
             frames.push(Frame {
                 id: node.id,
                 parent: node.container,
-                rect,
-                pos,
+                current,
+                proposed: rect,
+                pos: node.pos,
                 sizing: node.sizing,
                 origin: node.origin,
+                visible,
+                pinned,
                 anchored,
-                hidden: node.hidden,
-                members: MemberBounds {
-                    dirty,
-                    invalid: !node.hidden && rect.is_none(),
-                    ..MemberBounds::default()
-                },
+                dirty,
+                members: MemberBounds::default(),
             });
         } else if let Some(parent) = node.container {
             cards.push((parent, rect, dirty));
@@ -229,89 +270,92 @@ pub fn fit_containers_to_members_with_mode<S: GraphSource + ?Sized>(
         .iter()
         .map(|frame| frame.parent.and_then(|id| frame_indices.get(&id).copied()))
         .collect();
-    let mut positions = Vec::new();
-    let mut changes = Vec::new();
+    let mut fitted = BTreeMap::new();
     for index in children_first(&parents) {
         let frame = &frames[index];
-        let mut rect = frame.rect;
-        if !frame.hidden
-            && frame.members.dirty
-            && !frame.members.invalid
-            && let Some((fit, pos)) = frame.fit(padding, mode)
+        let occupied = frame.members.invalid || frame.members.rect.is_some();
+        let dirty = frame.dirty || frame.members.dirty;
+        let rect = if !frame.visible {
+            frame.members.rect
+        } else if frame.pinned {
+            frame.current
+        } else if dirty && occupied {
+            let fit = frame.fit(options);
+            let rect = fit.as_ref().map(|(_, rect)| *rect);
+            fitted.insert(frame.id, fit.map(|(fit, _)| fit));
+            rect
+        } else if frame.members.invalid {
+            None
+        } else {
+            frame.proposed
+        };
+        if (frame.visible || occupied)
+            && let Some(parent) = parents[index]
         {
-            rect = Some(fit);
-            if frame.pos != pos {
-                positions.push((frame.id, pos));
-            }
-            let sizing = NodeSizing::fixed_size(fit.size);
-            if frame.sizing != sizing {
-                changes.push(GraphChange::ResizeNode {
-                    node: frame.id,
-                    sizing,
-                });
-            }
-        }
-        let dirty = frame.members.dirty;
-        if let Some(parent) = parents[index] {
-            if frame.members.invalid {
-                frames[parent].members.add(None, dirty);
-            } else if let Some(rect) = if frame.hidden {
-                frame.members.rect
-            } else {
-                rect
-            } {
-                frames[parent].members.add(Some(rect), dirty);
-            }
+            frames[parent].members.add(rect, dirty);
         }
     }
-    if !positions.is_empty() {
-        changes.insert(0, GraphChange::MoveNodes(positions));
-    }
-    changes
+    fitted
 }
 
 struct Frame {
     id: NodeId,
     parent: Option<NodeId>,
-    rect: Option<CanvasRect>,
+    current: Option<CanvasRect>,
+    proposed: Option<CanvasRect>,
     pos: CanvasPoint,
     sizing: NodeSizing,
     origin: (f32, f32),
+    visible: bool,
+    pinned: bool,
     anchored: bool,
-    hidden: bool,
+    dirty: bool,
     members: MemberBounds,
 }
 
 impl Frame {
-    fn fit(
-        &self,
-        padding: GroupPadding,
-        mode: ContainerFitMode,
-    ) -> Option<(CanvasRect, CanvasPoint)> {
-        let padded = padded_bounds(self.members.rect?, padding)?;
-        let fit = match mode {
-            ContainerFitMode::Tight => padded,
-            ContainerFitMode::ExpandOnly => match self.rect {
-                Some(current) => {
-                    let expanded = current.union(padded)?;
-                    if expanded == current {
-                        return None;
-                    }
-                    expanded
-                }
-                None => padded,
-            },
+    fn fit(&self, options: &ContainerFitOptions) -> Option<(FittedFrame, CanvasRect)> {
+        let current = self.current?;
+        let members = self.members.rect?;
+        let padded = padded_bounds(members, options.padding)?;
+        let fit = if options.mode == ContainerFitMode::ExpandOnly {
+            if current.contains_rect(padded) {
+                return Some((
+                    FittedFrame {
+                        pos: self.pos,
+                        sizing: self.sizing,
+                    },
+                    current,
+                ));
+            }
+            let mut expanded = current.union(padded)?;
+            // Keep the authored minimum even if reconstructing an extent from its endpoints
+            // rounds down.
+            expanded.size.width = expanded.size.width.max(current.size.width);
+            expanded.size.height = expanded.size.height.max(current.size.height);
+            expanded
+        } else {
+            padded
         };
-        if self.anchored {
-            let fitted = anchored_bounds(self.pos, self.origin, self.rect?.size, fit)?;
-            Some((fitted, self.pos))
+        let (rect, pos) = if self.anchored {
+            (
+                anchored_bounds(self.pos, self.origin, current.size, fit)?,
+                self.pos,
+            )
         } else {
             let pos = checked_point(
                 f64::from(fit.left()) + f64::from(fit.size.width) * f64::from(self.origin.0),
                 f64::from(fit.top()) + f64::from(fit.size.height) * f64::from(self.origin.1),
             )?;
-            Some((fit, pos))
-        }
+            (fit, pos)
+        };
+        Some((
+            FittedFrame {
+                pos,
+                sizing: NodeSizing::fixed_size(rect.size),
+            },
+            rect,
+        ))
     }
 }
 
@@ -333,6 +377,10 @@ impl MemberBounds {
             self.invalid = self.rect.is_none();
         }
     }
+}
+
+fn padding_edges(padding: GroupPadding) -> [f32; 4] {
+    [padding.left, padding.top, padding.right, padding.bottom]
 }
 
 pub(crate) fn children_first(parents: &[Option<usize>]) -> Vec<usize> {
@@ -357,14 +405,7 @@ pub(crate) fn children_first(parents: &[Option<usize>]) -> Vec<usize> {
 }
 
 pub(crate) fn padded_bounds(inner: CanvasRect, padding: GroupPadding) -> Option<CanvasRect> {
-    let rect = CanvasRect::new(
-        CanvasPoint::new(inner.left() - padding.left, inner.top() - padding.top),
-        CanvasSize::new(
-            inner.size.width + padding.left + padding.right,
-            inner.size.height + padding.top + padding.bottom,
-        ),
-    );
-    rect.is_positive_finite().then_some(rect)
+    fit_container_rect(None, inner, padding_edges(padding))
 }
 
 pub(crate) fn anchored_bounds(

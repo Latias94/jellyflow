@@ -1,16 +1,16 @@
 use std::collections::HashMap;
 
-use jellyflow::{CanvasRect, NodeId};
+use jellyflow::{CanvasRect, CanvasSize, NodeId};
 use manatee::algo::fcose::{
     FcoseRandomPolicy, FcoseRandomSource, IndexedCompound, IndexedEdge, IndexedFcoseOptions,
     IndexedGraph, IndexedNode, layout_indexed_with_random_policy_and_work_control,
 };
 
 use crate::containers::{anchored_bounds, children_first, padded_bounds};
-use crate::freeform::resolve_overlaps;
+use crate::freeform::{CenterBounds, resolve_overlaps};
 use crate::projection::{
     Centers, CoordinateFrame, Placements, Point64, PreparedInput, PreparedNode,
-    placements_from_centers, rect_at_center,
+    placements_from_centers, rect_at, rect_at_center,
 };
 use crate::work::WorkBudget;
 use crate::{GroupPadding, LayoutDirection, LayoutError};
@@ -177,10 +177,13 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
             cards.iter().copied(),
             input.spacing.nodesep,
             input.direction,
-            |node| {
-                membership.cards[card_indices[&node]].map_or(input.direction, |parent| {
-                    interiors[parent].push_direction(input.direction)
-                })
+            |node, size| {
+                let interior = membership.cards[card_indices[&node]]
+                    .map_or_else(Interior::default, |parent| interiors[parent]);
+                (
+                    interior.push_direction(input.direction),
+                    interior.center_bounds(size),
+                )
             },
             work,
         )?;
@@ -203,7 +206,6 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
     )?;
     let mut result = placements_from_centers(placements.nodes, &input.edges, frame)?;
     result.sizes = placements.sizes;
-    result.keep_pins = pinned;
     Ok(result)
 }
 
@@ -282,6 +284,11 @@ impl Default for Interval {
 }
 
 impl Interval {
+    fn fixed(self, min: f32, max: f32) -> Option<Self> {
+        let (min, max) = (f64::from(min), f64::from(max));
+        (min >= self.min && max <= self.max).then_some(Self { min, max })
+    }
+
     fn anchored(self, pos: f32, origin: f32, min_size: f32) -> Option<Self> {
         let (pos, origin) = (f64::from(pos), f64::from(origin));
         if pos < self.min || pos > self.max {
@@ -312,10 +319,10 @@ impl Interval {
         })
     }
 
-    fn inset(self, before: f32, after: f32) -> Self {
+    fn inset(self, before: f64, after: f64) -> Self {
         Self {
-            min: self.min + f64::from(before),
-            max: self.max - f64::from(after),
+            min: self.min + before,
+            max: self.max - after,
         }
     }
 
@@ -340,6 +347,19 @@ struct Interior {
 }
 
 impl Interior {
+    fn center_bounds(self, size: CanvasSize) -> Option<CenterBounds> {
+        let x = self
+            .x
+            .inset(f64::from(size.width) * 0.5, f64::from(size.width) * 0.5);
+        let y = self
+            .y
+            .inset(f64::from(size.height) * 0.5, f64::from(size.height) * 0.5);
+        self.owner.map(|_| CenterBounds {
+            min: Point64::new(x.min, y.min),
+            max: Point64::new(x.max, y.max),
+        })
+    }
+
     fn constrain(
         self,
         shifts: &mut [(Interval, Interval)],
@@ -407,14 +427,23 @@ fn shift_into_pinned_frames(
             available.constrain(&mut shifts, group, group_centers[index])?;
         }
         if group.pinned {
-            let bounds = available
-                .x
-                .anchored(group.pos.x, group.origin.0, group.size.width)
-                .zip(
-                    available
-                        .y
-                        .anchored(group.pos.y, group.origin.1, group.size.height),
-                );
+            let bounds = if group.fixed_bounds {
+                let rect = rect_at(group.pos, group.size, group.origin)
+                    .ok_or(LayoutError::InvalidNodeGeometry(group.id))?;
+                available
+                    .x
+                    .fixed(rect.left(), rect.right())
+                    .zip(available.y.fixed(rect.top(), rect.bottom()))
+            } else {
+                available
+                    .x
+                    .anchored(group.pos.x, group.origin.0, group.size.width)
+                    .zip(
+                        available
+                            .y
+                            .anchored(group.pos.y, group.origin.1, group.size.height),
+                    )
+            };
             let Some((x, y)) = bounds else {
                 return Err(pinned_frame_error(group.id));
             };
@@ -425,8 +454,12 @@ fn shift_into_pinned_frames(
             };
         }
         interiors[index] = Interior {
-            x: available.x.inset(padding.left, padding.right),
-            y: available.y.inset(padding.top, padding.bottom),
+            x: available
+                .x
+                .inset(f64::from(padding.left), f64::from(padding.right)),
+            y: available
+                .y
+                .inset(f64::from(padding.top), f64::from(padding.bottom)),
             owner: available.owner,
         };
     }
@@ -453,6 +486,13 @@ fn shift_into_pinned_frames(
     for (card, &parent) in cards.iter_mut().zip(&membership.cards) {
         if !card.pinned {
             card.current_center = card.current_center.offset(shift(parent));
+            if let Some(bounds) =
+                parent.and_then(|parent| interiors[parent].center_bounds(card.size))
+            {
+                // Remove roundoff introduced when translating the simulation to a frame boundary.
+                card.current_center.x = card.current_center.x.max(bounds.min.x).min(bounds.max.x);
+                card.current_center.y = card.current_center.y.max(bounds.min.y).min(bounds.max.y);
+            }
         }
     }
     for (index, &parent) in membership.groups.iter().enumerate() {
@@ -483,7 +523,11 @@ fn place_groups(
         let node = groups[index];
         let (rect, center) = if let Some(members) = member_bounds[index] {
             let padded = padded_bounds(members, padding).ok_or(LayoutError::InvalidBounds)?;
-            let rect = if node.pinned {
+            let rect = if node.fixed_bounds {
+                rect_at(node.pos, node.size, node.origin)
+                    .filter(|rect| rect.contains_rect(padded))
+                    .ok_or_else(|| pinned_frame_error(node.id))?
+            } else if node.pinned {
                 anchored_bounds(node.pos, node.origin, node.size, padded)
                     .ok_or_else(|| pinned_frame_error(node.id))?
             } else {
@@ -501,7 +545,7 @@ fn place_groups(
             (rect, center)
         };
         placements.nodes.insert(node.id, center);
-        if !membership.empty[index] {
+        if !membership.empty[index] && !node.fixed_bounds {
             placements.sizes.insert(node.id, rect.size);
         }
         if let Some(parent) = membership.groups[index] {

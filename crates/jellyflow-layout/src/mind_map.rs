@@ -7,7 +7,7 @@ use crate::projection::{
     Centers, CoordinateFrame, Placements, Point64, PreparedInput, placements_from_centers,
 };
 use crate::work::WorkBudget;
-use crate::{LayoutDirection, LayoutError};
+use crate::{LayoutDirection, LayoutError, TreeSource};
 
 #[derive(Clone, Copy, Default)]
 struct RadialNode {
@@ -46,6 +46,8 @@ struct ComponentPositions {
 pub(crate) fn run<S: GraphSource + ?Sized>(
     source: &S,
     input: &PreparedInput,
+    tree_source: TreeSource,
+    forest: &mut Forest,
     work: &mut WorkBudget,
 ) -> Result<Placements, LayoutError> {
     let gap = f64::from(input.spacing.nodesep);
@@ -74,8 +76,7 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
         LayoutDirection::RightToLeft => PI,
     };
 
-    let mut forest = Forest::default();
-    forest.prepare(source, input, work)?;
+    forest.prepare(source, input, tree_source, work)?;
     let comp_gap = f64::from(input.spacing.edgesep).max(gap);
     let mut centers = Centers::with_capacity(input.nodes.len());
     let mut occupied_x = Vec::new();
@@ -83,7 +84,7 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
     for component in forest.components() {
         let radii = prepare_rings(
             input,
-            &forest,
+            forest,
             component,
             &mut plan,
             angle_offset,
@@ -91,7 +92,7 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
             work,
         )?;
         let ComponentPositions { anchored, movable } =
-            place_component(input, &forest, component, &mut plan, &radii, work)?;
+            place_component(input, forest, component, &mut plan, &radii, work)?;
         work.charge(anchored.len())?;
         work.charge(movable.len())?;
         if !anchored.is_empty() {
@@ -138,9 +139,7 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
         .edges
         .iter()
         .filter(|edge| edge.kind != EdgeKind::Reference);
-    let mut placements = placements_from_centers(centers, edges, frame)?;
-    placements.keep_pins = true;
-    Ok(placements)
+    placements_from_centers(centers, edges, frame)
 }
 
 fn prepare_rings(

@@ -1,0 +1,87 @@
+use jellyflow::{EdgeId, GraphChange, GraphSource};
+
+use crate::result::route_changes;
+use crate::{LayoutBudget, LayoutEdgeRoute, LayoutError, LayoutGeometry, LayoutSpacing};
+
+/// Obstacle routing for selected edges on an already placed canvas.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeRouteRequest {
+    pub edges: Vec<EdgeId>,
+    pub geometry: LayoutGeometry,
+    /// Spacing between parallel routes and twice the minimum card clearance, in canvas units.
+    pub separation: f32,
+    pub budget: LayoutBudget,
+}
+
+impl Default for EdgeRouteRequest {
+    fn default() -> Self {
+        Self {
+            edges: Vec::new(),
+            geometry: LayoutGeometry::default(),
+            separation: LayoutSpacing::default().edgesep,
+            budget: LayoutBudget::default(),
+        }
+    }
+}
+
+impl EdgeRouteRequest {
+    #[must_use]
+    pub fn new(edges: impl IntoIterator<Item = EdgeId>) -> Self {
+        Self {
+            edges: edges.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn with_geometry(mut self, geometry: LayoutGeometry) -> Self {
+        self.geometry = geometry;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_separation(mut self, separation: f32) -> Self {
+        self.separation = separation;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_budget(mut self, budget: LayoutBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+}
+
+/// Routed polylines in request order, including both endpoint contacts.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeRouteResult {
+    pub routes: Vec<LayoutEdgeRoute>,
+}
+
+impl EdgeRouteResult {
+    /// Converts routes into polyline edits with their interior waypoints.
+    #[must_use]
+    pub fn into_changes(self) -> Vec<GraphChange> {
+        route_changes(self.routes, |_, _| true).collect()
+    }
+}
+
+/// Routes orthogonal edges around all effectively visible cards. Exact measured port contacts
+/// are used when supplied. Missing edges, hidden edges, and edges with hidden endpoints are
+/// skipped. An unroutable edge fails the batch. Requires the `shoal` feature.
+pub fn route_edges<S: GraphSource + ?Sized>(
+    source: &S,
+    request: &EdgeRouteRequest,
+) -> Result<EdgeRouteResult, LayoutError> {
+    #[cfg(feature = "shoal")]
+    {
+        crate::shoal::route_edges(source, request)
+    }
+    #[cfg(not(feature = "shoal"))]
+    {
+        let _ = (source, request);
+        Err(LayoutError::BackendUnavailable("shoal"))
+    }
+}

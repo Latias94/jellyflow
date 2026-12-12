@@ -17,6 +17,21 @@ struct NodeInfo {
     pinned: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CenterBounds {
+    pub min: Point64,
+    pub max: Point64,
+}
+
+impl CenterBounds {
+    fn contains(self, center: Point64) -> bool {
+        self.min.x <= center.x
+            && center.x <= self.max.x
+            && self.min.y <= center.y
+            && center.y <= self.max.y
+    }
+}
+
 pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placements, LayoutError> {
     let centers = resolve_overlaps(
         input
@@ -26,23 +41,21 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
             .map(|node| input.pin_anchor(node)),
         input.spacing.nodesep,
         input.direction,
-        |_| input.direction,
+        |_, _| (input.direction, None),
         work,
     )?;
-    let mut placements = placements_from_centers(
+    placements_from_centers(
         centers,
         &input.edges,
         CoordinateFrame::PreserveCanvasCoordinates,
-    )?;
-    placements.keep_pins = true;
-    Ok(placements)
+    )
 }
 
 pub(crate) fn resolve_overlaps(
     nodes: impl ExactSizeIterator<Item = PreparedNode>,
     gap: f32,
     direction: LayoutDirection,
-    push_direction: impl Fn(NodeId) -> LayoutDirection,
+    placement: impl Fn(NodeId, CanvasSize) -> (LayoutDirection, Option<CenterBounds>),
     work: &mut WorkBudget,
 ) -> Result<Centers, LayoutError> {
     let count = nodes.len();
@@ -72,14 +85,33 @@ pub(crate) fn resolve_overlaps(
         let center = if info.pinned {
             info.current_center
         } else {
-            resolve_center(
-                node,
-                info,
-                &placed_rects,
-                &spatial,
-                (gap, push_direction(node)),
-                work,
-            )?
+            let (preferred, bounds) = placement(node, info.size);
+            let fallback = [
+                LayoutDirection::LeftToRight,
+                LayoutDirection::TopToBottom,
+                LayoutDirection::RightToLeft,
+                LayoutDirection::BottomToTop,
+            ];
+            let directions = std::iter::once(preferred).chain(
+                fallback
+                    .into_iter()
+                    .filter(|&direction| bounds.is_some() && direction != preferred),
+            );
+            let mut resolved = None;
+            for direction in directions {
+                resolved = resolve_center(
+                    node,
+                    info,
+                    &placed_rects,
+                    &spatial,
+                    (gap, direction, bounds),
+                    work,
+                )?;
+                if resolved.is_some() {
+                    break;
+                }
+            }
+            resolved.ok_or(LayoutError::UnresolvedOverlap(node))?
         };
         let rect =
             rect_at_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
@@ -133,13 +165,16 @@ fn resolve_center(
     info: NodeInfo,
     placed_rects: &BTreeMap<NodeId, CanvasRect>,
     spatial: &HierarchicalSpatialIndex<NodeId>,
-    (gap, direction): (f32, LayoutDirection),
+    (gap, direction, bounds): (f32, LayoutDirection, Option<CenterBounds>),
     work: &mut WorkBudget,
-) -> Result<Point64, LayoutError> {
+) -> Result<Option<Point64>, LayoutError> {
     let mut center = info.current_center;
     let max_shifts = placed_rects.len() * 2 + 2;
     for attempt in 0..=max_shifts {
         work.charge(1)?;
+        if bounds.is_some_and(|bounds| !bounds.contains(center)) {
+            return Ok(None);
+        }
         let rect =
             rect_at_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
         let candidates = spatial.query_rect(rect);
@@ -167,14 +202,14 @@ fn resolve_center(
             }
         }
         let Some(next_center) = farthest_shift else {
-            return Ok(center);
+            return Ok(Some(center));
         };
         if attempt == max_shifts {
-            return Err(LayoutError::UnresolvedOverlap(node));
+            break;
         }
         center = next_center;
     }
-    Err(LayoutError::UnresolvedOverlap(node))
+    Ok(None)
 }
 
 fn overlaps_with_gap(candidate: CanvasRect, other: CanvasRect, gap: f32) -> Option<bool> {
