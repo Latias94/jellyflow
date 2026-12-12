@@ -12,19 +12,21 @@ use gpui_kit::{
     px,
 };
 use jellyflow::{
-    CanvasEvent, CanvasHitTarget, CanvasPoint, CanvasSize, ConnectionEndpoint, ContextMenuRequest,
-    EdgeAnchor, EdgeId, EdgeKind, EdgePathAnchor, EdgeRoute, EmphasisMode, GraphChange, Node,
-    NodeId, NodeSizing, PortCapacity, PortDirection, ToolMode, ViewPoint, ViewSize,
-    ViewportTransition, WireDrop,
+    ApplyOutcome, CanvasEvent, CanvasInput, CanvasPoint, CanvasProfile, CanvasSize, CanvasView,
+    ChangeBatch, CommitError, ConnectionEndpoint, ContextMenuRequest, DropIntent, EdgeAnchor,
+    EdgeId, EdgeKind, EdgePathAnchor, EdgeRoute, EmphasisMode, GraphChange, HitTarget,
+    InputContext, ModifiersState, Node, NodeId, NodeSizing, PointerButton, PointerSample,
+    PortCapacity, PortDirection, ToolMode, ViewPoint, ViewSize, ViewportTransition, WireDrop,
 };
-use jellyflow_gpui::{
-    FlowCanvas, FlowCanvasEvent, MiniMapNodeStyle, edge_hover_action_renderer,
-    edge_splice_resolver, minimap_style_resolver, selection_overlay_renderer,
+use jellyflow_gpui_kit::{
+    CanvasAppearance, CanvasTheme, FlowCanvas, FlowCanvasEvent, MiniMapNodeStyle,
+    edge_hover_action_renderer, minimap_style_resolver, selection_overlay_renderer,
 };
 use jellyflow_layout::{
-    DistributeAxis, GroupPadding, LayoutAlgorithm, LayoutOptions, NodeAlignment, align_nodes,
-    distribute_nodes, fit_containers_after_moves, fit_containers_in_view, group_bounds_in_view,
-    layout,
+    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, DistributeAxis, EdgeRouteRequest,
+    EdgeRouteResult, GroupPadding, LayoutAlgorithm, LayoutApplyOptions, LayoutConstraints,
+    LayoutError, LayoutGeometry, LayoutRequest, LayoutSpacing, NodeAlignment, align_nodes,
+    distribute_nodes, fit_containers, group_bounds_in_view, layout, route_edges,
 };
 
 use crate::model::{
@@ -125,6 +127,7 @@ enum StudioAction {
     Dissolve(Vec<NodeId>),
     DeleteNodes(Vec<NodeId>),
     InsertReroute(EdgeId, ViewPoint),
+    RouteWire(EdgeId),
     DeleteWire(EdgeId),
     AddNode(NodeTemplate, CanvasPoint),
     Align,
@@ -180,11 +183,6 @@ impl ShaderGraphWorkspace {
         let rename_input = cx.new(|cx| studio_input("Node title", window, cx));
         let renderer = build_shader_node_renderer(rename_input.clone());
         let edge_resolver = build_shader_edge_style_resolver(animate_flow.clone());
-        let splice_resolver =
-            edge_splice_resolver(|src: &Entity<ShaderStore>, edge_id, node_id, cx| {
-                find_compatible_splice_ports(src.read(cx).graph(), edge_id, node_id)
-                    .map(|(in_p, out_p)| (EdgeAnchor::Port(in_p), EdgeAnchor::Port(out_p)))
-            });
 
         let minimap_resolver = minimap_style_resolver(|src: &Entity<ShaderStore>, target, cx| {
             let Some(node) = src.read(cx).graph().nodes.get(&target.node) else {
@@ -256,24 +254,29 @@ impl ShaderGraphWorkspace {
                     })
             });
 
+        let mut profile = CanvasProfile::shader_graph();
+        profile.bindings.context_menu = true;
+        profile.scene.compact_zoom = Some(0.48);
+        profile.scene.overview_zoom = Some(0.24);
+        profile.scene.minimap_size = ViewSize::new(196.0, 132.0);
+        profile.scene.minimap_margin_px = 16.0;
+        let appearance = CanvasAppearance::default()
+            .with_theme(
+                CanvasTheme::dark()
+                    .with_background(hsla(0.62, 0.24, 0.085, 1.0))
+                    .with_grid(hsla(0.62, 0.18, 0.24, 0.45)),
+            )
+            .with_grid_spacing(24.0)
+            .with_edge_stroke_width(2.3);
         let canvas = cx.new(|cx| {
-            let mut c = FlowCanvas::new("shader-graph-canvas", store.clone(), renderer, cx)
-                .with_shader_graph_preset()
+            FlowCanvas::new("shader-graph-canvas", store.clone(), renderer, cx)
+                .with_profile(profile)
+                .with_appearance(appearance)
                 .with_edge_style_resolver(edge_resolver)
-                .with_edge_splice_resolver(splice_resolver)
+                .with_drop_hook(append_shader_splice)
                 .with_minimap_style_resolver(minimap_resolver)
-                .with_context_menu(true)
                 .with_selection_overlay_renderer(selection_renderer)
-                .with_edge_hover_action_renderer(wire_renderer);
-            // Slightly deeper studio charcoal tone for strong colored-wire contrast.
-            c.update_appearance(
-                |a| {
-                    a.theme.background = hsla(0.62, 0.24, 0.085, 1.0);
-                    a.theme.grid = hsla(0.62, 0.18, 0.24, 0.45);
-                },
-                cx,
-            );
-            c
+                .with_edge_hover_action_renderer(wire_renderer)
         });
 
         cx.subscribe_in(&canvas, window, Self::on_canvas_event)
@@ -336,17 +339,16 @@ impl ShaderGraphWorkspace {
     }
 
     fn settle_initial_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Fit Comment Group frames tightly around measured member cards using `fit_containers_in_view`.
         let container_changes = {
             let c = self.canvas.read(cx);
             let store = self.store.read(cx);
-            fit_containers_in_view(store, &c.engine().view, COMMENT_PADDING)
+            let geometry = ContainerFitGeometry::from_view(store, c.engine().view());
+            fit_containers(store, &geometry, &comment_fit_options())
         };
         if !container_changes.is_empty() {
-            let batch = jellyflow::ChangeBatch::new(container_changes, None);
+            let batch = ChangeBatch::new(container_changes);
             self.store.update(cx, |s, src_cx| {
-                let r = s.apply_change_batch(&batch);
-                if r.applied {
+                if matches!(s.apply_change_batch(&batch), ApplyOutcome::Applied(_)) {
                     // Keep initial history clean so Undo starts from the settled studio layout.
                     s.clear_history();
                     src_cx.notify();
@@ -386,48 +388,21 @@ impl ShaderGraphWorkspace {
                 // so compatible f32/vector-splat inputs glow while Texture2D, outputs & cycle-forming
                 // inputs dim to 24%!
                 self.canvas.update(cx, |c, cx| {
-                    let vp_size = c.viewport_size();
-                    let mut eng = c.engine_mut();
                     let src = self.store.read(cx);
-                    let policy = src.policy();
-                    let validate =
-                        |from: ConnectionEndpoint, to: ConnectionEndpoint, kind: EdgeKind| {
-                            src.validate_custom_connection(from, to, kind)
-                        };
-                    let start_canvas = eng
-                        .view
-                        .port_geometry(self.noise_out_port)
-                        .map_or(CanvasPoint::new(720.0, 120.0), |pg| pg.anchor.point);
+                    let Some(anchor) = c.engine().view().port_anchor(src, self.noise_out_port)
+                    else {
+                        return;
+                    };
+                    let start_canvas = anchor.point;
                     let target_canvas =
                         CanvasPoint::new(start_canvas.x + 260.0, start_canvas.y + 270.0);
-                    let start_vp = eng
-                        .view
-                        .viewport
-                        .screen_point_for_canvas(start_canvas)
-                        .unwrap_or(ViewPoint::new(420.0, 220.0));
-                    let target_vp = eng
-                        .view
-                        .viewport
-                        .screen_point_for_canvas(target_canvas)
-                        .unwrap_or(ViewPoint::new(640.0, 420.0));
-                    let jellyflow::CanvasEngine { view, session } = &mut *eng;
-                    let _ = session.on_port_pointer_down(
-                        src,
-                        view,
-                        self.noise_out_port,
-                        start_vp,
-                        &policy,
-                        Some(&validate),
-                    );
-                    let _ = session.on_pointer_move(
-                        src,
-                        view,
-                        target_vp,
-                        vp_size,
-                        &policy,
-                        Some(&validate),
-                    );
-                    cx.notify();
+                    let viewport = c.viewport();
+                    if let (Some(start), Some(target)) = (
+                        viewport.screen_point_for_canvas(start_canvas),
+                        viewport.screen_point_for_canvas(target_canvas),
+                    ) {
+                        preview_pointer_drag(c, start, [target], cx);
+                    }
                 });
                 self.status_banner =
                     "Live Connect Mode (Float f32) — f32 & vector-splat inputs glow white; Texture2D, outputs & cycle-forming ports dim live!".into();
@@ -437,16 +412,15 @@ impl ShaderGraphWorkspace {
                 // Comment Groups (`x ≈ 776..796`) crossing the main cross-group wires!
                 self.canvas.update(cx, |c, cx| {
                     c.set_tool_mode(ToolMode::Cut, cx);
-                    let vp_size = c.viewport_size();
-                    let mut eng = c.engine_mut();
-                    let src = self.store.read(cx);
-                    let policy = src.policy();
                     let mut ys = Vec::new();
-                    for &eid in &self.cut_target_edges {
-                        if let Some(route) = eng.view.edge_route(eid)
-                            && let Ok(mid) = route.path.sample(EdgePathAnchor::Center)
-                        {
-                            ys.push(mid.point.y);
+                    {
+                        let engine = c.engine();
+                        for &eid in &self.cut_target_edges {
+                            if let Some(route) = engine.view().edge_route(eid)
+                                && let Ok(mid) = route.path.sample(EdgePathAnchor::Center)
+                            {
+                                ys.push(mid.point.y);
+                            }
                         }
                     }
                     let (min_y, max_y) = if ys.len() >= 2 {
@@ -456,29 +430,17 @@ impl ShaderGraphWorkspace {
                     };
                     let p0_canvas = CanvasPoint::new(774.0, min_y);
                     let p1_canvas = CanvasPoint::new(798.0, max_y);
-                    let p0 = eng
-                        .view
-                        .viewport
-                        .screen_point_for_canvas(p0_canvas)
-                        .unwrap_or(ViewPoint::new(500.0, 120.0));
-                    let p1 = eng
-                        .view
-                        .viewport
-                        .screen_point_for_canvas(p1_canvas)
-                        .unwrap_or(ViewPoint::new(520.0, 460.0));
-                    let mid = ViewPoint::new((p0.x + p1.x) * 0.5 + 8.0, (p0.y + p1.y) * 0.5);
-                    let jellyflow::CanvasEngine { view, session } = &mut *eng;
-                    let _ = session.on_canvas_pointer_down(
-                        src,
-                        view,
-                        jellyflow::PointerButton::Left,
-                        p0,
-                        jellyflow::ModifiersState::default(),
-                        &policy,
-                    );
-                    let _ = session.on_pointer_move(src, view, mid, vp_size, &policy, None);
-                    let _ = session.on_pointer_move(src, view, p1, vp_size, &policy, None);
-                    cx.notify();
+                    let viewport = c.viewport();
+                    if let (Some(start), Some(end)) = (
+                        viewport.screen_point_for_canvas(p0_canvas),
+                        viewport.screen_point_for_canvas(p1_canvas),
+                    ) {
+                        let mid = ViewPoint::new(
+                            f32::midpoint(start.x, end.x) + 8.0,
+                            f32::midpoint(start.y, end.y),
+                        );
+                        preview_pointer_drag(c, start, [mid, end], cx);
+                    }
                 });
                 self.status_banner =
                     "Knife Cut Tool active — release to sever all red highlighted wires in 1 atomic Undo step!".into();
@@ -489,26 +451,29 @@ impl ShaderGraphWorkspace {
                 let changes = {
                     let c = self.canvas.read(cx);
                     let src = self.store.read(cx);
-                    let opts = LayoutOptions::shader_graph(src, &c.engine().view);
-                    layout(src, LayoutAlgorithm::Dag, &opts)
-                        .map(|res| res.into_fitted_geometry_changes(src, &opts, COMMENT_PADDING))
-                        .unwrap_or_default()
+                    shoal_layout_changes(src, c.engine().view())
                 };
-                if !changes.is_empty() {
-                    let batch = jellyflow::ChangeBatch::new(changes, None);
-                    self.store.update(cx, |s, src_cx| {
-                        let r = s.apply_change_batch(&batch);
-                        if r.applied {
-                            src_cx.notify();
+                self.status_banner = match changes {
+                    Ok(changes) => {
+                        let batch = ChangeBatch::new(changes);
+                        let outcome = self.store.update(cx, |s, src_cx| {
+                            let outcome = s.apply_change_batch(&batch);
+                            if matches!(outcome, ApplyOutcome::Applied(_)) {
+                                src_cx.notify();
+                            }
+                            outcome
+                        });
+                        match outcome {
+                            ApplyOutcome::Rejected(error) => format!("Cannot apply Shoal layout: {error}"),
+                            _ => "Shoal Port-Aware Compound DAG Layout — ports ordered by measured vertical ratios.".into(),
                         }
-                    });
-                }
+                    }
+                    Err(error) => format!("Cannot compute Shoal layout: {error}"),
+                };
                 self.canvas.update(cx, |c, cx| {
                     c.sync_now(cx);
                     c.fit_view(46.0, None, window, cx);
                 });
-                self.status_banner =
-                    "Shoal Port-Aware Compound DAG Layout — ports ordered by measured vertical ratios.".into();
             }
         }
         self.refresh_shader_outputs(cx);
@@ -529,7 +494,7 @@ impl ShaderGraphWorkspace {
                         let c = self.canvas.read(cx);
                         let store = self.store.read(cx);
                         (
-                            c.engine().view.measured_node_sizes().len(),
+                            c.engine().view().measured_node_sizes().len(),
                             store.graph().nodes.len(),
                         )
                     };
@@ -544,11 +509,15 @@ impl ShaderGraphWorkspace {
                     self.settle_initial_state(window, cx);
                 }
             }
-            FlowCanvasEvent::GraphMutated | FlowCanvasEvent::ClipboardPasted { .. } => {
+            FlowCanvasEvent::GraphMutated => {
                 self.quick_add = None;
                 self.context_menu = None;
                 self.prune_inspector_node(cx);
                 self.refresh_shader_outputs(cx);
+                cx.notify();
+            }
+            FlowCanvasEvent::MutationRejected(error) => {
+                self.status_banner = format!("Cannot apply canvas edit: {error}");
                 cx.notify();
             }
             FlowCanvasEvent::WireDropped(wire) => {
@@ -594,7 +563,7 @@ impl ShaderGraphWorkspace {
                     dragged_nodes,
                     ..
                 } => {
-                    if matches!(preview.intent, jellyflow::DropIntent::SpliceEdge { .. })
+                    if matches!(preview.intent, DropIntent::SpliceEdge { .. })
                         && let Some(&nid) = dragged_nodes.first()
                     {
                         let title = self
@@ -750,7 +719,7 @@ impl ShaderGraphWorkspace {
             } else if !canvas.selection().nodes.contains(&node) {
                 let _ = canvas.select_node(Some(node), cx);
             }
-            canvas.begin_edit(node, cx);
+            canvas.set_editing_node(Some(node), cx);
         });
         if self.canvas.read(cx).editing_node() == Some(node) {
             self.rename_input.update(cx, |input, cx| {
@@ -782,7 +751,8 @@ impl ShaderGraphWorkspace {
             }
         }
         self.canvas
-            .update(cx, |canvas, cx| canvas.end_edit(window, cx));
+            .update(cx, |canvas, cx| canvas.set_editing_node(None, cx));
+        self.focus_canvas(window, cx);
         cx.notify();
     }
 
@@ -840,6 +810,7 @@ impl ShaderGraphWorkspace {
                     self.insert_reroute_on_edge(*edge, pos, cx);
                 }
             }
+            StudioAction::RouteWire(edge) => self.route_wire(*edge, window, cx),
             StudioAction::AddNode(template, pos) => self.spawn_node(*template, *pos, cx),
             StudioAction::Align => self.run_alignment(NodeAlignment::Left, window, cx),
             StudioAction::Group => self.wrap_selection_in_group(cx),
@@ -929,7 +900,7 @@ impl ShaderGraphWorkspace {
     ) {
         let origin_info = {
             let g = self.store.read(cx).graph();
-            match wire.from_anchor {
+            match wire.from.anchor {
                 EdgeAnchor::Port(pid) => g.ports.get(&pid).map(|p| (p.direction, p.data.ty)),
                 _ => None,
             }
@@ -1022,7 +993,7 @@ impl ShaderGraphWorkspace {
         let Some(target_pid) = target_pid else {
             return;
         };
-        let wire_origin = ConnectionEndpoint::new(menu.wire.from_node, menu.wire.from_anchor);
+        let wire_origin = menu.wire.from;
         let route = self.wire_preset.edge_route();
         let res = self.store.update(cx, |s, src_cx| {
             let r = s.transaction(|tx| {
@@ -1057,9 +1028,8 @@ impl ShaderGraphWorkspace {
 
     fn cycle_wire_style(&mut self, cx: &mut Context<Self>) {
         let next = self.wire_preset.next();
-        self.wire_preset = next;
         let route = next.edge_route();
-        let changes: Vec<GraphChange> = self
+        let changes = self
             .store
             .read(cx)
             .graph()
@@ -1072,20 +1042,23 @@ impl ShaderGraphWorkspace {
                 waypoints: None,
             })
             .collect();
-        if !changes.is_empty() {
-            let batch = jellyflow::ChangeBatch::new(changes, None);
-            self.store.update(cx, |s, src_cx| {
+        let batch = ChangeBatch::new(changes);
+        let outcome = self.store.update(cx, |s, src_cx| {
+            let outcome = s.apply_change_batch(&batch);
+            if !matches!(outcome, ApplyOutcome::Rejected(_)) {
                 s.set_default_edge_route(Some(route));
-                if s.apply_change_batch(&batch).applied {
-                    src_cx.notify();
-                }
-            });
+            }
+            if matches!(outcome, ApplyOutcome::Applied(_)) {
+                src_cx.notify();
+            }
+            outcome
+        });
+        if let ApplyOutcome::Rejected(error) = outcome {
+            self.status_banner = format!("Cannot switch wire style: {error}");
         } else {
-            self.store.update(cx, |s, _| {
-                s.set_default_edge_route(Some(route));
-            });
+            self.wire_preset = next;
+            self.status_banner = format!("Switched shader wires to {}.", next.label());
         }
-        self.status_banner = format!("Switched shader wires to {}.", next.label());
         self.canvas.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -1122,23 +1095,33 @@ impl ShaderGraphWorkspace {
     }
 
     fn run_shoal_dag_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let applied = self.canvas.update(cx, |c, cx| {
-            c.apply_layout_animated(window, cx, |src, view| {
-                // Uses Jellyflow's 1-line port-ratio-aware Shader Graph preset for Shoal!
-                let opts = LayoutOptions::shader_graph(src, view);
-                let res = layout(src, LayoutAlgorithm::Dag, &opts)?;
-                Ok::<_, jellyflow_layout::LayoutError>(res.into_fitted_geometry_changes(
-                    src,
-                    &opts,
-                    COMMENT_PADDING,
-                ))
+        let result = self.canvas.update(cx, |c, cx| {
+            c.apply_layout_animated_report(window, cx, shoal_layout_changes)
+        });
+        match result {
+            Ok(ApplyOutcome::Applied(_)) => {
+                self.status_banner =
+                    "Applied animated port-aware Shoal compound DAG auto-layout.".into();
+                self.refresh_shader_outputs(cx);
+            }
+            Err(error) => self.status_banner = format!("Cannot compute Shoal layout: {error}"),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn route_wire(&mut self, edge: EdgeId, window: &mut Window, cx: &mut Context<Self>) {
+        let result = self.canvas.update(cx, |c, cx| {
+            c.apply_layout_animated_report(window, cx, |src, view| {
+                let request = EdgeRouteRequest::new([edge])
+                    .with_geometry(LayoutGeometry::from_view(src, view));
+                route_edges(src, &request).map(EdgeRouteResult::into_changes)
             })
         });
-        if let Ok(true) = applied {
-            self.status_banner =
-                "Applied animated port-aware Shoal compound DAG auto-layout.".into();
-            self.refresh_shader_outputs(cx);
-            cx.notify();
+        match result {
+            Ok(ApplyOutcome::Applied(_)) => self.status_banner = "Routed wire around cards.".into(),
+            Err(error) => self.status_banner = format!("Cannot route wire: {error}"),
+            _ => {}
         }
     }
 
@@ -1167,12 +1150,8 @@ impl ShaderGraphWorkspace {
                 .into_iter()
                 .collect();
                 if let Some(GraphChange::MoveNodes(moves)) = changes.first() {
-                    changes.extend(fit_containers_after_moves(
-                        src,
-                        view,
-                        moves,
-                        COMMENT_PADDING,
-                    ));
+                    let geometry = ContainerFitGeometry::after_moves(src, view, moves);
+                    changes.extend(fit_containers(src, &geometry, &comment_fit_options()));
                 }
                 Ok::<_, ()>(changes)
             })
@@ -1208,12 +1187,8 @@ impl ShaderGraphWorkspace {
                 .into_iter()
                 .collect();
                 if let Some(GraphChange::MoveNodes(moves)) = changes.first() {
-                    changes.extend(fit_containers_after_moves(
-                        src,
-                        view,
-                        moves,
-                        COMMENT_PADDING,
-                    ));
+                    let geometry = ContainerFitGeometry::after_moves(src, view, moves);
+                    changes.extend(fit_containers(src, &geometry, &comment_fit_options()));
                 }
                 Ok::<_, ()>(changes)
             })
@@ -1236,7 +1211,7 @@ impl ShaderGraphWorkspace {
             let src = self.store.read(cx);
             group_bounds_in_view(
                 src,
-                &c.engine().view,
+                c.engine().view(),
                 selected.iter().copied(),
                 COMMENT_PADDING,
             )
@@ -1289,12 +1264,9 @@ impl ShaderGraphWorkspace {
     fn alignment_targets(&self, cx: &Context<Self>) -> Vec<NodeId> {
         let c = self.canvas.read(cx);
         let g = self.store.read(cx).graph();
-        c.engine()
-            .view
-            .selection
+        c.selection()
             .nodes
-            .iter()
-            .copied()
+            .into_iter()
             .filter(|id| is_shader_node(g, id))
             .collect()
     }
@@ -2175,10 +2147,10 @@ impl ShaderGraphWorkspace {
     ) -> impl IntoElement {
         let graph = self.store.read(cx).graph();
         let node = match request.target {
-            CanvasHitTarget::ForegroundNode(node) | CanvasHitTarget::BackdropNode(node) => {
+            HitTarget::Node(node) | HitTarget::Resize(node, _) | HitTarget::Connect(node, _) => {
                 Some(node)
             }
-            CanvasHitTarget::Port(port) => graph.ports.get(&port).map(|port| port.node),
+            HitTarget::Port(port) => graph.ports.get(&port).map(|port| port.node),
             _ => None,
         };
         let (heading, rows): (&str, Vec<(&str, Option<StudioAction>)>) = if let Some(node) = node {
@@ -2193,7 +2165,10 @@ impl ShaderGraphWorkspace {
             let group = (!self.alignment_targets(cx).is_empty()).then_some(StudioAction::Group);
             rows.insert(rows.len() - 1, ("Group Selected", group));
             ("Node", rows)
-        } else if let CanvasHitTarget::Edge(edge) = request.target {
+        } else if let HitTarget::Edge(edge)
+        | HitTarget::Bend(edge)
+        | HitTarget::Reconnect(edge, _) = request.target
+        {
             (
                 "Wire",
                 vec![
@@ -2201,6 +2176,7 @@ impl ShaderGraphWorkspace {
                         "Insert Reroute Knot",
                         Some(StudioAction::InsertReroute(edge, request.view_pos)),
                     ),
+                    ("Route Around Cards", Some(StudioAction::RouteWire(edge))),
                     ("Delete Wire", Some(StudioAction::DeleteWire(edge))),
                 ],
             )
@@ -2330,6 +2306,58 @@ impl Render for ShaderGraphWorkspace {
                     ),
             )
     }
+}
+
+fn preview_pointer_drag(
+    canvas: &FlowCanvas<ShaderStore>,
+    start: ViewPoint,
+    path: impl IntoIterator<Item = ViewPoint>,
+    cx: &mut Context<FlowCanvas<ShaderStore>>,
+) {
+    let viewport_size = canvas.viewport_size();
+    let sample = |pos, click_count| {
+        PointerSample::new(
+            pos,
+            PointerButton::Left,
+            ModifiersState::default(),
+            viewport_size,
+            0.0,
+            click_count,
+        )
+    };
+    // Leave the startup demo gesture active for the first painted frame.
+    canvas.source().update(cx, |source, _| {
+        let mut engine = canvas.engine_mut();
+        let context = InputContext::default();
+        engine.dispatch(source, CanvasInput::PointerDown(sample(start, 1)), context);
+        for pos in path {
+            engine.dispatch(source, CanvasInput::PointerMove(sample(pos, 0)), context);
+        }
+    });
+    cx.notify();
+}
+
+fn comment_fit_options() -> ContainerFitOptions {
+    ContainerFitOptions::new(ContainerFitMode::Tight, COMMENT_PADDING)
+}
+
+fn shoal_layout_changes(
+    store: &ShaderStore,
+    view: &CanvasView,
+) -> Result<Vec<GraphChange>, LayoutError> {
+    let mut request = LayoutRequest::shoal()
+        .with_geometry(LayoutGeometry::from_view(store, view))
+        .with_constraints(LayoutConstraints::default().with_group_padding(COMMENT_PADDING));
+    if let LayoutAlgorithm::Shoal(options) = &mut request.algorithm {
+        options.spacing = LayoutSpacing {
+            nodesep: 32.0,
+            ranksep: 72.0,
+            edgesep: 20.0,
+        };
+    }
+    let result = layout(store, &request)?;
+    let apply = LayoutApplyOptions::fitted(&request.geometry, comment_fit_options());
+    Ok(result.into_changes(store, &apply))
 }
 
 fn studio_input(
@@ -2469,6 +2497,43 @@ fn dissolve_shader_nodes(
     })
 }
 
+fn append_shader_splice(
+    store: &ShaderStore,
+    event: &CanvasEvent,
+    batch: &mut ChangeBatch,
+) -> Result<(), CommitError> {
+    let CanvasEvent::DropRequested {
+        preview,
+        dragged_nodes,
+        external_payload_id: None,
+    } = event
+    else {
+        return Ok(());
+    };
+    let DropIntent::SpliceEdge { edge, .. } = preview.intent else {
+        return Ok(());
+    };
+    let &[node] = dragged_nodes.as_slice() else {
+        return Err(CommitError::Validation(
+            "Wire splicing requires exactly one shader node.".into(),
+        ));
+    };
+    let (input, output) =
+        find_compatible_splice_ports(store.graph(), edge, node).ok_or_else(|| {
+            CommitError::Validation(
+                "The node has no available compatible sockets for this wire.".into(),
+            )
+        })?;
+    batch.changes.push(GraphChange::SpliceNodeOntoEdge {
+        edge,
+        node,
+        in_anchor: EdgeAnchor::Port(input),
+        out_anchor: EdgeAnchor::Port(output),
+        allow_replace_existing: false,
+    });
+    Ok(())
+}
+
 /// Finds a non-destructive, slot-ordered compatible `(in_port, out_port)` pair on `node_id` for
 /// splicing into `edge_id`.
 ///
@@ -2531,6 +2596,55 @@ mod tests {
         NodeTemplate, PortType, build_initial_shader_graph, generate_wgsl,
         generate_wgsl_with_diagnostics,
     };
+    use jellyflow::{CanvasEffects, CanvasEngine};
+
+    fn drag_onto_wire(store: &mut ShaderStore, node: NodeId, edge: EdgeId) -> CanvasEffects {
+        let mut engine = CanvasEngine::new(CanvasProfile::shader_graph());
+        let viewport_size = ViewSize::new(1760.0, 940.0);
+        let mount = engine.begin_frame(store, viewport_size);
+        engine.finish_frame(store, mount, []);
+        let start = engine
+            .view()
+            .node_rect(store, node)
+            .and_then(|rect| rect.center())
+            .expect("the dragged node has a canvas rect");
+        let target = engine
+            .view()
+            .edge_route(edge)
+            .expect("the wire is routed")
+            .path
+            .sample(EdgePathAnchor::Center)
+            .expect("the wire has a midpoint")
+            .point;
+        let viewport = engine.viewport();
+        let pointer = |pos, timestamp_secs| {
+            PointerSample::new(
+                viewport.screen_point_for_canvas(pos).unwrap(),
+                PointerButton::Left,
+                ModifiersState::default(),
+                viewport_size,
+                timestamp_secs,
+                1,
+            )
+        };
+        let context = InputContext::default();
+        engine.dispatch(
+            store,
+            CanvasInput::PointerDown(pointer(start, 1.0)),
+            context,
+        );
+        engine.dispatch(
+            store,
+            CanvasInput::PointerMove(pointer(target, 1.1)),
+            context,
+        );
+        engine.dispatch_with_hook(
+            store,
+            CanvasInput::PointerUp(pointer(target, 1.2)),
+            context,
+            append_shader_splice,
+        )
+    }
 
     #[test]
     fn port_type_compatibility_rules_enforce_shader_casts_and_reject_invalid_pairs() {
@@ -2598,8 +2712,8 @@ mod tests {
     fn drop_on_edge_splice_prefers_free_slot_and_rejects_already_occupied_inputs() {
         let mut seed = build_initial_shader_graph();
         let edge_id = seed.cut_target_edges[0]; // Simplex Noise (Float) -> Color Ramp (Float)
-        let (node, ports) =
-            NodeTemplate::Multiply.build_node_and_ports(CanvasPoint::new(760.0, 110.0));
+        let original_pos = CanvasPoint::new(670.0, 615.0);
+        let (node, ports) = NodeTemplate::Multiply.build_node_and_ports(original_pos);
         let mul_in_a = ports.iter().find(|p| p.key == "a").unwrap().id;
         let mul_in_b = ports.iter().find(|p| p.key == "b").unwrap().id;
         let mul_id = seed
@@ -2608,13 +2722,14 @@ mod tests {
             .expect("add multiply node");
 
         // Fresh Multiply selects slot 0 (`a`) deterministically.
-        let (in_p, out_p) = find_compatible_splice_ports(seed.store.graph(), edge_id, mul_id)
+        let (in_p, _) = find_compatible_splice_ports(seed.store.graph(), edge_id, mul_id)
             .expect("multiply node must be splice-compatible with Float wire");
         assert_eq!(in_p, mul_in_a, "must select free slot 0 first");
 
         // If slot 0 (`a`) is already wired, splice skips to free slot 1 (`b`) non-destructively!
         let noise_src = seed.store.graph().ports[&seed.noise_out_port].node;
-        seed.store
+        let (wire_a, _) = seed
+            .store
             .connect(
                 ConnectionEndpoint::port(noise_src, seed.noise_out_port),
                 ConnectionEndpoint::port(mul_id, mul_in_a),
@@ -2629,7 +2744,8 @@ mod tests {
         );
 
         // Once BOTH compatible single inputs are occupied, splice returns None (non-destructive).
-        seed.store
+        let (wire_b, _) = seed
+            .store
             .connect(
                 ConnectionEndpoint::port(noise_src, seed.noise_out_port),
                 ConnectionEndpoint::port(mul_id, mul_in_b),
@@ -2641,27 +2757,66 @@ mod tests {
             "must refuse destructive splice when all compatible single inputs are wired"
         );
 
-        // Undo wiring and verify normal splice updates WGSL cleanly.
-        assert!(seed.store.undo());
-        assert!(seed.store.undo());
-        let (e1, e2) = seed
-            .store
-            .splice_node_onto_edge(
-                edge_id,
-                mul_id,
-                EdgeAnchor::Port(in_p),
-                EdgeAnchor::Port(out_p),
-            )
-            .expect("splice multiply into wire");
-        assert!(seed.store.graph().edges.contains_key(&e1));
-        assert!(seed.store.graph().edges.contains_key(&e2));
+        let before = seed.store.revisions();
+        let rejected = drag_onto_wire(&mut seed.store, mul_id, edge_id);
+        assert!(matches!(
+            rejected.apply_outcome,
+            Some(ApplyOutcome::Rejected(CommitError::Validation(_)))
+        ));
+        assert!(
+            rejected
+                .events
+                .iter()
+                .all(|event| !matches!(event, CanvasEvent::DropCommitted { .. }))
+        );
+        assert_eq!(seed.store.revisions(), before);
+        assert_eq!(seed.store.graph().nodes[&mul_id].pos, original_pos);
+        for edge in [edge_id, wire_a, wire_b] {
+            assert!(seed.store.graph().edges.contains_key(&edge));
+        }
 
-        let wgsl = generate_wgsl(seed.store.graph());
+        // Free just slot B and complete the same gesture in one undo step.
+        assert!(seed.store.undo());
+        assert!(!seed.store.graph().edges.contains_key(&wire_b));
+        let applied = drag_onto_wire(&mut seed.store, mul_id, edge_id);
+        let Some(ApplyOutcome::Applied(receipt)) = &applied.apply_outcome else {
+            panic!("splice must apply: {applied:?}");
+        };
+        assert!(applied.events.iter().any(|event| matches!(event,
+            CanvasEvent::DropCommitted { preview, .. } if preview.target_edge == Some(edge_id)
+        )));
+        assert_eq!(receipt.summary.removed_edges, [edge_id]);
+        assert_eq!(receipt.summary.added_edges.len(), 2);
+        let graph = seed.store.graph();
+        assert!(graph.edges.contains_key(&wire_a));
+        assert!(
+            receipt
+                .summary
+                .added_edges
+                .iter()
+                .any(|id| graph.edges[id].target_anchor == EdgeAnchor::Port(mul_in_b))
+        );
+        assert_ne!(graph.nodes[&mul_id].pos, original_pos);
+
+        let wgsl = generate_wgsl(graph);
         assert!(wgsl.contains("mul"), "WGSL must emit spliced Multiply node");
         assert!(wgsl.contains("irid_ramp("));
         assert!(
             wgsl.contains(".rgb"),
             "WGSL must emit Vec4->Vec3 implicit cast"
+        );
+
+        assert!(seed.store.undo());
+        let graph = seed.store.graph();
+        assert_eq!(graph.nodes[&mul_id].pos, original_pos);
+        assert!(graph.edges.contains_key(&edge_id));
+        assert!(graph.edges.contains_key(&wire_a));
+        assert!(
+            receipt
+                .summary
+                .added_edges
+                .iter()
+                .all(|id| !graph.edges.contains_key(id))
         );
     }
 

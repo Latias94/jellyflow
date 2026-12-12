@@ -1,0 +1,889 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Instant;
+
+use jellyflow::{
+    AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeId, FramePlan,
+    GraphCommandTarget, MeasuredPort, MiniMapProjection, NodeEmphasis, NodeId, NodeLayoutItem,
+    NodeLod, NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewPoint, ViewRect,
+    ViewSize,
+};
+use rustc_hash::FxHashMap;
+
+use crate::backend::{prelude::FluentBuilder as _, *};
+use crate::shared::node::PortRecorder;
+use crate::shared::paint::{paint_background_and_grid, paint_edges, paint_overlays};
+use crate::{
+    CanvasAppearance, EdgeHoverActionContext, EdgeHoverActionRenderer, EdgeLabelRenderContext,
+    EdgeLabelRenderer, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, MiniMapNodeStyle,
+    MiniMapNodeTarget, MiniMapPlacement, MiniMapStyleResolver, NodeHoverChromeContext,
+    NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer, SelectionOverlayContext,
+    SelectionOverlayRenderer,
+};
+
+use super::input::convert_cursor_hint;
+use super::{FlowCanvas, FlowCanvasEvent};
+
+impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_subscriptions.is_empty() {
+            self.window_subscriptions.push(cx.on_blur(
+                &self.focus_handle,
+                window,
+                Self::handle_focus_lost,
+            ));
+            self.window_subscriptions.push(cx.observe_window_activation(
+                window,
+                |this, window, cx| {
+                    if !window.is_window_active() {
+                        this.handle_focus_lost(window, cx);
+                    }
+                },
+            ));
+        }
+        {
+            let mut engine = self.engine.borrow_mut();
+            if engine.reduce_motion() != cx.reduce_motion() {
+                engine.set_reduce_motion(cx.reduce_motion());
+            }
+        }
+        self.ensure_tick_scheduled(window, cx);
+
+        let viewport = FlowCanvasViewport {
+            canvas: cx.entity().downgrade(),
+            source: self.source.clone(),
+            engine: self.engine.clone(),
+            appearance: self.appearance,
+            renderer: self.renderer.clone(),
+            edge_label_renderer: self.edge_label_renderer.clone(),
+            selection_overlay_renderer: self.selection_overlay_renderer.clone(),
+            node_hover_chrome_renderer: self.node_hover_chrome_renderer.clone(),
+            edge_hover_action_renderer: self.edge_hover_action_renderer.clone(),
+            edge_style_resolver: self.edge_style_resolver.clone(),
+            minimap_style_resolver: self.minimap_style_resolver.clone(),
+            viewport_bounds: self.viewport_bounds.clone(),
+            minimap_rect: self.minimap_rect.clone(),
+            mounted_nodes: self.mounted_nodes.clone(),
+            edge_anim_scheduled: self.edge_anim_scheduled.clone(),
+            edge_anim_phase: self.edge_anim_phase.clone(),
+            last_edge_anim_at: self.last_edge_anim_at.clone(),
+            press_over_child: self.press_over_child.clone(),
+            has_external_drag: self.active_external_drag.is_some(),
+        };
+        let press_over_child = self.press_over_child.clone();
+        div()
+            .size_full()
+            // Selection layers paint before the input region so canvas-owned presses can
+            // suppress the layer during bubble dispatch.
+            .children(BackendTextSelection::standalone_layer(window))
+            .child(
+                div()
+                    .id(self.id.clone())
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .track_focus(&self.focus_handle)
+                    .cursor(convert_cursor_hint(self.cursor))
+                    .capture_any_mouse_down(move |_, _, _| press_over_child.set(false))
+                    .on_any_mouse_down(cx.listener(Self::handle_mouse_down))
+                    .on_hover(cx.listener(Self::handle_hover))
+                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                    .on_scroll(cx.listener(Self::handle_scroll))
+                    .on_pinch(cx.listener(Self::handle_pinch))
+                    .on_key_down(cx.listener(Self::handle_key_down))
+                    .on_key_up(cx.listener(Self::handle_key_up))
+                    .on_drag_move(cx.listener(Self::handle_external_drag_move))
+                    .on_drop(cx.listener(Self::handle_external_drop))
+                    .child(viewport),
+            )
+    }
+}
+
+struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
+    canvas: WeakEntity<FlowCanvas<S>>,
+    source: Entity<S>,
+    engine: Rc<RefCell<CanvasEngine>>,
+    appearance: CanvasAppearance,
+    renderer: NodeRenderer<S>,
+    edge_label_renderer: Option<EdgeLabelRenderer<S>>,
+    selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
+    node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
+    edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
+    edge_style_resolver: Option<EdgeStyleResolver<S>>,
+    minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
+    viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    minimap_rect: Rc<Cell<Option<ViewRect>>>,
+    mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
+    edge_anim_scheduled: Rc<Cell<bool>>,
+    edge_anim_phase: Rc<Cell<f32>>,
+    last_edge_anim_at: Rc<Cell<Option<Instant>>>,
+    press_over_child: Rc<Cell<bool>>,
+    has_external_drag: bool,
+}
+
+#[derive(Default)]
+struct ViewportPrepaintState {
+    backdrop: Vec<AnyElement>,
+    foreground: Vec<AnyElement>,
+    labels: Vec<AnyElement>,
+    chrome: Vec<AnyElement>,
+    frame: Option<FramePlan>,
+}
+
+impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
+    type RequestLayoutState = ();
+    type PrepaintState = ViewportPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> ViewportPrepaintState {
+        self.viewport_bounds.set(bounds);
+        let size = ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
+        if !size.is_positive_finite() {
+            self.mounted_nodes.borrow_mut().clear();
+            self.minimap_rect.set(None);
+            return ViewportPrepaintState::default();
+        }
+        let mask = ContentMask { bounds };
+        let (mount, selected_count, editing_node, port_compat) = {
+            let mut engine = self.engine.borrow_mut();
+            let source = self.source.read(cx);
+            let mount = engine.begin_frame(source, size);
+            let mut port_compat = FxHashMap::default();
+            if mount.presentation.connection_preview.is_some() {
+                for node in mount.backdrop_nodes.iter().chain(&mount.foreground_nodes) {
+                    source.for_each_node_port(node.id, &mut |port| {
+                        if let Some(valid) = engine.port_compatibility(source, port.id) {
+                            port_compat.insert(port.id, valid);
+                        }
+                    });
+                }
+            }
+            (
+                mount,
+                engine.view().selection().nodes.len(),
+                engine.editing_node(),
+                Rc::new(port_compat),
+            )
+        };
+        let viewport = mount.viewport;
+        let zoom = viewport.zoom;
+        let presentation = &mount.presentation;
+        let mut measurements = Vec::new();
+        let mut prepaint_node = |item: NodeLayoutItem| {
+            let recorder = PortRecorder::new();
+            let context = NodeRenderContext::new(
+                item,
+                viewport,
+                selected_count,
+                presentation.dragging_nodes.contains(&item.id),
+                presentation
+                    .drop_preview
+                    .filter(|drop| drop.target_node == Some(item.id))
+                    .map(|drop| drop.intent),
+                presentation.connection_preview.clone(),
+                port_compat.clone(),
+                recorder.clone(),
+                Hsla {
+                    a: 0.28,
+                    ..self.appearance.theme.edge_selected
+                },
+                self.press_over_child.clone(),
+                editing_node == Some(item.id),
+            );
+            let content = (self.renderer)(&self.source, &context, window, cx);
+            let mut wrapper =
+                apply_node_sizing_for_layout(div().id(node_element_id(item.id)), item, zoom)
+                    .child(content)
+                    .into_any_element();
+            let measured = wrapper.layout_as_root(node_available_space(item, zoom), window, cx);
+            let measured = CanvasSize::new(
+                measured.width.as_f32() / zoom,
+                measured.height.as_f32() / zoom,
+            );
+            let canonical = item.accepts_canonical_measurement() && measured.is_positive_finite();
+            let top_left = if canonical {
+                // Anchor Auto-sized nodes using their measured dimensions on the first frame.
+                let size = item.sizing.resolve(Some(measured), item.known_size);
+                viewport
+                    .screen_point_for_canvas(CanvasPoint::new(
+                        item.pos.x - size.width * item.origin.0,
+                        item.pos.y - size.height * item.origin.1,
+                    ))
+                    .unwrap_or(item.screen_top_left)
+            } else {
+                item.screen_top_left
+            };
+            let origin = point(
+                bounds.origin.x + px(top_left.x),
+                bounds.origin.y + px(top_left.y),
+            );
+            window.with_content_mask(Some(mask), |window| wrapper.prepaint_at(origin, window, cx));
+            let ports = if canonical {
+                let ports: Vec<_> = recorder
+                    .take()
+                    .into_iter()
+                    .filter_map(|(id, side, bounds)| {
+                        let rect_in_node = CanvasRect::new(
+                            CanvasPoint::new(
+                                (bounds.origin.x - origin.x).as_f32() / zoom,
+                                (bounds.origin.y - origin.y).as_f32() / zoom,
+                            ),
+                            CanvasSize::new(
+                                (bounds.size.width.as_f32() / zoom).max(1.0),
+                                (bounds.size.height.as_f32() / zoom).max(1.0),
+                            ),
+                        );
+                        rect_in_node.is_positive_finite().then_some(MeasuredPort {
+                            id,
+                            side,
+                            rect_in_node,
+                        })
+                    })
+                    .collect();
+                if ports.is_empty() {
+                    PortMeasurement::Empty
+                } else {
+                    PortMeasurement::Measured(ports)
+                }
+            } else {
+                PortMeasurement::Unreported
+            };
+            if measured.is_positive_finite() {
+                measurements.push(NodeMeasurement::new(item.id, measured, ports));
+            }
+            wrapper
+        };
+        let backdrop = mount
+            .backdrop_nodes
+            .iter()
+            .copied()
+            .map(&mut prepaint_node)
+            .collect();
+        let foreground = mount
+            .foreground_nodes
+            .iter()
+            .copied()
+            .map(&mut prepaint_node)
+            .collect();
+        for &item in &mount.measure_only_nodes {
+            prepaint_node(item);
+        }
+
+        let (mut frame, measurement_changed) = {
+            let mut engine = self.engine.borrow_mut();
+            let source = self.source.read(cx);
+            let previous: Vec<_> = measurements
+                .iter()
+                .filter(|m| !matches!(m.ports, PortMeasurement::Unreported))
+                .map(|m| (m.node, measured_geometry(engine.view(), source, m.node)))
+                .collect();
+            let frame = engine.finish_frame(source, mount, measurements);
+            let changed = previous
+                .into_iter()
+                .any(|(node, before)| before != measured_geometry(engine.view(), source, node));
+            (frame, changed)
+        };
+        frame.minimap_projection = place_minimap(
+            frame.minimap_projection,
+            self.appearance.minimap,
+            self.engine.borrow().profile().scene.minimap_margin_px,
+        );
+        self.minimap_rect.set(
+            frame
+                .minimap_projection
+                .map(|projection| projection.panel_rect),
+        );
+        {
+            let mut nodes = self.mounted_nodes.borrow_mut();
+            nodes.clear();
+            nodes.extend(
+                frame
+                    .backdrop_nodes
+                    .iter()
+                    .chain(&frame.foreground_nodes)
+                    .map(|item| item.id),
+            );
+        }
+        let labels = self.prepaint_labels(&frame, mask, window, cx);
+        let chrome = self.prepaint_screen_chrome(&frame, mask, window, cx);
+        if measurement_changed {
+            let weak = self.canvas.clone();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |_, cx| {
+                    cx.emit(FlowCanvasEvent::GeometryMeasured);
+                    cx.notify();
+                });
+            });
+        }
+        ViewportPrepaintState {
+            backdrop,
+            foreground,
+            labels,
+            chrome,
+            frame: Some(frame),
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        state: &mut ViewportPrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(frame) = &state.frame else {
+            return;
+        };
+        let (edge_styles, preview_style) = self.resolve_edge_styles(frame, cx);
+        let minimap_styles = self.resolve_minimap_styles(frame, cx);
+        let phase = self.edge_anim_phase.get();
+        let animated = window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            paint_background_and_grid(bounds, frame.viewport, &self.appearance, window);
+            for el in &mut state.backdrop {
+                el.paint(window, cx);
+            }
+            let edges_animated = paint_edges(
+                bounds,
+                self.engine.borrow().view(),
+                &frame.edge_plan,
+                &frame.presentation,
+                &self.appearance,
+                &edge_styles,
+                phase,
+                window,
+            );
+            for el in state.foreground.iter_mut().chain(&mut state.labels) {
+                el.paint(window, cx);
+            }
+            let preview_animated = paint_overlays(
+                bounds,
+                self.source.read(cx),
+                self.engine.borrow().view(),
+                frame,
+                &self.appearance,
+                preview_style,
+                &minimap_styles,
+                phase,
+                window,
+            );
+            for el in &mut state.chrome {
+                el.paint(window, cx);
+            }
+            edges_animated || preview_animated
+        });
+        self.schedule_edge_animation(animated, window, cx);
+        self.install_capture_listeners(bounds, window, cx);
+    }
+}
+
+impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
+    fn prepaint_labels(
+        &self,
+        frame: &FramePlan,
+        mask: ContentMask<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        let zoom = frame.viewport.zoom;
+        let mut labels = Vec::with_capacity(frame.edge_labels.len());
+        for item in &frame.edge_labels {
+            let label = self
+                .source
+                .read(cx)
+                .edge(item.edge)
+                .and_then(|edge| edge.label.map(|label| label.into_owned()));
+            let mut element = if let Some(render) = &self.edge_label_renderer {
+                render(
+                    &self.source,
+                    &EdgeLabelRenderContext {
+                        item: *item,
+                        label,
+                        zoom,
+                    },
+                    window,
+                    cx,
+                )
+            } else if (frame.lod != NodeLod::Overview || item.selected || item.hovered)
+                && let Some(text) = label.filter(|text| !text.is_empty())
+            {
+                render_default_edge_label(text, *item, &self.appearance, zoom)
+            } else {
+                continue;
+            };
+            let measured = element.layout_as_root(
+                size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                window,
+                cx,
+            );
+            let origin = point(
+                mask.bounds.origin.x + px(item.screen_pos.x) - measured.width * 0.5,
+                mask.bounds.origin.y + px(item.screen_pos.y) - measured.height * 0.5,
+            );
+            window.with_content_mask(Some(mask), |window| element.prepaint_at(origin, window, cx));
+            labels.push(element);
+        }
+        labels
+    }
+
+    fn prepaint_screen_chrome(
+        &self,
+        frame: &FramePlan,
+        mask: ContentMask<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        let mut elements = Vec::new();
+        if frame.presentation.has_active_gesture() {
+            return elements;
+        }
+        let zoom = frame.viewport.zoom;
+        if let Some(render) = &self.node_hover_chrome_renderer
+            && let Some((node, rect)) = frame.hovered_node_rect
+            && let Some(item) = frame
+                .foreground_nodes
+                .iter()
+                .chain(&frame.backdrop_nodes)
+                .find(|item| item.id == node)
+        {
+            let context = NodeHoverChromeContext { item: *item, zoom };
+            let (element, bounds) = prepaint_chrome(
+                render(&self.source, &context, window, cx),
+                mask,
+                false,
+                |size| {
+                    point(
+                        px(rect.origin.x + rect.size.width) - size.width,
+                        px(rect.origin.y - 4.0) - size.height,
+                    )
+                },
+                window,
+                cx,
+            );
+            self.engine.borrow_mut().register_overlay(
+                OverlayId::new(0),
+                bounds,
+                Some((node, rect)),
+            );
+            elements.push(element);
+        }
+        if let Some(render) = &self.edge_hover_action_renderer
+            && let Some((edge, screen_pos)) = frame.hovered_edge_midpoint
+        {
+            let context = EdgeHoverActionContext {
+                edge,
+                screen_pos,
+                zoom,
+            };
+            let (element, bounds) = prepaint_chrome(
+                render(&self.source, &context, window, cx),
+                mask,
+                true,
+                |size| {
+                    point(
+                        px(screen_pos.x) - size.width * 0.5,
+                        px(screen_pos.y) - size.height * 0.5,
+                    )
+                },
+                window,
+                cx,
+            );
+            self.engine
+                .borrow_mut()
+                .register_overlay(OverlayId::new(1), bounds, None);
+            elements.push(element);
+        }
+        if let Some(render) = &self.selection_overlay_renderer
+            && let Some(bounds) = frame.selection_screen_bounds
+        {
+            let selected_nodes = self
+                .engine
+                .borrow()
+                .view()
+                .selection()
+                .nodes
+                .iter()
+                .copied()
+                .collect();
+            let context = SelectionOverlayContext {
+                bounds,
+                selected_nodes,
+                zoom,
+            };
+            let (element, bounds) = prepaint_chrome(
+                render(&self.source, &context, window, cx),
+                mask,
+                false,
+                |size| {
+                    point(
+                        px(bounds.origin.x + bounds.size.width * 0.5) - size.width * 0.5,
+                        px(bounds.origin.y) - size.height,
+                    )
+                },
+                window,
+                cx,
+            );
+            self.engine
+                .borrow_mut()
+                .register_overlay(OverlayId::new(2), bounds, None);
+            elements.push(element);
+        }
+        elements
+    }
+
+    fn resolve_edge_styles(
+        &self,
+        frame: &FramePlan,
+        cx: &App,
+    ) -> (FxHashMap<EdgeId, EdgeStyle>, Option<EdgeStyle>) {
+        let mut styles = FxHashMap::default();
+        let Some(resolve) = &self.edge_style_resolver else {
+            return (styles, None);
+        };
+        let presentation = &frame.presentation;
+        for item in frame
+            .edge_plan
+            .resting_edges
+            .iter()
+            .chain(&frame.edge_plan.elevated_edges)
+        {
+            let style = resolve(
+                &self.source,
+                &EdgeStyleTarget::Edge {
+                    edge: item.edge,
+                    kind: item.kind,
+                    selected: item.selected,
+                    hovered: item.hovered,
+                    proxied: item.proxied,
+                    marked_for_cut: presentation.cut_edges.contains(&item.edge),
+                    splice_target: presentation
+                        .drop_preview
+                        .is_some_and(|drop| drop.target_edge == Some(item.edge)),
+                    emphasis: item.emphasis,
+                },
+                cx,
+            );
+            styles.insert(item.edge, style);
+        }
+        let preview = presentation.connection_preview.clone().map(|preview| {
+            resolve(
+                &self.source,
+                &EdgeStyleTarget::ConnectionPreview(preview),
+                cx,
+            )
+        });
+        (styles, preview)
+    }
+
+    fn resolve_minimap_styles(
+        &self,
+        frame: &FramePlan,
+        cx: &App,
+    ) -> FxHashMap<NodeId, MiniMapNodeStyle> {
+        let Some(resolve) = self
+            .minimap_style_resolver
+            .as_ref()
+            .filter(|_| frame.minimap_projection.is_some())
+        else {
+            return FxHashMap::default();
+        };
+        let targets: Vec<_> = {
+            let engine = self.engine.borrow();
+            let view = engine.view();
+            let source = self.source.read(cx);
+            let emphasis = view.resolve_emphasis(source);
+            view.draw_order()
+                .iter()
+                .copied()
+                .filter(|&id| view.is_node_effectively_visible(id))
+                .filter_map(|id| {
+                    let node = source.node(id)?;
+                    Some(MiniMapNodeTarget {
+                        node: id,
+                        selected: view.selection().nodes.contains(&id),
+                        is_container: node.z_index < 0 || node.is_container,
+                        emphasis: emphasis
+                            .as_ref()
+                            .map_or(NodeEmphasis::Normal, |reach| reach.node_emphasis(id)),
+                    })
+                })
+                .collect()
+        };
+        targets
+            .iter()
+            .map(|target| (target.node, resolve(&self.source, target, cx)))
+            .collect()
+    }
+
+    fn schedule_edge_animation(&self, animated: bool, window: &mut Window, cx: &App) {
+        if !animated || cx.reduce_motion() {
+            self.last_edge_anim_at.set(None);
+            return;
+        }
+        if self.edge_anim_scheduled.replace(true) {
+            return;
+        }
+        let weak = self.canvas.clone();
+        let scheduled = self.edge_anim_scheduled.clone();
+        let phase = self.edge_anim_phase.clone();
+        let last_at = self.last_edge_anim_at.clone();
+        window.on_next_frame(move |_, cx| {
+            scheduled.set(false);
+            if cx.reduce_motion() {
+                last_at.set(None);
+                return;
+            }
+            let now = Instant::now();
+            let dt = last_at.replace(Some(now)).map_or(1.0 / 60.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32().min(0.05)
+            });
+            phase.set((phase.get() + dt).rem_euclid(10_000.0));
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    fn install_capture_listeners(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
+        // Always install the listeners so a press and release between frames still use capture.
+        let weak = self.canvas.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase.capture() {
+                let _ = weak.update(cx, |canvas, cx| {
+                    canvas.handle_captured_move(event, window, cx)
+                });
+            }
+        });
+        let weak = self.canvas.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase.capture() {
+                let _ = weak.update(cx, |canvas, cx| {
+                    canvas.handle_captured_up(event, window, cx)
+                });
+                if !bounds.contains(&event.position) {
+                    let _ = weak.update(cx, |canvas, cx| canvas.cancel_external_drag(window, cx));
+                }
+            }
+        });
+        let weak = self.canvas.clone();
+        window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
+            if phase.capture() {
+                let _ = weak.update(cx, |canvas, cx| canvas.handle_mouse_exit(event, window, cx));
+            }
+        });
+        if self.has_external_drag && !cx.has_active_drag() {
+            let weak = self.canvas.clone();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak.update(cx, |canvas, cx| canvas.cancel_external_drag(window, cx));
+            });
+        }
+    }
+}
+
+fn measured_geometry(
+    view: &CanvasView,
+    source: &impl GraphCommandTarget,
+    node: NodeId,
+) -> (Option<CanvasSize>, Vec<PortGeometry>) {
+    let mut ports = Vec::new();
+    source.for_each_node_port(node, &mut |port| ports.extend(view.port_geometry(port.id)));
+    (view.node_size(node), ports)
+}
+
+fn place_minimap(
+    projection: Option<MiniMapProjection>,
+    placement: MiniMapPlacement,
+    margin: f32,
+) -> Option<MiniMapProjection> {
+    let mut projection = projection?;
+    if placement == MiniMapPlacement::Hidden {
+        return None;
+    }
+    let origin = &mut projection.panel_rect.origin;
+    if matches!(
+        placement,
+        MiniMapPlacement::TopLeft | MiniMapPlacement::BottomLeft
+    ) {
+        projection.offset_x += margin.max(0.0) - origin.x;
+        origin.x = margin.max(0.0);
+    }
+    if matches!(
+        placement,
+        MiniMapPlacement::TopLeft | MiniMapPlacement::TopRight
+    ) {
+        projection.offset_y += margin.max(0.0) - origin.y;
+        origin.y = margin.max(0.0);
+    }
+    Some(projection)
+}
+
+fn prepaint_chrome(
+    content: AnyElement,
+    mask: ContentMask<Pixels>,
+    preserve_edge_hover: bool,
+    placement: impl FnOnce(Size<Pixels>) -> Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (AnyElement, ViewRect) {
+    let bounds = mask.bounds;
+    let mut element = div()
+        .max_w(bounds.size.width)
+        .max_h(bounds.size.height)
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            BackendTextSelection::suppress(window, cx);
+        })
+        .when(preserve_edge_hover, |el| {
+            el.on_mouse_move(|_, _, cx| cx.stop_propagation())
+        })
+        .child(content)
+        .into_any_element();
+    let measured = element.layout_as_root(
+        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+        window,
+        cx,
+    );
+    let desired = placement(measured);
+    let offset = point(
+        desired
+            .x
+            .min(bounds.size.width - measured.width)
+            .max(px(0.0)),
+        desired
+            .y
+            .min(bounds.size.height - measured.height)
+            .max(px(0.0)),
+    );
+    window.with_content_mask(Some(mask), |window| {
+        element.prepaint_at(bounds.origin + offset, window, cx)
+    });
+    let rect = ViewRect::new(
+        ViewPoint::new(offset.x.as_f32(), offset.y.as_f32()),
+        ViewSize::new(measured.width.as_f32(), measured.height.as_f32()),
+    );
+    (element, rect)
+}
+
+fn render_default_edge_label(
+    text: String,
+    item: jellyflow::EdgeLabelItem,
+    appearance: &CanvasAppearance,
+    zoom: f32,
+) -> AnyElement {
+    let theme = &appearance.theme;
+    let border = if item.selected {
+        theme.edge_selected
+    } else if item.hovered {
+        theme.edge_hover
+    } else if item.proxied {
+        theme.edge_proxied
+    } else {
+        theme.edge_label_border
+    };
+    let font_px = (10.5 * zoom.clamp(0.65, 1.35)).max(8.0);
+    let pad_x = (6.5 * zoom.clamp(0.65, 1.35)).max(4.0);
+    let pad_y = (2.0 * zoom.clamp(0.65, 1.35)).max(1.5);
+
+    div()
+        .px(px(pad_x))
+        .py(px(pad_y))
+        .rounded(px(99.0))
+        .bg(theme.edge_label_bg)
+        .border_1()
+        .border_color(border)
+        .opacity(
+            if item.emphasis == NodeEmphasis::Dimmed && !item.selected && !item.hovered {
+                0.28
+            } else {
+                1.0
+            },
+        )
+        .text_size(px(font_px))
+        .text_color(theme.edge_label_text)
+        .whitespace_nowrap()
+        .child(text)
+        .into_any_element()
+}
+
+fn node_element_id(id: NodeId) -> ElementId {
+    ElementId::Name(SharedString::from(format!("jf-node-{id}")))
+}
+
+fn node_available_space(item: NodeLayoutItem, zoom: f32) -> Size<AvailableSpace> {
+    let axis_space = |axis: AxisSize| match axis {
+        AxisSize::Fixed { value } => AvailableSpace::Definite(px((value * zoom).max(1.0))),
+        AxisSize::Range { .. } | AxisSize::Auto => AvailableSpace::MaxContent,
+    };
+    if item.resizing {
+        size(
+            axis_space(item.sizing.width),
+            axis_space(item.sizing.height),
+        )
+    } else if let Some(explicit) = item.explicit_size {
+        size(
+            AvailableSpace::Definite(px((explicit.width * zoom).max(1.0))),
+            AvailableSpace::Definite(px((explicit.height * zoom).max(1.0))),
+        )
+    } else {
+        size(
+            axis_space(item.sizing.width),
+            axis_space(item.sizing.height),
+        )
+    }
+}
+
+fn apply_node_sizing_for_layout(
+    el: Stateful<Div>,
+    item: NodeLayoutItem,
+    zoom: f32,
+) -> Stateful<Div> {
+    if !item.resizing
+        && let Some(explicit) = item.explicit_size
+    {
+        return el
+            .w(px((explicit.width * zoom).max(1.0)))
+            .h(px((explicit.height * zoom).max(1.0)));
+    }
+    let el = match item.sizing.width {
+        AxisSize::Fixed { value } => el.w(px((value * zoom).max(1.0))),
+        AxisSize::Range { min, max } => el
+            .when_some(min, |d, v| d.min_w(px((v * zoom).max(1.0))))
+            .when_some(max, |d, v| d.max_w(px((v * zoom).max(1.0)))),
+        AxisSize::Auto => el,
+    };
+    match item.sizing.height {
+        AxisSize::Fixed { value } => el.h(px((value * zoom).max(1.0))),
+        AxisSize::Range { min, max } => el
+            .when_some(min, |d, v| d.min_h(px((v * zoom).max(1.0))))
+            .when_some(max, |d, v| d.max_h(px((v * zoom).max(1.0)))),
+        AxisSize::Auto => el,
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "jellyflow-gpui-kit"
+description = "Unstyled canvas adapter for Jellyflow and GPUI Kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["graph", "node-graph", "mindmap", "gpui", "canvas"]
+categories = ["gui", "visualization"]
+
+[features]
+default = ["gpui-pre"]
+gpui-pre = ["gpui-kit/gpui-pre"]
+gpui-fast = ["gpui-kit/gpui-fast"]
+
+[dependencies]
+gpui-kit.workspace = true
+jellyflow.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

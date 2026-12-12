@@ -8,12 +8,13 @@ use std::rc::Rc;
 
 use gpui_kit::base::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Div, ElementId, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, hsla, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClipboardItem, Div, ElementId, Entity, Font, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TextRun, Window, WindowTextSystem, div, hsla,
+    prelude::FluentBuilder as _, px,
 };
-use jellyflow::{DropIntent, NodeId, NodeLod};
-use jellyflow_gpui::{ExternalDragPayload, NodeRenderContext, NodeRenderer, node_renderer};
+use jellyflow::{CanvasSize, DropIntent, Node, NodeId, NodeLod};
+use jellyflow_gpui_kit::{ExternalDragPayload, NodeRenderContext, NodeRenderer, node_renderer};
 
 use crate::model::{AccentColor, StudyCard, StudyStore};
 
@@ -39,7 +40,118 @@ pub struct CardInteractions {
     pub on_copied: StringAction,
 }
 
-/// Builds the study-card node renderer plugged into [`jellyflow_gpui::FlowCanvas`].
+/// Shapes newly written text at canvas scale so a merge or excerpt can lay out before it renders.
+pub struct StudyCardMeasurer {
+    text: Rc<WindowTextSystem>,
+    font: Font,
+}
+
+impl StudyCardMeasurer {
+    pub fn new(window: &Window) -> Self {
+        Self {
+            text: window.text_system().clone(),
+            font: window.text_style().font(),
+        }
+    }
+
+    pub fn measure(&self, node: &Node<StudyCard>) -> CanvasSize {
+        let card = &node.data;
+        let size = node.sizing.resolve(None, CanvasSize::new(256.0, 120.0));
+        let content_width = (size.width - 29.0).max(1.0);
+        let citation_width = card.citation_label().map_or(0.0, |citation| {
+            self.text_size(&citation, FontWeight::MEDIUM, 9.5, 13.0, None)
+                .width
+                + 17.0
+        });
+        let header = self.text_size(
+            &card.title,
+            FontWeight::SEMIBOLD,
+            13.0,
+            17.0,
+            Some(content_width - citation_width),
+        );
+        let mut height = 38.0 + header.height.max(17.0);
+        if !card.excerpt.is_empty() {
+            height += 16.0
+                + self
+                    .text_size(
+                        &card.excerpt,
+                        FontWeight::NORMAL,
+                        11.5,
+                        15.5,
+                        Some(content_width - 24.0),
+                    )
+                    .height;
+        }
+        if !card.note.is_empty() {
+            height += 6.0
+                + self
+                    .text_size(
+                        &card.note,
+                        FontWeight::NORMAL,
+                        11.0,
+                        14.5,
+                        Some(content_width),
+                    )
+                    .height;
+        }
+
+        // Reserve room for the fold badge, card flags, and Copy alongside the wrapping tags.
+        let mut row_width = 0.0;
+        height += 22.0;
+        for tag in &card.tags {
+            let tag_width = self
+                .text_size(tag, FontWeight::SEMIBOLD, 9.5, 12.0, None)
+                .width
+                + 22.0;
+            if row_width > 0.0 && row_width + tag_width > content_width {
+                height += 16.0;
+                row_width = 0.0;
+            }
+            row_width += tag_width;
+        }
+        if row_width + 140.0 > content_width {
+            height += 16.0;
+        }
+        node.sizing
+            .resolve(Some(CanvasSize::new(size.width, height)), size)
+    }
+
+    fn text_size(
+        &self,
+        text: &str,
+        weight: FontWeight,
+        font_px: f32,
+        line_px: f32,
+        width: Option<f32>,
+    ) -> CanvasSize {
+        let mut font = self.font.clone();
+        font.weight = weight;
+        let run = TextRun {
+            len: text.len(),
+            font,
+            ..TextRun::default()
+        };
+        let lines = self.text.shape_text(
+            text.to_owned().into(),
+            px(font_px),
+            &[run],
+            width.map(|width| px(width.max(1.0))),
+            None,
+        );
+        let mut size = CanvasSize::default();
+        if let Ok(lines) = lines {
+            for line in lines {
+                let bounds = line.size(px(line_px));
+                size.width = size.width.max(bounds.width.into());
+                size.height += f32::from(bounds.height);
+            }
+        }
+        size
+    }
+}
+
+/// Builds the study-card node renderer plugged into [`jellyflow_gpui_kit::FlowCanvas`].
 #[must_use]
 pub fn build_study_card_renderer(
     dark_mode: ThemeModeCell,

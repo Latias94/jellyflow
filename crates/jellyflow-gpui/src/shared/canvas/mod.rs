@@ -1,0 +1,407 @@
+//! Retained native view of a Jellyflow canvas engine.
+
+mod actions;
+mod element;
+mod input;
+mod viewport;
+
+use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::time::Instant;
+
+use jellyflow::{
+    CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ChangeBatch, ChangeOrigin,
+    CommitError, ContextMenuRequest, CursorHint, DropIntent, EmphasisMode, GraphCommandTarget,
+    InputBindings, InputPreset, NodeId, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect,
+    ViewSize, ViewportBookmark, WireDrop,
+};
+
+use crate::backend::*;
+use crate::{
+    CanvasAppearance, EdgeHoverActionRenderer, EdgeLabelRenderer, EdgeStyleResolver,
+    ExternalDragPayload, GridStyle, MiniMapPlacement, MiniMapStyleResolver,
+    NodeHoverChromeRenderer, NodeRenderer, SelectionOverlayRenderer,
+};
+
+/// Extends or rejects a semantic drop before the engine commits its undoable batch.
+pub type DropHook<S> = dyn Fn(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError>;
+
+/// Events emitted by [`FlowCanvas`] to its host GPUI application.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum FlowCanvasEvent {
+    /// An engine event, including selection, viewport, edit requests, and internal semantic drops.
+    Engine(CanvasEvent),
+    /// An accepted drop request for a native payload dragged from another pane.
+    ExternalDrop {
+        payload: ExternalDragPayload,
+        intent: DropIntent,
+        canvas_pos: CanvasPoint,
+    },
+    /// A connection wire was released over empty canvas space.
+    WireDropped(WireDrop),
+    /// A context menu request at the current hit target.
+    ContextMenu(ContextMenuRequest),
+    /// A Full LOD frame reported updated canonical node or port geometry.
+    GeometryMeasured,
+    /// The command target applied an undoable change.
+    GraphMutated,
+    /// The command target rejected a change.
+    MutationRejected(CommitError),
+    /// Selected nodes were copied to the command target's clipboard programmatically.
+    ClipboardCopied,
+}
+
+/// Unstyled, retained GPUI canvas wrapping [`CanvasEngine`].
+pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
+    id: ElementId,
+    source: Entity<S>,
+    engine: Rc<RefCell<CanvasEngine>>,
+    appearance: CanvasAppearance,
+    renderer: NodeRenderer<S>,
+    edge_label_renderer: Option<EdgeLabelRenderer<S>>,
+    selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
+    node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
+    edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
+    edge_style_resolver: Option<EdgeStyleResolver<S>>,
+    minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
+    drop_hook: Option<Rc<DropHook<S>>>,
+    focus_handle: FocusHandle,
+    capture_focus: Option<FocusHandle>,
+    press_over_child: Rc<Cell<bool>>,
+    viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    minimap_rect: Rc<Cell<Option<ViewRect>>>,
+    mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
+    tick_scheduled: Rc<Cell<bool>>,
+    edge_anim_scheduled: Rc<Cell<bool>>,
+    edge_anim_phase: Rc<Cell<f32>>,
+    last_edge_anim_at: Rc<Cell<Option<Instant>>>,
+    last_tick_at: Option<Instant>,
+    input_started_at: Instant,
+    active_external_drag: Option<ExternalDragPayload>,
+    cursor: CursorHint,
+    bookmarks: BTreeMap<String, ViewportBookmark>,
+    _source_subscription: Subscription,
+    window_subscriptions: Vec<Subscription>,
+}
+
+impl<S: GraphCommandTarget + 'static> EventEmitter<FlowCanvasEvent> for FlowCanvas<S> {}
+
+impl<S: GraphCommandTarget + 'static> Focusable for FlowCanvas<S> {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
+    /// Creates a canvas for `source`. The target supplies the graph policy and applies commands.
+    #[must_use]
+    pub fn new(
+        id: impl Into<ElementId>,
+        source: Entity<S>,
+        renderer: NodeRenderer<S>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut engine = CanvasEngine::default();
+        engine.sync(source.read(cx));
+        let source_subscription = cx.observe(&source, |this, _, cx| this.sync_now(cx));
+        Self {
+            id: id.into(),
+            source,
+            engine: Rc::new(RefCell::new(engine)),
+            appearance: CanvasAppearance::default(),
+            renderer,
+            edge_label_renderer: None,
+            selection_overlay_renderer: None,
+            node_hover_chrome_renderer: None,
+            edge_hover_action_renderer: None,
+            edge_style_resolver: None,
+            minimap_style_resolver: None,
+            drop_hook: None,
+            focus_handle: cx.focus_handle(),
+            capture_focus: None,
+            press_over_child: Rc::new(Cell::new(false)),
+            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
+            minimap_rect: Rc::new(Cell::new(None)),
+            mounted_nodes: Rc::new(RefCell::new(Vec::new())),
+            tick_scheduled: Rc::new(Cell::new(false)),
+            edge_anim_scheduled: Rc::new(Cell::new(false)),
+            edge_anim_phase: Rc::new(Cell::new(0.0)),
+            last_edge_anim_at: Rc::new(Cell::new(None)),
+            last_tick_at: None,
+            input_started_at: Instant::now(),
+            active_external_drag: None,
+            cursor: CursorHint::Default,
+            bookmarks: BTreeMap::new(),
+            _source_subscription: source_subscription,
+            window_subscriptions: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_profile(mut self, profile: CanvasProfile) -> Self {
+        self.cursor = self.engine.borrow_mut().set_profile(profile).cursor;
+        self
+    }
+
+    #[must_use]
+    pub fn profile(&self) -> CanvasProfile {
+        *self.engine.borrow().profile()
+    }
+
+    pub fn set_profile(&mut self, profile: CanvasProfile, cx: &mut Context<Self>) {
+        let effects = self.engine.borrow_mut().set_profile(profile);
+        self.active_external_drag = None;
+        self.publish_effects(effects, cx);
+    }
+
+    #[must_use]
+    pub fn with_spatial_preset(self) -> Self {
+        self.with_profile(CanvasProfile::spatial_hypertext())
+    }
+
+    #[must_use]
+    pub fn with_mindmap_preset(self) -> Self {
+        self.with_profile(CanvasProfile::mindmap())
+    }
+
+    #[must_use]
+    pub fn with_workflow_preset(self) -> Self {
+        self.with_profile(CanvasProfile::workflow())
+    }
+
+    #[must_use]
+    pub fn with_shader_graph_preset(self) -> Self {
+        self.with_profile(CanvasProfile::shader_graph())
+    }
+
+    #[must_use]
+    pub fn with_appearance(mut self, appearance: CanvasAppearance) -> Self {
+        self.appearance = appearance;
+        self
+    }
+
+    #[must_use]
+    pub fn with_context_menu(self, enabled: bool) -> Self {
+        let mut profile = self.profile();
+        profile.bindings.context_menu = enabled;
+        self.with_profile(profile)
+    }
+
+    pub fn set_context_menu_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut profile = self.profile();
+        profile.bindings.context_menu = enabled;
+        self.set_profile(profile, cx);
+    }
+
+    pub fn set_grid_snap(&mut self, snap: Option<CanvasSize>, cx: &mut Context<Self>) {
+        let mut profile = self.profile();
+        profile.gestures.grid_snap = snap;
+        self.set_profile(profile, cx);
+    }
+
+    pub fn set_alignment_snap(&mut self, tolerance_px: Option<f32>, cx: &mut Context<Self>) {
+        let mut profile = self.profile();
+        profile.gestures.alignment_snap_px = tolerance_px;
+        self.set_profile(profile, cx);
+    }
+
+    #[must_use]
+    pub fn with_input_preset(self, preset: InputPreset) -> Self {
+        let mut profile = self.profile();
+        profile.bindings = InputBindings::for_preset(preset);
+        self.with_profile(profile)
+    }
+
+    pub fn set_input_preset(&mut self, preset: InputPreset, cx: &mut Context<Self>) {
+        self.set_input_bindings(InputBindings::for_preset(preset), cx);
+    }
+
+    pub fn set_input_bindings(&mut self, bindings: InputBindings, cx: &mut Context<Self>) {
+        let mut profile = self.profile();
+        profile.bindings = bindings;
+        self.set_profile(profile, cx);
+    }
+
+    #[must_use]
+    pub fn with_edge_label_renderer(mut self, renderer: EdgeLabelRenderer<S>) -> Self {
+        self.edge_label_renderer = Some(renderer);
+        self
+    }
+
+    #[must_use]
+    pub fn with_selection_overlay_renderer(
+        mut self,
+        renderer: SelectionOverlayRenderer<S>,
+    ) -> Self {
+        self.selection_overlay_renderer = Some(renderer);
+        self
+    }
+
+    #[must_use]
+    pub fn with_node_hover_chrome_renderer(mut self, renderer: NodeHoverChromeRenderer<S>) -> Self {
+        self.node_hover_chrome_renderer = Some(renderer);
+        self
+    }
+
+    #[must_use]
+    pub fn with_edge_hover_action_renderer(mut self, renderer: EdgeHoverActionRenderer<S>) -> Self {
+        self.edge_hover_action_renderer = Some(renderer);
+        self
+    }
+
+    #[must_use]
+    pub fn with_minimap_style_resolver(mut self, resolver: MiniMapStyleResolver<S>) -> Self {
+        self.minimap_style_resolver = Some(resolver);
+        self
+    }
+
+    #[must_use]
+    pub fn with_edge_style_resolver(mut self, resolver: EdgeStyleResolver<S>) -> Self {
+        self.edge_style_resolver = Some(resolver);
+        self
+    }
+
+    pub fn set_edge_style_resolver(
+        &mut self,
+        resolver: Option<EdgeStyleResolver<S>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edge_style_resolver = resolver;
+        if self.edge_style_resolver.is_none() {
+            self.last_edge_anim_at.set(None);
+        }
+        cx.notify();
+    }
+
+    /// Installs a domain hook for the engine's [`CanvasEvent::DropRequested`] events.
+    #[must_use]
+    pub fn with_drop_hook(
+        mut self,
+        hook: impl Fn(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError> + 'static,
+    ) -> Self {
+        self.drop_hook = Some(Rc::new(hook));
+        self
+    }
+
+    #[must_use]
+    pub fn with_emphasis_mode(self, mode: EmphasisMode) -> Self {
+        self.engine.borrow_mut().set_emphasis_mode(mode);
+        self
+    }
+
+    pub fn set_emphasis_mode(&mut self, mode: EmphasisMode, cx: &mut Context<Self>) {
+        if self.engine.borrow_mut().set_emphasis_mode(mode) {
+            cx.notify();
+        }
+    }
+
+    #[must_use]
+    pub fn emphasis_mode(&self) -> EmphasisMode {
+        self.engine.borrow().view().emphasis_mode().clone()
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &Entity<S> {
+        &self.source
+    }
+
+    #[must_use]
+    pub fn engine(&self) -> Ref<'_, CanvasEngine> {
+        self.engine.borrow()
+    }
+
+    #[must_use]
+    pub fn engine_mut(&self) -> RefMut<'_, CanvasEngine> {
+        self.engine.borrow_mut()
+    }
+
+    #[must_use]
+    pub fn appearance(&self) -> &CanvasAppearance {
+        &self.appearance
+    }
+
+    #[must_use]
+    pub fn render_options(&self) -> RenderLayoutOptions {
+        self.profile().scene.layout_options(self.viewport_size())
+    }
+
+    pub fn set_appearance(&mut self, appearance: CanvasAppearance, cx: &mut Context<Self>) {
+        self.appearance = appearance;
+        cx.notify();
+    }
+
+    pub fn update_appearance(
+        &mut self,
+        f: impl FnOnce(&mut CanvasAppearance),
+        cx: &mut Context<Self>,
+    ) {
+        f(&mut self.appearance);
+        cx.notify();
+    }
+
+    pub fn set_grid_style(&mut self, grid: GridStyle, cx: &mut Context<Self>) {
+        self.update_appearance(|appearance| appearance.grid = grid, cx);
+    }
+
+    pub fn set_minimap_placement(&mut self, placement: MiniMapPlacement, cx: &mut Context<Self>) {
+        self.update_appearance(|appearance| appearance.minimap = placement, cx);
+    }
+
+    pub fn set_tool_mode(&mut self, mode: ToolMode, cx: &mut Context<Self>) {
+        let previous = self.tool_mode();
+        let effects = self.engine.borrow_mut().set_tool_mode(mode);
+        if previous != mode {
+            self.active_external_drag = None;
+        }
+        self.publish_effects(effects, cx);
+    }
+
+    #[must_use]
+    pub fn tool_mode(&self) -> ToolMode {
+        self.engine.borrow().tool_mode()
+    }
+
+    /// IDs of the cards mounted on the most recent frame, including overscan.
+    #[must_use]
+    pub fn visible_node_ids(&self) -> Vec<NodeId> {
+        self.mounted_nodes.borrow().clone()
+    }
+
+    /// Clamps the top-left of a screen-space overlay inside the viewport.
+    #[must_use]
+    pub fn clamp_overlay_pos(&self, pos: ViewPoint, size: ViewSize, margin_px: f32) -> ViewPoint {
+        let vp = self.viewport_size();
+        ViewPoint::new(
+            pos.x.clamp(
+                margin_px,
+                (vp.width - size.width - margin_px).max(margin_px),
+            ),
+            pos.y.clamp(
+                margin_px,
+                (vp.height - size.height - margin_px).max(margin_px),
+            ),
+        )
+    }
+
+    /// Synchronizes with `source` and notifies the host if synchronization pruned the selection.
+    pub fn sync_now(&mut self, cx: &mut Context<Self>) {
+        let mut engine = self.engine.borrow_mut();
+        let document = engine.document();
+        let before = engine.view().selection().clone();
+        engine.sync(self.source.read(cx));
+        if engine.document() != document {
+            self.bookmarks.clear();
+            self.active_external_drag = None;
+        }
+        let selection = engine.view().selection();
+        if *selection != before {
+            cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
+                selection: selection.clone(),
+                origin: ChangeOrigin::Programmatic,
+            }));
+        }
+        cx.notify();
+    }
+}

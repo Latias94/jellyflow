@@ -1,21 +1,20 @@
 //! Vector painting primitives for background grids, Phase B edges, semantic overlays, and
 //! interactive minimaps.
 
-use gpui_kit::{
+use crate::backend::{
     BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Size, Window,
     fill, point, px, size,
 };
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, BranchSide, CanvasPoint, CanvasRect, CanvasView, DropIntent,
     DropPreview, EdgeFlattenOptions, EdgeId, EdgeKind, EdgeMarkerKind, EdgePaintItem,
-    EdgePaintPlan, EdgePath, EdgePathAnchor, GraphSource, InteractionPresentation, MiniMapOptions,
-    MiniMapProjection, NodeEmphasis, NodeId, PathCommand, RenderLayoutPlan, ViewPoint, ViewRect,
+    EdgePaintPlan, EdgePath, EdgePathAnchor, FramePlan, GraphSource, InteractionPresentation,
+    MiniMapOptions, MiniMapProjection, NodeEmphasis, NodeId, PathCommand, ViewPoint, ViewRect,
     ViewSize, ViewportTransform, build_minimap_scene, flatten_edge_path,
 };
 use rustc_hash::FxHashMap;
 
-use crate::node::{EdgeStyle, MiniMapNodeStyle};
-use crate::source::{CanvasAppearance, CanvasTheme, GridStyle, MiniMapPlacement};
+use crate::{CanvasAppearance, CanvasTheme, EdgeStyle, GridStyle, MiniMapNodeStyle};
 
 /// Converts a canvas-space point into window-space pixels using `viewport` and `origin`.
 #[inline]
@@ -32,52 +31,6 @@ pub(crate) fn canvas_to_window(
 #[inline]
 pub(crate) fn view_to_window(origin: Point<Pixels>, pt: ViewPoint) -> Point<Pixels> {
     point(origin.x + px(pt.x), origin.y + px(pt.y))
-}
-
-/// Computes the view-local minimap panel rectangle inside a canvas of `viewport_size`.
-#[must_use]
-pub(crate) fn minimap_panel_rect(
-    viewport_size: ViewSize,
-    appearance: &CanvasAppearance,
-) -> Option<ViewRect> {
-    let min_w = if appearance.minimap_min_viewport.0.is_finite() {
-        appearance.minimap_min_viewport.0.max(120.0)
-    } else {
-        120.0
-    };
-    let min_h = if appearance.minimap_min_viewport.1.is_finite() {
-        appearance.minimap_min_viewport.1.max(90.0)
-    } else {
-        90.0
-    };
-    if appearance.minimap == MiniMapPlacement::Hidden
-        || !viewport_size.is_positive_finite()
-        || viewport_size.width < min_w
-        || viewport_size.height < min_h
-    {
-        return None;
-    }
-    let margin = appearance.minimap_margin_px.max(4.0);
-    let max_w = (viewport_size.width - margin * 2.0).max(0.0);
-    let max_h = (viewport_size.height - margin * 2.0).max(0.0);
-    let width = appearance.minimap_size.0.min(max_w);
-    let height = appearance.minimap_size.1.min(max_h);
-    if width < 48.0 || height < 36.0 {
-        return None;
-    }
-    let origin = match appearance.minimap {
-        MiniMapPlacement::BottomRight => ViewPoint::new(
-            viewport_size.width - width - margin,
-            viewport_size.height - height - margin,
-        ),
-        MiniMapPlacement::BottomLeft => {
-            ViewPoint::new(margin, viewport_size.height - height - margin)
-        }
-        MiniMapPlacement::TopRight => ViewPoint::new(viewport_size.width - width - margin, margin),
-        MiniMapPlacement::TopLeft => ViewPoint::new(margin, margin),
-        MiniMapPlacement::Hidden => return None,
-    };
-    Some(ViewRect::new(origin, ViewSize::new(width, height)))
 }
 
 /// Paints the infinite canvas background color and zoom-adaptive grid pattern.
@@ -115,7 +68,6 @@ pub(crate) fn paint_background_and_grid(
         return;
     }
 
-    let canvas_step = screen_step / viewport.zoom;
     let width = bounds.size.width.as_f32();
     let height = bounds.size.height.as_f32();
     if width <= 0.0 || height <= 0.0 {
@@ -126,7 +78,6 @@ pub(crate) fn paint_background_and_grid(
     let oy = (viewport.pan.y * viewport.zoom).rem_euclid(screen_step);
     let origin = bounds.origin;
     let color = appearance.theme.grid;
-    let _ = canvas_step;
 
     match appearance.grid {
         GridStyle::None => {}
@@ -219,7 +170,7 @@ pub(crate) fn paint_edges(
     edge_anim_phase: f32,
     window: &mut Window,
 ) -> bool {
-    let viewport = view.viewport;
+    let viewport = view.viewport();
     if !viewport.is_valid() {
         return false;
     }
@@ -1024,16 +975,15 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
     bounds: Bounds<Pixels>,
     source: &S,
     view: &CanvasView,
-    layout_plan: &RenderLayoutPlan,
-    presentation: &InteractionPresentation,
+    frame: &FramePlan,
     appearance: &CanvasAppearance,
     preview_style: Option<EdgeStyle>,
     minimap_styles: &FxHashMap<NodeId, MiniMapNodeStyle>,
     edge_anim_phase: f32,
-    minimap_projection_override: Option<MiniMapProjection>,
     window: &mut Window,
 ) -> bool {
-    let viewport = view.viewport;
+    let viewport = frame.viewport;
+    let presentation = &frame.presentation;
     if !viewport.is_valid() {
         return false;
     }
@@ -1056,12 +1006,16 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         && let Some(path) = &conn.path
     {
         let custom_style = preview_style.unwrap_or_default();
-        let color = match conn.valid {
+        let valid = conn
+            .target
+            .as_ref()
+            .map(|(_, decision)| decision.is_allowed());
+        let color = match valid {
             Some(false) => theme.connection_invalid,
             Some(true) => custom_style.stroke_color.unwrap_or(theme.connection_valid),
             None => custom_style.stroke_color.unwrap_or(theme.edge_selected),
         };
-        let target_color = if conn.valid == Some(false) {
+        let target_color = if valid == Some(false) {
             None
         } else {
             custom_style.target_color
@@ -1070,7 +1024,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
             .stroke_width
             .filter(|w| w.is_finite() && *w > 0.0)
             .unwrap_or(2.6);
-        let default_dash = if conn.valid == Some(true) {
+        let default_dash = if valid == Some(true) {
             None
         } else {
             Some((6.0, 4.0))
@@ -1081,7 +1035,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         };
         let speed = custom_style.animation_speed_px_per_sec;
         let animated = custom_style.animated
-            && conn.valid != Some(false)
+            && valid != Some(false)
             && speed.is_finite()
             && speed.abs() > 1e-3;
         if animated && dash.is_none() {
@@ -1228,8 +1182,8 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
     }
 
     // 6. Selected node 8-way resize handles.
-    if appearance.show_resize_handles {
-        for handle in &layout_plan.resize_handles {
+    {
+        for handle in &frame.resize_handles {
             let center = view_to_window(origin, handle.screen_pos);
             let r = 4.0_f32;
             window.paint_quad(PaintQuad {
@@ -1247,8 +1201,8 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
     }
 
     // 7. Selected edge bend handles and reconnect knobs.
-    if appearance.show_bend_handles {
-        for bend in &layout_plan.bend_handles {
+    {
+        for bend in &frame.bend_handles {
             let center = view_to_window(origin, bend.screen_pos);
             let r = 5.0_f32;
             window.paint_quad(PaintQuad {
@@ -1269,8 +1223,8 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         }
     }
 
-    if appearance.show_reconnect_knobs {
-        for knob in &layout_plan.reconnect_knobs {
+    {
+        for knob in &frame.reconnect_knobs {
             let center = view_to_window(origin, knob.screen_pos);
             let r = 4.5_f32;
             window.paint_quad(PaintQuad {
@@ -1287,22 +1241,31 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         }
     }
 
-    // 8. Interactive MiniMap panel (reusing frozen projection during active minimap drag).
-    let viewport_size = ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
-    if let Some(panel_rect) = minimap_panel_rect(viewport_size, appearance)
-        && let Some(proj) = minimap_projection_override.or_else(|| {
-            MiniMapProjection::world_bounds(source, view, presentation, viewport_size)
-                .and_then(|world| MiniMapProjection::build(world, panel_rect, 8.0))
-        })
-    {
+    for handle in &frame.connect_handles {
+        let center = view_to_window(origin, handle.screen_pos);
+        let radius = px(handle.radius_px);
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(
+                point(center.x - radius, center.y - radius),
+                size(radius * 2.0, radius * 2.0),
+            ),
+            corner_radii: Corners::all(radius),
+            background: theme.handle_fill.into(),
+            border_widths: Edges::all(px(1.5)),
+            border_color: theme.handle_stroke,
+            border_style: BorderStyle::Solid,
+        });
+    }
+
+    if let Some(projection) = frame.minimap_projection {
         paint_minimap(
             origin,
             source,
             view,
             presentation,
-            viewport_size,
-            proj.panel_rect,
-            proj,
+            frame.viewport_size,
+            projection.panel_rect,
+            projection,
             appearance,
             minimap_styles,
             window,
@@ -1349,6 +1312,7 @@ fn paint_guide(
                 ));
             }
         }
+        _ => {}
     }
 }
 
@@ -1359,6 +1323,40 @@ fn paint_drop_preview(
     theme: &CanvasTheme,
     window: &mut Window,
 ) {
+    if let Some(badge) = preview.badge_rect {
+        paint_canvas_box(
+            origin,
+            viewport,
+            badge,
+            theme.handle_fill,
+            theme.drop_attach,
+            2.0,
+            8.0,
+            BorderStyle::Solid,
+            window,
+        );
+        if let Some(center) = badge
+            .center()
+            .and_then(|center| canvas_to_window(origin, viewport, center))
+        {
+            let arm = px(5.0);
+            let thickness = px(1.0);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(center.x - arm, center.y - thickness),
+                    size(arm * 2.0, thickness * 2.0),
+                ),
+                theme.drop_attach,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(center.x - thickness, center.y - arm),
+                    size(thickness * 2.0, arm * 2.0),
+                ),
+                theme.drop_attach,
+            ));
+        }
+    }
     match preview.intent {
         DropIntent::InsertSibling {
             indicator_start,
@@ -1405,6 +1403,9 @@ fn paint_drop_preview(
                     BorderStyle::Solid,
                     window,
                 );
+                if preview.badge_rect.is_some() {
+                    return;
+                }
                 let anchor_x = match side {
                     BranchSide::Left => rect.left(),
                     BranchSide::Right | BranchSide::Auto => rect.right(),
@@ -1705,24 +1706,5 @@ fn paint_minimap<S: GraphSource + ?Sized>(
             border_color: theme.minimap_viewport_stroke,
             border_style: BorderStyle::Solid,
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn minimap_panel_rect_respects_min_viewport_threshold() {
-        let default_app = CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight);
-        assert_eq!(default_app.minimap_min_viewport, (420.0, 260.0));
-        assert!(minimap_panel_rect(ViewSize::new(419.0, 300.0), &default_app).is_none());
-        assert!(minimap_panel_rect(ViewSize::new(500.0, 259.0), &default_app).is_none());
-        assert!(minimap_panel_rect(ViewSize::new(420.0, 260.0), &default_app).is_some());
-
-        let custom_app = default_app.with_minimap_min_viewport(560.0, 300.0);
-        assert!(minimap_panel_rect(ViewSize::new(550.0, 400.0), &custom_app).is_none());
-        assert!(minimap_panel_rect(ViewSize::new(600.0, 290.0), &custom_app).is_none());
-        assert!(minimap_panel_rect(ViewSize::new(560.0, 300.0), &custom_app).is_some());
     }
 }

@@ -1,22 +1,6 @@
-//! Data-source traits, unstyled canvas tokens, and visual configuration for [`crate::FlowCanvas`].
+//! Unstyled canvas palette and visual configuration.
 
-use gpui_kit::{Hsla, hsla};
-use jellyflow::{GraphCommandTarget, GraphSource, GraphStore};
-
-/// Bridges any GPUI-managed state (`Entity<S>`) into [`crate::FlowCanvas`].
-///
-/// [`GraphStore<N, E, P>`] implements this trait out of the box; applications with custom
-/// controlled domain stores can implement [`GraphSource`] + [`GraphCommandTarget`] and adopt
-/// `CanvasDataSource` with a one-line impl.
-pub trait CanvasDataSource: GraphSource + GraphCommandTarget + 'static {}
-
-impl<N, E, P> CanvasDataSource for GraphStore<N, E, P>
-where
-    N: Clone + 'static,
-    E: Clone + Default + 'static,
-    P: Clone + 'static,
-{
-}
+use crate::backend::{Hsla, hsla};
 
 /// Background grid pattern painted behind edges and nodes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -43,9 +27,7 @@ pub enum MiniMapPlacement {
 
 /// Semantic color and stroke palette used by [`crate::FlowCanvas`] vector layers.
 ///
-/// `jellyflow-gpui` intentionally avoids depending on styled component libraries; applications
-/// can build a `CanvasTheme` from `gpui_kit::base::Theme`, `gpui_kit::component::Theme`, or
-/// custom brand colors.
+/// Applications can customize the palette with their native theme colors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasTheme {
@@ -177,15 +159,6 @@ impl CanvasTheme {
         }
     }
 
-    /// Derives a light or dark canvas palette from `gpui_kit::base::ThemeAppearance`.
-    #[must_use]
-    pub fn for_appearance(appearance: gpui_kit::base::ThemeAppearance) -> Self {
-        match appearance {
-            gpui_kit::base::ThemeAppearance::Dark => Self::dark(),
-            gpui_kit::base::ThemeAppearance::Light => Self::light(),
-        }
-    }
-
     #[must_use]
     pub const fn with_background(mut self, color: Hsla) -> Self {
         self.background = color;
@@ -231,18 +204,8 @@ pub struct CanvasAppearance {
     /// Base edge stroke width in screen pixels at zoom 1.0.
     pub edge_stroke_width: f32,
     pub minimap: MiniMapPlacement,
-    /// Width and height of the minimap panel in screen pixels.
-    pub minimap_size: (f32, f32),
-    /// Outer margin between the minimap panel and canvas edge in screen pixels.
-    pub minimap_margin_px: f32,
-    /// Minimum canvas viewport `(width, height)` in screen pixels required to display the minimap.
-    /// Automatically hides the minimap in cramped split panes (defaults to `(420.0, 260.0)`).
-    pub minimap_min_viewport: (f32, f32),
     /// Maximum number of edges drawn inside the minimap panel.
     pub minimap_max_edges: Option<usize>,
-    pub show_resize_handles: bool,
-    pub show_bend_handles: bool,
-    pub show_reconnect_knobs: bool,
 }
 
 impl Default for CanvasAppearance {
@@ -253,13 +216,7 @@ impl Default for CanvasAppearance {
             grid_spacing: 28.0,
             edge_stroke_width: 2.0,
             minimap: MiniMapPlacement::BottomRight,
-            minimap_size: (196.0, 132.0),
-            minimap_margin_px: 16.0,
-            minimap_min_viewport: (420.0, 260.0),
             minimap_max_edges: Some(300),
-            show_resize_handles: true,
-            show_bend_handles: true,
-            show_reconnect_knobs: true,
         }
     }
 }
@@ -292,37 +249,6 @@ impl CanvasAppearance {
     #[must_use]
     pub const fn with_minimap(mut self, placement: MiniMapPlacement) -> Self {
         self.minimap = placement;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_minimap_size(mut self, width: f32, height: f32) -> Self {
-        self.minimap_size = (width, height);
-        self
-    }
-
-    /// Configures the minimum viewport `(width, height)` in pixels required to show the minimap.
-    #[must_use]
-    pub const fn with_minimap_min_viewport(mut self, width: f32, height: f32) -> Self {
-        self.minimap_min_viewport = (width, height);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_resize_handles(mut self, show: bool) -> Self {
-        self.show_resize_handles = show;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_bend_handles(mut self, show: bool) -> Self {
-        self.show_bend_handles = show;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_reconnect_knobs(mut self, show: bool) -> Self {
-        self.show_reconnect_knobs = show;
         self
     }
 }

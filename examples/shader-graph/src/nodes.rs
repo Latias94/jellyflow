@@ -12,7 +12,7 @@ use gpui_kit::{
     ParentElement as _, Styled as _, div, hsla, prelude::FluentBuilder as _, px,
 };
 use jellyflow::{EdgeAnchor, HandlePosition, NodeLod, PortDirection, PortId};
-use jellyflow_gpui::{
+use jellyflow_gpui_kit::{
     EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, NodeRenderContext, NodeRenderer,
     edge_style_resolver, node_renderer,
 };
@@ -77,7 +77,7 @@ pub fn build_shader_edge_style_resolver(
                 style
             }
             EdgeStyleTarget::ConnectionPreview(conn) => {
-                let origin_ty = match conn.from_anchor {
+                let origin_ty = match conn.from.anchor {
                     EdgeAnchor::Port(pid) => graph.ports.get(&pid).map(|p| p.data.ty),
                     _ => None,
                 };
@@ -684,7 +684,7 @@ fn render_port_row(
     let is_origin = ctx
         .active_connection
         .as_ref()
-        .is_some_and(|c| c.from_anchor == EdgeAnchor::Port(port_id));
+        .is_some_and(|c| c.from.anchor == EdgeAnchor::Port(port_id));
     let is_valid_target = compat == Some(true);
     let is_invalid_target = compat == Some(false);
 
