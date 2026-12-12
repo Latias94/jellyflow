@@ -322,6 +322,107 @@ fn dissolve_checks_deletability_and_reports_promotions_and_incident_edges() {
 }
 
 #[test]
+fn disconnect_respects_edge_deletability_and_splice_preserves_it() {
+    let mut graph = Graph::new();
+    let a = node(&mut graph, 0.0);
+    let middle = node(&mut graph, 100.0);
+    let b = node(&mut graph, 200.0);
+    let mut protected = Edge::between_nodes(a, b);
+    protected.deletable = Some(false);
+    let edge = graph.add_edge(protected);
+    let mut store = GraphStore::new(graph.clone());
+    assert_eq!(
+        store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Disconnect(edge)])),
+        ApplyOutcome::Noop
+    );
+    assert_eq!(store.graph(), &graph);
+    assert!(!store.can_undo());
+
+    let receipt = applied(store.apply_change_batch(&ChangeBatch::new(vec![
+        GraphChange::SpliceNodeOntoEdge {
+            edge,
+            node: middle,
+            in_anchor: EdgeAnchor::default(),
+            out_anchor: EdgeAnchor::default(),
+            allow_replace_existing: false,
+        },
+    ])));
+    assert_eq!(receipt.delta.removed_edges, [edge]);
+    assert_eq!(receipt.delta.added_edges.len(), 2);
+    assert!(
+        store
+            .graph()
+            .edges
+            .values()
+            .all(|edge| edge.deletable == Some(false))
+    );
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+}
+
+#[test]
+fn dissolve_tries_another_single_output_instead_of_replacing_its_first_bridge() {
+    let mut graph = Graph::new();
+    let a = node(&mut graph, 0.0);
+    let d = node(&mut graph, 0.0);
+    let m = node(&mut graph, 100.0);
+    let b = node(&mut graph, 200.0);
+    let c = node(&mut graph, 200.0);
+    let a_out =
+        graph.add_port(Port::new(a, "out", PortDirection::Out).with_capacity(PortCapacity::Single));
+    let d_out =
+        graph.add_port(Port::new(d, "out", PortDirection::Out).with_capacity(PortCapacity::Single));
+    for (source, port) in [(a, a_out), (d, d_out)] {
+        graph.add_edge(Edge::with_anchors(
+            source,
+            EdgeAnchor::Port(port),
+            m,
+            EdgeAnchor::default(),
+            (),
+        ));
+    }
+    graph.add_edge(Edge::between_nodes(m, b));
+    graph.add_edge(Edge::between_nodes(m, c));
+    let mut store = GraphStore::new(graph.clone());
+    let receipt =
+        applied(
+            store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::DissolveNode {
+                node: m,
+            }])),
+        );
+    assert_eq!(receipt.delta.added_edges.len(), 2);
+    assert_eq!(store.graph().edges.len(), 2);
+    for port in [a_out, d_out] {
+        assert_eq!(
+            store
+                .graph()
+                .edges
+                .values()
+                .filter(|edge| edge.source_anchor == EdgeAnchor::Port(port))
+                .count(),
+            1
+        );
+    }
+    for target in [b, c] {
+        assert_eq!(
+            store
+                .graph()
+                .edges
+                .values()
+                .filter(|edge| edge.target == target)
+                .count(),
+            1
+        );
+    }
+    let dissolved = store.graph().clone();
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+    assert!(!store.can_undo());
+    assert!(store.redo());
+    assert_eq!(store.graph(), &dissolved);
+}
+
+#[test]
 fn read_only_policy_overrides_editable_objects_and_preserves_history_and_copy() {
     let preset = GraphPolicy::read_only();
     assert!(preset.is_read_only() && preset.default_selectable);

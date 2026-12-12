@@ -25,6 +25,7 @@ impl BackendTextSelection {
     pub(crate) fn suppress(window: &mut Window, cx: &mut App) {
         GlobalState::init(cx);
         GlobalState::suppress_text_selection(cx);
+        // A canvas capture can consume the mouse-up before the text layer receives it.
         TextSelection::end(window, cx);
     }
 

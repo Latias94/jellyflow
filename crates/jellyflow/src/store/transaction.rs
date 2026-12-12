@@ -623,18 +623,24 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                     }
                     let src_ep = ConnectionEndpoint::new(e_in.source, e_in.source_anchor);
                     let dst_ep = ConnectionEndpoint::new(e_out.target, e_out.target_anchor);
-                    match self.connect_with_data(src_ep, dst_ep, e_in.kind, e_in.data.clone()) {
-                        Ok((new_eid, _)) => {
-                            self.set_edge_route(new_eid, e_in.route, None)?;
-                            bridged.push(new_eid);
-                            break;
-                        }
-                        Err(StoreError::ConnectionRejected(_)) => continue,
+                    let (src, dst) = match self
+                        .store
+                        .resolve_connection(src_ep, dst_ep, e_in.kind, None)
+                    {
+                        Ok((src, dst, replaced)) if replaced.is_empty() => (src, dst),
+                        Ok(_) | Err(StoreError::ConnectionRejected(_)) => continue,
                         Err(other) => return Err(other),
-                    }
+                    };
+                    let edge =
+                        self.store
+                            .new_connection_edge(src, dst, e_in.kind, e_in.data.clone());
+                    let id = edge.id;
+                    self.ops.push(self.store.exec_insert_connection(edge, &[]));
+                    self.set_edge_route(id, e_in.route, None)?;
+                    bridged.push(id);
+                    break;
                 }
             }
-            bridged.retain(|id| self.store.graph.edges.contains_key(id));
             Ok(bridged)
         })();
         if attempt.is_err() {
@@ -710,7 +716,13 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
                 self.reconnect(*edge, *endpoint, ConnectionEndpoint::new(*node, *anchor))?;
             }
             GraphChange::Disconnect(edge) => {
-                self.disconnect(*edge)?;
+                let facts = self
+                    .store
+                    .edge(*edge)
+                    .ok_or(StoreError::MissingEdge(*edge))?;
+                if self.store.policy.edge_deletable(&facts) {
+                    self.disconnect(*edge)?;
+                }
             }
             GraphChange::SpliceNodeOntoEdge {
                 edge,

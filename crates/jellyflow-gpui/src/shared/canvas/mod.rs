@@ -13,8 +13,8 @@ use std::time::Instant;
 use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ChangeBatch, ChangeOrigin,
     CommitError, ContextMenuRequest, CursorHint, DropIntent, EmphasisMode, GraphCommandTarget,
-    InputBindings, InputPreset, NodeId, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect,
-    ViewSize, ViewportBookmark, WireDrop,
+    GraphId, InputBindings, InputPreset, NodeId, RenderLayoutOptions, ToolMode, ViewPoint,
+    ViewRect, ViewSize, ViewportBookmark, WireDrop,
 };
 
 use crate::backend::*;
@@ -49,8 +49,14 @@ pub enum FlowCanvasEvent {
     GraphMutated,
     /// The command target rejected a change.
     MutationRejected(CommitError),
-    /// Selected nodes were copied to the command target's clipboard programmatically.
+    /// Selected nodes were copied to the command target's clipboard.
     ClipboardCopied,
+}
+
+struct ActiveExternalDrag {
+    id: String,
+    document: GraphId,
+    inside_viewport: bool,
 }
 
 /// Unstyled, retained GPUI canvas wrapping [`CanvasEngine`].
@@ -69,6 +75,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     drop_hook: Option<Rc<DropHook<S>>>,
     focus_handle: FocusHandle,
     capture_focus: Option<FocusHandle>,
+    focus_before_press: Option<FocusHandle>,
     press_over_child: Rc<Cell<bool>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     minimap_rect: Rc<Cell<Option<ViewRect>>>,
@@ -77,9 +84,9 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
-    last_tick_at: Option<Instant>,
     input_started_at: Instant,
-    active_external_drag: Option<ExternalDragPayload>,
+    active_external_drag: Option<ActiveExternalDrag>,
+    suppressed_external_drag_id: Option<String>,
     cursor: CursorHint,
     bookmarks: BTreeMap<String, ViewportBookmark>,
     _source_subscription: Subscription,
@@ -121,6 +128,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             drop_hook: None,
             focus_handle: cx.focus_handle(),
             capture_focus: None,
+            focus_before_press: None,
             press_over_child: Rc::new(Cell::new(false)),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             minimap_rect: Rc::new(Cell::new(None)),
@@ -129,9 +137,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             edge_anim_scheduled: Rc::new(Cell::new(false)),
             edge_anim_phase: Rc::new(Cell::new(0.0)),
             last_edge_anim_at: Rc::new(Cell::new(None)),
-            last_tick_at: None,
             input_started_at: Instant::now(),
             active_external_drag: None,
+            suppressed_external_drag_id: None,
             cursor: CursorHint::Default,
             bookmarks: BTreeMap::new(),
             _source_subscription: source_subscription,
@@ -152,7 +160,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     pub fn set_profile(&mut self, profile: CanvasProfile, cx: &mut Context<Self>) {
         let effects = self.engine.borrow_mut().set_profile(profile);
-        self.active_external_drag = None;
+        self.suppress_external_drag();
         self.publish_effects(effects, cx);
     }
 
@@ -353,7 +361,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let previous = self.tool_mode();
         let effects = self.engine.borrow_mut().set_tool_mode(mode);
         if previous != mode {
-            self.active_external_drag = None;
+            self.suppress_external_drag();
         }
         self.publish_effects(effects, cx);
     }
@@ -387,14 +395,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Synchronizes with `source` and notifies the host if synchronization pruned the selection.
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
+        let document = self.source.read(cx).source_id();
+        self.sync_external_drag_document(document);
         let mut engine = self.engine.borrow_mut();
-        let document = engine.document();
+        if engine.document() != Some(document) {
+            self.bookmarks.clear();
+        }
         let before = engine.view().selection().clone();
         engine.sync(self.source.read(cx));
-        if engine.document() != document {
-            self.bookmarks.clear();
-            self.active_external_drag = None;
-        }
         let selection = engine.view().selection();
         if *selection != before {
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {

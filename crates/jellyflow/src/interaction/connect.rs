@@ -150,7 +150,7 @@ impl CanvasController {
             snapped_target: None,
             cycle_cache,
         };
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
         CanvasEffects {
             cursor: self.cursor_hint(),
             redraw: true,
@@ -212,7 +212,7 @@ impl CanvasController {
             snapped_target: None,
             cycle_cache,
         };
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
         CanvasEffects {
             cursor: self.cursor_hint(),
             redraw: true,
@@ -349,7 +349,7 @@ impl CanvasController {
             snapped_target: None,
             cycle_cache,
         };
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
 
         CanvasEffects {
             cursor: self.cursor_hint(),

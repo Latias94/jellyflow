@@ -127,10 +127,7 @@ impl CanvasView {
             self.cached_content_bounds = None;
         }
 
-        let nodes = &self.nodes;
-        self.selection
-            .nodes
-            .retain(|id| nodes.get(id).is_some_and(|n| n.effectively_visible));
+        self.prune_node_selection();
 
         // Prune stale measured ports.
         let mut invalidated_ports = FxHashSet::default();

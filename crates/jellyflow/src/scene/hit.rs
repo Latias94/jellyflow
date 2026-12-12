@@ -1,23 +1,19 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
-
 use crate::geometry::{CanvasRect, ViewPoint, ViewRect, ViewSize};
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::interaction::{DropIntent, InteractionPresentation, ResizeHandle};
 use crate::model::{BranchSide, EdgeEndpoint, HandlePosition};
 use crate::policy::GraphPolicy;
 use crate::profile::CanvasProfile;
-use crate::routing::{FlattenedEdgePath, flattened_edge_distance};
 use crate::store::GraphSource;
-use crate::view::{CanvasView, LiveNodeRects, visual_node_ids};
+use crate::view::{CanvasView, LiveEdgeRoutes, LiveNodeRects};
 use crate::viewport::ViewportTransform;
 
 use super::{
     BendHandleItem, EdgeLabelItem, NodeLod, ReconnectKnobItem, RenderLayoutOptions,
-    RenderLayoutPlan, ResizeHandleItem, push_resize_handles, reconnecting_edge,
-    shows_resize_handles, viewport_rect,
+    RenderLayoutPlan, ResizeHandleItem, push_resize_handles, shows_resize_handles, viewport_rect,
 };
 
 /// A host-supplied identifier for interactive overlay geometry.
@@ -68,13 +64,6 @@ struct OverlayHit {
 }
 
 #[derive(Debug, PartialEq)]
-struct EdgeHitGeometry {
-    bounds: CanvasRect,
-    flattened: FlattenedEdgePath,
-    interaction_width: f32,
-}
-
-#[derive(Debug, PartialEq)]
 struct HitGeometry {
     document: GraphId,
     source_revision: Option<(u64, u64)>,
@@ -85,7 +74,7 @@ struct HitGeometry {
     drop_badge: Option<(NodeId, BranchSide, ViewRect)>,
     node_overrides: LiveNodeRects,
     dragging_nodes: BTreeSet<NodeId>,
-    edge_overrides: FxHashMap<EdgeId, Option<EdgeHitGeometry>>,
+    edge_overrides: LiveEdgeRoutes,
     resize: Vec<ResizeHandleItem>,
     bends: Vec<BendHandleItem>,
     reconnect: Vec<ReconnectKnobItem>,
@@ -125,29 +114,7 @@ impl HitPlan {
         handles: &[NodeConnectHandleItem],
         minimap: Option<ViewRect>,
     ) -> Self {
-        let node_overrides = view.live_node_overrides(presentation);
-        let mut active_edges = view.incident_route_ids(visual_node_ids(presentation));
-        active_edges.extend(presentation.bending_edge.map(|bend| bend.edge));
-        let mut edge_overrides: FxHashMap<_, _> = active_edges
-            .into_iter()
-            .map(|edge| {
-                let geometry = source
-                    .edge(edge)
-                    .and_then(|facts| view.scene_edge_route(source, &facts, presentation))
-                    .map(|route| {
-                        let route = route.into_owned();
-                        EdgeHitGeometry {
-                            bounds: route.bounds,
-                            flattened: route.flattened,
-                            interaction_width: route.interaction_width,
-                        }
-                    });
-                (edge, geometry)
-            })
-            .collect();
-        if let Some(hidden) = reconnecting_edge(presentation) {
-            edge_overrides.insert(hidden, None);
-        }
+        let live = view.live_geometry(source, presentation);
         let connect_bridges = handles
             .iter()
             .filter_map(|handle| {
@@ -178,9 +145,9 @@ impl HitPlan {
                 lod: layout.lod,
                 minimap,
                 drop_badge,
-                node_overrides,
+                node_overrides: live.nodes,
                 dragging_nodes: presentation.dragging_nodes.clone(),
-                edge_overrides,
+                edge_overrides: live.edges,
                 resize: layout.resize_handles.clone(),
                 bends: layout.bend_handles.clone(),
                 reconnect: layout.reconnect_knobs.clone(),
@@ -295,7 +262,17 @@ impl HitPlan {
             .map(HitTarget::Node)
         };
         pick_node(true)
-            .or_else(|| self.pick_edge(view, source, point).map(HitTarget::Edge))
+            .or_else(|| {
+                view.pick_edge_in_canvas(
+                    source,
+                    point.to_canvas_point(geometry.viewport)?,
+                    geometry.edge_radius,
+                    Some(&geometry.edge_overrides),
+                    true,
+                    |_| true,
+                )
+                .map(HitTarget::Edge)
+            })
             .or_else(|| pick_node(false))
             .unwrap_or(HitTarget::Background)
     }
@@ -383,7 +360,8 @@ impl HitPlan {
         };
         let radius = geometry.handle_radius.max(1.0);
         let query = circle_bounds(point, radius);
-        if geometry.lod == NodeLod::Full
+        if options.show_resize_handles
+            && geometry.lod == NodeLod::Full
             && !chrome.policy.is_read_only()
             && !view.selection().nodes.is_empty()
         {
@@ -432,37 +410,6 @@ impl HitPlan {
         plan
     }
 
-    fn pick_edge<S: GraphSource + ?Sized>(
-        &self,
-        view: &CanvasView,
-        source: &S,
-        point: ViewPoint,
-    ) -> Option<EdgeId> {
-        let geometry = &self.geometry;
-        let mut best = view.pick_edge_distance(source, point, geometry.edge_radius, |edge| {
-            !geometry.edge_overrides.contains_key(&edge)
-        });
-        let canvas_point = point.to_canvas_point(geometry.viewport)?;
-        for (&edge, live) in &geometry.edge_overrides {
-            let Some(live) = live else { continue };
-            let radius =
-                geometry.edge_radius.max(live.interaction_width * 0.5) / geometry.viewport.zoom;
-            if live
-                .bounds
-                .expand(radius)
-                .is_some_and(|bounds| bounds.contains_point(canvas_point))
-                && let Ok(Some(distance)) = flattened_edge_distance(&live.flattened, canvas_point)
-                && distance <= radius
-                && best.is_none_or(|(prev_edge, prev_distance)| {
-                    (distance, edge) < (prev_distance, prev_edge)
-                })
-            {
-                best = Some((edge, distance));
-            }
-        }
-        best.map(|(edge, _)| edge)
-    }
-
     /// Identifies the owning card for a hit or a hover bridge. Hover bridges keep the card's
     /// chrome mounted without turning the gap into a clickable card.
     #[must_use]
@@ -475,20 +422,8 @@ impl HitPlan {
         if !self.matches_source(source) {
             return None;
         }
-        match hit {
-            HitTarget::MiniMap => None,
-            HitTarget::Overlay(id) => self
-                .overlays
-                .iter()
-                .find(|overlay| overlay.id == id)
-                .and_then(|overlay| overlay.owner),
-            HitTarget::Node(node)
-            | HitTarget::Resize(node, _)
-            | HitTarget::Connect(node, _)
-            | HitTarget::DropBadge(node, _) => Some(node),
-            HitTarget::Port(port) => source.port(port).map(|port| port.node),
-            HitTarget::Edge(_) | HitTarget::Background => self
-                .overlays
+        let bridged_card = || {
+            self.overlays
                 .iter()
                 .rev()
                 .find_map(|overlay| {
@@ -502,7 +437,28 @@ impl HitPlan {
                         .connect_bridges
                         .iter()
                         .find_map(|&(node, rect)| rect_contains(rect, point).then_some(node))
-                }),
+                })
+        };
+        match hit {
+            HitTarget::MiniMap => None,
+            HitTarget::Overlay(id) => self
+                .overlays
+                .iter()
+                .find(|overlay| overlay.id == id)
+                .and_then(|overlay| overlay.owner),
+            HitTarget::Node(node)
+                if source
+                    .node(node)
+                    .is_some_and(|facts| facts.is_container || facts.z_index < 0) =>
+            {
+                bridged_card().or(Some(node))
+            }
+            HitTarget::Node(node)
+            | HitTarget::Resize(node, _)
+            | HitTarget::Connect(node, _)
+            | HitTarget::DropBadge(node, _) => Some(node),
+            HitTarget::Port(port) => source.port(port).map(|port| port.node),
+            HitTarget::Edge(_) | HitTarget::Background => bridged_card(),
             HitTarget::Bend(_) | HitTarget::Reconnect(_, _) => None,
         }
     }

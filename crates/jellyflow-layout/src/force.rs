@@ -284,14 +284,25 @@ impl Default for Interval {
 }
 
 impl Interval {
-    fn fixed(self, min: f32, max: f32) -> Option<Self> {
-        let (min, max) = (f64::from(min), f64::from(max));
-        (min >= self.min && max <= self.max).then_some(Self { min, max })
+    fn around(center: f64, length: f32) -> Self {
+        let half = f64::from(length) * 0.5;
+        Self {
+            min: center - half,
+            max: center + half,
+        }
+    }
+
+    fn encloses(self, other: Self) -> bool {
+        let tolerance = boundary_tolerance(other.max - other.min);
+        other.min >= self.min - tolerance && other.max <= self.max + tolerance
     }
 
     fn anchored(self, pos: f32, origin: f32, min_size: f32) -> Option<Self> {
-        let (pos, origin) = (f64::from(pos), f64::from(origin));
-        if pos < self.min || pos > self.max {
+        let (pos, origin, min_size) = (f64::from(pos), f64::from(origin), f64::from(min_size));
+        if !self.encloses(Self {
+            min: pos - origin * min_size,
+            max: pos + (1.0 - origin) * min_size,
+        }) {
             return None;
         }
         let before = if origin == 0.0 {
@@ -304,8 +315,8 @@ impl Interval {
         } else {
             (self.max - pos) / (1.0 - origin)
         };
-        let size = before.min(after);
-        (size >= f64::from(min_size)).then_some(Self {
+        let size = before.min(after).max(min_size);
+        Some(Self {
             min: if origin == 0.0 {
                 pos
             } else {
@@ -326,17 +337,48 @@ impl Interval {
         }
     }
 
-    fn shift_to_enclose(self, center: f64, length: f32) -> Self {
-        let half = f64::from(length) * 0.5;
+    fn shift_to_enclose(self, other: Self) -> Self {
         Self {
-            min: self.min - (center - half),
-            max: self.max - (center + half),
+            min: self.min - other.min,
+            max: self.max - other.max,
         }
     }
 
-    fn min_shift(self) -> Option<f64> {
-        (self.min <= self.max).then(|| 0.0_f64.clamp(self.min, self.max))
+    fn coalesce_roundoff(self, scale: f32) -> Self {
+        if self.min > self.max && self.min - self.max <= boundary_tolerance(f64::from(scale)) {
+            Self {
+                min: self.min,
+                max: self.min,
+            }
+        } else {
+            self
+        }
     }
+
+    fn min_shift(self, scale: f32) -> Option<f64> {
+        let bounds = self.coalesce_roundoff(scale);
+        (bounds.min <= bounds.max).then(|| 0.0_f64.clamp(bounds.min, bounds.max))
+    }
+}
+
+fn boundary_tolerance(scale: f64) -> f64 {
+    // Canvas dimensions and padding originate as f32 even though the solver uses f64.
+    1e-4 * scale.max(1.0)
+}
+
+fn rect_intervals(rect: CanvasRect) -> (Interval, Interval) {
+    let left = f64::from(rect.left());
+    let top = f64::from(rect.top());
+    (
+        Interval {
+            min: left,
+            max: left + f64::from(rect.size.width),
+        },
+        Interval {
+            min: top,
+            max: top + f64::from(rect.size.height),
+        },
+    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -350,10 +392,12 @@ impl Interior {
     fn center_bounds(self, size: CanvasSize) -> Option<CenterBounds> {
         let x = self
             .x
-            .inset(f64::from(size.width) * 0.5, f64::from(size.width) * 0.5);
+            .inset(f64::from(size.width) * 0.5, f64::from(size.width) * 0.5)
+            .coalesce_roundoff(size.width);
         let y = self
             .y
-            .inset(f64::from(size.height) * 0.5, f64::from(size.height) * 0.5);
+            .inset(f64::from(size.height) * 0.5, f64::from(size.height) * 0.5)
+            .coalesce_roundoff(size.height);
         self.owner.map(|_| CenterBounds {
             min: Point64::new(x.min, y.min),
             max: Point64::new(x.max, y.max),
@@ -369,16 +413,18 @@ impl Interior {
         let Some(owner) = self.owner else {
             return Ok(());
         };
-        let x = self.x.shift_to_enclose(center.x, node.size.width);
-        let y = self.y.shift_to_enclose(center.y, node.size.height);
+        let x = Interval::around(center.x, node.size.width);
+        let y = Interval::around(center.y, node.size.height);
         if node.pinned {
-            if x.min.max(y.min) > 0.0 || x.max.min(y.max) < 0.0 {
+            if !self.x.encloses(x) || !self.y.encloses(y) {
                 return Err(LayoutError::AlgorithmFailed(format!(
                     "pinned member {} is outside its container interior",
                     node.id
                 )));
             }
         } else {
+            let x = self.x.shift_to_enclose(x);
+            let y = self.y.shift_to_enclose(y);
             let (dx, dy) = &mut shifts[owner];
             dx.min = dx.min.max(x.min);
             dx.max = dx.max.min(x.max);
@@ -430,10 +476,8 @@ fn shift_into_pinned_frames(
             let bounds = if group.fixed_bounds {
                 let rect = rect_at(group.pos, group.size, group.origin)
                     .ok_or(LayoutError::InvalidNodeGeometry(group.id))?;
-                available
-                    .x
-                    .fixed(rect.left(), rect.right())
-                    .zip(available.y.fixed(rect.top(), rect.bottom()))
+                let (x, y) = rect_intervals(rect);
+                (available.x.encloses(x) && available.y.encloses(y)).then_some((x, y))
             } else {
                 available
                     .x
@@ -473,8 +517,10 @@ fn shift_into_pinned_frames(
         .zip(groups)
         .map(|((x, y), group)| {
             Ok(Point64::new(
-                x.min_shift().ok_or_else(|| pinned_frame_error(group.id))?,
-                y.min_shift().ok_or_else(|| pinned_frame_error(group.id))?,
+                x.min_shift(group.size.width)
+                    .ok_or_else(|| pinned_frame_error(group.id))?,
+                y.min_shift(group.size.height)
+                    .ok_or_else(|| pinned_frame_error(group.id))?,
             ))
         })
         .collect::<Result<Vec<_>, LayoutError>>()?;
@@ -525,7 +571,11 @@ fn place_groups(
             let padded = padded_bounds(members, padding).ok_or(LayoutError::InvalidBounds)?;
             let rect = if node.fixed_bounds {
                 rect_at(node.pos, node.size, node.origin)
-                    .filter(|rect| rect.contains_rect(padded))
+                    .filter(|&rect| {
+                        let (x, y) = rect_intervals(rect);
+                        let (padded_x, padded_y) = rect_intervals(padded);
+                        x.encloses(padded_x) && y.encloses(padded_y)
+                    })
                     .ok_or_else(|| pinned_frame_error(node.id))?
             } else if node.pinned {
                 anchored_bounds(node.pos, node.origin, node.size, padded)

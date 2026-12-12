@@ -2,9 +2,10 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, CanvasView, Edge, EdgeFacts, EdgeId, EdgeRoute, Graph,
-    GraphChange, GraphId, GraphRevisions, GraphSource, GraphStore, HandlePosition, MeasuredPort,
-    MeasurementKind, Node, NodeFacts, NodeId, NodeSizing, Port, PortDirection, PortFacts, PortId,
+    AxisSize, CanvasPoint, CanvasRect, CanvasSize, CanvasView, Edge, EdgeFacts, EdgeId, EdgeRoute,
+    Graph, GraphChange, GraphId, GraphRevisions, GraphSource, GraphStore, HandlePosition,
+    MeasuredPort, MeasurementKind, Node, NodeFacts, NodeId, NodeSizing, Port, PortDirection,
+    PortFacts, PortId,
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutApplyOptions,
@@ -194,6 +195,195 @@ fn moving_an_empty_nested_frame_refits_its_owner() {
         };
         assert_eq!(store.graph().nodes[&outer].pos, pos);
         assert_eq!(store.graph().nodes[&outer].sizing, sizing);
+    }
+}
+
+#[test]
+fn after_moves_restores_pinned_nested_frames_and_fits_their_owner() {
+    for occupied in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let outer = graph.add_node(frame(0.0, 0.0, 600.0, 400.0));
+        let authored = CanvasPoint::new(60.0, 70.0);
+        let inner = graph.add_node(frame(authored.x, authored.y, 90.0, 75.0).with_container(outer));
+        if occupied {
+            graph.add_node(card(80.0, 90.0).with_container(inner));
+        }
+        let mut store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        let proposed = CanvasPoint::new(300.0, 200.0);
+        let moves = vec![(inner, proposed)];
+        let geometry = ContainerFitGeometry::after_moves(&store, &view, &moves);
+        let options = fit_options(ContainerFitMode::Tight).with_pinned_containers([inner]);
+        let fitted = fit_containers(&store, &geometry, &options);
+
+        store
+            .apply_changes(&[GraphChange::MoveNodes(moves)])
+            .unwrap();
+        assert_eq!(store.graph().nodes[&inner].pos, proposed);
+        store.apply_changes(&fitted).unwrap();
+
+        let nodes = &store.graph().nodes;
+        assert_eq!(nodes[&inner].pos, authored);
+        assert_eq!(nodes[&inner].sizing, NodeSizing::fixed(90.0, 75.0));
+        assert_eq!(nodes[&outer].pos, CanvasPoint::new(55.0, 62.0));
+        assert_eq!(nodes[&outer].sizing, NodeSizing::fixed(107.0, 93.0));
+    }
+}
+
+#[test]
+fn fitted_layout_prefers_valid_card_measurements_over_placement_sizes() {
+    let mut graph: Graph = Graph::new();
+    let owner = graph.add_node(frame(0.0, 0.0, 600.0, 400.0));
+    let member = graph.add_node(
+        Node::new("measured card", CanvasPoint::new(24.0, 24.0), ())
+            .with_sizing(NodeSizing {
+                width: AxisSize::Auto,
+                height: AxisSize::range(Some(60.0), Some(150.0)),
+            })
+            .with_container(owner),
+    );
+    let request = LayoutRequest::freeform().with_scope(LayoutScope::nodes([member]));
+    let result = layout(&graph, &request).unwrap();
+    assert_eq!(result.nodes[0].size, CanvasSize::new(220.0, 120.0));
+    let fit = ContainerFitOptions::new(
+        ContainerFitMode::Tight,
+        GroupPadding::new(24.0, 24.0, 24.0, 24.0),
+    );
+    for (measurement, expected_sizing) in [
+        (None, NodeSizing::fixed(268.0, 168.0)),
+        (
+            Some(CanvasSize::new(f32::NAN, 240.0)),
+            NodeSizing::fixed(268.0, 168.0),
+        ),
+        (
+            Some(CanvasSize::new(420.0, 240.0)),
+            NodeSizing::fixed(468.0, 198.0),
+        ),
+    ] {
+        let geometry = LayoutGeometry::default()
+            .with_default_node_size(CanvasSize::new(180.0, 160.0))
+            .with_node_sizes(measurement.into_iter().map(|size| (member, size)).collect());
+        let options = LayoutApplyOptions::fitted(&geometry, fit.clone());
+        assert_eq!(
+            result.clone().into_changes(&graph, &options),
+            vec![GraphChange::ResizeNode {
+                node: owner,
+                sizing: expected_sizing,
+            }]
+        );
+    }
+}
+
+#[test]
+fn fitted_layout_retains_solver_sizes_for_empty_nested_frames() {
+    let mut graph: Graph = Graph::new();
+    let outer = graph.add_node(frame(0.0, 0.0, 600.0, 400.0));
+    let inner = graph.add_node(
+        frame(5.0, 8.0, 75.0, 50.0)
+            .with_sizing(NodeSizing::auto())
+            .with_container(outer),
+    );
+    let size = CanvasSize::new(120.0, 90.0);
+    let result = LayoutResult::default()
+        .with_nodes([LayoutNodePosition::new(
+            inner,
+            CanvasPoint::new(5.0, 8.0),
+            CanvasPoint::new(65.0, 53.0),
+            size,
+        )])
+        .with_solved_containers([inner]);
+    let geometry = LayoutGeometry::default()
+        .with_node_sizes(BTreeMap::from([(inner, CanvasSize::new(300.0, 240.0))]));
+    let options = LayoutApplyOptions::fitted(&geometry, fit_options(ContainerFitMode::Tight));
+    let mut store = GraphStore::new(graph);
+    let changes = result.into_changes(&store, &options);
+    store.apply_changes(&changes).unwrap();
+    assert_eq!(
+        store.graph().nodes[&inner].sizing,
+        NodeSizing::fixed_size(size)
+    );
+    assert_eq!(
+        store.graph().nodes[&outer].sizing,
+        NodeSizing::fixed(137.0, 108.0)
+    );
+}
+
+#[cfg(feature = "force")]
+#[test]
+fn force_accepts_decimal_boundary_roundoff_and_rejects_out_of_bounds_members() {
+    let mut graph: Graph = Graph::new();
+    let owner = graph.add_node(frame(0.0, 0.0, 168.4, 120.0));
+    let authored = CanvasPoint::new(24.0, 24.0);
+    let size = CanvasSize::new(120.4, 72.0);
+    let member = graph.add_node(
+        Node::new("card", authored, ())
+            .with_fixed_size(size)
+            .with_container(owner),
+    );
+    let constraints =
+        LayoutConstraints::default().with_group_padding(GroupPadding::new(24.0, 24.0, 24.0, 24.0));
+    let pinned = LayoutRequest::force()
+        .with_constraints(constraints.clone().with_pinned_nodes([owner, member]));
+    let movable = LayoutRequest::force().with_constraints(constraints.with_pinned_nodes([owner]));
+    for request in [&pinned, &movable] {
+        let result = layout(&graph, request).unwrap();
+        let frame = result.nodes.iter().find(|node| node.node == owner).unwrap();
+        let card = result
+            .nodes
+            .iter()
+            .find(|node| node.node == member)
+            .unwrap();
+        assert_eq!(frame.pos, CanvasPoint::default());
+        assert_eq!(frame.size, CanvasSize::new(168.4, 120.0));
+        assert_eq!(card.pos, authored);
+        assert_eq!(card.size, size);
+    }
+
+    let card = graph.nodes.get_mut(&member).unwrap();
+    card.pos.x += 1.0;
+    assert_eq!(
+        layout(&graph, &pinned),
+        Err(LayoutError::AlgorithmFailed(format!(
+            "pinned member {member} is outside its container interior"
+        )))
+    );
+
+    graph.nodes.get_mut(&member).unwrap().sizing = NodeSizing::fixed(121.4, 72.0);
+    assert_eq!(
+        layout(&graph, &movable),
+        Err(LayoutError::AlgorithmFailed(format!(
+            "pinned container {owner} cannot enclose its members at its origin"
+        )))
+    );
+}
+
+#[cfg(feature = "force")]
+#[test]
+fn force_accepts_nested_pinned_and_anchored_frames_flush_with_decimal_padding() {
+    let mut graph: Graph = Graph::new();
+    let outer = graph.add_node(frame(0.0, 0.0, 168.4, 168.4));
+    let inner = graph.add_node(frame(24.0, 24.0, 120.4, 120.4).with_container(outer));
+    let member = graph.add_node(
+        Node::new("card", CanvasPoint::new(48.0, 48.0), ())
+            .with_fixed_size(CanvasSize::new(72.4, 72.4))
+            .with_container(inner),
+    );
+    let constraints =
+        LayoutConstraints::default().with_group_padding(GroupPadding::new(24.0, 24.0, 24.0, 24.0));
+    for constraints in [
+        constraints
+            .clone()
+            .with_pinned_nodes([outer, inner, member]),
+        constraints
+            .with_pinned_nodes([outer, member])
+            .with_anchor_node(inner),
+    ] {
+        let request = LayoutRequest::force().with_constraints(constraints);
+        let result = layout(&graph, &request).unwrap();
+        let frame = result.nodes.iter().find(|node| node.node == inner).unwrap();
+        assert_eq!(frame.pos, CanvasPoint::new(24.0, 24.0));
+        assert_eq!(frame.size, CanvasSize::new(120.4, 120.4));
     }
 }
 

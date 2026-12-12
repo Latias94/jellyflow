@@ -77,7 +77,7 @@ impl CanvasController {
                 container,
             },
         };
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
         CanvasEffects {
             redraw: had_hover || replaced || action == CanvasPressAction::CutEdges,
             needs_tick: self.auto_pan_active(view, sample),

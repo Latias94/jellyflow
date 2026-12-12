@@ -31,6 +31,12 @@ use self::routes::translated_waypoints;
 const DEFAULT_FALLBACK_NODE_SIZE: CanvasSize = CanvasSize::new(220.0, 120.0);
 
 pub(crate) type LiveNodeRects = FxHashMap<NodeId, Option<CanvasRect>>;
+pub(crate) type LiveEdgeRoutes = FxHashMap<EdgeId, Option<CachedEdgeRoute>>;
+
+pub(crate) struct LiveGeometry {
+    pub nodes: LiveNodeRects,
+    pub edges: LiveEdgeRoutes,
+}
 
 /// Selection update mode driven by native modifier keys.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

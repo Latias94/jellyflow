@@ -6,8 +6,9 @@ use jellyflow::{
     AxisSize, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize,
     ContextMenuRequest, DropIntent, EmphasisMode, FramePlan, GraphCommandTarget, GraphId,
     GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset, MiniMapProjection, NodeId,
-    NodeLayoutItem, NodeMeasurement, OverlayId, PortMeasurement, ToolMode, ViewSize,
-    ViewportBookmark, ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
+    NodeLayoutItem, NodeMeasurement, OverlayId, PortMeasurement, SceneSettings, ToolMode,
+    ViewPoint, ViewRect, ViewSize, ViewportBookmark, ViewportTransform, ViewportTransition,
+    WireDrop, build_minimap_scene,
 };
 use rustc_hash::FxHashMap;
 
@@ -440,11 +441,17 @@ impl FlowCanvasState {
         {
             self.input.reset_document(&response);
         }
-        self.sync_minimap_settings();
+        self.sync_scene_settings();
         let projection = Projection {
             rect,
             viewport: self.engine.viewport(),
         };
+        let minimap_rect = minimap_rect(
+            projection.size(),
+            self.engine.profile().scene,
+            self.appearance.minimap,
+        );
+        self.input.set_minimap_rect(minimap_rect);
         let input = self
             .input
             .handle(&response, projection, &mut self.engine, target, callbacks);
@@ -560,19 +567,14 @@ impl FlowCanvasState {
         }
         .paint_frame(target, &frame, callbacks);
 
-        let minimap = frame.minimap_projection.map(|map| {
+        let minimap = frame.minimap_projection.and_then(|map| {
             if self.input.minimap_captured() {
-                map
+                Some(map)
             } else {
-                place_minimap(
-                    map,
-                    self.appearance.minimap,
-                    self.engine.profile().scene.minimap_margin_px,
-                )
+                minimap_rect.map(|rect| place_minimap(map, rect))
             }
         });
-        self.input
-            .finish_frame(widgets, minimap.map(|map| map.panel_rect));
+        self.input.finish_frame(widgets);
         if let Some(map) = minimap {
             let scene = build_minimap_scene(
                 target,
@@ -622,7 +624,7 @@ impl FlowCanvasState {
         {
             ui.ctx().set_cursor_icon(input::cursor_icon(cursor));
         }
-        if self.engine.needs_tick() || animated {
+        if input.focused && (self.engine.needs_tick() || animated) {
             ui.ctx().request_repaint();
         }
         FlowCanvasResponse {
@@ -634,25 +636,25 @@ impl FlowCanvasState {
         }
     }
 
-    fn sync_minimap_settings(&mut self) {
-        let mut profile = *self.engine.profile();
+    fn sync_scene_settings(&mut self) {
+        let mut scene = self.engine.profile().scene;
         let size = self.appearance.minimap_size;
         let min = self.appearance.minimap_min_viewport;
-        let size = if self.appearance.minimap != MiniMapPlacement::Hidden && size.is_finite() {
-            ViewSize::new(size.x, size.y)
-        } else {
-            ViewSize::default()
-        };
-        let min = if min.is_finite() {
+        scene.minimap_size =
+            if self.appearance.minimap != MiniMapPlacement::Hidden && size.is_finite() {
+                ViewSize::new(size.x, size.y)
+            } else {
+                ViewSize::default()
+            };
+        scene.minimap_min_viewport = if min.is_finite() {
             ViewSize::new(min.x, min.y)
         } else {
             ViewSize::default()
         };
-        if profile.scene.minimap_size != size || profile.scene.minimap_min_viewport != min {
-            profile.scene.minimap_size = size;
-            profile.scene.minimap_min_viewport = min;
-            self.engine.set_profile(profile);
-        }
+        scene.show_resize_handles = self.appearance.show_resize_handles;
+        scene.show_bend_handles = self.appearance.show_bend_handles;
+        scene.show_reconnect_knobs = self.appearance.show_reconnect_knobs;
+        self.engine.set_scene_settings(scene);
     }
 }
 
@@ -945,28 +947,51 @@ impl OverlayPainter<'_> {
     }
 }
 
-fn place_minimap(
-    mut map: MiniMapProjection,
+fn minimap_rect(
+    viewport: ViewSize,
+    scene: SceneSettings,
     placement: MiniMapPlacement,
-    margin: f32,
-) -> MiniMapProjection {
-    // The engine places the panel at the bottom right. Other placements translate its screen
-    // coordinates without rebuilding the world projection.
-    let origin = map.panel_rect.origin;
-    if matches!(
+) -> Option<ViewRect> {
+    if !viewport.is_positive_finite()
+        || !scene.minimap_size.is_positive_finite()
+        || viewport.width < scene.minimap_min_viewport.width
+        || viewport.height < scene.minimap_min_viewport.height
+        || !scene.minimap_margin_px.is_finite()
+    {
+        return None;
+    }
+    let margin = scene.minimap_margin_px.max(0.0);
+    let size = ViewSize::new(
+        scene.minimap_size.width.min(viewport.width - 2.0 * margin),
+        scene
+            .minimap_size
+            .height
+            .min(viewport.height - 2.0 * margin),
+    );
+    let x = if matches!(
         placement,
         MiniMapPlacement::TopLeft | MiniMapPlacement::BottomLeft
     ) {
-        map.panel_rect.origin.x = margin.max(0.0);
-    }
-    if matches!(
+        margin
+    } else {
+        viewport.width - size.width - margin
+    };
+    let y = if matches!(
         placement,
         MiniMapPlacement::TopLeft | MiniMapPlacement::TopRight
     ) {
-        map.panel_rect.origin.y = margin.max(0.0);
-    }
-    map.offset_x += map.panel_rect.origin.x - origin.x;
-    map.offset_y += map.panel_rect.origin.y - origin.y;
+        margin
+    } else {
+        viewport.height - size.height - margin
+    };
+    let rect = ViewRect::new(ViewPoint::new(x, y), size);
+    rect.is_positive_finite().then_some(rect)
+}
+
+fn place_minimap(mut map: MiniMapProjection, rect: ViewRect) -> MiniMapProjection {
+    map.offset_x += rect.origin.x - map.panel_rect.origin.x;
+    map.offset_y += rect.origin.y - map.panel_rect.origin.y;
+    map.panel_rect = rect;
     map
 }
 

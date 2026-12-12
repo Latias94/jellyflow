@@ -1,3 +1,4 @@
+use crate::interaction::GestureHits;
 use crate::{
     ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeBatch,
     ChangeOrigin, CommitError, ExternalDragInput, GraphCommandTarget, HostShortcut, InputContext,
@@ -43,6 +44,13 @@ impl CanvasEngine {
             _ => current,
         };
         let old_capture = self.captured_button();
+        let selection_before = matches!(
+            input,
+            CanvasInput::PointerUp(_)
+                | CanvasInput::Key(_)
+                | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
+        )
+        .then(|| self.view.selection.clone());
         let mut effects = match input {
             CanvasInput::PointerDown(sample) => self.pointer_down(target, sample, context, current),
             CanvasInput::PointerMove(sample) => self.pointer_move(target, sample, context),
@@ -64,6 +72,27 @@ impl CanvasEngine {
             CanvasInput::Wheel(_) | CanvasInput::Pinch(_) => CanvasEffects::default(),
         };
         self.resolve_changes(target, &mut effects, stamp, &mut hook);
+        if let Some(before) = selection_before {
+            let selection = &self.view.selection;
+            let mut emit = before != *selection;
+            effects.redraw |= emit;
+            effects.events.retain_mut(|event| match event {
+                CanvasEvent::SelectionChanged {
+                    selection: pending, ..
+                } if std::mem::take(&mut emit) => {
+                    pending.clone_from(selection);
+                    true
+                }
+                CanvasEvent::SelectionChanged { .. } => false,
+                _ => true,
+            });
+            if emit {
+                effects.events.push(CanvasEvent::SelectionChanged {
+                    selection: selection.clone(),
+                    origin: ChangeOrigin::User,
+                });
+            }
+        }
         if self
             .pointer
             .is_some_and(|pointer| matches!(pointer, HeldPointer::Gesture(_)))
@@ -135,6 +164,7 @@ impl CanvasEngine {
             if self.controller.is_connecting() {
                 self.ensure_hit_plan(target);
             }
+            let layout = self.gesture_layout_geometry(target);
             let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
             let auto_pan = self.controller.on_tick(
                 target,
@@ -143,11 +173,16 @@ impl CanvasEngine {
                 sample,
                 &policy,
                 Some(&validator),
-                self.hit_plan.as_ref(),
+                GestureHits {
+                    plan: self.hit_plan.as_ref(),
+                    layout: layout.as_ref(),
+                },
             );
             effects.events.extend(auto_pan.events);
             effects.redraw |= auto_pan.redraw;
             effects.apply_outcome = auto_pan.apply_outcome;
+        } else if layout_changed {
+            self.refresh_drop_preview(target);
         }
         effects
     }
@@ -167,6 +202,13 @@ impl CanvasEngine {
             self.report_outcome(&mut effects, ApplyOutcome::Rejected(CommitError::ReadOnly));
             return effects;
         }
+        let layout = if matches!(&input, ExternalDragInput::Enter { .. })
+            || self.controller.is_external_dragging()
+        {
+            self.animated_hit_geometry(target)
+        } else {
+            None
+        };
         let mut effects = match input {
             ExternalDragInput::Enter { payload_id, sample } => {
                 self.cancel_gesture();
@@ -174,19 +216,24 @@ impl CanvasEngine {
                 self.last_sample = Some(sample);
                 self.gesture_stamp = Some(stamp);
                 self.animator.cancel();
-                self.controller
-                    .on_external_drag_enter(target, &self.view, sample, payload_id)
+                self.controller.on_external_drag_enter(
+                    target,
+                    &self.view,
+                    sample,
+                    payload_id,
+                    layout.as_ref(),
+                )
             }
             ExternalDragInput::Move(sample) if self.controller.is_external_dragging() => {
                 self.set_viewport_size(sample.viewport_size);
                 self.last_sample = Some(sample);
                 self.controller
-                    .on_external_drag_move(target, &self.view, sample)
+                    .on_external_drag_move(target, &self.view, sample, layout.as_ref())
             }
             ExternalDragInput::Drop(sample) => {
                 self.set_viewport_size(sample.viewport_size);
                 self.controller
-                    .on_external_drag_drop(target, &self.view, sample)
+                    .on_external_drag_drop(target, &self.view, sample, layout.as_ref())
             }
             ExternalDragInput::Cancel => self.controller.on_external_drag_cancel(),
             ExternalDragInput::Move(_) => CanvasEffects::default(),
@@ -261,6 +308,7 @@ impl CanvasEngine {
             }
             CanvasKeyAction::DeleteSelection => {
                 self.cancel_gesture();
+                self.view.prune_node_selection();
             }
             _ => {}
         }
@@ -326,8 +374,11 @@ impl CanvasEngine {
                 self.clipboard_command(target, shortcut == HostShortcut::Duplicate)
             }
             HostShortcut::Copy => {
-                target.copy_selection(&self.selected_visible_nodes());
-                CanvasEffects::default()
+                let mut effects = CanvasEffects::default();
+                if target.copy_selection(&self.selected_visible_nodes()) {
+                    effects.events.push(CanvasEvent::ClipboardCopied);
+                }
+                effects
             }
             HostShortcut::SelectAll => self.key_action(target, CanvasKeyAction::SelectAll),
             HostShortcut::FitView => {

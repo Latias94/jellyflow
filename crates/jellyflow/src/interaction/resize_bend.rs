@@ -58,7 +58,7 @@ impl CanvasController {
                 start_canvas,
             },
         };
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
         CanvasEffects {
             events,
             cursor: self.cursor_hint(),
@@ -120,7 +120,7 @@ impl CanvasController {
                 fitted_containers: Default::default(),
             },
         };
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
         CanvasEffects {
             events,
             cursor: self.cursor_hint(),

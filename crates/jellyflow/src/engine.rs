@@ -10,12 +10,13 @@ mod pointer;
 use rustc_hash::FxHashMap;
 
 use crate::interaction::CanvasController;
+use crate::view::LiveGeometry;
 use crate::{
     CanvasEffects, CanvasPoint, CanvasProfile, CanvasView, EdgeId, EmphasisMode,
     GraphCommandTarget, GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan,
     InteractionPresentation, LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId,
-    PointerButton, PointerSample, PortId, Selection, SelectionMode, ToolMode, ViewPoint, ViewSize,
-    ViewState, ViewportAnimator, ViewportHistory,
+    PointerButton, PointerSample, PortId, SceneSettings, Selection, SelectionMode, ToolMode,
+    ViewPoint, ViewSize, ViewState, ViewportAnimator, ViewportHistory,
 };
 
 use self::clicks::ClickTracker;
@@ -141,6 +142,16 @@ impl CanvasEngine {
     #[must_use]
     pub const fn profile(&self) -> &CanvasProfile {
         &self.controller.profile
+    }
+
+    /// Updates scene and hit settings while keeping the active gesture and animation.
+    pub fn set_scene_settings(&mut self, scene: SceneSettings) {
+        if self.controller.profile.scene != scene {
+            self.controller.profile.scene = scene;
+            self.view
+                .set_min_measured_port_hit_size(scene.min_measured_port_hit_size_px);
+            self.invalidate_frame();
+        }
     }
 
     pub fn set_profile(&mut self, profile: CanvasProfile) -> CanvasEffects {
@@ -281,16 +292,37 @@ impl CanvasEngine {
         let mut presentation = self.controller.presentation(source, &self.view);
         presentation.gesture_active |= self.pointer.is_some();
         if self.layout_animator.is_active() {
-            for (id, pos) in self.layout_animator.visual_overrides() {
-                presentation.node_visual_overrides.entry(id).or_insert(pos);
-            }
-            for (id, size) in self.layout_animator.size_overrides() {
-                presentation.node_size_overrides.entry(id).or_insert(size);
-            }
+            self.add_layout_overrides(&mut presentation);
             self.controller
                 .refresh_connection_preview(source, &self.view, &mut presentation);
         }
         presentation
+    }
+
+    fn add_layout_overrides(&self, presentation: &mut InteractionPresentation) {
+        for (id, pos) in self.layout_animator.visual_overrides() {
+            presentation.node_visual_overrides.entry(id).or_insert(pos);
+        }
+        for (id, size) in self.layout_animator.size_overrides() {
+            presentation.node_size_overrides.entry(id).or_insert(size);
+        }
+    }
+
+    fn animated_hit_geometry<S: GraphSource + ?Sized>(&self, source: &S) -> Option<LiveGeometry> {
+        if !self.layout_animator.is_active() {
+            return None;
+        }
+        let mut presentation = InteractionPresentation::default();
+        self.add_layout_overrides(&mut presentation);
+        Some(self.view.live_geometry(source, &presentation))
+    }
+
+    fn gesture_layout_geometry<S: GraphSource + ?Sized>(&self, source: &S) -> Option<LiveGeometry> {
+        if self.controller.queries_layout_geometry() {
+            self.animated_hit_geometry(source)
+        } else {
+            None
+        }
     }
 
     /// Evaluates a port against the active wire, using the target's connection validator.

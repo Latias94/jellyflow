@@ -23,7 +23,7 @@ use crate::profile::{CanvasProfile, ConnectTriggerMode};
 use crate::routing::{EdgeEndpointPosition, bezier_edge_path, resolve_anchor_position};
 use crate::scene::{HitPlan, HitTarget};
 use crate::store::{ApplyOutcome, CommitError, EdgeFacts, GraphSource};
-use crate::view::{CanvasView, Selection, SelectionMode};
+use crate::view::{CanvasView, LiveGeometry, Selection, SelectionMode};
 use crate::viewport::{ViewportTransform, pan_viewport};
 
 use self::connect::CycleReachCache;
@@ -185,12 +185,18 @@ pub(crate) struct CanvasController {
     pub profile: CanvasProfile,
     pub tool_mode: ToolMode,
     mode: InteractionMode,
-    last_sample: Option<(PointerSample, ViewportTransform)>,
+    last_sample: Option<(PointerSample, ViewportTransform, u64)>,
     hovered_node: Option<NodeId>,
     hovered_backdrop_interior: bool,
     hovered_chrome_cursor: Option<CursorHint>,
     hovered_edge: Option<EdgeId>,
     hovered_port: Option<PortId>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GestureHits<'a> {
+    pub plan: Option<&'a HitPlan>,
+    pub layout: Option<&'a LiveGeometry>,
 }
 
 impl Default for CanvasController {
@@ -216,6 +222,21 @@ impl CanvasController {
 
     pub fn is_idle(&self) -> bool {
         matches!(self.mode, InteractionMode::Idle)
+    }
+
+    pub fn has_drop_preview(&self) -> bool {
+        matches!(
+            self.mode,
+            InteractionMode::DraggingNodes(_) | InteractionMode::ExternalDragging { .. }
+        )
+    }
+
+    pub fn queries_layout_geometry(&self) -> bool {
+        self.has_drop_preview()
+            || matches!(
+                self.mode,
+                InteractionMode::PendingClick { .. } | InteractionMode::CuttingEdges { .. }
+            )
     }
 
     pub(crate) fn has_document_gesture(&self) -> bool {
@@ -282,7 +303,8 @@ impl CanvasController {
             return self.idle_output();
         }
         let (node, edge, port, chrome_cursor) = match target {
-            HitTarget::Node(node) | HitTarget::DropBadge(node, _) => (Some(node), None, None, None),
+            HitTarget::Node(node) => (hover_bridge.or(Some(node)), None, None, None),
+            HitTarget::DropBadge(node, _) => (Some(node), None, None, None),
             HitTarget::Port(port) => (
                 source.port(port).map(|facts| facts.node),
                 None,
@@ -400,19 +422,21 @@ impl CanvasController {
         effects
     }
 
-    fn track_pointer(&mut self, sample: PointerSample, viewport: ViewportTransform) {
-        self.last_sample = Some((sample, viewport));
+    fn track_pointer(&mut self, sample: PointerSample, view: &CanvasView) {
+        self.last_sample = Some((sample, view.viewport, view.scene_rev()));
     }
 
-    fn was_sampled(&self, sample: PointerSample, viewport: ViewportTransform) -> bool {
-        self.last_sample.is_some_and(|(last, transform)| {
-            transform == viewport
-                && last.view_pos == sample.view_pos
-                && last.button == sample.button
-                && last.modifiers == sample.modifiers
-                && last.viewport_size == sample.viewport_size
-                && last.click_count == sample.click_count
-        })
+    fn was_sampled(&self, sample: PointerSample, view: &CanvasView) -> bool {
+        self.last_sample
+            .is_some_and(|(last, transform, scene_rev)| {
+                transform == view.viewport
+                    && scene_rev == view.scene_rev()
+                    && last.view_pos == sample.view_pos
+                    && last.button == sample.button
+                    && last.modifiers == sample.modifiers
+                    && last.viewport_size == sample.viewport_size
+                    && last.click_count == sample.click_count
+            })
     }
 
     fn panned_viewport(&self, view: &CanvasView, delta: ViewDelta) -> Option<ViewportTransform> {
@@ -456,7 +480,7 @@ impl CanvasController {
         sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-        hit_plan: Option<&HitPlan>,
+        hits: GestureHits<'_>,
     ) -> CanvasEffects {
         if policy.is_read_only() && self.has_document_gesture() {
             return self.reject_read_only();
@@ -471,7 +495,7 @@ impl CanvasController {
             return self.idle_output();
         };
         view.viewport = next;
-        let mut effects = self.on_pointer_move(source, view, sample, policy, validator, hit_plan);
+        let mut effects = self.on_pointer_move(source, view, sample, policy, validator, hits);
         effects.events.push(CanvasEvent::ViewportChanged {
             viewport: next,
             origin: ChangeOrigin::User,

@@ -6,9 +6,8 @@ use crate::geometry::{CanvasPoint, ViewDelta, ViewPoint};
 use crate::input::{CanvasEffects, PointerSample};
 use crate::policy::{ConnectionValidator, GraphPolicy};
 use crate::profile::CanvasProfile;
-use crate::scene::HitPlan;
 use crate::store::GraphSource;
-use crate::view::{CanvasView, Selection};
+use crate::view::{CanvasView, LiveGeometry, Selection};
 
 use super::connect::resolve_connection_target;
 use super::container_fit::{expanded_containers, translated_rects};
@@ -22,7 +21,7 @@ use super::snap::{
 };
 use super::{
     AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, ChangeOrigin, ConnectPhase,
-    DragSubject, DropIntent, InteractionMode, NodeDrag, ResizeHandle, ResizeState,
+    DragSubject, DropIntent, GestureHits, InteractionMode, NodeDrag, ResizeHandle, ResizeState,
     edge_effectively_visible,
 };
 
@@ -34,9 +33,9 @@ impl CanvasController {
         sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-        hit_plan: Option<&HitPlan>,
+        hits: GestureHits<'_>,
     ) -> CanvasEffects {
-        self.advance_pointer(source, view, sample, policy, validator, hit_plan, false)
+        self.advance_pointer(source, view, sample, policy, validator, hits, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -47,7 +46,7 @@ impl CanvasController {
         sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-        hit_plan: Option<&HitPlan>,
+        hits: GestureHits<'_>,
         releasing: bool,
     ) -> CanvasEffects {
         let pos = sample.view_pos;
@@ -73,14 +72,14 @@ impl CanvasController {
             | InteractionMode::PendingBend { .. }
             | InteractionMode::PendingMarquee { .. }
             | InteractionMode::PendingLasso { .. } => {
-                self.track_pointer(sample, view.viewport);
+                self.track_pointer(sample, view);
                 return self.idle_output();
             }
             InteractionMode::ExternalDragging { .. } => {
-                return self.on_external_drag_move(source, view, sample);
+                return self.on_external_drag_move(source, view, sample, hits.layout);
             }
             InteractionMode::DraggingNodes(state) => {
-                state.update(source, view, sample, canvas_pos, self.profile);
+                state.update(source, view, sample, canvas_pos, self.profile, hits.layout);
             }
             InteractionMode::ResizingNode(state) => {
                 state.update(source, view, sample, canvas_pos, settings);
@@ -109,7 +108,7 @@ impl CanvasController {
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
                 let Some(next) = self.panned_viewport(view, delta) else {
-                    self.track_pointer(sample, view.viewport);
+                    self.track_pointer(sample, view);
                     return self.idle_output();
                 };
                 view.viewport = next;
@@ -164,15 +163,19 @@ impl CanvasController {
                 };
                 if prev != canvas_pos && prev.distance_to(canvas_pos) >= min_step {
                     hit_edges.extend(
-                        view.edges_crossing_segment(source, prev, canvas_pos)
-                            .into_iter()
-                            .filter(|&id| {
-                                !view.is_edge_proxied(id)
-                                    && source.edge(id).is_some_and(|edge| {
-                                        edge_effectively_visible(view, &edge)
-                                            && policy.edge_deletable(&edge)
-                                    })
-                            }),
+                        view.live_edges_crossing_segment(
+                            source,
+                            prev,
+                            canvas_pos,
+                            hits.layout.map(|geometry| &geometry.edges),
+                        )
+                        .into_iter()
+                        .filter(|&id| {
+                            source.edge(id).is_some_and(|edge| {
+                                edge_effectively_visible(view, &edge)
+                                    && policy.edge_deletable(&edge)
+                            })
+                        }),
                     );
                     polyline.push(canvas_pos);
                 }
@@ -200,7 +203,7 @@ impl CanvasController {
                         settings.connection_drag_threshold_px,
                     );
                     if !*dragged {
-                        self.track_pointer(sample, view.viewport);
+                        self.track_pointer(sample, view);
                         return self.idle_output();
                     }
                 }
@@ -219,14 +222,14 @@ impl CanvasController {
                     policy,
                     validator,
                     self.profile,
-                    hit_plan,
+                    hits.plan,
                 );
             }
         }
         if selection_before.is_some_and(|before| before != view.selection) {
             events.push(selection_changed(&view.selection));
         }
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
         CanvasEffects {
             events,
             redraw: true,
@@ -397,6 +400,7 @@ impl NodeDrag {
         sample: PointerSample,
         canvas_pos: CanvasPoint,
         profile: CanvasProfile,
+        layout: Option<&LiveGeometry>,
     ) {
         let mut raw = canvas_pos - self.start_canvas;
         let locked_axis = sample.modifiers.shift.then(|| {
@@ -465,6 +469,7 @@ impl NodeDrag {
             rules,
             sample.modifiers,
             view.viewport.zoom,
+            layout,
         );
         let merge = matches!(preview.intent, DropIntent::MergeInto { .. });
         let container = if merge { None } else { container };

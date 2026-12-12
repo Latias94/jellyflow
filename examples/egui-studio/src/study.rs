@@ -366,7 +366,6 @@ impl StudyScene {
                 parent: id,
                 before_node,
                 after_node,
-                sibling_order,
                 ..
             } => {
                 parent = id;
@@ -374,7 +373,6 @@ impl StudyScene {
                     .or(after_node)
                     .and_then(|id| graph.nodes.get(&id))
                     .map_or(BranchSide::Auto, |node| node.branch_side);
-                order = sibling_order;
                 true
             }
             DropIntent::InsideContainer { container: id } => {
@@ -419,6 +417,31 @@ impl StudyScene {
         let mode = self.layout_mode;
         match self.store.transaction(|tx| {
             tx.add_node_with_ports(node, [])?;
+            if let DropIntent::InsertSibling {
+                before_node,
+                after_node,
+                ..
+            } = intent
+            {
+                let mut siblings: Vec<_> = tx
+                    .graph()
+                    .nodes
+                    .values()
+                    .filter(|node| node.id != id && node.branch_parent == parent)
+                    .map(|node| (node.sibling_order, node.id))
+                    .collect();
+                siblings.sort_unstable();
+                let mut ordered: Vec<_> = siblings.into_iter().map(|(_, id)| id).collect();
+                let slot = before_node
+                    .and_then(|before| ordered.iter().position(|&node| node == before))
+                    .map(|index| index + 1)
+                    .or_else(|| {
+                        after_node.and_then(|after| ordered.iter().position(|&node| node == after))
+                    })
+                    .unwrap_or(ordered.len());
+                ordered.insert(slot, id);
+                tx.reorder_siblings(parent, ordered)?;
+            }
             if reflow {
                 sync_structural_edges(tx)?;
                 let changes = branch_layout_changes(tx.graph(), geometry, mode);
@@ -930,11 +953,14 @@ impl StudyScene {
         if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
             if self.settle_pass == 1 {
                 // Re-run layout once frame-0 canonical card heights have been measured into the view.
-                if apply_mindmap_layout(
-                    &mut self.store,
-                    Some(self.canvas.engine.view()),
-                    self.layout_mode,
-                ) {
+                if !self.store.can_undo()
+                    && !self.store.can_redo()
+                    && apply_mindmap_layout(
+                        &mut self.store,
+                        Some(self.canvas.engine.view()),
+                        self.layout_mode,
+                    )
+                {
                     self.store.clear_history();
                     self.canvas.engine.sync(&self.store);
                 }

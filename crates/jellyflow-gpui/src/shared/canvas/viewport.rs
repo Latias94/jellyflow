@@ -309,7 +309,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
         let changed = self.engine.borrow_mut().set_focus_root(source, root);
         if changed {
-            self.active_external_drag = None;
+            self.suppress_external_drag();
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::FocusRootChanged {
                 root,
                 origin: ChangeOrigin::Programmatic,

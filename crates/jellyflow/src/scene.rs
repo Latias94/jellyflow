@@ -10,7 +10,7 @@ use rustc_hash::FxHashSet;
 use crate::geometry::include_canvas_rect;
 use crate::model::{EdgeKind, EdgeMarkerKind, NodeSizing, normalized_origin};
 use crate::view::{
-    NodeEmphasis, has_visual_override, shared_edge_translation, visual_node_ids,
+    LiveGeometry, NodeEmphasis, has_visual_override, shared_edge_translation, visual_node_ids,
     visual_position_size,
 };
 use crate::{
@@ -59,6 +59,9 @@ pub struct RenderLayoutOptions {
     pub overview_zoom_threshold: Option<f32>,
     /// Includes a label anchor for unlabeled edges when an adapter supplies a custom renderer.
     pub include_unlabeled_edge_labels: bool,
+    pub show_resize_handles: bool,
+    pub show_bend_handles: bool,
+    pub show_reconnect_knobs: bool,
     pub min_resize_handle_extent_px: f32,
     pub reconnect_knob_min_span_px: f32,
     pub reconnect_knob_inset_px: f32,
@@ -73,6 +76,9 @@ impl Default for RenderLayoutOptions {
             compact_zoom_threshold: None,
             overview_zoom_threshold: None,
             include_unlabeled_edge_labels: false,
+            show_resize_handles: true,
+            show_bend_handles: true,
+            show_reconnect_knobs: true,
             min_resize_handle_extent_px: 28.0,
             reconnect_knob_min_span_px: 48.0,
             reconnect_knob_inset_px: 14.0,
@@ -521,7 +527,8 @@ impl CanvasView {
                 .bending_edge
                 .filter(|b| b.edge == edge)
                 .map_or(facts.route, |b| b.route);
-            let has_bend_handle = !policy.is_read_only()
+            let has_bend_handle = options.show_bend_handles
+                && !policy.is_read_only()
                 && selected
                 && !route.proxied
                 && effective_route.supports_bend_handle();
@@ -552,7 +559,7 @@ impl CanvasView {
                     });
                 }
             }
-            if selected && !route.proxied {
+            if options.show_reconnect_knobs && selected && !route.proxied {
                 push_reconnect_knobs(
                     &mut plan.reconnect_knobs,
                     policy,
@@ -660,6 +667,32 @@ impl CanvasView {
         edges
     }
 
+    pub(crate) fn live_geometry<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        presentation: &InteractionPresentation,
+    ) -> LiveGeometry {
+        let mut active_edges = self.incident_route_ids(visual_node_ids(presentation));
+        active_edges.extend(presentation.bending_edge.map(|bend| bend.edge));
+        let mut edges = active_edges
+            .into_iter()
+            .map(|edge| {
+                let route = source
+                    .edge(edge)
+                    .and_then(|facts| self.scene_edge_route(source, &facts, presentation))
+                    .map(Cow::into_owned);
+                (edge, route)
+            })
+            .collect::<crate::view::LiveEdgeRoutes>();
+        if let Some(hidden) = reconnecting_edge(presentation) {
+            edges.insert(hidden, None);
+        }
+        LiveGeometry {
+            nodes: self.live_node_overrides(presentation),
+            edges,
+        }
+    }
+
     fn scene_edge_route<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -731,7 +764,8 @@ impl CanvasView {
 
 fn shows_resize_handles(rect: ViewRect, options: RenderLayoutOptions) -> bool {
     let extent = options.min_resize_handle_extent_px;
-    rect.is_positive_finite()
+    options.show_resize_handles
+        && rect.is_positive_finite()
         && extent.is_finite()
         && rect.size.width >= extent.max(0.0)
         && rect.size.height >= extent.max(0.0)

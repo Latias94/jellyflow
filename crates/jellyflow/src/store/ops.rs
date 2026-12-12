@@ -636,6 +636,19 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         data: E,
     ) -> ExecResult<(EdgeId, Vec<EdgeId>), N, E, P> {
         let (src, dst, replaced_ids) = self.resolve_connection(a, b, kind, None)?;
+        let added = self.new_connection_edge(src, dst, kind, data);
+        let id = added.id;
+        let op = self.exec_insert_connection(added, &replaced_ids);
+        Ok(((id, replaced_ids), op))
+    }
+
+    pub(super) fn new_connection_edge(
+        &self,
+        src: ConnectionEndpoint,
+        dst: ConnectionEndpoint,
+        kind: EdgeKind,
+        data: E,
+    ) -> Edge<E> {
         let mut added =
             Edge::with_anchors(src.node, src.anchor, dst.node, dst.anchor, data).with_kind(kind);
         if let Some(route) = self.default_edge_route {
@@ -647,9 +660,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if let Some(marker) = self.default_edge_target_marker {
             added.target_marker = marker;
         }
-        let id = added.id;
-        let op = self.exec_insert_connection(added, &replaced_ids);
-        Ok(((id, replaced_ids), op))
+        added
     }
 
     pub(super) fn resolve_connection(

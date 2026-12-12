@@ -62,6 +62,7 @@ impl ContainerFitOptions {
 pub struct ContainerFitGeometry {
     base: LayoutGeometry,
     proposed: Option<ProposedNodes>,
+    restore_pinned_moves: bool,
     pinned_nodes: BTreeSet<NodeId>,
     anchor_node: Option<NodeId>,
 }
@@ -109,6 +110,7 @@ impl ContainerFitGeometry {
                 .map(|&(id, pos)| (id, ProposedNode { pos, size: None }))
                 .collect(),
         );
+        geometry.restore_pinned_moves = true;
         geometry
     }
 
@@ -125,6 +127,7 @@ impl ContainerFitGeometry {
             proposed: Some(result.proposed_nodes(source)),
             pinned_nodes: result.pinned_nodes.clone(),
             anchor_node: result.anchor_node,
+            ..Self::default()
         }
     }
 
@@ -156,6 +159,16 @@ pub fn fit_containers<S: GraphSource + ?Sized>(
         true,
     );
     let mut moves = Vec::new();
+    if geometry.restore_pinned_moves
+        && let Some(proposed) = &geometry.proposed
+    {
+        moves.extend(options.pinned_containers.iter().filter_map(|&id| {
+            let placed = proposed.get(&id)?;
+            let node = source.node(id)?;
+            (node.is_container && node.pos.is_finite() && placed.pos != node.pos)
+                .then_some((id, node.pos))
+        }));
+    }
     let mut sizes = Vec::new();
     for (id, fit) in fitted {
         let (Some(fit), Some(node)) = (fit, source.node(id)) else {
@@ -236,7 +249,17 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
         let rect = match placed {
             Some(placed) if !pinned => current.and_then(|rect| {
                 let pos = if anchored { node.pos } else { placed.pos };
-                rect_at(pos, placed.size.unwrap_or(rect.size), node.origin)
+                let size = placed
+                    .size
+                    .filter(|_| {
+                        node.is_container
+                            || base
+                                .node_sizes
+                                .get(&node.id)
+                                .is_none_or(|size| !size.is_positive_finite())
+                    })
+                    .unwrap_or(rect.size);
+                rect_at(pos, size, node.origin)
             }),
             _ => current,
         };

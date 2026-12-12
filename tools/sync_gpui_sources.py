@@ -4,8 +4,12 @@ import argparse
 from pathlib import Path
 
 
-def files_under(root: Path) -> set[Path]:
-    return {path.relative_to(root) for path in root.rglob("*") if path.is_file()}
+def rust_files_under(root: Path) -> set[Path]:
+    return {
+        path.relative_to(root)
+        for path in root.rglob("*.rs")
+        if path.is_file() and path.suffix == ".rs"
+    }
 
 
 def main() -> int:
@@ -19,8 +23,8 @@ def main() -> int:
     if not source.is_dir():
         parser.error(f"missing canonical source directory: {source}")
 
-    canonical = files_under(source)
-    generated = files_under(mirror)
+    canonical = rust_files_under(source)
+    generated = rust_files_under(mirror)
     drift = False
     for relative in sorted(generated - canonical):
         if args.check:

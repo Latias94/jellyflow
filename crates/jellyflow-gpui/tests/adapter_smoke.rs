@@ -1,16 +1,19 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, InteractiveElement as _,
-    Keystroke, Modifiers, ParentElement as _, Point, StatefulInteractiveElement as _, Styled as _,
-    TestAppContext, VisualTestContext, div, hsla, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Context, EmptyView, Entity, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, Keystroke, Modifiers, MouseButton,
+    ParentElement as _, Point, Render, StatefulInteractiveElement as _, Styled as _,
+    TestAppContext, VisualTestContext, Window, div, hsla, point, px, size,
 };
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasInput, CanvasPoint, ChangeBatch, CommitError, Edge,
     EdgeAnchor, EdgeFacts, ExternalDragInput, Graph, GraphChange, GraphCommandTarget,
-    GraphRevisions, GraphSource, GraphStore, HandlePosition, Node, NodeFacts, NodeId, NodeSizing,
-    Port, PortDirection, PortFacts, PortId, ToolMode, ViewportTransform, ViewportTransition,
+    GraphRevisions, GraphSource, GraphStore, HandlePosition, InputPreset, Node, NodeFacts, NodeId,
+    NodeSizing, Port, PortDirection, PortFacts, PortId, ToolMode, ViewportTransform,
+    ViewportTransition,
 };
 use jellyflow_gpui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload, FlowCanvas,
@@ -29,6 +32,47 @@ fn mount_canvas<S: GraphCommandTarget + 'static>(
     let mut vcx = VisualTestContext::from_window(handle, cx);
     vcx.refresh().expect("refresh test window");
     (handle, vcx, canvas)
+}
+
+struct CanvasWithSidePane {
+    canvas: Entity<FlowCanvas<GraphStore>>,
+    side_focus: FocusHandle,
+}
+
+impl Render for CanvasWithSidePane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .id("drag-source")
+                    .w(px(120.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .track_focus(&self.side_focus)
+                    .on_drag(
+                        ExternalDragPayload::new("excerpt", "Title", "Body"),
+                        |_, _, _, cx| cx.new(|_| EmptyView),
+                    ),
+            )
+            .child(div().flex_1().h_full().child(self.canvas.clone()))
+    }
+}
+
+fn mount_with_side_pane(
+    cx: &mut TestAppContext,
+    canvas: Entity<FlowCanvas<GraphStore>>,
+) -> (AnyWindowHandle, VisualTestContext, FocusHandle) {
+    let side_focus = cx.update(|cx| cx.focus_handle());
+    let window = cx.open_window(size(px(900.0), px(640.0)), {
+        let side_focus = side_focus.clone();
+        move |_, _| CanvasWithSidePane { canvas, side_focus }
+    });
+    let handle = window.into();
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.refresh().unwrap();
+    (handle, vcx, side_focus)
 }
 
 #[test]
@@ -385,9 +429,7 @@ fn inverted_zoom_bounds_do_not_panic_on_programmatic_zoom_by(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn embedded_focusable_child_receives_backspace_without_deleting_canvas_selection(
-    cx: &mut TestAppContext,
-) {
+fn clicking_embedded_editor_yields_backspace_and_delete_to_the_editor(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let node_id = graph.add_node(
         Node::new(
@@ -400,44 +442,115 @@ fn embedded_focusable_child_receives_backspace_without_deleting_canvas_selection
     let store = cx.new(|_| GraphStore::new(graph));
     let child_focus = cx.update(|cx| cx.focus_handle());
     let child_focus_render = child_focus.clone();
+    let editor_keys = Rc::new(RefCell::new(Vec::<String>::new()));
+    let render_keys = editor_keys.clone();
 
     let renderer = node_renderer(
         move |_src: &Entity<GraphStore<String, (), ()>>, _ctx, _window, _cx| {
+            let focus = child_focus_render.clone();
+            let keys = render_keys.clone();
             div()
                 .size_full()
-                .track_focus(&child_focus_render)
-                .child("editor")
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    window.focus(&focus, cx)
+                })
+                .child(
+                    div()
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .track_focus(&child_focus_render)
+                        .on_key_down(move |event, _, _| {
+                            keys.borrow_mut().push(event.keystroke.key.clone());
+                        })
+                        .child("editor"),
+                )
         },
     );
     let (window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         FlowCanvas::new("embedded-editor", store.clone(), renderer, cx)
     });
 
-    // Select the card programmatically, then focus the embedded child editor and dispatch Backspace.
     vcx.update(|window, cx| {
         canvas.update(cx, |c, cx| {
             assert!(c.select_node(Some(node_id), cx));
         });
-        window.focus(&child_focus, cx);
+        window.focus(&canvas.read(cx).focus_handle(cx), cx);
     });
-    vcx.refresh().expect("refresh after child focus");
-    vcx.dispatch_keystroke(window, Keystroke::parse("backspace").unwrap());
-    vcx.refresh().expect("refresh after backspace");
+    vcx.refresh().unwrap();
 
-    // Node must still exist because canvas did NOT own keyboard focus.
-    let still_exists = vcx.read(|cx| {
-        canvas
-            .read(cx)
-            .source()
-            .read(cx)
-            .graph()
-            .nodes
-            .contains_key(&node_id)
+    // Click the editor's larger press region outside its native focus hitbox.
+    let editor = point(px(190.0), px(150.0));
+    vcx.simulate_mouse_down(editor, MouseButton::Left, Modifiers::default());
+    vcx.update(|window, cx| {
+        assert!(child_focus.is_focused(window));
+        assert_eq!(canvas.read(cx).engine().captured_button(), None);
     });
-    assert!(
-        still_exists,
-        "Backspace while embedded child editor is focused must NOT delete selected canvas node"
-    );
+    vcx.simulate_mouse_up(editor, MouseButton::Left, Modifiers::default());
+    vcx.refresh().unwrap();
+    for key in ["backspace", "delete"] {
+        vcx.dispatch_keystroke(window, Keystroke::parse(key).unwrap());
+    }
+    assert_eq!(editor_keys.borrow().as_slice(), ["backspace", "delete"]);
+    vcx.read(|cx| {
+        let canvas = canvas.read(cx);
+        assert!(canvas.selection().nodes.contains(&node_id));
+        assert!(
+            canvas
+                .source()
+                .read(cx)
+                .graph()
+                .nodes
+                .contains_key(&node_id)
+        );
+        assert!(!canvas.source().read(cx).can_undo());
+    });
+
+    vcx.update(|window, cx| {
+        window.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |c, cx| c.set_tool_mode(ToolMode::Hand, cx));
+    });
+    vcx.refresh().unwrap();
+    vcx.simulate_mouse_down(editor, MouseButton::Left, Modifiers::default());
+    vcx.update(|window, cx| {
+        let canvas = canvas.read(cx);
+        assert!(canvas.focus_handle(cx).is_focused(window));
+        assert_eq!(
+            canvas.engine().captured_button(),
+            Some(jellyflow::PointerButton::Left)
+        );
+    });
+    vcx.simulate_mouse_up(editor, MouseButton::Left, Modifiers::default());
+}
+
+#[gpui::test]
+fn first_middle_and_right_pan_capture_focus_from_the_side_pane(cx: &mut TestAppContext) {
+    let store = cx.new(|_| GraphStore::new(Graph::new()));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size_full());
+    let canvas = cx.new(|cx| {
+        FlowCanvas::new("pan-canvas", store, renderer, cx)
+            .with_input_preset(InputPreset::Blueprint)
+            .with_context_menu(true)
+    });
+    let (_, mut vcx, side_focus) = mount_with_side_pane(cx, canvas.clone());
+    let start = point(px(400.0), px(300.0));
+    let end = point(px(480.0), px(340.0));
+    for button in [MouseButton::Middle, MouseButton::Right] {
+        vcx.update(|window, cx| window.focus(&side_focus, cx));
+        vcx.refresh().unwrap();
+        let before = vcx.read(|cx| canvas.read(cx).viewport().pan);
+        vcx.simulate_mouse_down(start, button, Modifiers::default());
+        vcx.update(|window, cx| assert!(canvas.read(cx).focus_handle(cx).is_focused(window)));
+        vcx.simulate_mouse_move(end, Some(button), Modifiers::default());
+        vcx.simulate_mouse_up(end, button, Modifiers::default());
+        vcx.read(|cx| {
+            let canvas = canvas.read(cx);
+            assert_eq!(
+                canvas.viewport().pan,
+                CanvasPoint::new(before.x + 80.0, before.y + 40.0)
+            );
+            assert_eq!(canvas.engine().captured_button(), None);
+        });
+    }
 }
 
 #[gpui::test]
@@ -677,6 +790,134 @@ fn external_drag_cancel_clears_preview_and_stops_auto_pan_ticks(cx: &mut TestApp
         preview_after.is_none(),
         "external drag cancel must clear preview"
     );
+}
+
+fn begin_native_excerpt_drag(vcx: &mut VisualTestContext) {
+    let start = point(px(30.0), px(100.0));
+    vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(
+        point(px(70.0), px(100.0)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    assert!(vcx.read(|cx| cx.has_active_drag()));
+}
+
+#[gpui::test]
+fn native_external_drop_cannot_reenter_after_document_swap(cx: &mut TestAppContext) {
+    let store = cx.new(|_| GraphStore::new(Graph::new()));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size_full());
+    let canvas = cx.new(|cx| FlowCanvas::new("native-drop", store.clone(), renderer, cx));
+    let (window, mut vcx, side_focus) = mount_with_side_pane(cx, canvas.clone());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    vcx.update(|_, cx| {
+        let events = events.clone();
+        let store = store.clone();
+        cx.subscribe(&canvas, move |_, event, cx| {
+            events.borrow_mut().push(event.clone());
+            if let FlowCanvasEvent::ExternalDrop { canvas_pos, .. } = event {
+                store.update(cx, |store, cx| {
+                    store
+                        .add_node(Node::new("dropped excerpt", *canvas_pos, ()))
+                        .unwrap();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    });
+    let position = point(px(500.0), px(300.0));
+    let outside_canvas = point(px(70.0), px(300.0));
+    let has_drop_preview = |cx: &gpui::App| {
+        canvas
+            .read(cx)
+            .engine()
+            .presentation(store.read(cx))
+            .drop_preview
+            .is_some()
+    };
+    for (leave_before_swap, move_after_swap) in [(false, false), (false, true), (true, true)] {
+        vcx.refresh().unwrap();
+        begin_native_excerpt_drag(&mut vcx);
+        vcx.simulate_mouse_move(position, Some(MouseButton::Left), Modifiers::default());
+        assert!(vcx.read(has_drop_preview));
+        if leave_before_swap {
+            vcx.simulate_mouse_move(
+                outside_canvas,
+                Some(MouseButton::Left),
+                Modifiers::default(),
+            );
+            assert!(!vcx.read(has_drop_preview));
+        }
+
+        let mut document = Graph::new();
+        document.add_node(
+            Node::new("other document", CanvasPoint::new(100.0, 100.0), ())
+                .with_sizing(NodeSizing::fixed(140.0, 90.0)),
+        );
+        let expected = document.clone();
+        vcx.update(|_, cx| {
+            store.update(cx, |store, cx| {
+                *store = GraphStore::new(document);
+                cx.notify();
+            });
+        });
+        vcx.refresh().unwrap();
+        assert!(!vcx.read(has_drop_preview));
+        let revisions = vcx.read(|cx| store.read(cx).revisions());
+        events.borrow_mut().clear();
+        if move_after_swap {
+            vcx.simulate_mouse_move(position, Some(MouseButton::Left), Modifiers::default());
+            assert!(!vcx.read(has_drop_preview));
+        }
+
+        assert!(vcx.read(|cx| cx.has_active_drag()));
+        vcx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+        assert!(events.borrow().is_empty());
+        vcx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(store.graph(), &expected);
+            assert_eq!(store.revisions(), revisions);
+            assert!(!store.can_undo());
+            assert!(!store.can_redo());
+            assert!(!cx.has_active_drag());
+        });
+    }
+
+    vcx.refresh().unwrap();
+    begin_native_excerpt_drag(&mut vcx);
+    vcx.simulate_mouse_move(position, Some(MouseButton::Left), Modifiers::default());
+    assert!(vcx.read(has_drop_preview));
+    vcx.simulate_mouse_move(
+        outside_canvas,
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    assert!(!vcx.read(has_drop_preview));
+    vcx.simulate_mouse_move(position, Some(MouseButton::Left), Modifiers::default());
+    assert!(vcx.read(has_drop_preview));
+    vcx.update(|window, _| assert!(side_focus.is_focused(window)));
+    events.borrow_mut().clear();
+    vcx.dispatch_keystroke(window, Keystroke::parse("escape").unwrap());
+    assert!(!vcx.read(has_drop_preview));
+    vcx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+    assert!(events.borrow().is_empty());
+
+    // A new drag of the same excerpt can drop here even before a native Move enters the canvas.
+    vcx.refresh().unwrap();
+    begin_native_excerpt_drag(&mut vcx);
+    assert!(!vcx.read(has_drop_preview));
+    vcx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|event| matches!(event, FlowCanvasEvent::ExternalDrop { .. }))
+            .count(),
+        1,
+    );
+    assert!(vcx.read(|cx| store.read(cx).can_undo()));
+    assert_eq!(vcx.read(|cx| store.read(cx).graph().nodes.len()), 2);
 }
 
 fn secondary_keystroke(key: &str, shift: bool) -> Keystroke {
@@ -976,7 +1217,25 @@ fn clipboard_copy_paste_and_duplicate_shortcuts_preserve_internal_edges(cx: &mut
         FlowCanvas::new("clipboard-canvas", store, renderer, cx)
     });
 
+    let copies = Rc::new(Cell::new(0));
+    let paste_counts = Rc::new(RefCell::new(Vec::new()));
+    let selection_events = Rc::new(RefCell::new(Vec::new()));
     vcx.update(|window, cx| {
+        let copies = copies.clone();
+        let paste_counts = paste_counts.clone();
+        let selection_events = selection_events.clone();
+        cx.subscribe(&canvas, move |_, event, _| match event {
+            FlowCanvasEvent::ClipboardCopied => copies.set(copies.get() + 1),
+            FlowCanvasEvent::Engine(CanvasEvent::ClipboardPasted { nodes, edges }) => {
+                paste_counts.borrow_mut().push((nodes.len(), edges.len()));
+            }
+            FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
+                selection,
+                origin: jellyflow::ChangeOrigin::User,
+            }) => selection_events.borrow_mut().push(selection.clone()),
+            _ => {}
+        })
+        .detach();
         window.focus(&canvas.read(cx).focus_handle(cx), cx);
         canvas.update(cx, |c, cx| assert!(c.select_nodes([a, b], cx)));
     });
@@ -984,8 +1243,10 @@ fn clipboard_copy_paste_and_duplicate_shortcuts_preserve_internal_edges(cx: &mut
 
     // Copy and paste the selected nodes and their internal edge through canvas shortcuts.
     vcx.dispatch_keystroke(window, secondary_keystroke("c", false));
+    assert_eq!(copies.get(), 1);
     vcx.dispatch_keystroke(window, secondary_keystroke("v", false));
     vcx.refresh().expect("refresh after paste");
+    let selected_after_paste = vcx.read(|cx| canvas.read(cx).selection());
     let (nodes_after_paste, edges_after_paste) = vcx.read(|cx| {
         let g = canvas.read(cx).source().read(cx).graph();
         (g.nodes.len(), g.edges.len())
@@ -995,11 +1256,13 @@ fn clipboard_copy_paste_and_duplicate_shortcuts_preserve_internal_edges(cx: &mut
     // Duplicate creates another 2 nodes + 1 internal edge.
     vcx.dispatch_keystroke(window, secondary_keystroke("d", false));
     vcx.refresh().expect("refresh after duplicate");
+    let selected_after_duplicate = vcx.read(|cx| canvas.read(cx).selection());
     let (nodes_after_dup, edges_after_dup) = vcx.read(|cx| {
         let g = canvas.read(cx).source().read(cx).graph();
         (g.nodes.len(), g.edges.len())
     });
     assert_eq!((nodes_after_dup, edges_after_dup), (6, 3));
+    assert_eq!(paste_counts.borrow().as_slice(), [(2, 1), (2, 1)]);
 
     // Undo removes the duplicated subgraph cleanly in one step.
     vcx.dispatch_keystroke(window, secondary_keystroke("z", false));
@@ -1009,6 +1272,15 @@ fn clipboard_copy_paste_and_duplicate_shortcuts_preserve_internal_edges(cx: &mut
         (g.nodes.len(), g.edges.len())
     });
     assert_eq!((nodes_after_undo, edges_after_undo), (4, 2));
+    let selected_after_undo = vcx.read(|cx| canvas.read(cx).selection());
+    assert_eq!(
+        selection_events.borrow().as_slice(),
+        [
+            selected_after_paste,
+            selected_after_duplicate,
+            selected_after_undo
+        ],
+    );
 }
 
 #[gpui::test]
@@ -1671,7 +1943,15 @@ fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContex
     let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size(px(100.0)));
     let (_, mut vcx, canvas) =
         mount_canvas(cx, move |cx| FlowCanvas::new("spawn", store, renderer, cx));
+    let measured_events = Rc::new(Cell::new(0usize));
+    let measured_counter = measured_events.clone();
     vcx.update(|window, cx| {
+        cx.subscribe(&canvas, move |_, event, _| {
+            if matches!(event, FlowCanvasEvent::GeometryMeasured) {
+                measured_counter.set(measured_counter.get() + 1);
+            }
+        })
+        .detach();
         cx.set_reduce_motion(false);
         canvas.update(cx, |c, cx| {
             c.toggle_collapse(root, window, cx);
@@ -1687,25 +1967,49 @@ fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContex
             assert!(engine.needs_tick());
         });
     });
-    vcx.update(|_, cx| {
-        canvas.update(cx, |canvas, cx| {
-            let source = canvas.source().clone();
-            let mut engine = canvas.engine_mut();
-            source.update(cx, |source, _| {
-                engine.dispatch(
-                    source,
-                    CanvasInput::Tick { dt_secs: 1.0 },
-                    Default::default(),
+    let mut previous_x = anchor.x;
+    let mut intermediate_frames = 0;
+    for _ in 0..32 {
+        if !vcx.read(|cx| canvas.read(cx).engine().needs_tick()) {
+            break;
+        }
+        vcx.executor().advance_clock(Duration::from_millis(16));
+        assert!(vcx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+        vcx.read(|cx| {
+            let canvas = canvas.read(cx);
+            let source = canvas.source().read(cx);
+            let presentation = canvas.engine().presentation(source);
+            if let Some(pos) = presentation.node_visual_overrides.get(&child) {
+                assert!(
+                    pos.x > previous_x && pos.x < target.x,
+                    "frame position: {pos:?}"
                 );
-                assert!(!engine.needs_tick());
-                assert!(engine.presentation(source).node_visual_overrides.is_empty());
-            });
+                previous_x = pos.x;
+                intermediate_frames += 1;
+            }
+            assert_eq!(source.graph().nodes[&child].pos, target);
         });
+    }
+    assert!(intermediate_frames > 1);
+    vcx.read(|cx| {
+        let canvas = canvas.read(cx);
+        let engine = canvas.engine();
+        assert!(!engine.needs_tick());
+        assert!(
+            engine
+                .presentation(canvas.source().read(cx))
+                .node_visual_overrides
+                .is_empty()
+        );
     });
+    // Settling allows the newly revealed child's first canonical measurement, emitting one
+    // deferred GeometryMeasured notification before the canvas goes completely idle.
+    let measured_before_drain = measured_events.get();
     vcx.update(|window, cx| {
-        window.simulate_next_frame(cx);
+        assert_eq!(window.simulate_next_frame(cx), 1);
         assert_eq!(window.simulate_next_frame(cx), 0);
     });
+    assert_eq!(measured_events.get(), measured_before_drain + 1);
     vcx.update(|window, cx| {
         cx.set_reduce_motion(true);
         canvas.update(cx, |c, cx| {

@@ -40,6 +40,21 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                     }
                 },
             ));
+            // The pane that started a native drag can still hold keyboard focus.
+            let window_id = window.window_handle().window_id();
+            let weak = cx.entity().downgrade();
+            self.window_subscriptions
+                .push(cx.intercept_keystrokes(move |event, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && window.window_handle().window_id() == window_id
+                    {
+                        let _ = weak.update(cx, |canvas, cx| {
+                            if canvas.cancel_external_drag(window, cx) {
+                                cx.stop_propagation();
+                            }
+                        });
+                    }
+                }));
         }
         {
             let mut engine = self.engine.borrow_mut();
@@ -68,9 +83,9 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             edge_anim_phase: self.edge_anim_phase.clone(),
             last_edge_anim_at: self.last_edge_anim_at.clone(),
             press_over_child: self.press_over_child.clone(),
-            has_external_drag: self.active_external_drag.is_some(),
+            has_external_drag: self.active_external_drag.is_some()
+                || self.suppressed_external_drag_id.is_some(),
         };
-        let press_over_child = self.press_over_child.clone();
         div()
             .size_full()
             // Selection layers paint before the input region so canvas-owned presses can
@@ -84,7 +99,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                     .overflow_hidden()
                     .track_focus(&self.focus_handle)
                     .cursor(convert_cursor_hint(self.cursor))
-                    .capture_any_mouse_down(move |_, _, _| press_over_child.set(false))
+                    .capture_any_mouse_down(cx.listener(Self::capture_mouse_down))
                     .on_any_mouse_down(cx.listener(Self::handle_mouse_down))
                     .on_hover(cx.listener(Self::handle_hover))
                     .on_mouse_move(cx.listener(Self::handle_mouse_move))
@@ -403,7 +418,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             edges_animated || preview_animated
         });
         self.schedule_edge_animation(animated, window, cx);
-        self.install_capture_listeners(bounds, window, cx);
+        self.install_capture_listeners(window, cx);
     }
 }
 
@@ -672,7 +687,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         });
     }
 
-    fn install_capture_listeners(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
+    fn install_capture_listeners(&self, window: &mut Window, cx: &App) {
         // Always install the listeners so a press and release between frames still use capture.
         let weak = self.canvas.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -685,12 +700,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         let weak = self.canvas.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase.capture() {
-                let _ = weak.update(cx, |canvas, cx| {
-                    canvas.handle_captured_up(event, window, cx)
-                });
-                if !bounds.contains(&event.position) {
-                    let _ = weak.update(cx, |canvas, cx| canvas.cancel_external_drag(window, cx));
-                }
+                let _ = weak.update(cx, |canvas, cx| canvas.handle_mouse_up(event, window, cx));
             }
         });
         let weak = self.canvas.clone();
@@ -702,7 +712,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         if self.has_external_drag && !cx.has_active_drag() {
             let weak = self.canvas.clone();
             window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |canvas, cx| canvas.cancel_external_drag(window, cx));
+                let _ = weak.update(cx, |canvas, cx| canvas.finish_external_drag(window, cx));
             });
         }
     }

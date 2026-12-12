@@ -391,6 +391,44 @@ mod tests {
     }
 
     #[test]
+    fn study_initial_settle_preserves_undo_and_redo() {
+        for redo_pending in [false, true] {
+            let mut scene = StudyScene::new(false);
+            let ctx = egui::Context::default();
+            let node = scene
+                .store
+                .graph()
+                .nodes
+                .values()
+                .find(|node| node.branch_parent.is_some())
+                .unwrap()
+                .id;
+            let initial = jellyflow::CanvasPoint::new(840.0, 550.0);
+            scene.store.move_nodes([(node, initial)]).unwrap();
+            scene.store.clear_history();
+            run_headless_ui(&ctx, 0.0, |ui| scene.ui_canvas(&ctx, ui));
+
+            let edited = jellyflow::CanvasPoint::new(810.0, 530.0);
+            assert!(scene.store.move_nodes([(node, edited)]).unwrap());
+            if redo_pending {
+                assert!(scene.store.undo());
+            }
+            let revisions = scene.store.revisions();
+            run_headless_ui(&ctx, 0.05, |ui| scene.ui_canvas(&ctx, ui));
+            assert_eq!(scene.store.revisions(), revisions);
+            if redo_pending {
+                assert!(!scene.store.can_undo());
+                assert!(scene.store.redo());
+                assert_eq!(scene.store.graph().nodes[&node].pos, edited);
+            } else {
+                assert!(scene.store.undo());
+                assert_eq!(scene.store.graph().nodes[&node].pos, initial);
+                assert!(!scene.store.can_undo());
+            }
+        }
+    }
+
+    #[test]
     fn shader_shoal_layout_is_idempotent_and_repacks_after_scramble() {
         let mut scene = ShaderScene::new();
         let ctx = egui::Context::default();
@@ -558,5 +596,78 @@ mod tests {
         );
         assert!(scene.store.undo());
         assert_eq!(scene.store.graph().nodes.len(), base_nodes);
+    }
+
+    #[test]
+    fn study_external_sibling_insert_normalizes_adjacent_orders_in_one_undo() {
+        let mut scene = StudyScene::new(false);
+        let ctx = egui::Context::default();
+        for frame in 0..2 {
+            run_headless_ui(&ctx, f64::from(frame) * 0.05, |ui| {
+                scene.ui_canvas(&ctx, ui)
+            });
+        }
+        let graph = scene.store.graph();
+        let parent = graph
+            .nodes
+            .values()
+            .find(|node| node.data.title == "Tri-Axis Topology")
+            .unwrap()
+            .id;
+        let mut siblings: Vec<_> = graph
+            .nodes
+            .values()
+            .filter(|node| node.branch_parent == Some(parent))
+            .map(|node| (node.sibling_order, node.id))
+            .collect();
+        siblings.sort_unstable();
+        let [(0, before), (1, after)] = siblings.as_slice() else {
+            panic!("expected the seed's adjacent sibling orders");
+        };
+        let (before, after) = (*before, *after);
+        let edges = graph.edges.len();
+        let at = jellyflow::CanvasPoint::default();
+        scene.commit_external_drop(
+            jellyflow::DropIntent::InsertSibling {
+                parent: Some(parent),
+                before_node: Some(before),
+                after_node: Some(after),
+                sibling_order: 0,
+                indicator_start: at,
+                indicator_end: at,
+            },
+            at,
+        );
+        let graph = scene.store.graph();
+        let inserted = graph
+            .nodes
+            .values()
+            .find(|node| {
+                node.branch_parent == Some(parent) && node.id != before && node.id != after
+            })
+            .unwrap()
+            .id;
+        assert_eq!(
+            [before, inserted, after].map(|id| graph.nodes[&id].sibling_order),
+            [0, 10, 20]
+        );
+        assert!(graph.edges.values().any(|edge| {
+            (edge.source, edge.target, edge.kind)
+                == (parent, inserted, jellyflow::EdgeKind::Structural)
+        }));
+        assert_eq!(graph.edges.len(), edges + 1);
+        assert!(scene.store.undo());
+        assert!(!scene.store.can_undo());
+        assert!(!scene.store.graph().nodes.contains_key(&inserted));
+        assert_eq!(
+            [before, after].map(|id| scene.store.graph().nodes[&id].sibling_order),
+            [0, 1]
+        );
+        assert_eq!(scene.store.graph().edges.len(), edges);
+        assert!(scene.store.redo());
+        assert_eq!(
+            [before, inserted, after].map(|id| scene.store.graph().nodes[&id].sibling_order),
+            [0, 10, 20]
+        );
     }
 }

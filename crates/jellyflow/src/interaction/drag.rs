@@ -9,11 +9,12 @@ use crate::model::{BranchSide, NodeExtent};
 use crate::policy::GraphPolicy;
 use crate::profile::GestureSettings;
 use crate::store::{GraphChange, GraphSource};
-use crate::view::{CanvasView, SelectionMode};
+use crate::view::{CanvasView, LiveGeometry, SelectionMode};
 
+use super::drop_zone::evaluate_drop_with_container;
 use super::{
     CanvasController, CanvasEvent, ChangeOrigin, DragSubject, DropPolicy, DropPreview,
-    InteractionMode, evaluate_drop_zone,
+    InteractionMode,
 };
 
 impl CanvasController {
@@ -93,7 +94,7 @@ impl CanvasController {
             draggable: policy.node_draggable(&facts),
             carry_members,
         };
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
 
         CanvasEffects {
             events,
@@ -114,12 +115,13 @@ impl CanvasController {
         view: &CanvasView,
         sample: PointerSample,
         payload_id: String,
+        layout: Option<&LiveGeometry>,
     ) -> CanvasEffects {
         if source.policy().is_read_only() {
             return self.reject_read_only();
         }
         let Some(drop_preview) =
-            external_preview(source, view, sample, &payload_id, self.profile.drop)
+            external_preview(source, view, sample, &payload_id, self.profile.drop, layout)
         else {
             return self.idle_output();
         };
@@ -127,7 +129,7 @@ impl CanvasController {
             payload_id,
             drop_preview,
         };
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
         CanvasEffects {
             redraw: true,
             needs_tick: self.auto_pan_active(view, sample),
@@ -140,6 +142,7 @@ impl CanvasController {
         source: &S,
         view: &CanvasView,
         sample: PointerSample,
+        layout: Option<&LiveGeometry>,
     ) -> CanvasEffects {
         if source.policy().is_read_only() {
             return self.reject_read_only();
@@ -151,13 +154,14 @@ impl CanvasController {
         else {
             return self.idle_output();
         };
-        let Some(preview) = external_preview(source, view, sample, payload_id, self.profile.drop)
+        let Some(preview) =
+            external_preview(source, view, sample, payload_id, self.profile.drop, layout)
         else {
             return self.idle_output();
         };
         let redraw = *drop_preview != preview;
         *drop_preview = preview;
-        self.track_pointer(sample, view.viewport);
+        self.track_pointer(sample, view);
         CanvasEffects {
             redraw,
             needs_tick: self.auto_pan_active(view, sample),
@@ -170,6 +174,7 @@ impl CanvasController {
         source: &S,
         view: &CanvasView,
         sample: PointerSample,
+        layout: Option<&LiveGeometry>,
     ) -> CanvasEffects {
         if source.policy().is_read_only() {
             return self.reject_read_only();
@@ -185,7 +190,7 @@ impl CanvasController {
             ..self.idle_output()
         };
         if let Some(preview) =
-            external_preview(source, view, sample, &payload_id, self.profile.drop)
+            external_preview(source, view, sample, &payload_id, self.profile.drop, layout)
         {
             effects.events.push(CanvasEvent::DropRequested {
                 preview,
@@ -210,20 +215,25 @@ fn external_preview<S: GraphSource + ?Sized>(
     sample: PointerSample,
     payload_id: &str,
     rules: DropPolicy,
+    layout: Option<&LiveGeometry>,
 ) -> Option<DropPreview> {
     let pos = sample.view_pos.to_canvas_point(view.viewport)?;
     let excluded = FxHashSet::default();
-    Some(evaluate_drop_zone(
-        source,
-        view,
-        pos,
-        DragSubject::External(payload_id),
-        &excluded,
-        &excluded,
-        rules,
-        sample.modifiers,
-        view.viewport.zoom,
-    ))
+    Some(
+        evaluate_drop_with_container(
+            source,
+            view,
+            pos,
+            DragSubject::External(payload_id),
+            &excluded,
+            &excluded,
+            rules,
+            sample.modifiers,
+            view.viewport.zoom,
+            layout,
+        )
+        .0,
+    )
 }
 
 pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(

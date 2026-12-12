@@ -104,6 +104,41 @@ fn geometry_conflict_rejects_a_drag_based_on_old_coordinates() {
 }
 
 #[test]
+fn geometry_conflict_rejects_a_cut_based_on_old_coordinates() {
+    let mut graph = Graph::new();
+    let a = graph.add_node(card(100.0, 100.0));
+    let b = graph.add_node(card(470.0, 100.0));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+    engine.set_tool_mode(ToolMode::Cut);
+    let start = sample(ViewPoint::new(360.0, 120.0), 0.0);
+    let end = sample(ViewPoint::new(360.0, 160.0), 0.1);
+    dispatch(&mut engine, &mut store, CanvasInput::PointerDown(start));
+    dispatch(&mut engine, &mut store, CanvasInput::PointerMove(end));
+    assert!(engine.presentation(&store).cut_edges.contains(&edge));
+    let expected = store.revisions().geometry;
+    store
+        .move_nodes([
+            (a, CanvasPoint::new(100.0, 350.0)),
+            (b, CanvasPoint::new(470.0, 350.0)),
+        ])
+        .unwrap();
+    let release = dispatch(&mut engine, &mut store, CanvasInput::PointerUp(end));
+    assert!(
+        matches!(release.apply_outcome, Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(rev), .. })) if rev == expected)
+    );
+    assert!(
+        release
+            .events
+            .iter()
+            .all(|event| !matches!(event, CanvasEvent::EdgesCut { .. }))
+    );
+    assert!(store.graph().edges.contains_key(&edge));
+    assert!(store.undo() && !store.can_undo());
+}
+
+#[test]
 fn read_only_blocks_graph_gestures_and_history_but_keeps_selection_and_camera() {
     let mut graph = Graph::<(), (), ()>::new();
     let a = graph.add_node(card(100.0, 100.0).with_resizable(true));
@@ -852,6 +887,125 @@ fn empty_paste_preserves_selection_revisions_and_redraw_state() {
     assert!(engine.view().selection().nodes.contains(&id));
     assert_eq!(store.revisions(), revisions);
     assert!(!store.can_undo());
+}
+
+#[test]
+fn keyboard_commands_report_clipboard_results_and_one_final_visible_selection() {
+    let mut graph = Graph::new();
+    let root = graph.add_node(card(100.0, 100.0));
+    let child = graph.add_node(card(340.0, 100.0).with_branch_parent(root, 0));
+    let grandchild = graph.add_node(card(580.0, 100.0).with_branch_parent(child, 0));
+    graph.add_edge(Edge::between_nodes(child, grandchild));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    assert!(engine.set_focus_root(&store, Some(root)));
+    let mut selection = Selection::default();
+    selection.nodes.extend([child, grandchild]);
+    engine.set_selection(&store, selection.clone());
+    let command = ModifiersState::new(false, false, true, false, true);
+    let redo = ModifiersState::new(true, false, true, false, true);
+    let expect_empty_selection_event = |event: &CanvasEffects| {
+        let selections: Vec<_> = event
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                CanvasEvent::SelectionChanged { selection, .. } => Some(selection),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(selections, [&Selection::default()]);
+    };
+    let copy = key(&mut engine, &mut store, LogicalKey::Char('c'), command);
+    assert_eq!(copy.events, [CanvasEvent::ClipboardCopied]);
+    let duplicate = key(&mut engine, &mut store, LogicalKey::Char('d'), command);
+    assert_eq!(duplicate.events.iter().filter(|event| matches!(event, CanvasEvent::ClipboardPasted { nodes, edges } if nodes.len() == 2 && edges.len() == 1)).count(), 1);
+    assert!(engine.view().selection().is_empty());
+    expect_empty_selection_event(&duplicate);
+
+    let paste = key(&mut engine, &mut store, LogicalKey::Char('v'), command);
+    assert!(
+        matches!(paste.events.as_slice(), [CanvasEvent::ClipboardPasted { nodes, edges }] if nodes.len() == 2 && edges.len() == 1)
+    );
+    assert!(engine.view().selection().is_empty());
+
+    assert!(engine.set_focus_root(&store, None));
+    let pasted = match &paste.events[0] {
+        CanvasEvent::ClipboardPasted { nodes, .. } => nodes[0],
+        event => panic!("unexpected event: {event:?}"),
+    };
+    engine.select_node(&store, Some(pasted));
+    expect_empty_selection_event(&key(
+        &mut engine,
+        &mut store,
+        LogicalKey::Char('z'),
+        command,
+    ));
+    assert!(engine.view().selection().is_empty());
+
+    engine.select_node(&store, Some(grandchild));
+    expect_empty_selection_event(&key(
+        &mut engine,
+        &mut store,
+        LogicalKey::Delete,
+        ModifiersState::default(),
+    ));
+    assert!(!store.graph().nodes.contains_key(&grandchild));
+    key(&mut engine, &mut store, LogicalKey::Char('z'), command);
+    engine.select_node(&store, Some(grandchild));
+    expect_empty_selection_event(&key(&mut engine, &mut store, LogicalKey::Char('z'), redo));
+    assert!(!store.graph().nodes.contains_key(&grandchild));
+    assert!(engine.view().selection().is_empty());
+}
+
+#[test]
+fn primary_press_suppression_follows_canvas_ownership_over_native_children() {
+    for (tool, use_space, child, text, point, canvas_owned) in [
+        (ToolMode::Select, false, false, false, CARD_POINT, true),
+        (
+            ToolMode::Select,
+            false,
+            false,
+            false,
+            ViewPoint::new(60.0, 300.0),
+            true,
+        ),
+        (ToolMode::Select, false, true, false, CARD_POINT, false),
+        (ToolMode::Select, false, false, true, CARD_POINT, false),
+        (ToolMode::Select, true, true, false, CARD_POINT, true),
+        (ToolMode::Hand, false, true, false, CARD_POINT, true),
+        (ToolMode::Cut, false, true, false, CARD_POINT, true),
+        (ToolMode::Lasso, false, true, false, CARD_POINT, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.add_node(card(100.0, 100.0));
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+        engine.set_tool_mode(tool);
+        if use_space {
+            key(
+                &mut engine,
+                &mut store,
+                LogicalKey::Space,
+                ModifiersState::default(),
+            );
+        }
+        let mut context = InputContext::default();
+        context.has_text_selection = true;
+        context.over_selectable_text = text;
+        context.over_interactive_child = child;
+        let effects = engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(sample(point, 1.0)),
+            context,
+        );
+        assert_eq!(
+            effects.consumed, canvas_owned,
+            "{tool:?}, space={use_space}, child={child}, text={text}"
+        );
+        assert_eq!(effects.suppress_text_selection, canvas_owned);
+        assert_eq!(effects.clear_text_selection, canvas_owned);
+        assert_eq!(engine.captured_button().is_some(), canvas_owned);
+    }
 }
 
 #[test]

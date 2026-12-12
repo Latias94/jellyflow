@@ -52,7 +52,9 @@ impl CanvasEngine {
             && mount.revisions() == source.revisions()
         {
             self.pending_frame = None;
-            self.view.flush_measurements(source, &mount, measurements);
+            if self.view.flush_measurements(source, &mount, measurements) {
+                self.refresh_drop_preview(source);
+            }
             mount
         } else {
             self.mount(source, self.viewport_size)
@@ -71,6 +73,26 @@ impl CanvasEngine {
         self.overlays.clear();
         self.hit_plan = Some(frame.hit_plan.clone());
         frame
+    }
+
+    pub(super) fn refresh_drop_preview<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        if let Some(sample) = self
+            .last_sample
+            .filter(|_| self.controller.has_drop_preview())
+        {
+            let layout = self.animated_hit_geometry(source);
+            self.controller.on_pointer_move(
+                source,
+                &mut self.view,
+                sample,
+                &source.policy(),
+                None,
+                crate::interaction::GestureHits {
+                    layout: layout.as_ref(),
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     /// Registers a native overlay for canvas hit testing until the next completed frame. Use the

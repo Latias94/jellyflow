@@ -338,10 +338,7 @@ impl CanvasView {
         let mut changed = FxHashSet::default();
         self.rebuild_hierarchy_and_visibility(&mut changed);
         self.cached_content_bounds = None;
-        let nodes = &self.nodes;
-        self.selection
-            .nodes
-            .retain(|id| nodes.get(id).is_some_and(|n| n.effectively_visible));
+        self.prune_node_selection();
 
         // Re-evaluate effective edge endpoints (proxying / un-proxying).
         let mut pair_changed = FxHashSet::default();
@@ -366,6 +363,13 @@ impl CanvasView {
         });
         self.invalidate_parallel_routes(pair_changed);
         self.prune_edge_selection();
+    }
+
+    pub(crate) fn prune_node_selection(&mut self) {
+        let nodes = &self.nodes;
+        self.selection
+            .nodes
+            .retain(|id| nodes.get(id).is_some_and(|n| n.effectively_visible));
     }
 
     pub(super) fn rebuild_hierarchy_and_visibility(

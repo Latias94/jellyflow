@@ -2,12 +2,13 @@ use jellyflow::scene::{HitTarget, NodeMeasurement, OverlayId, PortMeasurement};
 use jellyflow::viewport::ZoomRange;
 use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CanvasRect, CanvasSize,
-    CanvasView, CommitError, ConnectionDecision, ConnectionRejection, Edge, EdgeAnchor, EdgeKind,
-    EdgeRoute, Graph, GraphDelta, GraphPolicy, GraphStore, HandlePosition,
-    HierarchicalSpatialIndex, InputContext, LayoutSnapshot, MeasuredPort, MiniMapProjection,
-    ModifiersState, Node, NodeId, NodeLod, PointerButton, PointerCaptureEffect, PointerSample,
-    Port, PortDirection, PortId, ResizeHandle, Selection, ViewPoint, ViewRect, ViewSize,
-    ViewportConstraints, ViewportTransform, ViewportTransition,
+    CanvasView, ChildDropZoneMode, CommitError, ConnectionDecision, ConnectionRejection,
+    DropIntent, DropMergeMode, Edge, EdgeAnchor, EdgeKind, EdgeRoute, ExternalDragInput, Graph,
+    GraphChange, GraphDelta, GraphPolicy, GraphStore, HandlePosition, HierarchicalSpatialIndex,
+    InputContext, LayoutSnapshot, MeasuredPort, MiniMapProjection, ModifiersState, Node, NodeId,
+    NodeLod, PointerButton, PointerCaptureEffect, PointerSample, Port, PortDirection, PortId,
+    ResizeHandle, Selection, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportConstraints,
+    ViewportTransform, ViewportTransition,
 };
 
 const VIEWPORT: ViewSize = ViewSize::new(900.0, 640.0);
@@ -21,6 +22,295 @@ fn pointer(point: ViewPoint, time: f64) -> PointerSample {
         time,
         1,
     )
+}
+
+#[test]
+fn semantic_merge_rejects_a_moved_target_before_the_hook() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(Node::new("a", CanvasPoint::new(80.0, 200.0), ()));
+    let b = graph.add_node(Node::new("b", CanvasPoint::new(430.0, 200.0), ()));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(jellyflow::CanvasProfile::mindmap());
+    let sample = |x, time| {
+        PointerSample::new(
+            ViewPoint::new(x, 260.0),
+            PointerButton::Left,
+            ModifiersState::new(false, true, false, false, false),
+            VIEWPORT,
+            time,
+            0,
+        )
+    };
+    let context = InputContext::default();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(sample(190.0, 1.0)),
+        context,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(sample(540.0, 1.1)),
+        context,
+    );
+    assert_eq!(
+        engine.presentation(&store).drop_preview.unwrap().intent,
+        DropIntent::MergeInto { target: b }
+    );
+    let revision = store.revisions().geometry;
+    store
+        .apply_changes(&[GraphChange::MoveNodes(vec![(
+            b,
+            CanvasPoint::new(430.0, 450.0),
+        )])])
+        .unwrap();
+    let after_move = store.graph().clone();
+    let effects = engine.dispatch_with_hook(
+        &mut store,
+        CanvasInput::PointerUp(sample(540.0, 1.2)),
+        context,
+        |_, _, _| panic!("geometry must be validated before the drop hook"),
+    );
+    assert!(
+        matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(expected), .. })) if expected == revision)
+    );
+    assert!(
+        effects
+            .events
+            .iter()
+            .all(|event| !matches!(event, CanvasEvent::DropCommitted { .. }))
+    );
+    assert_eq!(store.graph(), &after_move);
+    assert!(store.graph().nodes.contains_key(&a));
+    assert!(store.undo());
+    assert!(!store.can_undo());
+}
+
+#[test]
+fn post_measurement_drag_recomputes_badge_at_the_same_pointer_sample() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(Node::new("a", CanvasPoint::new(80.0, 200.0), ()));
+    let b = graph.add_node(Node::new("b", CanvasPoint::new(430.0, 200.0), ()));
+    let mut store = GraphStore::new(graph);
+    let mut profile = jellyflow::CanvasProfile::spatial_hypertext();
+    profile.drop.merge_mode = DropMergeMode::CenterZone;
+    profile.drop.child_zone = ChildDropZoneMode::ExternalSideBadge {
+        width_px: 30.0,
+        height_px: 30.0,
+        gap_px: 8.0,
+    };
+    let mut engine = CanvasEngine::new(profile);
+    let mount = engine.begin_frame(&store, VIEWPORT);
+    engine.finish_frame(
+        &store,
+        mount,
+        [NodeMeasurement::new(
+            b,
+            CanvasSize::new(160.0, 100.0),
+            PortMeasurement::Unreported,
+        )],
+    );
+    let context = InputContext::default();
+    let end = ViewPoint::new(610.0, 250.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(190.0, 260.0), 1.0)),
+        context,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(end, 1.1)),
+        context,
+    );
+    let preview = engine.presentation(&store).drop_preview.unwrap();
+    assert!(matches!(preview.intent, DropIntent::AsChild { parent, .. } if parent == b));
+    assert!(preview.badge_rect.is_some());
+
+    let mount = engine.begin_frame(&store, VIEWPORT);
+    let frame = engine.finish_frame(
+        &store,
+        mount,
+        [NodeMeasurement::new(
+            b,
+            CanvasSize::new(240.0, 100.0),
+            PortMeasurement::Unreported,
+        )],
+    );
+    let preview = frame.presentation.drop_preview.unwrap();
+    assert_eq!(preview.intent, DropIntent::MergeInto { target: b });
+    assert!(preview.badge_rect.is_none());
+    let expected_geometry = store.revisions().geometry;
+    let effects = engine.dispatch_with_hook(
+        &mut store, CanvasInput::PointerUp(pointer(end, 1.2)), context,
+        |_, event, batch| {
+            assert!(matches!(event, CanvasEvent::DropRequested { preview, .. } if preview.intent == DropIntent::MergeInto { target: b }));
+            assert_eq!(batch.expected_geometry_rev, Some(expected_geometry));
+            batch.expected_geometry_rev = Some(expected_geometry + 1);
+            batch.changes.push(GraphChange::Delete { nodes: vec![a], edges: vec![] });
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(revision), .. })) if revision == expected_geometry + 1)
+    );
+    assert!(store.graph().nodes.contains_key(&a));
+    assert!(!store.can_undo());
+}
+
+#[test]
+fn cut_and_semantic_drops_follow_layout_animation_geometry() {
+    let mut graph: Graph = Graph::new();
+    let size = CanvasSize::new(120.0, 90.0);
+    let a =
+        graph.add_node(Node::new("a", CanvasPoint::new(150.0, 400.0), ()).with_fixed_size(size));
+    let b =
+        graph.add_node(Node::new("b", CanvasPoint::new(550.0, 400.0), ()).with_fixed_size(size));
+    let c = graph
+        .add_node(Node::new("dragged", CanvasPoint::new(350.0, 510.0), ()).with_fixed_size(size));
+    let edge = graph.add_edge(Edge::with_anchors(
+        a,
+        EdgeAnchor::side(HandlePosition::Right),
+        b,
+        EdgeAnchor::side(HandlePosition::Left),
+        (),
+    ));
+    let mut from = LayoutSnapshot::default();
+    from.positions.extend([
+        (a, CanvasPoint::new(150.0, 100.0)),
+        (b, CanvasPoint::new(550.0, 100.0)),
+    ]);
+    from.sizes.insert(a, CanvasSize::new(260.0, size.height));
+    let mut profile = jellyflow::CanvasProfile::workflow();
+    profile.drop.merge_mode = DropMergeMode::CenterZone;
+    for dt in [0.0, 0.05, 1.0] {
+        let mut store = GraphStore::new(graph.clone());
+        let mut engine = CanvasEngine::new(profile);
+        let context = InputContext::default();
+        engine.begin_frame(&store, VIEWPORT);
+        assert!(engine.animate_layout_from_rect_snapshot(&from, &store));
+        if dt > 0.0 {
+            engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: dt }, context);
+        }
+        let mount = engine.begin_frame(&store, VIEWPORT);
+        let frame = engine.finish_frame(&store, mount, []);
+        let rect = frame
+            .foreground_nodes
+            .iter()
+            .find(|item| item.id == a)
+            .unwrap()
+            .screen_rect();
+        let y = rect.origin.y + rect.size.height * 0.5;
+        if dt == 0.0 {
+            assert_eq!(y, 145.0);
+            assert_eq!(rect.size.width, 260.0);
+        } else if dt < 1.0 {
+            assert!(y > 145.0 && y < 445.0);
+            assert!(rect.size.width > 120.0 && rect.size.width < 260.0);
+        } else {
+            assert_eq!(y, 445.0);
+            assert_eq!(rect.size.width, 120.0);
+        }
+        let card = ViewPoint::new(rect.origin.x + rect.size.width - 10.0, y);
+        let wire = ViewPoint::new(475.0, y);
+        let stale_y = if dt < 1.0 { 445.0 } else { 145.0 };
+
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(ViewPoint::new(410.0, 555.0), 0.9)),
+            context,
+        );
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(card, 1.0)),
+            context,
+        );
+        assert_eq!(
+            engine.presentation(&store).drop_preview.unwrap().intent,
+            DropIntent::MergeInto { target: a }
+        );
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(wire, 1.1)),
+            context,
+        );
+        assert!(
+            matches!(engine.presentation(&store).drop_preview.unwrap().intent, DropIntent::SpliceEdge { edge: hit, .. } if hit == edge)
+        );
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(ViewPoint::new(wire.x, stale_y), 1.2)),
+            context,
+        );
+        assert!(matches!(
+            engine.presentation(&store).drop_preview.unwrap().intent,
+            DropIntent::Canvas { .. }
+        ));
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(ViewPoint::new(210.0, stale_y), 1.3)),
+            context,
+        );
+        assert!(matches!(
+            engine.presentation(&store).drop_preview.unwrap().intent,
+            DropIntent::Canvas { .. }
+        ));
+        engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
+
+        engine.dispatch(
+            &mut store,
+            CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+                payload_id: "card".into(),
+                sample: pointer(card, 1.4),
+            }),
+            context,
+        );
+        assert_eq!(
+            engine.presentation(&store).drop_preview.unwrap().intent,
+            DropIntent::MergeInto { target: a }
+        );
+        engine.dispatch(
+            &mut store,
+            CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
+            context,
+        );
+
+        engine.set_tool_mode(ToolMode::Cut);
+        for (time, stroke_y) in [(2.0, stale_y), (3.0, y)] {
+            engine.dispatch(
+                &mut store,
+                CanvasInput::PointerDown(pointer(ViewPoint::new(wire.x, stroke_y - 12.0), time)),
+                context,
+            );
+            engine.dispatch(
+                &mut store,
+                CanvasInput::PointerMove(pointer(
+                    ViewPoint::new(wire.x, stroke_y + 10.0),
+                    time + 0.1,
+                )),
+                context,
+            );
+            let crosses = stroke_y == y;
+            assert_eq!(
+                engine.presentation(&store).cut_edges.contains(&edge),
+                crosses
+            );
+            let release = engine.dispatch(
+                &mut store,
+                CanvasInput::PointerUp(pointer(
+                    ViewPoint::new(wire.x, stroke_y + 12.0),
+                    time + 0.2,
+                )),
+                context,
+            );
+            assert_eq!(
+                release.events.iter().any(
+                    |event| matches!(event, CanvasEvent::EdgesCut { edges } if edges == &[edge])
+                ),
+                crosses
+            );
+            assert_eq!(store.graph().edges.contains_key(&edge), !crosses);
+        }
+        assert!(store.graph().nodes.contains_key(&c));
+    }
 }
 
 #[test]
@@ -115,6 +405,111 @@ fn post_measurement_frame_shares_card_bounds_chrome_routes_and_hits() {
         frame.hit_plan.pick(engine.view(), &store, label_pos),
         HitTarget::Bend(edge)
     );
+
+    let resize_pos = frame.resize_handles[0].screen_pos;
+    let knob = frame.reconnect_knobs[0];
+    let mut settings = engine.profile().scene;
+    settings.show_resize_handles = false;
+    settings.show_bend_handles = false;
+    settings.show_reconnect_knobs = false;
+    engine.set_scene_settings(settings);
+    assert!(engine.hit_plan().is_none());
+    let controls = [
+        (
+            resize_pos,
+            HitTarget::Resize(node, frame.resize_handles[0].handle),
+        ),
+        (label_pos, HitTarget::Bend(edge)),
+        (knob.screen_pos, HitTarget::Reconnect(edge, knob.endpoint)),
+    ];
+    let selection = engine.view().selection().clone();
+    for (pos, _) in controls {
+        engine.set_selection(&store, selection.clone());
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(pos, 2.0)),
+            InputContext::default(),
+        );
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(ViewPoint::new(pos.x + 28.0, pos.y + 18.0), 2.1)),
+            InputContext::default(),
+        );
+        let presentation = engine.presentation(&store);
+        assert!(presentation.resizing_node.is_none());
+        assert!(presentation.bending_edge.is_none());
+        assert!(
+            presentation
+                .connection_preview
+                .is_none_or(|wire| wire.reconnecting_edge.is_none())
+        );
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerCancel,
+            InputContext::default(),
+        );
+    }
+    engine.set_selection(&store, selection);
+    let mount = engine.begin_frame(&store, VIEWPORT);
+    let frame = engine.finish_frame(&store, mount, []);
+    assert!(frame.resize_handles.is_empty());
+    assert!(frame.bend_handles.is_empty());
+    assert!(frame.reconnect_knobs.is_empty());
+    assert!(!frame.edge_labels[0].has_bend_handle);
+    for (pos, hidden) in controls {
+        assert_ne!(frame.hit_plan.pick(engine.view(), &store, pos), hidden);
+    }
+}
+
+#[test]
+fn measured_ports_use_the_same_minimum_screen_hit_size_at_each_zoom() {
+    let mut graph: Graph = Graph::new();
+    let origin = CanvasPoint::new(120.0, 70.0);
+    let size = CanvasSize::new(70.0, 70.0);
+    let node = graph.add_node(Node::new("card", origin, ()).with_fixed_size(size));
+    let port = graph.add_port(Port::new(node, "in", PortDirection::In));
+    let store = GraphStore::new(graph);
+    let mut profile = jellyflow::CanvasProfile::workflow();
+    profile.connection.acquire_radius_px = 2.0;
+    profile.scene.min_measured_port_hit_size_px = Some(28.0);
+    let mut engine = CanvasEngine::new(profile);
+    for zoom in [0.25, 1.0, 4.0] {
+        engine.set_viewport(ViewportTransform::new(CanvasPoint::default(), zoom).unwrap());
+        let mount = engine.begin_frame(&store, VIEWPORT);
+        let frame = engine.finish_frame(
+            &store,
+            mount,
+            [NodeMeasurement::new(
+                node,
+                size,
+                PortMeasurement::Measured(vec![MeasuredPort {
+                    id: port,
+                    rect_in_node: CanvasRect::new(
+                        CanvasPoint::new(0.0, 29.0),
+                        CanvasSize::new(2.0, 2.0),
+                    ),
+                    side: HandlePosition::Left,
+                }]),
+            )],
+        );
+        for (offset, hit) in [(13.0, true), (15.0, false)] {
+            let point = ViewPoint::new((origin.x + 1.0) * zoom - offset, (origin.y + 30.0) * zoom);
+            assert_eq!(
+                frame.hit_plan.pick(engine.view(), &store, point) == HitTarget::Port(port),
+                hit,
+                "zoom={zoom}, offset={offset}"
+            );
+            assert_eq!(
+                engine.view().pick_port(
+                    &store,
+                    point,
+                    profile.connection.acquire_radius_px,
+                    |_| true
+                ),
+                hit.then_some(port)
+            );
+        }
+    }
 }
 
 #[test]
@@ -487,6 +882,81 @@ fn outside_connect_handles_and_overlays_bridge_hover_without_picking_the_gap() {
             InputContext::default(),
         );
         assert_eq!(engine.presentation(&store).hovered_node, Some(node));
+    }
+}
+
+#[test]
+fn hover_keeps_card_chrome_across_gaps_inside_a_frame() {
+    let mut graph: Graph = Graph::new();
+    let backdrop = graph.add_node(
+        Node::new("frame", CanvasPoint::new(100.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(520.0, 360.0))
+            .with_is_container(true)
+            .with_z_index(-1),
+    );
+    let card = graph.add_node(
+        Node::new("card", CanvasPoint::new(250.0, 200.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 100.0))
+            .with_container(backdrop),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    let center = ViewPoint::new(330.0, 250.0);
+    let mut time = 1.0;
+    for (side, gap) in [
+        (HandlePosition::Top, ViewPoint::new(330.0, 196.0)),
+        (HandlePosition::Right, ViewPoint::new(414.0, 250.0)),
+        (HandlePosition::Bottom, ViewPoint::new(330.0, 304.0)),
+        (HandlePosition::Left, ViewPoint::new(246.0, 250.0)),
+    ] {
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(center, time)),
+            InputContext::default(),
+        );
+        let mount = engine.begin_frame(&store, VIEWPORT);
+        let frame = engine.finish_frame(&store, mount, []);
+        let handle = frame
+            .connect_handles
+            .iter()
+            .find(|handle| handle.side == side)
+            .unwrap();
+        assert_eq!(
+            frame.hit_plan.pick(engine.view(), &store, gap),
+            HitTarget::Node(backdrop)
+        );
+        for point in [gap, handle.screen_pos] {
+            time += 0.1;
+            engine.dispatch(
+                &mut store,
+                CanvasInput::PointerMove(pointer(point, time)),
+                InputContext::default(),
+            );
+            assert_eq!(engine.presentation(&store).hovered_node, Some(card));
+        }
+    }
+    let mount = engine.begin_frame(&store, VIEWPORT);
+    let frame = engine.finish_frame(&store, mount, []);
+    let (_, rect) = frame.hovered_node_rect.unwrap();
+    let overlay = OverlayId::new(42);
+    engine.register_overlay(
+        overlay,
+        ViewRect::new(ViewPoint::new(275.0, 162.0), ViewSize::new(40.0, 26.0)),
+        Some((card, rect)),
+    );
+    let plan = engine.hit_plan().unwrap().clone();
+    for (point, hit) in [
+        (ViewPoint::new(290.0, 194.0), HitTarget::Node(backdrop)),
+        (ViewPoint::new(290.0, 180.0), HitTarget::Overlay(overlay)),
+    ] {
+        assert_eq!(plan.pick(engine.view(), &store, point), hit);
+        time += 0.1;
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(point, time)),
+            InputContext::default(),
+        );
+        assert_eq!(engine.presentation(&store).hovered_node, Some(card));
     }
 }
 

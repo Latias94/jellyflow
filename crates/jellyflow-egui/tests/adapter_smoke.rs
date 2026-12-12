@@ -69,6 +69,29 @@ fn step_canvas(
     response.unwrap()
 }
 
+fn step_split_canvases(
+    ctx: &egui::Context,
+    canvases: &mut [FlowCanvasState; 2],
+    stores: &mut [GraphStore; 2],
+    time: f64,
+    events: Vec<Event>,
+) -> [FlowCanvasResponse; 2] {
+    let mut responses = [None, None];
+    run_frame(ctx, raw_frame(time, events), |ui| {
+        for (column, (canvas, store)) in canvases.iter_mut().zip(&mut *stores).enumerate() {
+            let min = pos2(320.0 * column as f32, 0.0);
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(column)
+                    .max_rect(Rect::from_min_size(min, vec2(320.0, 480.0))),
+            );
+            responses[column] =
+                Some(canvas.show(&mut child, store, &mut FlowCanvasCallbacks::new(&mut card)));
+        }
+    });
+    responses.map(Option::unwrap)
+}
+
 fn hit(canvas: &FlowCanvasState, store: &GraphStore, pos: Pos2) -> HitTarget {
     canvas.engine.hit_plan().unwrap().pick(
         canvas.engine.view(),
@@ -636,6 +659,84 @@ fn stationary_resize_and_bend_presses_create_no_preview_or_undo_entry() {
 }
 
 #[test]
+fn hidden_chrome_cannot_start_resize_bend_or_reconnect_on_the_toggle_frame() {
+    for index in 0..3 {
+        let mut graph = Graph::new();
+        let source = graph.add_node(
+            Node::new("resizable", CanvasPoint::new(80.0, 100.0), ())
+                .with_fixed_size(CanvasSize::new(140.0, 80.0))
+                .with_resizable(true),
+        );
+        let target = graph.add_node(
+            Node::new("target", CanvasPoint::new(400.0, 205.0), ())
+                .with_fixed_size(CanvasSize::new(140.0, 80.0)),
+        );
+        let route = EdgeRoute::orthogonal();
+        let edge = graph.add_edge(Edge::between_nodes(source, target).with_route(route));
+        let mut store = GraphStore::new(graph);
+        let mut profile = jellyflow::CanvasProfile::default();
+        profile.connection.empty_wire_drop = jellyflow::EmptyWireDropPolicy::Disconnect;
+        let mut canvas = FlowCanvasState::new(profile);
+        let mut selection = Selection::default();
+        selection.select_node(source, SelectionMode::Replace);
+        selection.select_edge(edge, SelectionMode::Add);
+        canvas.engine.set_selection(&store, selection);
+        let ctx = egui::Context::default();
+        step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+        let path = &canvas.engine.view().edge_route(edge).unwrap().path;
+        let midpoint = path.label.point;
+        let endpoint = path.sample(EdgePathAnchor::Source).unwrap();
+        let reconnect = pos2(endpoint.point.x, endpoint.point.y)
+            + vec2(endpoint.tangent.x, endpoint.tangent.y) * 14.0;
+        let (pos, expected_hit) = [
+            (
+                pos2(220.0, 180.0),
+                HitTarget::Resize(source, ResizeHandle::BottomRight),
+            ),
+            (pos2(midpoint.x, midpoint.y), HitTarget::Bend(edge)),
+            (reconnect, HitTarget::Reconnect(edge, EdgeEndpoint::Source)),
+        ][index];
+        assert_eq!(hit(&canvas, &store, pos), expected_hit);
+        match index {
+            0 => canvas.appearance.show_resize_handles = false,
+            1 => canvas.appearance.show_bend_handles = false,
+            _ => canvas.appearance.show_reconnect_knobs = false,
+        }
+        let sizing = store.graph().nodes[&source].sizing;
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            0.1,
+            vec![Event::PointerMoved(pos), button(pos, true)],
+        );
+        assert_ne!(hit(&canvas, &store, pos), expected_hit);
+        let end = pos + vec2(55.0, 65.0);
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            0.2,
+            vec![Event::PointerMoved(end)],
+        );
+        let presentation = canvas.engine.presentation(&store);
+        assert!(presentation.resizing_node.is_none());
+        assert!(presentation.bending_edge.is_none());
+        assert!(
+            presentation
+                .connection_preview
+                .is_none_or(|preview| preview.reconnecting_edge.is_none())
+        );
+        step_canvas(&ctx, &mut canvas, &mut store, 0.3, vec![button(end, false)]);
+        assert_eq!(store.graph().nodes[&source].sizing, sizing);
+        let connection = &store.graph().edges[&edge];
+        assert_eq!(connection.route, route);
+        assert_eq!((connection.source, connection.target), (source, target));
+    }
+}
+
+#[test]
 fn four_outside_card_handles_start_reference_wires_and_cancel_on_empty_canvas() {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(
@@ -833,6 +934,192 @@ fn clipboard_paste_uses_one_fixed_step_per_press_and_empty_keeps_selection() {
         store.graph().nodes[selection.first().unwrap()].pos,
         initial + CanvasPoint::new(72.0, 72.0)
     );
+}
+
+fn store_with_graph_clipboard() -> GraphStore {
+    let mut graph = Graph::new();
+    let node = graph.add_node(
+        Node::new("card", CanvasPoint::new(60.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 80.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    assert!(store.copy_to_clipboard([node]));
+    store
+}
+
+#[test]
+fn physical_paste_release_stays_with_the_original_canvas() {
+    for (press, command_start) in [
+        (Some(key(Key::V, Modifiers::COMMAND, true)), true),
+        (Some(Event::Paste("clipboard text".into())), true),
+        (Some(Event::Paste("clipboard text".into())), false),
+        (
+            Some(Event::PasteImage(std::sync::Arc::new(
+                egui::ColorImage::filled([1, 1], Color32::WHITE),
+            ))),
+            true,
+        ),
+        (None, true),
+    ] {
+        let ctx = egui::Context::default();
+        let mut canvases = [FlowCanvasState::default(), FlowCanvasState::default()];
+        let mut stores = [store_with_graph_clipboard(), store_with_graph_clipboard()];
+        let left = pos2(90.0, 110.0);
+        let right = pos2(410.0, 110.0);
+        let mut step =
+            |time, events| step_split_canvases(&ctx, &mut canvases, &mut stores, time, events);
+        step(0.0, vec![]);
+        let focus = step(
+            0.1,
+            vec![
+                Event::PointerMoved(left),
+                button(left, true),
+                button(left, false),
+            ],
+        );
+        assert!(focus[0].response.has_focus());
+        let mut pressed: Vec<_> = command_start
+            .then_some(Event::ModifiersChanged(Modifiers::COMMAND))
+            .into_iter()
+            .collect();
+        pressed.extend(press.clone());
+        assert_eq!(
+            step(0.2, pressed).map(|r| r.changed),
+            [press.is_some(), false]
+        );
+
+        let focus = step(
+            0.3,
+            vec![
+                Event::PointerMoved(right),
+                button(right, true),
+                button(right, false),
+            ],
+        );
+        assert!(focus[1].response.has_focus());
+        if command_start && press.is_some() {
+            assert_eq!(
+                step(0.4, vec![Event::Paste("clipboard echo".into())]).map(|r| r.changed),
+                [false, false],
+            );
+        } else {
+            step(0.4, vec![]);
+        }
+        assert_eq!(
+            step(0.5, vec![key(Key::V, Modifiers::COMMAND, false)]).map(|r| r.changed),
+            [false, false],
+        );
+        assert_eq!(
+            step(0.6, vec![key(Key::V, Modifiers::COMMAND, true)]).map(|r| r.changed),
+            [false, true],
+        );
+        assert_eq!(
+            stores[0].graph().nodes.len(),
+            1 + usize::from(press.is_some())
+        );
+        assert_eq!(stores[1].graph().nodes.len(), 2);
+        assert!(stores[1].undo());
+        assert!(!stores[1].can_undo());
+    }
+}
+
+#[test]
+fn paste_release_cannot_paste_into_a_replacement_document() {
+    for (press, pasted) in [
+        (Event::Paste("clipboard text".into()), true),
+        (Event::ModifiersChanged(Modifiers::COMMAND), false),
+    ] {
+        let ctx = egui::Context::default();
+        let mut canvases = [FlowCanvasState::default(), FlowCanvasState::default()];
+        let mut stores = [store_with_graph_clipboard(), store_with_graph_clipboard()];
+        let click = pos2(410.0, 110.0);
+        let mut step = |stores: &mut [GraphStore; 2], time, events| {
+            step_split_canvases(&ctx, &mut canvases, stores, time, events)
+        };
+        step(&mut stores, 0.0, vec![]);
+        step(
+            &mut stores,
+            0.1,
+            vec![
+                Event::PointerMoved(click),
+                button(click, true),
+                button(click, false),
+            ],
+        );
+        assert_eq!(step(&mut stores, 0.2, vec![press])[1].changed, pasted);
+
+        // The first canvas observes the release before the focused canvas mounts its new document.
+        let original = std::mem::replace(&mut stores[1], store_with_graph_clipboard());
+        let before = stores[1].revisions();
+        let [_, released] = step(
+            &mut stores,
+            0.3,
+            vec![key(Key::V, Modifiers::COMMAND, false)],
+        );
+        assert!(released.response.has_focus());
+        assert!(
+            !released.changed
+                && !released.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        CanvasEvent::ClipboardPasted { .. } | CanvasEvent::MutationRejected(_)
+                    )
+                }),
+            "unexpected release events: {:?}",
+            released.events,
+        );
+        assert_eq!(stores[1].revisions(), before);
+        assert_eq!(stores[1].graph().nodes.len(), 1);
+        assert!(!stores[1].can_undo());
+        assert_eq!(original.graph().nodes.len(), 1 + usize::from(pasted));
+    }
+}
+
+#[test]
+fn standalone_paste_events_each_work_without_key_events() {
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    let mut store = store_with_graph_clipboard();
+    let click = pos2(90.0, 110.0);
+    let mut step = |time, events| step_canvas(&ctx, &mut canvas, &mut store, time, events);
+    step(0.0, vec![]);
+    step(
+        0.1,
+        vec![
+            Event::PointerMoved(click),
+            button(click, true),
+            button(click, false),
+        ],
+    );
+    let text = Event::Paste("standalone paste".into());
+    assert!(step(0.2, vec![text.clone(), text]).changed);
+    let image = Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled(
+        [1, 1],
+        Color32::WHITE,
+    )));
+    assert!(step(0.3, vec![image]).changed);
+    assert!(!step(0.4, vec![key(Key::V, Modifiers::COMMAND, false)]).changed);
+    assert!(
+        step(
+            0.5,
+            vec![
+                Event::ModifiersChanged(Modifiers::COMMAND),
+                Event::Paste("keyboard paste".into()),
+            ],
+        )
+        .changed
+    );
+    assert!(
+        step(
+            0.6,
+            vec![
+                Event::ModifiersChanged(Modifiers::NONE),
+                Event::Paste("standalone paste after Command".into()),
+            ],
+        )
+        .changed
+    );
+    assert_eq!(store.graph().nodes.len(), 6);
 }
 
 #[test]
@@ -1059,6 +1346,48 @@ fn zero_idle_repaint_contract_and_animated_edge_toggle() {
     let (is_anim, delay_restored) = run_once(0.25, false);
     assert!(!is_anim);
     assert!(delay_restored.as_secs_f32() > 1.0);
+}
+
+#[test]
+fn unfocused_canvas_pauses_layout_animation_without_scheduling_repaints() {
+    let ctx = egui::Context::default();
+    let mut store = store_with_graph_clipboard();
+    let node = *store.graph().nodes.keys().next().unwrap();
+    let mut canvas = FlowCanvasState::default();
+    let step = |canvas: &mut FlowCanvasState, store: &mut GraphStore, time, focused| {
+        let mut raw = raw_frame(time, Vec::new());
+        raw.focused = focused;
+        let out = run_frame(&ctx, raw, |ui| {
+            canvas.show(ui, store, &mut FlowCanvasCallbacks::new(&mut card));
+        });
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    step(&mut canvas, &mut store, 0.0, true);
+    let before = canvas.capture_layout_snapshot(&store);
+    store
+        .move_nodes([(node, CanvasPoint::new(260.0, 220.0))])
+        .unwrap();
+    assert!(canvas.animate_layout_from(&before, &store));
+    assert!(step(&mut canvas, &mut store, 0.02, true).is_zero());
+    let paused = canvas.engine.presentation(&store).node_visual_overrides[&node];
+    step(&mut canvas, &mut store, 0.1, false);
+    step(&mut canvas, &mut store, 0.2, false);
+    let delay = step(&mut canvas, &mut store, 0.3, false);
+    assert!(
+        delay.as_secs_f32() > 1.0,
+        "unfocused canvas repainted in {delay:?}"
+    );
+    assert!(canvas.engine.needs_tick());
+    assert_eq!(
+        canvas.engine.presentation(&store).node_visual_overrides[&node],
+        paused
+    );
+
+    assert!(step(&mut canvas, &mut store, 0.4, true).is_zero());
+    for frame in 1..=10 {
+        step(&mut canvas, &mut store, 0.4 + f64::from(frame) * 0.05, true);
+    }
+    assert!(!canvas.engine.needs_tick());
 }
 
 #[test]
@@ -1553,6 +1882,53 @@ fn center_on_and_minimap_click_center_target_world_point() {
 }
 
 #[test]
+fn minimap_hit_uses_the_current_viewport_size_and_placement() {
+    let ctx = egui::Context::default();
+    let mut store = store_with_graph_clipboard();
+    let mut canvas = FlowCanvasState::default().with_appearance(
+        CanvasAppearance::default()
+            .with_minimap(MiniMapPlacement::BottomRight)
+            .with_minimap_size(vec2(160.0, 100.0))
+            .with_minimap_min_viewport(vec2(560.0, 300.0)),
+    );
+    let mut step = |canvas: &mut FlowCanvasState, time, width, click: Option<Pos2>| {
+        let events = click.map_or_else(Vec::new, |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ]
+        });
+        let mut raw = raw_frame(time, events);
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.0)));
+        run_frame(&ctx, raw, |ui| {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        });
+        canvas.engine.viewport()
+    };
+    let initial = step(&mut canvas, 0.0, 640.0, None);
+    assert_eq!(
+        step(&mut canvas, 0.2, 500.0, Some(pos2(490.0, 420.0))),
+        initial
+    );
+
+    let top_left = pos2(35.0, 45.0);
+    canvas.appearance.minimap = MiniMapPlacement::TopLeft;
+    let after_left_click = step(&mut canvas, 0.4, 640.0, Some(top_left));
+    assert_ne!(after_left_click.pan, initial.pan);
+
+    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    assert_eq!(
+        step(&mut canvas, 0.6, 640.0, Some(top_left)),
+        after_left_click
+    );
+    assert_ne!(
+        step(&mut canvas, 0.8, 640.0, Some(pos2(600.0, 45.0))).pan,
+        after_left_click.pan
+    );
+}
+
+#[test]
 fn external_drag_and_drop_emits_splice_edge_or_canvas_drop_with_preview() {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(
@@ -1870,6 +2246,135 @@ fn multi_touch_pan_and_pinch_zoom_suppress_single_pointer_drag() {
         initial_pos,
         "staggered finger lift after multi-touch must not drag the card"
     );
+}
+
+fn touch(id: u64, phase: egui::TouchPhase, pos: Pos2) -> Event {
+    Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    }
+}
+
+#[test]
+fn multi_touch_stays_with_one_canvas_until_all_fingers_lift() {
+    use egui::TouchPhase::{End, Move, Start};
+
+    let ctx = egui::Context::default();
+    let mut canvases = [FlowCanvasState::default(), FlowCanvasState::default()];
+    let mut stores = [GraphStore::default(), GraphStore::default()];
+    let mut step = |time, events| {
+        step_split_canvases(&ctx, &mut canvases, &mut stores, time, events);
+        [canvases[0].engine.viewport(), canvases[1].engine.viewport()]
+    };
+    let left = pos2(100.0, 170.0);
+    let right = pos2(410.0, 200.0);
+    let initial = step(0.0, vec![]);
+    step(
+        0.1,
+        vec![
+            Event::PointerMoved(left),
+            button(left, true),
+            touch(1, Start, left),
+        ],
+    );
+    step(0.2, vec![touch(2, Start, left + vec2(50.0, 0.0))]);
+    let crossed = step(
+        0.3,
+        vec![
+            Event::PointerMoved(right),
+            touch(1, Move, right),
+            touch(2, Move, right + vec2(120.0, 0.0)),
+        ],
+    );
+    assert!(crossed[0].zoom > initial[0].zoom);
+    assert_ne!(crossed[0].pan, initial[0].pan);
+    assert_eq!(crossed[1], initial[1]);
+
+    // Dropping back to one finger lets egui recognize a new pinch when the next finger lands.
+    step(0.4, vec![touch(2, End, right + vec2(120.0, 0.0))]);
+    step(0.5, vec![touch(3, Start, right + vec2(80.0, 0.0))]);
+    let resumed = step(0.6, vec![touch(3, Move, right + vec2(55.0, 10.0))]);
+    assert_ne!(resumed[0], crossed[0]);
+    assert_eq!(resumed[1], initial[1]);
+
+    step(
+        0.7,
+        vec![
+            touch(1, End, right),
+            touch(3, End, right),
+            button(right, false),
+        ],
+    );
+    step(
+        0.8,
+        vec![
+            Event::PointerMoved(right),
+            button(right, true),
+            touch(4, Start, right),
+        ],
+    );
+    step(0.9, vec![touch(5, Start, right + vec2(65.0, 0.0))]);
+    let new_gesture = step(1.0, vec![touch(5, Move, right + vec2(110.0, 20.0))]);
+    assert_eq!(new_gesture[0], resumed[0]);
+    assert!(new_gesture[1].zoom > initial[1].zoom);
+}
+
+#[test]
+fn multi_touch_owners_are_independent_in_each_egui_viewport() {
+    use egui::TouchPhase::{Move, Start};
+
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    let viewports = [
+        egui::ViewportId::ROOT,
+        egui::ViewportId::from_hash_of("second viewport"),
+    ];
+    let mut canvases = [FlowCanvasState::default(), FlowCanvasState::default()];
+    let mut stores = [GraphStore::default(), GraphStore::default()];
+    let mut step = |index: usize, time, events| {
+        let mut raw = raw_frame(time, events);
+        raw.viewport_id = viewports[index];
+        for viewport in viewports {
+            raw.viewports.entry(viewport).or_default();
+        }
+        run_frame(&ctx, raw, |ui| {
+            if index == 0 {
+                ctx.show_viewport_deferred(
+                    viewports[1],
+                    egui::ViewportBuilder::default(),
+                    |_, _| {},
+                );
+            }
+            canvases[index].show(
+                ui,
+                &mut stores[index],
+                &mut FlowCanvasCallbacks::new(&mut card),
+            );
+        });
+        canvases[index].engine.viewport()
+    };
+    let start = pos2(140.0, 150.0);
+    for index in 0..2 {
+        step(index, 0.0, vec![]);
+        step(
+            index,
+            0.1,
+            vec![Event::PointerMoved(start), touch(1, Start, start)],
+        );
+    }
+    for index in 0..2 {
+        step(index, 0.2, vec![touch(2, Start, start + vec2(50.0, 0.0))]);
+    }
+    for index in 0..2 {
+        let viewport = step(index, 0.3, vec![touch(2, Move, start + vec2(100.0, 25.0))]);
+        assert!(
+            viewport.zoom > 1.0,
+            "viewport {index} did not own its pinch"
+        );
+    }
 }
 
 #[test]

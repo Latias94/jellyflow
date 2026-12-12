@@ -1,7 +1,6 @@
 use crate::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasPoint, ChangeBatch, ChangeOrigin,
-    ChangeReceipt, CommitError, DropIntent, GraphChange, GraphCommandTarget, GraphDelta,
-    GraphSource, NodeId, PasteOutcome,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasPoint, ChangeBatch, ChangeReceipt, CommitError,
+    DropIntent, GraphChange, GraphCommandTarget, GraphDelta, GraphSource, NodeId, PasteOutcome,
 };
 
 use super::{CanvasEngine, DocumentStamp};
@@ -10,7 +9,11 @@ impl DocumentStamp {
     fn stamp(self, batch: &mut ChangeBatch, geometry: bool) {
         batch.source_id = Some(self.id);
         batch.expected_topology_rev = self.revisions.map(|rev| rev.topology);
-        batch.expected_geometry_rev = self.revisions.filter(|_| geometry).map(|rev| rev.geometry);
+        if geometry && let Some(revisions) = self.revisions {
+            batch
+                .expected_geometry_rev
+                .get_or_insert(revisions.geometry);
+        }
     }
 }
 
@@ -84,18 +87,36 @@ impl CanvasEngine {
         if batch.is_empty() && request.is_none() {
             return;
         }
-        let geometry = changes_geometry(&batch);
+        let geometry = changes_geometry(&batch)
+            || matches!(
+                request,
+                Some(CanvasEvent::DropRequested {
+                    external_payload_id: None,
+                    ..
+                })
+            )
+            || effects
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::EdgesCut { .. }));
         stamp.stamp(&mut batch, geometry);
+        let geometry_before_hook = batch.expected_geometry_rev;
         let before_hook = batch.changes.len();
         if let Some(request) = request
-            && let Err(error) = batch
-                .validate(target)
-                .and_then(|()| hook(target, request, &mut batch))
+            && let Err(error) = batch.validate(target).and_then(|()| {
+                hook(target, request, &mut batch)?;
+                if let Some(revision) = geometry_before_hook
+                    && batch.expected_geometry_rev != Some(revision)
+                {
+                    ChangeBatch::default()
+                        .with_expected_geometry_rev(revision)
+                        .validate(target)?;
+                    batch.expected_geometry_rev.get_or_insert(revision);
+                }
+                Ok(())
+            })
         {
-            effects
-                .events
-                .push(CanvasEvent::MutationRejected(error.clone()));
-            effects.apply_outcome = Some(ApplyOutcome::Rejected(error));
+            self.report_outcome(effects, ApplyOutcome::Rejected(error));
             return;
         }
         let has_domain_changes = batch.changes.len() > before_hook;
@@ -213,6 +234,7 @@ impl CanvasEngine {
         } else {
             ApplyOutcome::Noop
         };
+        self.view.prune_node_selection();
         self.report_outcome(&mut effects, outcome);
         effects
     }
@@ -239,7 +261,10 @@ impl CanvasEngine {
             PasteOutcome::Empty => ApplyOutcome::Noop,
             PasteOutcome::Rejected(error) => ApplyOutcome::Rejected(error),
             PasteOutcome::Inserted { nodes, edges } => {
-                let before = self.view.selection.clone();
+                effects.events.push(CanvasEvent::ClipboardPasted {
+                    nodes: nodes.clone(),
+                    edges: edges.clone(),
+                });
                 let delta = GraphDelta {
                     added_nodes: nodes,
                     added_edges: edges,
@@ -257,12 +282,7 @@ impl CanvasEngine {
                     .selection
                     .nodes
                     .extend(receipt.delta.added_nodes.iter().copied());
-                if self.view.selection != before {
-                    effects.events.push(CanvasEvent::SelectionChanged {
-                        selection: self.view.selection.clone(),
-                        origin: ChangeOrigin::User,
-                    });
-                }
+                self.view.prune_node_selection();
                 ApplyOutcome::Applied(receipt)
             }
         };

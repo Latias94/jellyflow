@@ -4,7 +4,7 @@ use crate::geometry::CanvasPoint;
 use crate::input::{CanvasEffects, PointerSample};
 use crate::policy::{ConnectionValidator, GraphPolicy};
 use crate::profile::{ConnectTriggerMode, EmptyWireDropPolicy};
-use crate::scene::{HitPlan, HitTarget};
+use crate::scene::HitTarget;
 use crate::store::{ChangeBatch, GraphChange, GraphSource};
 use crate::view::{CanvasView, SelectionMode};
 
@@ -13,8 +13,8 @@ use super::container_fit::expanded_container_changes;
 use super::drag::{branch_drop_changes, shifted_bent_edge_changes};
 use super::pointer_move::selection_changed;
 use super::{
-    CanvasController, CanvasEvent, ConnectPhase, DropIntent, InteractionMode, NodeDrag, WireDrop,
-    edge_effectively_visible,
+    CanvasController, CanvasEvent, ConnectPhase, DropIntent, GestureHits, InteractionMode,
+    NodeDrag, WireDrop, edge_effectively_visible,
 };
 
 impl CanvasController {
@@ -26,7 +26,7 @@ impl CanvasController {
         sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-        hit_plan: Option<&HitPlan>,
+        hits: GestureHits<'_>,
     ) -> (CanvasEffects, bool) {
         if !self.is_pointer_captured() {
             return (self.idle_output(), false);
@@ -47,8 +47,8 @@ impl CanvasController {
                     ..
                 }
         );
-        let mut effects = if needs_final_point || !self.was_sampled(sample, view.viewport) {
-            self.advance_pointer(source, view, sample, policy, validator, hit_plan, true)
+        let mut effects = if needs_final_point || !self.was_sampled(sample, view) {
+            self.advance_pointer(source, view, sample, policy, validator, hits, true)
         } else {
             self.idle_output()
         };
@@ -143,7 +143,7 @@ impl CanvasController {
                 container,
                 ..
             } => {
-                let container = if let Some(plan) = hit_plan {
+                let container = if let Some(plan) = hits.plan {
                     match plan.pick(view, source, pos) {
                         HitTarget::Node(node)
                             if source
@@ -190,11 +190,12 @@ impl CanvasController {
                 let edges: Vec<_> = hit_edges
                     .into_iter()
                     .filter(|&id| {
-                        !view.is_edge_proxied(id)
-                            && source.edge(id).is_some_and(|edge| {
-                                edge_effectively_visible(view, &edge)
-                                    && policy.edge_deletable(&edge)
-                            })
+                        source.edge(id).is_some_and(|edge| {
+                            !edge.hidden
+                                && view.is_node_effectively_visible(edge.source)
+                                && view.is_node_effectively_visible(edge.target)
+                                && policy.edge_deletable(&edge)
+                        })
                     })
                     .collect();
                 if !edges.is_empty() {

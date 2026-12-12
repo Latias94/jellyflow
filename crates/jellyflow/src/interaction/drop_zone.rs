@@ -9,7 +9,7 @@ use crate::ids::{EdgeId, NodeId};
 use crate::input::ModifiersState;
 use crate::model::BranchSide;
 use crate::store::GraphSource;
-use crate::view::CanvasView;
+use crate::view::{CanvasView, LiveGeometry};
 
 /// Controls when hovering the center of a target card activates [`DropIntent::MergeInto`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -206,6 +206,7 @@ pub fn evaluate_drop_zone<S: GraphSource + ?Sized>(
         config,
         modifiers,
         viewport_zoom,
+        None,
     )
     .0
 }
@@ -221,6 +222,7 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     config: DropPolicy,
     modifiers: ModifiersState,
     viewport_zoom: f32,
+    live: Option<&LiveGeometry>,
 ) -> (DropPreview, Option<NodeId>) {
     if !canvas_pos.is_finite() {
         return (DropPreview::canvas(CanvasPoint::default()), None);
@@ -266,7 +268,8 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
         .and_then(|badge| badge.probe(canvas_pos))
         .and_then(|badge_probe| expanded.unwrap_or(point).union(badge_probe))
         .unwrap_or_else(|| expanded.unwrap_or(point));
-    let mut candidates = view.nodes_in_rect(source, probe);
+    let overrides = live.map(|geometry| &geometry.nodes);
+    let mut candidates = view.live_nodes_in_rect(probe, overrides);
     view.sort_nodes_for_paint(&mut candidates);
 
     let mut foreground_hit = None;
@@ -290,10 +293,11 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
         let Some(facts) = source.node(id) else {
             continue;
         };
-        let Some(rect) = view
-            .node_rect(source, id)
-            .filter(|rect| rect.is_positive_finite())
-        else {
+        let rect = overrides
+            .and_then(|nodes| nodes.get(&id))
+            .copied()
+            .unwrap_or_else(|| view.node_rect(source, id));
+        let Some(rect) = rect.filter(|rect| rect.is_positive_finite()) else {
             continue;
         };
         if facts.is_container || facts.z_index < 0 {
@@ -498,10 +502,9 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
             canvas_pos,
             config.edge_splice_radius_px,
             branch_excluded,
+            subject.nodes(),
+            live.map(|geometry| &geometry.edges),
         )
-        && source.edge(edge_id).is_some_and(|edge| {
-            !subject.nodes().contains(&edge.source) && !subject.nodes().contains(&edge.target)
-        })
     {
         return with_container(DropPreview::for_edge(
             DropIntent::SpliceEdge {

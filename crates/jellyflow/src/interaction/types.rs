@@ -22,7 +22,7 @@ pub enum ToolMode {
     Hand,
     /// Clicking/dragging a node or port immediately starts a connection wire.
     Connect,
-    /// Freehand polygon lasso selection on empty canvas drag.
+    /// Freehand polygon lasso selection.
     Lasso,
     /// Freehand knife stroke slicing through and disconnecting any intersected edges.
     Cut,
@@ -84,6 +84,13 @@ pub enum CanvasEvent {
         view_pos: ViewPoint,
     },
     EditRequested(NodeId),
+    /// The selected nodes were copied to the document clipboard.
+    ClipboardCopied,
+    /// The nodes and edges inserted by a clipboard paste or duplicate command.
+    ClipboardPasted {
+        nodes: Vec<NodeId>,
+        edges: Vec<EdgeId>,
+    },
     EdgeClicked {
         edge: EdgeId,
         view_pos: ViewPoint,

@@ -185,6 +185,9 @@ pub struct SceneSettings {
     pub minimap_margin_px: f32,
     pub include_unmeasured_offscreen: bool,
     pub include_unlabeled_edge_labels: bool,
+    pub show_resize_handles: bool,
+    pub show_bend_handles: bool,
+    pub show_reconnect_knobs: bool,
 }
 
 impl Default for SceneSettings {
@@ -202,6 +205,9 @@ impl Default for SceneSettings {
             minimap_margin_px: 8.0,
             include_unmeasured_offscreen: false,
             include_unlabeled_edge_labels: false,
+            show_resize_handles: true,
+            show_bend_handles: true,
+            show_reconnect_knobs: true,
         }
     }
 }
@@ -209,12 +215,18 @@ impl Default for SceneSettings {
 impl SceneSettings {
     #[must_use]
     pub fn layout_options(self, viewport_size: ViewSize) -> RenderLayoutOptions {
-        RenderLayoutOptions::default()
-            .with_viewport_size(viewport_size)
-            .with_cull_margin(self.overscan_px)
-            .with_lod_thresholds(self.compact_zoom, self.overview_zoom)
-            .with_include_unmeasured_offscreen(self.include_unmeasured_offscreen)
-            .with_include_unlabeled_edge_labels(self.include_unlabeled_edge_labels)
+        RenderLayoutOptions {
+            viewport_size,
+            cull_margin_px: self.overscan_px,
+            compact_zoom_threshold: self.compact_zoom,
+            overview_zoom_threshold: self.overview_zoom,
+            include_unmeasured_offscreen: self.include_unmeasured_offscreen,
+            include_unlabeled_edge_labels: self.include_unlabeled_edge_labels,
+            show_resize_handles: self.show_resize_handles,
+            show_bend_handles: self.show_bend_handles,
+            show_reconnect_knobs: self.show_reconnect_knobs,
+            ..RenderLayoutOptions::default()
+        }
     }
 }
 

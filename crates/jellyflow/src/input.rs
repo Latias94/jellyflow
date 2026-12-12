@@ -451,6 +451,7 @@ pub struct CanvasEffects {
     pub needs_tick: bool,
     pub consumed: bool,
     pub apply_outcome: Option<ApplyOutcome>,
+    /// The canvas owns this primary press. Suppress native text selection for the press.
     pub suppress_text_selection: bool,
     pub clear_text_selection: bool,
     pub(crate) batch: ChangeBatch,

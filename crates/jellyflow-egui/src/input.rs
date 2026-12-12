@@ -1,16 +1,20 @@
+mod clipboard;
+
 use egui::{
     Context, CursorIcon, Event, EventFilter, Id, Key, Modifiers, PointerButton as EguiButton, Pos2,
     Rect, Response, text_selection::LabelSelectionState,
 };
 use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
-    DropIntent, ExternalDragInput, FocusEffect, GraphChange, GraphCommandTarget, HostShortcut,
-    InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton,
-    PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewRect, ViewportTransform,
-    WheelSample, pan_viewport,
+    DropIntent, ExternalDragInput, FocusEffect, GraphChange, GraphCommandTarget, GraphId,
+    HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample,
+    PointerButton, PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewRect,
+    ViewportTransform, WheelSample, pan_viewport,
 };
 
 use crate::{ExternalDragPayload, FlowCanvasCallbacks, paint::Projection};
+
+use self::clipboard::{PasteAction, paste_actions};
 
 fn modifiers(mods: Modifiers) -> ModifiersState {
     ModifiersState::new(mods.shift, mods.alt, mods.ctrl, mods.mac_cmd, mods.command)
@@ -152,26 +156,50 @@ struct DragPayload {
     entered: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CanvasOwner {
+    widget: Id,
+    document: GraphId,
+}
+
+fn touch_owner(
+    ctx: &Context,
+    canvas: CanvasOwner,
+    any_touches: bool,
+    can_claim: bool,
+) -> (Option<CanvasOwner>, bool) {
+    let id = Id::unique(("jellyflow-touch-owner", ctx.viewport_id()));
+    ctx.data_mut(|data| {
+        let owner = data.get_temp::<CanvasOwner>(id);
+        if !any_touches {
+            data.remove::<CanvasOwner>(id);
+            return (None, false);
+        } else if owner.is_none() && can_claim {
+            data.insert_temp(id, canvas);
+            return (Some(canvas), true);
+        }
+        (owner, false)
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct NativeInput {
     widgets: WidgetRegions,
     minimap_rect: Option<ViewRect>,
-    minimap_captured: bool,
+    captured_minimap_rect: Option<ViewRect>,
     external: Option<DragPayload>,
     cancel_external: bool,
     last_capture: Option<(PointerSample, ViewportTransform)>,
     time: Option<f64>,
     had_focus: bool,
     copy_key: bool,
-    paste_key: bool,
-    paste_event: bool,
-    multi_touch: bool,
     suppress_text: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct FrameInputEffects {
     pub now: f64,
+    pub focused: bool,
     pub events: Vec<CanvasEvent>,
     pub changed: bool,
     pub cursor: Option<CursorHint>,
@@ -204,8 +232,7 @@ impl NativeInput {
         self.reset_capture(response);
         self.external = None;
         self.cancel_external = false;
-        self.multi_touch = false;
-        self.reset_clipboard();
+        self.copy_key = false;
     }
 
     fn reset_capture(&mut self, response: &Response) {
@@ -213,23 +240,20 @@ impl NativeInput {
             response.ctx.stop_dragging();
         }
         self.last_capture = None;
-        self.minimap_captured = false;
+        self.captured_minimap_rect = None;
         self.suppress_text = false;
     }
 
-    fn reset_clipboard(&mut self) {
-        self.copy_key = false;
-        self.paste_key = false;
-        self.paste_event = false;
-    }
-
     pub fn minimap_captured(&self) -> bool {
-        self.minimap_captured
+        self.captured_minimap_rect.is_some()
     }
 
-    pub fn finish_frame(&mut self, widgets: WidgetRegions, minimap_rect: Option<ViewRect>) {
-        self.widgets = widgets;
+    pub fn set_minimap_rect(&mut self, minimap_rect: Option<ViewRect>) {
         self.minimap_rect = minimap_rect;
+    }
+
+    pub fn finish_frame(&mut self, widgets: WidgetRegions) {
+        self.widgets = widgets;
     }
 
     pub fn handle<T: GraphCommandTarget + ?Sized>(
@@ -254,7 +278,12 @@ impl NativeInput {
                 (
                     i.time,
                     i.events.clone(),
-                    i.focused,
+                    i.focused
+                        && !i
+                            .raw
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, Event::WindowFocused(false))),
                     i.pointer.hover_pos(),
                     i.pointer.latest_pos(),
                     i.modifiers,
@@ -270,14 +299,24 @@ impl NativeInput {
             .map_or(0.0, |previous| (now - previous).clamp(0.0, 0.1) as f32);
         frame.effects.now = now;
         frame.effects.hover_pos = hover_pos;
-        if !focused
-            || events
-                .iter()
-                .any(|event| matches!(event, Event::WindowFocused(false)))
-        {
+        frame.effects.focused = focused;
+        let canvas = CanvasOwner {
+            widget: response.id,
+            document: frame.target.source_id(),
+        };
+        let paste = paste_actions(
+            ctx,
+            canvas,
+            &events,
+            frame.engine.profile().bindings,
+            frame.effects.focused,
+        );
+        if !frame.effects.focused {
+            touch_owner(ctx, canvas, any_touches, false);
             frame.send(CanvasInput::FocusLost, InputContext::default());
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             self.reset_document(response);
+            self.time = None;
             self.had_focus = false;
             response.surrender_focus();
             frame.effects.hover_pos = None;
@@ -328,6 +367,12 @@ impl NativeInput {
             );
         }
 
+        let can_claim_touch = !touch_canceled
+            && frame.engine.tool_mode() != ToolMode::Passthrough
+            && touch.is_some_and(|touch| {
+                frame.engine.captured_button().is_some() || frame.contains(touch.start_pos)
+            });
+        let (touch_owner, touch_claimed) = touch_owner(ctx, canvas, any_touches, can_claim_touch);
         if touch_canceled {
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             if self.external.take().is_some_and(|drag| drag.entered) {
@@ -336,21 +381,15 @@ impl NativeInput {
                     InputContext::default(),
                 );
             }
-            self.multi_touch = any_touches;
             frame.effects.hover_pos = None;
-        } else if let Some(touch) = touch.filter(|touch| {
-            frame.engine.tool_mode() != ToolMode::Passthrough
-                && (self.multi_touch
-                    || frame.engine.captured_button().is_some()
-                    || frame.contains(touch.start_pos)
-                    || frame.contains(touch.center_pos))
+        } else if let Some(touch) = touch.filter(|_| {
+            touch_owner == Some(canvas) && frame.engine.tool_mode() != ToolMode::Passthrough
         }) {
-            if !self.multi_touch {
+            if touch_claimed {
                 frame.send(CanvasInput::PointerCancel, InputContext::default());
                 self.reset_capture(response);
                 self.external = None;
                 response.request_focus();
-                self.multi_touch = true;
             }
             let delta = touch.translation_delta;
             if delta.length_sq() > 1e-4
@@ -371,12 +410,17 @@ impl NativeInput {
                 )),
                 InputContext::default(),
             );
-        } else if self.multi_touch {
-            self.multi_touch = any_touches;
-        } else if self.external.is_some() {
+        } else if touch_owner.is_none() && touch.is_none() && self.external.is_some() {
             self.handle_external(&mut frame, &events, pointer, modifiers(mods));
-        } else {
-            self.handle_events(&mut frame, &events, pointer, modifiers(mods));
+        } else if touch_owner.is_none() && touch.is_none() {
+            self.handle_events(
+                &mut frame,
+                &events,
+                &paste,
+                canvas,
+                pointer,
+                modifiers(mods),
+            );
             if let Some(pos) = hover_pos.filter(|&pos| frame.contains(pos)) {
                 let (interactive, text) = self.widgets.hit(ctx, pos);
                 frame.effects.yields_cursor = interactive || (text && !self.suppress_text);
@@ -430,22 +474,46 @@ impl NativeInput {
         &mut self,
         frame: &mut Dispatch<'_, '_, T>,
         events: &[Event],
+        paste: &[(usize, PasteAction)],
+        canvas: CanvasOwner,
         pointer: Option<Pos2>,
         mods: ModifiersState,
     ) {
         let ctx = &frame.response.ctx;
         let bindings = frame.engine.profile().bindings;
-        let physical_clipboard = |shortcut| {
-            events.iter().any(|event| {
-                matches!(event, Event::Key { .. })
-                    && key_sample(event).and_then(|sample| bindings.resolve(sample))
-                        == Some(KeyBinding::Shortcut(shortcut))
-            })
-        };
-        let has_copy_key = physical_clipboard(HostShortcut::Copy);
-        let has_paste_key = physical_clipboard(HostShortcut::Paste);
+        let has_copy_key = events.iter().any(|event| {
+            matches!(event, Event::Key { .. })
+                && key_sample(event).and_then(|sample| bindings.resolve(sample))
+                    == Some(KeyBinding::Shortcut(HostShortcut::Copy))
+        });
+        let mut paste = paste.iter().copied().peekable();
         let mut processed_hover = false;
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
+            if paste.peek().is_some_and(|(next, _)| *next == index) {
+                if let Some((_, action)) = paste.next()
+                    && frame.response.has_focus()
+                {
+                    let context = self.context_at_focus(frame);
+                    match action {
+                        PasteAction::Press(Some(owner)) if owner == canvas => {
+                            if let Some(sample) = key_sample(event)
+                                && frame.send(CanvasInput::Key(sample.with_pressed(true)), context)
+                            {
+                                consume(ctx, event);
+                            }
+                        }
+                        PasteAction::Echo(Some(owner))
+                            if owner == canvas
+                                && frame.engine.editing_node().is_none()
+                                && frame.engine.tool_mode() != ToolMode::Passthrough =>
+                        {
+                            consume(ctx, event);
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             match *event {
                 Event::PointerButton {
                     pos,
@@ -477,10 +545,10 @@ impl NativeInput {
                         frame.send(CanvasInput::PointerDown(sample), context);
                         if frame.engine.captured_button().is_some() {
                             self.last_capture = Some((sample, frame.engine.viewport()));
-                            self.minimap_captured = button == PointerButton::Left
-                                && self.minimap_rect.is_some_and(|rect| {
-                                    frame.projection.screen_rect(rect).contains(pos)
-                                });
+                            self.captured_minimap_rect = context.minimap_rect.filter(|&rect| {
+                                button == PointerButton::Left
+                                    && frame.projection.screen_rect(rect).contains(pos)
+                            });
                             self.suppress_text |= frame.effects.suppress_text;
                         }
                     } else if !pressed && frame.engine.captured_button() == Some(button) {
@@ -499,10 +567,7 @@ impl NativeInput {
                     processed_hover = true;
                 }
                 _ if frame.response.has_focus() => {
-                    let duplicate = ((has_copy_key || self.copy_key)
-                        && matches!(event, Event::Copy))
-                        || ((has_paste_key || self.paste_key)
-                            && matches!(event, Event::Paste(_) | Event::PasteImage(_)));
+                    let duplicate = (has_copy_key || self.copy_key) && matches!(event, Event::Copy);
                     self.handle_key(frame, event, duplicate);
                 }
                 _ => {}
@@ -518,7 +583,7 @@ impl NativeInput {
     fn lose_focus<T: GraphCommandTarget + ?Sized>(&mut self, frame: &mut Dispatch<'_, '_, T>) {
         frame.send(CanvasInput::FocusLost, InputContext::default());
         self.reset_capture(frame.response);
-        self.reset_clipboard();
+        self.copy_key = false;
         self.had_focus = false;
     }
 
@@ -528,31 +593,13 @@ impl NativeInput {
         event: &Event,
         clipboard_echo: bool,
     ) {
-        let Some(mut sample) = key_sample(event) else {
+        let Some(sample) = key_sample(event) else {
             return;
         };
         let bindings = frame.engine.profile().bindings;
         let copy = Some(KeyBinding::Shortcut(HostShortcut::Copy));
-        let paste = Some(KeyBinding::Shortcut(HostShortcut::Paste));
-        if !sample.pressed {
-            match sample.key {
-                LogicalKey::Char('c') => self.copy_key = false,
-                LogicalKey::Char('v') => {
-                    let delivered =
-                        std::mem::take(&mut self.paste_key) | std::mem::take(&mut self.paste_event);
-                    // egui-winit emits only the key-up when the system clipboard is empty.
-                    // The graph clipboard can still contain nodes.
-                    let pressed = sample.with_pressed(true);
-                    if cfg!(not(target_arch = "wasm32"))
-                        && self.had_focus
-                        && !delivered
-                        && bindings.resolve(pressed) == paste
-                    {
-                        sample = pressed;
-                    }
-                }
-                _ => {}
-            }
+        if !sample.pressed && sample.key == LogicalKey::Char('c') {
+            self.copy_key = false;
         }
         let binding = bindings.resolve(sample);
         let context = self.context_at_focus(frame);
@@ -576,14 +623,7 @@ impl NativeInput {
         {
             consume(ctx, event);
         } else if frame.send(CanvasInput::Key(sample), context) {
-            match event {
-                Event::Key { pressed: true, .. } => {
-                    self.copy_key |= binding == copy;
-                    self.paste_key |= binding == paste;
-                }
-                Event::Paste(_) | Event::PasteImage(_) => self.paste_event = true,
-                _ => {}
-            }
+            self.copy_key |= matches!(event, Event::Key { pressed: true, .. }) && binding == copy;
             consume(ctx, event);
         }
     }
@@ -713,7 +753,7 @@ impl NativeInput {
             .plugin::<LabelSelectionState>()
             .lock()
             .has_selection();
-        context.minimap_rect = self.minimap_rect;
+        context.minimap_rect = self.captured_minimap_rect.or(self.minimap_rect);
         context
     }
 

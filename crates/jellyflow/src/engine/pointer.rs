@@ -1,5 +1,5 @@
 use crate::input::ContextMenuRequest;
-use crate::interaction::CanvasPressAction;
+use crate::interaction::{CanvasPressAction, GestureHits};
 use crate::{
     CanvasEffects, CanvasEvent, ChangeBatch, ChangeOrigin, ConnectTriggerMode, EdgeAnchor,
     FocusEffect, GraphChange, GraphCommandTarget, GraphSource, HitTarget, InputContext,
@@ -47,6 +47,7 @@ impl CanvasEngine {
             && sample.modifiers.control
             && profile.bindings.right_ctrl_cut;
         let tool = self.tool_mode();
+        let canvas_tool = primary && matches!(tool, ToolMode::Lasso | ToolMode::Cut);
         let intercepts_text = is_pan
             || (primary && matches!(tool, ToolMode::Connect | ToolMode::Lasso | ToolMode::Cut));
         let selectable_text = primary && ctx.over_selectable_text;
@@ -61,7 +62,7 @@ impl CanvasEngine {
 
         let mut effects = if matches!(hit, HitTarget::Overlay(_))
             || yield_text
-            || (ctx.over_interactive_child && !is_pan && hit != HitTarget::MiniMap)
+            || (ctx.over_interactive_child && !is_pan && !canvas_tool && hit != HitTarget::MiniMap)
         {
             self.clicks.clear();
             CanvasEffects::default()
@@ -128,7 +129,7 @@ impl CanvasEngine {
         if effects.consumed && primary && !ctx.has_keyboard_focus {
             effects.focus = FocusEffect::RequestCanvas;
         }
-        effects.suppress_text_selection = selectable_text && effects.consumed;
+        effects.suppress_text_selection = primary && effects.consumed;
         effects.clear_text_selection = primary && effects.consumed && ctx.has_text_selection;
         effects.redraw |= edit_ended;
         effects
@@ -348,6 +349,7 @@ impl CanvasEngine {
         if self.controller.is_connecting() {
             self.ensure_hit_plan(target);
         }
+        let layout = self.gesture_layout_geometry(target);
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
         let mut effects = self.controller.on_pointer_move(
             target,
@@ -355,7 +357,10 @@ impl CanvasEngine {
             sample,
             &target.policy(),
             Some(&validator),
-            self.hit_plan.as_ref(),
+            GestureHits {
+                plan: self.hit_plan.as_ref(),
+                layout: layout.as_ref(),
+            },
         );
         effects.consumed = true;
         effects
@@ -423,6 +428,7 @@ impl CanvasEngine {
         if self.controller.is_connecting() {
             self.ensure_hit_plan(target);
         }
+        let layout = self.gesture_layout_geometry(target);
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
         self.controller.on_pointer_up(
             target,
@@ -430,7 +436,10 @@ impl CanvasEngine {
             sample,
             &target.policy(),
             Some(&validator),
-            self.hit_plan.as_ref(),
+            GestureHits {
+                plan: self.hit_plan.as_ref(),
+                layout: layout.as_ref(),
+            },
         )
     }
 

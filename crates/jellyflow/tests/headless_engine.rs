@@ -792,6 +792,7 @@ fn reconnect_respects_policy_multi_capacity_and_valid_target_priority() {
     let multi_in = store
         .add_port(
             Port::with_data(n2, "multi", PortDirection::In, SignalKind::Float)
+                .with_side(HandlePosition::Top)
                 .with_capacity(PortCapacity::Multi),
         )
         .unwrap();
