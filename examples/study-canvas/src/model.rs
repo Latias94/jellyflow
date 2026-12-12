@@ -1,18 +1,18 @@
 //! Domain data model and pre-populated reading + spatial mindmap study workspace.
 
+mod layout;
+mod store;
+
 use std::collections::BTreeMap;
 
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
     BranchSide, CanvasPoint, CanvasSize, Edge, EdgeAnchor, EdgeKind, EdgeMarkerKind, EdgeRoute,
-    FloatingStrategy, Graph, GraphStore, Node, NodeId, NodeSizing,
-};
-use jellyflow_layout::{
-    GroupPadding, LayoutOptions, LayoutSpacing, MindMapMode, fit_containers_with_sizes,
-    layout_mindmap_tree,
+    FloatingStrategy, Graph, Node, NodeId, NodeSizing,
 };
 
-pub type StudyStore = GraphStore<StudyCard, (), ()>;
+pub use layout::{ActiveLayout, StudyLayout, apply_geometry_changes};
+pub use store::{StudyStore, study_card, sync_structural_edges};
 
 /// Semantic color category for study cards and reader highlight stripes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,22 +153,6 @@ impl StudyCard {
         self.sources.iter().map(|s| s.passage_id.as_str())
     }
 
-    /// Appends a single external reader excerpt while preserving all existing source links.
-    pub fn merge_external_excerpt(&mut self, passage_id: &str, citation: &str, quote: &str) {
-        if !quote.is_empty() {
-            if !self.excerpt.is_empty() {
-                self.excerpt.push_str("\n— ");
-            }
-            if !citation.is_empty() {
-                self.excerpt.push('[');
-                self.excerpt.push_str(citation);
-                self.excerpt.push_str("] ");
-            }
-            self.excerpt.push_str(quote);
-        }
-        self.push_source(passage_id, citation);
-    }
-
     /// Merges another card's quotes, commentary, tags, and all source links into `self`.
     pub fn merge_source_card(&mut self, other: &StudyCard) {
         if !other.excerpt.is_empty() {
@@ -182,37 +166,27 @@ impl StudyCard {
             }
             self.excerpt.push_str(&other.excerpt);
         }
-        if !other.note.is_empty() {
+        if !other.title.is_empty() || !other.note.is_empty() {
             if !self.note.is_empty() {
                 self.note.push_str(" · ");
             }
             self.note.push_str(&other.title);
-            self.note.push_str(": ");
-            self.note.push_str(&other.note);
+            if !other.note.is_empty() {
+                if !other.title.is_empty() {
+                    self.note.push_str(": ");
+                }
+                self.note.push_str(&other.note);
+            }
         }
-        for src in &other.sources {
-            self.push_source(&src.passage_id, &src.citation);
+        for source in &other.sources {
+            if !self.sources.contains(source) {
+                self.sources.push(source.clone());
+            }
         }
         for tag in &other.tags {
             if !self.tags.iter().any(|t| t == tag) {
                 self.tags.push(tag.clone());
             }
-        }
-    }
-
-    fn push_source(&mut self, passage_id: &str, citation: &str) {
-        if passage_id.is_empty() {
-            return;
-        }
-        if !self.sources.iter().any(|s| s.passage_id == passage_id) {
-            self.sources.push(ExcerptSource {
-                passage_id: passage_id.to_owned(),
-                citation: if citation.is_empty() {
-                    "Excerpt".to_owned()
-                } else {
-                    citation.to_owned()
-                },
-            });
         }
     }
 }
@@ -252,6 +226,16 @@ pub fn make_structural_edge(src: NodeId, dst: NodeId) -> Edge<()> {
     edge
 }
 
+pub fn next_child_sibling_order(graph: &Graph<StudyCard>, parent: Option<NodeId>) -> i64 {
+    graph
+        .nodes
+        .values()
+        .filter(|n| n.branch_parent == parent)
+        .map(|n| n.sibling_order)
+        .max()
+        .map_or(10, |max_order| max_order.saturating_add(10))
+}
+
 /// Builds the study paper passages and pre-laid-out bilateral mindmap + synthesis frame.
 #[must_use]
 pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
@@ -269,7 +253,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
             section: "2. Bidirectional Excerpt Workflow".into(),
             page_ref: "p. 4 · §2".into(),
             title: "Drag-Out Drop Arbitration".into(),
-            quote: "Dragging an excerpt across a split pane activates geometric zones: edge bands insert siblings, outer flanks attach children, card centers trigger merge, and frames enclose synthesis cards.".into(),
+            quote: "Dragging an excerpt across a split pane activates geometric zones: edge bands insert siblings, outer flanks attach children, Alt at a card center merges, and frames enclose synthesis cards.".into(),
             accent: AccentColor::Teal,
         },
         ReaderPassage {
@@ -277,7 +261,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
             section: "2. Bidirectional Excerpt Workflow".into(),
             page_ref: "p. 5 · §1".into(),
             title: "Card Merge & Synthesis".into(),
-            quote: "Dropping one excerpt onto another's center combines quotes and commentary into a single atomic undo transaction while preserving source citations.".into(),
+            quote: "Holding Alt while dropping one excerpt onto another combines quotes and commentary into a single undo step while preserving source citations.".into(),
             accent: AccentColor::Amber,
         },
         ReaderPassage {
@@ -350,7 +334,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         &mut initial_sizes,
         StudyCard::topic(
             "Spatial Note Engines",
-            "Tri-axis mindmap + reading canvas powered by Jellyflow v1 & gpui-kit",
+            "Tri-axis mindmap + reading canvas powered by Jellyflow & gpui-kit",
             AccentColor::Indigo,
         ),
         250.0,
@@ -381,7 +365,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         &mut initial_sizes,
         StudyCard::excerpt_card(
             "Drag-Out Drop Arbitration",
-            "Dragging an excerpt across a split pane activates geometric zones: edge bands insert siblings, outer flanks attach children, card centers trigger merge.",
+            "Dragging an excerpt across a split pane activates geometric zones: edge bands insert siblings, outer flanks attach children, and Alt at a card center merges.",
             "Try dragging any passage from the Left Reader onto a card edge or gap!",
             "p. 4 · §2",
             "p2",
@@ -419,7 +403,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         &mut initial_sizes,
         StudyCard::excerpt_card(
             "Card Merge & Synthesis",
-            "Dropping one excerpt onto another's center combines quotes and commentary in one atomic undo step.",
+            "Alt-dropping one excerpt onto another combines quotes and commentary in one undo step.",
             "Preserves source page links cleanly.",
             "p. 5 · §1",
             "p3",
@@ -554,21 +538,10 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
     }
 
     // Run initial Bilateral FlexTree layout on the mindmap nodes before placing synthesis frame.
-    let initial_opts = LayoutOptions::default()
-        .with_mindmap_mode(MindMapMode::Bilateral)
-        .with_spacing(LayoutSpacing {
-            nodesep: 34.0,
-            ranksep: 86.0,
-            edgesep: 22.0,
-        })
-        .with_node_sizes(initial_sizes.clone());
-
-    if let Ok(result) = layout_mindmap_tree(&graph, &initial_opts) {
-        for placed in &result.nodes {
-            if let Some(node) = graph.nodes.get_mut(&placed.node) {
-                node.pos = placed.pos;
-            }
-        }
+    let mut initial_layout = StudyLayout::new(root_id);
+    initial_layout.sizes.clone_from(&initial_sizes);
+    if let Ok(changes) = initial_layout.layout_changes(&graph, Some(root_id), None) {
+        apply_geometry_changes(&mut graph, changes);
     }
 
     // Add a thematic Container Frame below the mindmap holding 2 synthesis cards.
@@ -675,27 +648,12 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         graph.add_edge(edge);
     }
 
-    // Fit container snugly around its members using `fit_containers_with_sizes`.
-    let fit_changes = fit_containers_with_sizes(
-        &graph,
-        &initial_sizes,
-        CanvasSize::new(256.0, 120.0),
-        GroupPadding {
-            top: 60.0,
-            right: 24.0,
-            bottom: 22.0,
-            left: 24.0,
-        },
-    );
-    let mut store = StudyStore::new(graph)
-        .with_edge_defaults(EdgeRoute::reference_link(), EdgeMarkerKind::ArrowClosed);
-    if !fit_changes.is_empty() {
-        let _ = store.apply_changes(&fit_changes);
-    }
-    store.clear_history();
+    initial_layout.sizes = initial_sizes;
+    let fits = initial_layout.fit_changes(&graph, None);
+    apply_geometry_changes(&mut graph, fits);
 
     StudyWorkspaceSeed {
-        store,
+        store: StudyStore::new(graph),
         passages,
         root_id,
         foldable_branch_id,

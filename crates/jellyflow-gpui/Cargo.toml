@@ -1,6 +1,6 @@
 [package]
 name = "jellyflow-gpui"
-description = "Unstyled, high-performance GPUI canvas adapter for Jellyflow over gpui-kit (gpui-pre / gpui-fast)"
+description = "Unstyled canvas adapter for Jellyflow and official Zed GPUI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,17 +12,10 @@ readme = "README.md"
 keywords = ["graph", "node-graph", "mindmap", "gpui", "canvas"]
 categories = ["gui", "visualization"]
 
-[features]
-default = ["gpui-pre"]
-# Select Zed's GPUI via gpui-pre (default).
-gpui-pre = ["gpui-kit/gpui-pre"]
-# Select GPUI Fast via gpui-fast.
-gpui-fast = ["gpui-kit/gpui-fast"]
-
 [dependencies]
-gpui-kit.workspace = true
+gpui.workspace = true
 jellyflow.workspace = true
 rustc-hash.workspace = true
 
 [dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }

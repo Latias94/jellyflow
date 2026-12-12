@@ -1,0 +1,16 @@
+[package]
+name = "gpui-minimal"
+description = "Minimal desktop Jellyflow canvas using official Zed GPUI"
+version = "0.9.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+jellyflow = { path = "../../crates/jellyflow" }
+jellyflow-gpui = { path = "../../crates/jellyflow-gpui" }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }

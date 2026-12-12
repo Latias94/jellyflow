@@ -2,18 +2,17 @@
 //! active-connection port compatibility queries, viewport-aware entity LRU cache, and cross-pane
 //! drag payload.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use gpui_kit::base::{ElementExt as _, SelectableText};
-use gpui_kit::{
-    AnyElement, App, Bounds, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Pixels, SharedString, Window, div,
+use crate::backend::{
+    AnyElement, App, Bounds, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Styled as _, Window, canvas, div,
 };
 use jellyflow::{
-    ConnectionPreview, DropIntent, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, HandlePosition,
-    NodeEmphasis, NodeId, NodeLayoutItem, PortId, ViewPoint, ViewRect, ViewportTransform,
+    ConnectionPreview, DropIntent, EdgeId, EdgeKind, EdgeLabelItem, HandlePosition, NodeEmphasis,
+    NodeId, NodeLayoutItem, PortId, ViewPoint, ViewRect, ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -55,7 +54,7 @@ pub struct NodeRenderContext {
     port_compat: Rc<FxHashMap<PortId, bool>>,
     port_recorder: PortRecorder,
     selection_highlight: Hsla,
-    canvas_claims_primary_drag: bool,
+    press_over_child: Rc<Cell<bool>>,
     editing: bool,
 }
 
@@ -71,7 +70,7 @@ impl NodeRenderContext {
         port_compat: Rc<FxHashMap<PortId, bool>>,
         port_recorder: PortRecorder,
         selection_highlight: Hsla,
-        canvas_claims_primary_drag: bool,
+        press_over_child: Rc<Cell<bool>>,
         editing: bool,
     ) -> Self {
         Self {
@@ -85,7 +84,7 @@ impl NodeRenderContext {
             port_compat,
             port_recorder,
             selection_highlight,
-            canvas_claims_primary_drag,
+            press_over_child,
             editing,
         }
     }
@@ -165,9 +164,16 @@ impl NodeRenderContext {
     ) -> AnyElement {
         let recorder = self.port_recorder.clone();
         div()
-            .on_prepaint(move |bounds, _window, _cx| {
-                recorder.record(port, side, bounds);
-            })
+            .child(
+                canvas(
+                    move |bounds, _, _| recorder.record(port, side, bounds),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .child(element)
             .into_any_element()
     }
@@ -178,13 +184,9 @@ impl NodeRenderContext {
     /// Automatically yields to canvas-wide Space-pan, Pan, Cut, and Lasso gestures.
     #[must_use]
     pub fn nodrag(&self, element: impl IntoElement) -> AnyElement {
-        let claims_drag = self.canvas_claims_primary_drag;
+        let press_over_child = self.press_over_child.clone();
         div()
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                if !claims_drag {
-                    cx.stop_propagation();
-                }
-            })
+            .on_mouse_down(MouseButton::Left, move |_, _, _| press_over_child.set(true))
             .child(element)
             .into_any_element()
     }
@@ -201,19 +203,10 @@ impl NodeRenderContext {
             .into_any_element()
     }
 
-    /// Creates a window-selectable text run pre-tinted with the canvas selection highlight.
-    ///
-    /// Dragging or double-clicking over text created with this helper selects characters and
-    /// words without dragging the parent card, and `Cmd/Ctrl+C` copies the highlighted text to
-    /// the OS clipboard automatically (falling back to node-graph copy when no text is selected).
-    /// Wrap in a `.cursor_text()` container to show an I-beam cursor on hover.
+    /// Color for native text selection rendered within this card.
     #[must_use]
-    pub fn selectable_text(
-        &self,
-        id: impl Into<ElementId>,
-        text: impl Into<SharedString>,
-    ) -> SelectableText {
-        SelectableText::new(id, text).selection_color(self.selection_highlight)
+    pub const fn selection_highlight(&self) -> Hsla {
+        self.selection_highlight
     }
 }
 
@@ -404,6 +397,10 @@ impl EdgeStyle {
 /// Target passed to [`EdgeStyleResolver`] for either a committed edge or a live wire drag.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The resolver borrows a single temporary target per edge, so boxing would allocate on preview frames."
+)]
 pub enum EdgeStyleTarget {
     Edge {
         edge: EdgeId,
@@ -480,30 +477,11 @@ where
     Rc::new(resolve)
 }
 
-/// Optional callback resolving `(in_anchor, out_anchor)` when a dragged node is dropped onto
-/// an existing edge (`DropIntent::SpliceEdge`).
-///
-/// Returning `Some((in_anchor, out_anchor))` appends `GraphChange::SpliceNodeOntoEdge` into the
-/// exact same [`jellyflow::ChangeBatch`] as the drag move so node movement and wire splicing
-/// commit and undo in a single atomic transaction.
-pub type EdgeSpliceResolver<S> =
-    Rc<dyn Fn(&Entity<S>, EdgeId, NodeId, &App) -> Option<(EdgeAnchor, EdgeAnchor)>>;
-
-/// Wraps a closure as an [`EdgeSpliceResolver`].
-#[must_use]
-pub fn edge_splice_resolver<S, F>(resolve: F) -> EdgeSpliceResolver<S>
-where
-    S: 'static,
-    F: Fn(&Entity<S>, EdgeId, NodeId, &App) -> Option<(EdgeAnchor, EdgeAnchor)> + 'static,
-{
-    Rc::new(resolve)
-}
-
 /// Cross-pane GPUI drag payload recognized natively by [`crate::FlowCanvas`].
 ///
 /// Any sibling GPUI pane (for example, a document reader or outline tree) can attach
 /// `.on_drag(ExternalDragPayload::new(...), ...)` to draggable blocks. Dragging over a
-/// [`crate::FlowCanvas`] automatically drives `CanvasInputSession::on_external_drag_*`, displays
+/// [`crate::FlowCanvas`] dispatches [`jellyflow::ExternalDragInput`], displays
 /// live semantic drop previews (`InsertSibling`, `AsChild`, `MergeInto`, `SpliceEdge`,
 /// `InsideContainer`, `Canvas`), and emits [`crate::FlowCanvasEvent::ExternalDrop`] on release.
 #[derive(Debug, Clone, PartialEq, Eq)]

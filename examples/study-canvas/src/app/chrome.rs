@@ -3,10 +3,10 @@ use gpui_kit::{
     AnyElement, Div, Focusable as _, Hsla, Keystroke, MouseButton, Stateful, WeakEntity,
 };
 use jellyflow::{
-    CanvasHitTarget, ConnectionEndpoint, EdgeAnchor, FloatingStrategy, GraphTransaction,
-    StoreError, ViewPoint, ViewSize,
+    ConnectionEndpoint, EdgeAnchor, FloatingStrategy, GraphTransaction, HitTarget, StoreError,
+    ViewPoint, ViewSize,
 };
-use jellyflow_gpui::EdgeHoverActionContext;
+use jellyflow_gpui_kit::EdgeHoverActionContext;
 
 use super::*;
 
@@ -111,8 +111,8 @@ impl StudyCanvasWorkspace {
         self.canvas.update(cx, |canvas, cx| {
             let outside_focus = {
                 let engine = canvas.engine();
-                engine.view.focus_root().is_some()
-                    && engine.view.visible_endpoint_or_proxy(node).is_none()
+                engine.view().focus_root().is_some()
+                    && engine.view().visible_endpoint_or_proxy(node).is_none()
             };
             if outside_focus {
                 canvas.set_focus_root(None, false, window, cx);
@@ -138,7 +138,7 @@ impl StudyCanvasWorkspace {
             {
                 canvas.focus_node(node, true, None, window, cx);
             }
-            canvas.begin_edit(node, cx);
+            canvas.set_editing_node(Some(node), cx);
             canvas.editing_node() == Some(node)
         });
         if started {
@@ -210,7 +210,7 @@ impl StudyCanvasWorkspace {
                             .canvas
                             .read(cx)
                             .engine()
-                            .view
+                            .view()
                             .branch_children(Some(*node))
                             .is_empty()
                     })
@@ -250,6 +250,7 @@ impl StudyCanvasWorkspace {
 
     fn set_flags(&mut self, nodes: &[NodeId], value: bool, mute: bool, cx: &mut Context<Self>) {
         let result = self.store.update(cx, |store, cx| {
+            let store = store.document_mut();
             let result = if mute {
                 store.set_nodes_muted(nodes.iter().copied(), value)
             } else {
@@ -332,44 +333,30 @@ impl StudyCanvasWorkspace {
             &mut GraphTransaction<'_, StudyCard, (), ()>,
         ) -> Result<(NodeId, Option<NodeId>), StoreError>,
     ) {
-        let (before, mut measured) = {
+        let (before, sizes) = {
             let canvas = self.canvas.read(cx);
             let engine = canvas.engine();
             (
                 engine.capture_layout_snapshot(self.store.read(cx)),
-                engine.view.measured_node_sizes(),
+                engine.view().measured_node_sizes(),
             )
         };
-        let root = self.root_id;
-        let mode = self.active_layout;
+        let layout = StudyLayout {
+            root: self.root_id,
+            mode: self.layout.borrow().study.mode,
+            sizes,
+        };
         let result = self.store.update(cx, |store, cx| {
-            let result = store.transaction(|tx| {
+            let result = store.document_mut().transaction(|tx| {
                 let (node, anchor) = insert(tx)?;
                 if let Some(anchor) = anchor {
-                    measured.insert(node, CanvasSize::new(TOPIC_WIDTH, 48.0));
-                    let scope = mindmap_branch_scope(tx.graph(), root);
-                    let options = build_mindmap_layout_options(
-                        tx.graph(),
-                        root,
-                        mode,
-                        Some(anchor),
-                        scope,
-                        measured,
-                    );
-                    if let Ok(layout) = run_active_layout(tx.graph(), mode, &options) {
-                        let fits = fit_containers_to_members(
-                            tx.graph(),
-                            &layout,
-                            &options,
-                            CONTAINER_PADDING,
-                        );
-                        tx.move_nodes(
-                            layout
-                                .nodes
-                                .into_iter()
-                                .map(|placed| (placed.node, placed.pos)),
-                        )?;
-                        for change in fits {
+                    let size = tx
+                        .graph()
+                        .nodes
+                        .get(&node)
+                        .map(|topic| (node, self.card_measurer.measure(topic)));
+                    if let Ok(changes) = layout.layout_changes(tx.graph(), Some(anchor), size) {
+                        for change in changes {
                             match change {
                                 GraphChange::MoveNodes(moves) => {
                                     tx.move_nodes(moves)?;
@@ -392,11 +379,11 @@ impl StudyCanvasWorkspace {
         match result {
             Ok((node, anchor)) => {
                 if anchor.is_some() {
-                    self.animate_canvas_from_snapshot(&before, window, cx);
+                    self.animate_canvas_from_snapshot(&before, cx);
                 }
                 self.canvas.update(cx, |canvas, cx| {
                     canvas.sync_now(cx);
-                    let endpoint = canvas.engine().view.visible_endpoint_or_proxy(node);
+                    let endpoint = canvas.engine().view().visible_endpoint_or_proxy(node);
                     if endpoint.is_none() {
                         canvas.set_focus_root(None, false, window, cx);
                     }
@@ -416,7 +403,7 @@ impl StudyCanvasWorkspace {
 
     fn delete_link(&mut self, edge_id: EdgeId, cx: &mut Context<Self>) {
         let result = self.store.update(cx, |store, cx| {
-            let result = store.transaction(|tx| {
+            let result = store.document_mut().transaction(|tx| {
                 let edge = tx.disconnect(edge_id)?;
                 if edge.kind == EdgeKind::Structural
                     && tx
@@ -443,7 +430,7 @@ impl StudyCanvasWorkspace {
 
     pub(super) fn render_camera_tools(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let canvas = self.canvas.read(cx);
-        let bookmarked = canvas.engine().view.bookmark(BOOKMARK_NAME).is_some();
+        let bookmarked = canvas.bookmark(BOOKMARK_NAME).is_some();
         let history_button = |id, label, enabled, forward| {
             toolbar_btn(id, label, false, dark).flex_none().when_else(
                 enabled,
@@ -575,20 +562,20 @@ impl StudyCanvasWorkspace {
         let palette = ChromePalette::new(self.dark_mode.get());
         let mut target_nodes = Vec::new();
         let (title, items) = match req.target {
-            CanvasHitTarget::ForegroundNode(node) | CanvasHitTarget::BackdropNode(node) => {
+            HitTarget::Node(node) => {
                 let Some(card) = store.graph().nodes.get(&node) else {
                     return div();
                 };
                 target_nodes.push(node);
                 let engine = canvas.engine();
-                let has_children = !engine.view.branch_children(Some(node)).is_empty();
+                let has_children = !engine.view().branch_children(Some(node)).is_empty();
                 (
                     card.data.title.clone(),
                     vec![
                         ("Add Child", StudyAction::AddChild, !card.is_container),
                         ("Rename   F2", StudyAction::Rename, true),
                         (
-                            if engine.view.is_collapsed(node) {
+                            if engine.view().is_collapsed(node) {
                                 "Unfold"
                             } else {
                                 "Fold"
@@ -615,7 +602,7 @@ impl StudyCanvasWorkspace {
                     ],
                 )
             }
-            CanvasHitTarget::Edge(edge) => (
+            HitTarget::Edge(edge) => (
                 "Link".into(),
                 vec![
                     (
@@ -739,7 +726,9 @@ pub(super) fn rename_card(
     if title.is_empty() || current == title {
         return Ok(false);
     }
-    store.update_node_data(node, |card| title.clone_into(&mut card.title))?;
+    store
+        .document_mut()
+        .update_node_data(node, |card| title.clone_into(&mut card.title))?;
     Ok(true)
 }
 

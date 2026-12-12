@@ -1,31 +1,27 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui_kit::base::{ElementExt as _, TextSelection};
-use gpui_kit::{
+use gpui::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, InteractiveElement as _,
     Keystroke, Modifiers, ParentElement as _, Point, StatefulInteractiveElement as _, Styled as _,
     TestAppContext, VisualTestContext, div, hsla, px, size,
 };
 use jellyflow::{
-    CanvasEvent, CanvasPoint, ChangeApplyReport, ChangeBatch, ConnectionEndpoint, Edge, EdgeAnchor,
-    EdgeFacts, EdgeKind, Graph, GraphChange, GraphCommandTarget, GraphRevisions, GraphSource,
-    GraphStore, HandlePosition, Node, NodeFacts, NodeId, NodeSizing, Port, PortDirection,
-    PortFacts, PortId, ToolMode, ViewportTransform, ViewportTransition,
+    ApplyOutcome, CanvasEvent, CanvasInput, CanvasPoint, ChangeBatch, CommitError, Edge,
+    EdgeAnchor, EdgeFacts, ExternalDragInput, Graph, GraphChange, GraphCommandTarget,
+    GraphRevisions, GraphSource, GraphStore, HandlePosition, Node, NodeFacts, NodeId, NodeSizing,
+    Port, PortDirection, PortFacts, PortId, ToolMode, ViewportTransform, ViewportTransition,
 };
 use jellyflow_gpui::{
-    CanvasAppearance, CanvasDataSource, CanvasTheme, EdgeStyle, EdgeStyleTarget,
-    ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapPlacement, NodeViewCache,
-    edge_hover_action_renderer, edge_splice_resolver, edge_style_resolver,
-    node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,
+    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload, FlowCanvas,
+    FlowCanvasEvent, GridStyle, MiniMapPlacement, NodeViewCache, edge_hover_action_renderer,
+    edge_style_resolver, node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,
 };
 use rustc_hash::FxHashSet;
 
-fn assert_data_source<T: CanvasDataSource>() {}
-
-fn mount_canvas<S: CanvasDataSource>(
+fn mount_canvas<S: GraphCommandTarget + 'static>(
     cx: &mut TestAppContext,
-    canvas_builder: impl FnOnce(&mut gpui_kit::Context<FlowCanvas<S>>) -> FlowCanvas<S> + 'static,
+    canvas_builder: impl FnOnce(&mut gpui::Context<FlowCanvas<S>>) -> FlowCanvas<S> + 'static,
 ) -> (AnyWindowHandle, VisualTestContext, Entity<FlowCanvas<S>>) {
     let window = cx.open_window(size(px(900.0), px(640.0)), |_window, cx| canvas_builder(cx));
     let canvas = window.root(cx).expect("canvas created");
@@ -33,19 +29,6 @@ fn mount_canvas<S: CanvasDataSource>(
     let mut vcx = VisualTestContext::from_window(handle, cx);
     vcx.refresh().expect("refresh test window");
     (handle, vcx, canvas)
-}
-
-#[test]
-fn graph_store_implements_canvas_data_source() {
-    assert_data_source::<GraphStore<String, (), ()>>();
-    let mut graph = Graph::<String, (), ()>::new();
-    let id = graph.add_node(Node::new(
-        "note",
-        CanvasPoint::default(),
-        "hello".to_owned(),
-    ));
-    let store = GraphStore::new(graph);
-    assert!(store.graph().nodes.contains_key(&id));
 }
 
 #[test]
@@ -66,7 +49,7 @@ fn appearance_and_external_payload_builders_are_ergonomic() {
     assert_eq!(payload.source_ref.as_deref(), Some("p. 4, para 2"));
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn node_view_cache_evicts_cold_entries_and_respects_pins_and_retain(cx: &mut TestAppContext) {
     let mut cache = NodeViewCache::<()>::new(16);
     let ids: Vec<NodeId> = (0..24).map(|_| NodeId::new()).collect();
@@ -105,7 +88,7 @@ fn node_view_cache_evicts_cold_entries_and_respects_pins_and_retain(cx: &mut Tes
     assert_eq!(cache.len(), 2);
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn auto_width_card_canonical_size_is_invariant_under_viewport_pan(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let node_id = graph.add_node(
@@ -126,7 +109,7 @@ fn auto_width_card_canonical_size_is_invariant_under_viewport_pan(cx: &mut TestA
     });
 
     let size_center = vcx
-        .read(|cx| canvas.read(cx).engine().view.node_size(node_id))
+        .read(|cx| canvas.read(cx).engine().view().node_size(node_id))
         .expect("canonical size measured at center");
     assert!((size_center.width - 220.0).abs() < 1.5);
     assert!((size_center.height - 74.0).abs() < 1.5);
@@ -134,12 +117,8 @@ fn auto_width_card_canonical_size_is_invariant_under_viewport_pan(cx: &mut TestA
     // Pan card near the right edge of the 900px viewport (`x = 120 + 700 = 820px`).
     vcx.update(|window, cx| {
         canvas.update(cx, |c, cx| {
-            let mut eng = c.engine_mut();
-            let jellyflow::CanvasEngine { view, session } = &mut *eng;
-            let _ = session.set_viewport(
-                view,
-                ViewportTransform::new(CanvasPoint::new(700.0, 0.0), 1.0).unwrap(),
-            );
+            c.engine_mut()
+                .set_viewport(ViewportTransform::new(CanvasPoint::new(700.0, 0.0), 1.0).unwrap());
             let _ = window;
             cx.notify();
         });
@@ -147,13 +126,13 @@ fn auto_width_card_canonical_size_is_invariant_under_viewport_pan(cx: &mut TestA
     vcx.refresh().expect("refresh after pan");
 
     let size_near_edge = vcx
-        .read(|cx| canvas.read(cx).engine().view.node_size(node_id))
+        .read(|cx| canvas.read(cx).engine().view().node_size(node_id))
         .expect("canonical size preserved near right edge");
     assert!((size_near_edge.width - size_center.width).abs() < 0.5);
     assert!((size_near_edge.height - size_center.height).abs() < 0.5);
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn non_zero_origin_card_aligns_with_measured_size_on_same_frame(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let mut node = Node::new(
@@ -179,7 +158,7 @@ fn non_zero_origin_card_aligns_with_measured_size_on_same_frame(cx: &mut TestApp
         .read(|cx| {
             let c = canvas.read(cx);
             let src = c.source().read(cx);
-            c.engine().view.node_rect(src, node_id)
+            c.engine().view().node_rect(src, node_id)
         })
         .expect("node rect resolved");
     assert!((rect.size.width - 180.0).abs() < 1.0);
@@ -188,7 +167,7 @@ fn non_zero_origin_card_aligns_with_measured_size_on_same_frame(cx: &mut TestApp
     assert!((rect.origin.y - 140.0).abs() < 1.0);
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn host_renderer_can_read_parent_canvas_without_reentrancy_panic(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     graph.add_node(
@@ -217,7 +196,7 @@ fn host_renderer_can_read_parent_canvas_without_reentrancy_panic(cx: &mut TestAp
     assert!((observed_zoom.get() - 1.0).abs() < 1e-3);
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn tracked_ports_flush_distinct_vertical_anchors_before_phase_b(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let node_id = graph.add_node(
@@ -233,28 +212,34 @@ fn tracked_ports_flush_distinct_vertical_anchors_before_phase_b(cx: &mut TestApp
     let bot_id = graph.add_port(p_bot);
 
     let store = cx.new(|_| GraphStore::new(graph));
+    let show_ports = Rc::new(Cell::new(true));
+    let render_ports = show_ports.clone();
     let renderer = node_renderer(
         move |_src: &Entity<GraphStore<String, (), ()>>, ctx, _window, _cx| {
-            div()
+            let body = div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .justify_between()
                 .items_end()
-                .py(px(12.0))
-                .child(ctx.track_port(top_id, HandlePosition::Right, div().w(px(10.0)).h(px(10.0))))
-                .child(ctx.track_port(bot_id, HandlePosition::Right, div().w(px(10.0)).h(px(10.0))))
+                .py(px(12.0));
+            if render_ports.get() {
+                body.child(ctx.track_port(top_id, HandlePosition::Right, div().size(px(10.0))))
+                    .child(ctx.track_port(bot_id, HandlePosition::Right, div().size(px(10.0))))
+            } else {
+                body
+            }
         },
     );
-    let (_, vcx, canvas) = mount_canvas(cx, move |cx| {
-        FlowCanvas::new("tracked-ports", store, renderer, cx)
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new("tracked-ports", store, renderer, cx).with_mindmap_preset()
     });
 
     let (top_geom, bot_geom) = vcx.read(|cx| {
         let eng = canvas.read(cx).engine();
         (
-            eng.view.port_geometry(top_id),
-            eng.view.port_geometry(bot_id),
+            eng.view().port_geometry(top_id),
+            eng.view().port_geometry(bot_id),
         )
     });
     let top = top_geom.expect("top port measured");
@@ -265,6 +250,22 @@ fn tracked_ports_flush_distinct_vertical_anchors_before_phase_b(cx: &mut TestApp
         top.anchor.point,
         bot.anchor.point
     );
+
+    show_ports.set(false);
+    vcx.update(|window, cx| canvas.update(cx, |c, cx| c.set_zoom(0.4, None, window, cx)));
+    vcx.refresh().unwrap();
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).engine().view().port_geometry(top_id)),
+        Some(top)
+    );
+
+    vcx.update(|window, cx| canvas.update(cx, |c, cx| c.reset_zoom(None, window, cx)));
+    vcx.refresh().unwrap();
+    vcx.read(|cx| {
+        let engine = canvas.read(cx).engine();
+        assert!(engine.view().port_geometry(top_id).is_none());
+        assert!(engine.view().port_geometry(bot_id).is_none());
+    });
 }
 
 struct RejectingStore {
@@ -305,18 +306,12 @@ impl GraphSource for RejectingStore {
 }
 
 impl GraphCommandTarget for RejectingStore {
-    fn policy(&self) -> jellyflow::GraphPolicy {
-        self.inner.policy()
-    }
-
-    fn apply_change_batch(&mut self, _batch: &ChangeBatch) -> ChangeApplyReport {
-        ChangeApplyReport::rejected("read-only document")
+    fn apply_change_batch(&mut self, _batch: &ChangeBatch) -> ApplyOutcome {
+        ApplyOutcome::Rejected(CommitError::Store("read-only document".into()))
     }
 }
 
-impl CanvasDataSource for RejectingStore {}
-
-#[gpui_kit::test]
+#[gpui::test]
 fn controlled_source_rejection_emits_mutation_rejected_not_graph_mutated(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let id = graph.add_node(
@@ -339,8 +334,8 @@ fn controlled_source_rejection_emits_mutation_rejected_not_graph_mutated(cx: &mu
     vcx.update(|_window, cx| {
         cx.subscribe(&canvas, move |_c, ev, _cx| match ev {
             FlowCanvasEvent::GraphMutated => mutated_c.set(true),
-            FlowCanvasEvent::MutationRejected(report) => {
-                *rejected_c.borrow_mut() = report.error.clone();
+            FlowCanvasEvent::MutationRejected(error) => {
+                *rejected_c.borrow_mut() = Some(error.to_string());
             }
             _ => {}
         })
@@ -363,7 +358,7 @@ fn controlled_source_rejection_emits_mutation_rejected_not_graph_mutated(cx: &mu
     assert_eq!(rejected_msg.borrow().as_deref(), Some("read-only document"));
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn inverted_zoom_bounds_do_not_panic_on_programmatic_zoom_by(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     graph.add_node(
@@ -379,13 +374,9 @@ fn inverted_zoom_bounds_do_not_panic_on_programmatic_zoom_by(cx: &mut TestAppCon
 
     vcx.update(|window, cx| {
         canvas.update(cx, |c, cx| {
-            {
-                let mut eng = c.engine_mut();
-                let ctrl = eng.session.controller_mut();
-                // Intentionally invert min_zoom > max_zoom.
-                ctrl.config.min_zoom = 2.0;
-                ctrl.config.max_zoom = 0.5;
-            }
+            let mut profile = c.profile();
+            profile.camera.zoom_range = jellyflow::ZoomRange::new(2.0, 0.5);
+            c.set_profile(profile, cx);
             c.zoom_by(1.5, None, window, cx);
         });
     });
@@ -393,7 +384,7 @@ fn inverted_zoom_bounds_do_not_panic_on_programmatic_zoom_by(cx: &mut TestAppCon
     assert!((0.5..=2.0).contains(&zoom));
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn embedded_focusable_child_receives_backspace_without_deleting_canvas_selection(
     cx: &mut TestAppContext,
 ) {
@@ -449,7 +440,7 @@ fn embedded_focusable_child_receives_backspace_without_deleting_canvas_selection
     );
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn source_policy_default_draggable_false_blocks_node_drag(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let node_id = graph.add_node(
@@ -467,19 +458,19 @@ fn source_policy_default_draggable_false_blocks_node_drag(cx: &mut TestAppContex
     });
 
     vcx.simulate_mouse_down(
-        gpui_kit::point(px(160.0), px(140.0)),
-        gpui_kit::MouseButton::Left,
-        gpui_kit::Modifiers::default(),
+        gpui::point(px(160.0), px(140.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
     );
     vcx.simulate_mouse_move(
-        gpui_kit::point(px(320.0), px(260.0)),
-        Some(gpui_kit::MouseButton::Left),
-        gpui_kit::Modifiers::default(),
+        gpui::point(px(320.0), px(260.0)),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
     );
     vcx.simulate_mouse_up(
-        gpui_kit::point(px(320.0), px(260.0)),
-        gpui_kit::MouseButton::Left,
-        gpui_kit::Modifiers::default(),
+        gpui::point(px(320.0), px(260.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
     );
     vcx.refresh().expect("refresh after drag attempt");
 
@@ -491,7 +482,139 @@ fn source_policy_default_draggable_false_blocks_node_drag(cx: &mut TestAppContex
     );
 }
 
-#[gpui_kit::test]
+#[gpui::test]
+fn only_a_native_release_commits_a_captured_drag(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let original = CanvasPoint::new(100.0, 100.0);
+    let node =
+        graph.add_node(Node::new("card", original, ()).with_sizing(NodeSizing::fixed(160.0, 80.0)));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size_full());
+    let (_, mut vcx, canvas) = mount_canvas(cx, {
+        let store = store.clone();
+        move |cx| FlowCanvas::new("captured-drag", store, renderer, cx).with_spatial_preset()
+    });
+    let start = gpui::point(px(150.0), px(135.0));
+    let end = gpui::point(px(250.0), px(195.0));
+    for release in ["no button", "focus lost", "mouse up"] {
+        vcx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), Modifiers::default());
+        vcx.read(|cx| {
+            let canvas = canvas.read(cx);
+            assert!(canvas.selection().nodes.contains(&node));
+            assert_eq!(
+                canvas.engine().captured_button(),
+                Some(jellyflow::PointerButton::Left)
+            );
+            assert_eq!(store.read(cx).graph().nodes[&node].pos, original);
+        });
+        match release {
+            "no button" => vcx.simulate_mouse_move(end, None, Modifiers::default()),
+            "focus lost" => vcx.update(|window, cx| window.blur(cx)),
+            _ => {}
+        }
+        vcx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::default());
+        vcx.refresh().unwrap();
+        vcx.read(|cx| {
+            assert!(canvas.read(cx).engine().captured_button().is_none());
+            let expected = if release == "mouse up" {
+                CanvasPoint::new(200.0, 160.0)
+            } else {
+                original
+            };
+            assert_eq!(
+                store.read(cx).graph().nodes[&node].pos,
+                expected,
+                "{release}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn four_outside_handles_start_wires_from_their_own_sides(cx: &mut TestAppContext) {
+    use jellyflow::{EmptyWireDropPolicy, WireDrop};
+
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(
+        Node::new("card", CanvasPoint::new(200.0, 160.0), ())
+            .with_sizing(NodeSizing::fixed(160.0, 80.0)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size_full());
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        let mut canvas = FlowCanvas::new("four-handles", store, renderer, cx).with_spatial_preset();
+        let mut profile = canvas.profile();
+        profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
+        canvas = canvas.with_profile(profile);
+        canvas.select_node(Some(node), cx);
+        canvas
+    });
+    let wires = Rc::new(RefCell::new(Vec::<WireDrop>::new()));
+    let offset = vcx.update(|_, cx| {
+        cx.subscribe(&canvas, {
+            let wires = wires.clone();
+            move |_, event, _| {
+                if let FlowCanvasEvent::WireDropped(wire) = event {
+                    wires.borrow_mut().push(*wire);
+                }
+            }
+        })
+        .detach();
+        let connection = canvas.read(cx).profile().connection;
+        connection
+            .node_connect_handle_offset_px
+            .max(connection.node_connect_handle_hit_radius_px + 1.0)
+    });
+    let end = gpui::point(px(550.0), px(340.0));
+    for (side, x, y) in [
+        (HandlePosition::Top, 280.0, 160.0 - offset),
+        (HandlePosition::Right, 360.0 + offset, 200.0),
+        (HandlePosition::Bottom, 280.0, 240.0 + offset),
+        (HandlePosition::Left, 200.0 - offset, 200.0),
+    ] {
+        let start = gpui::point(px(x), px(y));
+        vcx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), Modifiers::default());
+        vcx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::default());
+        vcx.refresh().unwrap();
+        let wire = wires
+            .borrow_mut()
+            .pop()
+            .expect("outside handle must emit a wire drop");
+        assert_eq!(wire.from.node, node);
+        assert_eq!(wire.from.anchor, EdgeAnchor::side(side));
+    }
+}
+
+#[gpui::test]
+fn offscreen_canvas_can_return_to_its_content(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("card", CanvasPoint::new(1500.0, 1000.0), ())
+            .with_sizing(NodeSizing::fixed(160.0, 80.0)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size_full());
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new("offscreen", store, renderer, cx).with_spatial_preset()
+    });
+    vcx.read(|cx| {
+        assert!(!canvas.read(cx).has_visible_nodes());
+        assert!(canvas.read(cx).is_content_offscreen());
+    });
+    vcx.update(|window, cx| {
+        canvas.update(cx, |c, cx| assert!(c.back_to_content(None, window, cx)));
+    });
+    vcx.refresh().unwrap();
+    vcx.read(|cx| {
+        assert!(canvas.read(cx).has_visible_nodes());
+        assert!(!canvas.read(cx).is_content_offscreen());
+        assert_eq!(canvas.read(cx).visible_node_ids().len(), 1);
+    });
+}
+
+#[gpui::test]
 fn external_drag_cancel_clears_preview_and_stops_auto_pan_ticks(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     graph.add_node(
@@ -509,24 +632,37 @@ fn external_drag_cancel_clears_preview_and_stops_auto_pan_ticks(cx: &mut TestApp
     let (active_before, active_after, preview_after) = vcx.update(|_window, cx| {
         canvas.update(cx, |c, cx| {
             let vp = c.viewport_size();
-            let mut eng = c.engine_mut();
-            let src = c.source().read(cx);
-            let jellyflow::CanvasEngine { view, session } = &mut *eng;
-            let _ = session.on_external_drag_enter(
-                src,
-                view,
+            let source = c.source().clone();
+            let mut engine = c.engine_mut();
+            let sample = jellyflow::PointerSample::new(
                 jellyflow::ViewPoint::new(8.0, 200.0),
-                Some("p1".into()),
+                jellyflow::PointerButton::Left,
+                jellyflow::ModifiersState::default(),
+                vp,
+                0.0,
+                1,
             );
-            let _ =
-                session.on_external_drag_move(src, view, jellyflow::ViewPoint::new(8.0, 200.0), vp);
-            let before = session.needs_tick();
-            let _ = session.on_external_drag_cancel();
-            (
-                before,
-                session.needs_tick(),
-                session.drop_preview(src, view),
-            )
+            source.update(cx, |source, _| {
+                engine.dispatch(
+                    source,
+                    CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+                        payload_id: "p1".into(),
+                        sample,
+                    }),
+                    Default::default(),
+                );
+                let before = engine.needs_tick();
+                engine.dispatch(
+                    source,
+                    CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
+                    Default::default(),
+                );
+                (
+                    before,
+                    engine.needs_tick(),
+                    engine.presentation(source).drop_preview,
+                )
+            })
         })
     });
     assert!(
@@ -556,7 +692,7 @@ fn secondary_keystroke(key: &str, shift: bool) -> Keystroke {
     }
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn edge_style_resolver_supports_gradients_and_animated_flow_with_zero_idle_ticks(
     cx: &mut TestAppContext,
 ) {
@@ -596,7 +732,7 @@ fn edge_style_resolver_supports_gradients_and_animated_flow_with_zero_idle_ticks
         observed_edges.get() >= 1,
         "EdgeStyleResolver must be consulted during Phase B edge painting"
     );
-    let session_idle = vcx.read(|cx| !canvas.read(cx).engine().session.needs_tick());
+    let session_idle = vcx.read(|cx| !canvas.read(cx).engine().needs_tick());
     assert!(
         session_idle,
         "static gradient edge must incur zero idle ticks"
@@ -630,11 +766,11 @@ fn edge_style_resolver_supports_gradients_and_animated_flow_with_zero_idle_ticks
         });
     });
     vcx.refresh().expect("refresh after clearing resolver");
-    let still_idle = vcx.read(|cx| !canvas.read(cx).engine().session.needs_tick());
+    let still_idle = vcx.read(|cx| !canvas.read(cx).engine().needs_tick());
     assert!(still_idle);
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn port_compatibility_context_highlights_valid_and_dims_invalid_ports_during_connect(
     cx: &mut TestAppContext,
 ) {
@@ -692,12 +828,17 @@ fn port_compatibility_context_highlights_valid_and_dims_invalid_ports_during_con
             } else if ctx.id() == bad_node {
                 sbad.set(ctx.port_compatibility(bad_port));
             }
-            div().size_full()
+            let body = div().size_full().flex().items_center().justify_end();
+            if ctx.id() == src_node {
+                body.child(ctx.track_port(out_port, HandlePosition::Right, div().size(px(10.0))))
+            } else {
+                body
+            }
         },
     );
 
-    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
-        FlowCanvas::new("port-compat-canvas", store, renderer, cx)
+    let (_, mut vcx, _) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new("port-compat-canvas", store, renderer, cx).with_shader_graph_preset()
     });
 
     // At rest, no connection is active and compatibility queries return None.
@@ -705,27 +846,16 @@ fn port_compatibility_context_highlights_valid_and_dims_invalid_ports_during_con
     assert_eq!(seen_ok.get(), None);
     assert_eq!(seen_bad.get(), None);
 
-    // Begin dragging a connection wire from `out_port`.
-    vcx.update(|_window, cx| {
-        canvas.update(cx, |c, cx| {
-            let mut eng = c.engine_mut();
-            let src = c.source().read(cx);
-            let policy = src.policy();
-            let validate = |from: ConnectionEndpoint, to: ConnectionEndpoint, kind: EdgeKind| {
-                src.validate_custom_connection(from, to, kind)
-            };
-            let jellyflow::CanvasEngine { view, session } = &mut *eng;
-            let _ = session.on_port_pointer_down(
-                src,
-                view,
-                out_port,
-                jellyflow::ViewPoint::new(230.0, 180.0),
-                &policy,
-                Some(&validate),
-            );
-            cx.notify();
-        });
-    });
+    vcx.simulate_mouse_down(
+        gpui::point(px(228.0), px(180.0)),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    vcx.simulate_mouse_move(
+        gpui::point(px(290.0), px(180.0)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::default(),
+    );
     vcx.refresh().expect("refresh during active wire drag");
 
     assert!(
@@ -744,7 +874,7 @@ fn port_compatibility_context_highlights_valid_and_dims_invalid_ports_during_con
     );
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn knife_cut_tool_slices_edge_and_restores_on_secondary_z_undo(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let a = graph.add_node(
@@ -781,18 +911,18 @@ fn knife_cut_tool_slices_edge_and_restores_on_secondary_z_undo(cx: &mut TestAppC
 
     // Drag knife vertically across the horizontal edge spanning x = 200..420, y = 240.
     vcx.simulate_mouse_down(
-        gpui_kit::point(px(310.0), px(140.0)),
-        gpui_kit::MouseButton::Left,
+        gpui::point(px(310.0), px(140.0)),
+        gpui::MouseButton::Left,
         Modifiers::default(),
     );
     vcx.simulate_mouse_move(
-        gpui_kit::point(px(310.0), px(340.0)),
-        Some(gpui_kit::MouseButton::Left),
+        gpui::point(px(310.0), px(340.0)),
+        Some(gpui::MouseButton::Left),
         Modifiers::default(),
     );
     vcx.simulate_mouse_up(
-        gpui_kit::point(px(310.0), px(340.0)),
-        gpui_kit::MouseButton::Left,
+        gpui::point(px(310.0), px(340.0)),
+        gpui::MouseButton::Left,
         Modifiers::default(),
     );
     vcx.refresh().expect("refresh after knife cut");
@@ -826,7 +956,7 @@ fn knife_cut_tool_slices_edge_and_restores_on_secondary_z_undo(cx: &mut TestAppC
     );
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn clipboard_copy_paste_and_duplicate_shortcuts_preserve_internal_edges(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let a = graph.add_node(
@@ -846,34 +976,14 @@ fn clipboard_copy_paste_and_duplicate_shortcuts_preserve_internal_edges(cx: &mut
         FlowCanvas::new("clipboard-canvas", store, renderer, cx)
     });
 
-    let copied_flag = Rc::new(Cell::new(false));
-    let pasted_counts = Rc::new(RefCell::new(Vec::<(usize, usize)>::new()));
-    let cf = copied_flag.clone();
-    let pc = pasted_counts.clone();
     vcx.update(|window, cx| {
-        cx.subscribe(&canvas, move |_c, ev, _cx| match ev {
-            FlowCanvasEvent::ClipboardCopied => cf.set(true),
-            FlowCanvasEvent::ClipboardPasted { nodes, edges } => {
-                pc.borrow_mut().push((nodes.len(), edges.len()));
-            }
-            _ => {}
-        })
-        .detach();
-        let focus = canvas.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        canvas.update(cx, |c, cx| {
-            let mut eng = c.engine_mut();
-            eng.view.selection.nodes.insert(a);
-            eng.view.selection.nodes.insert(b);
-            cx.notify();
-        });
+        window.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |c, cx| assert!(c.select_nodes([a, b], cx)));
     });
     vcx.refresh().expect("refresh with selection");
 
-    // Copy + Paste preserves both nodes and their internal edge.
+    // Copy and paste the selected nodes and their internal edge through canvas shortcuts.
     vcx.dispatch_keystroke(window, secondary_keystroke("c", false));
-    assert!(copied_flag.get(), "Cmd/Ctrl+C must emit ClipboardCopied");
-
     vcx.dispatch_keystroke(window, secondary_keystroke("v", false));
     vcx.refresh().expect("refresh after paste");
     let (nodes_after_paste, edges_after_paste) = vcx.read(|cx| {
@@ -890,7 +1000,6 @@ fn clipboard_copy_paste_and_duplicate_shortcuts_preserve_internal_edges(cx: &mut
         (g.nodes.len(), g.edges.len())
     });
     assert_eq!((nodes_after_dup, edges_after_dup), (6, 3));
-    assert_eq!(*pasted_counts.borrow(), vec![(2, 1), (2, 1)]);
 
     // Undo removes the duplicated subgraph cleanly in one step.
     vcx.dispatch_keystroke(window, secondary_keystroke("z", false));
@@ -902,7 +1011,7 @@ fn clipboard_copy_paste_and_duplicate_shortcuts_preserve_internal_edges(cx: &mut
     assert_eq!((nodes_after_undo, edges_after_undo), (4, 2));
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn edge_style_resolver_can_read_parent_canvas_without_reentrancy_panic(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let a = graph.add_node(
@@ -924,7 +1033,7 @@ fn edge_style_resolver_can_read_parent_canvas_without_reentrancy_panic(cx: &mut 
             move |_src: &Entity<GraphStore<String, (), ()>>, _target, cx| {
                 // Reading parent FlowCanvas::engine() inside EdgeStyleResolver must NOT panic!
                 if let Some(canvas_entity) = weak_canvas.upgrade() {
-                    observed_clone.set(canvas_entity.read(cx).engine().view.viewport.zoom);
+                    observed_clone.set(canvas_entity.read(cx).engine().viewport().zoom);
                 }
                 EdgeStyle::default()
                     .with_gradient(hsla(0.55, 0.75, 0.55, 1.0), hsla(0.82, 0.75, 0.65, 1.0))
@@ -940,7 +1049,7 @@ fn edge_style_resolver_can_read_parent_canvas_without_reentrancy_panic(cx: &mut 
     assert!((observed_zoom.get() - 1.0).abs() < 1e-3);
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn nodrag_child_fires_click_without_dragging_parent_card(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let node_id = graph.add_node(
@@ -974,18 +1083,18 @@ fn nodrag_child_fires_click_without_dragging_parent_card(cx: &mut TestAppContext
 
     // Click and drag slightly inside the `ctx.nodrag(...)` button at (140, 120).
     vcx.simulate_mouse_down(
-        gpui_kit::point(px(140.0), px(120.0)),
-        gpui_kit::MouseButton::Left,
+        gpui::point(px(140.0), px(120.0)),
+        gpui::MouseButton::Left,
         Modifiers::default(),
     );
     vcx.simulate_mouse_move(
-        gpui_kit::point(px(170.0), px(125.0)),
-        Some(gpui_kit::MouseButton::Left),
+        gpui::point(px(170.0), px(125.0)),
+        Some(gpui::MouseButton::Left),
         Modifiers::default(),
     );
     vcx.simulate_mouse_up(
-        gpui_kit::point(px(170.0), px(125.0)),
-        gpui_kit::MouseButton::Left,
+        gpui::point(px(170.0), px(125.0)),
+        gpui::MouseButton::Left,
         Modifiers::default(),
     );
     vcx.refresh().expect("refresh after nodrag click");
@@ -999,119 +1108,8 @@ fn nodrag_child_fires_click_without_dragging_parent_card(cx: &mut TestAppContext
     );
 }
 
-#[gpui_kit::test]
-fn selectable_text_selects_and_copies_to_os_clipboard_without_dragging_card(
-    cx: &mut TestAppContext,
-) {
-    let mut graph = Graph::<String, (), ()>::new();
-    let node_id = graph.add_node(
-        Node::new(
-            "card",
-            CanvasPoint::new(100.0, 100.0),
-            "Alpha Beta Gamma".to_owned(),
-        )
-        .with_sizing(NodeSizing::fixed(240.0, 110.0)),
-    );
-    let store = cx.new(|_| GraphStore::new(graph));
-
-    let renderer = node_renderer(
-        |_src: &Entity<GraphStore<String, (), ()>>, ctx, _window, _cx| {
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                // Top 40px drag handle bar (non-selectable)
-                .child(div().w_full().h(px(40.0)).child("Header"))
-                // Bottom selectable text body
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(50.0))
-                        .cursor_text()
-                        .child(ctx.selectable_text("card-body-sel", "Alpha Beta Gamma")),
-                )
-        },
-    );
-    let (window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
-        FlowCanvas::new("selectable-text-canvas", store, renderer, cx)
-    });
-
-    // Drag across the selectable body text (y = 148, x = 102 -> 280).
-    vcx.simulate_mouse_down(
-        gpui_kit::point(px(102.0), px(148.0)),
-        gpui_kit::MouseButton::Left,
-        Modifiers::default(),
-    );
-    vcx.simulate_mouse_move(
-        gpui_kit::point(px(280.0), px(148.0)),
-        Some(gpui_kit::MouseButton::Left),
-        Modifiers::default(),
-    );
-    vcx.simulate_mouse_up(
-        gpui_kit::point(px(280.0), px(148.0)),
-        gpui_kit::MouseButton::Left,
-        Modifiers::default(),
-    );
-    vcx.refresh().expect("refresh after text drag");
-
-    let (selected, pos_after_text_drag) = vcx.update(|window, cx| {
-        (
-            TextSelection::selected_text(window, cx),
-            canvas.read(cx).source().read(cx).graph().nodes[&node_id].pos,
-        )
-    });
-    assert!(
-        selected.contains("Alpha"),
-        "expected selected text to contain 'Alpha', got {selected:?}"
-    );
-    assert_eq!(
-        pos_after_text_drag,
-        CanvasPoint::new(100.0, 100.0),
-        "dragging over selectable text must NOT drag the card"
-    );
-
-    // Cmd/Ctrl+C copies the selected text to the OS clipboard instead of copying graph nodes.
-    vcx.dispatch_keystroke(window, secondary_keystroke("c", false));
-    let clip = vcx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
-    assert_eq!(
-        clip.as_deref(),
-        Some(selected.as_str()),
-        "Cmd/Ctrl+C must write active text selection to OS clipboard"
-    );
-
-    // Escape clears text selection cleanly.
-    vcx.dispatch_keystroke(window, Keystroke::parse("escape").unwrap());
-    vcx.refresh().expect("refresh after escape");
-    let still_has_sel = vcx.update(TextSelection::has_selection);
-    assert!(!still_has_sel, "Escape must clear active text selection");
-
-    // Dragging on the non-selectable top header bar (y = 115) still drags the card normally!
-    vcx.simulate_mouse_down(
-        gpui_kit::point(px(150.0), px(115.0)),
-        gpui_kit::MouseButton::Left,
-        Modifiers::default(),
-    );
-    vcx.simulate_mouse_move(
-        gpui_kit::point(px(230.0), px(175.0)),
-        Some(gpui_kit::MouseButton::Left),
-        Modifiers::default(),
-    );
-    vcx.simulate_mouse_up(
-        gpui_kit::point(px(230.0), px(175.0)),
-        gpui_kit::MouseButton::Left,
-        Modifiers::default(),
-    );
-    vcx.refresh().expect("refresh after header drag");
-
-    let moved_pos = vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes[&node_id].pos);
-    assert!(
-        (moved_pos.x - 180.0).abs() < 2.0 && (moved_pos.y - 160.0).abs() < 2.0,
-        "header drag must move card to (180, 160), got {moved_pos:?}"
-    );
-}
-
-#[gpui_kit::test]
-fn edge_splice_resolver_commits_drag_and_splice_in_single_atomic_undo(cx: &mut TestAppContext) {
+#[gpui::test]
+fn drop_hook_commits_drag_and_splice_in_single_atomic_undo(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let a = graph.add_node(
         Node::new("node", CanvasPoint::new(60.0, 200.0), "A".to_owned())
@@ -1130,31 +1128,44 @@ fn edge_splice_resolver_commits_drag_and_splice_in_single_atomic_undo(cx: &mut T
     let renderer =
         node_renderer(|_src: &Entity<GraphStore<String, (), ()>>, _ctx, _, _| div().size_full());
 
-    let splice = edge_splice_resolver(
-        |_src: &Entity<GraphStore<String, (), ()>>, _edge, _node, _cx| {
-            Some((EdgeAnchor::default(), EdgeAnchor::default()))
-        },
-    );
     let (window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         FlowCanvas::new("atomic-splice-canvas", store, renderer, cx)
             .with_shader_graph_preset()
-            .with_edge_splice_resolver(splice)
+            .with_drop_hook(|_, event, batch| {
+                if let CanvasEvent::DropRequested {
+                    preview,
+                    dragged_nodes,
+                    ..
+                } = event
+                    && let jellyflow::DropIntent::SpliceEdge { edge, .. } = preview.intent
+                    && let [node] = dragged_nodes.as_slice()
+                {
+                    batch.changes.push(GraphChange::SpliceNodeOntoEdge {
+                        edge,
+                        node: *node,
+                        in_anchor: EdgeAnchor::default(),
+                        out_anchor: EdgeAnchor::default(),
+                        allow_replace_existing: false,
+                    });
+                }
+                Ok(())
+            })
     });
 
     // Drag node C down onto the straight midpoint of edge A -> B (around x = 340, y = 230).
     vcx.simulate_mouse_down(
-        gpui_kit::point(px(340.0), px(90.0)),
-        gpui_kit::MouseButton::Left,
+        gpui::point(px(340.0), px(90.0)),
+        gpui::MouseButton::Left,
         Modifiers::default(),
     );
     vcx.simulate_mouse_move(
-        gpui_kit::point(px(340.0), px(230.0)),
-        Some(gpui_kit::MouseButton::Left),
+        gpui::point(px(340.0), px(230.0)),
+        Some(gpui::MouseButton::Left),
         Modifiers::default(),
     );
     vcx.simulate_mouse_up(
-        gpui_kit::point(px(340.0), px(230.0)),
-        gpui_kit::MouseButton::Left,
+        gpui::point(px(340.0), px(230.0)),
+        gpui::MouseButton::Left,
         Modifiers::default(),
     );
     vcx.refresh().expect("refresh after drag splice");
@@ -1193,7 +1204,7 @@ fn edge_splice_resolver_commits_drag_and_splice_in_single_atomic_undo(cx: &mut T
     );
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn extra_modifier_shortcut_does_not_trigger_copy_and_paste_filters_focus_root(
     cx: &mut TestAppContext,
 ) {
@@ -1210,20 +1221,9 @@ fn extra_modifier_shortcut_does_not_trigger_copy_and_paste_filters_focus_root(
         FlowCanvas::new("shortcut-focus-canvas", store, renderer, cx)
     });
 
-    let copied = Rc::new(Cell::new(false));
-    let copied_c = copied.clone();
     vcx.update(|window, cx| {
-        cx.subscribe(&canvas, move |_c, ev, _cx| {
-            if matches!(ev, FlowCanvasEvent::ClipboardCopied) {
-                copied_c.set(true);
-            }
-        })
-        .detach();
-        let focus = canvas.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        canvas.update(cx, |c, cx| {
-            c.select_node(Some(root), cx);
-        });
+        window.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |c, cx| assert!(c.select_node(Some(root), cx)));
     });
     vcx.refresh().expect("refresh selection");
 
@@ -1231,34 +1231,29 @@ fn extra_modifier_shortcut_does_not_trigger_copy_and_paste_filters_focus_root(
     let mut extra_mod = secondary_keystroke("c", false);
     extra_mod.modifiers.alt = true;
     vcx.dispatch_keystroke(window, extra_mod);
-    assert!(
-        !copied.get(),
-        "Ctrl/Cmd+Alt+C must not fire canvas clipboard copy"
+    vcx.dispatch_keystroke(window, secondary_keystroke("v", false));
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len()),
+        1
     );
 
-    // Focus root on `root`, then duplicate -> pasted node is outside `root`'s branch subtree, so
-    // it must NOT be selected while `focus_root == Some(root)`.
-    vcx.update(|_window, cx| {
-        canvas.update(cx, |c, cx| {
-            let mut eng = c.engine_mut();
-            let src = c.source().read(cx);
-            eng.view.set_focus_root(src, Some(root));
-            cx.notify();
-        });
+    vcx.update(|window, cx| {
+        canvas.update(cx, |c, cx| c.set_focus_root(Some(root), false, window, cx));
     });
     vcx.refresh().expect("refresh focus root");
     vcx.dispatch_keystroke(window, secondary_keystroke("d", false));
     vcx.refresh()
         .expect("refresh after duplicate under focus root");
 
-    let selected_after_dup = vcx.read(|cx| canvas.read(cx).engine().view.selection.nodes.clone());
+    let selected_after_dup =
+        vcx.read(|cx| canvas.read(cx).engine().view().selection().nodes.clone());
     assert!(
         selected_after_dup.iter().all(|&id| id == root),
         "pasted invisible nodes outside focus_root must not be selected: {selected_after_dup:?}"
     );
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn stress_gpui_2000_node_virtualization_minimap_resolver_and_interaction_churn(
     cx: &mut TestAppContext,
 ) {
@@ -1334,7 +1329,7 @@ fn stress_gpui_2000_node_virtualization_minimap_resolver_and_interaction_churn(
             move |_src: &Entity<GraphStore<String, (), ()>>, target, cx| {
                 // Verify MiniMapStyleResolver can safely read canvas engine without re-entrancy!
                 if let Some(c) = weak_canvas.upgrade() {
-                    let _ = c.read(cx).engine().view.viewport.zoom;
+                    let _ = c.read(cx).engine().viewport().zoom;
                 }
                 minimap_calls_c.set(minimap_calls_c.get() + 1);
                 if target.selected {
@@ -1381,20 +1376,20 @@ fn stress_gpui_2000_node_virtualization_minimap_resolver_and_interaction_churn(
         });
         vcx.refresh().expect("refresh after zoom churn");
     }
-    vcx.dispatch_keystroke(window, gpui_kit::Keystroke::parse("tab").unwrap());
-    vcx.dispatch_keystroke(window, gpui_kit::Keystroke::parse("right").unwrap());
-    vcx.dispatch_keystroke(window, gpui_kit::Keystroke::parse("enter").unwrap());
+    vcx.dispatch_keystroke(window, gpui::Keystroke::parse("tab").unwrap());
+    vcx.dispatch_keystroke(window, gpui::Keystroke::parse("right").unwrap());
+    vcx.dispatch_keystroke(window, gpui::Keystroke::parse("enter").unwrap());
     vcx.refresh().expect("refresh after keyboard churn");
 
     assert_eq!(
-        vcx.read(|cx| canvas.read(cx).engine().view.focus_root()),
+        vcx.read(|cx| canvas.read(cx).engine().view().focus_root()),
         None,
         "Enter in Blueprint shader preset must NOT hoist focus_root"
     );
 
     // 3. Delete selected node + Undo restores exact 2,000 nodes + zero idle ticks at rest.
     let before_del = vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len());
-    vcx.dispatch_keystroke(window, gpui_kit::Keystroke::parse("backspace").unwrap());
+    vcx.dispatch_keystroke(window, gpui::Keystroke::parse("backspace").unwrap());
     vcx.refresh().expect("refresh after delete");
     let after_del = vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len());
     assert_eq!(after_del, before_del - 1);
@@ -1404,12 +1399,12 @@ fn stress_gpui_2000_node_virtualization_minimap_resolver_and_interaction_churn(
     let after_undo = vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len());
     assert_eq!(after_undo, 2_000);
     assert!(
-        !vcx.read(|cx| canvas.read(cx).engine().session.needs_tick()),
+        !vcx.read(|cx| canvas.read(cx).engine().needs_tick()),
         "2,000-node GPUI canvas must maintain zero idle frame ticks at rest"
     );
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mut TestAppContext) {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(Node::new("card", CanvasPoint::new(24.0, 12.0), ()));
@@ -1418,7 +1413,7 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
     let store = cx.new(|_| GraphStore::new(graph));
     let renderer =
         node_renderer(|_src: &Entity<GraphStore>, _, _, _| div().w(px(120.0)).h(px(64.0)));
-    let toolbar_bounds = Rc::new(Cell::new(None::<Bounds<gpui_kit::Pixels>>));
+    let toolbar_bounds = Rc::new(Cell::new(None::<Bounds<gpui::Pixels>>));
     let toolbar_clicks = Rc::new(Cell::new(0));
     let edge_clicks = Rc::new(Cell::new(0));
     let node_chrome = Rc::new(Cell::new(None));
@@ -1433,14 +1428,30 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
                 .with_selection_overlay_renderer(selection_overlay_renderer(
                     move |_, ctx, _, app| {
                         let canvas = canvas.upgrade().unwrap();
-                        assert!(canvas.read(app).engine().view.selection.nodes.contains(&a));
+                        assert!(
+                            canvas
+                                .read(app)
+                                .engine()
+                                .view()
+                                .selection()
+                                .nodes
+                                .contains(&a)
+                        );
                         assert_eq!(ctx.selected_nodes, [a]);
                         assert_eq!(ctx.zoom, 1.0);
                         assert_eq!(ctx.bounds.size, jellyflow::ViewSize::new(120.0, 64.0));
                         let bounds = toolbar_bounds.clone();
                         let clicks = toolbar_clicks.clone();
                         div()
-                            .on_prepaint(move |rect, _, _| bounds.set(Some(rect)))
+                            .relative()
+                            .child(
+                                gpui::canvas(
+                                    move |rect, _, _| bounds.set(Some(rect)),
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
                             .child(div().id("toolbar").w(px(240.0)).h(px(24.0)).on_click(
                                 move |_, _, _| {
                                     clicks.set(clicks.get() + 1);
@@ -1462,7 +1473,7 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
                 }))
         }
     });
-    let measured = vcx.read(|cx| canvas.read(cx).engine().view.measured_node_sizes());
+    let measured = vcx.read(|cx| canvas.read(cx).engine().view().measured_node_sizes());
     assert_eq!(measured[&a], jellyflow::CanvasSize::new(120.0, 64.0));
     vcx.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.select_node(Some(a), cx))));
     vcx.refresh().unwrap();
@@ -1470,17 +1481,9 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
 
     let empty_corner = Point::new(px(8.0), px(8.0));
     vcx.simulate_mouse_move(empty_corner, None, Modifiers::default());
-    vcx.simulate_mouse_down(
-        empty_corner,
-        gpui_kit::MouseButton::Left,
-        Modifiers::default(),
-    );
-    assert!(vcx.read(|cx| canvas.read(cx).engine().session.captured_button().is_none()));
-    vcx.simulate_mouse_up(
-        empty_corner,
-        gpui_kit::MouseButton::Left,
-        Modifiers::default(),
-    );
+    vcx.simulate_mouse_down(empty_corner, gpui::MouseButton::Left, Modifiers::default());
+    assert!(vcx.read(|cx| canvas.read(cx).engine().captured_button().is_none()));
+    vcx.simulate_mouse_up(empty_corner, gpui::MouseButton::Left, Modifiers::default());
     assert_eq!(toolbar_clicks.get(), 1);
 
     let node_point = Point::new(px(60.0), px(45.0));
@@ -1500,14 +1503,14 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
     assert_eq!(edge_clicks.get(), 1);
     vcx.read(|cx| {
         let engine = canvas.read(cx).engine();
-        assert!(engine.view.selection.nodes.contains(&a));
-        assert!(engine.view.selection.edges.is_empty());
-        assert_eq!(engine.view.measured_node_sizes(), measured);
-        assert!(!engine.session.needs_tick());
+        assert!(engine.view().selection().nodes.contains(&a));
+        assert!(engine.view().selection().edges.is_empty());
+        assert_eq!(engine.view().measured_node_sizes(), measured);
+        assert!(!engine.needs_tick());
     });
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn inline_edit_requests_suspend_shortcuts_and_restore_canvas_focus(cx: &mut TestAppContext) {
     let mut graph: Graph = Graph::new();
     let node =
@@ -1550,7 +1553,6 @@ fn inline_edit_requests_suspend_shortcuts_and_restore_canvas_focus(cx: &mut Test
     vcx.dispatch_keystroke(window, Keystroke::parse("space").unwrap());
     vcx.dispatch_keystroke(window, Keystroke::parse("backspace").unwrap());
     assert!(vcx.read(|cx| store.read(cx).node(node).is_some()));
-    assert!(!vcx.read(|cx| canvas.read(cx).engine().session.space_held()));
 
     vcx.update(|window, cx| {
         window.focus(&editor_focus, cx);
@@ -1562,7 +1564,6 @@ fn inline_edit_requests_suspend_shortcuts_and_restore_canvas_focus(cx: &mut Test
     vcx.refresh().unwrap();
     assert!(!rendered_editing.get());
     vcx.dispatch_keystroke(window, Keystroke::parse("space").unwrap());
-    assert!(vcx.read(|cx| canvas.read(cx).engine().session.space_held()));
 
     vcx.update(|_, cx| {
         canvas.update(cx, |c, cx| c.begin_edit(node, cx));
@@ -1591,7 +1592,7 @@ fn inline_edit_requests_suspend_shortcuts_and_restore_canvas_focus(cx: &mut Test
     assert_eq!(vcx.read(|cx| canvas.read(cx).editing_node()), None);
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn camera_navigation_records_discrete_moves_and_restores_bookmark_focus(cx: &mut TestAppContext) {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(Node::new("card", CanvasPoint::new(80.0, 120.0), ()));
@@ -1632,10 +1633,10 @@ fn camera_navigation_records_discrete_moves_and_restores_bookmark_focus(cx: &mut
             let branch = c.viewport();
             assert!(c.goto_bookmark("overview", None, window, cx));
             assert_eq!(c.viewport(), ViewportTransform::default());
-            assert_eq!(c.engine().view.focus_root(), None);
+            assert_eq!(c.engine().view().focus_root(), None);
             assert!(c.goto_bookmark("branch", Some(ViewportTransition::FAST), window, cx));
             assert_eq!(c.viewport(), branch);
-            assert_eq!(c.engine().view.focus_root(), Some(a));
+            assert_eq!(c.engine().view().focus_root(), Some(a));
             assert!(c.remove_bookmark("branch", cx));
             assert!(!c.goto_bookmark("branch", None, window, cx));
             branch
@@ -1649,10 +1650,10 @@ fn camera_navigation_records_discrete_moves_and_restores_bookmark_focus(cx: &mut
     );
     vcx.dispatch_keystroke(window, Keystroke::parse("alt-right").unwrap());
     assert_eq!(vcx.read(|cx| canvas.read(cx).viewport()), branch_viewport);
-    assert!(!vcx.read(|cx| canvas.read(cx).engine().session.needs_tick()));
+    assert!(!vcx.read(|cx| canvas.read(cx).engine().needs_tick()));
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContext) {
     let mut graph: Graph = Graph::new();
     let anchor = CanvasPoint::new(120.0, 100.0);
@@ -1673,32 +1674,33 @@ fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContex
     vcx.update(|window, cx| {
         cx.set_reduce_motion(false);
         canvas.update(cx, |c, cx| {
-            c.engine_mut().session.layout_animator_mut().duration_secs = 0.01;
             c.toggle_collapse(root, window, cx);
             let engine = c.engine();
-            assert!(engine.view.is_node_effectively_visible(child));
-            assert!(!engine.view.is_node_effectively_visible(folded));
-            assert_eq!(engine.session.layout_animator().active_count(), 1);
+            assert!(engine.view().is_node_effectively_visible(child));
+            assert!(!engine.view().is_node_effectively_visible(folded));
+            let presentation = engine.presentation(c.source().read(cx));
+            assert_eq!(presentation.node_visual_overrides.len(), 1);
             assert_eq!(
-                engine.session.layout_animator().visual_pos(child, target),
-                anchor
+                presentation.node_visual_overrides.get(&child),
+                Some(&anchor)
             );
-            assert!(engine.session.needs_tick());
+            assert!(engine.needs_tick());
         });
     });
-    for _ in 0..20 {
-        if !vcx.read(|cx| canvas.read(cx).engine().session.needs_tick()) {
-            break;
-        }
-        assert!(vcx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
-    }
-    vcx.read(|cx| {
-        let engine = canvas.read(cx).engine();
-        assert!(!engine.session.needs_tick());
-        assert_eq!(
-            engine.session.layout_animator().visual_pos(child, target),
-            target
-        );
+    vcx.update(|_, cx| {
+        canvas.update(cx, |canvas, cx| {
+            let source = canvas.source().clone();
+            let mut engine = canvas.engine_mut();
+            source.update(cx, |source, _| {
+                engine.dispatch(
+                    source,
+                    CanvasInput::Tick { dt_secs: 1.0 },
+                    Default::default(),
+                );
+                assert!(!engine.needs_tick());
+                assert!(engine.presentation(source).node_visual_overrides.is_empty());
+            });
+        });
     });
     vcx.update(|window, cx| {
         window.simulate_next_frame(cx);
@@ -1709,8 +1711,8 @@ fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContex
         canvas.update(cx, |c, cx| {
             c.toggle_collapse(root, window, cx);
             c.toggle_collapse(root, window, cx);
-            assert!(c.engine().view.is_node_effectively_visible(child));
-            assert!(!c.engine().session.needs_tick());
+            assert!(c.engine().view().is_node_effectively_visible(child));
+            assert!(!c.engine().needs_tick());
         });
     });
 }
