@@ -5,7 +5,7 @@ use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{Edge, EdgeAnchor, valid_origin};
 
 use super::history::{RevisionBump, UndoOp};
-use super::{GraphClipboard, GraphStore, StoreError};
+use super::{CommitError, GraphClipboard, GraphStore, PasteOutcome, StoreError};
 
 impl<N, E, P> Default for GraphClipboard<N, E, P> {
     fn default() -> Self {
@@ -81,8 +81,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         }
     }
 
-    /// Pastes a [`GraphClipboard`] with fresh IDs, preserving internal branch/container links and
-    /// cascading by `step_offset * (paste_count + 1)`, as one single undo step.
+    /// Imports a host-provided [`GraphClipboard`] as one undo step, preserving internal
+    /// branch/container links and offsetting by `step_offset * (paste_count + 1)`.
     pub fn paste_subgraph(
         &mut self,
         clipboard: &mut GraphClipboard<N, E, P>,
@@ -225,16 +225,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         true
     }
 
-    pub fn paste_from_clipboard(
-        &mut self,
-        step_offset: CanvasPoint,
-    ) -> Result<(Vec<NodeId>, Vec<EdgeId>), StoreError> {
+    /// Pastes the internal clipboard using a fixed step. Only successful pastes advance its count.
+    pub fn paste_from_clipboard(&mut self, step: CanvasPoint) -> PasteOutcome {
+        if self.policy.is_read_only() {
+            return PasteOutcome::Rejected(CommitError::ReadOnly);
+        }
         let Some(mut clip) = self.clipboard.take() else {
-            return Ok((Vec::new(), Vec::new()));
+            return PasteOutcome::Empty;
         };
-        let result = self.paste_subgraph(&mut clip, step_offset);
+        let result = self.paste_subgraph(&mut clip, step);
         self.clipboard = Some(clip);
-        result
+        match result {
+            Ok((nodes, _)) if nodes.is_empty() => PasteOutcome::Empty,
+            Ok((nodes, edges)) => PasteOutcome::Inserted { nodes, edges },
+            Err(error) => PasteOutcome::Rejected(error.into()),
+        }
     }
 
     pub fn duplicate_nodes(
@@ -242,6 +247,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         nodes: impl IntoIterator<Item = NodeId>,
         offset: CanvasPoint,
     ) -> Result<(Vec<NodeId>, Vec<EdgeId>), StoreError> {
+        if self.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let mut clip = self.copy_subgraph(nodes);
         self.paste_subgraph(&mut clip, offset)
     }

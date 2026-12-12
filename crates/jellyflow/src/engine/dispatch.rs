@@ -1,0 +1,358 @@
+use crate::{
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeBatch,
+    ChangeOrigin, CommitError, ExternalDragInput, GraphCommandTarget, HostShortcut, InputContext,
+    KeyBinding, KeySample, LogicalKey, PointerCaptureEffect, ToolMode, ViewPoint,
+    ViewportTransition,
+};
+
+use super::{CanvasEngine, DocumentStamp, HeldPointer};
+
+impl CanvasEngine {
+    /// Routes a native input sample and applies any resulting graph command synchronously.
+    pub fn dispatch<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        input: CanvasInput,
+        context: InputContext,
+    ) -> CanvasEffects {
+        self.dispatch_with_hook(target, input, context, |_, _, _| Ok(()))
+    }
+
+    /// Extends or rejects a semantic drop before any graph changes are applied. The hook receives
+    /// a [`CanvasEvent::DropRequested`] and may append domain changes to the same undoable batch.
+    pub fn dispatch_with_hook<T, F>(
+        &mut self,
+        target: &mut T,
+        input: CanvasInput,
+        context: InputContext,
+        mut hook: F,
+    ) -> CanvasEffects
+    where
+        T: GraphCommandTarget + ?Sized,
+        F: FnMut(&T, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError>,
+    {
+        self.sync(target);
+        let current = DocumentStamp::from_source(target);
+        let stamp = match &input {
+            CanvasInput::PointerDown(_)
+            | CanvasInput::PointerMove(_)
+            | CanvasInput::PointerUp(_)
+            | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_)) => {
+                self.gesture_stamp.unwrap_or(current)
+            }
+            _ => current,
+        };
+        let old_capture = self.captured_button();
+        let mut effects = match input {
+            CanvasInput::PointerDown(sample) => self.pointer_down(target, sample, context, current),
+            CanvasInput::PointerMove(sample) => self.pointer_move(target, sample, context),
+            CanvasInput::PointerUp(sample) => self.pointer_up(target, sample, context),
+            CanvasInput::PointerCancel | CanvasInput::FocusLost => {
+                self.space_held = false;
+                self.cancel_gesture()
+            }
+            CanvasInput::PointerLeave => self.controller.on_pointer_leave(),
+            CanvasInput::Key(sample) => self.key(target, sample, context),
+            CanvasInput::Wheel(sample) if self.tool_mode() != ToolMode::Passthrough => {
+                self.on_wheel(sample)
+            }
+            CanvasInput::Pinch(sample) if self.tool_mode() != ToolMode::Passthrough => {
+                self.on_pinch(sample)
+            }
+            CanvasInput::ExternalDrag(input) => self.external_drag(target, input, current),
+            CanvasInput::Tick { dt_secs } => self.tick(target, dt_secs),
+            CanvasInput::Wheel(_) | CanvasInput::Pinch(_) => CanvasEffects::default(),
+        };
+        self.resolve_changes(target, &mut effects, stamp, &mut hook);
+        if self
+            .pointer
+            .is_some_and(|pointer| matches!(pointer, HeldPointer::Gesture(_)))
+            && !self.controller.is_pointer_captured()
+        {
+            self.pointer = None;
+        }
+        if let (Some(button), None) = (self.captured_button(), old_capture) {
+            effects.capture = PointerCaptureEffect::Capture(button);
+        } else if old_capture.is_some() && self.captured_button().is_none() {
+            self.release_pending = true;
+        }
+        if self.controller.is_idle() && self.pointer.is_none() {
+            self.gesture_stamp = None;
+        }
+        self.finish_effects(effects)
+    }
+
+    pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
+        let mut effects = self.controller.cancel();
+        let had_capture = self.pointer.take().is_some();
+        self.release_pending |= had_capture;
+        self.gesture_stamp = None;
+        self.last_sample = None;
+        self.clicks.clear();
+        effects.redraw |= had_capture;
+        effects.consumed |= had_capture;
+        effects
+    }
+
+    pub(super) fn finish_effects(&mut self, mut effects: CanvasEffects) -> CanvasEffects {
+        if std::mem::take(&mut self.release_pending) {
+            if effects.capture == PointerCaptureEffect::NoChange {
+                effects.capture = PointerCaptureEffect::Release;
+            }
+            effects.redraw = true;
+        }
+        if effects.redraw {
+            self.invalidate_frame();
+        }
+        effects.cursor = self.controller.cursor_hint();
+        if matches!(self.pointer, Some(HeldPointer::MiniMap(_))) {
+            effects.cursor = crate::CursorHint::Grabbing;
+        }
+        effects.needs_tick = self.needs_tick();
+        effects
+    }
+
+    fn tick<T: GraphCommandTarget + ?Sized>(&mut self, target: &T, dt_secs: f32) -> CanvasEffects {
+        if !self.needs_tick() || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return CanvasEffects::default();
+        }
+        let constraints = self.profile().camera.constraints;
+        let mut effects = self
+            .animator
+            .advance(dt_secs, self.viewport_size, constraints)
+            .map_or_else(CanvasEffects::default, |next| {
+                self.update_viewport(next, ChangeOrigin::Programmatic)
+            });
+        let layout_changed = self.layout_animator.advance(dt_secs);
+        if layout_changed {
+            self.invalidate_frame();
+        }
+        effects.redraw |= layout_changed;
+        if let Some(sample) = self.last_sample
+            && self.controller.auto_pan_active(&self.view, sample)
+        {
+            let policy = target.policy();
+            if self.controller.is_connecting() {
+                self.ensure_hit_plan(target);
+            }
+            let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
+            let auto_pan = self.controller.on_tick(
+                target,
+                &mut self.view,
+                dt_secs,
+                sample,
+                &policy,
+                Some(&validator),
+                self.hit_plan.as_ref(),
+            );
+            effects.events.extend(auto_pan.events);
+            effects.redraw |= auto_pan.redraw;
+            effects.apply_outcome = auto_pan.apply_outcome;
+        }
+        effects
+    }
+
+    fn external_drag<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &T,
+        input: ExternalDragInput,
+        stamp: DocumentStamp,
+    ) -> CanvasEffects {
+        if self.pointer.is_some() || self.tool_mode() == ToolMode::Passthrough {
+            return CanvasEffects::default();
+        }
+        let policy = target.policy();
+        if policy.is_read_only() && !matches!(&input, ExternalDragInput::Cancel) {
+            let mut effects = self.cancel_gesture();
+            self.report_outcome(&mut effects, ApplyOutcome::Rejected(CommitError::ReadOnly));
+            return effects;
+        }
+        let mut effects = match input {
+            ExternalDragInput::Enter { payload_id, sample } => {
+                self.cancel_gesture();
+                self.set_viewport_size(sample.viewport_size);
+                self.last_sample = Some(sample);
+                self.gesture_stamp = Some(stamp);
+                self.animator.cancel();
+                self.controller
+                    .on_external_drag_enter(target, &self.view, sample, payload_id)
+            }
+            ExternalDragInput::Move(sample) if self.controller.is_external_dragging() => {
+                self.set_viewport_size(sample.viewport_size);
+                self.last_sample = Some(sample);
+                self.controller
+                    .on_external_drag_move(target, &self.view, sample)
+            }
+            ExternalDragInput::Drop(sample) => {
+                self.set_viewport_size(sample.viewport_size);
+                self.controller
+                    .on_external_drag_drop(target, &self.view, sample)
+            }
+            ExternalDragInput::Cancel => self.controller.on_external_drag_cancel(),
+            ExternalDragInput::Move(_) => CanvasEffects::default(),
+        };
+        effects.consumed |= effects.redraw;
+        effects
+    }
+
+    fn key<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        sample: KeySample,
+        ctx: InputContext,
+    ) -> CanvasEffects {
+        if sample.key == LogicalKey::Space && !sample.pressed {
+            return CanvasEffects {
+                consumed: std::mem::take(&mut self.space_held),
+                ..CanvasEffects::default()
+            };
+        }
+        if !ctx.has_keyboard_focus || self.tool_mode() == ToolMode::Passthrough {
+            return CanvasEffects::default();
+        }
+        if self.edit.is_some() {
+            if sample.pressed && sample.key == LogicalKey::Escape {
+                self.edit = None;
+                let mut effects = self.cancel_gesture();
+                effects.redraw = true;
+                effects.consumed = true;
+                return effects;
+            }
+            return CanvasEffects::default();
+        }
+        let Some(binding) = self.profile().bindings.resolve(sample) else {
+            return CanvasEffects::default();
+        };
+        let mut effects = match binding {
+            KeyBinding::SpacePan(pressed) => {
+                self.space_held = pressed;
+                CanvasEffects::default()
+            }
+            KeyBinding::Shortcut(shortcut) => self.shortcut(target, shortcut),
+            KeyBinding::Action(action) => self.key_action(target, action),
+        };
+        effects.consumed = true;
+        effects
+    }
+
+    fn key_action<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &T,
+        action: CanvasKeyAction,
+    ) -> CanvasEffects {
+        let policy = target.policy();
+        match action {
+            CanvasKeyAction::NavigateBack | CanvasKeyAction::NavigateForward => {
+                return self.navigate_history(
+                    action == CanvasKeyAction::NavigateBack,
+                    Some(ViewportTransition::FAST),
+                    ChangeOrigin::User,
+                );
+            }
+            CanvasKeyAction::Escape => {
+                self.space_held = false;
+                let camera_stopped = self.animator.cancel();
+                if self.pointer.is_some() || !self.controller.is_idle() || camera_stopped {
+                    let mut effects = self.cancel_gesture();
+                    effects.redraw |= camera_stopped;
+                    return effects;
+                }
+                self.clicks.clear();
+            }
+            CanvasKeyAction::DeleteSelection => {
+                self.cancel_gesture();
+            }
+            _ => {}
+        }
+
+        let candidates: Vec<_> = if action == CanvasKeyAction::ToggleCollapse {
+            self.selected_visible_nodes()
+                .into_iter()
+                .filter(|&id| self.view.has_branch_children(id))
+                .map(|id| {
+                    let was_collapsed = self.view.is_collapsed(id);
+                    let mut descendants = self.view.descendants(id);
+                    if was_collapsed {
+                        descendants.retain(|&node| !self.view.is_node_effectively_visible(node));
+                    }
+                    (id, was_collapsed, descendants)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let focus = self.view.focus_root();
+        let mut effects = self
+            .controller
+            .on_key(target, &mut self.view, action, &policy);
+        for (id, was_collapsed, descendants) in candidates {
+            if was_collapsed != self.view.is_collapsed(id) {
+                self.animate_fold(target, id, was_collapsed, descendants);
+                effects.redraw = true;
+            }
+        }
+        if self.view.focus_root() != focus {
+            self.edit = None;
+            let canceled = self.cancel_gesture();
+            effects.redraw |= canceled.redraw;
+        }
+        self.prune_transients(target);
+        effects
+    }
+
+    fn shortcut<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        shortcut: HostShortcut,
+    ) -> CanvasEffects {
+        if target.policy().is_read_only()
+            && matches!(
+                shortcut,
+                HostShortcut::Undo
+                    | HostShortcut::Redo
+                    | HostShortcut::Paste
+                    | HostShortcut::Duplicate
+            )
+        {
+            let mut effects = self.cancel_gesture();
+            self.report_outcome(&mut effects, ApplyOutcome::Rejected(CommitError::ReadOnly));
+            return effects;
+        }
+        match shortcut {
+            HostShortcut::Undo | HostShortcut::Redo => {
+                self.history_command(target, shortcut == HostShortcut::Undo)
+            }
+            HostShortcut::Paste | HostShortcut::Duplicate => {
+                self.clipboard_command(target, shortcut == HostShortcut::Duplicate)
+            }
+            HostShortcut::Copy => {
+                target.copy_selection(&self.selected_visible_nodes());
+                CanvasEffects::default()
+            }
+            HostShortcut::SelectAll => self.key_action(target, CanvasKeyAction::SelectAll),
+            HostShortcut::FitView => {
+                let padding = self.profile().camera.fit_view_padding_px;
+                self.content_bounds(target)
+                    .and_then(|bounds| self.fit_target(bounds, self.viewport_size, padding))
+                    .map_or_else(CanvasEffects::default, |viewport| {
+                        self.navigate(viewport, Some(ViewportTransition::FAST), ChangeOrigin::User)
+                    })
+            }
+            HostShortcut::ZoomIn | HostShortcut::ZoomOut | HostShortcut::ResetZoom => {
+                let center = ViewPoint::new(
+                    self.viewport_size.width * 0.5,
+                    self.viewport_size.height * 0.5,
+                );
+                let zoom = match shortcut {
+                    HostShortcut::ZoomIn => self.viewport().zoom * 1.2,
+                    HostShortcut::ZoomOut => self.viewport().zoom / 1.2,
+                    _ => 1.0,
+                };
+                self.anchored_zoom(center, self.profile().camera.zoom_range.clamp(zoom))
+                    .map_or_else(CanvasEffects::default, |viewport| {
+                        self.move_viewport(viewport, None, ChangeOrigin::User)
+                    })
+            }
+        }
+    }
+}

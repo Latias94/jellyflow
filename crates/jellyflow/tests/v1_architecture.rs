@@ -1,28 +1,46 @@
-//! Comprehensive contract & P1 regression suite for Jellyflow v1 architecture
-//! (ADR-0001 through ADR-0003).
+//! Architecture contract and interaction regression tests.
+
+use std::collections::BTreeSet;
 
 use jellyflow::{
-    AxisSize, BranchSide, CanvasEngine, CanvasEvent, CanvasKeyAction, CanvasPoint, CanvasRect,
-    CanvasSize, CanvasView, ChangeOrigin, CursorHint, DropIntent, DropMergeMode, DropZoneConfig,
-    Edge, EdgeAnchor, EdgeEndpointPosition, EdgeId, EdgeKind, EdgeMarkerKind, EdgePathRef,
-    EdgePosition, EdgeRoute, FloatingStrategy, Graph, GraphPolicy, GraphSource, GraphStore,
-    HandlePosition, InputPreset, InteractionConfig, LayoutAnimator, MeasurementKind,
-    ModifiersState, Node, NodeExtent, NodeLod, NodeSizing, PathCommand, PointerButton,
-    PointerCaptureEffect, Port, PortCapacity, PortDirection, PortId, RenderLayoutOptions,
-    ResizeHandle, SelectionMode, ToolMode, ViewPoint, ViewSize, ViewportTransform,
-    evaluate_drop_zone, evaluate_drop_zone_with_modifiers, resolve_edge_path,
+    ApplyOutcome, AxisSize, BranchSide, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint,
+    CanvasProfile, CanvasRect, CanvasSize, CanvasView, ChangeBatch, ChangeReceipt,
+    ChildDropZoneMode, CommitError, CursorHint, DragSubject, DropIntent, DropMergeMode, Edge,
+    EdgeAnchor, EdgeEndpointPosition, EdgeId, EdgeKind, EdgeMarkerKind, EdgePathRef, EdgePosition,
+    EdgeRoute, ExternalDragInput, FloatingStrategy, FramePlan, Graph, GraphChange, GraphPolicy,
+    GraphSource, GraphStore, HandlePosition, HitTarget, InputBindings, InputContext, InputPreset,
+    KeySample, LogicalKey, ModifiersState, Node, NodeExtent, NodeId, NodeLod, NodeMeasurement,
+    NodeSizing, PathCommand, PointerButton, PointerCaptureEffect, PointerSample, Port,
+    PortCapacity, PortDirection, PortId, PortMeasurement, ResizeHandle, ToolMode, ViewPoint,
+    ViewSize, ViewportTransform, evaluate_drop_zone, resolve_edge_path,
 };
 
 const VP: ViewSize = ViewSize::new(1200.0, 800.0);
 
-fn build_study_mindmap() -> (
-    GraphStore<String>,
-    jellyflow::NodeId,
-    jellyflow::NodeId,
-    jellyflow::NodeId,
-    jellyflow::NodeId,
-    jellyflow::EdgeId,
-) {
+fn pointer(view_pos: ViewPoint, time: f64) -> PointerSample {
+    PointerSample::new(
+        view_pos,
+        PointerButton::Left,
+        ModifiersState::default(),
+        VP,
+        time,
+        1,
+    )
+}
+
+fn frame(engine: &mut CanvasEngine, source: &impl GraphSource) -> FramePlan {
+    let mount = engine.begin_frame(source, VP);
+    engine.finish_frame(source, mount, [])
+}
+
+fn expect_applied(outcome: Option<ApplyOutcome>) -> ChangeReceipt {
+    match outcome {
+        Some(ApplyOutcome::Applied(receipt)) => receipt,
+        other => panic!("expected an applied change, got {other:?}"),
+    }
+}
+
+fn build_study_mindmap() -> (GraphStore<String>, NodeId, NodeId, NodeId, NodeId, EdgeId) {
     let mut g: Graph<String> = Graph::new();
     let root = g.add_node(
         Node::new(
@@ -159,363 +177,452 @@ fn tri_axis_portless_mindmap_fold_proxy_edges_and_focus_hoist() {
 }
 
 #[test]
-fn p1_regression_live_resize_edges_and_escape_cancel_preserve_canonical_geometry() {
-    let (store, root, b, _c, _d, _ref_edge) = build_study_mindmap();
-    let policy = store.policy();
-    let mut engine = CanvasEngine::default();
-    engine.sync(&store);
+fn live_resize_edges_and_escape_cancel_preserve_canonical_geometry() {
+    let (mut store, root, b, _, _, _) = build_study_mindmap();
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    engine.select_node(&store, Some(root));
+    let canonical_size = CanvasSize::new(240.0, 140.0);
 
-    // Report canonical Full-LOD size for root (240 fixed width x 140 auto measured height).
-    let canonical_rect = CanvasRect::new(
-        CanvasPoint::new(100.0, 200.0),
-        CanvasSize::new(240.0, 140.0),
-    );
-    assert!(engine.view.set_node_geometry(
+    let mount = engine.begin_frame(&store, VP);
+    assert_eq!(mount.lod, NodeLod::Full);
+    engine.finish_frame(
         &store,
-        root,
-        canonical_rect,
-        None,
-        MeasurementKind::Canonical
-    ));
+        mount,
+        [NodeMeasurement::new(
+            root,
+            canonical_size,
+            PortMeasurement::Unreported,
+        )],
+    );
+    assert_eq!(engine.view().node_size(root), Some(canonical_size));
+
+    engine.set_viewport(ViewportTransform::new(CanvasPoint::default(), 0.2).unwrap());
+    let mount = engine.begin_frame(&store, VP);
+    assert_eq!(mount.lod, NodeLod::Overview);
+    engine.finish_frame(
+        &store,
+        mount,
+        [NodeMeasurement::new(
+            root,
+            CanvasSize::new(80.0, 40.0),
+            PortMeasurement::Unreported,
+        )],
+    );
+    assert_eq!(engine.view().node_size(root), Some(canonical_size));
+
+    engine.set_viewport(ViewportTransform::default());
+    let resting = frame(&mut engine, &store);
+    let handle = resting
+        .resize_handles
+        .iter()
+        .find(|h| h.node == root && h.handle == ResizeHandle::Right)
+        .expect("selected root has a right resize handle");
+    let start = handle.screen_pos;
+    let dragged = ViewPoint::new(start.x + 100.0, start.y + 20.0);
+    let mut context = InputContext::default();
+    context.has_keyboard_focus = true;
+    let revisions = store.revisions();
+    let down = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(start, 1.0)),
+        context,
+    );
     assert_eq!(
-        engine.view.node_size(root),
-        Some(CanvasSize::new(240.0, 140.0))
+        down.capture,
+        PointerCaptureEffect::Capture(PointerButton::Left)
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(dragged, 1.1)),
+        context,
     );
 
-    // PresentationOnly measurement (e.g. from Overview LOD card) MUST NOT overwrite canonical size!
-    assert!(!engine.view.set_node_geometry(
-        &store,
-        root,
-        CanvasRect::new(CanvasPoint::new(100.0, 200.0), CanvasSize::new(80.0, 40.0)),
-        None,
-        MeasurementKind::PresentationOnly
-    ));
-    assert_eq!(
-        engine.view.node_size(root),
-        Some(CanvasSize::new(240.0, 140.0))
-    );
-
-    // Begin dragging Right resize handle on root (fixed width + auto height).
-    let start = ViewPoint::new(340.0, 270.0);
-    let dragged = ViewPoint::new(440.0, 290.0);
-    engine.session.on_resize_handle_down(
-        &store,
-        &mut engine.view,
-        root,
-        ResizeHandle::Right,
-        start,
-        &policy,
-    );
-    engine
-        .session
-        .on_pointer_move(&store, &mut engine.view, dragged, VP, &policy, None);
-
-    // Live resize preview preserves AxisSize::Auto height while updating width!
-    let preview = engine.session.controller().resizing_node().unwrap();
+    let live = frame(&mut engine, &store);
+    let preview = live
+        .presentation
+        .resizing_node
+        .expect("live resize preview");
     assert_eq!(preview.sizing.height, AxisSize::Auto);
     assert!(preview.rect.size.width > 300.0);
-
-    // Phase B edge paint plan MUST emit a Dynamic path tracking the live resized right border!
-    let (pres, _plan) = engine.plan_frame(
-        &store,
-        &policy,
-        RenderLayoutOptions::default().with_viewport_size(VP),
+    assert!(
+        !live
+            .foreground_nodes
+            .iter()
+            .find(|item| item.id == root)
+            .unwrap()
+            .accepts_canonical_measurement()
     );
-    let edges = engine.plan_edges(&store, VP, &pres);
-    let root_to_b = edges
+    let root_to_b = live
+        .edge_plan
         .resting_edges
         .iter()
         .find(|item| {
-            let f = store.edge(item.edge).unwrap();
-            f.source == root && f.target == b
+            let edge = store.edge(item.edge).unwrap();
+            edge.source == root && edge.target == b
         })
-        .expect("root->b edge present");
-    assert!(
-        matches!(root_to_b.path, EdgePathRef::Dynamic(_)),
-        "incident edge must dynamically follow live node resize"
-    );
+        .expect("root-to-branch edge in the frame");
+    assert!(matches!(root_to_b.path, EdgePathRef::Dynamic(_)));
 
-    // Pressing Escape cancels resize cleanly and leaves canonical size & resting rect intact!
-    let esc =
-        engine
-            .session
-            .on_key_action(&store, &mut engine.view, CanvasKeyAction::Escape, &policy);
-    assert!(esc.changes().is_empty());
-    assert!(engine.session.controller().resizing_node().is_none());
-    assert_eq!(
-        engine.view.node_size(root),
-        Some(CanvasSize::new(240.0, 140.0))
+    let escape = engine.dispatch(
+        &mut store,
+        CanvasInput::Key(KeySample::new(
+            LogicalKey::Escape,
+            ModifiersState::default(),
+        )),
+        context,
     );
+    assert_eq!(escape.capture, PointerCaptureEffect::Release);
+    assert!(escape.apply_outcome.is_none());
+    assert!(engine.presentation(&store).resizing_node.is_none());
+    assert_eq!(store.revisions(), revisions);
+    assert_eq!(engine.view().node_size(root), Some(canonical_size));
     assert_eq!(
-        engine.view.node_rect(&store, root).unwrap().size,
-        CanvasSize::new(240.0, 140.0)
+        engine.view().node_rect(&store, root).unwrap().size,
+        canonical_size
     );
 }
 
 #[test]
-fn p1_regression_document_swap_at_zero_revision_always_resyncs() {
-    let mut g1: Graph = Graph::new();
-    let n1 = g1.add_node(Node::new("a", CanvasPoint::new(10.0, 20.0), ()));
-    let store1 = GraphStore::new(g1);
-
-    let mut g2: Graph = Graph::new();
-    let n2 = g2.add_node(Node::new("b", CanvasPoint::new(500.0, 600.0), ()));
-    let store2 = GraphStore::new(g2);
-
-    // Both fresh stores start at identical revisions (0, 0, 0), but distinct GraphId!
-    assert_eq!(store1.revisions(), store2.revisions());
-    assert_ne!(store1.source_id(), store2.source_id());
+fn document_swap_at_equal_revisions_cancels_drag_and_rejects_stale_batch() {
+    let old_pos = CanvasPoint::new(10.0, 20.0);
+    let new_pos = CanvasPoint::new(500.0, 600.0);
+    let mut old_graph: Graph = Graph::new();
+    let reused = old_graph.add_node(Node::new("old", old_pos, ()));
+    let old_only = old_graph.add_node(Node::new("old-only", CanvasPoint::new(300.0, 20.0), ()));
+    let mut old = GraphStore::new(old_graph);
+    let mut new_graph: Graph = Graph::new();
+    new_graph.add_node(Node::new("new", new_pos, ()).with_id(reused));
+    let mut current = GraphStore::new(new_graph);
+    let revisions = old.revisions();
+    assert_eq!(revisions.topology, 0);
+    assert_eq!(revisions.geometry, 0);
+    assert_eq!(current.revisions(), revisions);
+    assert_ne!(old.source_id(), current.source_id());
 
     let mut view = CanvasView::new();
-    view.sync_graph(&store1);
-    assert!(view.is_node_effectively_visible(n1));
-    assert!(!view.is_node_effectively_visible(n2));
+    view.sync_graph(&old);
+    assert!(view.is_node_effectively_visible(old_only));
+    assert_eq!(view.node_rect(&old, reused).unwrap().origin, old_pos);
+    view.sync_graph(&current);
+    assert!(!view.is_node_effectively_visible(old_only));
+    assert_eq!(view.node_rect(&current, reused).unwrap().origin, new_pos);
 
-    // Switching to store2 MUST flush store1 caches and load store2!
-    view.sync_graph(&store2);
-    assert!(!view.is_node_effectively_visible(n1));
-    assert!(view.is_node_effectively_visible(n2));
-    assert_eq!(
-        view.node_rect(&store2, n2).unwrap().origin,
-        CanvasPoint::new(500.0, 600.0)
+    let mut engine = CanvasEngine::default();
+    let _ = frame(&mut engine, &old);
+    let context = InputContext::default();
+    let down = engine.dispatch(
+        &mut old,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(80.0, 60.0), 1.0)),
+        context,
     );
+    assert_eq!(
+        down.capture,
+        PointerCaptureEffect::Capture(PointerButton::Left)
+    );
+    let dragged = ViewPoint::new(160.0, 90.0);
+    engine.dispatch(
+        &mut old,
+        CanvasInput::PointerMove(pointer(dragged, 1.1)),
+        context,
+    );
+    assert!(engine.presentation(&old).dragging_nodes.contains(&reused));
+
+    let up = engine.dispatch(
+        &mut current,
+        CanvasInput::PointerUp(pointer(dragged, 1.2)),
+        context,
+    );
+    assert_eq!(up.capture, PointerCaptureEffect::Release);
+    assert!(up.apply_outcome.is_none());
+    assert_eq!(engine.document(), Some(current.source_id()));
+    assert_eq!(engine.captured_button(), None);
+    assert!(!engine.presentation(&current).has_active_gesture());
+    assert_eq!(
+        engine.view().node_rect(&current, reused).unwrap().origin,
+        new_pos
+    );
+    let scene = frame(&mut engine, &current);
+    assert_eq!(
+        scene.hit_plan.pick(engine.view(), &current, dragged),
+        HitTarget::Background,
+    );
+    assert_eq!(
+        scene
+            .hit_plan
+            .pick(engine.view(), &current, ViewPoint::new(550.0, 640.0)),
+        HitTarget::Node(reused),
+    );
+
+    let stale = ChangeBatch::new(vec![GraphChange::MoveNodes(vec![(
+        reused,
+        CanvasPoint::new(90.0, 50.0),
+    )])])
+    .with_source_id(old.source_id())
+    .with_expected_topology_rev(revisions.topology)
+    .with_expected_geometry_rev(revisions.geometry);
+    assert_eq!(
+        current.apply_change_batch(&stale),
+        ApplyOutcome::Rejected(CommitError::StaleDocument {
+            expected: old.source_id(),
+            actual: current.source_id(),
+        })
+    );
+    assert_eq!(current.graph().nodes[&reused].pos, new_pos);
+    assert_eq!(current.revisions(), revisions);
+    assert!(!current.undo());
+    assert_eq!(old.graph().nodes[&reused].pos, old_pos);
 }
 
 #[test]
 fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
-    let (mut store, root, b, c, d, _ref_edge) = build_study_mindmap();
-    let policy = store.policy();
-    let mut engine = CanvasEngine::default();
-    engine.sync(&store);
+    let (mut store, root, b, c, d, _) = build_study_mindmap();
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    let mount = engine.begin_frame(&store, VP);
+    engine.finish_frame(
+        &store,
+        mount,
+        [root, b, c, d].map(|id| {
+            NodeMeasurement::new(
+                id,
+                CanvasSize::new(240.0, 100.0),
+                PortMeasurement::Unreported,
+            )
+        }),
+    );
 
-    // Set canonical sizes so bounding rects are crisp.
-    for (id, pos) in [
-        (root, CanvasPoint::new(100.0, 200.0)),
-        (b, CanvasPoint::new(420.0, 120.0)),
-        (c, CanvasPoint::new(740.0, 120.0)),
-        (d, CanvasPoint::new(420.0, 300.0)),
-    ] {
-        engine.view.set_node_geometry(
-            &store,
-            id,
-            CanvasRect::new(pos, CanvasSize::new(240.0, 100.0)),
-            None,
-            MeasurementKind::Canonical,
-        );
-    }
-
-    // 1. Drag Sibling D onto the right outer edge of Branch B -> AsChild { parent: b, side: Right }!
+    let context = InputContext::default();
     let start_d = ViewPoint::new(500.0, 350.0);
-    let drop_on_b_right = ViewPoint::new(645.0, 170.0); // B spans x=[420..660], y=[120..220]
-    engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        d,
-        start_d,
-        ModifiersState::default(),
-        &policy,
+    let drop_on_b_right = ViewPoint::new(645.0, 170.0);
+    let reparent = DropIntent::AsChild {
+        parent: b,
+        side: BranchSide::Right,
+    };
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(start_d, 1.0)),
+        context,
     );
-    engine
-        .session
-        .on_pointer_move(&store, &mut engine.view, drop_on_b_right, VP, &policy, None);
-    let preview = engine.session.drop_preview(&store, &engine.view).unwrap();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(drop_on_b_right, 1.1)),
+        context,
+    );
     assert_eq!(
-        preview.intent,
-        DropIntent::AsChild {
-            parent: b,
-            side: BranchSide::Right
-        }
+        engine.presentation(&store).drop_preview.unwrap().intent,
+        reparent
     );
 
-    let up = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        drop_on_b_right,
-        &policy,
-        None,
+    // Keep the application's structural edge in sync with the hierarchy in one transaction.
+    let structural = store
+        .graph()
+        .edges
+        .values()
+        .find(|e| e.source == root && e.target == d && e.kind == EdgeKind::Structural)
+        .unwrap()
+        .id;
+    let before = store.revisions();
+    let up = engine.dispatch_with_hook(
+        &mut store,
+        CanvasInput::PointerUp(pointer(drop_on_b_right, 1.2)),
+        context,
+        |source, request, batch| {
+            assert!(
+                matches!(request, CanvasEvent::DropRequested { preview, dragged_nodes, .. }
+                if preview.intent == reparent && dragged_nodes.as_slice() == [d])
+            );
+            assert_eq!(batch.source_id, Some(source.source_id()));
+            assert_eq!(batch.expected_topology_rev, Some(before.topology));
+            assert_eq!(batch.expected_geometry_rev, Some(before.geometry));
+            batch.changes.push(GraphChange::Reconnect {
+                edge: structural,
+                endpoint: jellyflow::EdgeEndpoint::Source,
+                node: b,
+                anchor: EdgeAnchor::default(),
+            });
+            Ok(())
+        },
     );
-    let report = engine
-        .apply_effects(&mut store, &up)
-        .expect("batch applied");
-    assert!(report.applied);
+    let receipt = expect_applied(up.apply_outcome);
+    assert_eq!(receipt.document, store.source_id());
+    assert_eq!(receipt.revisions, store.revisions());
+    assert!(!receipt.full_resync);
+    assert!(receipt.delta.hierarchy_changed);
+    assert_eq!(receipt.delta.dirty_nodes, vec![d]);
+    assert_eq!(receipt.delta.dirty_edges, vec![structural]);
+    assert_eq!(
+        up.events
+            .iter()
+            .filter(|event| matches!(event,
+                CanvasEvent::DropCommitted { preview, dragged_nodes, .. }
+                    if preview.intent == reparent && dragged_nodes.as_slice() == [d]
+            ))
+            .count(),
+        1
+    );
     assert_eq!(store.graph().nodes[&d].branch_parent, Some(b));
+    assert_eq!(store.graph().edges[&structural].source, b);
+    assert_eq!(engine.view().ancestors(d), vec![b, root]);
+    assert!(store.undo());
+    assert_eq!(store.graph().nodes[&d].branch_parent, Some(root));
+    assert_eq!(store.graph().edges[&structural].source, root);
+    assert!(!store.undo());
+    assert!(store.redo());
 
-    // 2. Dragging Root onto its own descendant C MUST NOT propose C as a drop target (cycle guard)!
-    let start_root = ViewPoint::new(150.0, 250.0);
+    // The root cannot be reparented onto a descendant.
     let over_c = ViewPoint::new(860.0, 170.0);
-    engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        root,
-        start_root,
-        ModifiersState::default(),
-        &policy,
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(150.0, 250.0), 2.0)),
+        context,
     );
-    engine
-        .session
-        .on_pointer_move(&store, &mut engine.view, over_c, VP, &policy, None);
-    let guarded = engine.session.drop_preview(&store, &engine.view).unwrap();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(over_c, 2.1)),
+        context,
+    );
+    let guarded = engine.presentation(&store).drop_preview.unwrap();
     assert!(
         matches!(guarded.intent, DropIntent::Canvas { .. }),
-        "parent cannot drop onto its own descendant: got {guarded:?}"
+        "got {guarded:?}"
     );
-    engine.session.on_cancel();
+    engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
 
-    // 3. External drag-in (PDF excerpt dragged from a reader pane) onto center of Leaf C -> MergeInto!
-    let center_c = ViewPoint::new(860.0, 170.0);
-    engine.session.on_external_drag_enter(
-        &store,
-        &engine.view,
-        center_c,
-        Some("pdf_excerpt_42".into()),
+    // An external merge is a request until the host supplies a domain mutation.
+    let mut sample = pointer(over_c, 3.0);
+    sample.modifiers.alt = true;
+    engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            payload_id: "pdf_excerpt_42".into(),
+            sample,
+        }),
+        context,
     );
-    let ext_drop = engine
-        .session
-        .on_external_drag_drop(&store, &engine.view, center_c);
-    assert!(ext_drop.events.iter().any(|ev| matches!(
-        ev,
-        CanvasEvent::DropCommitted {
-            preview: jellyflow::DropPreview {
-                intent: DropIntent::MergeInto { target },
-                ..
-            },
-            external_payload_id: Some(pid),
-            ..
-        } if *target == c && pid == "pdf_excerpt_42"
+    assert_eq!(
+        engine.presentation(&store).drop_preview.unwrap().intent,
+        DropIntent::MergeInto { target: c }
+    );
+    sample.timestamp_secs = 3.1;
+    let external = engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
+        context,
+    );
+    assert!(external.events.iter().any(|event| matches!(event,
+        CanvasEvent::DropRequested { preview, external_payload_id: Some(id), .. }
+            if preview.intent == (DropIntent::MergeInto { target: c }) && id == "pdf_excerpt_42"
     )));
+    assert_eq!(external.apply_outcome, Some(ApplyOutcome::Noop));
+    assert!(
+        !external
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::DropCommitted { .. }))
+    );
 }
 
 #[test]
 fn multi_tier_lod_lasso_selection_topological_keys_and_layout_animator() {
-    let (mut store, root, b, c, d, _ref_edge) = build_study_mindmap();
-    let policy = store.policy();
-    let mut engine = CanvasEngine::default();
-    engine.sync(&store);
+    let (mut store, root, b, c, d, _) = build_study_mindmap();
+    let mut profile = CanvasProfile::mindmap();
+    profile.scene.compact_zoom = Some(0.65);
+    profile.scene.overview_zoom = Some(0.30);
+    let mut engine = CanvasEngine::new(profile);
 
-    // 1. Multi-tier semantic LOD assignment by zoom.
-    let opts = RenderLayoutOptions::default()
-        .with_viewport_size(VP)
-        .with_lod_thresholds(Some(0.65), Some(0.30));
-
-    engine.view.viewport = ViewportTransform::new(CanvasPoint::default(), 1.0).unwrap();
-    let (_, full_plan) = engine.plan_frame(&store, &policy, opts);
-    assert_eq!(full_plan.lod, NodeLod::Full);
-    assert!(
-        full_plan
-            .foreground_nodes
-            .iter()
-            .all(|n| n.lod == NodeLod::Full)
-    );
-
-    engine.view.viewport = ViewportTransform::new(CanvasPoint::default(), 0.5).unwrap();
-    let (_, compact_plan) = engine.plan_frame(&store, &policy, opts);
-    assert_eq!(compact_plan.lod, NodeLod::Compact);
-    assert!(!compact_plan.overview_mode);
-
-    engine.view.viewport = ViewportTransform::new(CanvasPoint::default(), 0.2).unwrap();
-    let (_, overview_plan) = engine.plan_frame(&store, &policy, opts);
-    assert_eq!(overview_plan.lod, NodeLod::Overview);
-    assert!(overview_plan.overview_mode);
-
-    // Reset zoom to 1.0 for interaction checks.
-    engine.view.viewport = ViewportTransform::default();
-
-    // 2. Topological keyboard navigation: root -> first child (b) -> next sibling (d) -> parent (root).
-    engine
-        .view
-        .selection
-        .select_node(root, SelectionMode::Replace);
-    engine.session.on_key_action(
-        &store,
-        &mut engine.view,
-        CanvasKeyAction::NavigateFirstChild,
-        &policy,
-    );
-    assert!(engine.view.selection.nodes.contains(&b));
-    engine.session.on_key_action(
-        &store,
-        &mut engine.view,
-        CanvasKeyAction::NavigateNextSibling,
-        &policy,
-    );
-    assert!(engine.view.selection.nodes.contains(&d));
-    engine.session.on_key_action(
-        &store,
-        &mut engine.view,
-        CanvasKeyAction::NavigateParent,
-        &policy,
-    );
-    assert!(engine.view.selection.nodes.contains(&root));
-
-    // 3. Lasso polygon selection selects only enclosed nodes.
-    engine.session.set_tool_mode(ToolMode::Lasso);
-    let mods = ModifiersState::default();
-    engine.session.on_canvas_pointer_down(
-        &store,
-        &mut engine.view,
-        PointerButton::Left,
-        ViewPoint::new(380.0, 80.0),
-        mods,
-        &policy,
-    );
-    for pt in [
-        ViewPoint::new(700.0, 80.0),
-        ViewPoint::new(700.0, 260.0),
-        ViewPoint::new(380.0, 260.0),
+    for (zoom, lod) in [
+        (1.0, NodeLod::Full),
+        (0.5, NodeLod::Compact),
+        (0.2, NodeLod::Overview),
     ] {
-        engine
-            .session
-            .on_pointer_move(&store, &mut engine.view, pt, VP, &policy, None);
+        engine.set_viewport(ViewportTransform::new(CanvasPoint::default(), zoom).unwrap());
+        let mount = engine.begin_frame(&store, VP);
+        assert_eq!(mount.lod, lod);
+        let scene = engine.finish_frame(&store, mount, []);
+        assert_eq!(scene.lod, lod);
+        assert_eq!(scene.foreground_nodes.len(), 4);
+        assert!(scene.foreground_nodes.iter().all(|item| item.lod == lod));
     }
-    engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(380.0, 260.0),
-        &policy,
-        None,
-    );
-    assert!(engine.view.selection.nodes.contains(&b));
-    assert!(!engine.view.selection.nodes.contains(&root));
-    assert!(!engine.view.selection.nodes.contains(&c));
+    engine.set_viewport(ViewportTransform::default());
 
-    // 4. LayoutAnimator smoothly interpolates node positions and settles to zero idle ticks!
+    let mut context = InputContext::default();
+    context.has_keyboard_focus = true;
+    engine.select_node(&store, Some(root));
+    for (key, selected) in [
+        (LogicalKey::ArrowRight, b),
+        (LogicalKey::ArrowDown, d),
+        (LogicalKey::ArrowLeft, root),
+    ] {
+        let effects = engine.dispatch(
+            &mut store,
+            CanvasInput::Key(KeySample::new(key, ModifiersState::default())),
+            context,
+        );
+        assert!(effects.consumed);
+        assert_eq!(engine.view().selection().nodes, BTreeSet::from([selected]));
+    }
+
+    engine.set_tool_mode(ToolMode::Lasso);
+    let start = ViewPoint::new(380.0, 80.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(start, 1.0)),
+        context,
+    );
+    for (point, time) in [
+        (ViewPoint::new(700.0, 80.0), 1.1),
+        (ViewPoint::new(700.0, 260.0), 1.2),
+        (ViewPoint::new(380.0, 260.0), 1.3),
+    ] {
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(point, time)),
+            context,
+        );
+    }
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(ViewPoint::new(380.0, 260.0), 1.4)),
+        context,
+    );
+    assert_eq!(engine.view().selection().nodes, BTreeSet::from([b]));
+
     let before = engine.capture_layout_snapshot(&store);
     store
         .move_nodes([(c, CanvasPoint::new(900.0, 220.0))])
         .unwrap();
-    engine.sync(&store);
     assert!(engine.animate_layout_from(&before, &store));
-    assert!(engine.session.needs_tick());
+    assert!(engine.needs_tick());
 
-    let mid = engine
-        .session
-        .on_tick(&store, &mut engine.view, 0.11, VP, &policy, None);
-    assert!(mid.needs_redraw);
-    assert!(mid.needs_tick);
-    let pres = engine.session.presentation(&store, &engine.view);
-    let anim_pos = pres.node_visual_overrides[&c];
-    assert!(anim_pos.x > 740.0 && anim_pos.x < 900.0);
+    let mid = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.11 }, context);
+    assert!(mid.redraw && mid.needs_tick);
+    let animated = frame(&mut engine, &store)
+        .presentation
+        .node_visual_overrides[&c];
+    assert!(animated.x > 740.0 && animated.x < 900.0);
 
-    let settled = engine
-        .session
-        .on_tick(&store, &mut engine.view, 0.25, VP, &policy, None);
-    assert!(settled.needs_redraw);
+    let settled = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.25 }, context);
+    assert!(settled.redraw);
     assert!(!settled.needs_tick);
-    assert!(!engine.session.layout_animator().is_active());
+    assert!(!engine.needs_tick());
+    assert!(
+        !engine
+            .presentation(&store)
+            .node_visual_overrides
+            .contains_key(&c)
+    );
 
-    // Respect reduce_motion toggle.
-    let mut anim = LayoutAnimator::default();
-    anim.reduce_motion = true;
-    assert!(!anim.animate_node(c, CanvasPoint::new(0.0, 0.0), CanvasPoint::new(500.0, 0.0)));
-    assert!(!anim.is_active());
+    engine.set_reduce_motion(true);
+    let before = engine.capture_layout_snapshot(&store);
+    store
+        .move_nodes([(c, CanvasPoint::new(800.0, 220.0))])
+        .unwrap();
+    assert!(!engine.animate_layout_from(&before, &store));
+    assert!(!engine.needs_tick());
 
-    // 5. Traversal queries work deterministically.
-    assert_eq!(engine.view.ancestors(c), vec![b, root]);
-    assert_eq!(engine.view.descendants(root), vec![b, c, d]);
+    assert_eq!(engine.view().ancestors(c), vec![b, root]);
+    assert_eq!(engine.view().descendants(root), vec![b, c, d]);
     let path = engine
-        .view
+        .view()
         .shortest_path(&store, root, c)
         .expect("shortest path");
     assert_eq!(path.len(), 3);
@@ -526,120 +633,218 @@ fn multi_tier_lod_lasso_selection_topological_keys_and_layout_animator() {
 
 #[test]
 fn container_extent_clamping_and_expand_container_work() {
-    let mut g: Graph = Graph::new();
-    let container = g.add_node(Node::container_frame(
+    let mut graph: Graph = Graph::new();
+    let frame_size = CanvasSize::new(300.0, 200.0);
+    let container = graph.add_node(Node::container_frame(
         "frame",
-        CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(300.0, 200.0)),
+        CanvasRect::new(CanvasPoint::default(), frame_size),
         (),
     ));
-    let clamped_child = g.add_node(
+    let other = graph.add_node(
+        Node::container_frame(
+            "frame",
+            CanvasRect::new(CanvasPoint::new(640.0, 0.0), frame_size),
+            (),
+        )
+        .with_z_index(0),
+    );
+    let clamped_child = graph.add_node(
         Node::new("clamped", CanvasPoint::new(40.0, 40.0), ())
             .with_fixed_size(CanvasSize::new(100.0, 60.0))
             .with_container(container)
             .with_extent(NodeExtent::Container),
     );
-    let expanding_child = g.add_node(
+    let expanding_child = graph.add_node(
         Node::new("expanding", CanvasPoint::new(180.0, 40.0), ())
             .with_fixed_size(CanvasSize::new(100.0, 60.0))
             .with_container(container)
-            .with_expand_container(true),
+            .with_expand_container(true)
+            .with_resizable(true),
     );
 
-    let mut store = GraphStore::new(g);
-    let policy = store.policy();
-    let mut cfg = InteractionConfig::default();
-    cfg.alignment_snap_px = None;
-    cfg.enable_semantic_drop = false;
-    let mut engine = CanvasEngine::new(cfg);
-    engine.sync(&store);
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::spatial_hypertext();
+    profile.gestures.alignment_snap_px = None;
+    profile.drop.child_zone = ChildDropZoneMode::Disabled;
+    profile.drop.enable_container_drop = false;
+    let mut engine = CanvasEngine::new(profile);
+    let _ = frame(&mut engine, &store);
+    let context = InputContext::default();
 
-    // Drag clamped_child far to the right (x + 500) -> clamped inside container [0..300]!
-    engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        clamped_child,
-        ViewPoint::new(80.0, 70.0),
-        ModifiersState::default(),
-        &policy,
+    // With container drops disabled, the first child remains within its original extent.
+    let far = ViewPoint::new(580.0, 70.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(80.0, 70.0), 1.0)),
+        context,
     );
-    engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(580.0, 70.0),
-        VP,
-        &policy,
-        None,
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(far, 1.1)),
+        context,
     );
-    let up1 = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(580.0, 70.0),
-        &policy,
-        None,
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(far, 1.2)),
+        context,
     );
-    engine.apply_effects(&mut store, &up1);
-    assert!(
-        store.graph().nodes[&clamped_child].pos.x <= 200.1,
-        "clamped child must stay inside container right edge (width 100 inside 300)"
+    assert_eq!(
+        expect_applied(up.apply_outcome).delta.dirty_nodes,
+        [clamped_child]
+    );
+    assert_eq!(
+        store.graph().nodes[&clamped_child].pos,
+        CanvasPoint::new(200.0, 40.0)
     );
 
-    // Drag expanding_child past container right edge -> container auto-expands!
-    engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        expanding_child,
-        ViewPoint::new(200.0, 70.0),
-        ModifiersState::default(),
-        &policy,
+    // Press on the part of the expanding child outside the clamped child's new bounds.
+    let far = ViewPoint::new(390.0, 70.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(190.0, 60.0), 2.0)),
+        context,
     );
-    engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(400.0, 70.0),
-        VP,
-        &policy,
-        None,
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(far, 2.1)),
+        context,
     );
-    let up2 = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(400.0, 70.0),
-        &policy,
-        None,
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(far, 2.2)),
+        context,
     );
-    engine.apply_effects(&mut store, &up2);
-    let expanded_width = store.graph().nodes[&container]
+    let mut expanded = [container, expanding_child];
+    expanded.sort_unstable();
+    assert_eq!(expect_applied(up.apply_outcome).delta.dirty_nodes, expanded);
+    let grown_width = store.graph().nodes[&container]
         .sizing
         .explicit_width()
-        .expect("container fixed width updated");
+        .unwrap();
+    assert!(grown_width > 480.0);
+
+    // Resizing the same child grows its container in both the live frame and the commit.
+    let resting = frame(&mut engine, &store);
+    let handle = resting
+        .resize_handles
+        .iter()
+        .find(|h| h.node == expanding_child && h.handle == ResizeHandle::Right)
+        .expect("expanding child has a right resize handle")
+        .screen_pos;
+    let farther = ViewPoint::new(handle.x + 80.0, handle.y);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(handle, 3.0)),
+        context,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(farther, 3.1)),
+        context,
+    );
+    let live = frame(&mut engine, &store);
+    let live_width = live
+        .backdrop_nodes
+        .iter()
+        .find(|item| item.id == container)
+        .unwrap()
+        .known_size
+        .width;
+    assert!(live_width > grown_width);
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(farther, 3.2)),
+        context,
+    );
+    assert_eq!(expect_applied(up.apply_outcome).delta.dirty_nodes, expanded);
+    assert_eq!(
+        store.graph().nodes[&container].sizing.explicit_width(),
+        Some(live_width)
+    );
+
+    // Release near the far edge of the new container. Its extent must already apply to the preview.
+    profile.drop.enable_container_drop = true;
+    engine.set_profile(profile);
+    let across = ViewPoint::new(925.0, 70.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(220.0, 70.0), 4.0)),
+        context,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(across, 4.1)),
+        context,
+    );
+    let preview = engine.presentation(&store);
+    assert_eq!(
+        preview.drop_preview.unwrap().intent,
+        DropIntent::InsideContainer { container: other }
+    );
+    assert_eq!(preview.drag_delta, CanvasPoint::new(640.0, 0.0));
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(across, 4.2)),
+        context,
+    );
+    let receipt = expect_applied(up.apply_outcome);
+    assert!(receipt.delta.hierarchy_changed);
+    let moved = &store.graph().nodes[&clamped_child];
+    assert_eq!(moved.container, Some(other));
+    assert_eq!(moved.pos, CanvasPoint::new(840.0, 40.0));
+
+    let revisions = store.revisions();
+    let stale = ChangeBatch::new(vec![GraphChange::MoveNodes(vec![(
+        expanding_child,
+        CanvasPoint::default(),
+    )])])
+    .with_source_id(store.source_id())
+    .with_expected_topology_rev(revisions.topology + 1)
+    .with_expected_geometry_rev(revisions.geometry);
+    assert_eq!(
+        store.apply_change_batch(&stale),
+        ApplyOutcome::Rejected(CommitError::StaleRevision {
+            expected_topology: Some(revisions.topology + 1),
+            actual_topology: revisions.topology,
+            expected_geometry: Some(revisions.geometry),
+            actual_geometry: revisions.geometry,
+        })
+    );
+
+    // An interior click selects a z=0 container. A second completed click emits the double-click.
+    let interior = ViewPoint::new(680.0, 145.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(interior, 5.0)),
+        context,
+    );
+    let click = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(interior, 5.02)),
+        context,
+    );
     assert!(
-        expanded_width > 400.0,
-        "container should auto-expand, got {expanded_width}"
+        click
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::NodeClicked { node, .. } if *node == other))
     );
-
-    // Stale topology revision detection on GraphCommandTarget!
-    let stale_batch = jellyflow::ChangeBatch::new(
-        vec![jellyflow::GraphChange::MoveNodes(vec![(
-            expanding_child,
-            CanvasPoint::new(0.0, 0.0),
-        )])],
-        Some(9999),
+    assert!(engine.view().selection().nodes.contains(&other));
+    let mut second = pointer(interior, 5.2);
+    second.click_count = 2;
+    let down = engine.dispatch(&mut store, CanvasInput::PointerDown(second), context);
+    assert!(
+        !down
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::NodeDoubleClicked { .. }))
     );
-    let report = store.apply_change_batch(&stale_batch);
-    assert!(!report.applied);
-    assert!(report.error.is_some());
-
-    // Reference links bypass allow_cycles=false; double-click event works.
-    let dc = engine
-        .session
-        .on_double_click(&store, &engine.view, ViewPoint::new(50.0, 50.0));
-    assert!(matches!(
-        dc.events.as_slice(),
-        [CanvasEvent::NodeDoubleClicked { .. }]
+    second.timestamp_secs = 5.22;
+    let up = engine.dispatch(&mut store, CanvasInput::PointerUp(second), context);
+    assert!(up.events.iter().any(
+        |event| matches!(event, CanvasEvent::NodeDoubleClicked { node, .. } if *node == other)
     ));
-    let _ = (ChangeOrigin::User, HandlePosition::Right);
+    assert_eq!(store.revisions(), revisions);
 }
 
 #[test]
@@ -666,55 +871,52 @@ fn knife_cut_gesture_disconnects_multiple_edges_in_single_undo() {
 
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    let policy = GraphPolicy::default();
-    engine.sync(&store);
-    engine.session.set_tool_mode(ToolMode::Cut);
+    engine.set_tool_mode(ToolMode::Cut);
+    let _ = frame(&mut engine, &store);
+    let context = InputContext::default();
 
-    // Slice vertically through both horizontal edges between x=100 and x=300.
-    let down = engine.session.on_canvas_pointer_down(
-        &store,
-        &mut engine.view,
-        PointerButton::Left,
-        ViewPoint::new(200.0, 10.0),
-        ModifiersState::default(),
-        &policy,
+    // Slice through both edges and inspect the preview before committing the cut.
+    let start = ViewPoint::new(200.0, 10.0);
+    let end = ViewPoint::new(200.0, 200.0);
+    let down = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(start, 1.0)),
+        context,
     );
     assert_eq!(
         down.capture,
         PointerCaptureEffect::Capture(PointerButton::Left)
     );
-
-    let mv = engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(200.0, 200.0),
-        VP,
-        &policy,
-        None,
+    let moved = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(end, 1.1)),
+        context,
     );
-    assert!(mv.needs_redraw);
-    let pres = engine.session.presentation(&store, &engine.view);
-    assert!(pres.cut_edges.contains(&e1));
-    assert!(pres.cut_edges.contains(&e2));
+    assert!(moved.redraw);
+    let preview = engine.presentation(&store);
+    assert!(preview.cut_edges.contains(&e1));
+    assert!(preview.cut_edges.contains(&e2));
+    assert_eq!(store.graph().edges.len(), 2);
 
-    let up = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(200.0, 200.0),
-        &policy,
-        None,
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(end, 1.2)),
+        context,
     );
-    assert!(up.events.iter().any(|ev| matches!(
-        ev,
-        CanvasEvent::EdgesCut { edges } if edges.len() == 2
+    assert_eq!(up.capture, PointerCaptureEffect::Release);
+    let mut removed = [e1, e2];
+    removed.sort_unstable();
+    assert!(up.events.iter().any(|event| matches!(event,
+        CanvasEvent::EdgesCut { edges } if edges.as_slice() == removed
     )));
-    engine.apply_effects(&mut store, &up);
+    let receipt = expect_applied(up.apply_outcome);
+    assert_eq!(receipt.delta.removed_edges, removed);
+    assert_eq!(receipt.summary.removed_edges, removed);
     assert!(store.graph().edges.is_empty());
 
-    // One single Undo restores both sliced edges!
     assert!(store.undo());
     assert_eq!(store.graph().edges.len(), 2);
+    assert!(!store.undo());
 }
 
 #[test]
@@ -739,56 +941,108 @@ fn drop_on_edge_splice_and_atomic_store_splice_roundtrip_undo_redo() {
     let edge_id = graph.add_edge(edge);
 
     let mut store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
-    engine.sync(&store);
-
-    // Default mindmap drop zone does NOT hijack edge splice (preserving InsideContainer).
-    let mut excluded = rustc_hash::FxHashSet::default();
-    excluded.insert(mid);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    let _ = frame(&mut engine, &store);
     let default_preview = evaluate_drop_zone(
         &store,
-        &engine.view,
+        engine.view(),
         CanvasPoint::new(230.0, 110.0),
-        &excluded,
-        DropZoneConfig::default(),
+        DragSubject::Node(mid),
+        &Default::default(),
+        &Default::default(),
+        engine.profile().drop,
+        ModifiersState::default(),
+        engine.viewport().zoom,
     );
-    assert!(!matches!(
-        default_preview.intent,
-        DropIntent::SpliceEdge { .. }
-    ));
+    assert!(matches!(default_preview.intent, DropIntent::Canvas { .. }));
 
-    // Shader Graph drop zone yields `DropIntent::SpliceEdge` over the midpoint (230, 110).
-    let preview = evaluate_drop_zone(
-        &store,
-        &engine.view,
-        CanvasPoint::new(230.0, 110.0),
-        &excluded,
-        DropZoneConfig::shader_graph(),
+    engine.set_profile(CanvasProfile::shader_graph());
+    let context = InputContext::default();
+    let start = ViewPoint::new(230.0, 290.0);
+    let drop = ViewPoint::new(230.0, 110.0);
+    let original_pos = store.graph().nodes[&mid].pos;
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(start, 1.0)),
+        context,
     );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(drop, 1.1)),
+        context,
+    );
+    let preview = engine
+        .presentation(&store)
+        .drop_preview
+        .expect("shader splice preview");
     assert_eq!(preview.target_edge, Some(edge_id));
-    assert!(matches!(
-        preview.intent,
-        DropIntent::SpliceEdge { edge, .. } if edge == edge_id
-    ));
+    assert!(matches!(preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id));
 
-    // Splice atomically and verify markers, label, and Undo/Redo round-trip!
-    let (e1, e2) = store
-        .splice_node_onto_edge(edge_id, mid, EdgeAnchor::default(), EdgeAnchor::default())
-        .expect("splice succeeds");
+    let up = engine.dispatch_with_hook(
+        &mut store,
+        CanvasInput::PointerUp(pointer(drop, 1.2)),
+        context,
+        |_, request, batch| {
+            assert!(
+                matches!(request, CanvasEvent::DropRequested { preview, dragged_nodes, .. }
+                if matches!(preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id)
+                    && dragged_nodes.as_slice() == [mid])
+            );
+            batch.changes.push(GraphChange::SpliceNodeOntoEdge {
+                edge: edge_id,
+                node: mid,
+                in_anchor: EdgeAnchor::default(),
+                out_anchor: EdgeAnchor::default(),
+                allow_replace_existing: false,
+            });
+            Ok(())
+        },
+    );
+    assert_eq!(up.events.iter().filter(|event| matches!(event,
+        CanvasEvent::DropCommitted { preview, .. }
+            if matches!(preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id)
+    )).count(), 1);
+    let receipt = expect_applied(up.apply_outcome);
+    assert!(!receipt.full_resync);
+    assert_eq!(receipt.delta.removed_edges, [edge_id]);
+    assert_eq!(receipt.delta.added_edges.len(), 2);
+    assert_eq!(receipt.summary.removed_edges, [edge_id]);
+    assert_eq!(receipt.summary.added_edges, receipt.delta.added_edges);
+    assert_eq!(receipt.delta.dirty_nodes, [mid]);
     assert!(!store.graph().edges.contains_key(&edge_id));
+
+    let e1 = receipt
+        .delta
+        .added_edges
+        .iter()
+        .copied()
+        .find(|id| store.graph().edges[id].source == a)
+        .unwrap();
+    let e2 = receipt
+        .delta
+        .added_edges
+        .iter()
+        .copied()
+        .find(|id| store.graph().edges[id].source == mid)
+        .unwrap();
+    assert_eq!(store.graph().edges[&e1].target, mid);
     assert_eq!(
         store.graph().edges[&e1].target_marker,
         EdgeMarkerKind::Diamond
     );
     assert_eq!(store.graph().edges[&e1].label.as_deref(), Some("signal"));
-    assert_eq!(store.graph().edges[&e2].source, mid);
     assert_eq!(store.graph().edges[&e2].target, b);
 
+    let spliced_pos = store.graph().nodes[&mid].pos;
+    assert_ne!(spliced_pos, original_pos);
     assert!(store.undo());
+    assert_eq!(store.graph().nodes[&mid].pos, original_pos);
     assert!(store.graph().edges.contains_key(&edge_id));
     assert_eq!(store.graph().edges.len(), 1);
+    assert!(!store.undo());
 
     assert!(store.redo());
+    assert_eq!(store.graph().nodes[&mid].pos, spliced_pos);
     assert_eq!(store.graph().edges.len(), 2);
     assert_eq!(
         store.graph().edges[&e1].target_marker,
@@ -810,52 +1064,63 @@ fn shared_phase_a_visible_edges_and_tiny_reroute_knot_hit_radius() {
     );
     let eid = graph.add_edge(Edge::between_nodes(knot, dst));
 
-    let store = GraphStore::new(graph);
+    let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    engine.sync(&store);
-
-    // Without min_node_hit_size, 8px outside the 10x10 knot misses.
+    let near_knot = ViewPoint::new(195.0, 205.0);
+    let mount = engine.begin_frame(&store, VP);
+    assert_eq!(mount.visible_edges, vec![eid]);
+    let scene = engine.finish_frame(&store, mount, []);
+    assert_eq!(scene.edge_plan.resting_edges.len(), 1);
+    assert_eq!(scene.edge_plan.resting_edges[0].edge, eid);
     assert_eq!(
-        engine.view.pick_node(&store, ViewPoint::new(214.0, 205.0)),
-        None
+        scene.hit_plan.pick(engine.view(), &store, near_knot),
+        HitTarget::Background
     );
-    // With min_node_hit_size = 24.0, clicking near the tiny reroute dot hits reliably!
-    engine.view.set_min_node_hit_size(Some(24.0));
+
+    let mut profile = *engine.profile();
+    profile.scene.min_node_hit_size_px = Some(24.0);
+    engine.set_profile(profile);
+    let scene = frame(&mut engine, &store);
     assert_eq!(
-        engine.view.pick_node(&store, ViewPoint::new(214.0, 205.0)),
-        Some(knot)
+        scene.hit_plan.pick(engine.view(), &store, near_knot),
+        HitTarget::Node(knot)
     );
 
-    // Phase A populates visible_edges and Phase B reuses them cleanly.
-    let policy = GraphPolicy::default();
-    let (pres, layout_plan) = engine.plan_frame(
-        &store,
-        &policy,
-        RenderLayoutOptions::default().with_viewport_size(VP),
-    );
-    assert_eq!(layout_plan.visible_edges, vec![eid]);
-    let edge_plan = engine.plan_edges_from_layout(&store, VP, &pres, &layout_plan);
-    assert_eq!(edge_plan.resting_edges.len(), 1);
-    assert_eq!(edge_plan.resting_edges[0].edge, eid);
+    // Resizing the viewport supersedes the narrow mount and restores the visible edge set.
+    let narrow = engine.begin_frame(&store, ViewSize::new(100.0, 100.0));
+    assert!(narrow.visible_edges.is_empty());
+    let wide = engine.begin_frame(&store, VP);
+    let scene = engine.finish_frame(&store, narrow, []);
+    assert_eq!(scene.viewport_size, VP);
+    assert_eq!(scene.frame_rev, wide.frame_rev());
+    assert_eq!(scene.edge_plan.resting_edges.len(), 1);
+    assert_eq!(scene.edge_plan.resting_edges[0].edge, eid);
 
-    // Widening viewport invalidates Phase A's cached visible_edges and falls back safely.
-    let narrow_vp = ViewSize::new(100.0, 100.0);
-    let (narrow_pres, narrow_plan) = engine.plan_frame(
-        &store,
-        &policy,
-        RenderLayoutOptions::default().with_viewport_size(narrow_vp),
-    );
-    assert!(narrow_plan.visible_edges.is_empty());
-    let wide_plan = engine.plan_edges_from_layout(&store, VP, &narrow_pres, &narrow_plan);
-    assert_eq!(wide_plan.resting_edges.len(), 1);
-
-    // At 0.5x zoom, min_node_hit_size = 24 screen px still spans 48 canvas px around the knot!
-    engine.view.viewport = ViewportTransform::new(CanvasPoint::default(), 0.5).unwrap();
-    // Knot center is (205, 205) canvas -> (102.5, 102.5) screen. Click 10px away in screen space -> hits!
+    // The hit radius stays in screen pixels as the card gets smaller.
+    engine.set_viewport(ViewportTransform::new(CanvasPoint::default(), 0.5).unwrap());
+    let scene = frame(&mut engine, &store);
+    let near_knot = ViewPoint::new(92.5, 102.5);
     assert_eq!(
-        engine.view.pick_node(&store, ViewPoint::new(112.0, 102.5)),
-        Some(knot)
+        scene.hit_plan.pick(engine.view(), &store, near_knot),
+        HitTarget::Node(knot)
     );
+    let context = InputContext::default();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(near_knot, 1.0)),
+        context,
+    );
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(near_knot, 1.1)),
+        context,
+    );
+    assert!(
+        up.events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::NodeClicked { node, .. } if *node == knot))
+    );
+    assert!(up.apply_outcome.is_none());
 }
 
 #[test]
@@ -992,47 +1257,34 @@ fn knife_release_flick_slices_final_segment_and_skips_proxied_edges() {
     let direct_edge = graph.add_edge(Edge::between_nodes(root, dst));
     let proxied_edge = graph.add_edge(Edge::between_nodes(child_id, dst));
 
-    let store = GraphStore::new(graph);
+    let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    engine.sync(&store);
-    // Collapse `root` so `child -> dst` is proxied onto `root -> dst`!
-    engine.view.set_view_collapsed(&store, root, Some(true));
-    engine.view.refresh_routes(&store);
-    assert!(engine.view.is_edge_proxied(proxied_edge));
-    assert!(!engine.view.is_edge_proxied(direct_edge));
+    assert!(engine.set_view_collapsed(&store, root, Some(true)));
+    engine.set_tool_mode(ToolMode::Cut);
+    let _ = frame(&mut engine, &store);
+    assert!(engine.view().is_edge_proxied(proxied_edge));
+    assert!(!engine.view().is_edge_proxied(direct_edge));
 
-    engine.session.set_tool_mode(ToolMode::Cut);
-    let policy = GraphPolicy::default();
-    // Press at (210, 40) and release directly at (210, 220) WITHOUT an intermediate pointer_move!
-    let _ = engine.session.on_canvas_pointer_down(
-        &store,
-        &mut engine.view,
-        PointerButton::Left,
-        ViewPoint::new(210.0, 40.0),
-        ModifiersState::default(),
-        &policy,
+    // The last segment reaches the wire even when the host sends no motion event.
+    let context = InputContext::default();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(210.0, 40.0), 1.0)),
+        context,
     );
-    let up = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(210.0, 220.0),
-        &policy,
-        None,
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(ViewPoint::new(210.0, 220.0), 1.1)),
+        context,
     );
-    let cut_edges: Vec<EdgeId> = up
-        .events
-        .iter()
-        .find_map(|e| match e {
-            CanvasEvent::EdgesCut { edges } => Some(edges.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    assert_eq!(
-        cut_edges,
-        vec![direct_edge],
-        "release flick must cut direct_edge and ignore proxied_edge"
-    );
+    assert!(up.events.iter().any(|event| matches!(event,
+        CanvasEvent::EdgesCut { edges } if edges.as_slice() == [direct_edge]
+    )));
+    let receipt = expect_applied(up.apply_outcome);
+    assert_eq!(receipt.delta.removed_edges, [direct_edge]);
+    assert_eq!(receipt.summary.removed_edges, [direct_edge]);
+    assert!(!store.graph().edges.contains_key(&direct_edge));
+    assert!(store.graph().edges.contains_key(&proxied_edge));
 }
 
 #[test]
@@ -1056,223 +1308,134 @@ fn container_frame_header_drag_and_interior_marquee_excludes_enclosing_frame() {
 
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    engine.sync(&store);
-    let policy = GraphPolicy::default();
+    let mount = engine.begin_frame(&store, VP);
+    engine.finish_frame(&store, mount, []);
+    let context = InputContext::default();
 
-    // 1. Hovering header vs. empty interior updates CursorHint accurately.
-    let _ = engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(120.0, 56.0),
-        VP,
-        &policy,
-        None,
+    let header = ViewPoint::new(120.0, 56.0);
+    let interior = ViewPoint::new(120.0, 260.0);
+    let hover_header = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(header, 1.0)),
+        context,
     );
-    assert_eq!(
-        engine.session.controller().cursor_hint(),
-        CursorHint::Pointer
+    assert_eq!(hover_header.cursor, CursorHint::Pointer);
+    let hover_interior = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(interior, 1.1)),
+        context,
     );
+    assert_eq!(hover_interior.cursor, CursorHint::Default);
 
-    let _ = engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(120.0, 260.0),
-        VP,
-        &policy,
-        None,
+    let revisions = store.revisions();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(interior, 1.2)),
+        context,
     );
-    assert_eq!(
-        engine.session.controller().cursor_hint(),
-        CursorHint::Default
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(interior, 1.3)),
+        context,
     );
-
-    // 2. Plain click in interior still selects the frame without moving it.
-    let _ = engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        frame,
-        ViewPoint::new(120.0, 260.0),
-        ModifiersState::default(),
-        &policy,
-    );
-    let up = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(120.0, 260.0),
-        &policy,
-        None,
-    );
-    assert!(up.batch.is_empty());
-    assert!(engine.view.selection.nodes.contains(&frame));
+    assert!(up.apply_outcome.is_none());
+    assert!(engine.view().selection().nodes.contains(&frame));
     assert_eq!(
         store.graph().nodes[&frame].pos,
         CanvasPoint::new(40.0, 40.0)
     );
 
-    // 3. Dragging inside interior starts Marquee and selects inner cards ONLY (excludes enclosing frame).
-    let _ = engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        frame,
-        ViewPoint::new(80.0, 100.0),
-        ModifiersState::default(),
-        &policy,
+    let from = ViewPoint::new(80.0, 100.0);
+    let to = ViewPoint::new(400.0, 220.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(from, 2.0)),
+        context,
     );
-    let _ = engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(400.0, 220.0),
-        VP,
-        &policy,
-        None,
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(to, 2.1)),
+        context,
     );
-    assert!(
-        engine
-            .session
-            .presentation(&store, &engine.view)
-            .marquee_rect
-            .is_some()
+    assert!(engine.presentation(&store).marquee_rect.is_some());
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(to, 2.2)),
+        context,
     );
-    let up_marquee = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(400.0, 220.0),
-        &policy,
-        None,
-    );
-    assert!(up_marquee.batch.is_empty());
-    assert!(engine.view.selection.nodes.contains(&card_a));
-    assert!(engine.view.selection.nodes.contains(&card_b));
-    assert!(
-        !engine.view.selection.nodes.contains(&frame),
-        "marquee completely inside an enclosing frame must not select the frame itself"
-    );
+    assert!(up.apply_outcome.is_none());
     assert_eq!(
-        store.graph().nodes[&frame].pos,
-        CanvasPoint::new(40.0, 40.0)
+        engine.view().selection().nodes,
+        BTreeSet::from([card_a, card_b])
     );
+    assert_eq!(store.revisions(), revisions);
 
-    // 4. Dragging the frame header (y = 54) moves the frame and its members together.
-    let _ = engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        frame,
-        ViewPoint::new(120.0, 54.0),
-        ModifiersState::default(),
-        &policy,
-    );
-    let _ = engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(170.0, 84.0),
-        VP,
-        &policy,
-        None,
-    );
-    let up_header = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(170.0, 84.0),
-        &policy,
-        None,
-    );
-    assert!(!up_header.batch.is_empty());
-    store.apply_changes(up_header.changes()).unwrap();
-    engine.sync(&store);
-    assert_eq!(
-        store.graph().nodes[&frame].pos,
-        CanvasPoint::new(90.0, 70.0)
-    );
-    assert_eq!(
-        store.graph().nodes[&card_a].pos,
-        CanvasPoint::new(150.0, 150.0)
-    );
-    assert_eq!(
-        store.graph().nodes[&card_b].pos,
-        CanvasPoint::new(310.0, 150.0)
-    );
+    // Drag first from the header, then from the right border of the moved container.
+    let mut moved_nodes = [frame, card_a, card_b];
+    moved_nodes.sort_unstable();
+    for (from, to, time, frame_pos) in [
+        (
+            ViewPoint::new(120.0, 54.0),
+            ViewPoint::new(170.0, 84.0),
+            3.0,
+            CanvasPoint::new(90.0, 70.0),
+        ),
+        (
+            ViewPoint::new(546.0, 260.0),
+            ViewPoint::new(566.0, 260.0),
+            4.0,
+            CanvasPoint::new(110.0, 70.0),
+        ),
+    ] {
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(from, time)),
+            context,
+        );
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(to, time + 0.1)),
+            context,
+        );
+        let up = engine.dispatch(
+            &mut store,
+            CanvasInput::PointerUp(pointer(to, time + 0.2)),
+            context,
+        );
+        assert_eq!(
+            expect_applied(up.apply_outcome).delta.dirty_nodes,
+            moved_nodes
+        );
+        assert_eq!(store.graph().nodes[&frame].pos, frame_pos);
+        assert_eq!(
+            store.graph().nodes[&card_a].pos,
+            frame_pos + CanvasPoint::new(60.0, 80.0)
+        );
+        assert_eq!(
+            store.graph().nodes[&card_b].pos,
+            frame_pos + CanvasPoint::new(220.0, 80.0)
+        );
+    }
 
-    // 5. Dragging the frame's outer right border strip (x = 90 + 460 - 4 = 546) also moves the frame.
-    let _ = engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        frame,
-        ViewPoint::new(546.0, 260.0),
-        ModifiersState::default(),
-        &policy,
-    );
-    let _ = engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(566.0, 260.0),
-        VP,
-        &policy,
-        None,
-    );
-    let up_border = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(566.0, 260.0),
-        &policy,
-        None,
-    );
-    store.apply_changes(up_border.changes()).unwrap();
-    engine.sync(&store);
+    // Opt out of handle-only container drag. Shift still forces an interior marquee.
+    let mut profile = *engine.profile();
+    profile.gestures.container_drag_header_height = None;
+    engine.set_profile(profile);
+    engine.select_node(&store, None);
+    let mut sample = pointer(ViewPoint::new(150.0, 130.0), 5.0);
+    sample.modifiers.shift = true;
+    engine.dispatch(&mut store, CanvasInput::PointerDown(sample), context);
+    sample.view_pos = ViewPoint::new(470.0, 260.0);
+    sample.timestamp_secs = 5.1;
+    engine.dispatch(&mut store, CanvasInput::PointerMove(sample), context);
+    assert!(engine.presentation(&store).marquee_rect.is_some());
+    sample.timestamp_secs = 5.2;
+    let up = engine.dispatch(&mut store, CanvasInput::PointerUp(sample), context);
+    assert!(up.apply_outcome.is_none());
     assert_eq!(
-        store.graph().nodes[&frame].pos,
-        CanvasPoint::new(110.0, 70.0)
+        engine.view().selection().nodes,
+        BTreeSet::from([card_a, card_b])
     );
-
-    // 6. Opt-out (`container_drag_header_height = None`): plain interior drags frame, Shift+Drag forces marquee.
-    engine.session.controller_mut().config = engine
-        .session
-        .controller()
-        .config
-        .with_container_drag_header_height(None);
-    engine.view.selection.clear();
-    let shift = ModifiersState {
-        shift: true,
-        ..Default::default()
-    };
-    let _ = engine.session.on_node_drag_down(
-        &store,
-        &mut engine.view,
-        frame,
-        ViewPoint::new(150.0, 130.0),
-        shift,
-        &policy,
-    );
-    let _ = engine.session.on_pointer_move(
-        &store,
-        &mut engine.view,
-        ViewPoint::new(470.0, 260.0),
-        VP,
-        &policy,
-        None,
-    );
-    assert!(
-        engine
-            .session
-            .presentation(&store, &engine.view)
-            .marquee_rect
-            .is_some(),
-        "Shift+Drag inside frame must force marquee even when header-only drag is disabled"
-    );
-    let _ = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        ViewPoint::new(470.0, 260.0),
-        &policy,
-        None,
-    );
-    assert!(engine.view.selection.nodes.contains(&card_a));
-    assert!(engine.view.selection.nodes.contains(&card_b));
-    assert!(!engine.view.selection.nodes.contains(&frame));
 }
 
 #[test]
@@ -1292,203 +1455,146 @@ fn drop_zone_tightened_merge_alt_only_and_dify_right_ctrl_cut() {
     );
     let wire = graph.add_edge(Edge::between_nodes(target, wire_dst));
 
-    let store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
-    engine.sync(&store);
-
-    // 1. Default drag thresholds are raised (4px node/connection, 5px canvas).
-    let defaults = InteractionConfig::default();
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::mindmap();
+    let mut engine = CanvasEngine::new(profile);
+    let _ = frame(&mut engine, &store);
+    let defaults = CanvasProfile::default().gestures;
     assert_eq!(defaults.node_drag_threshold_px, 4.0);
     assert_eq!(defaults.connection_drag_threshold_px, 4.0);
     assert_eq!(defaults.canvas_drag_threshold_px, 5.0);
+    assert_eq!(
+        profile.drop.child_zone,
+        ChildDropZoneMode::BodyEdgeRatio(0.36)
+    );
+    assert_eq!(profile.drop.merge_mode, DropMergeMode::AltOnly);
 
-    // 2. Default DropZoneConfig::mindmap() shrinks center MergeInto to [0.36, 0.64] (28% wide).
-    let dragged_set: rustc_hash::FxHashSet<_> = [dragged].into_iter().collect();
-    let mindmap_cfg = DropZoneConfig::mindmap();
-    assert!((mindmap_cfg.child_edge_ratio - 0.36).abs() < 1e-6);
-    assert_eq!(mindmap_cfg.merge_mode, DropMergeMode::CenterZone);
-    // u = 0.32 -> x = 200 + 64 = 264, y = 150 (middle vertically) => AsChild Left (previously MergeInto).
-    let left_child = evaluate_drop_zone(
-        &store,
-        &engine.view,
-        CanvasPoint::new(264.0, 150.0),
-        &dragged_set,
-        mindmap_cfg,
-    );
-    assert_eq!(
-        left_child.intent,
-        DropIntent::AsChild {
-            parent: target,
-            side: BranchSide::Left,
-        }
-    );
-    // u = 0.68 -> x = 200 + 136 = 336 => AsChild Right (previously MergeInto).
-    let right_child = evaluate_drop_zone(
-        &store,
-        &engine.view,
-        CanvasPoint::new(336.0, 150.0),
-        &dragged_set,
-        mindmap_cfg,
-    );
-    assert_eq!(
-        right_child.intent,
-        DropIntent::AsChild {
-            parent: target,
-            side: BranchSide::Right,
-        }
-    );
-    // u = 0.50 -> x = 300 => MergeInto.
-    let center_merge = evaluate_drop_zone(
-        &store,
-        &engine.view,
-        CanvasPoint::new(300.0, 150.0),
-        &dragged_set,
-        mindmap_cfg,
-    );
-    assert_eq!(center_merge.intent, DropIntent::MergeInto { target });
-
-    // 3. DropMergeMode::AltOnly requires Alt for MergeInto (both node drag & external drag).
-    let alt_cfg = DropZoneConfig::mindmap().with_merge_mode(DropMergeMode::AltOnly);
-    let center_no_alt = evaluate_drop_zone_with_modifiers(
-        &store,
-        &engine.view,
-        CanvasPoint::new(305.0, 150.0),
-        &dragged_set,
-        alt_cfg,
-        ModifiersState::default(),
-    );
-    assert_eq!(
-        center_no_alt.intent,
-        DropIntent::AsChild {
-            parent: target,
-            side: BranchSide::Right,
-        }
-    );
-    let alt_mods = ModifiersState {
-        alt: true,
-        ..Default::default()
+    let drop_at = |x, policy, modifiers| {
+        evaluate_drop_zone(
+            &store,
+            engine.view(),
+            CanvasPoint::new(x, 150.0),
+            DragSubject::Node(dragged),
+            &Default::default(),
+            &Default::default(),
+            policy,
+            modifiers,
+            engine.viewport().zoom,
+        )
+        .intent
     };
-    let center_with_alt = evaluate_drop_zone_with_modifiers(
-        &store,
-        &engine.view,
-        CanvasPoint::new(305.0, 150.0),
-        &dragged_set,
-        alt_cfg,
-        alt_mods,
-    );
-    assert_eq!(center_with_alt.intent, DropIntent::MergeInto { target });
+    let mut center_zone = profile.drop;
+    center_zone.merge_mode = DropMergeMode::CenterZone;
+    let no_mods = ModifiersState::default();
+    let left = DropIntent::AsChild {
+        parent: target,
+        side: BranchSide::Left,
+    };
+    let right = DropIntent::AsChild {
+        parent: target,
+        side: BranchSide::Right,
+    };
+    let merge = DropIntent::MergeInto { target };
+    assert_eq!(drop_at(264.0, center_zone, no_mods), left);
+    assert_eq!(drop_at(336.0, center_zone, no_mods), right);
+    assert_eq!(drop_at(300.0, center_zone, no_mods), merge);
+    let mut alt = no_mods;
+    alt.alt = true;
+    assert_eq!(drop_at(305.0, profile.drop, no_mods), right);
+    assert_eq!(drop_at(305.0, profile.drop, alt), merge);
 
-    // Verify modifier-aware live external drag move & drop honor AltOnly.
-    engine.session.controller_mut().config.drop_zone = alt_cfg;
-    let _ = engine.session.on_external_drag_enter(
-        &store,
-        &engine.view,
-        ViewPoint::new(305.0, 150.0),
-        Some("excerpt-1".into()),
+    let context = InputContext::default();
+    let mut sample = pointer(ViewPoint::new(305.0, 150.0), 1.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            payload_id: "excerpt-1".into(),
+            sample,
+        }),
+        context,
     );
-    let _ = engine.session.on_external_drag_move_with_modifiers(
-        &store,
-        &engine.view,
-        ViewPoint::new(305.0, 150.0),
-        VP,
-        ModifiersState::default(),
+    for (modifiers, intent, time) in [
+        (no_mods, right, 1.1),
+        (alt, merge, 1.2),
+        (no_mods, right, 1.3),
+    ] {
+        sample.modifiers = modifiers;
+        sample.timestamp_secs = time;
+        engine.dispatch(
+            &mut store,
+            CanvasInput::ExternalDrag(ExternalDragInput::Move(sample)),
+            context,
+        );
+        assert_eq!(
+            engine.presentation(&store).drop_preview.unwrap().intent,
+            intent
+        );
+    }
+    // Holding Alt only on the final sample must still request and commit the host's merge.
+    sample.modifiers = alt;
+    sample.timestamp_secs = 1.4;
+    let external = engine.dispatch_with_hook(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
+        context,
+        |_, request, batch| {
+            assert!(matches!(request,
+                CanvasEvent::DropRequested { preview, external_payload_id: Some(id), .. }
+                    if preview.intent == merge && id == "excerpt-1"
+            ));
+            batch.changes.push(GraphChange::SetNodesMuted {
+                nodes: vec![dragged],
+                muted: true,
+            });
+            Ok(())
+        },
     );
     assert_eq!(
-        engine
-            .session
-            .drop_preview(&store, &engine.view)
-            .unwrap()
-            .intent,
-        DropIntent::AsChild {
-            parent: target,
-            side: BranchSide::Right,
-        }
+        expect_applied(external.apply_outcome).delta.dirty_nodes,
+        [dragged]
     );
-    let _ = engine.session.on_external_drag_move_with_modifiers(
-        &store,
-        &engine.view,
-        ViewPoint::new(305.0, 150.0),
-        VP,
-        alt_mods,
-    );
-    assert_eq!(
-        engine
-            .session
-            .drop_preview(&store, &engine.view)
-            .unwrap()
-            .intent,
-        DropIntent::MergeInto { target }
-    );
-    let ext_drop = engine.session.on_external_drag_drop_with_modifiers(
-        &store,
-        &engine.view,
-        ViewPoint::new(305.0, 150.0),
-        alt_mods,
-    );
-    assert!(ext_drop.events.iter().any(|ev| matches!(
-        ev,
-        CanvasEvent::DropCommitted {
-            preview,
-            external_payload_id: Some(id),
-            ..
-        } if preview.intent == DropIntent::MergeInto { target } && id == "excerpt-1"
+    assert!(external.events.iter().any(|event| matches!(event,
+        CanvasEvent::DropCommitted { preview, external_payload_id: Some(id), .. }
+            if preview.intent == merge && id == "excerpt-1"
     )));
 
-    // 4. InputPreset::Dify disables implicit Ctrl+RightDrag edge cutting by default;
-    //    `set_right_ctrl_cut(true)` re-enables it, while Blueprint keeps it enabled.
-    let policy = GraphPolicy::default();
-    let ctrl_mods = ModifiersState {
-        control: true,
-        ..Default::default()
-    };
-    engine.session.set_preset(InputPreset::Dify);
-    assert!(!engine.session.bindings().right_ctrl_cut);
-    let _ = engine.session.on_canvas_pointer_down(
-        &store,
-        &mut engine.view,
-        PointerButton::Right,
-        ViewPoint::new(460.0, 40.0),
-        ctrl_mods,
-        &policy,
-    );
-    let dify_up = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Right),
-        ViewPoint::new(460.0, 220.0),
-        &policy,
-        None,
-    );
+    // Dify requires an explicit opt-in for Ctrl+right-button cutting. Blueprint enables it.
+    profile.bindings = InputBindings::for_preset(InputPreset::Dify);
+    engine.set_profile(profile);
+    assert!(!engine.profile().bindings.right_ctrl_cut);
+    let mut cut_from = pointer(ViewPoint::new(460.0, 40.0), 2.0);
+    cut_from.button = PointerButton::Right;
+    cut_from.modifiers.control = true;
+    let mut cut_to = cut_from;
+    cut_to.view_pos = ViewPoint::new(460.0, 220.0);
+    cut_to.timestamp_secs = 2.1;
+    engine.dispatch(&mut store, CanvasInput::PointerDown(cut_from), context);
+    let dify = engine.dispatch(&mut store, CanvasInput::PointerUp(cut_to), context);
+    assert!(dify.apply_outcome.is_none());
     assert!(
-        !dify_up
+        !dify
             .events
             .iter()
-            .any(|e| matches!(e, CanvasEvent::EdgesCut { .. })),
-        "Dify preset must not implicitly cut edges on Ctrl+RightDrag"
+            .any(|event| matches!(event, CanvasEvent::EdgesCut { .. }))
     );
+    assert!(store.graph().edges.contains_key(&wire));
 
-    engine.session.set_right_ctrl_cut(true);
-    let _ = engine.session.on_canvas_pointer_down(
-        &store,
-        &mut engine.view,
-        PointerButton::Right,
-        ViewPoint::new(460.0, 40.0),
-        ctrl_mods,
-        &policy,
-    );
-    let enabled_up = engine.session.on_pointer_up(
-        &store,
-        &mut engine.view,
-        Some(PointerButton::Right),
-        ViewPoint::new(460.0, 220.0),
-        &policy,
-        None,
-    );
-    assert!(enabled_up.events.iter().any(|e| matches!(
-        e,
-        CanvasEvent::EdgesCut { edges } if edges.contains(&wire)
+    profile.bindings.right_ctrl_cut = true;
+    engine.set_profile(profile);
+    cut_from.timestamp_secs = 3.0;
+    cut_to.timestamp_secs = 3.1;
+    engine.dispatch(&mut store, CanvasInput::PointerDown(cut_from), context);
+    let opted_in = engine.dispatch(&mut store, CanvasInput::PointerUp(cut_to), context);
+    assert!(opted_in.events.iter().any(|event| matches!(event,
+        CanvasEvent::EdgesCut { edges } if edges.as_slice() == [wire]
     )));
+    assert_eq!(
+        expect_applied(opted_in.apply_outcome).delta.removed_edges,
+        [wire]
+    );
+    assert!(!store.graph().edges.contains_key(&wire));
 
-    engine.session.set_preset(InputPreset::Blueprint);
-    assert!(engine.session.bindings().right_ctrl_cut);
+    profile.bindings = InputBindings::for_preset(InputPreset::Blueprint);
+    engine.set_profile(profile);
+    assert!(engine.profile().bindings.right_ctrl_cut);
 }

@@ -1,17 +1,86 @@
+use std::collections::BTreeSet;
+
 use rustc_hash::FxHashSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint, ViewRect};
 use crate::ids::{EdgeId, NodeId, PortId};
+use crate::interaction::InteractionPresentation;
 use crate::policy::GraphPolicy;
-use crate::routing::{FlattenedEdgePath, flattened_edge_distance};
+use crate::routing::{
+    EdgeEndpointPosition, FlattenedEdgePath, flattened_edge_distance, handle_anchor_position,
+};
 use crate::scene::CanvasHitTarget;
 use crate::store::{GraphSource, PortFacts};
+use crate::viewport::ViewportTransform;
 
-use super::{CachedEdgeRoute, CanvasView, InternalNode};
+use super::{
+    CachedEdgeRoute, CanvasView, InternalNode, LiveNodeRects, has_visual_override, visual_node_ids,
+};
 
 const PORT_OVERHANG_MARGIN_CANVAS: f32 = 24.0;
 
 impl CanvasView {
+    /// Tests exact viewport coverage by effectively visible nodes without overscan or allocation.
+    #[must_use]
+    pub fn has_visible_nodes(&self, viewport: ViewRect) -> bool {
+        self.has_visible_nodes_where(viewport, self.viewport, |_| true)
+    }
+
+    /// Tests whether any node is visible within the canvas's current fold and focus scope.
+    #[must_use]
+    pub const fn has_effectively_visible_nodes(&self) -> bool {
+        self.effectively_visible_nodes != 0
+    }
+
+    /// Returns whether the canvas has visible content entirely outside `viewport`.
+    #[must_use]
+    pub fn is_content_offscreen(&self, viewport: ViewRect) -> bool {
+        self.has_effectively_visible_nodes() && !self.has_visible_nodes(viewport)
+    }
+
+    pub(crate) fn has_visible_nodes_where(
+        &self,
+        viewport: ViewRect,
+        transform: ViewportTransform,
+        mut include: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        viewport.to_canvas_rect(transform).is_some_and(|bounds| {
+            self.node_index.any_in_rect(bounds, |id| {
+                include(id)
+                    && self.nodes.get(&id).is_some_and(|node| {
+                        node.effectively_visible && has_positive_intersection(node.rect, bounds)
+                    })
+            })
+        })
+    }
+
+    /// Tests viewport coverage with live drag, resize, and animation geometry, without allocating.
+    #[must_use]
+    pub fn has_live_visible_nodes(
+        &self,
+        viewport: ViewRect,
+        transform: ViewportTransform,
+        presentation: &InteractionPresentation,
+    ) -> bool {
+        self.has_visible_nodes_where(viewport, transform, |id| {
+            !has_visual_override(presentation, id)
+        }) || viewport.to_canvas_rect(transform).is_some_and(|bounds| {
+            visual_node_ids(presentation).any(|id| {
+                self.effective_node_rect(id, presentation)
+                    .is_some_and(|rect| has_positive_intersection(rect, bounds))
+            })
+        })
+    }
+
+    pub(crate) fn live_node_overrides(
+        &self,
+        presentation: &InteractionPresentation,
+    ) -> LiveNodeRects {
+        visual_node_ids(presentation)
+            .map(|id| (id, self.effective_node_rect(id, presentation)))
+            .collect()
+    }
+
     /// Returns effectively visible node IDs intersecting `viewport` (expanded by `overscan_px`),
     /// sorted in `draw_order` (back to front) in `O(k log k)` over spatially visible candidates.
     #[must_use]
@@ -78,7 +147,10 @@ impl CanvasView {
             let Some(internal) = self.nodes.get(&id) else {
                 continue;
             };
-            if !internal.effectively_visible || internal.z_index <= container_facts.z_index {
+            if !internal.effectively_visible
+                || internal.container.is_some_and(|owner| owner != container)
+                || internal.z_index <= container_facts.z_index
+            {
                 continue;
             }
             if internal
@@ -137,6 +209,10 @@ impl CanvasView {
         }
         ids.sort();
         ids
+    }
+
+    pub(crate) fn indexed_edge_ids(&self, bounds: CanvasRect) -> Vec<EdgeId> {
+        self.edge_index.query_rect(bounds)
     }
 
     /// Recomputes any dirty edge routes and returns references to all visible edges in `viewport`.
@@ -213,6 +289,55 @@ impl CanvasView {
             })
     }
 
+    pub(crate) fn pick_live_node(
+        &self,
+        view_point: ViewPoint,
+        min_size_px: Option<f32>,
+        overrides: &LiveNodeRects,
+        dragging: &BTreeSet<NodeId>,
+        foreground: Option<bool>,
+    ) -> Option<NodeId> {
+        let point = view_point.to_canvas_point(self.viewport)?;
+        let min_size = min_size_px
+            .filter(|size| size.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0)
+            / self.viewport.zoom;
+        let query = CanvasRect::new(point, CanvasSize::default()).expand(min_size * 0.5)?;
+        let mut best = None;
+        let mut consider = |id, node: &InternalNode, rect| {
+            if node.effectively_visible
+                && foreground.is_none_or(|fg| fg == (node.z_index >= 0))
+                && node_hit_contains(rect, point, min_size)
+            {
+                let rank = (
+                    node.z_index >= 0,
+                    node.z_index >= 0 && dragging.contains(&id),
+                    node.z_index,
+                    node.draw_rank,
+                    id,
+                );
+                if best.is_none_or(|previous| rank > previous) {
+                    best = Some(rank);
+                }
+            }
+        };
+        let _ = self.node_index.any_in_rect(query, |id| {
+            if !overrides.contains_key(&id)
+                && let Some(node) = self.nodes.get(&id)
+            {
+                consider(id, node, node.rect);
+            }
+            false
+        });
+        for (&id, &rect) in overrides {
+            if let (Some(rect), Some(node)) = (rect, self.nodes.get(&id)) {
+                consider(id, node, rect);
+            }
+        }
+        best.map(|(_, _, _, _, id)| id)
+    }
+
     /// Picks in paint-layer order, using both port anchor distance and measured hit rectangles.
     #[must_use]
     pub fn pick_layer<S: GraphSource + ?Sized>(
@@ -261,44 +386,139 @@ impl CanvasView {
         radius_px: f32,
         mut filter: impl FnMut(&PortFacts<'_>) -> bool,
     ) -> Vec<(PortId, f32)> {
-        if !view_point.is_finite() || !radius_px.is_finite() || radius_px < 0.0 {
-            return Vec::new();
-        }
-        let Some(canvas_pt) = view_point.to_canvas_point(self.viewport) else {
-            return Vec::new();
-        };
-        let hit_radius = self.min_measured_port_hit_size.unwrap_or_default() * 0.5;
-        let radius_canvas =
-            (radius_px / self.viewport.zoom).max(hit_radius) + PORT_OVERHANG_MARGIN_CANVAS;
-        let query = CanvasRect::new(
-            CanvasPoint::new(canvas_pt.x - radius_canvas, canvas_pt.y - radius_canvas),
-            CanvasSize::new(radius_canvas * 2.0, radius_canvas * 2.0),
-        );
-        let candidate_nodes = self.node_index.query_rect(query);
-
         let mut hits = Vec::new();
-        for node_id in candidate_nodes {
-            if !self.is_node_effectively_visible(node_id) {
-                continue;
+        self.visit_nearby_ports(source, view_point, radius_px, None, |port, dist| {
+            if filter(&port) {
+                hits.push((port.id, dist));
             }
-            source.for_each_node_port(node_id, &mut |port| {
-                if !filter(&port) {
-                    return;
-                }
-                let Some(anchor) = self.port_anchor(source, port.id) else {
-                    return;
-                };
-                let Some(screen) = self.viewport.screen_point_for_canvas(anchor.point) else {
-                    return;
-                };
-                let dist = screen.distance_to(view_point);
-                if dist <= radius_px || self.measured_port_hit_contains(port.id, canvas_pt) {
-                    hits.push((port.id, dist));
-                }
-            });
-        }
+        });
         hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         hits
+    }
+
+    pub(crate) fn live_ports_near<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        radius_px: f32,
+        overrides: &LiveNodeRects,
+        mut filter: impl FnMut(&PortFacts<'_>) -> bool,
+    ) -> Vec<(PortId, f32)> {
+        let mut hits = Vec::new();
+        self.visit_nearby_ports(source, point, radius_px, Some(overrides), |port, dist| {
+            if filter(&port) {
+                hits.push((port.id, dist));
+            }
+        });
+        hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        hits
+    }
+
+    pub(crate) fn live_port_hit(
+        &self,
+        port: &PortFacts<'_>,
+        point: ViewPoint,
+        radius_px: f32,
+        overrides: &LiveNodeRects,
+    ) -> bool {
+        let Some(canvas_point) = point.to_canvas_point(self.viewport) else {
+            return false;
+        };
+        if !self.is_node_effectively_visible(port.node) {
+            return false;
+        }
+        self.port_hit_distance(port, canvas_point, point, radius_px, Some(overrides))
+            .is_some()
+    }
+
+    fn visit_nearby_ports<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        radius_px: f32,
+        overrides: Option<&LiveNodeRects>,
+        mut visit: impl FnMut(PortFacts<'_>, f32),
+    ) {
+        if !radius_px.is_finite() || radius_px < 0.0 {
+            return;
+        }
+        let Some(canvas_point) = point.to_canvas_point(self.viewport) else {
+            return;
+        };
+        let hit_radius = self.min_measured_port_hit_size.unwrap_or_default() * 0.5;
+        let radius = (radius_px / self.viewport.zoom).max(hit_radius) + PORT_OVERHANG_MARGIN_CANVAS;
+        let Some(query) = CanvasRect::new(canvas_point, CanvasSize::default()).expand(radius)
+        else {
+            return;
+        };
+        let mut visit_node = |id| {
+            source.for_each_node_port(id, &mut |port| {
+                if let Some(dist) =
+                    self.port_hit_distance(&port, canvas_point, point, radius_px, overrides)
+                {
+                    visit(port, dist);
+                }
+            });
+        };
+        for id in self.node_index.query_rect(query) {
+            if self.is_node_effectively_visible(id)
+                && overrides.is_none_or(|items| !items.contains_key(&id))
+            {
+                visit_node(id);
+            }
+        }
+        if let Some(overrides) = overrides {
+            for (&id, rect) in overrides {
+                if rect.is_some() {
+                    visit_node(id);
+                }
+            }
+        }
+    }
+
+    fn port_hit_distance(
+        &self,
+        port: &PortFacts<'_>,
+        canvas_point: CanvasPoint,
+        point: ViewPoint,
+        radius_px: f32,
+        overrides: Option<&LiveNodeRects>,
+    ) -> Option<f32> {
+        let (anchor, measured_bounds) = self.port_hit_geometry(port, overrides)?;
+        let dist = self
+            .viewport
+            .screen_point_for_canvas(anchor.point)?
+            .distance_to(point);
+        let min_hit_size = self.min_measured_port_hit_size.or(overrides.map(|_| 0.0));
+        (dist <= radius_px
+            || measured_bounds
+                .zip(min_hit_size)
+                .is_some_and(|(rect, min)| node_hit_contains(rect, canvas_point, min)))
+        .then_some(dist)
+    }
+
+    fn port_hit_geometry(
+        &self,
+        port: &PortFacts<'_>,
+        overrides: Option<&LiveNodeRects>,
+    ) -> Option<(EdgeEndpointPosition, Option<CanvasRect>)> {
+        let (node_rect, geometry) =
+            if let Some(rect) = overrides.and_then(|items| items.get(&port.node)) {
+                let rect = (*rect)?;
+                (rect, self.port_geometry_for_rect(port.id, port.node, rect))
+            } else {
+                (
+                    self.nodes.get(&port.node)?.rect,
+                    self.port_geometry(port.id),
+                )
+            };
+        if let Some(measured) = geometry {
+            return Some((measured.anchor, Some(measured.bounds)));
+        }
+        Some((
+            handle_anchor_position(node_rect, None, port.resolved_side())?,
+            None,
+        ))
     }
 
     /// Returns the closest port admitted by [`Self::ports_near`].
@@ -335,6 +555,17 @@ impl CanvasView {
         view_point: ViewPoint,
         radius_px: f32,
     ) -> Option<EdgeId> {
+        self.pick_edge_distance(source, view_point, radius_px, |_| true)
+            .map(|(id, _)| id)
+    }
+
+    pub(crate) fn pick_edge_distance<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view_point: ViewPoint,
+        radius_px: f32,
+        mut include: impl FnMut(EdgeId) -> bool,
+    ) -> Option<(EdgeId, f32)> {
         if !radius_px.is_finite() || radius_px <= 0.0 {
             return None;
         }
@@ -356,6 +587,9 @@ impl CanvasView {
 
         let mut best: Option<(EdgeId, f32)> = None;
         for edge_id in candidates {
+            if !include(edge_id) {
+                continue;
+            }
             let dynamic;
             let route = if self.dirty_edges.contains(&edge_id) {
                 dynamic = source
@@ -383,7 +617,7 @@ impl CanvasView {
                 best = Some((edge_id, dist));
             }
         }
-        best.map(|(id, _)| id)
+        best
     }
 
     /// Returns the closest visible edge within `radius_px` screen pixels of `canvas_pt`, ignoring
@@ -762,6 +996,14 @@ fn node_hit_contains(rect: CanvasRect, pt: CanvasPoint, min_size: f32) -> bool {
         CanvasSize::new(width, height),
     )
     .contains_point(pt)
+}
+
+fn has_positive_intersection(a: CanvasRect, b: CanvasRect) -> bool {
+    a.is_positive_finite()
+        && a.left() < b.right()
+        && b.left() < a.right()
+        && a.top() < b.bottom()
+        && b.top() < a.bottom()
 }
 
 fn segments_intersect(p1: CanvasPoint, p2: CanvasPoint, q1: CanvasPoint, q2: CanvasPoint) -> bool {

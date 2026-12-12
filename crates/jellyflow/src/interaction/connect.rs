@@ -1,25 +1,31 @@
+use std::collections::BTreeSet;
+
 use rustc_hash::FxHashSet;
 
-use crate::geometry::ViewPoint;
-use crate::ids::{EdgeId, NodeId, PortId};
+use crate::ids::{EdgeId, GraphId, NodeId, PortId};
+use crate::input::{CanvasEffects, PointerSample};
 use crate::model::{
     EdgeAnchor, EdgeEndpoint, EdgeKind, FloatingStrategy, PortCapacity, PortDirection,
 };
 use crate::policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionValidator, GraphPolicy,
-    creates_cycle, evaluate_connection_with_cycle_check,
+    creates_cycle, edge_participates_in_cycle_check, evaluate_connection_with_cycle_check,
 };
-use crate::store::{ChangeBatch, GraphChange, GraphSource};
+use crate::profile::{CanvasProfile, ConnectTriggerMode};
+use crate::scene::{HitPlan, NodeLod};
+use crate::store::{ApplyOutcome, ChangeBatch, CommitError, GraphChange, GraphSource};
 use crate::view::CanvasView;
 
 use super::{
-    CanvasController, ConnectPhase, CursorHint, InteractionConfig, InteractionMode,
-    InteractionOutput, edge_effectively_visible,
+    CanvasController, CanvasEvent, ConnectPhase, CursorHint, InteractionMode,
+    edge_effectively_visible,
 };
 
 #[derive(Debug, Clone)]
 pub(super) struct CycleReachCache {
+    document: GraphId,
     topology_rev: u64,
+    uses_reference_edges: bool,
     ancestors: FxHashSet<NodeId>,
     descendants: FxHashSet<NodeId>,
 }
@@ -30,19 +36,7 @@ impl CanvasController {
         matches!(self.mode, InteractionMode::Connecting { .. })
     }
 
-    /// Returns `(from_endpoint, ignored_reconnecting_edge)` when a connection or reconnection
-    /// gesture is active.
-    #[must_use]
-    pub fn active_connection(&self) -> Option<(ConnectionEndpoint, Option<EdgeId>)> {
-        match &self.mode {
-            InteractionMode::Connecting {
-                from, reconnecting, ..
-            } => Some((*from, reconnecting.map(|(eid, _)| eid))),
-            _ => None,
-        }
-    }
-
-    /// Evaluates whether `port_id` is a valid destination for the currently active connection wire.
+    /// Evaluates a typed port against the active wire for renderer compatibility cues.
     #[must_use]
     pub fn port_compatibility<S: GraphSource + ?Sized>(
         &self,
@@ -81,19 +75,7 @@ impl CanvasController {
         )
     }
 
-    #[must_use]
-    pub fn connection_preview_target(&self) -> Option<(ConnectionEndpoint, bool)> {
-        match &self.mode {
-            InteractionMode::Connecting {
-                snapped_target: Some((ep, decision)),
-                ..
-            } => Some((*ep, decision.is_allowed())),
-            _ => None,
-        }
-    }
-
-    /// Starts a node-anchored wire connection (without requiring typed ports, ideal for mindmap
-    /// conceptual cross-links and mindmap manual wires).
+    /// Starts a node-anchored wire or completes an armed connection.
     #[allow(clippy::too_many_arguments)]
     pub fn on_node_connect_down<S: GraphSource + ?Sized>(
         &mut self,
@@ -102,10 +84,15 @@ impl CanvasController {
         node: NodeId,
         anchor: EdgeAnchor,
         kind: EdgeKind,
-        pos: ViewPoint,
+        trigger: ConnectTriggerMode,
+        sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-    ) -> InteractionOutput {
+    ) -> CanvasEffects {
+        if policy.is_read_only() {
+            return self.reject_read_only();
+        }
+        let pos = sample.view_pos;
         if source.node(node).is_none() || !view.is_node_effectively_visible(node) {
             return self.idle_output();
         }
@@ -119,20 +106,19 @@ impl CanvasController {
             kind: active_kind,
             phase: ConnectPhase::ClickArmed,
             reconnecting,
-            base_topology_rev,
             ..
         } = &self.mode
         {
             let from = *from;
             let active_kind = *active_kind;
             let reconnecting = *reconnecting;
-            let base_rev = *base_topology_rev;
             self.mode = InteractionMode::Idle;
+            self.last_sample = None;
             if from.node == node && from.anchor == anchor {
-                return InteractionOutput {
+                return CanvasEffects {
                     cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
+                    redraw: true,
+                    ..CanvasEffects::default()
                 };
             }
             return finish_connection(
@@ -143,7 +129,6 @@ impl CanvasController {
                 ep,
                 active_kind,
                 reconnecting,
-                base_rev,
                 self.cursor_hint(),
             );
         }
@@ -158,19 +143,18 @@ impl CanvasController {
             phase: ConnectPhase::Pressed {
                 start_view: pos,
                 dragged: false,
-                arm_on_click: true,
+                trigger,
             },
-            current_view: pos,
             current_canvas: start_canvas,
             reconnecting: None,
             snapped_target: None,
             cycle_cache,
-            base_topology_rev: source.revisions().map(|r| r.topology),
         };
-        InteractionOutput {
+        self.track_pointer(sample, view.viewport);
+        CanvasEffects {
             cursor: self.cursor_hint(),
-            needs_redraw: true,
-            ..InteractionOutput::default()
+            redraw: true,
+            ..CanvasEffects::default()
         }
     }
 
@@ -182,13 +166,20 @@ impl CanvasController {
         view: &CanvasView,
         edge_id: EdgeId,
         endpoint: EdgeEndpoint,
-        pos: ViewPoint,
+        sample: PointerSample,
         policy: &GraphPolicy,
-    ) -> InteractionOutput {
+    ) -> CanvasEffects {
+        if policy.is_read_only() {
+            return self.reject_read_only();
+        }
+        let pos = sample.view_pos;
         let Some(edge) = source.edge(edge_id) else {
             return self.idle_output();
         };
-        if !edge_effectively_visible(view, &edge) || !policy.edge_reconnectable(&edge, endpoint) {
+        if !edge_effectively_visible(view, &edge)
+            || !policy.edge_reconnectable(&edge, endpoint)
+            || view.is_edge_proxied(edge_id)
+        {
             return self.idle_output();
         }
         let fixed_ep = match endpoint {
@@ -214,34 +205,39 @@ impl CanvasController {
             phase: ConnectPhase::Pressed {
                 start_view: pos,
                 dragged: false,
-                arm_on_click: false,
+                trigger: ConnectTriggerMode::DragOnly,
             },
-            current_view: pos,
             current_canvas: start_canvas,
             reconnecting: Some((edge_id, endpoint)),
             snapped_target: None,
             cycle_cache,
-            base_topology_rev: source.revisions().map(|r| r.topology),
         };
-        InteractionOutput {
+        self.track_pointer(sample, view.viewport);
+        CanvasEffects {
             cursor: self.cursor_hint(),
-            needs_redraw: true,
-            ..InteractionOutput::default()
+            redraw: true,
+            ..CanvasEffects::default()
         }
     }
 
     /// Handles pointer press on a typed port handle.
-    #[allow(clippy::too_many_arguments)]
     pub fn on_port_pointer_down<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &mut CanvasView,
         port_id: PortId,
-        pos: ViewPoint,
+        sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-    ) -> InteractionOutput {
-        let Some(port) = source.port(port_id) else {
+    ) -> CanvasEffects {
+        if policy.is_read_only() {
+            return self.reject_read_only();
+        }
+        let pos = sample.view_pos;
+        let Some(port) = source
+            .port(port_id)
+            .filter(|port| view.is_node_effectively_visible(port.node))
+        else {
             return self.idle_output();
         };
         let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
@@ -254,20 +250,19 @@ impl CanvasController {
             kind,
             phase: ConnectPhase::ClickArmed,
             reconnecting,
-            base_topology_rev,
             ..
         } = &self.mode
         {
             let from = *from;
             let kind = *kind;
             let reconnecting = *reconnecting;
-            let base_rev = *base_topology_rev;
             self.mode = InteractionMode::Idle;
+            self.last_sample = None;
             if from.anchor == EdgeAnchor::Port(port_id) {
-                return InteractionOutput {
+                return CanvasEffects {
                     cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
+                    redraw: true,
+                    ..CanvasEffects::default()
                 };
             }
             return finish_connection(
@@ -278,7 +273,6 @@ impl CanvasController {
                 clicked_ep,
                 kind,
                 reconnecting,
-                base_rev,
                 self.cursor_hint(),
             );
         }
@@ -286,7 +280,7 @@ impl CanvasController {
         let mut reconnecting = None;
         let mut anchor_ep = clicked_ep;
         let mut anchor_dir = Some(port.direction);
-        let mut edge_kind = self.config.default_port_edge_kind;
+        let mut edge_kind = self.profile.connection.default_port_edge_kind;
 
         if port.capacity == PortCapacity::Single {
             let mut incident = Vec::new();
@@ -309,6 +303,7 @@ impl CanvasController {
                 };
                 if let Some((ep, other_ep)) = endpoint
                     && edge_effectively_visible(view, &edge)
+                    && !view.is_edge_proxied(edge.id)
                     && policy.edge_reconnectable(&edge, ep)
                 {
                     reconnecting = Some((edge.id, ep));
@@ -347,20 +342,19 @@ impl CanvasController {
             phase: ConnectPhase::Pressed {
                 start_view: pos,
                 dragged: false,
-                arm_on_click: true,
+                trigger: self.profile.connection.port_trigger,
             },
-            current_view: pos,
             current_canvas: start_canvas,
             reconnecting,
             snapped_target: None,
             cycle_cache,
-            base_topology_rev: source.revisions().map(|r| r.topology),
         };
+        self.track_pointer(sample, view.viewport);
 
-        InteractionOutput {
+        CanvasEffects {
             cursor: self.cursor_hint(),
-            needs_redraw: true,
-            ..InteractionOutput::default()
+            redraw: true,
+            ..CanvasEffects::default()
         }
     }
 }
@@ -398,7 +392,7 @@ fn build_cycle_reach_cache<S: GraphSource + ?Sized>(
             let Some(edge) = source.edge(eid) else {
                 return;
             };
-            if edge.kind == EdgeKind::Reference && !policy.enforce_cycles_on_reference {
+            if !edge_participates_in_cycle_check(edge.kind, policy) {
                 return;
             }
             if edge.source == cur {
@@ -424,7 +418,7 @@ fn build_cycle_reach_cache<S: GraphSource + ?Sized>(
             let Some(edge) = source.edge(eid) else {
                 return;
             };
-            if edge.kind == EdgeKind::Reference && !policy.enforce_cycles_on_reference {
+            if !edge_participates_in_cycle_check(edge.kind, policy) {
                 return;
             }
             if edge.target == cur {
@@ -439,7 +433,9 @@ fn build_cycle_reach_cache<S: GraphSource + ?Sized>(
     }
 
     Some(CycleReachCache {
+        document: source.source_id(),
         topology_rev,
+        uses_reference_edges: edge_participates_in_cycle_check(EdgeKind::Reference, policy),
         ancestors,
         descendants,
     })
@@ -469,6 +465,9 @@ fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
         |from_node, to_node, replaced| {
             if replaced.is_empty()
                 && let Some(cache) = cycle_cache
+                && cache.document == source.source_id()
+                && cache.uses_reference_edges
+                    == edge_participates_in_cycle_check(EdgeKind::Reference, policy)
                 && source.revisions().map(|r| r.topology) == Some(cache.topology_rev)
             {
                 if from_node == anchor.node {
@@ -478,7 +477,7 @@ fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
                     return cache.descendants.contains(&from_node);
                 }
             }
-            creates_cycle(source, from_node, to_node, ignoring, replaced)
+            creates_cycle(source, policy, from_node, to_node, ignoring, replaced)
         },
     )
 }
@@ -492,9 +491,8 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
     target: ConnectionEndpoint,
     kind: EdgeKind,
     reconnecting: Option<(EdgeId, EdgeEndpoint)>,
-    base_topology_rev: Option<u64>,
     cursor: CursorHint,
-) -> InteractionOutput {
+) -> CanvasEffects {
     match evaluate_connection_for_gesture(
         source,
         policy,
@@ -525,18 +523,27 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
                     kind,
                 },
             };
-            InteractionOutput {
-                batch: ChangeBatch::new(vec![change], base_topology_rev),
+            CanvasEffects {
+                batch: ChangeBatch::new(vec![change]),
                 cursor,
-                needs_redraw: true,
-                ..InteractionOutput::default()
+                redraw: true,
+                ..CanvasEffects::default()
             }
         }
-        ConnectionDecision::Rejected(_) => InteractionOutput {
-            cursor,
-            needs_redraw: true,
-            ..InteractionOutput::default()
-        },
+        ConnectionDecision::Rejected(reason) => {
+            let error = if matches!(reason, crate::policy::ConnectionRejection::ReadOnly) {
+                CommitError::ReadOnly
+            } else {
+                CommitError::Validation(reason.to_string())
+            };
+            CanvasEffects {
+                cursor,
+                redraw: true,
+                apply_outcome: Some(ApplyOutcome::Rejected(error.clone())),
+                events: vec![CanvasEvent::MutationRejected(error)],
+                ..CanvasEffects::default()
+            }
+        }
     }
 }
 
@@ -544,7 +551,7 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
 pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
-    pointer: ViewPoint,
+    sample: PointerSample,
     from: ConnectionEndpoint,
     kind: EdgeKind,
     previous_valid_target: Option<ConnectionEndpoint>,
@@ -552,28 +559,46 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     cycle_cache: Option<&CycleReachCache>,
     policy: &GraphPolicy,
     validator: Option<ConnectionValidator<'_>>,
-    config: InteractionConfig,
+    profile: CanvasProfile,
+    hit_plan: Option<&HitPlan>,
 ) -> Option<(ConnectionEndpoint, ConnectionDecision)> {
-    let acquire = config.connection_acquire_radius_px.max(0.0);
-    let release = config.connection_release_radius_px.max(acquire);
+    let pointer = sample.view_pos;
+    let config = profile.connection;
+    let acquire = config.acquire_radius_px.max(0.0);
+    let release = config.release_radius_px.max(acquire);
+    let show_ports = profile
+        .scene
+        .layout_options(sample.viewport_size)
+        .resolve_lod(view.viewport.zoom)
+        != NodeLod::Overview;
+    let live = hit_plan.and_then(|plan| plan.live_node_overrides(source.source_id()));
+    let node_rect = |node| match live.and_then(|rects| rects.get(&node)) {
+        Some(rect) => *rect,
+        None => view.node_rect(source, node),
+    };
+    let canvas = pointer.to_canvas_point(view.viewport)?;
 
     // 1. Sticky hysteresis for previous valid target.
     if let Some(prev) = previous_valid_target {
         let still_within = if let Some(pid) = prev.anchor.port_id() {
-            view.port_anchor(source, pid)
-                .and_then(|anchor| view.viewport.screen_point_for_canvas(anchor.point))
-                .is_some_and(|screen| screen.distance_to(pointer) <= release)
-                || pointer
-                    .to_canvas_point(view.viewport)
-                    .is_some_and(|pt| view.measured_port_hit_contains(pid, pt))
+            if !show_ports {
+                false
+            } else if let Some(overrides) = live {
+                source
+                    .port(pid)
+                    .is_some_and(|port| view.live_port_hit(&port, pointer, release, overrides))
+            } else {
+                view.port_anchor(source, pid)
+                    .and_then(|anchor| view.viewport.screen_point_for_canvas(anchor.point))
+                    .is_some_and(|screen| screen.distance_to(pointer) <= release)
+                    || view.measured_port_hit_contains(pid, canvas)
+            }
         } else {
-            pointer
-                .to_canvas_point(view.viewport)
-                .zip(view.node_rect(source, prev.node))
-                .is_some_and(|(pt, rect)| {
+            view.is_node_effectively_visible(prev.node)
+                && node_rect(prev.node).is_some_and(|rect| {
                     rect.expand(release / view.viewport.zoom)
                         .unwrap_or(rect)
-                        .contains_point(pt)
+                        .contains_point(canvas)
                 })
         };
         if still_within {
@@ -595,7 +620,15 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
 
     // 2. Try typed ports near pointer first.
     let from_port = from.anchor.port_id();
-    let candidates = view.ports_near(source, pointer, acquire, |p| Some(p.id) != from_port);
+    let candidates = if !show_ports {
+        Vec::new()
+    } else if let Some(overrides) = live {
+        view.live_ports_near(source, pointer, acquire, overrides, |p| {
+            Some(p.id) != from_port
+        })
+    } else {
+        view.ports_near(source, pointer, acquire, |p| Some(p.id) != from_port)
+    };
     let mut first_rejected = None;
     for (pid, _) in candidates {
         let Some(port) = source.port(pid) else {
@@ -622,9 +655,22 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
 
     // 3. If connecting node-anchored (no source port), also allow snapping directly onto any
     //    visible target node card under pointer!
+    let node_hit = || {
+        if let Some(overrides) = live {
+            view.pick_live_node(
+                pointer,
+                profile.scene.min_node_hit_size_px,
+                overrides,
+                &BTreeSet::new(),
+                None,
+            )
+        } else {
+            view.pick_node(source, pointer)
+        }
+        .filter(|&node| node != from.node)
+    };
     if from_port.is_none()
-        && let Some(hit_node) = view.pick_node(source, pointer)
-        && hit_node != from.node
+        && let Some(hit_node) = node_hit()
     {
         let ep = ConnectionEndpoint::new(
             hit_node,

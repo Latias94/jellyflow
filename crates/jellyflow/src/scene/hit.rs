@@ -1,0 +1,647 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
+use crate::geometry::{CanvasRect, ViewPoint, ViewRect, ViewSize};
+use crate::ids::{EdgeId, GraphId, NodeId, PortId};
+use crate::interaction::{DropIntent, InteractionPresentation, ResizeHandle};
+use crate::model::{BranchSide, EdgeEndpoint, HandlePosition};
+use crate::policy::GraphPolicy;
+use crate::profile::CanvasProfile;
+use crate::routing::{FlattenedEdgePath, flattened_edge_distance};
+use crate::store::GraphSource;
+use crate::view::{CanvasView, LiveNodeRects, visual_node_ids};
+use crate::viewport::ViewportTransform;
+
+use super::{
+    BendHandleItem, EdgeLabelItem, NodeLod, ReconnectKnobItem, RenderLayoutOptions,
+    RenderLayoutPlan, ResizeHandleItem, push_resize_handles, reconnecting_edge,
+    shows_resize_handles, viewport_rect,
+};
+
+/// A host-supplied identifier for interactive overlay geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OverlayId(u64);
+
+impl OverlayId {
+    #[must_use]
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+/// A connection affordance outside a card, with a screen-space paint and hit radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct NodeConnectHandleItem {
+    pub node: NodeId,
+    pub side: HandlePosition,
+    pub screen_pos: ViewPoint,
+    pub radius_px: f32,
+    pub hit_radius_px: f32,
+}
+
+/// The interactive target at a screen point, including canvas chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HitTarget {
+    MiniMap,
+    Overlay(OverlayId),
+    Resize(NodeId, ResizeHandle),
+    Bend(EdgeId),
+    Reconnect(EdgeId, EdgeEndpoint),
+    Connect(NodeId, HandlePosition),
+    DropBadge(NodeId, BranchSide),
+    Port(PortId),
+    Node(NodeId),
+    Edge(EdgeId),
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OverlayHit {
+    id: OverlayId,
+    bounds: ViewRect,
+    owner: Option<NodeId>,
+    bridge: Option<ViewRect>,
+}
+
+#[derive(Debug, PartialEq)]
+struct EdgeHitGeometry {
+    bounds: CanvasRect,
+    flattened: FlattenedEdgePath,
+    interaction_width: f32,
+}
+
+#[derive(Debug, PartialEq)]
+struct HitGeometry {
+    document: GraphId,
+    source_revision: Option<(u64, u64)>,
+    scene_rev: u64,
+    viewport: ViewportTransform,
+    lod: NodeLod,
+    minimap: Option<ViewRect>,
+    drop_badge: Option<(NodeId, BranchSide, ViewRect)>,
+    node_overrides: LiveNodeRects,
+    dragging_nodes: BTreeSet<NodeId>,
+    edge_overrides: FxHashMap<EdgeId, Option<EdgeHitGeometry>>,
+    resize: Vec<ResizeHandleItem>,
+    bends: Vec<BendHandleItem>,
+    reconnect: Vec<ReconnectKnobItem>,
+    connects: Vec<NodeConnectHandleItem>,
+    labels: Vec<EdgeLabelItem>,
+    connect_bridges: Vec<(NodeId, ViewRect)>,
+    handle_radius: f32,
+    port_radius: f32,
+    edge_radius: f32,
+    min_node_hit_size_px: Option<f32>,
+}
+
+#[derive(Debug, PartialEq)]
+struct DeferredChrome {
+    policy: GraphPolicy,
+    options: RenderLayoutOptions,
+    presentation: InteractionPresentation,
+}
+
+/// Hit geometry from a completed canvas frame. Stationary cards and wires reuse the view's
+/// spatial indexes. Live geometry masks the corresponding stationary entries.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct HitPlan {
+    geometry: Arc<HitGeometry>,
+    deferred: Option<Arc<DeferredChrome>>,
+    overlays: Vec<OverlayHit>,
+}
+
+impl HitPlan {
+    pub(super) fn build<S: GraphSource + ?Sized>(
+        view: &CanvasView,
+        source: &S,
+        profile: &CanvasProfile,
+        layout: &RenderLayoutPlan,
+        presentation: &InteractionPresentation,
+        handles: &[NodeConnectHandleItem],
+        minimap: Option<ViewRect>,
+    ) -> Self {
+        let node_overrides = view.live_node_overrides(presentation);
+        let mut active_edges = view.incident_route_ids(visual_node_ids(presentation));
+        active_edges.extend(presentation.bending_edge.map(|bend| bend.edge));
+        let mut edge_overrides: FxHashMap<_, _> = active_edges
+            .into_iter()
+            .map(|edge| {
+                let geometry = source
+                    .edge(edge)
+                    .and_then(|facts| view.scene_edge_route(source, &facts, presentation))
+                    .map(|route| {
+                        let route = route.into_owned();
+                        EdgeHitGeometry {
+                            bounds: route.bounds,
+                            flattened: route.flattened,
+                            interaction_width: route.interaction_width,
+                        }
+                    });
+                (edge, geometry)
+            })
+            .collect();
+        if let Some(hidden) = reconnecting_edge(presentation) {
+            edge_overrides.insert(hidden, None);
+        }
+        let connect_bridges = handles
+            .iter()
+            .filter_map(|handle| {
+                let card = view
+                    .effective_node_rect(handle.node, presentation)
+                    .and_then(|rect| project_rect(layout.viewport, rect))?;
+                let bounds = circle_bounds(handle.screen_pos, handle.hit_radius_px);
+                Some((handle.node, bridge_between(card, bounds)))
+            })
+            .collect();
+        let drop_badge = presentation.drop_preview.and_then(|preview| {
+            if let DropIntent::AsChild { parent, side } = preview.intent {
+                Some((
+                    parent,
+                    side,
+                    project_rect(layout.viewport, preview.badge_rect?)?,
+                ))
+            } else {
+                None
+            }
+        });
+        Self {
+            geometry: Arc::new(HitGeometry {
+                document: source.source_id(),
+                source_revision: source.revisions().map(|revisions| revisions.spatial_key()),
+                scene_rev: view.scene_rev(),
+                viewport: layout.viewport,
+                lod: layout.lod,
+                minimap,
+                drop_badge,
+                node_overrides,
+                dragging_nodes: presentation.dragging_nodes.clone(),
+                edge_overrides,
+                resize: layout.resize_handles.clone(),
+                bends: layout.bend_handles.clone(),
+                reconnect: layout.reconnect_knobs.clone(),
+                connects: handles.to_vec(),
+                labels: layout.edge_labels.clone(),
+                connect_bridges,
+                handle_radius: positive_px(profile.scene.handle_hit_radius_px),
+                port_radius: positive_px(profile.connection.acquire_radius_px),
+                edge_radius: positive_px(profile.scene.edge_pick_radius_px),
+                min_node_hit_size_px: profile.scene.min_node_hit_size_px,
+            }),
+            deferred: None,
+            overlays: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_deferred_chrome(
+        mut self,
+        policy: GraphPolicy,
+        options: RenderLayoutOptions,
+        presentation: &InteractionPresentation,
+    ) -> Self {
+        self.deferred = Some(Arc::new(DeferredChrome {
+            policy,
+            options,
+            presentation: presentation.clone(),
+        }));
+        self
+    }
+
+    pub(crate) fn live_node_overrides(&self, document: GraphId) -> Option<&LiveNodeRects> {
+        (self.geometry.document == document).then_some(&self.geometry.node_overrides)
+    }
+
+    fn matches_source<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        self.geometry.document == source.source_id()
+            && self.geometry.source_revision == source.revisions().map(|rev| rev.spatial_key())
+    }
+
+    /// Adds or replaces an overlay's hit rectangle. Supply the owner card and its screen rectangle
+    /// to carry hover through the gap between the card and the overlay.
+    pub fn register_overlay(
+        &mut self,
+        id: OverlayId,
+        bounds: ViewRect,
+        owner: Option<(NodeId, ViewRect)>,
+    ) {
+        self.overlays.retain(|overlay| overlay.id != id);
+        if bounds.is_positive_finite() {
+            self.overlays.push(OverlayHit {
+                id,
+                bounds,
+                owner: owner.map(|(node, _)| node),
+                bridge: owner
+                    .map(|(_, rect)| rect)
+                    .filter(|rect| rect.is_positive_finite())
+                    .map(|rect| bridge_between(rect, bounds)),
+            });
+        }
+    }
+
+    /// Picks the topmost interactive target using the frame's screen-space chrome and live geometry.
+    #[must_use]
+    pub fn pick<S: GraphSource + ?Sized>(
+        &self,
+        view: &CanvasView,
+        source: &S,
+        point: ViewPoint,
+    ) -> HitTarget {
+        self.pick_with_minimap(view, source, point, true)
+    }
+
+    pub(crate) fn pick_with_minimap<S: GraphSource + ?Sized>(
+        &self,
+        view: &CanvasView,
+        source: &S,
+        point: ViewPoint,
+        include_minimap: bool,
+    ) -> HitTarget {
+        let geometry = &self.geometry;
+        if view.viewport() != geometry.viewport
+            || view.scene_rev() != geometry.scene_rev
+            || !self.matches_source(source)
+            || !point.is_finite()
+        {
+            return HitTarget::Background;
+        }
+        if let Some(chrome) = self.pick_chrome(view, source, point, include_minimap) {
+            return chrome;
+        }
+        if geometry.lod != NodeLod::Overview
+            && let Some(&(port, _)) = view
+                .live_ports_near(
+                    source,
+                    point,
+                    geometry.port_radius,
+                    &geometry.node_overrides,
+                    |_| true,
+                )
+                .first()
+        {
+            return HitTarget::Port(port);
+        }
+        let pick_node = |foreground| {
+            view.pick_live_node(
+                point,
+                geometry.min_node_hit_size_px,
+                &geometry.node_overrides,
+                &geometry.dragging_nodes,
+                Some(foreground),
+            )
+            .map(HitTarget::Node)
+        };
+        pick_node(true)
+            .or_else(|| self.pick_edge(view, source, point).map(HitTarget::Edge))
+            .or_else(|| pick_node(false))
+            .unwrap_or(HitTarget::Background)
+    }
+
+    fn pick_chrome<S: GraphSource + ?Sized>(
+        &self,
+        view: &CanvasView,
+        source: &S,
+        point: ViewPoint,
+        include_minimap: bool,
+    ) -> Option<HitTarget> {
+        let geometry = &self.geometry;
+        if include_minimap
+            && geometry
+                .minimap
+                .is_some_and(|rect| rect_contains(rect, point))
+        {
+            return Some(HitTarget::MiniMap);
+        }
+        if let Some(overlay) = self
+            .overlays
+            .iter()
+            .rev()
+            .find(|overlay| rect_contains(overlay.bounds, point))
+        {
+            return Some(HitTarget::Overlay(overlay.id));
+        }
+        let deferred = self
+            .deferred
+            .as_ref()
+            .map(|chrome| self.resolve_chrome(view, source, point, chrome));
+        let (resize, bends, reconnect, labels) = if let Some(plan) = &deferred {
+            (
+                &plan.resize_handles,
+                &plan.bend_handles,
+                &plan.reconnect_knobs,
+                &plan.edge_labels,
+            )
+        } else {
+            (
+                &geometry.resize,
+                &geometry.bends,
+                &geometry.reconnect,
+                &geometry.labels,
+            )
+        };
+        let radius = geometry.handle_radius;
+        if let Some(handle) = closest(resize, point, |handle| (handle.screen_pos, radius)) {
+            return Some(HitTarget::Resize(handle.node, handle.handle));
+        }
+        if let Some(handle) = closest(bends, point, |handle| (handle.screen_pos, radius)) {
+            return Some(HitTarget::Bend(handle.edge));
+        }
+        if let Some(knob) = closest(reconnect, point, |knob| (knob.screen_pos, radius)) {
+            return Some(HitTarget::Reconnect(knob.edge, knob.endpoint));
+        }
+        if let Some(handle) = closest(&geometry.connects, point, |handle| {
+            (handle.screen_pos, handle.hit_radius_px)
+        }) {
+            return Some(HitTarget::Connect(handle.node, handle.side));
+        }
+        if let Some((node, side, rect)) = geometry.drop_badge
+            && rect_contains(rect, point)
+        {
+            return Some(HitTarget::DropBadge(node, side));
+        }
+        closest(labels, point, |label| (label.screen_pos, radius))
+            .map(|label| HitTarget::Edge(label.edge))
+    }
+
+    fn resolve_chrome<S: GraphSource + ?Sized>(
+        &self,
+        view: &CanvasView,
+        source: &S,
+        point: ViewPoint,
+        chrome: &DeferredChrome,
+    ) -> RenderLayoutPlan {
+        let geometry = &self.geometry;
+        let options = chrome.options;
+        let mut plan = RenderLayoutPlan {
+            viewport: geometry.viewport,
+            viewport_size: options.viewport_size,
+            lod: geometry.lod,
+            ..RenderLayoutPlan::default()
+        };
+        let radius = geometry.handle_radius.max(1.0);
+        let query = circle_bounds(point, radius);
+        if geometry.lod == NodeLod::Full
+            && !chrome.policy.is_read_only()
+            && !view.selection().nodes.is_empty()
+        {
+            let mut ids = view.visible_nodes(source, query, 0.0);
+            ids.retain(|id| !geometry.node_overrides.contains_key(id));
+            ids.extend(geometry.node_overrides.keys().copied());
+            view.sort_nodes_for_paint(&mut ids);
+            for node in ids {
+                if !view.selection().nodes.contains(&node) {
+                    continue;
+                }
+                if let Some(rect) = view
+                    .effective_node_rect(node, &chrome.presentation)
+                    .and_then(|rect| project_rect(geometry.viewport, rect))
+                    && rect.intersects(query)
+                    && shows_resize_handles(rect, options)
+                    && source
+                        .node(node)
+                        .is_some_and(|facts| chrome.policy.node_resizable(&facts))
+                {
+                    push_resize_handles(&mut plan.resize_handles, node, rect);
+                }
+            }
+        }
+        let edge_radius = radius + positive_px(options.reconnect_knob_inset_px);
+        if let Some(bounds) = circle_bounds(point, edge_radius).to_canvas_rect(geometry.viewport) {
+            plan.visible_edges = view.indexed_edge_ids(bounds);
+            plan.visible_edges
+                .retain(|edge| !geometry.edge_overrides.contains_key(edge));
+            plan.visible_edges
+                .extend(geometry.edge_overrides.iter().filter_map(|(&edge, live)| {
+                    live.as_ref()
+                        .filter(|live| live.bounds.intersects(bounds))
+                        .map(|_| edge)
+                }));
+            plan.visible_edges.sort_unstable();
+            view.fill_edge_chrome(
+                source,
+                &chrome.presentation,
+                &chrome.policy,
+                options,
+                &mut plan,
+                false,
+            );
+        }
+        plan
+    }
+
+    fn pick_edge<S: GraphSource + ?Sized>(
+        &self,
+        view: &CanvasView,
+        source: &S,
+        point: ViewPoint,
+    ) -> Option<EdgeId> {
+        let geometry = &self.geometry;
+        let mut best = view.pick_edge_distance(source, point, geometry.edge_radius, |edge| {
+            !geometry.edge_overrides.contains_key(&edge)
+        });
+        let canvas_point = point.to_canvas_point(geometry.viewport)?;
+        for (&edge, live) in &geometry.edge_overrides {
+            let Some(live) = live else { continue };
+            let radius =
+                geometry.edge_radius.max(live.interaction_width * 0.5) / geometry.viewport.zoom;
+            if live
+                .bounds
+                .expand(radius)
+                .is_some_and(|bounds| bounds.contains_point(canvas_point))
+                && let Ok(Some(distance)) = flattened_edge_distance(&live.flattened, canvas_point)
+                && distance <= radius
+                && best.is_none_or(|(prev_edge, prev_distance)| {
+                    (distance, edge) < (prev_distance, prev_edge)
+                })
+            {
+                best = Some((edge, distance));
+            }
+        }
+        best.map(|(edge, _)| edge)
+    }
+
+    /// Identifies the owning card for a hit or a hover bridge. Hover bridges keep the card's
+    /// chrome mounted without turning the gap into a clickable card.
+    #[must_use]
+    pub fn hover_owner<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        hit: HitTarget,
+    ) -> Option<NodeId> {
+        if !self.matches_source(source) {
+            return None;
+        }
+        match hit {
+            HitTarget::MiniMap => None,
+            HitTarget::Overlay(id) => self
+                .overlays
+                .iter()
+                .find(|overlay| overlay.id == id)
+                .and_then(|overlay| overlay.owner),
+            HitTarget::Node(node)
+            | HitTarget::Resize(node, _)
+            | HitTarget::Connect(node, _)
+            | HitTarget::DropBadge(node, _) => Some(node),
+            HitTarget::Port(port) => source.port(port).map(|port| port.node),
+            HitTarget::Edge(_) | HitTarget::Background => self
+                .overlays
+                .iter()
+                .rev()
+                .find_map(|overlay| {
+                    overlay
+                        .bridge
+                        .filter(|&bridge| rect_contains(bridge, point))
+                        .and(overlay.owner)
+                })
+                .or_else(|| {
+                    self.geometry
+                        .connect_bridges
+                        .iter()
+                        .find_map(|&(node, rect)| rect_contains(rect, point).then_some(node))
+                }),
+            HitTarget::Bend(_) | HitTarget::Reconnect(_, _) => None,
+        }
+    }
+}
+
+pub(super) fn connect_handles<S: GraphSource + ?Sized>(
+    view: &CanvasView,
+    source: &S,
+    policy: &GraphPolicy,
+    profile: &CanvasProfile,
+    layout: &RenderLayoutPlan,
+    presentation: &InteractionPresentation,
+) -> Vec<NodeConnectHandleItem> {
+    let connection = &profile.connection;
+    if !connection.show_node_connect_handles
+        || policy.is_read_only()
+        || layout.lod == NodeLod::Overview
+        || presentation.has_active_gesture()
+    {
+        return Vec::new();
+    }
+    let selected = &view.selection().nodes;
+    let single_selected = selected.first().copied().filter(|_| selected.len() == 1);
+    let view_rect = viewport_rect(layout.viewport_size);
+    let foreground_rect = |node| {
+        source.node(node).filter(|facts| facts.z_index >= 0)?;
+        let rect = project_rect(
+            layout.viewport,
+            view.effective_node_rect(node, presentation)?,
+        )?;
+        rect.intersects(view_rect).then_some((node, rect))
+    };
+    let Some((node, card)) = presentation
+        .hovered_node
+        .and_then(foreground_rect)
+        .or_else(|| single_selected.and_then(foreground_rect))
+    else {
+        return Vec::new();
+    };
+    let radius = positive_px(connection.node_connect_handle_radius_px);
+    let hit_radius = positive_px(connection.node_connect_handle_hit_radius_px).max(radius);
+    let offset = positive_px(connection.node_connect_handle_offset_px).max(hit_radius + 1.0);
+    let ViewPoint { x, y } = card.origin;
+    let ViewSize { width, height } = card.size;
+    let (mx, my) = (x + width * 0.5, y + height * 0.5);
+    [
+        (HandlePosition::Top, ViewPoint::new(mx, y - offset)),
+        (
+            HandlePosition::Right,
+            ViewPoint::new(x + width + offset, my),
+        ),
+        (
+            HandlePosition::Bottom,
+            ViewPoint::new(mx, y + height + offset),
+        ),
+        (HandlePosition::Left, ViewPoint::new(x - offset, my)),
+    ]
+    .into_iter()
+    .filter(|(_, screen_pos)| screen_pos.is_finite())
+    .map(|(side, screen_pos)| NodeConnectHandleItem {
+        node,
+        side,
+        screen_pos,
+        radius_px: radius,
+        hit_radius_px: hit_radius,
+    })
+    .collect()
+}
+
+fn positive_px(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn closest<T>(
+    items: &[T],
+    point: ViewPoint,
+    mut circle: impl FnMut(&T) -> (ViewPoint, f32),
+) -> Option<&T> {
+    items
+        .iter()
+        .rev()
+        .filter_map(|item| {
+            let (pos, radius) = circle(item);
+            let distance = point.distance_to(pos);
+            (distance <= radius).then_some((item, distance))
+        })
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(item, _)| item)
+}
+
+pub(super) fn project_rect(viewport: ViewportTransform, rect: CanvasRect) -> Option<ViewRect> {
+    let origin = viewport.screen_point_for_canvas(rect.origin)?;
+    let rect = ViewRect::new(
+        origin,
+        ViewSize::new(
+            rect.size.width * viewport.zoom,
+            rect.size.height * viewport.zoom,
+        ),
+    );
+    rect.is_positive_finite().then_some(rect)
+}
+
+pub(super) fn rect_contains(rect: ViewRect, point: ViewPoint) -> bool {
+    rect.is_positive_finite()
+        && point.is_finite()
+        && rect.origin.x <= point.x
+        && point.x <= rect.origin.x + rect.size.width
+        && rect.origin.y <= point.y
+        && point.y <= rect.origin.y + rect.size.height
+}
+
+fn circle_bounds(point: ViewPoint, radius: f32) -> ViewRect {
+    ViewRect::new(
+        ViewPoint::new(point.x - radius, point.y - radius),
+        ViewSize::new(radius * 2.0, radius * 2.0),
+    )
+}
+
+fn bridge_between(card: ViewRect, chrome: ViewRect) -> ViewRect {
+    let bridge_axis = |a: f32, a_size: f32, b: f32, b_size: f32| {
+        let between = a.max(b);
+        let before = (a + a_size).min(b + b_size);
+        (between.min(before) - 3.0, (between - before).abs() + 6.0)
+    };
+    let (x, width) = bridge_axis(
+        card.origin.x,
+        card.size.width,
+        chrome.origin.x,
+        chrome.size.width,
+    );
+    let (y, height) = bridge_axis(
+        card.origin.y,
+        card.size.height,
+        chrome.origin.y,
+        chrome.size.height,
+    );
+    ViewRect::new(ViewPoint::new(x, y), ViewSize::new(width, height))
+}

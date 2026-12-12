@@ -4,6 +4,7 @@ use rustc_hash::FxHashSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewSize, include_canvas_rect};
 use crate::ids::{NodeId, PortId};
+use crate::interaction::InteractionPresentation;
 use crate::model::normalized_origin;
 use crate::routing::{EdgeEndpointPosition, HandleBounds, handle_anchor_position};
 use crate::store::{GraphSource, NodeFacts};
@@ -46,44 +47,53 @@ impl CanvasView {
         let canonical_rect = node_rect_from_facts(&facts, resolved_size);
 
         let mut changed = false;
-        let (prev_rect, eff_visible) = if let Some(internal) = self.nodes.get_mut(&node) {
-            let prev = internal.rect;
-            internal.canonical_size = Some(bounds.size);
-            internal.sizing = facts.sizing;
-            internal.origin = normalized_origin(facts.origin);
-            let rect_changed = !rects_close(prev, canonical_rect, MEASURE_GEOMETRY_EPSILON);
-            if rect_changed {
-                internal.rect = canonical_rect;
+        let (prev_rect, canonical_rect, eff_visible) =
+            if let Some(internal) = self.nodes.get_mut(&node) {
+                let prev = internal.rect;
+                if internal
+                    .canonical_size
+                    .is_none_or(|size| !sizes_close(size, bounds.size, MEASURE_GEOMETRY_EPSILON))
+                {
+                    internal.canonical_size = Some(bounds.size);
+                }
+                internal.sizing = facts.sizing;
+                internal.origin = normalized_origin(facts.origin);
+                internal.pos = facts.pos;
+                let rect_changed = !rects_close(prev, canonical_rect, MEASURE_GEOMETRY_EPSILON);
+                if rect_changed {
+                    internal.rect = canonical_rect;
+                    changed = true;
+                }
+                (Some(prev), internal.rect, internal.effectively_visible)
+            } else {
+                let eff_vis = !facts.hidden;
+                self.effectively_visible_nodes += usize::from(eff_vis);
+                self.nodes.insert(
+                    node,
+                    InternalNode {
+                        pos: facts.pos,
+                        rect: canonical_rect,
+                        canonical_size: Some(bounds.size),
+                        sizing: facts.sizing,
+                        origin: normalized_origin(facts.origin),
+                        z_index: facts.z_index,
+                        draw_rank: u64::MAX,
+                        branch_parent: facts.branch_parent,
+                        sibling_order: facts.sibling_order,
+                        branch_side: facts.branch_side,
+                        doc_collapsed: facts.collapsed,
+                        container: facts.container,
+                        is_container: facts.is_container,
+                        doc_hidden: facts.hidden,
+                        in_focus_scope: true,
+                        effectively_visible: eff_vis,
+                        collapsed_descendant_count: 0,
+                        visible_ancestor_proxy: None,
+                    },
+                );
                 changed = true;
-            }
-            (Some(prev), internal.effectively_visible)
-        } else {
-            let eff_vis = !facts.hidden;
-            self.nodes.insert(
-                node,
-                InternalNode {
-                    rect: canonical_rect,
-                    canonical_size: Some(bounds.size),
-                    sizing: facts.sizing,
-                    origin: normalized_origin(facts.origin),
-                    z_index: facts.z_index,
-                    draw_rank: u64::MAX,
-                    branch_parent: facts.branch_parent,
-                    sibling_order: facts.sibling_order,
-                    branch_side: facts.branch_side,
-                    doc_collapsed: facts.collapsed,
-                    container: facts.container,
-                    is_container: facts.is_container,
-                    doc_hidden: facts.hidden,
-                    in_focus_scope: true,
-                    effectively_visible: eff_vis,
-                    collapsed_descendant_count: 0,
-                    visible_ancestor_proxy: None,
-                },
-            );
-            changed = true;
-            (None, eff_vis)
-        };
+                (None, canonical_rect, eff_vis)
+            };
 
         if changed {
             self.cached_content_bounds = None;
@@ -96,7 +106,10 @@ impl CanvasView {
             self.node_index.upsert(node, canonical_rect);
         }
 
-        if let Some(measured_ports) = ports {
+        if let Some([]) = ports {
+            changed |= self.node_ports.contains_key(&node);
+            self.invalidate_node_ports(node);
+        } else if let Some(measured_ports) = ports {
             let mut next_port_ids = Vec::with_capacity(measured_ports.len());
             let mut next_set = FxHashSet::default();
             for measured in measured_ports {
@@ -176,6 +189,7 @@ impl CanvasView {
         }
 
         if changed {
+            self.touch_scene();
             if self.last_sync.is_none() {
                 source.for_each_node_edge(node, &mut |edge| {
                     self.dirty_edges.insert(edge);
@@ -197,6 +211,39 @@ impl CanvasView {
     #[must_use]
     pub fn node_size(&self, node: NodeId) -> Option<CanvasSize> {
         self.nodes.get(&node).and_then(|n| n.canonical_size)
+    }
+
+    /// Updates fallback dimensions and refreshes the cached geometry of affected nodes.
+    pub fn set_default_node_size(&mut self, size: CanvasSize) -> bool {
+        if !size.is_positive_finite() || size == self.default_node_size {
+            return false;
+        }
+        self.default_node_size = size;
+        self.cached_content_bounds = None;
+        self.touch_scene();
+        let mut changed = Vec::new();
+        for (&id, node) in &mut self.nodes {
+            let next = node.sizing.resolve(node.canonical_size, size);
+            if node.rect.size == next {
+                continue;
+            }
+            node.rect = rect_at(node.pos, node.origin, next);
+            if node.effectively_visible {
+                self.node_index.upsert(id, node.rect);
+            }
+            changed.push(id);
+        }
+        for id in changed {
+            self.invalidate_node_ports(id);
+            self.dirty_edges.extend(
+                self.node_route_edges
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
+        }
+        true
     }
 
     /// Returns a deterministic map of canonical measured canvas sizes suitable for passing to
@@ -228,6 +275,36 @@ impl CanvasView {
         Some(node_rect_from_facts(&facts, size))
     }
 
+    /// Returns the current rectangle of an effectively visible node, including drag, resize,
+    /// and layout-animation geometry. Call [`Self::sync_graph`] before querying a new source.
+    #[must_use]
+    pub fn effective_node_rect(
+        &self,
+        node: NodeId,
+        presentation: &InteractionPresentation,
+    ) -> Option<CanvasRect> {
+        let (pos, origin, canonical) = self.visible_node_geometry(node)?;
+        let rect = if let Some(resize) = presentation.resizing_node.filter(|r| r.node == node) {
+            resize.rect
+        } else if has_visual_override(presentation, node) {
+            let (pos, size) = visual_position_size(presentation, node, pos, canonical.size);
+            rect_at(pos, origin, size)
+        } else {
+            canonical
+        };
+        rect.is_finite().then_some(rect)
+    }
+
+    pub(crate) fn visible_node_geometry(
+        &self,
+        node: NodeId,
+    ) -> Option<(CanvasPoint, (f32, f32), CanvasRect)> {
+        self.nodes
+            .get(&node)
+            .filter(|node| node.effectively_visible)
+            .map(|node| (node.pos, node.origin, node.rect))
+    }
+
     /// Returns the best-known canvas anchor for `port` (measured handle or node fallback side).
     #[must_use]
     pub fn port_anchor<S: GraphSource + ?Sized>(
@@ -249,6 +326,42 @@ impl CanvasView {
         self.port_geometry
             .get(&port_id)
             .map(|cached| cached.geometry)
+    }
+
+    pub(crate) fn port_geometry_for_rect(
+        &self,
+        port_id: PortId,
+        node: NodeId,
+        live_rect: CanvasRect,
+    ) -> Option<PortGeometry> {
+        let mut geometry = self
+            .port_geometry(port_id)
+            .filter(|port| port.node == node)?;
+        let canonical = self.nodes.get(&node)?.rect;
+        if canonical == live_rect {
+            return Some(geometry);
+        }
+        let scale_x = live_rect.size.width / canonical.size.width;
+        let scale_y = live_rect.size.height / canonical.size.height;
+        let measured = geometry.rect_in_node;
+        geometry.rect_in_node = CanvasRect::new(
+            CanvasPoint::new(measured.origin.x * scale_x, measured.origin.y * scale_y),
+            CanvasSize::new(
+                measured.size.width * scale_x,
+                measured.size.height * scale_y,
+            ),
+        );
+        let side = geometry.anchor.position;
+        geometry.anchor = handle_anchor_position(
+            live_rect,
+            Some(HandleBounds {
+                rect: geometry.rect_in_node,
+                position: side,
+            }),
+            side,
+        )?;
+        geometry.bounds = geometry.rect_in_node.translated(live_rect.origin)?;
+        Some(geometry)
     }
 
     pub(super) fn invalidate_node_ports(&mut self, node: NodeId) {
@@ -340,7 +453,7 @@ impl CanvasView {
         let Some(next) = fit_viewport(bounds, viewport, padding_px, min_zoom, max_zoom) else {
             return false;
         };
-        self.viewport = next;
+        self.set_viewport(next);
         true
     }
 
@@ -360,7 +473,7 @@ impl CanvasView {
         let Some(next) = fit_viewport(bounds, viewport, padding_px, min_zoom, max_zoom) else {
             return false;
         };
-        self.viewport = next;
+        self.set_viewport(next);
         true
     }
 
@@ -392,14 +505,61 @@ impl CanvasView {
 }
 
 pub(super) fn node_rect_from_facts(node: &NodeFacts<'_>, size: CanvasSize) -> CanvasRect {
-    let origin = normalized_origin(node.origin);
+    rect_at(node.pos, normalized_origin(node.origin), size)
+}
+
+fn rect_at(pos: CanvasPoint, origin: (f32, f32), size: CanvasSize) -> CanvasRect {
     CanvasRect::new(
         CanvasPoint::new(
-            node.pos.x - size.width * origin.0,
-            node.pos.y - size.height * origin.1,
+            pos.x - size.width * origin.0,
+            pos.y - size.height * origin.1,
         ),
         size,
     )
+}
+
+pub(crate) fn visual_node_ids(
+    presentation: &InteractionPresentation,
+) -> impl Iterator<Item = NodeId> + '_ {
+    presentation
+        .dragging_nodes
+        .iter()
+        .copied()
+        .chain(presentation.resizing_node.map(|resize| resize.node))
+        .chain(presentation.node_visual_overrides.keys().copied())
+        .chain(presentation.node_size_overrides.keys().copied())
+}
+
+pub(crate) fn has_visual_override(presentation: &InteractionPresentation, node: NodeId) -> bool {
+    presentation.dragging_nodes.contains(&node)
+        || presentation
+            .resizing_node
+            .is_some_and(|resize| resize.node == node)
+        || presentation.node_visual_overrides.contains_key(&node)
+        || presentation.node_size_overrides.contains_key(&node)
+}
+
+pub(crate) fn visual_position_size(
+    presentation: &InteractionPresentation,
+    node: NodeId,
+    canonical_pos: CanvasPoint,
+    canonical_size: CanvasSize,
+) -> (CanvasPoint, CanvasSize) {
+    let pos = if presentation.dragging_nodes.contains(&node) {
+        canonical_pos.offset(presentation.drag_delta)
+    } else {
+        presentation
+            .node_visual_overrides
+            .get(&node)
+            .copied()
+            .unwrap_or(canonical_pos)
+    };
+    let size = presentation
+        .node_size_overrides
+        .get(&node)
+        .copied()
+        .unwrap_or(canonical_size);
+    (pos, size)
 }
 
 fn rects_close(a: CanvasRect, b: CanvasRect, eps: f32) -> bool {

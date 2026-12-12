@@ -2,65 +2,21 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rustc_hash::FxHashSet;
 
-use crate::geometry::{CanvasPoint, CanvasRect, ViewPoint, ViewSize};
+use crate::geometry::CanvasPoint;
 use crate::ids::NodeId;
-use crate::input::ModifiersState;
-use crate::model::{
-    BranchSide, EdgeAnchor, FloatingStrategy, NodeExtent, NodeSizing, normalized_origin,
-};
+use crate::input::{CanvasEffects, PointerSample};
+use crate::model::{BranchSide, NodeExtent};
 use crate::policy::GraphPolicy;
-use crate::store::{GraphChange, GraphSource, NodeFacts};
+use crate::profile::GestureSettings;
+use crate::store::{GraphChange, GraphSource};
 use crate::view::{CanvasView, SelectionMode};
 
-#[cfg(doc)]
-use super::DropPreview;
-use super::snap::auto_pan_velocity;
 use super::{
-    CanvasController, CanvasEvent, ChangeOrigin, InteractionConfig, InteractionMode,
-    InteractionOutput, ToolMode, evaluate_drop_zone, evaluate_drop_zone_with_modifiers,
+    CanvasController, CanvasEvent, ChangeOrigin, DragSubject, DropPolicy, DropPreview,
+    InteractionMode, evaluate_drop_zone,
 };
 
 impl CanvasController {
-    #[must_use]
-    pub fn is_dragging_nodes(&self) -> bool {
-        matches!(self.mode, InteractionMode::DraggingNodes { .. })
-    }
-
-    #[must_use]
-    pub fn drag_delta(&self) -> CanvasPoint {
-        match &self.mode {
-            InteractionMode::DraggingNodes { delta, .. } => *delta,
-            _ => CanvasPoint::default(),
-        }
-    }
-
-    /// Handles pointer press on a node card's drag surface (selects, raises, and arms drag — or
-    /// starts a node-anchored connection when `tool_mode == ToolMode::Connect`).
-    pub fn on_node_pointer_down<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        view: &mut CanvasView,
-        node: NodeId,
-        pos: ViewPoint,
-        selection_mode: SelectionMode,
-        policy: &GraphPolicy,
-    ) -> InteractionOutput {
-        if self.tool_mode == ToolMode::Connect {
-            return self.on_node_connect_down(
-                source,
-                view,
-                node,
-                EdgeAnchor::Floating(FloatingStrategy::NearestSide),
-                self.config.default_node_edge_kind,
-                pos,
-                policy,
-                None,
-            );
-        }
-        let carry = self.config.carry_container_members || self.config.carry_branch_subtree;
-        self.on_node_pointer_down_with_carry(source, view, node, pos, selection_mode, policy, carry)
-    }
-
     /// Handles pointer press on a node card with explicit `carry_members` control (`false` when
     /// holding `Alt` to move a single card without its branch descendants or container children).
     #[allow(clippy::too_many_arguments)]
@@ -69,28 +25,31 @@ impl CanvasController {
         source: &S,
         view: &mut CanvasView,
         node: NodeId,
-        pos: ViewPoint,
+        sample: PointerSample,
         selection_mode: SelectionMode,
         policy: &GraphPolicy,
         carry_members: bool,
-    ) -> InteractionOutput {
+    ) -> CanvasEffects {
         let was_active = !self.is_idle();
-        let Some(facts) = source.node(node) else {
+        let Some(facts) = source
+            .node(node)
+            .filter(|_| view.is_node_effectively_visible(node))
+        else {
             self.mode = InteractionMode::Idle;
-            return InteractionOutput {
+            return CanvasEffects {
                 cursor: self.cursor_hint(),
-                needs_redraw: was_active,
-                ..InteractionOutput::default()
+                redraw: was_active,
+                ..CanvasEffects::default()
             };
         };
-        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
+        let Some(start_canvas) = sample.view_pos.to_canvas_point(view.viewport) else {
             return self.idle_output();
         };
 
         let mut needs_redraw = was_active;
         let mut events = Vec::new();
         let mut deferred_toggle_deselect = false;
-        if policy.node_selectable(&facts) && view.is_node_effectively_visible(node) {
+        if policy.node_selectable(&facts) {
             let before = view.selection.clone();
             let already_selected = view.selection.nodes.contains(&node);
             match selection_mode {
@@ -124,26 +83,23 @@ impl CanvasController {
             }
         }
 
-        if policy.node_draggable(&facts) && view.is_node_effectively_visible(node) {
-            self.set_hover(None, None, None);
-            self.mode = InteractionMode::PendingNodeDrag {
-                node,
-                start_view: pos,
-                start_canvas,
-                selection_mode,
-                deferred_toggle_deselect,
-                carry_members,
-                base_topology_rev: source.revisions().map(|r| r.topology),
-            };
-        } else {
-            self.mode = InteractionMode::Idle;
-        }
+        self.set_hover(None, None, None);
+        self.mode = InteractionMode::PendingClick {
+            node,
+            start_view: sample.view_pos,
+            start_canvas,
+            selection_mode,
+            deferred_toggle_deselect,
+            draggable: policy.node_draggable(&facts),
+            carry_members,
+        };
+        self.track_pointer(sample, view.viewport);
 
-        InteractionOutput {
+        CanvasEffects {
             events,
             cursor: self.cursor_hint(),
-            needs_redraw,
-            ..InteractionOutput::default()
+            redraw: needs_redraw,
+            ..CanvasEffects::default()
         }
     }
 
@@ -152,167 +108,129 @@ impl CanvasController {
         matches!(self.mode, InteractionMode::ExternalDragging { .. })
     }
 
-    /// Begins an external drag-in session over the canvas (e.g. dragging an excerpt from a reader
-    /// pane onto the mindmap).
     pub fn on_external_drag_enter<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &CanvasView,
-        pos: ViewPoint,
-        payload_id: Option<String>,
-    ) -> InteractionOutput {
-        let Some(canvas_pos) = pos.to_canvas_point(view.viewport) else {
+        sample: PointerSample,
+        payload_id: String,
+    ) -> CanvasEffects {
+        if source.policy().is_read_only() {
+            return self.reject_read_only();
+        }
+        let Some(drop_preview) =
+            external_preview(source, view, sample, &payload_id, self.profile.drop)
+        else {
             return self.idle_output();
         };
-        let empty = FxHashSet::default();
-        let drop_preview =
-            evaluate_drop_zone(source, view, canvas_pos, &empty, self.config.drop_zone);
         self.mode = InteractionMode::ExternalDragging {
             payload_id,
-            current_view: pos,
-            current_canvas: canvas_pos,
             drop_preview,
         };
-        InteractionOutput {
-            cursor: self.cursor_hint(),
-            needs_redraw: true,
-            ..InteractionOutput::default()
+        self.track_pointer(sample, view.viewport);
+        CanvasEffects {
+            redraw: true,
+            needs_tick: self.auto_pan_active(view, sample),
+            ..self.idle_output()
         }
     }
 
-    /// Updates an active external drag-in session and refreshes live [`DropPreview`].
     pub fn on_external_drag_move<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &CanvasView,
-        pos: ViewPoint,
-        viewport_size: ViewSize,
-    ) -> InteractionOutput {
-        self.on_external_drag_move_with_modifiers(
-            source,
-            view,
-            pos,
-            viewport_size,
-            ModifiersState::default(),
-        )
-    }
-
-    /// Updates an active external drag-in session with live keyboard `modifiers` (e.g. `Alt` for
-    /// [`crate::DropMergeMode::AltOnly`]).
-    pub fn on_external_drag_move_with_modifiers<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        view: &CanvasView,
-        pos: ViewPoint,
-        viewport_size: ViewSize,
-        modifiers: ModifiersState,
-    ) -> InteractionOutput {
-        let Some(canvas_pos) = pos.to_canvas_point(view.viewport) else {
+        sample: PointerSample,
+    ) -> CanvasEffects {
+        if source.policy().is_read_only() {
+            return self.reject_read_only();
+        }
+        let InteractionMode::ExternalDragging {
+            payload_id,
+            drop_preview,
+        } = &mut self.mode
+        else {
             return self.idle_output();
         };
-        if !matches!(self.mode, InteractionMode::ExternalDragging { .. }) {
-            return self.on_external_drag_enter(source, view, pos, None);
-        }
-        let empty = FxHashSet::default();
-        let preview = evaluate_drop_zone_with_modifiers(
-            source,
-            view,
-            canvas_pos,
-            &empty,
-            self.config.drop_zone,
-            modifiers,
-        );
-        if let InteractionMode::ExternalDragging {
-            current_view,
-            current_canvas,
-            drop_preview,
-            ..
-        } = &mut self.mode
-        {
-            *current_view = pos;
-            *current_canvas = canvas_pos;
-            *drop_preview = preview;
-        }
-        InteractionOutput {
-            cursor: self.cursor_hint(),
-            needs_redraw: true,
-            needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-            ..InteractionOutput::default()
+        let Some(preview) = external_preview(source, view, sample, payload_id, self.profile.drop)
+        else {
+            return self.idle_output();
+        };
+        let redraw = *drop_preview != preview;
+        *drop_preview = preview;
+        self.track_pointer(sample, view.viewport);
+        CanvasEffects {
+            redraw,
+            needs_tick: self.auto_pan_active(view, sample),
+            ..self.idle_output()
         }
     }
 
-    /// Commits an active external drag-in session at `pos`, emitting `CanvasEvent::DropCommitted`.
     pub fn on_external_drag_drop<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &CanvasView,
-        pos: ViewPoint,
-    ) -> InteractionOutput {
-        self.on_external_drag_drop_with_modifiers(source, view, pos, ModifiersState::default())
-    }
-
-    /// Commits an active external drag-in session at `pos` with live `modifiers`.
-    pub fn on_external_drag_drop_with_modifiers<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        view: &CanvasView,
-        pos: ViewPoint,
-        modifiers: ModifiersState,
-    ) -> InteractionOutput {
-        let mode = std::mem::replace(&mut self.mode, InteractionMode::Idle);
-        let InteractionMode::ExternalDragging {
-            payload_id,
-            drop_preview,
-            ..
-        } = mode
-        else {
+        sample: PointerSample,
+    ) -> CanvasEffects {
+        if source.policy().is_read_only() {
+            return self.reject_read_only();
+        }
+        let InteractionMode::ExternalDragging { payload_id, .. } = &mut self.mode else {
             return self.idle_output();
         };
-        let final_preview = pos
-            .to_canvas_point(view.viewport)
-            .map(|canvas_pos| {
-                let empty = FxHashSet::default();
-                evaluate_drop_zone_with_modifiers(
-                    source,
-                    view,
-                    canvas_pos,
-                    &empty,
-                    self.config.drop_zone,
-                    modifiers,
-                )
-            })
-            .unwrap_or(drop_preview);
-        InteractionOutput {
-            events: vec![CanvasEvent::DropCommitted {
-                preview: final_preview,
+        let payload_id = std::mem::take(payload_id);
+        self.mode = InteractionMode::Idle;
+        self.last_sample = None;
+        let mut effects = CanvasEffects {
+            redraw: true,
+            ..self.idle_output()
+        };
+        if let Some(preview) =
+            external_preview(source, view, sample, &payload_id, self.profile.drop)
+        {
+            effects.events.push(CanvasEvent::DropRequested {
+                preview,
                 dragged_nodes: Vec::new(),
-                external_payload_id: payload_id,
-            }],
-            cursor: self.cursor_hint(),
-            needs_redraw: true,
-            ..InteractionOutput::default()
+                external_payload_id: Some(payload_id),
+            });
         }
+        effects
     }
 
-    /// Cancels an active external drag-in session without committing.
-    pub fn on_external_drag_cancel(&mut self) -> InteractionOutput {
-        if matches!(self.mode, InteractionMode::ExternalDragging { .. }) {
-            self.mode = InteractionMode::Idle;
-            return InteractionOutput {
-                cursor: self.cursor_hint(),
-                needs_redraw: true,
-                ..InteractionOutput::default()
-            };
+    pub fn on_external_drag_cancel(&mut self) -> CanvasEffects {
+        if self.is_external_dragging() {
+            return self.cancel();
         }
         self.idle_output()
     }
+}
+
+fn external_preview<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    sample: PointerSample,
+    payload_id: &str,
+    rules: DropPolicy,
+) -> Option<DropPreview> {
+    let pos = sample.view_pos.to_canvas_point(view.viewport)?;
+    let excluded = FxHashSet::default();
+    Some(evaluate_drop_zone(
+        source,
+        view,
+        pos,
+        DragSubject::External(payload_id),
+        &excluded,
+        &excluded,
+        rules,
+        sample.modifiers,
+        view.viewport.zoom,
+    ))
 }
 
 pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     policy: &GraphPolicy,
-    config: InteractionConfig,
+    config: GestureSettings,
     moving_ids: &mut Vec<NodeId>,
 ) {
     let mut seen: FxHashSet<NodeId> = moving_ids.iter().copied().collect();
@@ -320,10 +238,9 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
     while let Some(seed) = queue.pop_front() {
         if config.carry_container_members && source.node(seed).is_some_and(|n| n.is_container) {
             for child in view.nodes_contained_in(source, seed) {
-                if seen.insert(child)
-                    && source
-                        .node(child)
-                        .is_some_and(|n| policy.node_draggable(&n))
+                if source.node(child).is_some_and(|n| {
+                    policy.node_draggable(&n) && n.container.is_none_or(|owner| owner == seed)
+                }) && seen.insert(child)
                 {
                     moving_ids.push(child);
                     queue.push_back(child);
@@ -349,108 +266,49 @@ pub(super) fn detached_containers<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     primary_nodes: &[NodeId],
-    origins: &[(NodeId, CanvasPoint)],
     moved_nodes: &FxHashSet<NodeId>,
     delta: CanvasPoint,
 ) -> BTreeMap<NodeId, Option<NodeId>> {
-    let primary: FxHashSet<_> = primary_nodes.iter().copied().collect();
-    origins
+    primary_nodes
         .iter()
-        .filter(|(id, _)| primary.contains(id))
-        .filter_map(|&(id, pos)| {
+        .filter(|id| moved_nodes.contains(id))
+        .filter_map(|&id| {
             let node = source.node(id)?;
             let container = node.container?;
             if node.extent == NodeExtent::Container || moved_nodes.contains(&container) {
                 return None;
             }
             let frame = view.node_rect(source, container)?;
-            let final_rect = drag_node_rect(source, view, &node, pos + delta)?;
+            let final_rect = view.node_rect(source, id)?.translated(delta)?;
             let center = final_rect.center()?;
             (frame.is_positive_finite() && !frame.contains_point(center)).then_some((id, None))
         })
         .collect()
 }
 
-fn drag_node_rect<S: GraphSource + ?Sized>(
+pub(super) fn assigned_containers<S: GraphSource + ?Sized>(
     source: &S,
-    view: &CanvasView,
-    node: &NodeFacts<'_>,
-    pos: CanvasPoint,
-) -> Option<CanvasRect> {
-    let size = view.node_rect(source, node.id)?.size;
-    let origin = normalized_origin(node.origin);
-    let top_left = pos - CanvasPoint::new(size.width * origin.0, size.height * origin.1);
-    let rect = CanvasRect::new(top_left, size);
-    rect.is_positive_finite().then_some(rect)
-}
-
-pub(super) fn expand_container_changes<'a, S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    origins: impl IntoIterator<Item = &'a (NodeId, CanvasPoint)>,
-    moved_set: &FxHashSet<NodeId>,
-    delta: CanvasPoint,
-    container_overrides: &BTreeMap<NodeId, Option<NodeId>>,
-) -> Vec<GraphChange> {
-    let mut container_union: BTreeMap<NodeId, CanvasRect> = BTreeMap::new();
-    for &(id, pos) in origins {
-        let Some(facts) = source.node(id) else {
-            continue;
-        };
-        if !facts.expand_container {
-            continue;
-        }
-        let Some(cid) = container_overrides
-            .get(&id)
-            .copied()
-            .unwrap_or(facts.container)
-        else {
-            continue;
-        };
-        if moved_set.contains(&cid) {
-            continue;
-        }
-        let Some(child_rect) = drag_node_rect(source, view, &facts, pos + delta) else {
-            continue;
-        };
-        let Some(padded) = child_rect.expand(16.0) else {
-            continue;
-        };
-        container_union
-            .entry(cid)
-            .and_modify(|acc| {
-                *acc = acc.union(padded).unwrap_or(*acc);
-            })
-            .or_insert(padded);
-    }
-
-    let mut changes = Vec::new();
-    for (cid, needed) in container_union {
-        let Some(cfacts) = source.node(cid) else {
-            continue;
-        };
-        let Some(cur) = view.node_rect(source, cid) else {
-            continue;
-        };
-        let Some(next) = cur.union(needed) else {
-            continue;
-        };
-        if next != cur {
-            let origin = normalized_origin(cfacts.origin);
-            let next_pos = CanvasPoint::new(
-                next.origin.x + next.size.width * origin.0,
-                next.origin.y + next.size.height * origin.1,
-            );
-            if next_pos != cfacts.pos {
-                changes.push(GraphChange::MoveNodes(vec![(cid, next_pos)]));
-            }
-            changes.push(GraphChange::ResizeNode {
-                node: cid,
-                sizing: NodeSizing::fixed_size(next.size),
-            });
-        }
-    }
-    changes
+    primary_nodes: &[NodeId],
+    moving_nodes: &FxHashSet<NodeId>,
+    container: Option<NodeId>,
+) -> BTreeMap<NodeId, Option<NodeId>> {
+    let Some(container) = container else {
+        return BTreeMap::new();
+    };
+    primary_nodes
+        .iter()
+        .copied()
+        .filter(|id| moving_nodes.contains(id))
+        .filter_map(|id| {
+            let node = source.node(id)?;
+            // Keep selected/carried children owned by a frame moving with them.
+            (node.container != Some(container)
+                && node
+                    .container
+                    .is_none_or(|owner| !moving_nodes.contains(&owner)))
+            .then_some((id, Some(container)))
+        })
+        .collect()
 }
 
 pub(super) fn branch_drop_changes<S: GraphSource + ?Sized>(

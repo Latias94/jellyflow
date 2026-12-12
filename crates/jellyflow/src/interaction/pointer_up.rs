@@ -1,491 +1,380 @@
-use std::collections::BTreeMap;
-
 use rustc_hash::FxHashSet;
 
-use crate::geometry::{CanvasPoint, ViewPoint, ViewSize};
-use crate::ids::{EdgeId, NodeId};
+use crate::geometry::CanvasPoint;
+use crate::input::{CanvasEffects, PointerSample};
 use crate::policy::{ConnectionValidator, GraphPolicy};
+use crate::profile::{ConnectTriggerMode, EmptyWireDropPolicy};
+use crate::scene::{HitPlan, HitTarget};
 use crate::store::{ChangeBatch, GraphChange, GraphSource};
 use crate::view::{CanvasView, SelectionMode};
 
 use super::connect::finish_connection;
-use super::drag::{
-    branch_drop_changes, detached_containers, expand_container_changes, shifted_bent_edge_changes,
-};
+use super::container_fit::expanded_container_changes;
+use super::drag::{branch_drop_changes, shifted_bent_edge_changes};
+use super::pointer_move::selection_changed;
 use super::{
-    CanvasController, CanvasEvent, ChangeOrigin, ConnectPhase, DropIntent, InteractionMode,
-    InteractionOutput, WireDrop, edge_effectively_visible,
+    CanvasController, CanvasEvent, ConnectPhase, DropIntent, InteractionMode, NodeDrag, WireDrop,
+    edge_effectively_visible,
 };
 
 impl CanvasController {
-    /// Handles pointer release, sampling final `pos` before committing node drags/resizes, bends,
-    /// semantic drops, marquee/lasso, or connections.
+    /// Resolves the final sample and returns whether a pending press completed as a click.
     pub fn on_pointer_up<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &mut CanvasView,
-        pos: ViewPoint,
+        sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-    ) -> InteractionOutput {
-        if matches!(
+        hit_plan: Option<&HitPlan>,
+    ) -> (CanvasEffects, bool) {
+        if !self.is_pointer_captured() {
+            return (self.idle_output(), false);
+        }
+        let Some(canvas_pos) = sample.view_pos.to_canvas_point(view.viewport) else {
+            return (self.cancel(), false);
+        };
+        if policy.is_read_only() && self.mode.mutates_document() {
+            return (self.reject_read_only(), false);
+        }
+        let pos = sample.view_pos;
+        let needs_final_point = matches!(
             self.mode,
-            InteractionMode::Connecting {
-                phase: ConnectPhase::ClickArmed,
-                ..
-            }
-        ) {
-            return self.idle_output();
-        }
-
-        // Sample final pointer coordinates before committing when release moved past the last
-        // observed pointer position so fast flicks/releases never lose the final delta while
-        // zero-movement clicks remain no-ops.
-        let needs_final_sample = pos.is_finite()
-            && match &self.mode {
-                InteractionMode::DraggingNodes { current_view, .. }
-                | InteractionMode::ResizingNode { current_view, .. }
-                | InteractionMode::BendingEdge { current_view, .. }
-                | InteractionMode::Connecting { current_view, .. } => *current_view != pos,
-                _ => false,
-            };
-        if needs_final_sample {
-            let _ = self.on_pointer_move(source, view, pos, ViewSize::default(), policy, validator);
-        }
-
+            InteractionMode::Lassoing { .. }
+                | InteractionMode::CuttingEdges { .. }
+                | InteractionMode::Connecting {
+                    phase: ConnectPhase::Pressed { dragged: true, .. },
+                    ..
+                }
+        );
+        let mut effects = if needs_final_point || !self.was_sampled(sample, view.viewport) {
+            self.advance_pointer(source, view, sample, policy, validator, hit_plan, true)
+        } else {
+            self.idle_output()
+        };
         let mode = std::mem::replace(&mut self.mode, InteractionMode::Idle);
-        let cursor = self.cursor_hint();
+        self.last_sample = None;
+        effects.cursor = self.cursor_hint();
+        effects.needs_tick = false;
 
-        match mode {
-            InteractionMode::Idle
-            | InteractionMode::Panning { .. }
-            | InteractionMode::ExternalDragging { .. } => InteractionOutput {
-                cursor,
-                ..InteractionOutput::default()
-            },
-
-            InteractionMode::PendingNodeDrag {
+        let confirmed = match mode {
+            InteractionMode::PendingClick {
                 node,
                 selection_mode,
                 deferred_toggle_deselect,
                 ..
             } => {
-                let mut events = vec![CanvasEvent::NodeClicked {
+                let Some(facts) = source
+                    .node(node)
+                    .filter(|_| view.is_node_effectively_visible(node))
+                else {
+                    return (effects, false);
+                };
+                effects.events.push(CanvasEvent::NodeClicked {
                     node,
                     view_pos: pos,
-                }];
-                let mut needs_redraw = false;
-                if deferred_toggle_deselect
-                    && source
-                        .node(node)
-                        .is_some_and(|n| policy.node_selectable(&n))
-                {
-                    view.selection.select_node(node, SelectionMode::Toggle);
-                    events.push(CanvasEvent::SelectionChanged {
-                        selection: view.selection.clone(),
-                        origin: ChangeOrigin::User,
-                    });
-                    needs_redraw = true;
-                } else if selection_mode == SelectionMode::Replace
-                    && (view.selection.nodes.len() > 1 || !view.selection.edges.is_empty())
-                    && source
-                        .node(node)
-                        .is_some_and(|n| policy.node_selectable(&n))
-                {
-                    view.selection.select_node(node, SelectionMode::Replace);
-                    events.push(CanvasEvent::SelectionChanged {
-                        selection: view.selection.clone(),
-                        origin: ChangeOrigin::User,
-                    });
-                    needs_redraw = true;
-                }
-                InteractionOutput {
-                    events,
-                    cursor,
-                    needs_redraw,
-                    ..InteractionOutput::default()
-                }
-            }
-
-            InteractionMode::DraggingNodes {
-                mut primary_nodes,
-                origins,
-                delta,
-                drop_preview,
-                base_topology_rev,
-                ..
-            } => {
-                let mut changes = Vec::new();
-                let mut events = Vec::new();
-
-                let intent = drop_preview.map(|preview| preview.intent);
-                let is_merge = matches!(intent, Some(DropIntent::MergeInto { .. }));
-                let has_motion = delta.x != 0.0 || delta.y != 0.0;
-                let moved_nodes: FxHashSet<_> = origins
-                    .iter()
-                    .filter(|_| has_motion && !is_merge)
-                    .map(|&(id, _)| id)
-                    .collect();
-                let mut container_overrides = BTreeMap::new();
-                if self.config.drop_zone.enable_container_drop
-                    && let Some(intent) = intent
-                {
-                    match intent {
-                        DropIntent::InsideContainer { container } => {
-                            for &node in &primary_nodes {
-                                if node != container
-                                    && source
-                                        .node(node)
-                                        .is_some_and(|n| n.container != Some(container))
-                                {
-                                    container_overrides.insert(node, Some(container));
-                                }
-                            }
-                        }
-                        DropIntent::Canvas { .. } => {
-                            container_overrides = detached_containers(
-                                source,
-                                view,
-                                &primary_nodes,
-                                &origins,
-                                &moved_nodes,
-                                delta,
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-
-                if !is_merge && has_motion {
-                    let moves: Vec<(NodeId, CanvasPoint)> = origins
-                        .iter()
-                        .copied()
-                        .filter(|&(id, _)| source.node(id).is_some())
-                        .map(|(id, orig)| (id, orig.offset(delta)))
-                        .collect();
-                    if !moves.is_empty() {
-                        changes.push(GraphChange::MoveNodes(moves));
-                        changes.extend(shifted_bent_edge_changes(source, &moved_nodes, delta));
-                    }
-                }
-
-                changes.extend(
-                    container_overrides
-                        .iter()
-                        .map(|(&node, &container)| GraphChange::SetContainer { node, container }),
-                );
-                if !is_merge && (has_motion || !container_overrides.is_empty()) {
-                    let expansion_candidates = origins.iter().filter(|(id, _)| {
-                        has_motion || container_overrides.get(id).is_some_and(Option::is_some)
-                    });
-                    changes.extend(expand_container_changes(
-                        source,
-                        view,
-                        expansion_candidates,
-                        &moved_nodes,
-                        delta,
-                        &container_overrides,
-                    ));
-                }
-
-                // Apply semantic drop intents for primary dragged roots.
-                if let Some(preview) = drop_preview {
-                    let committed = match preview.intent {
-                        DropIntent::AsChild { parent, side } => {
-                            changes.extend(branch_drop_changes(
-                                source,
-                                view,
-                                &mut primary_nodes,
-                                Some(parent),
-                                [None, None],
-                                Some(side),
-                            ));
-                            !primary_nodes.is_empty()
-                        }
-                        DropIntent::InsertSibling {
-                            parent,
-                            before_node,
-                            after_node,
-                            ..
-                        } => {
-                            changes.extend(branch_drop_changes(
-                                source,
-                                view,
-                                &mut primary_nodes,
-                                parent,
-                                [before_node, after_node],
-                                None,
-                            ));
-                            !primary_nodes.is_empty()
-                        }
-                        DropIntent::InsideContainer { .. }
-                        | DropIntent::MergeInto { .. }
-                        | DropIntent::SpliceEdge { .. } => true,
-                        DropIntent::Canvas { .. } => !container_overrides.is_empty(),
-                    };
-                    if committed {
-                        events.push(CanvasEvent::DropCommitted {
-                            preview,
-                            dragged_nodes: primary_nodes,
-                            external_payload_id: None,
-                        });
-                    }
-                }
-
-                InteractionOutput {
-                    batch: ChangeBatch::new(changes, base_topology_rev),
-                    events,
-                    cursor,
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
-                }
-            }
-
-            InteractionMode::ResizingNode {
-                node,
-                initial_sizing,
-                initial_pos,
-                current_sizing,
-                current_pos,
-                base_topology_rev,
-                ..
-            } => {
-                let mut changes = Vec::new();
-                if source.node(node).is_some() {
-                    if current_pos != initial_pos {
-                        changes.push(GraphChange::MoveNodes(vec![(node, current_pos)]));
-                    }
-                    if current_sizing != initial_sizing {
-                        changes.push(GraphChange::ResizeNode {
-                            node,
-                            sizing: current_sizing,
-                        });
-                    }
-                }
-                InteractionOutput {
-                    batch: ChangeBatch::new(changes, base_topology_rev),
-                    cursor,
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
-                }
-            }
-
-            InteractionMode::BendingEdge {
-                edge,
-                initial_route,
-                current_route,
-                base_topology_rev,
-                ..
-            } => {
-                let mut changes = Vec::new();
-                if current_route != initial_route
-                    && current_route.is_valid()
-                    && source.edge(edge).is_some()
-                {
-                    changes.push(GraphChange::SetEdgeRoute {
-                        edge,
-                        route: current_route,
-                        waypoints: None,
-                    });
-                }
-                InteractionOutput {
-                    batch: ChangeBatch::new(changes, base_topology_rev),
-                    cursor,
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
-                }
-            }
-
-            InteractionMode::PendingMarquee { selection_mode, .. }
-            | InteractionMode::PendingLasso { selection_mode, .. } => {
-                if let Some(backdrop_id) = view.pick_backdrop_node(source, pos)
-                    && source
-                        .node(backdrop_id)
-                        .is_some_and(|n| policy.node_selectable(&n))
-                {
+                });
+                if policy.node_selectable(&facts) {
                     let before = view.selection.clone();
-                    view.selection.select_node(backdrop_id, selection_mode);
-                    if view.selection.nodes.contains(&backdrop_id) {
-                        view.bring_to_front(backdrop_id);
+                    if deferred_toggle_deselect {
+                        view.selection.select_node(node, SelectionMode::Toggle);
+                    } else if selection_mode == SelectionMode::Replace {
+                        view.selection.select_node(node, SelectionMode::Replace);
                     }
-                    let mut events = vec![CanvasEvent::NodeClicked {
-                        node: backdrop_id,
-                        view_pos: pos,
-                    }];
                     if view.selection != before {
-                        events.push(CanvasEvent::SelectionChanged {
-                            selection: view.selection.clone(),
-                            origin: ChangeOrigin::User,
+                        effects.events.push(selection_changed(&view.selection));
+                        effects.redraw = true;
+                    }
+                }
+                true
+            }
+            InteractionMode::PendingResize { .. } | InteractionMode::PendingBend { .. } => true,
+            InteractionMode::DraggingNodes(state) => {
+                finish_drag(source, view, state, &mut effects);
+                false
+            }
+            InteractionMode::ResizingNode(state) => {
+                let mut changes = Vec::new();
+                if source
+                    .node(state.node)
+                    .is_some_and(|node| policy.node_resizable(&node))
+                {
+                    if state.current_pos != state.initial_pos {
+                        changes.push(GraphChange::MoveNodes(vec![(
+                            state.node,
+                            state.current_pos,
+                        )]));
+                    }
+                    if state.current_sizing != state.initial_sizing {
+                        changes.push(GraphChange::ResizeNode {
+                            node: state.node,
+                            sizing: state.current_sizing,
                         });
                     }
-                    return InteractionOutput {
-                        events,
-                        cursor,
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
-                    };
+                    changes.extend(expanded_container_changes(source, &state.fitted_containers));
                 }
-                if selection_mode == SelectionMode::Replace && !view.selection.is_empty() {
-                    view.selection.clear();
-                    return InteractionOutput {
-                        events: vec![CanvasEvent::SelectionChanged {
-                            selection: view.selection.clone(),
-                            origin: ChangeOrigin::User,
-                        }],
-                        cursor,
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
-                    };
-                }
-                InteractionOutput {
-                    cursor,
-                    ..InteractionOutput::default()
-                }
+                effects.batch = ChangeBatch::new(changes);
+                effects.redraw = true;
+                false
             }
-
-            InteractionMode::Marquee { .. } | InteractionMode::Lassoing { .. } => {
-                InteractionOutput {
-                    cursor,
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
+            InteractionMode::BendingEdge(state) => {
+                if state.current_route != state.initial_route
+                    && state.current_route.is_valid()
+                    && source
+                        .edge(state.edge)
+                        .is_some_and(|edge| edge_effectively_visible(view, &edge))
+                {
+                    effects.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
+                        edge: state.edge,
+                        route: state.current_route,
+                        waypoints: None,
+                    }]);
                 }
+                effects.redraw = true;
+                false
             }
-
-            InteractionMode::CuttingEdges {
-                polyline,
-                mut hit_edges,
-                base_topology_rev,
+            InteractionMode::PendingMarquee {
+                selection_mode,
+                container,
+                ..
+            }
+            | InteractionMode::PendingLasso {
+                selection_mode,
+                container,
                 ..
             } => {
-                if pos.is_finite()
-                    && let Some(release_canvas) = pos.to_canvas_point(view.viewport)
-                    && let Some(&last) = polyline.last()
-                    && last != release_canvas
-                {
-                    for eid in view.edges_crossing_segment(source, last, release_canvas) {
-                        hit_edges.insert(eid);
+                let container = if let Some(plan) = hit_plan {
+                    match plan.pick(view, source, pos) {
+                        HitTarget::Node(node)
+                            if source
+                                .node(node)
+                                .is_some_and(|n| n.is_container || n.z_index < 0) =>
+                        {
+                            Some(node)
+                        }
+                        _ => None,
                     }
+                } else {
+                    container.filter(|&node| {
+                        view.node_rect(source, node)
+                            .is_some_and(|rect| rect.contains_point(canvas_pos))
+                    })
+                };
+                let before = view.selection.clone();
+                if let Some(node) = container.filter(|&id| {
+                    view.is_node_effectively_visible(id)
+                        && source.node(id).is_some_and(|n| policy.node_selectable(&n))
+                }) {
+                    view.selection.select_node(node, selection_mode);
+                    if view.selection.nodes.contains(&node) {
+                        effects.redraw |= view.bring_to_front(node);
+                    }
+                    effects.events.push(CanvasEvent::NodeClicked {
+                        node,
+                        view_pos: pos,
+                    });
+                } else if selection_mode == SelectionMode::Replace {
+                    view.selection.clear();
                 }
-                let edges: Vec<EdgeId> = hit_edges
+                if view.selection != before {
+                    effects.events.push(selection_changed(&view.selection));
+                    effects.redraw = true;
+                }
+                true
+            }
+            InteractionMode::Marquee { .. } | InteractionMode::Lassoing { .. } => {
+                effects.redraw = true;
+                false
+            }
+            InteractionMode::CuttingEdges { hit_edges, .. } => {
+                let edges: Vec<_> = hit_edges
                     .into_iter()
-                    .filter(|&eid| {
-                        !view.is_edge_proxied(eid)
-                            && source.edge(eid).is_some_and(|e| {
-                                edge_effectively_visible(view, &e) && policy.edge_deletable(&e)
+                    .filter(|&id| {
+                        !view.is_edge_proxied(id)
+                            && source.edge(id).is_some_and(|edge| {
+                                edge_effectively_visible(view, &edge)
+                                    && policy.edge_deletable(&edge)
                             })
                     })
                     .collect();
-                if edges.is_empty() {
-                    return InteractionOutput {
-                        cursor,
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
-                    };
+                if !edges.is_empty() {
+                    effects.batch = ChangeBatch::new(vec![GraphChange::Delete {
+                        nodes: Vec::new(),
+                        edges: edges.clone(),
+                    }]);
+                    effects.events.push(CanvasEvent::EdgesCut { edges });
                 }
-                InteractionOutput {
-                    batch: ChangeBatch::new(
-                        vec![GraphChange::Delete {
-                            nodes: Vec::new(),
-                            edges: edges.clone(),
-                        }],
-                        base_topology_rev,
-                    ),
-                    events: vec![CanvasEvent::EdgesCut { edges }],
-                    cursor,
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
-                }
+                effects.redraw = true;
+                false
             }
-
             InteractionMode::Connecting {
                 from,
                 from_direction,
                 kind,
                 reverse_preview,
                 phase,
+                current_canvas,
                 reconnecting,
                 snapped_target,
                 cycle_cache,
-                base_topology_rev,
-                ..
             } => {
+                effects.redraw = true;
                 if let ConnectPhase::Pressed {
                     dragged: false,
-                    arm_on_click,
+                    trigger,
                     ..
                 } = phase
                 {
-                    if arm_on_click && self.config.connect_on_click {
+                    if trigger == ConnectTriggerMode::ClickOrDrag {
                         self.mode = InteractionMode::Connecting {
                             from,
                             from_direction,
                             kind,
                             reverse_preview,
                             phase: ConnectPhase::ClickArmed,
-                            current_view: pos,
-                            current_canvas: pos.to_canvas_point(view.viewport).unwrap_or_default(),
+                            current_canvas,
                             reconnecting,
                             snapped_target,
                             cycle_cache,
-                            base_topology_rev,
                         };
+                        effects.cursor = self.cursor_hint();
                     }
-                    return InteractionOutput {
-                        cursor: self.cursor_hint(),
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
-                    };
-                }
-
-                if let Some((target_ep, _)) = snapped_target {
-                    return finish_connection(
-                        source,
-                        policy,
-                        validator,
-                        from,
-                        target_ep,
-                        kind,
-                        reconnecting,
-                        base_topology_rev,
-                        cursor,
-                    );
-                }
-
-                let mut changes = Vec::new();
-                if let Some((edge_id, _)) = reconnecting
-                    && source
-                        .edge(edge_id)
-                        .is_some_and(|e| policy.edge_deletable(&e))
-                {
-                    changes.push(GraphChange::Disconnect(edge_id));
-                }
-                let dropped_wire = if reconnecting.is_none() && source.node(from.node).is_some() {
-                    pos.to_canvas_point(view.viewport)
-                        .map(|canvas_pos| WireDrop {
-                            from_node: from.node,
-                            from_anchor: from.anchor,
-                            from_port: from.anchor.port_id(),
-                            from_direction,
+                } else if let Some((target, _)) = snapped_target {
+                    return (
+                        finish_connection(
+                            source,
+                            policy,
+                            validator,
+                            from,
+                            target,
                             kind,
-                            canvas_pos,
-                            view_pos: pos,
-                        })
+                            reconnecting,
+                            effects.cursor,
+                        ),
+                        false,
+                    );
                 } else {
-                    None
-                };
-                let mut events = Vec::new();
-                if let Some(wire) = dropped_wire {
-                    events.push(CanvasEvent::WireDropped(wire));
+                    match self.profile.connection.empty_wire_drop {
+                        EmptyWireDropPolicy::Cancel => {}
+                        EmptyWireDropPolicy::EmitWireDrop if source.node(from.node).is_some() => {
+                            effects.events.push(CanvasEvent::WireDropped(WireDrop {
+                                from,
+                                from_direction,
+                                kind,
+                                canvas_pos: current_canvas,
+                                view_pos: pos,
+                            }));
+                        }
+                        EmptyWireDropPolicy::Disconnect => {
+                            if let Some((edge, _)) = reconnecting
+                                && source
+                                    .edge(edge)
+                                    .is_some_and(|edge| policy.edge_deletable(&edge))
+                            {
+                                effects.batch =
+                                    ChangeBatch::new(vec![GraphChange::Disconnect(edge)]);
+                            }
+                        }
+                        EmptyWireDropPolicy::EmitWireDrop => {}
+                    }
                 }
-                InteractionOutput {
-                    batch: ChangeBatch::new(changes, base_topology_rev),
-                    events,
-                    dropped_wire,
-                    cursor,
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
-                }
+                false
             }
+            InteractionMode::Idle
+            | InteractionMode::SuppressedClick
+            | InteractionMode::Panning { .. }
+            | InteractionMode::ExternalDragging { .. } => false,
+        };
+        (effects, confirmed)
+    }
+}
+
+fn finish_drag<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    state: NodeDrag,
+    effects: &mut CanvasEffects,
+) {
+    let NodeDrag {
+        mut primary_nodes,
+        origins,
+        moving_nodes,
+        delta,
+        drop_preview,
+        container_overrides,
+        fitted_containers,
+        ..
+    } = state;
+    primary_nodes.retain(|id| moving_nodes.contains(id));
+    let mut changes = Vec::new();
+    if delta != CanvasPoint::default()
+        && !drop_preview
+            .is_some_and(|preview| matches!(preview.intent, DropIntent::MergeInto { .. }))
+    {
+        let moves: Vec<_> = origins
+            .into_iter()
+            .filter_map(|(node, pos)| {
+                let target = pos + delta;
+                (source.node(node).is_some()
+                    && target.is_finite()
+                    && !fitted_containers.contains_key(&node))
+                .then_some((node, target))
+            })
+            .collect();
+        if !moves.is_empty() {
+            let translated: FxHashSet<_> = moves.iter().map(|&(id, _)| id).collect();
+            changes.push(GraphChange::MoveNodes(moves));
+            changes.extend(shifted_bent_edge_changes(source, &translated, delta));
         }
     }
+    changes.extend(
+        container_overrides
+            .iter()
+            .map(|(&node, &container)| GraphChange::SetContainer { node, container }),
+    );
+    changes.extend(expanded_container_changes(source, &fitted_containers));
+    if let Some(preview) = drop_preview {
+        let requested = match preview.intent {
+            DropIntent::AsChild { parent, side } => {
+                changes.extend(branch_drop_changes(
+                    source,
+                    view,
+                    &mut primary_nodes,
+                    Some(parent),
+                    [None, None],
+                    Some(side),
+                ));
+                !primary_nodes.is_empty()
+            }
+            DropIntent::InsertSibling {
+                parent,
+                before_node,
+                after_node,
+                ..
+            } => {
+                changes.extend(branch_drop_changes(
+                    source,
+                    view,
+                    &mut primary_nodes,
+                    parent,
+                    [before_node, after_node],
+                    None,
+                ));
+                !primary_nodes.is_empty()
+            }
+            DropIntent::InsideContainer { .. }
+            | DropIntent::MergeInto { .. }
+            | DropIntent::SpliceEdge { .. } => true,
+            DropIntent::Canvas { .. } => !container_overrides.is_empty(),
+        };
+        if requested {
+            effects.events.push(CanvasEvent::DropRequested {
+                preview,
+                dragged_nodes: primary_nodes,
+                external_payload_id: None,
+            });
+        }
+    }
+    effects.batch = ChangeBatch::new(changes);
+    effects.redraw = true;
 }

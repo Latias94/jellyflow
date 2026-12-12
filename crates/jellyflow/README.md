@@ -1,9 +1,11 @@
 # jellyflow
 
-Headless Rust node-graph engine for typed editors and native UI adapters. The synchronous `GraphStore<N, E, P>` provides typed graph storage, incremental adjacency, atomic transactions, and delta undo/redo. Applications can implement `GraphSource` on their own domain and apply the same `GraphChange` batches.
+Headless Rust node-graph engine for typed editors and native UI adapters. The synchronous `GraphStore<N, E, P>` provides typed graph storage, incremental adjacency, atomic transactions, and delta undo/redo. Applications can expose their own domain through `GraphSource` and implement `GraphCommandTarget` to accept stamped `ChangeBatch` values.
 
-- `CanvasView` caches measured geometry and edge routes and provides spatial picking and node navigation.
-- `RenderLayoutPlan` chooses what to mount and measure. `EdgePaintPlan` and `MiniMapProjection` use the resulting geometry for the current frame.
-- `CanvasInputSession` arbitrates preset gestures, pointer capture, and canvas shortcuts over `CanvasController`. `ViewportAnimator` drives opt-in camera transitions from the host frame clock.
+- `CanvasEngine` is the interaction, camera, and scene entry point. Choose `CanvasProfile::spatial_hypertext()`, `mindmap()`, `workflow()`, or `shader_graph()` and customize the settings for your editor.
+- Call `begin_frame` to plan the cards to mount and measure. Pass their `NodeMeasurement` values to `finish_frame` for same-frame edge paths, handles, minimap projection, and hit testing.
+- Translate native input to `CanvasInput` and call `dispatch`. `CanvasEffects` reports capture, focus, redraw, events, and the commit outcome. Send host-supplied `Tick` samples while `needs_tick()` is true.
+- Implement domain-specific drop handling with `dispatch_with_hook`. Changes appended by the hook commit atomically with the gesture and share its undo step.
+- `CanvasView` can also be used on its own for headless geometry, routing, visibility, and navigation queries.
 
 The core denies unsafe code and has no UI dependencies. Enable the `json` feature for `GraphStore` JSON import and export. [Architecture](../../docs/architecture.md) · [Immediate-mode adapter example](tests/adapter_contract.rs)

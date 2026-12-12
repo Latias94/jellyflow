@@ -9,6 +9,7 @@ use crate::model::{
     BranchSide, Edge, EdgeAnchor, EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, HandlePosition, Node,
     NodeExtent, NodeSizing, Port, PortCapacity, PortDirection,
 };
+use crate::policy::GraphPolicy;
 
 use super::{EdgeFacts, GraphDelta, GraphRevisions, GraphSource, GraphStore, NodeFacts, PortFacts};
 
@@ -22,8 +23,10 @@ impl GraphRevisions {
 impl GraphDelta {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.dirty_nodes.is_empty()
+        self.added_nodes.is_empty()
+            && self.dirty_nodes.is_empty()
             && self.removed_nodes.is_empty()
+            && self.added_edges.is_empty()
             && self.dirty_edges.is_empty()
             && self.removed_edges.is_empty()
             && !self.hierarchy_changed
@@ -108,7 +111,7 @@ impl<'a> EdgeFacts<'a> {
     }
 }
 
-fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
+pub(super) fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
     NodeFacts {
         id: node.id,
         kind: Cow::Borrowed(&node.kind),
@@ -144,7 +147,7 @@ fn port_to_facts<P>(port: &Port<P>) -> PortFacts<'_> {
     }
 }
 
-fn edge_to_facts<E>(edge: &Edge<E>) -> EdgeFacts<'_> {
+pub(super) fn edge_to_facts<E>(edge: &Edge<E>) -> EdgeFacts<'_> {
     EdgeFacts {
         id: edge.id,
         source: edge.source,
@@ -213,6 +216,10 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
 
     fn revisions(&self) -> Option<GraphRevisions> {
         Some(self.revisions)
+    }
+
+    fn policy(&self) -> GraphPolicy {
+        self.policy
     }
 
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {

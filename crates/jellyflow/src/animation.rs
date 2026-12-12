@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::geometry::{CanvasPoint, CanvasSize};
 use crate::ids::NodeId;
@@ -109,14 +109,30 @@ impl LayoutAnimator {
         !self.active.is_empty() || !self.active_sizes.is_empty()
     }
 
+    /// Iterates over the nodes with active position or size overrides.
+    pub fn visual_node_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.active
+            .keys()
+            .chain(
+                self.active_sizes
+                    .keys()
+                    .filter(|id| !self.active.contains_key(*id)),
+            )
+            .copied()
+    }
+
+    /// Tests whether a node has an active position or size override.
+    #[must_use]
+    pub fn has_node_override(&self, node: NodeId) -> bool {
+        self.active.contains_key(&node) || self.active_sizes.contains_key(&node)
+    }
+
     #[must_use]
     pub fn active_count(&self) -> usize {
         if self.active_sizes.is_empty() {
             return self.active.len();
         }
-        let mut ids: FxHashSet<NodeId> = self.active.keys().copied().collect();
-        ids.extend(self.active_sizes.keys().copied());
-        ids.len()
+        self.visual_node_ids().count()
     }
 
     pub fn clear(&mut self) {

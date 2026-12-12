@@ -635,20 +635,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         kind: EdgeKind,
         data: E,
     ) -> ExecResult<(EdgeId, Vec<EdgeId>), N, E, P> {
-        let (src, dst, replaced_ids) = match self.evaluate_connection(a, b, kind, None) {
-            ConnectionDecision::Allowed {
-                source,
-                target,
-                replaced_edges,
-            } => (source, target, replaced_edges),
-            ConnectionDecision::Rejected(reason) => {
-                return Err(StoreError::ConnectionRejected(reason));
-            }
-        };
-        let removed: Vec<Edge<E>> = replaced_ids
-            .iter()
-            .filter_map(|eid| self.graph.edges.get(eid).cloned())
-            .collect();
+        let (src, dst, replaced_ids) = self.resolve_connection(a, b, kind, None)?;
         let mut added =
             Edge::with_anchors(src.node, src.anchor, dst.node, dst.anchor, data).with_kind(kind);
         if let Some(route) = self.default_edge_route {
@@ -661,9 +648,40 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             added.target_marker = marker;
         }
         let id = added.id;
+        let op = self.exec_insert_connection(added, &replaced_ids);
+        Ok(((id, replaced_ids), op))
+    }
+
+    pub(super) fn resolve_connection(
+        &self,
+        a: ConnectionEndpoint,
+        b: ConnectionEndpoint,
+        kind: EdgeKind,
+        ignoring_edge: Option<EdgeId>,
+    ) -> Result<(ConnectionEndpoint, ConnectionEndpoint, Vec<EdgeId>), StoreError> {
+        match self.evaluate_connection(a, b, kind, ignoring_edge) {
+            ConnectionDecision::Allowed {
+                source,
+                target,
+                replaced_edges,
+            } => Ok((source, target, replaced_edges)),
+            ConnectionDecision::Rejected(reason) => Err(reason.into()),
+        }
+    }
+
+    /// Inserts an edge whose endpoints and replacements have already been validated.
+    pub(super) fn exec_insert_connection(
+        &mut self,
+        added: Edge<E>,
+        replaced: &[EdgeId],
+    ) -> UndoOp<N, E, P> {
+        let removed = replaced
+            .iter()
+            .filter_map(|id| self.graph.edges.get(id).cloned())
+            .collect();
         let op = UndoOp::Connect { added, removed };
         self.apply_redo_op(&op);
-        Ok(((id, replaced_ids), op))
+        op
     }
 
     pub(super) fn exec_reconnect(
@@ -672,6 +690,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         endpoint: EdgeEndpoint,
         target: ConnectionEndpoint,
     ) -> OptExecResult<Vec<EdgeId>, N, E, P> {
+        if self.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let edge_facts = self.edge(edge_id).ok_or(StoreError::MissingEdge(edge_id))?;
         if !self.policy.edge_reconnectable(&edge_facts, endpoint) {
             return Err(StoreError::ReconnectNotAllowed {
@@ -694,16 +715,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 target,
             ),
         };
-        let (src, dst, replaced_ids) = match self.evaluate_connection(a, b, kind, Some(edge_id)) {
-            ConnectionDecision::Allowed {
-                source,
-                target,
-                replaced_edges,
-            } => (source, target, replaced_edges),
-            ConnectionDecision::Rejected(reason) => {
-                return Err(StoreError::ConnectionRejected(reason));
-            }
-        };
+        let (src, dst, replaced_ids) = self.resolve_connection(a, b, kind, Some(edge_id))?;
         if src.node == old_source
             && src.anchor == old_source_anchor
             && dst.node == old_target

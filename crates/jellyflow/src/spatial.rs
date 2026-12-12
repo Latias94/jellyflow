@@ -1,4 +1,5 @@
 use std::hash::Hash;
+use std::ops::ControlFlow;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -113,8 +114,35 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
     pub fn query_rect_into(&self, bounds: CanvasRect, out: &mut Vec<K>, seen: &mut FxHashSet<K>) {
         out.clear();
         seen.clear();
+        let _ = self.visit_rect(bounds, |key| {
+            if seen.insert(key) {
+                out.push(key);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Returns whether a candidate in the queried cells passes `predicate`, without allocating.
+    /// The predicate can see the same key in several cells and should test exact geometry.
+    #[must_use]
+    pub fn any_in_rect(&self, bounds: CanvasRect, mut predicate: impl FnMut(K) -> bool) -> bool {
+        self.visit_rect(bounds, |key| {
+            if predicate(key) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
+    fn visit_rect(
+        &self,
+        bounds: CanvasRect,
+        mut visit: impl FnMut(K) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         if !bounds.is_finite() || self.entries.is_empty() {
-            return;
+            return ControlFlow::Continue(());
         }
         for (&level, level_keys) in &self.levels {
             match cell_bounds(bounds, level, MAX_QUERY_CELLS_PER_LEVEL) {
@@ -123,9 +151,7 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
                         for x in min_x..=max_x {
                             if let Some(bucket) = self.cells.get(&SpatialCell { level, x, y }) {
                                 for &key in bucket {
-                                    if seen.insert(key) {
-                                        out.push(key);
-                                    }
+                                    visit(key)?;
                                 }
                             }
                         }
@@ -133,13 +159,12 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
                 }
                 None => {
                     for &key in level_keys {
-                        if seen.insert(key) {
-                            out.push(key);
-                        }
+                        visit(key)?;
                     }
                 }
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// Synchronously returns deduplicated candidate keys whose indexed cells intersect `bounds`.

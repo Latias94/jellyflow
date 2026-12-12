@@ -1,25 +1,78 @@
 use crate::geometry::CanvasPoint;
-use crate::ids::{EdgeId, NodeId, PortId};
+use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{
     BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeRoute, Graph, Node, NodeSizing, Port,
     PortCapacity,
 };
-use crate::policy::{ConnectionEndpoint, ConnectionRejection, GraphPolicy};
+use crate::policy::{ConnectionEndpoint, ConnectionRejection};
 
-use super::history::{RevisionBump, UndoOp};
+use super::history::UndoOp;
 use super::source::GraphIndex;
 use super::{
-    ChangeApplyReport, ChangeBatch, ChangeSummary, GraphChange, GraphCommandTarget, GraphStore,
-    GraphTransaction, StoreError,
+    ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, GraphChange,
+    GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource, GraphStore, GraphTransaction,
+    PasteOutcome, StoreError,
 };
 
 impl ChangeBatch {
     #[must_use]
-    pub fn new(changes: Vec<GraphChange>, base_topology_rev: Option<u64>) -> Self {
+    pub fn new(changes: Vec<GraphChange>) -> Self {
         Self {
-            base_topology_rev,
             changes,
+            ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub const fn with_source_id(mut self, source_id: GraphId) -> Self {
+        self.source_id = Some(source_id);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expected_topology_rev(mut self, revision: u64) -> Self {
+        self.expected_topology_rev = Some(revision);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expected_geometry_rev(mut self, revision: u64) -> Self {
+        self.expected_geometry_rev = Some(revision);
+        self
+    }
+
+    /// Checks the document stamp, both revision preconditions, and the document's editing policy.
+    /// A revision precondition requires the source to expose revision counters.
+    pub fn validate<S: GraphSource + ?Sized>(&self, source: &S) -> Result<(), CommitError> {
+        if let Some(expected) = self.source_id {
+            let actual = source.source_id();
+            if expected != actual {
+                return Err(CommitError::StaleDocument { expected, actual });
+            }
+        }
+        if self.expected_topology_rev.is_some() || self.expected_geometry_rev.is_some() {
+            let actual = source.revisions().ok_or_else(|| {
+                CommitError::Validation("target does not expose revision counters".into())
+            })?;
+            if self
+                .expected_topology_rev
+                .is_some_and(|rev| rev != actual.topology)
+                || self
+                    .expected_geometry_rev
+                    .is_some_and(|rev| rev != actual.geometry)
+            {
+                return Err(CommitError::StaleRevision {
+                    expected_topology: self.expected_topology_rev,
+                    actual_topology: actual.topology,
+                    expected_geometry: self.expected_geometry_rev,
+                    actual_geometry: actual.geometry,
+                });
+            }
+        }
+        if source.policy().is_read_only() {
+            return Err(CommitError::ReadOnly);
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -28,49 +81,85 @@ impl ChangeBatch {
     }
 }
 
-impl ChangeApplyReport {
+impl ChangeReceipt {
+    /// Creates a receipt for an applied batch, deriving the summary from its net changes.
     #[must_use]
-    pub fn ok(summary: ChangeSummary) -> Self {
+    pub fn new(document: GraphId, revisions: GraphRevisions, delta: GraphDelta) -> Self {
+        let summary = ChangeSummary {
+            changed: true,
+            added_edges: delta.added_edges.clone(),
+            removed_edges: delta.removed_edges.clone(),
+            removed_nodes: delta.removed_nodes.clone(),
+        };
         Self {
-            applied: summary.changed,
+            document,
+            revisions,
+            delta,
             summary,
-            error: None,
+            full_resync: false,
         }
     }
 
+    /// Marks a receipt for full view synchronization. A target can pass an empty delta if its
+    /// storage backend cannot determine the IDs affected by the commit.
     #[must_use]
-    pub fn rejected(reason: impl Into<String>) -> Self {
-        Self {
-            applied: false,
-            summary: ChangeSummary::default(),
-            error: Some(reason.into()),
+    pub const fn with_full_resync(mut self, full_resync: bool) -> Self {
+        self.full_resync = full_resync;
+        self
+    }
+}
+
+impl From<StoreError> for CommitError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::ReadOnly
+            | StoreError::ConnectionRejected(ConnectionRejection::ReadOnly) => Self::ReadOnly,
+            StoreError::NotDeletable(node) => Self::NotDeletable(node),
+            StoreError::SpliceWouldReplaceEdge { existing_edge } => {
+                Self::SpliceWouldReplaceEdge { existing_edge }
+            }
+            StoreError::ConnectionRejected(_)
+            | StoreError::InvalidGeometry
+            | StoreError::BranchCycle { .. }
+            | StoreError::ContainerCycle { .. }
+            | StoreError::ReconnectNotAllowed { .. }
+            | StoreError::Validation(..) => Self::Validation(error.to_string()),
+            _ => Self::Store(error.to_string()),
         }
     }
 }
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
-    /// Runs an arbitrary validated mutation as a single undoable step.
-    pub fn mutate<R>(&mut self, f: impl FnOnce(&mut Graph<N, E, P>) -> R) -> Result<R, StoreError> {
+    /// Runs a trusted maintenance mutation with structural validation. An unchanged graph leaves
+    /// history and revisions intact. The closure's result is returned in both cases.
+    pub fn mutate<R>(&mut self, f: impl FnOnce(&mut Graph<N, E, P>) -> R) -> Result<R, StoreError>
+    where
+        N: PartialEq,
+        E: PartialEq,
+        P: PartialEq,
+    {
         let before = self.graph.clone();
         let out = f(&mut self.graph);
         if let Err(errors) = self.graph.validate() {
             self.graph = before;
             return Err(StoreError::Validation(errors.len(), errors));
         }
+        if self.graph == before {
+            return Ok(out);
+        }
         let after = self.graph.clone();
         self.index = GraphIndex::rebuild(&self.graph);
-        self.push_undo_op(
-            UndoOp::Snapshot {
-                before: Box::new(before),
-                after: Box::new(after),
-            },
-            None,
-        );
-        self.bump_revision(RevisionBump::Topology);
+        let op = UndoOp::Snapshot {
+            before: Box::new(before),
+            after: Box::new(after),
+        };
+        self.bump_revisions_for(&op);
+        self.push_undo_op(op, None);
         Ok(out)
     }
 
-    /// Executes multiple store mutations as one atomic transaction and one single undo entry.
+    /// Combines trusted store operations in one transaction and one undo entry. Individual
+    /// operations retain their validation rules. Use [`Self::apply_change_batch`] for user commands.
     pub fn transaction<R>(
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, StoreError>,
@@ -81,16 +170,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         };
         match f(&mut tx) {
             Ok(val) => {
-                let ops = tx.ops;
-                if !ops.is_empty() {
-                    let op = if ops.len() == 1 {
-                        ops.into_iter().next().unwrap()
-                    } else {
-                        UndoOp::Batch(ops)
-                    };
-                    let bump = op.revision_bump();
+                let mut ops = tx.ops;
+                let op = match ops.len() {
+                    0 => None,
+                    1 => ops.pop(),
+                    _ => Some(UndoOp::Batch(ops)),
+                };
+                if let Some(op) = op {
+                    self.bump_revisions_for(&op);
                     self.push_undo_op(op, None);
-                    self.bump_revision(bump);
                 }
                 Ok(val)
             }
@@ -106,7 +194,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
 
     /// Atomically splices an existing node `node_id` onto `edge_id` (`A -> B` becomes
     /// `A -> node_id -> B`), preserving the original edge's `kind`, `route`, markers, and `data`
-    /// in a single undoable transaction.
+    /// in a single undoable transaction. Occupied ports cannot silently evict unrelated edges.
     pub fn splice_node_onto_edge(
         &mut self,
         edge_id: EdgeId,
@@ -348,6 +436,20 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         in_anchor: EdgeAnchor,
         out_anchor: EdgeAnchor,
     ) -> Result<(EdgeId, EdgeId), StoreError> {
+        self.splice_node_onto_edge_with_replacement(edge_id, node_id, in_anchor, out_anchor, false)
+    }
+
+    fn splice_node_onto_edge_with_replacement(
+        &mut self,
+        edge_id: EdgeId,
+        node_id: NodeId,
+        in_anchor: EdgeAnchor,
+        out_anchor: EdgeAnchor,
+        allow_replace_existing: bool,
+    ) -> Result<(EdgeId, EdgeId), StoreError> {
+        if self.store.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let original = self
             .store
             .graph
@@ -367,19 +469,22 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                 ConnectionRejection::SelfLoop(node_id),
             ));
         }
-        // Reject reusing the exact same Single-capacity port for both incoming and outgoing halves.
-        if let (EdgeAnchor::Port(in_pid), EdgeAnchor::Port(out_pid)) = (in_anchor, out_anchor)
-            && in_pid == out_pid
-            && self
-                .store
-                .graph
-                .ports
-                .get(&in_pid)
-                .is_some_and(|p| p.capacity == PortCapacity::Single)
+        // Both halves must survive the splice, even when replacement of other edges is permitted.
+        let first_ports = [original.source_anchor.port_id(), in_anchor.port_id()];
+        for port in [out_anchor.port_id(), original.target_anchor.port_id()]
+            .into_iter()
+            .flatten()
         {
-            return Err(StoreError::ConnectionRejected(
-                ConnectionRejection::CapacityExceeded(in_pid),
-            ));
+            if first_ports.contains(&Some(port))
+                && self
+                    .store
+                    .graph
+                    .ports
+                    .get(&port)
+                    .is_some_and(|p| p.capacity == PortCapacity::Single)
+            {
+                return Err(ConnectionRejection::CapacityExceeded(port).into());
+            }
         }
 
         let src_pos = self
@@ -396,58 +501,26 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             .map_or(mid_pos, |n| n.pos);
         let (wp_first, wp_second) =
             split_waypoints_for_splice(&original.waypoints, src_pos, dst_pos, mid_pos);
+        let mut first = original.clone();
+        first.id = EdgeId::new();
+        first.target = node_id;
+        first.target_anchor = in_anchor;
+        first.waypoints = wp_first;
 
+        let mut second = original;
+        second.id = EdgeId::new();
+        second.source = node_id;
+        second.source_anchor = out_anchor;
+        second.waypoints = wp_second;
+        second.label = None;
+
+        // Validate against the prospective topology. The second half sees the first as well as
+        // any permitted replacements, so cycle checks and domain validators see the combined edit.
         let checkpoint = self.ops.len();
         let attempt = (|| -> Result<(EdgeId, EdgeId), StoreError> {
-            let _ = self.disconnect(edge_id)?;
-            let (first_id, _) = self.connect_with_data(
-                ConnectionEndpoint::new(original.source, original.source_anchor),
-                ConnectionEndpoint::new(node_id, in_anchor),
-                original.kind,
-                original.data.clone(),
-            )?;
-            if let Some(e1) = self.store.graph.edges.get_mut(&first_id) {
-                e1.route = original.route;
-                e1.waypoints = wp_first;
-                e1.source_marker = original.source_marker;
-                e1.target_marker = original.target_marker;
-                e1.label = original.label.clone();
-                e1.deletable = original.deletable;
-                e1.reconnectable = original.reconnectable;
-                e1.interaction_width = original.interaction_width;
-                e1.z_index = original.z_index;
-                if let Some(UndoOp::Connect { added, .. }) = self.ops.last_mut() {
-                    *added = e1.clone();
-                }
-            }
-            let (second_id, replaced2) = self.connect_with_data(
-                ConnectionEndpoint::new(node_id, out_anchor),
-                ConnectionEndpoint::new(original.target, original.target_anchor),
-                original.kind,
-                original.data.clone(),
-            )?;
-            if replaced2.contains(&first_id) {
-                let err_port = out_anchor
-                    .port_id()
-                    .or_else(|| in_anchor.port_id())
-                    .unwrap_or_default();
-                return Err(StoreError::ConnectionRejected(
-                    ConnectionRejection::CapacityExceeded(err_port),
-                ));
-            }
-            if let Some(e2) = self.store.graph.edges.get_mut(&second_id) {
-                e2.route = original.route;
-                e2.waypoints = wp_second;
-                e2.source_marker = original.source_marker;
-                e2.target_marker = original.target_marker;
-                e2.deletable = original.deletable;
-                e2.reconnectable = original.reconnectable;
-                e2.interaction_width = original.interaction_width;
-                e2.z_index = original.z_index;
-                if let Some(UndoOp::Connect { added, .. }) = self.ops.last_mut() {
-                    *added = e2.clone();
-                }
-            }
+            self.disconnect(edge_id)?;
+            let first_id = self.stage_splice_half(first, allow_replace_existing)?;
+            let second_id = self.stage_splice_half(second, allow_replace_existing)?;
             Ok((first_id, second_id))
         })();
 
@@ -455,6 +528,27 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             self.rollback_to(checkpoint);
         }
         attempt
+    }
+
+    fn stage_splice_half(
+        &mut self,
+        edge: Edge<E>,
+        allow_replace_existing: bool,
+    ) -> Result<EdgeId, StoreError> {
+        let from = ConnectionEndpoint::new(edge.source, edge.source_anchor);
+        let to = ConnectionEndpoint::new(edge.target, edge.target_anchor);
+        let (actual_from, actual_to, replaced) =
+            self.store.resolve_connection(from, to, edge.kind, None)?;
+        if from != actual_from || to != actual_to {
+            return Err(ConnectionRejection::IncompatibleDirection.into());
+        }
+        if !allow_replace_existing && let Some(&existing_edge) = replaced.first() {
+            return Err(StoreError::SpliceWouldReplaceEdge { existing_edge });
+        }
+        let id = edge.id;
+        let op = self.store.exec_insert_connection(edge, &replaced);
+        self.ops.push(op);
+        Ok(id)
     }
 
     /// Atomically inserts `node` with `ports` onto `edge_id` inside this transaction.
@@ -486,63 +580,40 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     ///
     /// Rolls back cleanly to its checkpoint on any unexpected error.
     pub fn dissolve_node(&mut self, node_id: NodeId) -> Result<Vec<EdgeId>, StoreError> {
+        if self.store.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let node = self
             .store
-            .graph
-            .nodes
-            .get(&node_id)
-            .cloned()
+            .node(node_id)
             .ok_or(StoreError::MissingNode(node_id))?;
+        if !self.store.policy.node_deletable(&node) {
+            return Err(StoreError::NotDeletable(node_id));
+        }
 
-        let mut incoming: Vec<Edge<E>> = self
-            .store
-            .graph
-            .edges
-            .values()
-            .filter(|e| e.target == node_id && e.source != node_id && e.kind != EdgeKind::Reference)
-            .cloned()
-            .collect();
-        incoming.sort_by_key(|e| e.id);
-
-        let mut outgoing: Vec<Edge<E>> = self
-            .store
-            .graph
-            .edges
-            .values()
-            .filter(|e| e.source == node_id && e.target != node_id && e.kind != EdgeKind::Reference)
-            .cloned()
-            .collect();
-        outgoing.sort_by_key(|e| e.id);
-
-        let mut branch_children: Vec<(NodeId, i64, BranchSide)> = self
-            .store
-            .graph
-            .nodes
-            .values()
-            .filter(|n| n.branch_parent == Some(node_id))
-            .map(|n| (n.id, n.sibling_order, n.branch_side))
-            .collect();
-        branch_children.sort_by_key(|&(id, order, _)| (order, id));
-
-        let mut container_members: Vec<NodeId> = self
-            .store
-            .graph
-            .nodes
-            .values()
-            .filter(|n| n.container == Some(node_id))
-            .map(|n| n.id)
-            .collect();
-        container_members.sort();
+        let mut incoming = Vec::new();
+        let mut outgoing = Vec::new();
+        self.store.for_each_node_edge(node_id, &mut |edge_id| {
+            let Some(edge) = self.store.graph.edges.get(&edge_id) else {
+                return;
+            };
+            if edge.kind == EdgeKind::Reference || edge.source == edge.target {
+                return;
+            }
+            if edge.target == node_id {
+                incoming.push(edge.clone());
+            } else {
+                outgoing.push(edge.clone());
+            }
+        });
 
         let checkpoint = self.ops.len();
         let attempt = (|| -> Result<Vec<EdgeId>, StoreError> {
-            for (child_id, sibling_order, side) in branch_children {
-                self.reparent_branch(child_id, node.branch_parent, sibling_order, Some(side))?;
+            // Delete promotes both branch children and container members to surviving ancestors.
+            let deleted = self.delete([node_id], std::iter::empty());
+            if deleted.removed_nodes.is_empty() {
+                return Err(StoreError::NotDeletable(node_id));
             }
-            for member_id in container_members {
-                self.set_container(member_id, node.container)?;
-            }
-            let _ = self.delete([node_id], std::iter::empty());
 
             let mut bridged = Vec::new();
             for e_out in &outgoing {
@@ -554,7 +625,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                     let dst_ep = ConnectionEndpoint::new(e_out.target, e_out.target_anchor);
                     match self.connect_with_data(src_ep, dst_ep, e_in.kind, e_in.data.clone()) {
                         Ok((new_eid, _)) => {
-                            let _ = self.set_edge_route(new_eid, e_in.route, None);
+                            self.set_edge_route(new_eid, e_in.route, None)?;
                             bridged.push(new_eid);
                             break;
                         }
@@ -563,6 +634,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                     }
                 }
             }
+            bridged.retain(|id| self.store.graph.edges.contains_key(id));
             Ok(bridged)
         })();
         if attempt.is_err() {
@@ -581,164 +653,148 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
     ) -> Result<(EdgeId, Vec<EdgeId>), StoreError> {
         self.connect_with_data(a, b, kind, E::default())
     }
+
+    fn apply_change(&mut self, change: &GraphChange) -> Result<(), StoreError> {
+        match change {
+            GraphChange::MoveNodes(moves) => {
+                self.move_nodes(moves.iter().copied())?;
+            }
+            GraphChange::ResizeNode { node, sizing } => {
+                self.resize_node(*node, *sizing)?;
+            }
+            GraphChange::ReparentBranch {
+                node,
+                parent,
+                sibling_order,
+                side,
+            } => {
+                self.reparent_branch(*node, *parent, *sibling_order, *side)?;
+            }
+            GraphChange::ReorderSiblings {
+                parent,
+                ordered_nodes,
+            } => {
+                self.reorder_siblings(*parent, ordered_nodes.clone())?;
+            }
+            GraphChange::SetContainer { node, container } => {
+                self.set_container(*node, *container)?;
+            }
+            GraphChange::SetCollapsed { node, collapsed } => {
+                self.set_collapsed(*node, *collapsed)?;
+            }
+            GraphChange::SetNodesMuted { nodes, muted } => {
+                self.set_nodes_muted(nodes.iter().copied(), *muted)?;
+            }
+            GraphChange::SetNodesLocked { nodes, locked } => {
+                self.set_nodes_locked(nodes.iter().copied(), *locked)?;
+            }
+            GraphChange::Connect {
+                source,
+                source_anchor,
+                target,
+                target_anchor,
+                kind,
+            } => {
+                self.connect(
+                    ConnectionEndpoint::new(*source, *source_anchor),
+                    ConnectionEndpoint::new(*target, *target_anchor),
+                    *kind,
+                )?;
+            }
+            GraphChange::Reconnect {
+                edge,
+                endpoint,
+                node,
+                anchor,
+            } => {
+                self.reconnect(*edge, *endpoint, ConnectionEndpoint::new(*node, *anchor))?;
+            }
+            GraphChange::Disconnect(edge) => {
+                self.disconnect(*edge)?;
+            }
+            GraphChange::SpliceNodeOntoEdge {
+                edge,
+                node,
+                in_anchor,
+                out_anchor,
+                allow_replace_existing,
+            } => {
+                self.splice_node_onto_edge_with_replacement(
+                    *edge,
+                    *node,
+                    *in_anchor,
+                    *out_anchor,
+                    *allow_replace_existing,
+                )?;
+            }
+            GraphChange::DissolveNode { node } => {
+                self.dissolve_node(*node)?;
+            }
+            GraphChange::SetEdgeRoute {
+                edge,
+                route,
+                waypoints,
+            } => {
+                self.set_edge_route(*edge, *route, waypoints.clone())?;
+            }
+            GraphChange::Delete { nodes, edges } => {
+                self.delete(nodes.iter().copied(), edges.iter().copied());
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
-    /// Atomically applies a slice of [`GraphChange`] items as a single undo entry.
+    /// Applies unstamped commands atomically. Queued user commands should use a stamped
+    /// [`ChangeBatch`] and [`Self::apply_change_batch`].
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<ChangeSummary, StoreError> {
-        self.transaction(|tx| {
-            let mut total = ChangeSummary::default();
-            for change in changes {
-                match change {
-                    GraphChange::MoveNodes(moves) => {
-                        if tx.move_nodes(moves.iter().copied())? {
-                            total.changed = true;
-                        }
-                    }
-                    GraphChange::ResizeNode { node, sizing } => {
-                        if tx.resize_node(*node, *sizing)? {
-                            total.changed = true;
-                        }
-                    }
-                    GraphChange::ReparentBranch {
-                        node,
-                        parent,
-                        sibling_order,
-                        side,
-                    } => {
-                        if tx.reparent_branch(*node, *parent, *sibling_order, *side)? {
-                            total.changed = true;
-                        }
-                    }
-                    GraphChange::ReorderSiblings {
-                        parent,
-                        ordered_nodes,
-                    } => {
-                        if tx.reorder_siblings(*parent, ordered_nodes.clone())? {
-                            total.changed = true;
-                        }
-                    }
-                    GraphChange::SetContainer { node, container } => {
-                        if tx.set_container(*node, *container)? {
-                            total.changed = true;
-                        }
-                    }
-                    GraphChange::SetCollapsed { node, collapsed } => {
-                        if tx.set_collapsed(*node, *collapsed)? {
-                            total.changed = true;
-                        }
-                    }
-                    GraphChange::SetNodesMuted { nodes, muted } => {
-                        total.changed |= tx.set_nodes_muted(nodes.iter().copied(), *muted)?;
-                    }
-                    GraphChange::SetNodesLocked { nodes, locked } => {
-                        total.changed |= tx.set_nodes_locked(nodes.iter().copied(), *locked)?;
-                    }
-                    GraphChange::Connect {
-                        source,
-                        source_anchor,
-                        target,
-                        target_anchor,
-                        kind,
-                    } => {
-                        let (added, replaced) = tx.connect(
-                            ConnectionEndpoint::new(*source, *source_anchor),
-                            ConnectionEndpoint::new(*target, *target_anchor),
-                            *kind,
-                        )?;
-                        total.changed = true;
-                        total.added_edges.push(added);
-                        total.removed_edges.extend(replaced);
-                    }
-                    GraphChange::Reconnect {
-                        edge,
-                        endpoint,
-                        node,
-                        anchor,
-                    } => {
-                        let before_len = tx.ops.len();
-                        let replaced = tx.reconnect(
-                            *edge,
-                            *endpoint,
-                            ConnectionEndpoint::new(*node, *anchor),
-                        )?;
-                        if tx.ops.len() > before_len {
-                            total.changed = true;
-                        }
-                        total.removed_edges.extend(replaced);
-                    }
-                    GraphChange::Disconnect(edge) => {
-                        tx.disconnect(*edge)?;
-                        total.changed = true;
-                        total.removed_edges.push(*edge);
-                    }
-                    GraphChange::SpliceNodeOntoEdge {
-                        edge,
-                        node,
-                        in_anchor,
-                        out_anchor,
-                    } => {
-                        let (e1, e2) =
-                            tx.splice_node_onto_edge(*edge, *node, *in_anchor, *out_anchor)?;
-                        total.changed = true;
-                        total.removed_edges.push(*edge);
-                        total.added_edges.push(e1);
-                        total.added_edges.push(e2);
-                    }
-                    GraphChange::DissolveNode { node } => {
-                        let bridged = tx.dissolve_node(*node)?;
-                        total.changed = true;
-                        total.removed_nodes.push(*node);
-                        total.added_edges.extend(bridged);
-                    }
-                    GraphChange::SetEdgeRoute {
-                        edge,
-                        route,
-                        waypoints,
-                    } => {
-                        if tx.set_edge_route(*edge, *route, waypoints.clone())? {
-                            total.changed = true;
-                        }
-                    }
-                    GraphChange::Delete { nodes, edges } => {
-                        let sub = tx.delete(nodes.iter().copied(), edges.iter().copied());
-                        if sub.changed {
-                            total.changed = true;
-                            total.removed_nodes.extend(sub.removed_nodes);
-                            total.removed_edges.extend(sub.removed_edges);
-                        }
-                    }
-                }
-            }
-            Ok(total)
-        })
+        if self.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        self.apply_recorded_changes(changes)
+            .map(|receipt| receipt.map_or_else(ChangeSummary::default, |receipt| receipt.summary))
     }
 
-    /// Applies a revision-checked [`ChangeBatch`], returning a structured [`ChangeApplyReport`].
-    pub fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ChangeApplyReport {
-        if let Some(expected) = batch.base_topology_rev
-            && expected != self.revisions.topology
-        {
-            return ChangeApplyReport::rejected(
-                StoreError::StaleRevision {
-                    expected,
-                    actual: self.revisions.topology,
-                }
-                .to_string(),
-            );
+    /// Validates and atomically applies a command batch as a single undo entry.
+    pub fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+        if let Err(error) = batch.validate(self) {
+            return ApplyOutcome::Rejected(error);
         }
-        match self.apply_changes(&batch.changes) {
-            Ok(summary) => ChangeApplyReport::ok(summary),
-            Err(err) => ChangeApplyReport::rejected(err.to_string()),
+        match self.apply_recorded_changes(&batch.changes) {
+            Ok(Some(receipt)) => ApplyOutcome::Applied(receipt),
+            Ok(None) => ApplyOutcome::Noop,
+            Err(error) => ApplyOutcome::Rejected(error.into()),
         }
+    }
+
+    fn apply_recorded_changes(
+        &mut self,
+        changes: &[GraphChange],
+    ) -> Result<Option<ChangeReceipt>, StoreError> {
+        let delta = self.transaction(|tx| {
+            for change in changes {
+                tx.apply_change(change)?;
+            }
+            let delta = GraphDelta::from_undo_ops(tx.graph(), &tx.ops);
+            if delta.as_ref().is_some_and(GraphDelta::is_empty) {
+                // Edits inside this batch may cancel each other out.
+                tx.ops.clear();
+            }
+            Ok(delta)
+        })?;
+        if delta.as_ref().is_some_and(GraphDelta::is_empty) {
+            return Ok(None);
+        }
+        let full_resync = delta.is_none();
+        Ok(Some(
+            ChangeReceipt::new(self.source_id(), self.revisions, delta.unwrap_or_default())
+                .with_full_resync(full_resync),
+        ))
     }
 }
 
 impl<N: Clone, E: Clone + Default, P: Clone> GraphCommandTarget for GraphStore<N, E, P> {
-    fn policy(&self) -> GraphPolicy {
-        GraphStore::policy(self)
-    }
-
     fn validate_custom_connection(
         &self,
         source: ConnectionEndpoint,
@@ -748,7 +804,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphCommandTarget for GraphStore<N
         GraphStore::validate_custom_connection(self, source, target, kind)
     }
 
-    fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ChangeApplyReport {
+    fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
         GraphStore::apply_change_batch(self, batch)
     }
 
@@ -764,8 +820,8 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphCommandTarget for GraphStore<N
         GraphStore::copy_to_clipboard(self, nodes.iter().copied())
     }
 
-    fn paste_clipboard(&mut self, offset: CanvasPoint) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
-        GraphStore::paste_from_clipboard(self, offset).ok()
+    fn paste_clipboard(&mut self, step: CanvasPoint) -> PasteOutcome {
+        GraphStore::paste_from_clipboard(self, step)
     }
 
     fn duplicate_selection(

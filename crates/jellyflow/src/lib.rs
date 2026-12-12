@@ -4,7 +4,7 @@
 //! canvas containers, and node-anchored edges with optional typed ports), synchronous undo/redo
 //! storage, connection policy evaluation, ephemeral view geometry / fold / hoist / outline /
 //! routing caches, spatial indexing, headless layout motion interpolation, and a synchronous
-//! renderer-neutral canvas interaction controller. It stays free of UI framework, windowing, and
+//! renderer-neutral [`CanvasEngine`]. It stays free of UI framework, windowing, and
 //! platform dependencies and compiles cleanly to WebAssembly (`wasm32-unknown-unknown`).
 
 #![forbid(unsafe_code)]
@@ -13,10 +13,11 @@ pub mod animation;
 pub mod engine;
 pub mod geometry;
 pub mod ids;
-pub mod input;
-pub mod interaction;
+pub(crate) mod input;
+pub(crate) mod interaction;
 pub mod model;
 pub mod policy;
+pub mod profile;
 pub mod routing;
 pub mod scene;
 pub mod spatial;
@@ -29,15 +30,16 @@ pub use engine::CanvasEngine;
 pub use geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewRect, ViewSize};
 pub use ids::{EdgeId, GraphId, NodeId, PortId};
 pub use input::{
-    CanvasInputSession, ContextMenuRequest, InputBindings, InputPreset, ModifiersState,
-    PointerButton, PointerCaptureEffect, SessionEffects, WheelMode,
+    CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput, FocusEffect, HostShortcut,
+    InputBindings, InputContext, InputPreset, KeyBinding, KeySample, LogicalKey, ModifiersState,
+    PanButtons, PinchSample, PointerButton, PointerCaptureEffect, PointerSample, WheelMode,
+    WheelSample,
 };
 pub use interaction::{
-    AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, CanvasKeyAction,
-    CanvasPressAction, ChangeOrigin, ConnectionPreview, CursorHint, DropIntent, DropMergeMode,
-    DropPreview, DropZoneConfig, EdgeBendPreview, InteractionConfig, InteractionOutput,
-    InteractionPresentation, NodeResizePreview, ResizeHandle, ToolMode, WireDrop,
-    evaluate_drop_zone, evaluate_drop_zone_with_modifiers,
+    AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, ChangeOrigin, ChildDropZoneMode,
+    ConnectionPreview, CursorHint, DragSubject, DropIntent, DropMergeMode, DropPolicy, DropPreview,
+    EdgeBendPreview, InteractionPresentation, NodeResizePreview, ResizeHandle, ToolMode, WireDrop,
+    evaluate_drop_zone, fit_container_rect,
 };
 pub use model::{
     AxisSize, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,
@@ -47,6 +49,10 @@ pub use model::{
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
     ConnectionValidator, GraphPolicy, evaluate_connection, evaluate_port_connection,
+};
+pub use profile::{
+    CameraSettings, CanvasProfile, ConnectTriggerMode, ConnectionPolicy, EmptyWireDropPolicy,
+    GestureSettings, SceneSettings, TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
@@ -59,15 +65,16 @@ pub use routing::{
 };
 pub use scene::{
     BendHandleItem, CanvasHitTarget, EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef,
-    MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene, NodeLayer, NodeLayoutItem,
-    NodeLod, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
-    build_minimap_scene,
+    FramePlan, HitPlan, HitTarget, MiniMapNodeRect, MiniMapOptions, MiniMapProjection,
+    MiniMapScene, MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod,
+    NodeMeasurement, OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions,
+    RenderLayoutPlan, ResizeHandleItem, build_minimap_scene,
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
-    ChangeApplyReport, ChangeBatch, ChangeSummary, EdgeFacts, GraphChange, GraphClipboard,
-    GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource, GraphStore, GraphTransaction,
-    NodeFacts, PortFacts, StoreError,
+    ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, EdgeFacts, GraphChange,
+    GraphClipboard, GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource, GraphStore,
+    GraphTransaction, NodeFacts, PasteOutcome, PortFacts, StoreError,
 };
 pub use view::{
     CachedEdgeRoute, CanvasView, EmphasisMode, MeasuredPort, MeasurementKind, NodeEmphasis,
@@ -75,6 +82,6 @@ pub use view::{
 };
 pub use viewport::{
     TranslateExtent, ViewportAnimator, ViewportBookmark, ViewportConstraints, ViewportHistory,
-    ViewportTransform, ViewportTransition, constrain_viewport, fit_viewport, pan_viewport,
-    zoom_viewport,
+    ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport, fit_viewport,
+    pan_viewport, zoom_viewport,
 };

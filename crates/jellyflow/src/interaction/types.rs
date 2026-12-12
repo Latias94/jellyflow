@@ -2,16 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint};
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{EdgeAnchor, EdgeKind, EdgeRoute, NodeSizing, PortDirection};
-use crate::policy::ConnectionRejection;
+use crate::model::{EdgeKind, EdgeRoute, NodeSizing, PortDirection};
+use crate::policy::{ConnectionDecision, ConnectionEndpoint};
 use crate::routing::EdgePath;
-use crate::store::{ChangeBatch, GraphChange};
+use crate::store::CommitError;
 use crate::view::Selection;
 use crate::viewport::ViewportTransform;
 
-#[cfg(doc)]
-use super::CanvasController;
-use super::{DropPreview, DropZoneConfig};
+use super::DropPreview;
 
 /// Active high-level canvas interaction tool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -34,6 +32,7 @@ pub enum ToolMode {
 
 /// Recommended platform cursor shape derived from current tool, hover, and active gesture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum CursorHint {
     #[default]
     Default,
@@ -52,14 +51,14 @@ pub enum CursorHint {
 /// Distinguishes user-driven mutations from programmatic host calls so bidirectional observers
 /// (such as a PDF reader or outline sidebar) never enter infinite feedback loops.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ChangeOrigin {
     #[default]
     User,
     Programmatic,
 }
 
-/// Structured lifecycle and semantic events emitted synchronously in [`InteractionOutput`] and
-/// [`crate::SessionEffects`].
+/// Structured lifecycle and semantic events emitted in [`crate::CanvasEffects`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CanvasEvent {
@@ -97,12 +96,19 @@ pub enum CanvasEvent {
         canvas_pos: CanvasPoint,
         view_pos: ViewPoint,
     },
+    DropRequested {
+        preview: DropPreview,
+        dragged_nodes: Vec<NodeId>,
+        external_payload_id: Option<String>,
+    },
     DropCommitted {
         preview: DropPreview,
         dragged_nodes: Vec<NodeId>,
         external_payload_id: Option<String>,
     },
     WireDropped(WireDrop),
+    ContextMenuRequested(crate::input::ContextMenuRequest),
+    MutationRejected(CommitError),
     FocusRootChanged {
         root: Option<NodeId>,
         origin: ChangeOrigin,
@@ -118,232 +124,9 @@ pub enum CanvasEvent {
     },
 }
 
-/// Configuration for the headless [`CanvasController`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct InteractionConfig {
-    pub node_drag_threshold_px: f32,
-    pub connection_drag_threshold_px: f32,
-    pub canvas_drag_threshold_px: f32,
-    pub connection_acquire_radius_px: f32,
-    pub connection_release_radius_px: f32,
-    pub edge_pick_radius_px: f32,
-    pub auto_pan_band_px: f32,
-    pub auto_pan_speed_px_per_sec: f32,
-    pub grid_snap: Option<CanvasSize>,
-    pub alignment_snap_px: Option<f32>,
-    pub min_zoom: f32,
-    pub max_zoom: f32,
-    pub nudge_step_canvas: f32,
-    pub min_node_size: CanvasSize,
-    pub connect_on_click: bool,
-    /// When `true`, dragging a container node carries its explicit & spatial members.
-    pub carry_container_members: bool,
-    /// When `true`, dragging a mindmap branch node carries its branch descendants.
-    pub carry_branch_subtree: bool,
-    /// When `true`, node drags compute semantic [`DropPreview`] intents (reparent / sibling /
-    /// container / merge).
-    pub enable_semantic_drop: bool,
-    pub drop_zone: DropZoneConfig,
-    /// Default [`EdgeKind`] for port-to-port connections.
-    pub default_port_edge_kind: EdgeKind,
-    /// Default [`EdgeKind`] for node-to-node portless connections (e.g. mindmap cross-links).
-    pub default_node_edge_kind: EdgeKind,
-    /// Optional top header height (in canvas units) acting as the drag handle on container /
-    /// backdrop frames (`is_container || z_index < 0`).
-    ///
-    /// When `Some(height)` (default `Some(36.0)`), dragging the top header strip or outer border
-    /// band moves the container frame (and its members), whereas dragging inside the empty
-    /// interior initiates Marquee box selection (plain clicks still select the frame). Set to
-    /// `None` to allow dragging from anywhere inside a backdrop frame.
-    pub container_drag_header_height: Option<f32>,
-    /// Outer border width (in screen pixels) around a container / backdrop frame that also starts
-    /// a container drag when [`Self::container_drag_header_height`] is `Some(_)`. Defaults to `8.0`.
-    pub container_drag_border_px: f32,
-}
-
-impl Default for InteractionConfig {
-    fn default() -> Self {
-        Self {
-            node_drag_threshold_px: 4.0,
-            connection_drag_threshold_px: 4.0,
-            canvas_drag_threshold_px: 5.0,
-            connection_acquire_radius_px: 20.0,
-            connection_release_radius_px: 26.0,
-            edge_pick_radius_px: 12.0,
-            auto_pan_band_px: 36.0,
-            auto_pan_speed_px_per_sec: 420.0,
-            grid_snap: None,
-            alignment_snap_px: Some(6.0),
-            min_zoom: 0.1,
-            max_zoom: 4.0,
-            nudge_step_canvas: 10.0,
-            min_node_size: CanvasSize::new(120.0, 64.0),
-            connect_on_click: true,
-            carry_container_members: true,
-            carry_branch_subtree: true,
-            enable_semantic_drop: true,
-            drop_zone: DropZoneConfig::default(),
-            default_port_edge_kind: EdgeKind::Flow,
-            default_node_edge_kind: EdgeKind::Reference,
-            container_drag_header_height: Some(36.0),
-            container_drag_border_px: 8.0,
-        }
-    }
-}
-
-impl InteractionConfig {
-    /// Ergonomic preset for mindmaps and spatial study boards.
-    #[must_use]
-    pub fn mindmap() -> Self {
-        Self {
-            carry_container_members: true,
-            carry_branch_subtree: true,
-            enable_semantic_drop: true,
-            drop_zone: DropZoneConfig::mindmap(),
-            default_node_edge_kind: EdgeKind::Reference,
-            ..Self::default()
-        }
-    }
-
-    /// Ergonomic preset for Shader Graph, Blueprint, and ComfyUI typed dataflow canvases.
-    #[must_use]
-    pub fn shader_graph() -> Self {
-        Self {
-            connection_acquire_radius_px: 18.0,
-            connection_release_radius_px: 26.0,
-            edge_pick_radius_px: 14.0,
-            carry_container_members: true,
-            carry_branch_subtree: false,
-            enable_semantic_drop: true,
-            drop_zone: DropZoneConfig::shader_graph(),
-            default_port_edge_kind: EdgeKind::Flow,
-            ..Self::default()
-        }
-    }
-
-    /// Ergonomic preset for AI workflow / automation node pipelines (Dify, n8n).
-    #[must_use]
-    pub fn workflow() -> Self {
-        Self {
-            carry_container_members: true,
-            carry_branch_subtree: false,
-            enable_semantic_drop: true,
-            drop_zone: DropZoneConfig::workflow(),
-            default_port_edge_kind: EdgeKind::Flow,
-            ..Self::default()
-        }
-    }
-
-    #[must_use]
-    pub const fn with_grid_snap(mut self, snap: Option<CanvasSize>) -> Self {
-        self.grid_snap = snap;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_alignment_snap(mut self, tolerance_px: Option<f32>) -> Self {
-        self.alignment_snap_px = tolerance_px;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_zoom_range(mut self, min_zoom: f32, max_zoom: f32) -> Self {
-        self.min_zoom = min_zoom;
-        self.max_zoom = max_zoom;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_min_node_size(mut self, size: CanvasSize) -> Self {
-        self.min_node_size = size;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_drop_zone(mut self, drop_zone: DropZoneConfig) -> Self {
-        self.drop_zone = drop_zone;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_container_drag_header_height(mut self, height: Option<f32>) -> Self {
-        self.container_drag_header_height = height;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_container_drag_border_px(mut self, px: f32) -> Self {
-        self.container_drag_border_px = px;
-        self
-    }
-
-    /// Returns `true` if pressing `view_pos` on a backdrop/container frame with `rect` hits its
-    /// drag handle (top header strip or outer border band) rather than its empty interior.
-    #[must_use]
-    pub fn hits_container_drag_handle(
-        self,
-        rect: CanvasRect,
-        view_pos: ViewPoint,
-        viewport: ViewportTransform,
-    ) -> bool {
-        let Some(header_h) = self.container_drag_header_height else {
-            return true;
-        };
-        if !header_h.is_finite() || header_h <= 0.0 || !rect.is_positive_finite() {
-            return true;
-        }
-        let Some(canvas_pos) = view_pos.to_canvas_point(viewport) else {
-            return true;
-        };
-        let header_h = header_h.min(rect.size.height);
-        if canvas_pos.y <= rect.top() + header_h {
-            return true;
-        }
-        let border_px = if self.container_drag_border_px.is_finite() {
-            self.container_drag_border_px.max(0.0)
-        } else {
-            0.0
-        };
-        if border_px > 0.0 {
-            let border_canvas = border_px / viewport.zoom.max(0.001);
-            if canvas_pos.x <= rect.left() + border_canvas
-                || canvas_pos.x >= rect.right() - border_canvas
-                || canvas_pos.y >= rect.bottom() - border_canvas
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[must_use]
-    pub const fn with_connect_on_click(mut self, enabled: bool) -> Self {
-        self.connect_on_click = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_semantic_drop(mut self, enabled: bool) -> Self {
-        self.enable_semantic_drop = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_carry_container_members(mut self, enabled: bool) -> Self {
-        self.carry_container_members = enabled;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_carry_branch_subtree(mut self, enabled: bool) -> Self {
-        self.carry_branch_subtree = enabled;
-        self
-    }
-}
-
 /// Interactive resize handle corner or edge on a selected resizable node (full 8-way).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ResizeHandle {
     TopLeft,
     Top,
@@ -395,6 +178,7 @@ impl ResizeHandle {
 
 /// Live preview geometry for an actively resized node.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct NodeResizePreview {
     pub node: NodeId,
     pub rect: CanvasRect,
@@ -403,6 +187,17 @@ pub struct NodeResizePreview {
 }
 
 impl NodeResizePreview {
+    /// Creates a resize preview for standalone canvas rendering.
+    #[must_use]
+    pub const fn new(node: NodeId, rect: CanvasRect, pos: CanvasPoint, sizing: NodeSizing) -> Self {
+        Self {
+            node,
+            rect,
+            pos,
+            sizing,
+        }
+    }
+
     #[must_use]
     pub const fn size(&self) -> CanvasSize {
         self.rect.size
@@ -411,6 +206,7 @@ impl NodeResizePreview {
 
 /// Live preview state for an actively dragged orthogonal or smooth-step edge midpoint bend handle.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct EdgeBendPreview {
     pub edge: EdgeId,
     pub route: EdgeRoute,
@@ -462,6 +258,7 @@ pub enum CanvasKeyAction {
 
 /// Alignment guide axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AlignmentAxis {
     Vertical,
     Horizontal,
@@ -469,6 +266,7 @@ pub enum AlignmentAxis {
 
 /// Active alignment guide line in canvas coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct AlignmentGuide {
     pub axis: AlignmentAxis,
     pub coordinate: f32,
@@ -477,10 +275,9 @@ pub struct AlignmentGuide {
 /// Context emitted when the user drops an active wire onto empty canvas space
 /// (useful for Dify/Shader Graph "create node from wire" or mindmap quick-branch popups).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct WireDrop {
-    pub from_node: NodeId,
-    pub from_anchor: EdgeAnchor,
-    pub from_port: Option<PortId>,
+    pub from: ConnectionEndpoint,
     pub from_direction: Option<PortDirection>,
     pub kind: EdgeKind,
     pub canvas_pos: CanvasPoint,
@@ -489,18 +286,13 @@ pub struct WireDrop {
 
 /// Live preview state of an active connection/reconnection wire.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ConnectionPreview {
-    pub from_node: NodeId,
-    pub from_anchor: EdgeAnchor,
-    pub from_port: Option<PortId>,
+    pub from: ConnectionEndpoint,
     pub reconnecting_edge: Option<EdgeId>,
-    pub target_node: Option<NodeId>,
-    pub target_anchor: Option<EdgeAnchor>,
-    pub target_port: Option<PortId>,
+    pub target: Option<(ConnectionEndpoint, ConnectionDecision)>,
     pub kind: EdgeKind,
     pub cursor_canvas: CanvasPoint,
-    pub valid: Option<bool>,
-    pub rejection: Option<ConnectionRejection>,
     pub path: Option<EdgePath>,
 }
 
@@ -544,30 +336,5 @@ impl InteractionPresentation {
             || !self.cut_polyline.is_empty()
             || self.connection_preview.is_some()
             || self.drop_preview.is_some()
-    }
-}
-
-/// Result returned synchronously by every [`CanvasController`] input method.
-#[derive(Debug, Default, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct InteractionOutput {
-    /// Version-stamped batch of graph changes to apply synchronously.
-    pub batch: ChangeBatch,
-    /// Structured semantic events emitted during this dispatch.
-    pub events: Vec<CanvasEvent>,
-    /// Populated when a wire was dropped onto empty canvas space.
-    pub dropped_wire: Option<WireDrop>,
-    /// Recommended platform cursor shape after this dispatch.
-    pub cursor: CursorHint,
-    /// True if visual state (selection, drag preview, viewport, hover) changed.
-    pub needs_redraw: bool,
-    /// True while pointer is near viewport edge during active drag/marquee/lasso/wire/external drag.
-    pub needs_tick: bool,
-}
-
-impl InteractionOutput {
-    #[must_use]
-    pub fn changes(&self) -> &[GraphChange] {
-        &self.batch.changes
     }
 }

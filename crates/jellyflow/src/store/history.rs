@@ -12,6 +12,10 @@ pub(super) enum RevisionBump {
     Content,
 }
 
+impl RevisionBump {
+    pub(super) const ALL: [Self; 3] = [Self::Topology, Self::Geometry, Self::Content];
+}
+
 #[derive(Clone)]
 pub(super) struct NodeLockState {
     pub(super) node: NodeId,
@@ -112,24 +116,16 @@ pub(super) enum UndoOp<N, E, P> {
 }
 
 impl<N, E, P> UndoOp<N, E, P> {
-    pub(super) fn revision_bump(&self) -> RevisionBump {
+    fn affects_revision(&self, bump: RevisionBump) -> bool {
         match self {
-            Self::UpdateNodeData { .. } => RevisionBump::Content,
+            Self::UpdateNodeData { .. } => bump == RevisionBump::Content,
             Self::MoveNodes(_) | Self::ResizeNode { .. } | Self::SetEdgeRoute { .. } => {
-                RevisionBump::Geometry
+                bump == RevisionBump::Geometry
             }
-            Self::Batch(ops) => {
-                let mut kind = RevisionBump::Content;
-                for op in ops {
-                    match op.revision_bump() {
-                        RevisionBump::Topology => return RevisionBump::Topology,
-                        RevisionBump::Geometry => kind = RevisionBump::Geometry,
-                        RevisionBump::Content => {}
-                    }
-                }
-                kind
-            }
-            _ => RevisionBump::Topology,
+            Self::Batch(ops) => ops.iter().any(|op| op.affects_revision(bump)),
+            // Trusted snapshot edits can change topology, geometry, and payloads together.
+            Self::Snapshot { .. } => true,
+            _ => bump == RevisionBump::Topology,
         }
     }
 }
@@ -182,34 +178,48 @@ impl<N, E, P> GraphStore<N, E, P> {
             }
         }
     }
+
+    pub(super) fn bump_revisions_for(&mut self, op: &UndoOp<N, E, P>) {
+        for bump in RevisionBump::ALL {
+            if op.affects_revision(bump) {
+                self.bump_revision(bump);
+            }
+        }
+    }
 }
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
+    /// Undoes a document edit when user editing is enabled.
     pub fn undo(&mut self) -> bool {
+        if self.policy.is_read_only() {
+            return false;
+        }
         let Some(entry) = self.undo_stack.pop_back() else {
             return false;
         };
-        let bump = entry.op.revision_bump();
         self.apply_undo_op(&entry.op);
+        self.bump_revisions_for(&entry.op);
         self.redo_stack.push(UndoEntry {
             op: entry.op,
             coalesce_key: None,
         });
-        self.bump_revision(bump);
         true
     }
 
+    /// Redoes a document edit when user editing is enabled.
     pub fn redo(&mut self) -> bool {
+        if self.policy.is_read_only() {
+            return false;
+        }
         let Some(entry) = self.redo_stack.pop() else {
             return false;
         };
-        let bump = entry.op.revision_bump();
         self.apply_redo_op(&entry.op);
+        self.bump_revisions_for(&entry.op);
         self.undo_stack.push_back(UndoEntry {
             op: entry.op,
             coalesce_key: None,
         });
-        self.bump_revision(bump);
         true
     }
 

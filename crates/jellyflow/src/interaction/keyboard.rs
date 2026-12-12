@@ -4,15 +4,17 @@ use rustc_hash::FxHashSet;
 
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId};
+use crate::input::CanvasEffects;
 use crate::policy::GraphPolicy;
 use crate::store::{ChangeBatch, GraphChange, GraphSource};
 use crate::view::{CanvasView, SelectionMode};
 
-use super::drag::{expand_container_changes, expand_drag_carry, shifted_bent_edge_changes};
+use super::container_fit::{expanded_container_changes, expanded_containers, translated_rects};
+use super::drag::{expand_drag_carry, shifted_bent_edge_changes};
 use super::snap::clamp_drag_delta_to_extents;
 use super::{
     CanvasController, CanvasEvent, CanvasKeyAction, ChangeOrigin, InteractionMode,
-    InteractionOutput, edge_effectively_visible,
+    edge_effectively_visible,
 };
 
 impl CanvasController {
@@ -23,8 +25,17 @@ impl CanvasController {
         view: &mut CanvasView,
         action: CanvasKeyAction,
         policy: &GraphPolicy,
-    ) -> InteractionOutput {
-        let base_rev = source.revisions().map(|r| r.topology);
+    ) -> CanvasEffects {
+        if policy.is_read_only()
+            && matches!(
+                action,
+                CanvasKeyAction::DeleteSelection
+                    | CanvasKeyAction::EditSelection
+                    | CanvasKeyAction::Nudge { .. }
+            )
+        {
+            return self.reject_read_only();
+        }
         match action {
             CanvasKeyAction::Escape => {
                 if !self.is_idle() {
@@ -32,14 +43,14 @@ impl CanvasController {
                 }
                 if !view.selection.is_empty() {
                     view.selection.clear();
-                    return InteractionOutput {
+                    return CanvasEffects {
                         events: vec![CanvasEvent::SelectionChanged {
                             selection: view.selection.clone(),
                             origin: ChangeOrigin::User,
                         }],
                         cursor: self.cursor_hint(),
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
+                        redraw: true,
+                        ..CanvasEffects::default()
                     };
                 }
                 self.idle_output()
@@ -47,11 +58,12 @@ impl CanvasController {
             CanvasKeyAction::DeleteSelection => {
                 let canceled = !self.is_idle();
                 self.mode = InteractionMode::Idle;
+                self.last_sample = None;
                 if view.selection.is_empty() {
-                    return InteractionOutput {
+                    return CanvasEffects {
                         cursor: self.cursor_hint(),
-                        needs_redraw: canceled,
-                        ..InteractionOutput::default()
+                        redraw: canceled,
+                        ..CanvasEffects::default()
                     };
                 }
                 let nodes: Vec<NodeId> = view
@@ -59,7 +71,10 @@ impl CanvasController {
                     .nodes
                     .iter()
                     .copied()
-                    .filter(|&id| source.node(id).is_some_and(|n| policy.node_deletable(&n)))
+                    .filter(|&id| {
+                        view.is_node_effectively_visible(id)
+                            && source.node(id).is_some_and(|n| policy.node_deletable(&n))
+                    })
                     .collect();
                 let edges: Vec<EdgeId> = view
                     .selection
@@ -73,17 +88,17 @@ impl CanvasController {
                     })
                     .collect();
                 if nodes.is_empty() && edges.is_empty() {
-                    return InteractionOutput {
+                    return CanvasEffects {
                         cursor: self.cursor_hint(),
-                        needs_redraw: canceled,
-                        ..InteractionOutput::default()
+                        redraw: canceled,
+                        ..CanvasEffects::default()
                     };
                 }
-                InteractionOutput {
-                    batch: ChangeBatch::new(vec![GraphChange::Delete { nodes, edges }], base_rev),
+                CanvasEffects {
+                    batch: ChangeBatch::new(vec![GraphChange::Delete { nodes, edges }]),
                     cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
+                    redraw: true,
+                    ..CanvasEffects::default()
                 }
             }
             CanvasKeyAction::EditSelection => {
@@ -120,21 +135,21 @@ impl CanvasController {
                 } else {
                     Vec::new()
                 };
-                InteractionOutput {
+                CanvasEffects {
                     events,
                     cursor: self.cursor_hint(),
-                    needs_redraw: changed,
-                    ..InteractionOutput::default()
+                    redraw: changed,
+                    ..CanvasEffects::default()
                 }
             }
             CanvasKeyAction::Nudge { dx, dy, fast } => {
                 if !self.is_idle() || view.selection.nodes.is_empty() || (dx == 0 && dy == 0) {
                     return self.idle_output();
                 }
-                let base_step = if self.config.nudge_step_canvas.is_finite()
-                    && self.config.nudge_step_canvas > 0.0
+                let base_step = if self.profile.gestures.nudge_step_canvas.is_finite()
+                    && self.profile.gestures.nudge_step_canvas > 0.0
                 {
-                    self.config.nudge_step_canvas
+                    self.profile.gestures.nudge_step_canvas
                 } else {
                     10.0
                 };
@@ -150,7 +165,7 @@ impl CanvasController {
                             && source.node(id).is_some_and(|n| policy.node_draggable(&n))
                     })
                     .collect();
-                expand_drag_carry(source, view, policy, self.config, &mut moving_ids);
+                expand_drag_carry(source, view, policy, self.profile.gestures, &mut moving_ids);
                 let origins: Vec<(NodeId, CanvasPoint)> = moving_ids
                     .iter()
                     .copied()
@@ -159,30 +174,40 @@ impl CanvasController {
                 if origins.is_empty() {
                     return self.idle_output();
                 }
-                let delta = clamp_drag_delta_to_extents(source, view, &origins, raw_delta);
-                if delta.x == 0.0 && delta.y == 0.0 {
-                    return self.idle_output();
-                }
-                let moves: Vec<(NodeId, CanvasPoint)> = origins
-                    .iter()
-                    .map(|&(id, pos)| (id, pos.offset(delta)))
-                    .collect();
-                let moved_set: FxHashSet<NodeId> = moves.iter().map(|(id, _)| *id).collect();
-                let mut changes = vec![GraphChange::MoveNodes(moves)];
-                changes.extend(shifted_bent_edge_changes(source, &moved_set, delta));
-                changes.extend(expand_container_changes(
+                let moving: FxHashSet<_> = moving_ids.into_iter().collect();
+                let containers = BTreeMap::new();
+                let Some(delta) = clamp_drag_delta_to_extents(
                     source,
                     view,
                     &origins,
-                    &moved_set,
-                    delta,
-                    &BTreeMap::new(),
-                ));
-                InteractionOutput {
-                    batch: ChangeBatch::new(changes, base_rev),
+                    &moving,
+                    &containers,
+                    raw_delta,
+                )
+                .filter(|&delta| delta != CanvasPoint::default()) else {
+                    return self.idle_output();
+                };
+                let proposed = translated_rects(source, view, &origins, delta);
+                let fitted = expanded_containers(source, view, proposed, &containers);
+                let moves: Vec<_> = origins
+                    .iter()
+                    .filter_map(|&(id, pos)| {
+                        let pos = pos + delta;
+                        (pos.is_finite() && !fitted.contains_key(&id)).then_some((id, pos))
+                    })
+                    .collect();
+                let mut changes = Vec::new();
+                if !moves.is_empty() {
+                    let translated: FxHashSet<_> = moves.iter().map(|&(id, _)| id).collect();
+                    changes.push(GraphChange::MoveNodes(moves));
+                    changes.extend(shifted_bent_edge_changes(source, &translated, delta));
+                }
+                changes.extend(expanded_container_changes(source, &fitted));
+                CanvasEffects {
+                    batch: ChangeBatch::new(changes),
                     cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    ..InteractionOutput::default()
+                    redraw: true,
+                    ..CanvasEffects::default()
                 }
             }
             CanvasKeyAction::NavigateParent
@@ -226,14 +251,14 @@ impl CanvasController {
                 {
                     view.selection.select_node(next, SelectionMode::Replace);
                     view.bring_to_front(next);
-                    return InteractionOutput {
+                    return CanvasEffects {
                         events: vec![CanvasEvent::SelectionChanged {
                             selection: view.selection.clone(),
                             origin: ChangeOrigin::User,
                         }],
                         cursor: self.cursor_hint(),
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
+                        redraw: true,
+                        ..CanvasEffects::default()
                     };
                 }
                 self.idle_output()
@@ -242,14 +267,14 @@ impl CanvasController {
                 if let Some(next) = view.focus_next_node(source, policy, reverse) {
                     view.selection.select_node(next, SelectionMode::Replace);
                     view.bring_to_front(next);
-                    return InteractionOutput {
+                    return CanvasEffects {
                         events: vec![CanvasEvent::SelectionChanged {
                             selection: view.selection.clone(),
                             origin: ChangeOrigin::User,
                         }],
                         cursor: self.cursor_hint(),
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
+                        redraw: true,
+                        ..CanvasEffects::default()
                     };
                 }
                 self.idle_output()
@@ -260,15 +285,15 @@ impl CanvasController {
                 };
                 if view.toggle_view_collapsed(source, current) {
                     let collapsed = view.is_collapsed(current);
-                    return InteractionOutput {
+                    return CanvasEffects {
                         events: vec![CanvasEvent::NodeFoldToggled {
                             node: current,
                             collapsed,
                             view_local: true,
                         }],
                         cursor: self.cursor_hint(),
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
+                        redraw: true,
+                        ..CanvasEffects::default()
                     };
                 }
                 self.idle_output()
@@ -281,28 +306,28 @@ impl CanvasController {
                     return self.idle_output();
                 }
                 if view.set_focus_root(source, Some(current)) {
-                    return InteractionOutput {
+                    return CanvasEffects {
                         events: vec![CanvasEvent::FocusRootChanged {
                             root: Some(current),
                             origin: ChangeOrigin::User,
                         }],
                         cursor: self.cursor_hint(),
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
+                        redraw: true,
+                        ..CanvasEffects::default()
                     };
                 }
                 self.idle_output()
             }
             CanvasKeyAction::ExitFocus => {
                 if view.set_focus_root(source, None) {
-                    return InteractionOutput {
+                    return CanvasEffects {
                         events: vec![CanvasEvent::FocusRootChanged {
                             root: None,
                             origin: ChangeOrigin::User,
                         }],
                         cursor: self.cursor_hint(),
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
+                        redraw: true,
+                        ..CanvasEffects::default()
                     };
                 }
                 self.idle_output()

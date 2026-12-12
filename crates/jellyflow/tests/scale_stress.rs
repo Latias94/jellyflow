@@ -2,12 +2,43 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use jellyflow::{
-    CanvasController, CanvasPoint, CanvasSize, CanvasView, Edge, Graph, GraphPolicy, GraphSource,
-    GraphStore, InteractionConfig, Node, Port, PortCapacity, PortDirection, SelectionMode,
-    ViewPoint, ViewRect, ViewSize,
+    AlignmentAxis, ApplyOutcome, BranchSide, CanvasEngine, CanvasInput, CanvasPoint, CanvasProfile,
+    CanvasSize, CanvasView, ChangeReceipt, ConnectionDecision, ConnectionEndpoint,
+    ConnectionRejection, Edge, EdgeAnchor, EdgeKind, EmphasisMode, FramePlan, Graph, GraphPolicy,
+    GraphSource, GraphStore, HitTarget, InputContext, MiniMapOptions, ModifiersState, Node,
+    NodeEmphasis, NodeId, NodeSizing, PasteOutcome, PointerButton, PointerCaptureEffect,
+    PointerSample, Port, PortCapacity, PortDirection, ResizeHandle, ToolMode, ViewPoint, ViewRect,
+    ViewSize, ViewportTransform, ZoomRange, build_minimap_scene,
 };
 
-fn build_large_grid_dag(cols: usize, rows: usize) -> (GraphStore<String>, Vec<jellyflow::NodeId>) {
+fn pointer(view_pos: ViewPoint, viewport_size: ViewSize, time: f64) -> PointerSample {
+    PointerSample::new(
+        view_pos,
+        PointerButton::Left,
+        ModifiersState::default(),
+        viewport_size,
+        time,
+        1,
+    )
+}
+
+fn frame(
+    engine: &mut CanvasEngine,
+    source: &impl GraphSource,
+    viewport_size: ViewSize,
+) -> FramePlan {
+    let mount = engine.begin_frame(source, viewport_size);
+    engine.finish_frame(source, mount, [])
+}
+
+fn expect_applied(outcome: Option<ApplyOutcome>) -> ChangeReceipt {
+    match outcome {
+        Some(ApplyOutcome::Applied(receipt)) => receipt,
+        other => panic!("expected an applied change, got {other:?}"),
+    }
+}
+
+fn build_large_grid_dag(cols: usize, rows: usize) -> (GraphStore<String>, Vec<NodeId>) {
     let mut graph = Graph::new();
     let mut nodes = Vec::with_capacity(cols * rows);
     let mut ins = Vec::with_capacity(cols * rows);
@@ -91,7 +122,7 @@ fn large_graph_2000_nodes_viewport_culling_typing_fast_path_and_stationary_edge_
     let viewport = ViewRect::new(ViewPoint::new(0.0, 0.0), ViewSize::new(1280.0, 720.0));
     let visible = view.visible_nodes(&store, viewport, 64.0);
     assert!(
-        visible.len() < 40 && visible.len() >= 16,
+        (16..40).contains(&visible.len()),
         "expected ~25 visible nodes in 1280x720 window, got {}",
         visible.len()
     );
@@ -147,50 +178,58 @@ fn large_graph_2000_nodes_viewport_culling_typing_fast_path_and_stationary_edge_
     );
     assert!(stationary_count >= 18);
 
-    // 4. Interactive drag with viewport-culled alignment snap over 2,000 nodes stays fast & accurate
-    let mut ctrl = CanvasController::new(InteractionConfig::default());
-    let policy = store.policy();
-    ctrl.on_node_pointer_down(
-        &store,
-        &mut view,
-        nodes[0],
-        ViewPoint::new(40.0, 40.0),
-        SelectionMode::Replace,
-        &policy,
+    // 4. Time interactive drag with viewport-culled alignment snapping over 2,000 nodes.
+    let mut engine = CanvasEngine::default();
+    let _ = frame(&mut engine, &store, viewport.size);
+    let context = InputContext::default();
+    let down = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(40.0, 40.0), viewport.size, 0.0)),
+        context,
+    );
+    assert_eq!(
+        down.capture,
+        PointerCaptureEffect::Capture(PointerButton::Left)
     );
     let t_drag = Instant::now();
     for step in 1..=20 {
-        let out = ctrl.on_pointer_move(
-            &store,
-            &mut view,
+        let sample = pointer(
             ViewPoint::new(40.0 + step as f32 * 5.0, 40.0 + step as f32 * 3.0),
             viewport.size,
-            &policy,
-            None,
+            f64::from(step) / 60.0,
         );
-        assert!(out.needs_redraw);
+        let effects = engine.dispatch(&mut store, CanvasInput::PointerMove(sample), context);
+        assert!(effects.redraw);
     }
     assert!(
         t_drag.elapsed().as_millis() < 300,
         "20 drag frames over 2000 nodes took {:?}",
         t_drag.elapsed()
     );
-    let up = ctrl.on_pointer_up(
-        &store,
-        &mut view,
-        ViewPoint::new(140.0, 100.0),
-        &policy,
-        None,
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(ViewPoint::new(140.0, 100.0), viewport.size, 0.4)),
+        context,
     );
-    store.apply_changes(up.changes()).unwrap();
-    view.sync_graph(&store);
+    let receipt = expect_applied(up.apply_outcome);
+    assert_eq!(receipt.delta.dirty_nodes, [nodes[0]]);
+    assert!(!receipt.full_resync);
+    assert_eq!(
+        engine.view().node_rect(&store, nodes[0]).unwrap().origin,
+        store.graph().nodes[&nodes[0]].pos
+    );
 
-    // 5. Subgraph copy/paste + single undo on 25-node slice inside 2,000-node graph
-    let slice: Vec<_> = nodes[0..25].to_vec();
-    assert!(store.copy_to_clipboard(slice));
-    let (pasted_nodes, pasted_edges) = store
-        .paste_from_clipboard(CanvasPoint::new(40.0, 40.0))
-        .unwrap();
+    // 5. Copy and paste a 25-node slice, then restore the graph with one undo.
+    assert!(store.copy_to_clipboard(nodes[..25].iter().copied()));
+    let pasted = store.paste_from_clipboard(CanvasPoint::new(40.0, 40.0));
+    let PasteOutcome::Inserted {
+        nodes: pasted_nodes,
+        edges: pasted_edges,
+        ..
+    } = pasted
+    else {
+        panic!("expected a pasted subgraph, got {pasted:?}");
+    };
     assert_eq!(pasted_nodes.len(), 25);
     assert_eq!(pasted_edges.len(), 24);
     assert_eq!(store.graph().nodes.len(), 2_025);
@@ -201,189 +240,161 @@ fn large_graph_2000_nodes_viewport_culling_typing_fast_path_and_stationary_edge_
 
 #[test]
 fn scale_5000_nodes_two_phase_pipeline_emphasis_knife_cut_and_live_port_compat() {
-    use jellyflow::{
-        CanvasEngine, EdgeAnchor, EmphasisMode, MiniMapOptions, MiniMapProjection, NodeEmphasis,
-        PointerButton, RenderLayoutOptions, ToolMode, build_minimap_scene,
-    };
-
-    // 100 x 50 = 5,000 nodes, 9,850 directed edges, 10,000 ports!
+    // 100 x 50 = 5,000 nodes, 9,850 directed edges, and 10,000 ports.
     let (mut store, nodes) = build_large_grid_dag(100, 50);
     assert_eq!(store.graph().nodes.len(), 5_000);
     assert_eq!(store.graph().edges.len(), 9_850);
-
-    // Switch to DAG policy (no cycles) so CycleReachCache actively validates port compatibility.
     store.set_policy(GraphPolicy::dag());
 
-    let mut engine = CanvasEngine::new(InteractionConfig::shader_graph());
+    let mut engine = CanvasEngine::new(CanvasProfile::shader_graph());
     engine.sync(&store);
-
     let vp_size = ViewSize::new(1440.0, 900.0);
-    let opts = RenderLayoutOptions::default().with_viewport_size(vp_size);
-    let policy = store.policy();
+    let context = InputContext::default();
 
-    // 1. Two-phase frame planning on 5,000 nodes virtualizes >98% of cards cleanly.
+    // The two-phase frame virtualizes over 98% of cards in this viewport.
     let t_frame = Instant::now();
-    let (presentation, layout_plan) = engine.plan_frame(&store, &policy, opts);
-    let edge_plan = engine.plan_edges_from_layout(&store, vp_size, &presentation, &layout_plan);
+    let mount = engine.begin_frame(&store, vp_size);
+    let mounted = mount.foreground_nodes.len();
+    let scene = engine.finish_frame(&store, mount, []);
     let frame_elapsed = t_frame.elapsed();
     assert!(
-        layout_plan.foreground_nodes.len() < 75 && layout_plan.foreground_nodes.len() >= 15,
-        "expected ~35 visible nodes in 1440x900 viewport, got {}",
-        layout_plan.foreground_nodes.len()
+        (15..75).contains(&mounted),
+        "expected about 35 visible nodes, got {mounted}"
     );
-    assert!(
-        edge_plan.resting_edges.len() + edge_plan.elevated_edges.len() < 250,
-        "expected < 250 visible culled edges"
-    );
+    assert_eq!(scene.foreground_nodes.len(), mounted);
+    assert!(scene.edge_plan.resting_edges.len() + scene.edge_plan.elevated_edges.len() < 250);
     assert!(
         frame_elapsed.as_millis() < 250,
         "5,000-node two-phase frame plan took {frame_elapsed:?}"
     );
 
-    // 2. SelectionLineage emphasis highlights upstream/downstream subgraph and elevates those edges.
     let focus_node = nodes[2 * 100 + 2];
-    engine
-        .view
-        .selection
-        .select_node(focus_node, SelectionMode::Replace);
-    engine
-        .view
-        .set_emphasis_mode(EmphasisMode::selection_lineage(true, true));
-    let (emph_pres, emph_layout) = engine.plan_frame(&store, &policy, opts);
-    let emph_edges = engine.plan_edges_from_layout(&store, vp_size, &emph_pres, &emph_layout);
+    engine.select_node(&store, Some(focus_node));
+    engine.set_emphasis_mode(EmphasisMode::selection_lineage(true, true));
+    let emphasized = frame(&mut engine, &store, vp_size);
     assert!(
-        emph_layout
+        emphasized
             .foreground_nodes
             .iter()
             .any(|n| n.id == focus_node && n.emphasis == NodeEmphasis::Highlighted)
     );
     assert!(
-        emph_layout
+        emphasized
             .foreground_nodes
             .iter()
-            .any(|n| n.emphasis == NodeEmphasis::Dimmed),
-        "nodes outside focus_node lineage must be Dimmed"
+            .any(|n| n.emphasis == NodeEmphasis::Dimmed)
     );
     assert!(
-        !emph_edges.elevated_edges.is_empty(),
-        "highlighted lineage edges must elevate above dimmed background edges"
+        !emphasized.edge_plan.elevated_edges.is_empty(),
+        "lineage edges must be elevated"
     );
-    let proj = MiniMapProjection::build(
-        MiniMapProjection::world_bounds(&store, &engine.view, &emph_pres, vp_size).unwrap(),
-        ViewRect::new(ViewPoint::new(0.0, 0.0), ViewSize::new(200.0, 140.0)),
-        8.0,
-    )
-    .unwrap();
     let minimap = build_minimap_scene(
         &store,
-        &engine.view,
-        &emph_pres,
+        engine.view(),
+        &emphasized.presentation,
         vp_size,
-        proj,
+        emphasized
+            .minimap_projection
+            .expect("minimap projection for the grid"),
         MiniMapOptions::default(),
     );
     assert_eq!(minimap.nodes.len(), 5_000);
     assert!(minimap.edges.len() <= 2_000, "minimap edge cap must hold");
 
-    // 3. Live port compatibility with CycleReachCache rejects upstream ancestor ports in O(1).
-    let out_port = store
-        .graph()
-        .ports
-        .values()
-        .find(|p| p.node == focus_node && p.direction == PortDirection::Out)
-        .unwrap()
-        .id;
-    let ancestor_in_port = store
-        .graph()
-        .ports
-        .values()
-        .find(|p| p.node == nodes[0] && p.direction == PortDirection::In)
-        .unwrap()
-        .id;
-    let downstream_in_port = store
-        .graph()
-        .ports
-        .values()
-        .find(|p| p.node == nodes[4 * 100 + 4] && p.direction == PortDirection::In)
-        .unwrap()
-        .id;
-    let start_vp = engine
-        .view
-        .viewport
-        .screen_point_for_canvas(CanvasPoint::new(760.0, 368.0))
-        .unwrap();
-    {
-        let jellyflow::CanvasEngine { view, session } = &mut engine;
-        let _ = session.on_port_pointer_down(&store, view, out_port, start_vp, &policy, None);
-    }
-    assert_eq!(
-        engine
-            .session
-            .controller()
-            .port_compatibility(&store, ancestor_in_port, &policy, None),
-        Some(false),
-        "connecting to ancestor port on 5,000-node DAG must be rejected as cycle-forming"
-    );
-    assert_eq!(
-        engine
-            .session
-            .controller()
-            .port_compatibility(&store, downstream_in_port, &policy, None),
-        Some(true),
-        "connecting to downstream port on 5,000-node DAG must be allowed"
-    );
-    let _ = engine.session.on_cancel();
-
-    // 4. Knife Cut severs visible edges cleanly and restores all 9,850 edges in 1 Undo.
-    engine.view.set_emphasis_mode(EmphasisMode::None);
-    engine.session.set_tool_mode(ToolMode::Cut);
-    let cut_effects = {
-        let jellyflow::CanvasEngine { view, session } = &mut engine;
-        let _ = session.on_canvas_pointer_down(
-            &store,
-            view,
-            PointerButton::Left,
-            ViewPoint::new(240.0, 10.0),
-            jellyflow::ModifiersState::default(),
-            &policy,
-        );
-        let _ = session.on_pointer_move(
-            &store,
-            view,
-            ViewPoint::new(240.0, 620.0),
-            vp_size,
-            &policy,
-            None,
-        );
-        session.on_pointer_up(
-            &store,
-            view,
-            Some(PointerButton::Left),
-            ViewPoint::new(240.0, 620.0),
-            &policy,
-            None,
-        )
+    // Start a real wire at a port, then query compatibility from the active gesture's cycle cache.
+    let port_on = |node, direction| {
+        store
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == node && port.direction == direction)
+            .unwrap()
+            .id
     };
-    assert!(
-        !cut_effects.changes().is_empty(),
-        "vertical knife slash across column 0->1 gap must slice edges"
+    let out_port = port_on(focus_node, PortDirection::Out);
+    let ancestor_in = port_on(nodes[0], PortDirection::In);
+    let downstream_in = port_on(nodes[4 * 100 + 4], PortDirection::In);
+    let screen_port = |port| {
+        engine
+            .viewport()
+            .screen_point_for_canvas(engine.view().port_anchor(&store, port).unwrap().point)
+            .unwrap()
+    };
+    let start = screen_port(out_port);
+    let ancestor_pos = screen_port(ancestor_in);
+    let downstream_pos = screen_port(downstream_in);
+    assert_eq!(
+        emphasized.hit_plan.pick(engine.view(), &store, start),
+        HitTarget::Port(out_port)
     );
-    let _ = EdgeAnchor::default();
-    let report = store.apply_change_batch(&cut_effects.batch);
-    assert!(report.applied && !report.summary.removed_edges.is_empty());
-    assert!(store.graph().edges.len() < 9_850);
+    let down = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(start, vp_size, 1.0)),
+        context,
+    );
+    assert_eq!(
+        down.capture,
+        PointerCaptureEffect::Capture(PointerButton::Left)
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(ancestor_pos, vp_size, 1.1)),
+        context,
+    );
+    assert_eq!(engine.port_compatibility(&store, ancestor_in), Some(false));
+    assert!(
+        matches!(engine.presentation(&store).connection_preview.unwrap().target,
+            Some((endpoint, ConnectionDecision::Rejected(ConnectionRejection::CycleDetected)))
+                if endpoint.anchor == EdgeAnchor::Port(ancestor_in)
+        )
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(downstream_pos, vp_size, 1.2)),
+        context,
+    );
+    assert_eq!(engine.port_compatibility(&store, downstream_in), Some(true));
+    assert!(
+        matches!(engine.presentation(&store).connection_preview.unwrap().target,
+            Some((endpoint, decision)) if endpoint.anchor == EdgeAnchor::Port(downstream_in) && decision.is_allowed()
+        )
+    );
+    engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
+    assert_eq!(engine.port_compatibility(&store, downstream_in), None);
+    assert_eq!(store.graph().edges.len(), 9_850);
+
+    engine.set_emphasis_mode(EmphasisMode::None);
+    engine.set_tool_mode(ToolMode::Cut);
+    let start = ViewPoint::new(240.0, 10.0);
+    let end = ViewPoint::new(240.0, 620.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(start, vp_size, 2.0)),
+        context,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(end, vp_size, 2.1)),
+        context,
+    );
+    let cut = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(end, vp_size, 2.2)),
+        context,
+    );
+    let receipt = expect_applied(cut.apply_outcome);
+    assert!(!receipt.delta.removed_edges.is_empty());
+    assert_eq!(receipt.summary.removed_edges, receipt.delta.removed_edges);
+    assert_eq!(
+        store.graph().edges.len(),
+        9_850 - receipt.delta.removed_edges.len()
+    );
     assert!(store.undo());
     assert_eq!(store.graph().edges.len(), 9_850);
 }
 
 #[test]
 fn deterministic_chaos_fuzz_1500_ops_preserves_invariants() {
-    use jellyflow::{
-        BranchSide, CanvasEngine, ConnectionEndpoint, EdgeAnchor, EdgeKind, EmphasisMode,
-        MiniMapOptions, MiniMapProjection, ModifiersState, NodeSizing, PointerButton,
-        RenderLayoutOptions, ToolMode, ViewportTransform, build_minimap_scene,
-    };
-
     struct Rng(u64);
     impl Rng {
         fn next_u64(&mut self) -> u64 {
@@ -450,7 +461,7 @@ fn deterministic_chaos_fuzz_1500_ops_preserves_invariants() {
         let nid = graph.add_node(n);
         let p_in = graph
             .add_port(Port::new(nid, "in", PortDirection::In).with_capacity(PortCapacity::Multi));
-        let p_out = graph.add_port(Port::new(nid, "out", PortDirection::Out));
+        graph.add_port(Port::new(nid, "out", PortDirection::Out));
         if i > 0 && i % 3 != 0 {
             let prev = node_ids[node_ids.len() - 1];
             if let Some(prev_out) = graph
@@ -459,7 +470,6 @@ fn deterministic_chaos_fuzz_1500_ops_preserves_invariants() {
                 .find(|p| p.node == prev && p.direction == PortDirection::Out)
                 .map(|p| p.id)
             {
-                let _ = (p_out, prev_out);
                 graph.add_edge(Edge::between_ports(prev, prev_out, nid, p_in));
             }
         }
@@ -467,16 +477,20 @@ fn deterministic_chaos_fuzz_1500_ops_preserves_invariants() {
     }
 
     let mut store = GraphStore::new(graph).with_policy(GraphPolicy::dag());
-    let mut engine = CanvasEngine::new(InteractionConfig::mindmap());
+    let mut profile = CanvasProfile::mindmap();
+    profile.camera.zoom_range = ZoomRange::new(0.05, 4.0);
+    profile.scene.overview_zoom = Some(0.26);
+    profile.scene.minimap_size = ViewSize::new(180.0, 120.0);
+    // Exercise semantic drop handling for groups as well as for single cards.
+    profile.drop.single_node_reparent_only = false;
+    profile.drop.single_node_merge_only = false;
+    let mut engine = CanvasEngine::new(profile);
     engine.sync(&store);
-
     let vp_size = ViewSize::new(1280.0, 800.0);
-    let opts = RenderLayoutOptions::default()
-        .with_viewport_size(vp_size)
-        .with_lod_thresholds(Some(0.50), Some(0.26));
+    let context = InputContext::default();
+    let mut applied_drags = 0;
 
     for step in 0..1_500 {
-        let policy = store.policy();
         let all_nodes: Vec<_> = store.graph().nodes.keys().copied().collect();
         let all_edges: Vec<_> = store.graph().edges.keys().copied().collect();
         let op = rng.usize(16);
@@ -606,119 +620,109 @@ fn deterministic_chaos_fuzz_1500_ops_preserves_invariants() {
                 let _ = store.redo();
             }
             9 => {
-                // Toggle view-local collapse on random node.
                 if !all_nodes.is_empty() {
-                    let nid = all_nodes[rng.usize(all_nodes.len())];
-                    let collapsed = engine.view.is_collapsed(nid);
-                    engine
-                        .view
-                        .set_view_collapsed(&store, nid, Some(!collapsed));
+                    let node = all_nodes[rng.usize(all_nodes.len())];
+                    engine.toggle_view_collapsed(&store, node);
                 }
             }
             10 => {
-                // Toggle focus root hoist on/off.
-                if rng.bool() && !all_nodes.is_empty() {
-                    let nid = all_nodes[rng.usize(all_nodes.len())];
-                    engine.view.set_focus_root(&store, Some(nid));
-                } else {
-                    engine.view.set_focus_root(&store, None);
-                }
+                let root = (rng.bool() && !all_nodes.is_empty())
+                    .then(|| all_nodes[rng.usize(all_nodes.len())]);
+                engine.set_focus_root(&store, root);
             }
             11 => {
-                // Switch EmphasisMode across all variants.
                 let mode = match rng.usize(4) {
                     0 => EmphasisMode::None,
                     1 => EmphasisMode::selection_neighborhood(1 + rng.usize(2)),
                     2 => EmphasisMode::selection_lineage(rng.bool(), rng.bool()),
-                    _ => {
-                        let subset = all_nodes.iter().take(4).copied();
-                        EmphasisMode::custom_nodes(subset)
-                    }
+                    _ => EmphasisMode::custom_nodes(all_nodes.iter().take(4).copied()),
                 };
-                engine.view.set_emphasis_mode(mode);
+                engine.set_emphasis_mode(mode);
             }
             12 => {
-                // Extreme zoom & pan sweeps (`0.05..4.0`).
+                // Sweep the full zoom range and pan through negative coordinates.
                 let zoom = rng.f32_range(0.05, 4.0);
                 let pan = CanvasPoint::new(
                     rng.f32_range(-3000.0, 3000.0),
                     rng.f32_range(-2000.0, 2000.0),
                 );
-                if let Some(vp) = ViewportTransform::new(pan, zoom) {
-                    let jellyflow::CanvasEngine { view, session } = &mut engine;
-                    let _ = session.set_viewport(view, vp);
-                }
+                engine.set_viewport(ViewportTransform::new(pan, zoom).unwrap());
             }
             13 => {
-                // Interactive drag with random Shift/Alt modifiers!
-                if !all_nodes.is_empty() {
-                    let nid = all_nodes[rng.usize(all_nodes.len())];
-                    let mods = ModifiersState {
-                        shift: rng.bool(),
-                        alt: rng.bool(),
-                        ..ModifiersState::default()
-                    };
-                    let p0 = ViewPoint::new(rng.f32_range(40.0, 800.0), rng.f32_range(40.0, 600.0));
-                    let p1 = ViewPoint::new(
-                        p0.x + rng.f32_range(-160.0, 160.0),
-                        p0.y + rng.f32_range(-160.0, 160.0),
-                    );
-                    let effects = {
-                        let jellyflow::CanvasEngine { view, session } = &mut engine;
-                        let _ = session.on_node_drag_down(&store, view, nid, p0, mods, &policy);
-                        let _ = session.on_pointer_move_with_modifiers(
-                            &store, view, p1, vp_size, mods, &policy, None,
+                // Choose a point the engine actually picks as a card, including during animations.
+                if engine.is_content_offscreen(vp_size) {
+                    engine.back_to_content(&store, vp_size, 32.0, None);
+                }
+                let scene = frame(&mut engine, &store, vp_size);
+                let points: Vec<_> = scene
+                    .foreground_nodes
+                    .iter()
+                    .filter_map(|card| {
+                        let center = ViewPoint::new(
+                            card.screen_top_left.x + card.screen_size.width * 0.5,
+                            card.screen_top_left.y + card.screen_size.height * 0.5,
                         );
-                        session.on_pointer_up(
-                            &store,
-                            view,
-                            Some(PointerButton::Left),
-                            p1,
-                            &policy,
-                            None,
-                        )
-                    };
-                    if !effects.changes().is_empty() {
-                        let _ = store.apply_change_batch(&effects.batch);
+                        ((0.0..vp_size.width).contains(&center.x)
+                            && (0.0..vp_size.height).contains(&center.y)
+                            && scene.hit_plan.pick(engine.view(), &store, center)
+                                == HitTarget::Node(card.id))
+                        .then_some(center)
+                    })
+                    .collect();
+                if let Some(&start) = points.get(rng.usize(points.len())) {
+                    let time = f64::from(step);
+                    let mut sample = pointer(start, vp_size, time);
+                    sample.modifiers.shift = rng.bool();
+                    sample.modifiers.alt = rng.bool();
+                    let down =
+                        engine.dispatch(&mut store, CanvasInput::PointerDown(sample), context);
+                    assert_eq!(
+                        down.capture,
+                        PointerCaptureEffect::Capture(PointerButton::Left),
+                        "drag capture at chaos step {step}"
+                    );
+                    sample.view_pos = ViewPoint::new(
+                        start.x + rng.f32_range(-160.0, 160.0),
+                        start.y + rng.f32_range(-160.0, 160.0),
+                    );
+                    sample.timestamp_secs = time + 0.1;
+                    engine.dispatch(&mut store, CanvasInput::PointerMove(sample), context);
+                    sample.timestamp_secs = time + 0.2;
+                    let up = engine.dispatch(&mut store, CanvasInput::PointerUp(sample), context);
+                    if let Some(ApplyOutcome::Applied(receipt)) = up.apply_outcome {
+                        applied_drags += 1;
+                        assert_eq!(receipt.document, store.source_id());
+                        assert_eq!(receipt.revisions, store.revisions());
                     }
                 }
             }
             14 => {
-                // Knife Cut sweep across random line.
-                engine.session.set_tool_mode(ToolMode::Cut);
-                let p0 = ViewPoint::new(rng.f32_range(20.0, 900.0), rng.f32_range(20.0, 700.0));
-                let p1 = ViewPoint::new(rng.f32_range(20.0, 900.0), rng.f32_range(20.0, 700.0));
-                let effects = {
-                    let jellyflow::CanvasEngine { view, session } = &mut engine;
-                    let _ = session.on_canvas_pointer_down(
-                        &store,
-                        view,
-                        PointerButton::Left,
-                        p0,
-                        ModifiersState::default(),
-                        &policy,
-                    );
-                    let _ = session.on_pointer_move(&store, view, p1, vp_size, &policy, None);
-                    session.on_pointer_up(
-                        &store,
-                        view,
-                        Some(PointerButton::Left),
-                        p1,
-                        &policy,
-                        None,
-                    )
-                };
-                if !effects.changes().is_empty() {
-                    let _ = store.apply_change_batch(&effects.batch);
-                }
-                engine.session.set_tool_mode(ToolMode::Select);
+                engine.set_tool_mode(ToolMode::Cut);
+                let start = ViewPoint::new(rng.f32_range(20.0, 900.0), rng.f32_range(20.0, 700.0));
+                let end = ViewPoint::new(rng.f32_range(20.0, 900.0), rng.f32_range(20.0, 700.0));
+                let time = f64::from(step);
+                engine.dispatch(
+                    &mut store,
+                    CanvasInput::PointerDown(pointer(start, vp_size, time)),
+                    context,
+                );
+                engine.dispatch(
+                    &mut store,
+                    CanvasInput::PointerMove(pointer(end, vp_size, time + 0.1)),
+                    context,
+                );
+                engine.dispatch(
+                    &mut store,
+                    CanvasInput::PointerUp(pointer(end, vp_size, time + 0.2)),
+                    context,
+                );
+                engine.set_tool_mode(ToolMode::Select);
             }
             _ => {
-                let _ = engine.session.on_cancel();
+                engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
             }
         }
 
-        // Invariant checks after every chaotic mutation!
         assert!(
             store.graph().validate().is_ok(),
             "graph validation failed at chaos step {step}: {:?}",
@@ -726,74 +730,71 @@ fn deterministic_chaos_fuzz_1500_ops_preserves_invariants() {
         );
         engine.sync(&store);
         assert!(
-            engine.view.viewport.is_valid(),
+            engine.viewport().is_valid(),
             "viewport became invalid at chaos step {step}"
         );
+        assert_eq!(
+            engine.captured_button(),
+            None,
+            "pointer left captured at chaos step {step}"
+        );
+        if engine.needs_tick() {
+            engine.dispatch(
+                &mut store,
+                CanvasInput::Tick {
+                    dt_secs: 1.0 / 60.0,
+                },
+                context,
+            );
+        }
 
-        // Run full two-phase scene plan + minimap every 15 steps to assert zero panics/NaNs.
+        // Exercise the complete frame and minimap every 15 steps.
         if step % 15 == 0 {
-            let (pres, layout_plan) = engine.plan_frame(&store, &policy, opts);
-            let _edge_plan = engine.plan_edges_from_layout(&store, vp_size, &pres, &layout_plan);
-            for item in layout_plan
-                .backdrop_nodes
-                .iter()
-                .chain(layout_plan.foreground_nodes.iter())
-            {
+            let scene = frame(&mut engine, &store, vp_size);
+            for item in scene.backdrop_nodes.iter().chain(&scene.foreground_nodes) {
                 assert!(
-                    item.screen_top_left.is_finite() && item.screen_size.width.is_finite(),
-                    "non-finite node layout item at step {step}"
+                    item.screen_rect().is_positive_finite(),
+                    "invalid node layout item at step {step}"
                 );
             }
-            if let Some(world) =
-                MiniMapProjection::world_bounds(&store, &engine.view, &pres, vp_size)
-                && let Some(proj) = MiniMapProjection::build(
-                    world,
-                    ViewRect::new(ViewPoint::new(0.0, 0.0), ViewSize::new(180.0, 120.0)),
-                    6.0,
-                )
-            {
-                let mm = build_minimap_scene(
+            if let Some(projection) = scene.minimap_projection {
+                let minimap = build_minimap_scene(
                     &store,
-                    &engine.view,
-                    &pres,
+                    engine.view(),
+                    &scene.presentation,
                     vp_size,
-                    proj,
+                    projection,
                     MiniMapOptions::default(),
                 );
-                for r in mm.nodes.iter().chain(mm.containers.iter()) {
+                for item in minimap.nodes.iter().chain(&minimap.containers) {
                     assert!(
-                        r.rect.origin.is_finite()
-                            && r.rect.size.width.is_finite()
-                            && r.rect.size.height.is_finite(),
-                        "non-finite minimap rect at step {step}"
+                        item.rect.is_positive_finite(),
+                        "invalid minimap rect at step {step}"
                     );
                 }
             }
         }
     }
+    assert!(
+        applied_drags > 0,
+        "the chaos run must commit real pointer drags"
+    );
 
-    // Settle all gestures & animators and assert strict zero idle frame ticks!
-    let _ = engine.session.on_cancel();
+    engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
     for _ in 0..40 {
-        let jellyflow::CanvasEngine { view, session } = &mut engine;
-        if !session.needs_tick() {
+        if !engine.needs_tick() {
             break;
         }
-        let _ = session.on_tick(&store, view, 0.05, vp_size, &store.policy(), None);
+        engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.05 }, context);
     }
     assert!(
-        !engine.session.needs_tick(),
-        "CanvasInputSession must return to zero idle ticks after cancel + settle"
+        !engine.needs_tick(),
+        "the engine must settle to zero idle ticks"
     );
 }
 
 #[test]
 fn ux_primitives_drag_z_lift_shift_alt_modifiers_and_atomic_dissolve_node() {
-    use jellyflow::{
-        AlignmentAxis, CanvasEngine, EdgeAnchor, EdgeKind, ModifiersState, NodeSizing,
-        RenderLayoutOptions, ResizeHandle,
-    };
-
     let mut graph = Graph::<String, (), &'static str>::new();
     let mut a_node = Node::new("n", CanvasPoint::new(100.0, 100.0), "A".into())
         .with_sizing(NodeSizing::fixed(200.0, 100.0));
@@ -816,9 +817,12 @@ fn ux_primitives_drag_z_lift_shift_alt_modifiers_and_atomic_dissolve_node() {
     let b_out = graph.add_port(Port::with_data(b, "out", PortDirection::Out, "f32"));
     let c_in = graph.add_port(Port::with_data(c, "in", PortDirection::In, "f32"));
     let d_in = graph.add_port(Port::with_data(d, "in", PortDirection::In, "f32"));
-    graph.add_edge(Edge::between_ports(a, a_out, b, b_in));
-    graph.add_edge(Edge::between_ports(b, b_out, c, c_in));
-    graph.add_edge(Edge::between_ports(b, b_out, d, d_in));
+    let mut original_edges = [
+        graph.add_edge(Edge::between_ports(a, a_out, b, b_in)),
+        graph.add_edge(Edge::between_ports(b, b_out, c, c_in)),
+        graph.add_edge(Edge::between_ports(b, b_out, d, d_in)),
+    ];
+    original_edges.sort_unstable();
 
     let mut store = GraphStore::new(graph)
         .with_policy(GraphPolicy::dag())
@@ -831,144 +835,141 @@ fn ux_primitives_drag_z_lift_shift_alt_modifiers_and_atomic_dissolve_node() {
                 Err("type mismatch".into())
             }
         });
-    let mut cfg = InteractionConfig::default();
-    cfg.grid_snap = Some(CanvasSize::new(50.0, 50.0));
-    let mut engine = CanvasEngine::new(cfg);
-    engine.sync(&store);
+    let mut profile = CanvasProfile::spatial_hypertext();
+    profile.gestures.grid_snap = Some(CanvasSize::new(50.0, 50.0));
+    let mut engine = CanvasEngine::new(profile);
     let vp_size = ViewSize::new(1280.0, 800.0);
-    let policy = store.policy();
+    let context = InputContext::default();
+    let _ = frame(&mut engine, &store, vp_size);
 
-    // 1. Shift-drag locks movement to horizontal axis, emits horizontal guide, AND lifts dragged
-    //    node `a` to the tail of `foreground_nodes` above stationary cards!
-    let _ = engine.view.bring_to_front(d);
-    let shift_mods = ModifiersState {
-        shift: true,
-        ..ModifiersState::default()
-    };
-    {
-        let jellyflow::CanvasEngine { view, session } = &mut engine;
-        let _ = session.on_node_drag_down(
-            &store,
-            view,
-            a,
-            ViewPoint::new(150.0, 150.0),
-            shift_mods,
-            &policy,
-        );
-        let _ = session.on_pointer_move_with_modifiers(
-            &store,
-            view,
-            ViewPoint::new(260.0, 185.0),
-            vp_size,
-            shift_mods,
-            &policy,
-            None,
-        );
-    }
-    let (drag_pres, drag_plan) = engine.plan_frame(
-        &store,
-        &policy,
-        RenderLayoutOptions::default().with_viewport_size(vp_size),
+    // Put D above A using a regular click, then clear selection before the Shift-drag.
+    let front = ViewPoint::new(800.0, 270.0);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(front, vp_size, 1.0)),
+        context,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(front, vp_size, 1.1)),
+        context,
     );
     assert_eq!(
-        drag_pres.drag_delta.y, 0.0,
-        "Shift-drag must strictly lock Y axis to 0 when |dx| > |dy|"
+        frame(&mut engine, &store, vp_size)
+            .foreground_nodes
+            .last()
+            .map(|n| n.id),
+        Some(d)
+    );
+    engine.select_node(&store, None);
+
+    let mut sample = pointer(ViewPoint::new(150.0, 150.0), vp_size, 2.0);
+    sample.modifiers.shift = true;
+    engine.dispatch(&mut store, CanvasInput::PointerDown(sample), context);
+    sample.view_pos = ViewPoint::new(260.0, 185.0);
+    sample.timestamp_secs = 2.1;
+    engine.dispatch(&mut store, CanvasInput::PointerMove(sample), context);
+    let live = frame(&mut engine, &store, vp_size);
+    assert_eq!(
+        live.presentation.drag_delta.y, 0.0,
+        "Shift locks the horizontal drag axis"
     );
     assert!(
-        drag_pres
+        live.presentation
             .alignment_guides
             .iter()
-            .any(|g| g.axis == AlignmentAxis::Horizontal),
-        "Shift-drag must emit an axis-lock alignment guide"
+            .any(|guide| guide.axis == AlignmentAxis::Horizontal)
     );
     assert_eq!(
-        drag_plan.foreground_nodes.last().map(|n| n.id),
+        live.foreground_nodes.last().map(|n| n.id),
         Some(a),
-        "actively dragged node must be elevated to the tail of foreground_nodes"
+        "the dragged card paints on top"
     );
 
-    // 2. Alt-drag bypasses 50px grid snap for exact pixel positioning!
-    let alt_mods = ModifiersState {
-        alt: true,
-        ..ModifiersState::default()
-    };
-    {
-        let jellyflow::CanvasEngine { view, session } = &mut engine;
-        let _ = session.on_pointer_move_with_modifiers(
-            &store,
-            view,
-            ViewPoint::new(167.0, 163.0),
-            vp_size,
-            alt_mods,
-            &policy,
-            None,
-        );
-    }
-    let alt_delta = engine.session.presentation(&store, &engine.view).drag_delta;
+    sample.view_pos = ViewPoint::new(167.0, 163.0);
+    sample.modifiers.shift = false;
+    sample.modifiers.alt = true;
+    sample.timestamp_secs = 2.2;
+    engine.dispatch(&mut store, CanvasInput::PointerMove(sample), context);
+    let delta = engine.presentation(&store).drag_delta;
     assert!(
-        (alt_delta.x - 17.0).abs() < 0.01 && (alt_delta.y - 13.0).abs() < 0.01,
-        "Alt-drag must bypass 50px grid snap, got {alt_delta:?}"
+        (delta.x - 17.0).abs() < 0.01 && (delta.y - 13.0).abs() < 0.01,
+        "Alt-drag bypasses the 50px grid, got {delta:?}"
     );
-    let _ = engine.session.on_cancel();
+    let canceled = engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
+    assert_eq!(canceled.capture, PointerCaptureEffect::Release);
+    assert!(canceled.apply_outcome.is_none());
+    assert_eq!(store.graph().nodes[&a].pos, CanvasPoint::new(100.0, 100.0));
 
-    // 3. Shift corner resize preserves initial 2:1 aspect ratio!
-    {
-        let jellyflow::CanvasEngine { view, session } = &mut engine;
-        let _ = session.on_resize_handle_down(
-            &store,
-            view,
-            a,
-            ResizeHandle::BottomRight,
-            ViewPoint::new(300.0, 200.0),
-            &policy,
-        );
-        let _ = session.on_pointer_move_with_modifiers(
-            &store,
-            view,
-            ViewPoint::new(400.0, 212.0),
-            vp_size,
-            shift_mods,
-            &policy,
-            None,
-        );
-    }
+    let resting = frame(&mut engine, &store, vp_size);
+    let corner = resting
+        .resize_handles
+        .iter()
+        .find(|handle| handle.node == a && handle.handle == ResizeHandle::BottomRight)
+        .expect("card A has a bottom-right resize handle")
+        .screen_pos;
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(corner, vp_size, 3.0)),
+        context,
+    );
+    let mut sample = pointer(
+        ViewPoint::new(corner.x + 100.0, corner.y + 12.0),
+        vp_size,
+        3.1,
+    );
+    sample.modifiers.shift = true;
+    engine.dispatch(&mut store, CanvasInput::PointerMove(sample), context);
     let resized = engine
-        .session
-        .presentation(&store, &engine.view)
+        .presentation(&store)
         .resizing_node
-        .expect("resizing preview active")
+        .expect("live corner resize")
         .rect
         .size;
-    let ratio = resized.width / resized.height;
     assert!(
-        (ratio - 2.0).abs() < 0.05,
-        "Shift corner resize must preserve 2:1 aspect ratio, got {resized:?} (ratio {ratio})"
+        (resized.width / resized.height - 2.0).abs() < 0.05,
+        "Shift preserves the 2:1 aspect ratio: {resized:?}"
     );
-    let _ = engine.session.on_cancel();
+    let canceled = engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
+    assert_eq!(canceled.capture, PointerCaptureEffect::Release);
+    assert!(canceled.apply_outcome.is_none());
+    assert_eq!(
+        store.graph().nodes[&a].sizing,
+        NodeSizing::fixed(200.0, 100.0)
+    );
 
-    // 4. Atomic `dissolve_node(b)`: removes `b`, promotes branch child `c` to `None`, bridges
-    //    `a -> c` AND `a -> d`, and restores everything in 1 atomic Undo!
-    let bridged = store.dissolve_node(b).expect("dissolve middle node B");
-    assert_eq!(bridged.len(), 2, "must bridge both fan-out targets C and D");
+    // Dissolve B, promote C, bridge both fan-out targets, and undo the change atomically.
+    let outcome = engine.dissolve_node(&mut store, b);
+    let ApplyOutcome::Applied(receipt) = outcome else {
+        panic!("expected to dissolve B, got {outcome:?}");
+    };
+    assert_eq!(receipt.delta.removed_nodes, [b]);
+    assert_eq!(receipt.delta.removed_edges, original_edges);
+    assert_eq!(receipt.delta.added_edges.len(), 2);
+    assert_eq!(receipt.summary.added_edges, receipt.delta.added_edges);
+    assert_eq!(receipt.summary.removed_edges, original_edges);
+    assert!(receipt.delta.hierarchy_changed);
     assert!(!store.graph().nodes.contains_key(&b));
     assert_eq!(store.graph().nodes[&c].branch_parent, None);
-    assert!(
-        store
-            .graph()
-            .edges
-            .values()
-            .any(|e| { e.source == a && e.target == c && e.kind == EdgeKind::Flow })
-    );
-    assert!(
-        store
-            .graph()
-            .edges
-            .values()
-            .any(|e| { e.source == a && e.target == d && e.kind == EdgeKind::Flow })
-    );
+    let targets: BTreeSet<_> = receipt
+        .delta
+        .added_edges
+        .iter()
+        .map(|edge| {
+            let facts = &store.graph().edges[edge];
+            assert_eq!(facts.source, a);
+            assert_eq!(facts.kind, EdgeKind::Flow);
+            facts.target
+        })
+        .collect();
+    assert_eq!(targets, BTreeSet::from([c, d]));
 
     assert!(store.undo());
     assert!(store.graph().nodes.contains_key(&b));
     assert_eq!(store.graph().nodes[&c].branch_parent, Some(b));
-    assert_eq!(store.graph().edges.len(), 3);
+    assert_eq!(
+        store.graph().edges.keys().copied().collect::<Vec<_>>(),
+        original_edges
+    );
+    assert!(!store.undo());
 }

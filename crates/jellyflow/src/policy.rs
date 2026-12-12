@@ -22,6 +22,9 @@ pub enum ConnectionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GraphPolicy {
+    /// Global user editing restriction, independent of per-node and per-edge capabilities.
+    #[serde(default)]
+    pub read_only: bool,
     pub connection_mode: ConnectionMode,
     pub allow_cycles: bool,
     /// When `false` (default), `EdgeKind::Reference` cross-links bypass DAG cycle rejection so
@@ -39,30 +42,16 @@ pub struct GraphPolicy {
 
 impl Default for GraphPolicy {
     fn default() -> Self {
-        Self {
-            connection_mode: ConnectionMode::Strict,
-            allow_cycles: true,
-            enforce_cycles_on_reference: false,
-            allow_self_loops: false,
-            allow_duplicate_node_edges: true,
-            replace_on_single_capacity: true,
-            default_draggable: true,
-            default_selectable: true,
-            default_deletable: true,
-            default_resizable: false,
-            default_reconnectable: EdgeReconnectable::Both,
-        }
+        Self::editable_default()
     }
 }
 
 impl GraphPolicy {
-    /// Strict acyclic port-graph policy ideal for Shader Graphs, Blueprints, and AI DAGs
-    /// (`allow_cycles = false`, `allow_self_loops = false`, `replace_on_single_capacity = true`).
-    #[must_use]
-    pub const fn dag() -> Self {
+    const fn editable_default() -> Self {
         Self {
+            read_only: false,
             connection_mode: ConnectionMode::Strict,
-            allow_cycles: false,
+            allow_cycles: true,
             enforce_cycles_on_reference: false,
             allow_self_loops: false,
             allow_duplicate_node_edges: true,
@@ -75,22 +64,35 @@ impl GraphPolicy {
         }
     }
 
-    /// Read-only inspection policy allowing selection and navigation without mutating topology.
+    /// Strict acyclic port-graph policy ideal for Shader Graphs, Blueprints, and AI DAGs
+    /// (`allow_cycles = false`, `allow_self_loops = false`, `replace_on_single_capacity = true`).
+    #[must_use]
+    pub const fn dag() -> Self {
+        Self::editable_default().with_cycles(false)
+    }
+
+    /// Read-only inspection policy allowing selection and navigation.
     #[must_use]
     pub const fn read_only() -> Self {
         Self {
-            connection_mode: ConnectionMode::Strict,
-            allow_cycles: true,
-            enforce_cycles_on_reference: false,
-            allow_self_loops: false,
-            allow_duplicate_node_edges: true,
+            read_only: true,
             replace_on_single_capacity: false,
             default_draggable: false,
-            default_selectable: true,
             default_deletable: false,
-            default_resizable: false,
             default_reconnectable: EdgeReconnectable::None,
+            ..Self::editable_default()
         }
+    }
+
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[must_use]
+    pub const fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 
     #[must_use]
@@ -155,7 +157,7 @@ impl GraphPolicy {
 
     #[must_use]
     pub fn node_draggable(&self, node: &NodeFacts<'_>) -> bool {
-        !node.hidden && node.draggable.unwrap_or(self.default_draggable)
+        !self.is_read_only() && !node.hidden && node.draggable.unwrap_or(self.default_draggable)
     }
 
     #[must_use]
@@ -165,12 +167,12 @@ impl GraphPolicy {
 
     #[must_use]
     pub fn node_deletable(&self, node: &NodeFacts<'_>) -> bool {
-        !node.hidden && node.deletable.unwrap_or(self.default_deletable)
+        !self.is_read_only() && !node.hidden && node.deletable.unwrap_or(self.default_deletable)
     }
 
     #[must_use]
     pub fn node_resizable(&self, node: &NodeFacts<'_>) -> bool {
-        !node.hidden && node.resizable.unwrap_or(self.default_resizable)
+        !self.is_read_only() && !node.hidden && node.resizable.unwrap_or(self.default_resizable)
     }
 
     #[must_use]
@@ -180,12 +182,13 @@ impl GraphPolicy {
 
     #[must_use]
     pub fn edge_deletable(&self, edge: &EdgeFacts<'_>) -> bool {
-        !edge.hidden && edge.deletable.unwrap_or(self.default_deletable)
+        !self.is_read_only() && !edge.hidden && edge.deletable.unwrap_or(self.default_deletable)
     }
 
     #[must_use]
     pub fn edge_reconnectable(&self, edge: &EdgeFacts<'_>, endpoint: EdgeEndpoint) -> bool {
-        !edge.hidden
+        !self.is_read_only()
+            && !edge.hidden
             && edge
                 .reconnectable
                 .unwrap_or(self.default_reconnectable)
@@ -227,6 +230,8 @@ impl ConnectionEndpoint {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConnectionRejection {
+    #[error("document is read-only")]
+    ReadOnly,
     #[error("missing node {0}")]
     MissingNode(NodeId),
     #[error("missing port {0}")]
@@ -295,7 +300,14 @@ pub fn evaluate_connection<S: GraphSource + ?Sized>(
         ignoring_edge,
         custom_validator,
         |from_node, to_node, replaced_edges| {
-            creates_cycle(source, from_node, to_node, ignoring_edge, replaced_edges)
+            creates_cycle(
+                source,
+                policy,
+                from_node,
+                to_node,
+                ignoring_edge,
+                replaced_edges,
+            )
         },
     )
 }
@@ -310,6 +322,9 @@ pub fn evaluate_port_connection<S: GraphSource + ?Sized>(
     ignoring_edge: Option<EdgeId>,
     custom_validator: Option<ConnectionValidator<'_>>,
 ) -> ConnectionDecision {
+    if policy.is_read_only() {
+        return ConnectionDecision::Rejected(ConnectionRejection::ReadOnly);
+    }
     let Some(pa) = source.port(a) else {
         return ConnectionDecision::Rejected(ConnectionRejection::MissingPort(a));
     };
@@ -338,6 +353,9 @@ pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
     custom_validator: Option<ConnectionValidator<'_>>,
     cycle_check: impl FnOnce(NodeId, NodeId, &FxHashSet<EdgeId>) -> bool,
 ) -> ConnectionDecision {
+    if policy.is_read_only() {
+        return ConnectionDecision::Rejected(ConnectionRejection::ReadOnly);
+    }
     if source.node(a.node).is_none() {
         return ConnectionDecision::Rejected(ConnectionRejection::MissingNode(a.node));
     }
@@ -459,9 +477,9 @@ pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
         }
     }
 
-    let check_cycles =
-        !policy.allow_cycles && (kind != EdgeKind::Reference || policy.enforce_cycles_on_reference);
-    if check_cycles && cycle_check(from_ep.node, to_ep.node, &replaced_edges) {
+    if edge_participates_in_cycle_check(kind, policy)
+        && cycle_check(from_ep.node, to_ep.node, &replaced_edges)
+    {
         return ConnectionDecision::Rejected(ConnectionRejection::CycleDetected);
     }
 
@@ -480,8 +498,13 @@ pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
     }
 }
 
+pub(crate) fn edge_participates_in_cycle_check(kind: EdgeKind, policy: &GraphPolicy) -> bool {
+    !policy.allow_cycles && (kind != EdgeKind::Reference || policy.enforce_cycles_on_reference)
+}
+
 pub(crate) fn creates_cycle<S: GraphSource + ?Sized>(
     source: &S,
+    policy: &GraphPolicy,
     from_node: NodeId,
     to_node: NodeId,
     ignoring_edge: Option<EdgeId>,
@@ -494,28 +517,24 @@ pub(crate) fn creates_cycle<S: GraphSource + ?Sized>(
     visited.insert(to_node);
     let mut stack = vec![to_node];
     while let Some(current) = stack.pop() {
-        let mut next_nodes = Vec::new();
+        let mut found_cycle = false;
         source.for_each_node_edge(current, &mut |edge_id| {
-            if Some(edge_id) == ignoring_edge || replaced_edges.contains(&edge_id) {
+            if found_cycle || Some(edge_id) == ignoring_edge || replaced_edges.contains(&edge_id) {
                 return;
             }
             let Some(edge) = source.edge(edge_id) else {
                 return;
             };
-            if edge.kind == EdgeKind::Reference {
-                return;
-            }
-            if edge.source == current {
-                next_nodes.push(edge.target);
+            if edge.source == current && edge_participates_in_cycle_check(edge.kind, policy) {
+                if edge.target == from_node {
+                    found_cycle = true;
+                } else if visited.insert(edge.target) {
+                    stack.push(edge.target);
+                }
             }
         });
-        for next in next_nodes {
-            if next == from_node {
-                return true;
-            }
-            if visited.insert(next) {
-                stack.push(next);
-            }
+        if found_cycle {
+            return true;
         }
     }
     false

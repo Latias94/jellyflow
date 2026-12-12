@@ -8,6 +8,53 @@ use crate::ids::NodeId;
 const VIEWPORT_HISTORY_CAPACITY: usize = 32;
 const VIEWPORT_HISTORY_EPSILON: f32 = 1e-4;
 
+/// Finite, positive zoom limits shared by interactive and programmatic camera operations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomRange {
+    min: f32,
+    max: f32,
+}
+
+impl ZoomRange {
+    const DEFAULT: Self = Self { min: 0.1, max: 4.0 };
+
+    /// Sorts valid endpoints. Any non-finite or non-positive endpoint uses the default range.
+    #[must_use]
+    pub const fn new(min: f32, max: f32) -> Self {
+        if !valid_zoom(min) || !valid_zoom(max) {
+            return Self::DEFAULT;
+        }
+        if min <= max {
+            Self { min, max }
+        } else {
+            Self { min: max, max: min }
+        }
+    }
+
+    #[must_use]
+    pub const fn min(self) -> f32 {
+        self.min
+    }
+
+    #[must_use]
+    pub const fn max(self) -> f32 {
+        self.max
+    }
+
+    /// Clamps to the range, using neutral zoom (`1.0`) for a NaN input.
+    #[must_use]
+    pub fn clamp(self, zoom: f32) -> f32 {
+        let zoom = if zoom.is_nan() { 1.0 } else { zoom };
+        zoom.clamp(self.min, self.max)
+    }
+}
+
+impl Default for ZoomRange {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Current viewport transform.
 ///
 /// `pan` is stored in canvas space and `zoom` is a positive scale factor.
@@ -351,20 +398,10 @@ pub fn zoom_viewport(
     max_zoom: f32,
     constraints: ViewportConstraints,
 ) -> Option<ViewportTransform> {
-    if !current.is_valid()
-        || !anchor_screen.is_finite()
-        || !valid_zoom(target_zoom)
-        || !valid_zoom(min_zoom)
-        || !valid_zoom(max_zoom)
-    {
+    if !current.is_valid() || !anchor_screen.is_finite() || !valid_zoom(target_zoom) {
         return None;
     }
-    let (lo, hi) = if min_zoom <= max_zoom {
-        (min_zoom, max_zoom)
-    } else {
-        (max_zoom, min_zoom)
-    };
-    let clamped = target_zoom.clamp(lo, hi);
+    let clamped = ZoomRange::new(min_zoom, max_zoom).clamp(target_zoom);
     if clamped == current.zoom {
         return constrain_viewport(current, constraints);
     }
@@ -422,8 +459,6 @@ pub fn fit_viewport(
         || !viewport.is_positive_finite()
         || !padding_in_view.is_finite()
         || padding_in_view < 0.0
-        || !valid_zoom(min_zoom)
-        || !valid_zoom(max_zoom)
     {
         return None;
     }
@@ -432,14 +467,8 @@ pub fn fit_viewport(
     if available_width <= 0.0 || available_height <= 0.0 {
         return None;
     }
-    let (lo, hi) = if min_zoom <= max_zoom {
-        (min_zoom, max_zoom)
-    } else {
-        (max_zoom, min_zoom)
-    };
-    let zoom = (available_width / bounds.size.width)
-        .min(available_height / bounds.size.height)
-        .clamp(lo, hi);
+    let zoom = ZoomRange::new(min_zoom, max_zoom)
+        .clamp((available_width / bounds.size.width).min(available_height / bounds.size.height));
     let center = bounds.center()?;
     ViewportTransform::new(
         CanvasPoint {

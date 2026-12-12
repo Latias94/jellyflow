@@ -3,9 +3,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use jellyflow::{
-    CanvasController, CanvasPoint, CanvasSize, CanvasView, Edge, Graph, GraphPolicy, GraphSource,
-    GraphStore, InteractionConfig, Node, Port, PortCapacity, PortDirection, SelectionMode,
-    ViewPoint, ViewRect, ViewSize,
+    CanvasEngine, CanvasInput, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, Edge, Graph,
+    GraphPolicy, GraphSource, GraphStore, InputContext, Node, PasteOutcome, PointerButton,
+    PointerSample, Port, PortCapacity, PortDirection, ViewPoint, ViewRect, ViewSize,
 };
 
 fn build_grid_graph(cols: usize, rows: usize) -> (GraphStore<String>, Vec<jellyflow::NodeId>) {
@@ -84,7 +84,7 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
     let (sync_init_med, sync_init_p95) = measure_us(15, || {
         let mut view = CanvasView::new();
         view.sync_graph(&store);
-        black_box(view.draw_order.len());
+        black_box(view.draw_order().len());
     });
     println!(
         "  sync_graph (cold):           median {sync_init_med:8.1} us | p95 {sync_init_p95:8.1} us"
@@ -97,7 +97,7 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
 
     let (noop_med, noop_p95) = measure_us(200, || {
         view.sync_graph(&store);
-        black_box(view.draw_order.len());
+        black_box(view.draw_order().len());
     });
     println!("  sync_graph (unchanged rev):  median {noop_med:8.3} us | p95 {noop_p95:8.3} us");
 
@@ -109,7 +109,7 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
             .update_node_data_coalesced(nodes[0], "typing", |d| *d = format!("Typing {tick}"))
             .unwrap();
         view.sync_graph(&store);
-        black_box(view.draw_order.len());
+        black_box(view.draw_order().len());
     });
     println!("  sync_graph (content typing): median {typing_med:8.3} us | p95 {typing_p95:8.3} us");
 
@@ -153,32 +153,45 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
         vis_edges.len()
     );
 
-    let mut ctrl = CanvasController::new(InteractionConfig::default());
-    let policy = store.policy();
-    ctrl.on_node_pointer_down(
-        &store,
-        &mut view,
-        nodes[0],
-        ViewPoint::new(40.0, 40.0),
-        SelectionMode::Replace,
-        &policy,
+    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+    let pointer = |point, time| {
+        PointerSample::new(
+            point,
+            PointerButton::Left,
+            Default::default(),
+            viewport.size,
+            time,
+            1,
+        )
+    };
+    let context = InputContext::default();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(ViewPoint::new(40.0, 40.0), 0.0)),
+        context,
     );
     let mut step = 0_usize;
     let (drag_med, drag_p95) = measure_us(200, || {
         step += 1;
         let p = ViewPoint::new(40.0 + (step % 40) as f32 * 2.0, 40.0 + (step % 25) as f32);
-        black_box(ctrl.on_pointer_move(&store, &mut view, p, viewport.size, &policy, None));
+        black_box(engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(p, step as f64 / 60.0)),
+            context,
+        ));
     });
-    ctrl.cancel();
+    engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
     println!("  drag_frame (with snap+drop): median {drag_med:8.2} us | p95 {drag_p95:8.2} us");
 
     let slice: Vec<_> = nodes.iter().take(25).copied().collect();
     let (clip_med, clip_p95) = measure_us(40, || {
         store.copy_to_clipboard(slice.iter().copied());
-        let pasted = store
-            .paste_from_clipboard(CanvasPoint::new(32.0, 32.0))
-            .expect("paste");
-        black_box(pasted.0.len());
+        let PasteOutcome::Inserted { nodes, .. } =
+            store.paste_from_clipboard(CanvasPoint::new(32.0, 32.0))
+        else {
+            panic!("expected clipboard contents");
+        };
+        black_box(nodes.len());
         assert!(store.undo());
     });
     println!("  copy+paste+undo (25 nodes):  median {clip_med:8.1} us | p95 {clip_p95:8.1} us");

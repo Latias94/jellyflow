@@ -26,6 +26,14 @@ impl CanvasView {
         self.sync_full(source, source_id, spatial_key);
     }
 
+    pub(crate) fn resync_graph<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.sync_full(
+            source,
+            source.source_id(),
+            source.revisions().map(|rev| rev.spatial_key()),
+        );
+    }
+
     fn sync_full<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -43,11 +51,14 @@ impl CanvasView {
         let mut hierarchy_dirty = switching_document || self.last_sync.is_none();
         self.last_sync = Some((source_id, spatial_key));
         let mut bounds_dirty = switching_document;
+        let mut scene_dirty = hierarchy_dirty;
 
         source.for_each_node(&mut |node| {
             live_nodes.insert(node.id);
             if let Some(existing) = self.nodes.get(&node.id) {
                 hierarchy_dirty |= existing.hierarchy_differs(&node);
+                scene_dirty |=
+                    existing.z_index != node.z_index || existing.is_container != node.is_container;
                 if self.update_synced_node(&node) {
                     bounds_dirty = true;
                     moved_or_changed_nodes.insert(node.id);
@@ -61,6 +72,7 @@ impl CanvasView {
                 self.nodes.insert(
                     node.id,
                     InternalNode {
+                        pos: node.pos,
                         rect,
                         canonical_size: None,
                         sizing: node.sizing,
@@ -137,6 +149,7 @@ impl CanvasView {
             ports.retain(|pid| self.port_geometry.contains_key(pid));
             !ports.is_empty()
         });
+        scene_dirty |= !invalidated_ports.is_empty();
 
         // Single-pass O(E) edge diff & dirty marking (never O(V * E)!).
         let mut live_edges = FxHashSet::default();
@@ -152,6 +165,7 @@ impl CanvasView {
             self.update_edge_projection(&edge, eff_src.zip(eff_dst), &mut pair_members_changed);
             let fp_changed = self.edge_fingerprints.get(&edge.id) != Some(&fp);
             if fp_changed {
+                scene_dirty = true;
                 self.edge_fingerprints.insert(edge.id, fp);
             }
 
@@ -193,6 +207,9 @@ impl CanvasView {
         self.invalidate_parallel_routes(pair_members_changed);
 
         self.prune_edge_selection();
+        if scene_dirty || bounds_dirty || hierarchy_dirty {
+            self.touch_scene();
+        }
     }
 
     fn update_synced_node(&mut self, node: &NodeFacts<'_>) -> bool {
@@ -221,6 +238,7 @@ impl CanvasView {
         let rect = node_rect_from_facts(node, expected_size);
         let prev_rect = existing.rect;
         existing.rect = rect;
+        existing.pos = node.pos;
         existing.sizing = node.sizing;
         existing.origin = normalized_origin(node.origin);
         existing.z_index = node.z_index;
@@ -263,6 +281,7 @@ impl CanvasView {
         let ports_may_have_changed = !self.port_geometry.is_empty()
             && (spatial_key.is_none() || spatial_key.map(|key| key.0) != previous_topology);
         if delta.hierarchy_changed
+            || !delta.added_nodes.is_empty()
             || !delta.removed_nodes.is_empty()
             || ports_may_have_changed
             || self
@@ -287,6 +306,7 @@ impl CanvasView {
             dirty_nodes.push(node);
         }
         self.last_sync = Some((source_id, spatial_key));
+        self.touch_scene();
 
         for node in dirty_nodes {
             if self.update_synced_node(&node) {
@@ -304,7 +324,12 @@ impl CanvasView {
         let mut pair_changed = FxHashSet::default();
         let previous_max_width = self.max_edge_interaction_width;
         let mut width_may_shrink = false;
-        for &id in delta.dirty_edges.iter().chain(&delta.removed_edges) {
+        for &id in delta
+            .dirty_edges
+            .iter()
+            .chain(&delta.added_edges)
+            .chain(&delta.removed_edges)
+        {
             let prev_width = self
                 .edge_fingerprints
                 .get(&id)
@@ -342,6 +367,7 @@ impl CanvasView {
 
     fn reset_document_caches(&mut self) {
         self.nodes.clear();
+        self.effectively_visible_nodes = 0;
         self.branch_children.clear();
         self.outline_cycle_roots.clear();
         self.container_children.clear();
@@ -363,7 +389,6 @@ impl CanvasView {
         self.node_index.clear();
         self.edge_index.clear();
         self.dirty_edges.clear();
-        self.scene_rev = self.scene_rev.wrapping_add(1);
         self.cached_content_bounds = None;
         self.max_edge_interaction_width = DEFAULT_EDGE_INTERACTION_WIDTH;
     }

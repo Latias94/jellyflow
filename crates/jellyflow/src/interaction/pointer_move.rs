@@ -1,565 +1,130 @@
+use std::collections::BTreeMap;
+
 use rustc_hash::FxHashSet;
 
-use crate::geometry::{CanvasPoint, ViewDelta, ViewPoint, ViewSize};
-use crate::ids::NodeId;
-use crate::input::ModifiersState;
+use crate::geometry::{CanvasPoint, ViewDelta, ViewPoint};
+use crate::input::{CanvasEffects, PointerSample};
 use crate::policy::{ConnectionValidator, GraphPolicy};
-use crate::scene::CanvasHitTarget;
+use crate::profile::CanvasProfile;
+use crate::scene::HitPlan;
 use crate::store::GraphSource;
-use crate::view::CanvasView;
-use crate::viewport::pan_viewport;
+use crate::view::{CanvasView, Selection};
 
 use super::connect::resolve_connection_target;
-use super::drag::expand_drag_carry;
-use super::drop_zone::evaluate_drop_zone_with_exclusions;
+use super::container_fit::{expanded_containers, translated_rects};
+use super::drag::{assigned_containers, detached_containers, expand_drag_carry};
+use super::drop_zone::evaluate_drop_with_container;
 use super::resize_bend::compute_resized_sizing;
 use super::selection::{apply_lasso_selection, apply_marquee_selection};
 use super::snap::{
-    AlignmentSnapLocks, auto_pan_velocity, snap_drag_delta_with_config,
+    AlignmentSnapLocks, clamp_drag_delta_to_extents, snap_drag_delta_with_config,
     snap_resize_rect_with_config,
 };
 use super::{
     AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, ChangeOrigin, ConnectPhase,
-    InteractionConfig, InteractionMode, InteractionOutput, ResizeHandle, edge_effectively_visible,
+    DragSubject, DropIntent, InteractionMode, NodeDrag, ResizeHandle, ResizeState,
+    edge_effectively_visible,
 };
 
 impl CanvasController {
-    /// Handles pointer movement across idle hover, node drag/resize, pan, marquee, lasso, and wire.
-    #[allow(clippy::too_many_arguments)]
     pub fn on_pointer_move<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &mut CanvasView,
-        pos: ViewPoint,
-        viewport_size: ViewSize,
+        sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-    ) -> InteractionOutput {
-        self.on_pointer_move_with_modifiers(
-            source,
-            view,
-            pos,
-            viewport_size,
-            ModifiersState::default(),
-            policy,
-            validator,
-        )
+        hit_plan: Option<&HitPlan>,
+    ) -> CanvasEffects {
+        self.advance_pointer(source, view, sample, policy, validator, hit_plan, false)
     }
 
-    /// Updates hover, active drag/resize/pan/connect/cut gestures with live modifier key state:
-    /// - `Shift` during node drag locks movement strictly to the dominant horizontal or vertical
-    ///   axis (and emits a visual [`AlignmentGuide`] along the locked axis).
-    /// - `Shift` during corner node resize preserves the node's initial aspect ratio.
-    /// - `Alt` during drag, resize, or edge-bend temporarily bypasses grid and alignment snapping
-    ///   for fine pixel placement.
     #[allow(clippy::too_many_arguments)]
-    pub fn on_pointer_move_with_modifiers<S: GraphSource + ?Sized>(
+    pub(super) fn advance_pointer<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &mut CanvasView,
-        pos: ViewPoint,
-        viewport_size: ViewSize,
-        modifiers: ModifiersState,
+        sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
-    ) -> InteractionOutput {
-        if !pos.is_finite() {
-            return self.idle_output();
-        }
+        hit_plan: Option<&HitPlan>,
+        releasing: bool,
+    ) -> CanvasEffects {
+        let pos = sample.view_pos;
         let Some(canvas_pos) = pos.to_canvas_point(view.viewport) else {
             return self.idle_output();
         };
-
+        if policy.is_read_only() && self.mode.mutates_document() {
+            return self.reject_read_only();
+        }
+        self.activate_pending(source, view, pos, policy);
+        let settings = self.profile.gestures;
+        let selection_before = matches!(
+            self.mode,
+            InteractionMode::Marquee { .. } | InteractionMode::Lassoing { .. }
+        )
+        .then(|| view.selection.clone());
+        let mut events = Vec::new();
         match &mut self.mode {
-            InteractionMode::Idle => {
-                view.refresh_routes(source);
-                let target = view.pick_layer(
-                    source,
-                    pos,
-                    self.config.connection_acquire_radius_px * 0.7,
-                    self.config.edge_pick_radius_px,
-                );
-                let (next_node, next_edge, next_port, next_backdrop_interior) = match target {
-                    CanvasHitTarget::Port(port) => {
-                        let owner = source.port(port).map(|p| p.node);
-                        (owner, None, Some(port), false)
-                    }
-                    CanvasHitTarget::ForegroundNode(node) => (Some(node), None, None, false),
-                    CanvasHitTarget::BackdropNode(node) => {
-                        let interior = view.node_rect(source, node).is_some_and(|rect| {
-                            !self
-                                .config
-                                .hits_container_drag_handle(rect, pos, view.viewport)
-                        });
-                        (Some(node), None, None, interior)
-                    }
-                    CanvasHitTarget::Edge(edge) => (None, Some(edge), None, false),
-                    CanvasHitTarget::Background => (None, None, None, false),
-                };
-                let hover_changed = self.set_hover(next_node, next_edge, next_port);
-                let interior_changed = self.hovered_backdrop_interior != next_backdrop_interior;
-                self.hovered_backdrop_interior = next_backdrop_interior;
-                let events = if hover_changed {
-                    vec![CanvasEvent::HoverChanged {
-                        node: next_node,
-                        edge: next_edge,
-                        port: next_port,
-                    }]
-                } else {
-                    Vec::new()
-                };
-                InteractionOutput {
-                    events,
-                    cursor: self.cursor_hint(),
-                    needs_redraw: hover_changed || interior_changed,
-                    ..InteractionOutput::default()
-                }
+            InteractionMode::Idle
+            | InteractionMode::PendingClick { .. }
+            | InteractionMode::SuppressedClick
+            | InteractionMode::PendingResize { .. }
+            | InteractionMode::PendingBend { .. }
+            | InteractionMode::PendingMarquee { .. }
+            | InteractionMode::PendingLasso { .. } => {
+                self.track_pointer(sample, view.viewport);
+                return self.idle_output();
             }
-
-            InteractionMode::PendingNodeDrag {
-                node,
-                start_view,
-                start_canvas,
-                carry_members,
-                base_topology_rev,
-                ..
-            } => {
-                if start_view.distance_to(pos) < self.config.node_drag_threshold_px {
-                    return self.idle_output();
-                }
-                let node_id = *node;
-                let start_canvas = *start_canvas;
-                let carry_members = *carry_members;
-                let base_rev = *base_topology_rev;
-
-                let mut primary_nodes = Vec::new();
-                if view.selection.nodes.contains(&node_id) {
-                    primary_nodes.push(node_id);
-                    for &id in &view.selection.nodes {
-                        if id != node_id {
-                            primary_nodes.push(id);
-                        }
-                    }
-                } else {
-                    primary_nodes.push(node_id);
-                }
-                primary_nodes.retain(|&id| {
-                    view.is_node_effectively_visible(id)
-                        && source.node(id).is_some_and(|n| policy.node_draggable(&n))
-                });
-
-                let mut moving_ids = primary_nodes.clone();
-                if carry_members {
-                    expand_drag_carry(source, view, policy, self.config, &mut moving_ids);
-                }
-                let origins: Vec<(NodeId, CanvasPoint)> = moving_ids
-                    .iter()
-                    .copied()
-                    .filter_map(|id| source.node(id).map(|n| (id, n.pos)))
-                    .collect();
-                if origins.is_empty() {
-                    self.mode = InteractionMode::Idle;
-                    return self.idle_output();
-                }
-
-                // Exclude the carried nodes and their branch descendants, including folded cards.
-                let container_excluded = moving_ids.iter().copied().collect();
-                let mut branch_excluded = FxHashSet::default();
-                let mut stack = moving_ids;
-                while let Some(id) = stack.pop() {
-                    if branch_excluded.insert(id) {
-                        stack.extend_from_slice(view.branch_children(Some(id)));
-                    }
-                }
-
-                let mut raw_delta =
-                    CanvasPoint::new(canvas_pos.x - start_canvas.x, canvas_pos.y - start_canvas.y);
-                let locked_axis = if modifiers.shift {
-                    if raw_delta.x.abs() >= raw_delta.y.abs() {
-                        raw_delta.y = 0.0;
-                        Some(AlignmentAxis::Horizontal)
-                    } else {
-                        raw_delta.x = 0.0;
-                        Some(AlignmentAxis::Vertical)
-                    }
-                } else {
-                    None
-                };
-                let drag_cfg = if modifiers.alt {
-                    InteractionConfig {
-                        grid_snap: None,
-                        alignment_snap_px: None,
-                        ..self.config
-                    }
-                } else {
-                    self.config
-                };
-                let (mut delta, mut guides, locks) = snap_drag_delta_with_config(
-                    drag_cfg,
-                    source,
-                    view,
-                    viewport_size,
-                    &origins,
-                    raw_delta,
-                    AlignmentSnapLocks::default(),
-                );
-                if let Some(axis) = locked_axis {
-                    match axis {
-                        AlignmentAxis::Horizontal => {
-                            delta.y = 0.0;
-                            let y = view
-                                .node_rect(source, origins[0].0)
-                                .and_then(|r| r.center())
-                                .map_or(origins[0].1.y, |c| c.y);
-                            guides.push(AlignmentGuide {
-                                axis: AlignmentAxis::Horizontal,
-                                coordinate: y,
-                            });
-                        }
-                        AlignmentAxis::Vertical => {
-                            delta.x = 0.0;
-                            let x = view
-                                .node_rect(source, origins[0].0)
-                                .and_then(|r| r.center())
-                                .map_or(origins[0].1.x, |c| c.x);
-                            guides.push(AlignmentGuide {
-                                axis: AlignmentAxis::Vertical,
-                                coordinate: x,
-                            });
-                        }
-                    }
-                }
-                let drop_preview = self.config.enable_semantic_drop.then(|| {
-                    evaluate_drop_zone_with_exclusions(
-                        source,
-                        view,
-                        canvas_pos,
-                        primary_nodes.len(),
-                        &branch_excluded,
-                        &container_excluded,
-                        self.config.drop_zone,
-                        modifiers,
-                    )
-                });
-                self.mode = InteractionMode::DraggingNodes {
-                    primary_nodes,
-                    origins,
-                    branch_excluded,
-                    container_excluded,
-                    start_canvas,
-                    current_view: pos,
-                    delta,
-                    guides,
-                    locks,
-                    drop_preview,
-                    base_topology_rev: base_rev,
-                };
-                InteractionOutput {
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
+            InteractionMode::ExternalDragging { .. } => {
+                return self.on_external_drag_move(source, view, sample);
             }
-
-            InteractionMode::DraggingNodes {
-                primary_nodes,
-                origins,
-                branch_excluded,
-                container_excluded,
-                start_canvas,
-                current_view,
-                delta,
-                guides,
-                locks,
-                drop_preview,
-                ..
-            } => {
-                *current_view = pos;
-                let mut raw_delta =
-                    CanvasPoint::new(canvas_pos.x - start_canvas.x, canvas_pos.y - start_canvas.y);
-                let locked_axis = if modifiers.shift {
-                    if raw_delta.x.abs() >= raw_delta.y.abs() {
-                        raw_delta.y = 0.0;
-                        Some(AlignmentAxis::Horizontal)
-                    } else {
-                        raw_delta.x = 0.0;
-                        Some(AlignmentAxis::Vertical)
-                    }
-                } else {
-                    None
-                };
-                let drag_cfg = if modifiers.alt {
-                    InteractionConfig {
-                        grid_snap: None,
-                        alignment_snap_px: None,
-                        ..self.config
-                    }
-                } else {
-                    self.config
-                };
-                let prev_locks = if modifiers.alt {
-                    AlignmentSnapLocks::default()
-                } else {
-                    *locks
-                };
-                let (mut snapped, mut next_guides, next_locks) = snap_drag_delta_with_config(
-                    drag_cfg,
-                    source,
-                    view,
-                    viewport_size,
-                    origins,
-                    raw_delta,
-                    prev_locks,
-                );
-                if let Some(axis) = locked_axis {
-                    match axis {
-                        AlignmentAxis::Horizontal => {
-                            snapped.y = 0.0;
-                            let y = view
-                                .node_rect(source, origins[0].0)
-                                .and_then(|r| r.center())
-                                .map_or(origins[0].1.y, |c| c.y);
-                            next_guides.push(AlignmentGuide {
-                                axis: AlignmentAxis::Horizontal,
-                                coordinate: y,
-                            });
-                        }
-                        AlignmentAxis::Vertical => {
-                            snapped.x = 0.0;
-                            let x = view
-                                .node_rect(source, origins[0].0)
-                                .and_then(|r| r.center())
-                                .map_or(origins[0].1.x, |c| c.x);
-                            next_guides.push(AlignmentGuide {
-                                axis: AlignmentAxis::Vertical,
-                                coordinate: x,
-                            });
-                        }
-                    }
-                }
-                *delta = snapped;
-                *guides = next_guides;
-                *locks = next_locks;
-                *drop_preview = self.config.enable_semantic_drop.then(|| {
-                    evaluate_drop_zone_with_exclusions(
-                        source,
-                        view,
-                        canvas_pos,
-                        primary_nodes.len(),
-                        branch_excluded,
-                        container_excluded,
-                        self.config.drop_zone,
-                        modifiers,
-                    )
-                });
-                InteractionOutput {
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
+            InteractionMode::DraggingNodes(state) => {
+                state.update(source, view, sample, canvas_pos, self.profile);
             }
-
-            InteractionMode::ResizingNode {
-                node,
-                handle,
-                start_canvas,
-                current_view,
-                initial_rect,
-                initial_sizing,
-                initial_origin,
-                current_rect,
-                current_pos,
-                current_sizing,
-                guides,
-                ..
-            } => {
-                *current_view = pos;
-                let mut dx = canvas_pos.x - start_canvas.x;
-                let mut dy = canvas_pos.y - start_canvas.y;
-                if modifiers.shift
-                    && matches!(
-                        *handle,
-                        ResizeHandle::TopLeft
-                            | ResizeHandle::TopRight
-                            | ResizeHandle::BottomLeft
-                            | ResizeHandle::BottomRight
-                    )
-                    && initial_rect.size.width > 1e-3
-                    && initial_rect.size.height > 1e-3
-                {
-                    let aspect = initial_rect.size.width / initial_rect.size.height;
-                    let sx =
-                        if matches!(*handle, ResizeHandle::TopRight | ResizeHandle::BottomRight) {
-                            1.0_f32
-                        } else {
-                            -1.0_f32
-                        };
-                    let sy = if matches!(
-                        *handle,
-                        ResizeHandle::BottomLeft | ResizeHandle::BottomRight
-                    ) {
-                        1.0_f32
-                    } else {
-                        -1.0_f32
-                    };
-                    let dw = dx * sx;
-                    let dh = dy * sy;
-                    if (dw / initial_rect.size.width).abs() >= (dh / initial_rect.size.height).abs()
-                    {
-                        dy = (dw / aspect) * sy;
-                    } else {
-                        dx = (dh * aspect) * sx;
-                    }
-                }
-                let resize_cfg = if modifiers.alt || modifiers.shift {
-                    InteractionConfig {
-                        grid_snap: if modifiers.alt {
-                            None
-                        } else {
-                            self.config.grid_snap
-                        },
-                        alignment_snap_px: None,
-                        ..self.config
-                    }
-                } else {
-                    self.config
-                };
-                let (next_rect, next_pos, next_guides) = snap_resize_rect_with_config(
-                    resize_cfg,
-                    source,
-                    view,
-                    viewport_size,
-                    *node,
-                    *initial_rect,
-                    *initial_origin,
-                    *handle,
-                    dx,
-                    dy,
-                );
-                *current_rect = next_rect;
-                *current_pos = next_pos;
-                *current_sizing = compute_resized_sizing(*initial_sizing, *handle, next_rect);
-                *guides = next_guides;
-                InteractionOutput {
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
+            InteractionMode::ResizingNode(state) => {
+                state.update(source, view, sample, canvas_pos, settings);
             }
-
-            InteractionMode::BendingEdge {
-                edge,
-                initial_route,
-                current_route,
-                current_view,
-                handle_pos,
-                ..
-            } => {
-                *current_view = pos;
-                let snapped = if modifiers.alt {
-                    canvas_pos
-                } else {
-                    match self.config.grid_snap {
-                        Some(g) if g.is_positive_finite() => CanvasPoint::new(
-                            (canvas_pos.x / g.width).round() * g.width,
-                            (canvas_pos.y / g.height).round() * g.height,
-                        ),
-                        _ => canvas_pos,
-                    }
+            InteractionMode::BendingEdge(state) => {
+                let snapped = match settings.grid_snap {
+                    Some(g) if !sample.modifiers.alt && g.is_positive_finite() => CanvasPoint::new(
+                        (canvas_pos.x / g.width).round() * g.width,
+                        (canvas_pos.y / g.height).round() * g.height,
+                    ),
+                    _ => canvas_pos,
                 };
-                let next_route = initial_route.with_center(Some(snapped));
-                *current_route = next_route;
-                *handle_pos = source
-                    .edge(*edge)
-                    .and_then(|facts| view.resolve_edge_with_route(source, &facts, next_route))
+                state.current_route = if canvas_pos == state.start_canvas {
+                    state.initial_route
+                } else {
+                    state.initial_route.with_center(Some(snapped))
+                };
+                state.handle_pos = source
+                    .edge(state.edge)
+                    .and_then(|facts| {
+                        view.resolve_edge_with_route(source, &facts, state.current_route)
+                    })
                     .map_or(snapped, |route| route.path.label.point);
-                InteractionOutput {
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
             }
-
             InteractionMode::Panning { last_view } => {
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
-                if let Some(next) = pan_viewport(view.viewport, delta, self.constraints)
-                    && next != view.viewport
-                {
-                    view.viewport = next;
-                    return InteractionOutput {
-                        events: vec![CanvasEvent::ViewportChanged {
-                            viewport: next,
-                            origin: ChangeOrigin::User,
-                        }],
-                        cursor: self.cursor_hint(),
-                        needs_redraw: true,
-                        ..InteractionOutput::default()
-                    };
-                }
-                self.idle_output()
-            }
-
-            InteractionMode::PendingMarquee {
-                start_view,
-                start_canvas,
-                selection_mode,
-                baseline,
-            } => {
-                if start_view.distance_to(pos) < self.config.canvas_drag_threshold_px {
+                let Some(next) = self.panned_viewport(view, delta) else {
+                    self.track_pointer(sample, view.viewport);
                     return self.idle_output();
-                }
-                let start_canvas = *start_canvas;
-                let selection_mode = *selection_mode;
-                let baseline = baseline.clone();
-                let before = view.selection.clone();
-                apply_marquee_selection(
-                    source,
-                    view,
-                    policy,
-                    start_canvas,
-                    canvas_pos,
-                    selection_mode,
-                    &baseline,
-                );
-                let events = if view.selection != before {
-                    vec![CanvasEvent::SelectionChanged {
-                        selection: view.selection.clone(),
-                        origin: ChangeOrigin::User,
-                    }]
-                } else {
-                    Vec::new()
                 };
-                self.mode = InteractionMode::Marquee {
-                    current_view: pos,
-                    start_canvas,
-                    current_canvas: canvas_pos,
-                    selection_mode,
-                    baseline,
-                };
-                InteractionOutput {
-                    events,
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
+                view.viewport = next;
+                events.push(CanvasEvent::ViewportChanged {
+                    viewport: next,
+                    origin: ChangeOrigin::User,
+                });
             }
-
             InteractionMode::Marquee {
-                current_view,
                 start_canvas,
                 current_canvas,
                 selection_mode,
                 baseline,
             } => {
-                *current_view = pos;
                 *current_canvas = canvas_pos;
-                let before = view.selection.clone();
                 apply_marquee_selection(
                     source,
                     view,
@@ -569,165 +134,477 @@ impl CanvasController {
                     *selection_mode,
                     baseline,
                 );
-                let events = if view.selection != before {
-                    vec![CanvasEvent::SelectionChanged {
-                        selection: view.selection.clone(),
-                        origin: ChangeOrigin::User,
-                    }]
-                } else {
-                    Vec::new()
-                };
-                InteractionOutput {
-                    events,
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
             }
-
-            InteractionMode::PendingLasso {
-                start_view,
-                start_canvas,
-                selection_mode,
-                baseline,
-            } => {
-                if start_view.distance_to(pos) < self.config.canvas_drag_threshold_px {
-                    return self.idle_output();
-                }
-                let points = vec![*start_canvas, canvas_pos];
-                let selection_mode = *selection_mode;
-                let baseline = baseline.clone();
-                self.mode = InteractionMode::Lassoing {
-                    current_view: pos,
-                    points,
-                    selection_mode,
-                    baseline,
-                };
-                InteractionOutput {
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
-            }
-
             InteractionMode::Lassoing {
-                current_view,
                 points,
                 selection_mode,
                 baseline,
             } => {
-                *current_view = pos;
-                let min_step = 4.0 / view.viewport.zoom.max(0.05);
-                if points
-                    .last()
-                    .is_none_or(|last| last.distance_to(canvas_pos) >= min_step)
-                {
+                let min_step = if releasing {
+                    0.0
+                } else {
+                    4.0 / view.viewport.zoom.max(0.05)
+                };
+                if points.last().is_none_or(|last| {
+                    *last != canvas_pos && last.distance_to(canvas_pos) >= min_step
+                }) {
                     points.push(canvas_pos);
                 }
-                let before = view.selection.clone();
                 apply_lasso_selection(source, view, policy, points, *selection_mode, baseline);
-                let events = if view.selection != before {
-                    vec![CanvasEvent::SelectionChanged {
-                        selection: view.selection.clone(),
-                        origin: ChangeOrigin::User,
-                    }]
-                } else {
-                    Vec::new()
-                };
-                InteractionOutput {
-                    events,
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
             }
-
             InteractionMode::CuttingEdges {
-                current_view,
                 polyline,
                 hit_edges,
-                ..
             } => {
-                *current_view = pos;
                 let prev = polyline.last().copied().unwrap_or(canvas_pos);
-                let min_step = 2.0 / view.viewport.zoom.max(0.05);
-                if prev.distance_to(canvas_pos) >= min_step {
-                    for eid in view.edges_crossing_segment(source, prev, canvas_pos) {
-                        if source.edge(eid).is_some_and(|e| {
-                            edge_effectively_visible(view, &e) && policy.edge_deletable(&e)
-                        }) {
-                            hit_edges.insert(eid);
-                        }
-                    }
+                let min_step = if releasing {
+                    0.0
+                } else {
+                    2.0 / view.viewport.zoom.max(0.05)
+                };
+                if prev != canvas_pos && prev.distance_to(canvas_pos) >= min_step {
+                    hit_edges.extend(
+                        view.edges_crossing_segment(source, prev, canvas_pos)
+                            .into_iter()
+                            .filter(|&id| {
+                                !view.is_edge_proxied(id)
+                                    && source.edge(id).is_some_and(|edge| {
+                                        edge_effectively_visible(view, &edge)
+                                            && policy.edge_deletable(&edge)
+                                    })
+                            }),
+                    );
                     polyline.push(canvas_pos);
                 }
-                InteractionOutput {
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
             }
-
             InteractionMode::Connecting {
                 from,
                 kind,
                 phase,
-                current_view,
                 current_canvas,
                 reconnecting,
                 snapped_target,
                 cycle_cache,
                 ..
             } => {
-                *current_view = pos;
                 *current_canvas = canvas_pos;
                 if let ConnectPhase::Pressed {
                     start_view,
                     dragged,
                     ..
                 } = phase
-                    && !*dragged
-                    && *start_view != pos
-                    && start_view.distance_to(pos) >= self.config.connection_drag_threshold_px
                 {
-                    *dragged = true;
+                    *dragged |= moved_past_threshold(
+                        *start_view,
+                        pos,
+                        settings.connection_drag_threshold_px,
+                    );
+                    if !*dragged {
+                        self.track_pointer(sample, view.viewport);
+                        return self.idle_output();
+                    }
                 }
-                let from_ep = *from;
-                let edge_kind = *kind;
-                let reconn = *reconnecting;
-                let prev_valid_target = snapped_target
+                let prev = snapped_target
                     .as_ref()
                     .and_then(|(ep, decision)| decision.is_allowed().then_some(*ep));
                 *snapped_target = resolve_connection_target(
                     source,
                     view,
-                    pos,
-                    from_ep,
-                    edge_kind,
-                    prev_valid_target,
-                    reconn,
+                    sample,
+                    *from,
+                    *kind,
+                    prev,
+                    *reconnecting,
                     cycle_cache.as_ref(),
                     policy,
                     validator,
-                    self.config,
+                    self.profile,
+                    hit_plan,
                 );
-                let allow_auto_pan = matches!(phase, ConnectPhase::Pressed { .. });
-                InteractionOutput {
-                    cursor: self.cursor_hint(),
-                    needs_redraw: true,
-                    needs_tick: allow_auto_pan
-                        && !auto_pan_velocity(pos, viewport_size, self.config).is_zero(),
-                    ..InteractionOutput::default()
-                }
-            }
-
-            InteractionMode::ExternalDragging { .. } => {
-                self.on_external_drag_move(source, view, pos, viewport_size)
             }
         }
+        if selection_before.is_some_and(|before| before != view.selection) {
+            events.push(selection_changed(&view.selection));
+        }
+        self.track_pointer(sample, view.viewport);
+        CanvasEffects {
+            events,
+            redraw: true,
+            needs_tick: self.auto_pan_active(view, sample),
+            ..self.idle_output()
+        }
+    }
+
+    fn activate_pending<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        pos: ViewPoint,
+        policy: &GraphPolicy,
+    ) {
+        let settings = self.profile.gestures;
+        let threshold = match self.mode {
+            InteractionMode::PendingClick { start_view, .. }
+            | InteractionMode::PendingResize { start_view, .. } => {
+                (start_view, settings.node_drag_threshold_px)
+            }
+            InteractionMode::PendingBend { start_view, .. } => {
+                (start_view, settings.connection_drag_threshold_px)
+            }
+            InteractionMode::PendingMarquee { start_view, .. }
+            | InteractionMode::PendingLasso { start_view, .. } => {
+                (start_view, settings.canvas_drag_threshold_px)
+            }
+            _ => return,
+        };
+        if !moved_past_threshold(threshold.0, pos, threshold.1) {
+            return;
+        }
+        self.mode = match std::mem::replace(&mut self.mode, InteractionMode::SuppressedClick) {
+            InteractionMode::PendingClick {
+                node,
+                start_canvas,
+                draggable,
+                carry_members,
+                ..
+            } => {
+                if !draggable || !source.node(node).is_some_and(|n| policy.node_draggable(&n)) {
+                    InteractionMode::SuppressedClick
+                } else {
+                    NodeDrag::new(
+                        source,
+                        view,
+                        node,
+                        start_canvas,
+                        carry_members,
+                        policy,
+                        settings,
+                    )
+                    .map_or(
+                        InteractionMode::SuppressedClick,
+                        InteractionMode::DraggingNodes,
+                    )
+                }
+            }
+            InteractionMode::PendingResize { state, .. } => InteractionMode::ResizingNode(state),
+            InteractionMode::PendingBend { state, .. } => InteractionMode::BendingEdge(state),
+            InteractionMode::PendingMarquee {
+                start_canvas,
+                selection_mode,
+                baseline,
+                ..
+            } => InteractionMode::Marquee {
+                start_canvas,
+                current_canvas: start_canvas,
+                selection_mode,
+                baseline,
+            },
+            InteractionMode::PendingLasso {
+                start_canvas,
+                selection_mode,
+                baseline,
+                ..
+            } => InteractionMode::Lassoing {
+                points: vec![start_canvas],
+                selection_mode,
+                baseline,
+            },
+            mode => mode,
+        };
+    }
+}
+
+fn moved_past_threshold(start: ViewPoint, current: ViewPoint, threshold_px: f32) -> bool {
+    start != current && start.distance_to(current) >= threshold_px.max(0.0)
+}
+
+pub(super) fn selection_changed(selection: &Selection) -> CanvasEvent {
+    CanvasEvent::SelectionChanged {
+        selection: selection.clone(),
+        origin: ChangeOrigin::User,
+    }
+}
+
+impl NodeDrag {
+    fn new<S: GraphSource + ?Sized>(
+        source: &S,
+        view: &CanvasView,
+        node: crate::NodeId,
+        start_canvas: CanvasPoint,
+        carry_members: bool,
+        policy: &GraphPolicy,
+        settings: crate::profile::GestureSettings,
+    ) -> Option<Self> {
+        let mut candidates = vec![node];
+        if view.selection.nodes.contains(&node) {
+            candidates.extend(
+                view.selection
+                    .nodes
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != node),
+            );
+        }
+        let mut primary_nodes = Vec::new();
+        let mut moving = Vec::new();
+        for id in candidates {
+            if !view.is_node_effectively_visible(id) {
+                continue;
+            }
+            primary_nodes.push(id);
+            if source.node(id).is_some_and(|n| policy.node_draggable(&n)) {
+                moving.push(id);
+            }
+        }
+        if carry_members {
+            expand_drag_carry(source, view, policy, settings, &mut moving);
+        }
+        let origins: Vec<_> = moving
+            .iter()
+            .filter_map(|&id| source.node(id).map(|node| (id, node.pos)))
+            .collect();
+        if origins.is_empty() {
+            return None;
+        }
+        let moving_nodes = origins.iter().map(|&(id, _)| id).collect();
+        let mut branch_excluded = FxHashSet::default();
+        let mut stack = moving;
+        stack.extend(primary_nodes.iter().copied());
+        while let Some(id) = stack.pop() {
+            if branch_excluded.insert(id) {
+                stack.extend_from_slice(view.branch_children(Some(id)));
+            }
+        }
+        Some(Self {
+            primary_nodes,
+            origins,
+            branch_excluded,
+            moving_nodes,
+            start_canvas,
+            delta: CanvasPoint::default(),
+            guides: Vec::new(),
+            locks: AlignmentSnapLocks::default(),
+            drop_preview: None,
+            container_overrides: BTreeMap::new(),
+            fitted_containers: BTreeMap::new(),
+        })
+    }
+
+    fn update<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        sample: PointerSample,
+        canvas_pos: CanvasPoint,
+        profile: CanvasProfile,
+    ) {
+        let mut raw = canvas_pos - self.start_canvas;
+        let locked_axis = sample.modifiers.shift.then(|| {
+            if raw.x.abs() >= raw.y.abs() {
+                raw.y = 0.0;
+                AlignmentAxis::Horizontal
+            } else {
+                raw.x = 0.0;
+                AlignmentAxis::Vertical
+            }
+        });
+        let mut settings = profile.gestures;
+        if sample.modifiers.alt {
+            settings.grid_snap = None;
+            settings.alignment_snap_px = None;
+        }
+        let (mut snapped, mut guides, mut locks) = snap_drag_delta_with_config(
+            settings,
+            source,
+            view,
+            sample.viewport_size,
+            &self.origins,
+            raw,
+            self.locks,
+        );
+        if let Some(axis) = locked_axis
+            && let Some(&(id, origin)) = self.origins.first()
+        {
+            let center = view
+                .node_rect(source, id)
+                .and_then(crate::CanvasRect::center)
+                .unwrap_or(origin);
+            let coordinate = match axis {
+                AlignmentAxis::Horizontal => {
+                    snapped.y = 0.0;
+                    locks.y = None;
+                    center.y
+                }
+                AlignmentAxis::Vertical => {
+                    snapped.x = 0.0;
+                    locks.x = None;
+                    center.x
+                }
+            };
+            guides.retain(|guide| guide.axis != axis);
+            guides.push(AlignmentGuide { axis, coordinate });
+        }
+        let mut rules = profile.drop;
+        if self
+            .primary_nodes
+            .iter()
+            .any(|id| !self.moving_nodes.contains(id))
+        {
+            // Locked selections count for the multi-node rules but cannot enter a semantic batch.
+            rules.single_node_reparent_only = true;
+            rules.single_node_merge_only = true;
+        }
+        let subject = DragSubject::Nodes(&self.primary_nodes);
+        let (mut preview, container) = evaluate_drop_with_container(
+            source,
+            view,
+            canvas_pos,
+            subject,
+            &self.branch_excluded,
+            &self.moving_nodes,
+            rules,
+            sample.modifiers,
+            view.viewport.zoom,
+        );
+        let merge = matches!(preview.intent, DropIntent::MergeInto { .. });
+        let container = if merge { None } else { container };
+        self.container_overrides =
+            assigned_containers(source, &self.primary_nodes, &self.moving_nodes, container);
+        let origins = &self.origins;
+        let moving_nodes = &self.moving_nodes;
+        let clamp = |containers: &BTreeMap<_, _>| {
+            clamp_drag_delta_to_extents(source, view, origins, moving_nodes, containers, snapped)
+        };
+        let delta = if let Some(delta) = clamp(&self.container_overrides) {
+            delta
+        } else {
+            self.container_overrides.clear();
+            if matches!(preview.intent, DropIntent::InsideContainer { .. }) {
+                preview = super::DropPreview::canvas(canvas_pos);
+            }
+            clamp(&self.container_overrides).unwrap_or_default()
+        };
+        if delta.x != snapped.x {
+            locks.x = None;
+            guides.retain(|guide| guide.axis != AlignmentAxis::Vertical);
+        }
+        if delta.y != snapped.y {
+            locks.y = None;
+            guides.retain(|guide| guide.axis != AlignmentAxis::Horizontal);
+        }
+        if rules.enable_container_drop && matches!(preview.intent, DropIntent::Canvas { .. }) {
+            self.container_overrides =
+                detached_containers(source, view, &self.primary_nodes, &self.moving_nodes, delta);
+        }
+        self.delta = delta;
+        self.guides = guides;
+        self.locks = locks;
+        self.drop_preview = Some(preview);
+        let mut proposed = BTreeMap::new();
+        if !merge {
+            if delta != CanvasPoint::default() {
+                proposed = translated_rects(source, view, &self.origins, delta);
+            } else {
+                proposed.extend(
+                    self.container_overrides
+                        .iter()
+                        .filter_map(|(&node, target)| {
+                            target.as_ref()?;
+                            Some((node, view.node_rect(source, node)?))
+                        }),
+                );
+            }
+        }
+        self.fitted_containers =
+            expanded_containers(source, view, proposed, &self.container_overrides);
+    }
+}
+
+impl ResizeState {
+    fn update<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        sample: PointerSample,
+        canvas_pos: CanvasPoint,
+        mut settings: crate::profile::GestureSettings,
+    ) {
+        let CanvasPoint { mut x, mut y } = canvas_pos - self.start_canvas;
+        if (!self.handle.moves_horizontal() || x == 0.0)
+            && (!self.handle.moves_vertical() || y == 0.0)
+        {
+            self.current_rect = self.initial_rect;
+            self.current_pos = self.initial_pos;
+            self.current_sizing = self.initial_sizing;
+            self.guides.clear();
+            self.fitted_containers.clear();
+            return;
+        }
+        if sample.modifiers.shift && self.handle.moves_horizontal() && self.handle.moves_vertical()
+        {
+            let size = self.initial_rect.size;
+            let aspect = size.width / size.height;
+            let sx = if matches!(
+                self.handle,
+                ResizeHandle::TopRight | ResizeHandle::BottomRight
+            ) {
+                1.0
+            } else {
+                -1.0
+            };
+            let sy = if matches!(
+                self.handle,
+                ResizeHandle::BottomLeft | ResizeHandle::BottomRight
+            ) {
+                1.0
+            } else {
+                -1.0
+            };
+            if (x / size.width).abs() >= (y / size.height).abs() {
+                y = x * sx * sy / aspect;
+            } else {
+                x = y * sx * sy * aspect;
+            }
+        }
+        if sample.modifiers.shift || sample.modifiers.alt {
+            settings.alignment_snap_px = None;
+        }
+        if sample.modifiers.alt {
+            settings.grid_snap = None;
+        }
+        let (rect, pos, guides) = snap_resize_rect_with_config(
+            settings,
+            source,
+            view,
+            sample.viewport_size,
+            self.node,
+            self.initial_rect,
+            self.initial_origin,
+            self.handle,
+            x,
+            y,
+        );
+        if !rect.is_positive_finite() || !pos.is_finite() {
+            return;
+        }
+        self.current_rect = rect;
+        self.current_pos = if rect == self.initial_rect {
+            self.initial_pos
+        } else {
+            pos
+        };
+        self.current_sizing =
+            compute_resized_sizing(self.initial_sizing, self.handle, self.initial_rect, rect);
+        self.guides = guides;
+        self.fitted_containers = if rect == self.initial_rect {
+            BTreeMap::new()
+        } else {
+            expanded_containers(
+                source,
+                view,
+                BTreeMap::from([(self.node, rect)]),
+                &BTreeMap::new(),
+            )
+        };
     }
 }

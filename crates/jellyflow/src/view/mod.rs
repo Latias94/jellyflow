@@ -22,12 +22,15 @@ use crate::spatial::HierarchicalSpatialIndex;
 use crate::store::GraphSource;
 use crate::viewport::{ViewportBookmark, ViewportTransform};
 
+pub(crate) use self::geometry::{has_visual_override, visual_node_ids, visual_position_size};
 use self::routes::ParallelPair;
 pub(crate) use self::routes::shared_edge_translation;
 #[cfg(test)]
 use self::routes::translated_waypoints;
 
 const DEFAULT_FALLBACK_NODE_SIZE: CanvasSize = CanvasSize::new(220.0, 120.0);
+
+pub(crate) type LiveNodeRects = FxHashMap<NodeId, Option<CanvasRect>>;
 
 /// Selection update mode driven by native modifier keys.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -183,6 +186,7 @@ pub struct CachedEdgeRoute {
 
 #[derive(Debug, Clone)]
 struct InternalNode {
+    pos: CanvasPoint,
     rect: CanvasRect,
     canonical_size: Option<CanvasSize>,
     sizing: NodeSizing,
@@ -224,12 +228,13 @@ struct EdgeRouteFingerprint {
 /// authoritative graph document.
 #[derive(Debug, Clone)]
 pub struct CanvasView {
-    pub viewport: ViewportTransform,
-    pub selection: Selection,
-    pub emphasis_mode: EmphasisMode,
-    pub draw_order: Vec<NodeId>,
-    pub default_node_size: CanvasSize,
+    pub(crate) viewport: ViewportTransform,
+    pub(crate) selection: Selection,
+    pub(crate) emphasis_mode: EmphasisMode,
+    pub(crate) draw_order: Vec<NodeId>,
+    default_node_size: CanvasSize,
     nodes: FxHashMap<NodeId, InternalNode>,
+    effectively_visible_nodes: usize,
     branch_children: FxHashMap<Option<NodeId>, Vec<NodeId>>,
     outline_cycle_roots: Vec<NodeId>,
     container_children: FxHashMap<NodeId, Vec<NodeId>>,
@@ -271,6 +276,7 @@ impl CanvasView {
             draw_order: Vec::new(),
             default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
             nodes: FxHashMap::default(),
+            effectively_visible_nodes: 0,
             branch_children: FxHashMap::default(),
             outline_cycle_roots: Vec::new(),
             container_children: FxHashMap::default(),
@@ -297,6 +303,53 @@ impl CanvasView {
         }
     }
 
+    #[must_use]
+    pub const fn viewport(&self) -> ViewportTransform {
+        self.viewport
+    }
+
+    /// Sets a valid viewport and reports whether it changed.
+    pub fn set_viewport(&mut self, viewport: ViewportTransform) -> bool {
+        if !viewport.is_valid() || self.viewport == viewport {
+            return false;
+        }
+        self.viewport = viewport;
+        self.touch_scene();
+        true
+    }
+
+    #[must_use]
+    pub const fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    pub fn selection_mut(&mut self) -> &mut Selection {
+        self.touch_scene();
+        &mut self.selection
+    }
+
+    #[must_use]
+    pub const fn emphasis_mode(&self) -> &EmphasisMode {
+        &self.emphasis_mode
+    }
+
+    #[must_use]
+    pub fn draw_order(&self) -> &[NodeId] {
+        &self.draw_order
+    }
+
+    /// Sets back-to-front order, dropping missing and duplicate IDs and appending omitted nodes.
+    pub fn set_draw_order(&mut self, order: Vec<NodeId>) {
+        self.draw_order = order;
+        self.sync_draw_order();
+        self.touch_scene();
+    }
+
+    #[must_use]
+    pub const fn default_node_size(&self) -> CanvasSize {
+        self.default_node_size
+    }
+
     /// Exports sanitized persistent view state.
     #[must_use]
     pub fn save_state(&self) -> ViewState {
@@ -315,9 +368,7 @@ impl CanvasView {
     /// Restores view state and prunes any IDs missing from `source`.
     pub fn restore_state<S: GraphSource + ?Sized>(&mut self, state: ViewState, source: &S) {
         self.sync_graph(source);
-        if state.viewport.is_valid() {
-            self.viewport = state.viewport;
-        }
+        self.set_viewport(state.viewport);
         self.selection = state.selection;
         self.draw_order = state.draw_order;
         self.fold_overrides = state
@@ -369,6 +420,7 @@ impl CanvasView {
             if let Some(internal) = self.nodes.get_mut(&id) {
                 internal.draw_rank = rank;
             }
+            self.touch_scene();
             return true;
         }
         false
@@ -411,6 +463,10 @@ impl CanvasView {
 
     pub(crate) const fn scene_rev(&self) -> u64 {
         self.scene_rev
+    }
+
+    fn touch_scene(&mut self) {
+        self.scene_rev = self.scene_rev.wrapping_add(1);
     }
 }
 

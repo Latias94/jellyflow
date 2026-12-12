@@ -3,18 +3,21 @@
 use std::cell::Cell;
 
 use jellyflow::{
-    AxisSize, BranchSide, CanvasEngine, CanvasEvent, CanvasKeyAction, CanvasPoint, CanvasRect,
-    CanvasSize, CanvasView, ChangeBatch, DropIntent, DropPreview, DropZoneConfig, Edge, EdgeAnchor,
-    EdgeEndpoint, EdgeEndpointPosition, EdgeFacts, EdgeHitTestOptions, EdgeId, EdgeKind,
-    EdgePathAnchor, EdgePathRef, EdgePosition, EdgeRoute, FloatingStrategy, Graph, GraphChange,
-    GraphDelta, GraphId, GraphPolicy, GraphRevisions, GraphSource, GraphStore, HandlePosition,
-    InteractionConfig, InteractionPresentation, MeasuredPort, MeasurementKind, MiniMapOptions,
-    MiniMapProjection, ModifiersState, Node, NodeExtent, NodeFacts, NodeId, NodeLod, NodeSizing,
-    PathCommand, PointerButton, PointerCaptureEffect, Port, PortCapacity, PortDirection, PortId,
-    RenderLayoutOptions, ResizeHandle, SelectionMode, SessionEffects, ToolMode, ViewPoint,
-    ViewRect, ViewSize, ViewState, ViewportHistory, ViewportTransform, ViewportTransition,
-    build_minimap_scene, edge_path_distance, evaluate_drop_zone, resolve_edge_path,
-    resolve_edge_path_ex,
+    ApplyOutcome, AxisSize, BranchSide, CanvasEffects, CanvasEngine, CanvasEvent, CanvasInput,
+    CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, CanvasView, ChangeBatch, ChangeReceipt,
+    ChildDropZoneMode, CommitError, DragSubject, DropIntent, DropMergeMode, DropPolicy,
+    DropPreview, Edge, EdgeAnchor, EdgeEndpoint, EdgeEndpointPosition, EdgeFacts,
+    EdgeHitTestOptions, EdgeId, EdgeKind, EdgePathAnchor, EdgePathRef, EdgePosition, EdgeRoute,
+    EmptyWireDropPolicy, ExternalDragInput, FloatingStrategy, FramePlan, Graph, GraphChange,
+    GraphCommandTarget, GraphDelta, GraphId, GraphPolicy, GraphRevisions, GraphSource, GraphStore,
+    HandlePosition, HitTarget, InputContext, InteractionPresentation, KeySample, LayoutAnimator,
+    LayoutSnapshot, LogicalKey, MeasuredPort, MeasurementKind, MiniMapOptions, ModifiersState,
+    Node, NodeExtent, NodeFacts, NodeId, NodeLod, NodeMeasurement, NodeSizing, PathCommand,
+    PointerButton, PointerCaptureEffect, PointerSample, Port, PortCapacity, PortDirection, PortId,
+    PortMeasurement, RenderLayoutOptions, ResizeHandle, Selection, SelectionMode, ToolMode,
+    ViewPoint, ViewRect, ViewSize, ViewState, ViewportHistory, ViewportTransform,
+    ViewportTransition, ZoomRange, build_minimap_scene, edge_path_distance, evaluate_drop_zone,
+    resolve_edge_path, resolve_edge_path_ex,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -26,29 +29,153 @@ fn card(id: u64, x: f32, y: f32) -> Node {
         .with_fixed_size(CanvasSize::new(80.0, 40.0))
 }
 
-fn start_drag<N>(engine: &mut CanvasEngine, store: &GraphStore<N>, node: NodeId, pos: ViewPoint) {
-    let capture = engine.session.on_node_drag_down(
-        store,
-        &mut engine.view,
-        node,
+fn input_context() -> InputContext {
+    let mut context = InputContext::default();
+    context.has_keyboard_focus = true;
+    context
+}
+
+fn pointer_at(pos: ViewPoint, viewport: ViewSize) -> PointerSample {
+    PointerSample::new(
         pos,
+        PointerButton::Left,
         ModifiersState::default(),
-        &store.policy(),
-    );
+        viewport,
+        0.0,
+        1,
+    )
+}
+
+fn pointer(pos: ViewPoint) -> PointerSample {
+    pointer_at(pos, VIEWPORT)
+}
+
+fn press(
+    engine: &mut CanvasEngine,
+    target: &mut impl GraphCommandTarget,
+    pos: ViewPoint,
+) -> CanvasEffects {
+    engine.dispatch(
+        target,
+        CanvasInput::PointerDown(pointer(pos)),
+        input_context(),
+    )
+}
+
+fn start_drag(engine: &mut CanvasEngine, target: &mut impl GraphCommandTarget, pos: ViewPoint) {
     assert_eq!(
-        capture.capture,
+        press(engine, target, pos).capture,
         PointerCaptureEffect::Capture(PointerButton::Left)
     );
 }
 
-fn release<N>(engine: &mut CanvasEngine, store: &GraphStore<N>, pos: ViewPoint) -> SessionEffects {
-    engine.session.on_pointer_up(
-        store,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        pos,
-        &store.policy(),
-        None,
+fn drag_move(engine: &mut CanvasEngine, target: &mut impl GraphCommandTarget, pos: ViewPoint) {
+    assert!(
+        engine
+            .dispatch(
+                target,
+                CanvasInput::PointerMove(pointer(pos)),
+                input_context()
+            )
+            .redraw
+    );
+}
+
+fn release(
+    engine: &mut CanvasEngine,
+    target: &mut impl GraphCommandTarget,
+    pos: ViewPoint,
+) -> CanvasEffects {
+    engine.dispatch(
+        target,
+        CanvasInput::PointerUp(pointer(pos)),
+        input_context(),
+    )
+}
+
+fn key(
+    engine: &mut CanvasEngine,
+    target: &mut impl GraphCommandTarget,
+    logical: LogicalKey,
+    modifiers: ModifiersState,
+) -> CanvasEffects {
+    engine.dispatch(
+        target,
+        CanvasInput::Key(KeySample::new(logical, modifiers)),
+        input_context(),
+    )
+}
+
+fn tick(
+    engine: &mut CanvasEngine,
+    target: &mut impl GraphCommandTarget,
+    dt_secs: f32,
+) -> CanvasEffects {
+    engine.dispatch(target, CanvasInput::Tick { dt_secs }, input_context())
+}
+
+fn frame(
+    engine: &mut CanvasEngine,
+    source: &impl GraphSource,
+    viewport_size: ViewSize,
+) -> FramePlan {
+    let mount = engine.begin_frame(source, viewport_size);
+    engine.finish_frame(source, mount, [])
+}
+
+fn resize_handle_pos(
+    engine: &mut CanvasEngine,
+    source: &impl GraphSource,
+    node: NodeId,
+    handle: ResizeHandle,
+) -> ViewPoint {
+    let plan = frame(engine, source, VIEWPORT);
+    let item = plan
+        .resize_handles
+        .iter()
+        .find(|item| item.node == node && item.handle == handle)
+        .expect("selected node has a resize handle");
+    assert_eq!(
+        plan.hit_plan.pick(engine.view(), source, item.screen_pos),
+        HitTarget::Resize(node, handle)
+    );
+    item.screen_pos
+}
+
+fn select_nodes(
+    engine: &mut CanvasEngine,
+    source: &impl GraphSource,
+    nodes: impl IntoIterator<Item = NodeId>,
+) {
+    let mut selection = Selection::default();
+    selection.nodes.extend(nodes);
+    engine.set_selection(source, selection);
+}
+
+fn applied(outcome: ApplyOutcome) -> ChangeReceipt {
+    let ApplyOutcome::Applied(receipt) = outcome else {
+        panic!("expected an applied command, got {outcome:?}");
+    };
+    receipt
+}
+
+fn probe_drop(
+    source: &impl GraphSource,
+    view: &CanvasView,
+    point: CanvasPoint,
+    branch_excluded: &[NodeId],
+    policy: DropPolicy,
+) -> DropPreview {
+    evaluate_drop_zone(
+        source,
+        view,
+        point,
+        DragSubject::External("excerpt"),
+        &branch_excluded.iter().copied().collect(),
+        &Default::default(),
+        policy,
+        ModifiersState::default(),
+        view.viewport().zoom,
     )
 }
 
@@ -62,8 +189,6 @@ fn mute_and_lock_are_atomic_undo_steps_and_reach_the_scene() {
     let edge = graph.add_edge(Edge::between_nodes(a, b));
     let mut store: GraphStore = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    let policy = store.policy();
-    let options = RenderLayoutOptions::default().with_viewport_size(VIEWPORT);
     engine.sync(&store);
 
     let missing = NodeId::from_u64(3);
@@ -85,7 +210,7 @@ fn mute_and_lock_are_atomic_undo_steps_and_reach_the_scene() {
     assert_eq!(store.revisions(), muted_revisions);
     assert!(store.set_nodes_locked([a, b], true).unwrap());
     assert!(!store.set_nodes_locked([a, b], true).unwrap());
-    let (_, plan) = engine.plan_frame(&store, &policy, options);
+    let plan = engine.begin_frame(&store, VIEWPORT);
     assert_eq!(plan.foreground_nodes.len(), 2);
     assert!(
         plan.foreground_nodes
@@ -99,7 +224,7 @@ fn mute_and_lock_are_atomic_undo_steps_and_reach_the_scene() {
     assert_eq!(store.node(a).unwrap().resizable, None);
     assert_eq!(store.node(b).unwrap().draggable, Some(true));
     assert_eq!(store.node(b).unwrap().resizable, Some(true));
-    let (_, unlocked) = engine.plan_frame(&store, &policy, options);
+    let unlocked = engine.begin_frame(&store, VIEWPORT);
     assert!(
         unlocked
             .foreground_nodes
@@ -110,7 +235,7 @@ fn mute_and_lock_are_atomic_undo_steps_and_reach_the_scene() {
     assert!(!store.node(a).unwrap().muted && !store.node(b).unwrap().muted);
     assert!(!store.undo());
     assert!(store.redo() && store.redo());
-    let (_, restored) = engine.plan_frame(&store, &policy, options);
+    let restored = engine.begin_frame(&store, VIEWPORT);
     assert!(
         restored
             .foreground_nodes
@@ -128,7 +253,8 @@ fn mute_and_lock_are_atomic_undo_steps_and_reach_the_scene() {
             locked: false,
         },
     ]);
-    assert!(store.apply_changes(&edits).unwrap().changed);
+    let receipt = applied(store.apply_change_batch(&ChangeBatch::new(Vec::from(edits))));
+    assert_eq!(receipt.delta.dirty_nodes, [a, b]);
     assert!(!store.node(a).unwrap().muted);
     assert_eq!(store.node(a).unwrap().draggable, Some(true));
     assert_eq!(store.node(a).unwrap().resizable, Some(true));
@@ -136,20 +262,19 @@ fn mute_and_lock_are_atomic_undo_steps_and_reach_the_scene() {
     assert!(store.node(a).unwrap().muted && store.node(b).unwrap().muted);
     assert_eq!(store.node(a).unwrap().draggable, Some(false));
     assert_eq!(store.node(b).unwrap().resizable, Some(false));
-    assert!(
-        store
-            .apply_changes(&[
-                GraphChange::SetNodesMuted {
-                    nodes: vec![a, b],
-                    muted: false
-                },
-                GraphChange::SetNodesLocked {
-                    nodes: vec![missing],
-                    locked: false
-                },
-            ])
-            .is_err()
-    );
+    assert!(matches!(
+        store.apply_change_batch(&ChangeBatch::new(vec![
+            GraphChange::SetNodesMuted {
+                nodes: vec![a, b],
+                muted: false
+            },
+            GraphChange::SetNodesLocked {
+                nodes: vec![missing],
+                locked: false
+            },
+        ])),
+        ApplyOutcome::Rejected(_)
+    ));
     assert!(store.node(a).unwrap().muted && store.node(b).unwrap().muted);
 
     let mut clipboard = store.copy_subgraph([a, b]);
@@ -176,17 +301,12 @@ fn screen_chrome_anchors_use_visible_geometry_and_hide_during_gestures() {
     let child = graph.add_node(card(4, 100.0, 180.0).with_branch_parent(a, 0));
     let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
     let proxy_edge = graph.add_edge(Edge::between_nodes(child, b));
-    let store: GraphStore = GraphStore::new(graph);
-    let policy = store.policy();
+    let mut store: GraphStore = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    engine.sync(&store);
-    engine.view.selection.nodes.extend([a, b, offscreen]);
+    select_nodes(&mut engine, &store, [a, b, offscreen]);
     let midpoint = ViewPoint::new(280.0, 120.0);
-    engine
-        .session
-        .on_pointer_move(&store, &mut engine.view, midpoint, VIEWPORT, &policy, None);
-    let options = RenderLayoutOptions::default().with_viewport_size(VIEWPORT);
-    let (_, idle) = engine.plan_frame(&store, &policy, options);
+    drag_move(&mut engine, &mut store, midpoint);
+    let idle = frame(&mut engine, &store, VIEWPORT);
     assert_eq!(
         idle.selection_screen_bounds,
         Some(ViewRect::new(
@@ -197,46 +317,49 @@ fn screen_chrome_anchors_use_visible_geometry_and_hide_during_gestures() {
     assert_eq!(idle.hovered_edge_midpoint, Some((edge, midpoint)));
     assert!(idle.edge_labels.is_empty());
 
-    start_drag(&mut engine, &store, a, ViewPoint::new(140.0, 120.0));
-    drag_move(&mut engine, &store, ViewPoint::new(200.0, 120.0));
-    let mut presentation = engine.session.presentation(&store, &engine.view);
-    assert!(presentation.dragging_nodes.contains(&a));
-    presentation.hovered_edge = Some(edge);
-    let drag = engine
-        .view
-        .build_render_layout_plan(&store, &presentation, &policy, options);
+    start_drag(&mut engine, &mut store, ViewPoint::new(140.0, 120.0));
+    drag_move(&mut engine, &mut store, ViewPoint::new(200.0, 120.0));
+    let drag = frame(&mut engine, &store, VIEWPORT);
+    assert!(drag.presentation.dragging_nodes.contains(&a));
     assert_eq!(drag.selection_screen_bounds, None);
     assert_eq!(drag.hovered_edge_midpoint, None);
 
-    engine.session.on_cancel();
-    engine.session.on_pointer_leave();
-    engine.session.set_tool_mode(ToolMode::Hand);
-    let down = engine.session.on_canvas_pointer_down(
+    let mut presentation = drag.presentation;
+    presentation.hovered_edge = Some(edge);
+    let synthetic_hover = engine.view().clone().build_render_layout_plan(
         &store,
-        &mut engine.view,
-        PointerButton::Left,
-        midpoint,
-        ModifiersState::default(),
-        &policy,
+        &presentation,
+        &store.policy(),
+        RenderLayoutOptions::default().with_viewport_size(VIEWPORT),
     );
-    assert!(down.needs_redraw && !down.needs_tick);
-    let (_, pan) = engine.plan_frame(&store, &policy, options);
+    assert_eq!(synthetic_hover.hovered_edge_midpoint, None);
+
+    engine.dispatch(&mut store, CanvasInput::PointerCancel, input_context());
+    engine.dispatch(&mut store, CanvasInput::PointerLeave, input_context());
+    engine.set_tool_mode(ToolMode::Hand);
+    let down = press(&mut engine, &mut store, midpoint);
+    assert!(down.redraw && !down.needs_tick);
+    let pan = frame(&mut engine, &store, VIEWPORT);
     assert_eq!(pan.selection_screen_bounds, None);
     assert_eq!(pan.hovered_edge_midpoint, None);
 
-    let up = release(&mut engine, &store, midpoint);
-    assert!(up.needs_redraw && !up.needs_tick);
-    let (_, stationary) = engine.plan_frame(&store, &policy, options);
+    let up = release(&mut engine, &mut store, midpoint);
+    assert!(up.redraw && !up.needs_tick);
+    let stationary = frame(&mut engine, &store, VIEWPORT);
     assert_eq!(
         stationary.selection_screen_bounds,
         idle.selection_screen_bounds
     );
-    assert!(engine.view.toggle_view_collapsed(&store, a));
+    assert!(engine.toggle_view_collapsed(&store, a));
+    let mut view = engine.view().clone();
     let mut presentation = InteractionPresentation::default();
     presentation.hovered_edge = Some(proxy_edge);
-    let proxy = engine
-        .view
-        .build_render_layout_plan(&store, &presentation, &policy, options);
+    let proxy = view.build_render_layout_plan(
+        &store,
+        &presentation,
+        &store.policy(),
+        RenderLayoutOptions::default().with_viewport_size(VIEWPORT),
+    );
     assert!(proxy.visible_edges.contains(&proxy_edge));
     assert_eq!(proxy.hovered_edge_midpoint, None);
 }
@@ -279,45 +402,29 @@ fn viewport_history_deduplicates_valid_stops_and_bounds_backtracking() {
 #[test]
 fn camera_history_navigation_uses_the_destination_of_in_flight_motion() {
     let mut engine = CanvasEngine::default();
-    let store = GraphStore::<(), (), ()>::new(Graph::new());
-    let first = engine.view.viewport;
+    let mut store = GraphStore::<(), (), ()>::new(Graph::new());
+    engine.sync(&store);
+    let first = engine.viewport();
     let second = ViewportTransform::new(CanvasPoint::new(180.0, 120.0), 2.0).unwrap();
-    let policy = store.policy();
-    assert!(
-        !engine
-            .session
-            .navigate_to(&mut engine.view, first, None)
-            .needs_redraw
-    );
-    assert!(!engine.session.viewport_history().can_go_back());
+    assert!(!engine.navigate_to(first, None).redraw);
+    assert!(!engine.can_navigate_back());
     assert!(
         engine
-            .session
-            .navigate_to(&mut engine.view, second, Some(ViewportTransition::FAST))
+            .navigate_to(second, Some(ViewportTransition::FAST))
             .needs_tick
     );
-    assert_eq!(engine.view.viewport, first);
-    let back = engine.session.on_key_action(
-        &store,
-        &mut engine.view,
-        CanvasKeyAction::NavigateBack,
-        &policy,
-    );
+    assert_eq!(engine.viewport(), first);
+    assert_eq!(engine.viewport_destination(), second);
+    let alt = ModifiersState::new(false, true, false, false, false);
+    let back = key(&mut engine, &mut store, LogicalKey::ArrowLeft, alt);
     assert!(!back.needs_tick);
-    assert_eq!(engine.view.viewport, first);
-    assert!(engine.session.viewport_history().can_go_forward());
-    let forward = engine.session.on_key_action(
-        &store,
-        &mut engine.view,
-        CanvasKeyAction::NavigateForward,
-        &policy,
-    );
+    assert_eq!(engine.viewport(), first);
+    assert!(engine.can_navigate_forward());
+    let forward = key(&mut engine, &mut store, LogicalKey::ArrowRight, alt);
     assert!(forward.needs_tick);
-    let settled = engine
-        .session
-        .on_tick(&store, &mut engine.view, 1.0, VIEWPORT, &policy, None);
+    let settled = tick(&mut engine, &mut store, 1.0);
     assert!(!settled.needs_tick);
-    assert_eq!(engine.view.viewport, second);
+    assert_eq!(engine.viewport(), second);
 }
 
 #[test]
@@ -328,13 +435,13 @@ fn bookmarks_round_trip_with_the_view_and_default_in_older_states() {
     view.sync_graph(&graph);
     view.save_bookmark("overview");
     assert!(view.set_focus_root(&graph, Some(root)));
-    view.viewport = ViewportTransform::new(CanvasPoint::new(120.0, 70.0), 1.75).unwrap();
+    view.set_viewport(ViewportTransform::new(CanvasPoint::new(120.0, 70.0), 1.75).unwrap());
     view.save_bookmark("detail");
     view.save_bookmark("detail");
     assert_eq!(view.bookmarks().len(), 2);
     let bookmark = view.bookmark("detail").unwrap();
     assert_eq!(bookmark.focus_root, Some(root));
-    assert_eq!(bookmark.viewport, view.viewport);
+    assert_eq!(bookmark.viewport, view.viewport());
     assert_eq!(json_roundtrip(bookmark), *bookmark);
 
     let state = view.save_state();
@@ -357,44 +464,44 @@ fn bookmarks_round_trip_with_the_view_and_default_in_older_states() {
 fn spawn_motion_starts_at_the_anchor_and_settles_without_idle_ticks() {
     let mut graph = Graph::<(), (), ()>::new();
     let target = CanvasPoint::new(250.0, 100.0);
-    let node = graph.add_node(card(1, target.x, target.y));
     let anchor = CanvasPoint::new(50.0, 100.0);
+    let root = graph.add_node(card(1, anchor.x, anchor.y).with_collapsed(true));
+    let node = graph.add_node(card(2, target.x, target.y).with_branch_parent(root, 0));
+    let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    engine.sync(&graph);
-    let animator = engine.session.layout_animator_mut();
-    animator.duration_secs = 0.25;
-    assert!(animator.animate_node(node, CanvasPoint::new(100.0, 100.0), target));
-    assert!(animator.animate_spawn_from(anchor, [(node, target)]));
-    assert_eq!(animator.visual_pos(node, target), anchor);
-    assert!(engine.session.needs_tick());
-
-    let advance = |engine: &mut CanvasEngine, dt| {
-        engine.session.on_tick(
-            &graph,
-            &mut engine.view,
-            dt,
-            VIEWPORT,
-            &GraphPolicy::default(),
-            None,
-        )
-    };
-    assert!(advance(&mut engine, 0.125).needs_tick);
-    let halfway = engine.session.layout_animator().visual_pos(node, target);
-    assert!(anchor.x < halfway.x && halfway.x < target.x);
-    assert_eq!(graph.node(node).unwrap().pos, target);
-    assert!(!advance(&mut engine, 0.125).needs_tick);
+    let prior_position = CanvasPoint::new(100.0, 100.0);
+    let mut before = LayoutSnapshot::default();
+    before.positions.insert(node, prior_position);
+    assert!(engine.animate_layout_from_rect_snapshot(&before, &store));
     assert_eq!(
-        engine.session.layout_animator().visual_pos(node, target),
-        target
+        engine.presentation(&store).node_visual_overrides[&node],
+        prior_position
     );
-    assert!(!advance(&mut engine, 0.125).needs_redraw);
-    for reduce_motion in [true, false] {
-        let animator = engine.session.layout_animator_mut();
-        animator.reduce_motion = reduce_motion;
-        animator.duration_secs = if reduce_motion { 0.25 } else { 0.0 };
-        assert!(!animator.animate_spawn_from(anchor, [(node, target)]));
-        assert!(!engine.session.needs_tick());
-    }
+
+    assert!(engine.toggle_view_collapsed(&store, root));
+    assert_eq!(
+        engine.presentation(&store).node_visual_overrides[&node],
+        anchor
+    );
+    assert!(engine.needs_tick());
+    assert!(tick(&mut engine, &mut store, 0.10).needs_tick);
+    let halfway = engine.presentation(&store).node_visual_overrides[&node];
+    assert!(anchor.x < halfway.x && halfway.x < target.x);
+    assert_eq!(store.node(node).unwrap().pos, target);
+    assert!(!tick(&mut engine, &mut store, 1.0).needs_tick);
+    assert!(engine.presentation(&store).node_visual_overrides.is_empty());
+    assert_eq!(engine.capture_layout_snapshot(&store)[&node], target);
+    assert!(!tick(&mut engine, &mut store, 0.10).redraw);
+
+    engine.set_reduce_motion(true);
+    assert!(engine.toggle_view_collapsed(&store, root));
+    assert!(engine.toggle_view_collapsed(&store, root));
+    assert!(engine.view().is_node_effectively_visible(node));
+    assert!(!engine.needs_tick());
+
+    let mut immediate = LayoutAnimator::new(0.0);
+    assert!(!immediate.animate_spawn_from(anchor, [(node, target)]));
+    assert!(!immediate.is_active());
 }
 
 #[test]
@@ -405,42 +512,25 @@ fn edit_selection_requests_the_only_visible_selected_node() {
     let mut child = card(3, 400.0, 30.0);
     child.hidden = true;
     let hidden = graph.add_node(child);
-    let store = GraphStore::new(graph);
+    let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    engine.sync(&store);
-    let edit = |engine: &mut CanvasEngine| {
-        engine.session.on_key_action(
-            &store,
-            &mut engine.view,
-            CanvasKeyAction::EditSelection,
-            &store.policy(),
-        )
+    let edit = |engine: &mut CanvasEngine, store: &mut GraphStore| {
+        key(engine, store, LogicalKey::F2, ModifiersState::default())
     };
-    engine.view.selection.nodes.insert(hidden);
-    assert!(edit(&mut engine).events.is_empty());
-    engine.view.selection.nodes.insert(a);
-    let effects = edit(&mut engine);
+    select_nodes(&mut engine, &store, [hidden]);
+    assert!(edit(&mut engine, &mut store).events.is_empty());
+    select_nodes(&mut engine, &store, [hidden, a]);
+    let effects = edit(&mut engine, &mut store);
     assert_eq!(effects.events, [CanvasEvent::EditRequested(a)]);
-    assert!(effects.changes().is_empty() && !effects.needs_tick);
-    engine.view.selection.nodes.insert(b);
-    assert!(edit(&mut engine).events.is_empty());
-}
-
-fn drag_move<N>(engine: &mut CanvasEngine, store: &GraphStore<N>, pos: ViewPoint) {
-    let effects = engine.session.on_pointer_move(
-        store,
-        &mut engine.view,
-        pos,
-        VIEWPORT,
-        &store.policy(),
-        None,
-    );
-    assert!(effects.needs_redraw);
+    assert!(effects.apply_outcome.is_none() && !effects.needs_tick);
+    assert_eq!(engine.editing_node(), None);
+    select_nodes(&mut engine, &store, [hidden, a, b]);
+    assert!(edit(&mut engine, &mut store).events.is_empty());
 }
 
 #[test]
 fn sibling_gap_normalizes_dense_orders_and_keeps_multi_selection_order() {
-    let mut graph = Graph::new();
+    let mut graph: Graph = Graph::new();
     let parent = graph.add_node(card(1, 40.0, 80.0));
     let other_parent = graph.add_node(card(2, 40.0, 300.0));
     let upper = graph.add_node(card(3, 310.0, 100.0).with_branch_parent(parent, 0));
@@ -449,18 +539,14 @@ fn sibling_gap_normalizes_dense_orders_and_keeps_multi_selection_order() {
     let later = graph.add_node(card(6, 610.0, 400.0).with_branch_parent(other_parent, 20));
     let earlier = graph.add_node(card(7, 610.0, 340.0).with_branch_parent(other_parent, 10));
     let mut store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
-    engine.sync(&store);
+    let mut profile = CanvasProfile::mindmap();
+    profile.drop.single_node_reparent_only = false;
+    let mut engine = CanvasEngine::new(profile);
 
     let gap = ViewPoint::new(350.0, 160.0);
-    start_drag(
-        &mut engine,
-        &store,
-        same_parent,
-        ViewPoint::new(650.0, 300.0),
-    );
-    drag_move(&mut engine, &store, gap);
-    let preview = engine.session.drop_preview(&store, &engine.view).unwrap();
+    start_drag(&mut engine, &mut store, ViewPoint::new(650.0, 300.0));
+    drag_move(&mut engine, &mut store, gap);
+    let preview = engine.presentation(&store).drop_preview.unwrap();
     assert!(
         matches!(
             preview.intent,
@@ -473,15 +559,15 @@ fn sibling_gap_normalizes_dense_orders_and_keeps_multi_selection_order() {
         ),
         "{preview:?}"
     );
-    let effects = release(&mut engine, &store, gap);
-    assert!(effects.batch.changes.iter().any(|change| matches!(
-        change,
-        GraphChange::ReorderSiblings { parent: Some(p), ordered_nodes }
-            if *p == parent && ordered_nodes == &[upper, same_parent, lower]
-    )));
-    assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
+    let effects = release(&mut engine, &mut store, gap);
+    let receipt = applied(effects.apply_outcome.unwrap());
+    assert!(receipt.delta.hierarchy_changed);
     assert_eq!(
-        engine.view.branch_children(Some(parent)),
+        [upper, same_parent, lower].map(|id| store.node(id).unwrap().sibling_order),
+        [0, 10, 20]
+    );
+    assert_eq!(
+        engine.view().branch_children(Some(parent)),
         &[upper, same_parent, lower]
     );
 
@@ -491,23 +577,17 @@ fn sibling_gap_normalizes_dense_orders_and_keeps_multi_selection_order() {
             (lower, CanvasPoint::new(310.0, 248.0)),
         ])
         .unwrap();
-    engine.sync(&store);
-    engine
-        .view
-        .selection
-        .select_node(earlier, SelectionMode::Replace);
-    engine.view.selection.select_node(later, SelectionMode::Add);
-    start_drag(&mut engine, &store, later, ViewPoint::new(650.0, 420.0));
-    drag_move(&mut engine, &store, gap);
-    let effects = release(&mut engine, &store, ViewPoint::new(350.0, 230.0));
-    assert!(
-        !effects
-            .changes()
-            .iter()
-            .any(|change| matches!(change, GraphChange::ReorderSiblings { .. }))
+    select_nodes(&mut engine, &store, [earlier, later]);
+    start_drag(&mut engine, &mut store, ViewPoint::new(650.0, 420.0));
+    drag_move(&mut engine, &mut store, gap);
+    let effects = release(&mut engine, &mut store, ViewPoint::new(350.0, 230.0));
+    let receipt = applied(effects.apply_outcome.unwrap());
+    assert_eq!(
+        [upper, same_parent, lower].map(|id| store.node(id).unwrap().sibling_order),
+        [0, 10, 20]
     );
-    assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
-    let siblings = engine.view.branch_children(Some(parent));
+    assert!(receipt.delta.hierarchy_changed);
+    let siblings = engine.view().branch_children(Some(parent));
     let block = siblings.iter().position(|&id| id == earlier).unwrap();
     assert_eq!(
         &siblings[block - 1..block + 2],
@@ -519,46 +599,40 @@ fn sibling_gap_normalizes_dense_orders_and_keeps_multi_selection_order() {
     assert!(siblings.windows(2).all(|pair| {
         store.graph().nodes[&pair[0]].sibling_order < store.graph().nodes[&pair[1]].sibling_order
     }));
-    assert!(engine.view.branch_children(Some(other_parent)).is_empty());
+    assert!(engine.view().branch_children(Some(other_parent)).is_empty());
 }
 
 #[test]
 fn gap_requires_document_adjacency_after_excluding_dragged_siblings() {
-    let mut graph = Graph::new();
+    let mut graph: Graph = Graph::new();
     let parent = graph.add_node(card(1, 40.0, 80.0));
     let top = graph.add_node(card(2, 310.0, 100.0).with_branch_parent(parent, -10));
     let middle = graph.add_node(card(3, 610.0, 300.0).with_branch_parent(parent, 0));
     let bottom = graph.add_node(card(4, 310.0, 176.0).with_branch_parent(parent, 10));
     let mut store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
     engine.sync(&store);
     let point = CanvasPoint::new(350.0, 160.0);
     assert_eq!(
-        evaluate_drop_zone(
-            &store,
-            &engine.view,
-            point,
-            &Default::default(),
-            DropZoneConfig::default()
-        ),
+        probe_drop(&store, engine.view(), point, &[], engine.profile().drop),
         DropPreview::canvas(point),
     );
 
     let gap = ViewPoint::new(point.x, point.y);
-    start_drag(&mut engine, &store, middle, ViewPoint::new(650.0, 320.0));
-    drag_move(&mut engine, &store, gap);
+    start_drag(&mut engine, &mut store, ViewPoint::new(650.0, 320.0));
+    drag_move(&mut engine, &mut store, gap);
     assert!(matches!(
-        engine.session.drop_preview(&store, &engine.view).unwrap().intent,
+        engine.presentation(&store).drop_preview.unwrap().intent,
         DropIntent::InsertSibling { before_node: Some(before), after_node: Some(after), .. }
             if before == top && after == bottom
     ));
-    let effects = release(&mut engine, &store, gap);
-    assert!(matches!(effects.changes(), [GraphChange::MoveNodes(_)]));
     let previous_topology = store.revisions().topology;
-    assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
+    let receipt = applied(release(&mut engine, &mut store, gap).apply_outcome.unwrap());
+    assert_eq!(receipt.delta.dirty_nodes, [middle]);
+    assert!(!receipt.delta.hierarchy_changed);
     assert_eq!(store.revisions().topology, previous_topology);
     assert_eq!(
-        engine.view.branch_children(Some(parent)),
+        engine.view().branch_children(Some(parent)),
         &[top, middle, bottom]
     );
 }
@@ -574,13 +648,7 @@ fn adjacent_column_does_not_block_another_columns_gap() {
     view.sync_graph(&graph);
     let point = CanvasPoint::new(349.0, 160.0);
     let probe = |source: &Graph, view: &CanvasView| {
-        evaluate_drop_zone(
-            source,
-            view,
-            point,
-            &Default::default(),
-            DropZoneConfig::default(),
-        )
+        probe_drop(source, view, point, &[], DropPolicy::default())
     };
     assert!(matches!(
         probe(&graph, &view).intent,
@@ -604,10 +672,10 @@ fn foreground_with_no_enabled_intent_falls_back_to_the_frame() {
     let mut view = CanvasView::new();
     view.sync_graph(&graph);
     let point = CanvasPoint::new(190.0, 170.0);
-    let mut config = DropZoneConfig::default();
-    config.enable_merge = false;
-    config.enable_branch_reparent = false;
-    let probe = |config| evaluate_drop_zone(&graph, &view, point, &Default::default(), config);
+    let mut config = DropPolicy::default();
+    config.merge_mode = DropMergeMode::Disabled;
+    config.child_zone = ChildDropZoneMode::Disabled;
+    let probe = |config| probe_drop(&graph, &view, point, &[], config);
     assert_eq!(
         probe(config),
         DropPreview::new(
@@ -619,7 +687,7 @@ fn foreground_with_no_enabled_intent_falls_back_to_the_frame() {
     config.enable_container_drop = false;
     assert_eq!(probe(config), DropPreview::canvas(point));
     config.enable_container_drop = true;
-    config.enable_merge = true;
+    config.merge_mode = DropMergeMode::CenterZone;
     assert_eq!(
         probe(config).intent,
         DropIntent::MergeInto { target: foreground }
@@ -629,7 +697,7 @@ fn foreground_with_no_enabled_intent_falls_back_to_the_frame() {
 #[test]
 fn branch_and_container_targets_are_excluded_on_their_own_axes() {
     for branch_descendant in [true, false] {
-        let mut graph = Graph::new();
+        let mut graph: Graph = Graph::new();
         let dragged = graph.add_node(card(1, 130.0, 140.0).with_is_container(true));
         let bounds = CanvasRect::new(
             CanvasPoint::new(400.0, 100.0),
@@ -642,14 +710,12 @@ fn branch_and_container_targets_are_excluded_on_their_own_axes() {
             frame.with_container(dragged)
         });
         let mut store = GraphStore::new(graph);
-        let mut config = InteractionConfig::default();
-        config.carry_branch_subtree = false;
-        config.carry_container_members = false;
-        let mut engine = CanvasEngine::new(config);
-        engine.sync(&store);
+        let mut profile = CanvasProfile::spatial_hypertext();
+        profile.gestures.carry_container_members = false;
+        let mut engine = CanvasEngine::new(profile);
         let destination = ViewPoint::new(470.0, 160.0);
-        start_drag(&mut engine, &store, dragged, ViewPoint::new(170.0, 160.0));
-        drag_move(&mut engine, &store, destination);
+        start_drag(&mut engine, &mut store, ViewPoint::new(170.0, 160.0));
+        drag_move(&mut engine, &mut store, destination);
         let expected = if branch_descendant {
             DropIntent::InsideContainer { container: frame }
         } else {
@@ -658,15 +724,16 @@ fn branch_and_container_targets_are_excluded_on_their_own_axes() {
             }
         };
         assert_eq!(
-            engine
-                .session
-                .drop_preview(&store, &engine.view)
-                .unwrap()
-                .intent,
+            engine.presentation(&store).drop_preview.unwrap().intent,
             expected
         );
-        let effects = release(&mut engine, &store, destination);
-        assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
+        let receipt = applied(
+            release(&mut engine, &mut store, destination)
+                .apply_outcome
+                .unwrap(),
+        );
+        assert_eq!(receipt.delta.dirty_nodes, [dragged]);
+        assert_eq!(receipt.delta.hierarchy_changed, branch_descendant);
         assert_eq!(
             store.node(dragged).unwrap().container,
             branch_descendant.then_some(frame)
@@ -678,7 +745,7 @@ fn branch_and_container_targets_are_excluded_on_their_own_axes() {
 #[test]
 fn branch_drop_moves_selected_descendants_without_reparenting_them() {
     for insert_sibling in [false, true] {
-        let mut graph = Graph::new();
+        let mut graph: Graph = Graph::new();
         let target = graph.add_node(card(1, 300.0, 100.0));
         let above = graph.add_node(card(2, 420.0, 100.0).with_branch_parent(target, 0));
         let below = graph.add_node(card(3, 420.0, 176.0).with_branch_parent(target, 100));
@@ -686,34 +753,39 @@ fn branch_drop_moves_selected_descendants_without_reparenting_them() {
         let intermediate = graph.add_node(card(5, 220.0, 280.0).with_branch_parent(root, 0));
         let leaf = graph.add_node(card(6, 320.0, 280.0).with_branch_parent(intermediate, 0));
         let mut store = GraphStore::new(graph);
-        let mut engine = CanvasEngine::default();
-        engine.sync(&store);
-        engine
-            .view
-            .selection
-            .select_node(root, SelectionMode::Replace);
-        engine.view.selection.select_node(leaf, SelectionMode::Add);
-        start_drag(&mut engine, &store, root, ViewPoint::new(160.0, 300.0));
+        let mut profile = CanvasProfile::mindmap();
+        profile.drop.single_node_reparent_only = false;
+        let mut engine = CanvasEngine::new(profile);
+        select_nodes(&mut engine, &store, [root, leaf]);
+        start_drag(&mut engine, &mut store, ViewPoint::new(160.0, 300.0));
         let destination = if insert_sibling {
             ViewPoint::new(460.0, 158.0)
         } else {
             ViewPoint::new(371.0, 120.0)
         };
-        drag_move(&mut engine, &store, destination);
-        let effects = release(&mut engine, &store, destination);
-        assert!(matches!(effects.changes(), [
-            GraphChange::MoveNodes(moves),
-            GraphChange::ReparentBranch { node, parent: Some(parent), sibling_order, side },
-        ] if moves.len() == 3 && *node == root && *parent == target
-            && (*sibling_order, *side) == if insert_sibling { (50, None) } else { (110, Some(BranchSide::Right)) }
-        ));
-        assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
+        drag_move(&mut engine, &mut store, destination);
+        let effects = engine.dispatch_with_hook(
+            &mut store, CanvasInput::PointerUp(pointer(destination)), input_context(),
+            |_, _, batch| {
+                assert!(matches!(batch.changes.as_slice(), [
+                    GraphChange::MoveNodes(moves),
+                    GraphChange::ReparentBranch { node, parent: Some(parent), sibling_order, side },
+                ] if moves.len() == 3 && *node == root && *parent == target
+                    && (*sibling_order, *side) == if insert_sibling { (50, None) } else { (110, Some(BranchSide::Right)) }
+                ));
+                Ok(())
+            },
+        );
+        assert!(effects.events.iter().any(|event| matches!(event, CanvasEvent::DropCommitted { dragged_nodes, .. } if dragged_nodes == &[root])));
+        let receipt = applied(effects.apply_outcome.unwrap());
+        assert_eq!(receipt.delta.dirty_nodes, [root, intermediate, leaf]);
+        assert!(receipt.delta.hierarchy_changed);
         let expected: &[_] = if insert_sibling {
             &[above, root, below]
         } else {
             &[above, below, root]
         };
-        assert_eq!(engine.view.branch_children(Some(target)), expected);
+        assert_eq!(engine.view().branch_children(Some(target)), expected);
         assert_eq!(store.node(intermediate).unwrap().branch_parent, Some(root));
         assert_eq!(store.node(leaf).unwrap().branch_parent, Some(intermediate));
         assert_ne!(
@@ -726,7 +798,7 @@ fn branch_drop_moves_selected_descendants_without_reparenting_them() {
 #[test]
 fn sibling_insert_uses_remaining_keys_before_normalizing_at_i64_limits() {
     for (append, exhausted) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut graph = Graph::new();
+        let mut graph: Graph = Graph::new();
         let parent = graph.add_node(card(1, 90.0, 100.0));
         let last_key = if append { i64::MAX } else { i64::MIN };
         let neighbor_key = match (append, exhausted) {
@@ -738,22 +810,27 @@ fn sibling_insert_uses_remaining_keys_before_normalizing_at_i64_limits() {
             graph.add_node(card(2, 310.0, 100.0).with_branch_parent(parent, neighbor_key));
         let dragged = graph.add_node(card(3, 610.0, 280.0));
         let mut store = GraphStore::new(graph);
-        let mut engine = CanvasEngine::default();
-        engine.sync(&store);
-        start_drag(&mut engine, &store, dragged, ViewPoint::new(650.0, 300.0));
+        let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+        start_drag(&mut engine, &mut store, ViewPoint::new(650.0, 300.0));
         let destination = ViewPoint::new(350.0, if append { 138.0 } else { 102.0 });
-        drag_move(&mut engine, &store, destination);
-        let effects = release(&mut engine, &store, destination);
+        drag_move(&mut engine, &mut store, destination);
         let expected = if append {
             [neighbor, dragged]
         } else {
             [dragged, neighbor]
         };
-        assert_eq!(effects.changes().iter().any(|change| matches!(change,
-            GraphChange::ReorderSiblings { parent: Some(id), ordered_nodes } if *id == parent && ordered_nodes == &expected
-        )), exhausted);
-        assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
-        assert_eq!(engine.view.branch_children(Some(parent)), &expected);
+        let effects = engine.dispatch_with_hook(
+            &mut store, CanvasInput::PointerUp(pointer(destination)), input_context(),
+            |_, _, batch| {
+                assert_eq!(batch.changes.iter().any(|change| matches!(change,
+                    GraphChange::ReorderSiblings { parent: Some(id), ordered_nodes } if *id == parent && ordered_nodes == &expected
+                )), exhausted);
+                Ok(())
+            },
+        );
+        let receipt = applied(effects.apply_outcome.unwrap());
+        assert_eq!(receipt.delta.dirty_nodes.contains(&neighbor), exhausted);
+        assert_eq!(engine.view().branch_children(Some(parent)), &expected);
         if exhausted {
             assert_eq!(store.node(expected[0]).unwrap().sibling_order, 0);
             assert_eq!(store.node(expected[1]).unwrap().sibling_order, 10);
@@ -777,7 +854,7 @@ fn free_canvas_detach_respects_frame_boundary_extent_and_config() {
         (NodeExtent::Container, true, 340.0, false),
         (NodeExtent::Rect(bounds), true, 410.0, false),
     ] {
-        let mut graph = Graph::new();
+        let mut graph: Graph = Graph::new();
         let frame = graph.add_node(Node::container_frame("frame", bounds, ()));
         let member = graph.add_node(
             card(1, 130.0, 140.0)
@@ -786,23 +863,22 @@ fn free_canvas_detach_respects_frame_boundary_extent_and_config() {
                 .with_expand_container(detached),
         );
         let mut store = GraphStore::new(graph);
-        let mut config = InteractionConfig::default();
-        config.drop_zone.enable_container_drop = enabled;
-        let mut engine = CanvasEngine::new(config);
-        engine.sync(&store);
-        start_drag(&mut engine, &store, member, ViewPoint::new(170.0, 160.0));
+        let mut profile = CanvasProfile::spatial_hypertext();
+        profile.drop.enable_container_drop = enabled;
+        let mut engine = CanvasEngine::new(profile);
+        start_drag(&mut engine, &mut store, ViewPoint::new(170.0, 160.0));
         let pos = ViewPoint::new(release_x, 160.0);
-        drag_move(&mut engine, &store, pos);
-        let effects = release(&mut engine, &store, pos);
-        assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
+        drag_move(&mut engine, &mut store, pos);
+        let receipt = applied(release(&mut engine, &mut store, pos).apply_outcome.unwrap());
+        assert_eq!(receipt.delta.hierarchy_changed, detached);
         assert_eq!(
             store.node(member).unwrap().container,
             (!detached).then_some(frame)
         );
-        assert_eq!(engine.view.node_rect(&store, frame), Some(bounds));
+        assert_eq!(engine.view().node_rect(&store, frame), Some(bounds));
         if extent == NodeExtent::Rect(bounds) {
             assert_eq!(
-                engine.view.node_rect(&store, member).unwrap().right(),
+                engine.view().node_rect(&store, member).unwrap().right(),
                 bounds.right()
             );
         }
@@ -811,7 +887,7 @@ fn free_canvas_detach_respects_frame_boundary_extent_and_config() {
 
 #[test]
 fn selected_cards_detach_independently_using_their_final_centers() {
-    let mut graph = Graph::new();
+    let mut graph: Graph = Graph::new();
     let bounds = CanvasRect::new(
         CanvasPoint::new(100.0, 100.0),
         CanvasSize::new(300.0, 200.0),
@@ -821,31 +897,24 @@ fn selected_cards_detach_independently_using_their_final_centers() {
     let leaves = graph.add_node(card(2, 300.0, 140.0).with_container(frame));
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
-    engine.sync(&store);
-    engine
-        .view
-        .selection
-        .select_node(stays, SelectionMode::Replace);
-    engine
-        .view
-        .selection
-        .select_node(leaves, SelectionMode::Add);
-    start_drag(&mut engine, &store, leaves, ViewPoint::new(340.0, 160.0));
+    select_nodes(&mut engine, &store, [stays, leaves]);
+    start_drag(&mut engine, &mut store, ViewPoint::new(340.0, 160.0));
     let destination = ViewPoint::new(440.0, 160.0);
-    drag_move(&mut engine, &store, destination);
-    let effects = release(&mut engine, &store, destination);
-    assert!(matches!(effects.changes(), [
-        GraphChange::MoveNodes(moves),
-        GraphChange::SetContainer { node, container: None },
-    ] if moves.len() == 2 && *node == leaves));
-    assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
+    drag_move(&mut engine, &mut store, destination);
+    let receipt = applied(
+        release(&mut engine, &mut store, destination)
+            .apply_outcome
+            .unwrap(),
+    );
+    assert_eq!(receipt.delta.dirty_nodes, [stays, leaves]);
+    assert!(receipt.delta.hierarchy_changed);
     assert_eq!(store.node(stays).unwrap().container, Some(frame));
     assert_eq!(store.node(leaves).unwrap().container, None);
 }
 
 #[test]
 fn reassignment_expands_only_the_new_container() {
-    let mut graph = Graph::new();
+    let mut graph: Graph = Graph::new();
     let first_bounds = CanvasRect::new(
         CanvasPoint::new(100.0, 100.0),
         CanvasSize::new(200.0, 160.0),
@@ -859,24 +928,25 @@ fn reassignment_expands_only_the_new_container() {
             .with_expand_container(true),
     );
     let mut store = GraphStore::new(graph);
-    let mut config = InteractionConfig::default();
-    config.alignment_snap_px = None;
-    let mut engine = CanvasEngine::new(config);
-    engine.sync(&store);
-    start_drag(&mut engine, &store, member, ViewPoint::new(170.0, 160.0));
+    let mut profile = CanvasProfile::spatial_hypertext();
+    profile.gestures.alignment_snap_px = None;
+    let mut engine = CanvasEngine::new(profile);
+    start_drag(&mut engine, &mut store, ViewPoint::new(170.0, 160.0));
     let destination = ViewPoint::new(690.0, 160.0);
-    drag_move(&mut engine, &store, destination);
-    let effects = release(&mut engine, &store, destination);
-    assert!(matches!(effects.changes(), [
-        GraphChange::MoveNodes(_),
-        GraphChange::SetContainer { node, container: Some(frame) },
-        GraphChange::ResizeNode { node: expanded, .. },
-    ] if *node == member && *frame == second && *expanded == second));
-    assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
+    drag_move(&mut engine, &mut store, destination);
+    let receipt = applied(
+        release(&mut engine, &mut store, destination)
+            .apply_outcome
+            .unwrap(),
+    );
+    assert_eq!(receipt.delta.dirty_nodes.len(), 2);
+    assert!(receipt.delta.dirty_nodes.contains(&member));
+    assert!(receipt.delta.dirty_nodes.contains(&second));
+    assert!(receipt.delta.hierarchy_changed);
     assert_eq!(store.node(member).unwrap().container, Some(second));
-    assert_eq!(engine.view.node_rect(&store, first), Some(first_bounds));
+    assert_eq!(engine.view().node_rect(&store, first), Some(first_bounds));
     assert_eq!(
-        engine.view.node_rect(&store, second).unwrap().right(),
+        engine.view().node_rect(&store, second).unwrap().right(),
         746.0
     );
 }
@@ -927,18 +997,16 @@ fn active_proxy_recovers_without_a_valid_resting_path() {
     let edge =
         graph.add_edge(Edge::between_nodes(hidden, peer).with_route(EdgeRoute::mindmap_branch()));
     let mut engine = CanvasEngine::default();
-    engine.sync(&graph);
-    engine.view.refresh_routes(&graph);
-    assert!(engine.view.edge_route(edge).is_none());
+    let idle = frame(&mut engine, &graph, VIEWPORT);
+    assert!(idle.edge_plan.resting_edges.is_empty());
+    assert!(engine.view().edge_route(edge).is_none());
 
-    assert!(engine.session.layout_animator_mut().animate_node(
-        folded,
-        CanvasPoint::new(0.0, 100.0),
-        CanvasPoint::new(-2.0e38, 100.0),
-    ));
-    let options = RenderLayoutOptions::default().with_viewport_size(VIEWPORT);
-    let (presentation, _) = engine.plan_frame(&graph, &GraphPolicy::default(), options);
-    let paint = engine.plan_edges(&graph, VIEWPORT, &presentation);
+    let mut before = LayoutSnapshot::default();
+    before
+        .positions
+        .insert(folded, CanvasPoint::new(0.0, 100.0));
+    assert!(engine.animate_layout_from_rect_snapshot(&before, &graph));
+    let paint = frame(&mut engine, &graph, VIEWPORT).edge_plan;
     assert!(matches!(paint.resting_edges.as_slice(), [item]
         if item.edge == edge && item.proxied && matches!(&item.path, EdgePathRef::Dynamic(path) if path.is_finite())));
 }
@@ -948,7 +1016,7 @@ fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
     for (carry_descendant, waypointed) in
         [(false, false), (false, true), (true, false), (true, true)]
     {
-        let mut graph = Graph::new();
+        let mut graph: Graph = Graph::new();
         let folded = graph.add_node(card(1, 100.0, 100.0).with_collapsed(true));
         let first = graph.add_node(card(2, 240.0, 100.0).with_branch_parent(folded, 0));
         let other = graph.add_node(card(3, 600.0, 200.0));
@@ -961,26 +1029,22 @@ fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
             edge.with_route(EdgeRoute::orthogonal().with_center(Some(bend)))
         });
         let mut store = GraphStore::new(graph);
-        let mut config = InteractionConfig::default();
-        config.carry_branch_subtree = carry_descendant;
-        config.alignment_snap_px = None;
-        let mut engine = CanvasEngine::new(config);
-        engine.sync(&store);
-        engine
-            .view
-            .selection
-            .select_node(folded, SelectionMode::Replace);
-        engine.view.selection.select_node(other, SelectionMode::Add);
-        start_drag(&mut engine, &store, folded, ViewPoint::new(140.0, 120.0));
+        let mut profile = CanvasProfile::spatial_hypertext();
+        profile.gestures.carry_branch_subtree = carry_descendant;
+        profile.gestures.alignment_snap_px = None;
+        let mut engine = CanvasEngine::new(profile);
+        select_nodes(&mut engine, &store, [folded, other]);
+        start_drag(&mut engine, &mut store, ViewPoint::new(140.0, 120.0));
         let destination = ViewPoint::new(200.0, 205.0);
-        drag_move(&mut engine, &store, destination);
-        let presentation = engine.session.presentation(&store, &engine.view);
+        drag_move(&mut engine, &mut store, destination);
+        let plan = frame(&mut engine, &store, VIEWPORT);
+        let presentation = plan.presentation;
         assert_eq!(
             presentation.dragging_nodes.contains(&first),
             carry_descendant
         );
-        let plan = engine.plan_edges(&store, VIEWPORT, &presentation);
         let item = plan
+            .edge_plan
             .resting_edges
             .iter()
             .find(|item| item.edge == edge)
@@ -993,11 +1057,14 @@ fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
             preview.sample(EdgePathAnchor::Source).unwrap().point,
             CanvasPoint::new(240.0, 205.0),
         );
-        let effects = release(&mut engine, &store, destination);
-        assert_eq!(effects.changes().iter().any(|change| matches!(change, GraphChange::SetEdgeRoute { edge: changed, .. } if *changed == edge)), carry_descendant);
-        assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
-        engine.view.refresh_routes(&store);
-        assert_eq!(preview, &engine.view.edge_route(edge).unwrap().path);
+        let receipt = applied(
+            release(&mut engine, &mut store, destination)
+                .apply_outcome
+                .unwrap(),
+        );
+        assert_eq!(receipt.delta.dirty_edges.contains(&edge), carry_descendant);
+        frame(&mut engine, &store, VIEWPORT);
+        assert_eq!(preview, &engine.view().edge_route(edge).unwrap().path);
         let actual_bend = if carry_descendant {
             bend + presentation.drag_delta
         } else {
@@ -1025,14 +1092,14 @@ fn phase_b_includes_a_live_bend_when_only_the_hidden_document_endpoints_move() {
             .with_route(EdgeRoute::Polyline)
             .with_waypoints(vec![bend]),
     );
-    let mut engine = CanvasEngine::default();
-    engine.sync(&graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
     let mut presentation = InteractionPresentation::default();
-    let idle = engine.plan_edges(&graph, VIEWPORT, &presentation);
+    let idle = view.build_edge_paint_plan(&graph, VIEWPORT, &presentation);
     assert!(idle.resting_edges.is_empty() && idle.elevated_edges.is_empty());
     presentation.dragging_nodes.extend([first, second]);
     presentation.drag_delta = CanvasPoint::new(-900.0, 0.0);
-    let plan = engine.plan_edges(&graph, VIEWPORT, &presentation);
+    let plan = view.build_edge_paint_plan(&graph, VIEWPORT, &presentation);
     assert_eq!(plan.resting_edges.len(), 1);
     let item = &plan.resting_edges[0];
     assert_eq!(item.edge, edge);
@@ -1130,41 +1197,61 @@ fn gap_probe_handles_small_cards_zoom_limits_and_excluded_targets() {
             .with_fixed_size(CanvasSize::new(0.5, 0.5)),
     );
     let lower = graph.add_node(card(3, 304.0, 120.0).with_branch_parent(parent, i64::MAX));
-    let mut engine = CanvasEngine::default();
+    let mut profile = CanvasProfile::mindmap();
+    profile.camera.zoom_range = ZoomRange::new(0.001, 1024.0);
+    profile.drop.merge_mode = DropMergeMode::CenterZone;
+    let mut engine = CanvasEngine::new(profile);
     let empty: Graph = Graph::new();
-    let excluded = Default::default();
-    let mut config = DropZoneConfig::default();
+    let mut config = profile.drop;
     let gap = CanvasPoint::new(302.0, 110.0);
     assert_eq!(
-        evaluate_drop_zone(&empty, &engine.view, gap, &excluded, config).intent,
+        probe_drop(&empty, engine.view(), gap, &[], config).intent,
         DropIntent::Canvas { pos: gap }
     );
-    engine.sync(&graph);
+    let mut target = RecordingTarget::new(GraphStore::new(graph)).without_revisions();
+    engine.sync(&target);
     let center = CanvasPoint::new(300.25, 100.25);
     assert_eq!(
-        evaluate_drop_zone(&graph, &engine.view, center, &excluded, config).intent,
+        probe_drop(&target, engine.view(), center, &[], config).intent,
         DropIntent::MergeInto { target: upper }
     );
-    for zoom in [0.001, 1024.0] {
-        engine.view.viewport = ViewportTransform::new(CanvasPoint::default(), zoom).unwrap();
-        let screen = engine.view.viewport.screen_point_for_canvas(gap).unwrap();
-        engine
-            .session
-            .on_external_drag_enter(&graph, &engine.view, screen, None);
-        let preview = engine.session.drop_preview(&graph, &engine.view).unwrap();
-        assert!(matches!(preview.intent, DropIntent::InsertSibling {
-            before_node: Some(a), after_node: Some(b), indicator_start, indicator_end, ..
-        } if a == upper && b == lower && indicator_start.y == 110.25 && indicator_end.y == 110.25));
-        engine.session.on_external_drag_cancel();
+    for (zoom, within_probe) in [(0.001, true), (1.0, true), (1024.0, false)] {
+        assert!(engine.center_on(VIEWPORT, gap, zoom, None));
+        assert_eq!(engine.viewport().zoom, zoom);
+        let screen = engine.viewport().screen_point_for_canvas(gap).unwrap();
+        let entered = engine.dispatch(
+            &mut target,
+            CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+                payload_id: "excerpt".into(),
+                sample: pointer(screen),
+            }),
+            input_context(),
+        );
+        assert!(entered.redraw);
+        let preview = engine.presentation(&target).drop_preview.unwrap();
+        if within_probe {
+            assert!(matches!(preview.intent, DropIntent::InsertSibling {
+                before_node: Some(a), after_node: Some(b), indicator_start, indicator_end, ..
+            } if a == upper && b == lower && indicator_start.y == 110.25 && indicator_end.y == 110.25));
+        } else {
+            assert!(matches!(preview.intent, DropIntent::Canvas { .. }));
+        }
+        engine.dispatch(
+            &mut target,
+            CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
+            input_context(),
+        );
+        assert!(engine.presentation(&target).drop_preview.is_none());
     }
-    let excluded = [parent].into_iter().collect();
+    assert!(target.last_batch.is_none());
+    engine.set_viewport(ViewportTransform::default());
     assert_eq!(
-        evaluate_drop_zone(&graph, &engine.view, gap, &excluded, config).intent,
+        probe_drop(&target, engine.view(), gap, &[parent], config).intent,
         DropIntent::Canvas { pos: gap }
     );
-    config.gap_probe_margin = 1.0;
+    config.gap_probe_margin_px = 1.0;
     assert_eq!(
-        evaluate_drop_zone(&graph, &engine.view, gap, &Default::default(), config).intent,
+        probe_drop(&target, engine.view(), gap, &[], config).intent,
         DropIntent::Canvas { pos: gap }
     );
 }
@@ -1456,15 +1543,12 @@ fn parallel_step_bend_handles_stay_on_the_editable_leg() {
                 .with_route(route),
             )
         });
-        engine.sync(&graph);
+        let mut selection = Selection::default();
         for edge in edges {
-            engine.view.selection.select_edge(edge, SelectionMode::Add);
+            selection.select_edge(edge, SelectionMode::Add);
         }
-        let (_, layout) = engine.plan_frame(
-            &graph,
-            &GraphPolicy::default(),
-            RenderLayoutOptions::default().with_viewport_size(VIEWPORT),
-        );
+        engine.set_selection(&graph, selection);
+        let layout = frame(&mut engine, &graph, VIEWPORT);
         for (edge, expected_x) in edges.into_iter().zip([271.0, 249.0]) {
             let item = layout
                 .bend_handles
@@ -1472,7 +1556,7 @@ fn parallel_step_bend_handles_stay_on_the_editable_leg() {
                 .find(|item| item.edge == edge)
                 .unwrap();
             assert_eq!(item.screen_pos, ViewPoint::new(expected_x, 200.0));
-            let path = &engine.view.edge_route(edge).unwrap().path;
+            let path = &engine.view().edge_route(edge).unwrap().path;
             assert!(
                 edge_path_distance(
                     path,
@@ -1595,15 +1679,18 @@ fn edge_deltas_keep_parallel_routes_and_selection_in_sync() {
     let state = view.save_state();
     graph.add_edge(Edge::between_nodes(b, a).with_id(second));
     let mut delta = GraphDelta::default();
-    delta.dirty_edges.push(second);
+    delta.added_edges.push(second);
     assert_delta_parity(&mut view, &graph, state, &delta);
     assert_ne!(view.edge_route(first).unwrap().path, single);
 
-    view.selection.select_edge(second, SelectionMode::Replace);
+    delta.added_edges.clear();
+    delta.dirty_edges.push(second);
+    view.selection_mut()
+        .select_edge(second, SelectionMode::Replace);
     let state = view.save_state();
     graph.edges.get_mut(&second).unwrap().hidden = true;
     assert_delta_parity(&mut view, &graph, state, &delta);
-    assert!(view.selection.edges.is_empty());
+    assert!(view.selection().edges.is_empty());
     assert!(view.edge_route(second).is_none());
     assert_eq!(view.edge_route(first).unwrap().path, single);
 
@@ -1616,14 +1703,15 @@ fn edge_deltas_keep_parallel_routes_and_selection_in_sync() {
         view.pick_edge(&graph, ViewPoint::new(350.0, 185.0), 2.0),
         Some(second)
     );
-    view.selection.select_edge(second, SelectionMode::Replace);
+    view.selection_mut()
+        .select_edge(second, SelectionMode::Replace);
     let state = view.save_state();
     graph.edges.remove(&second);
     delta.dirty_edges.clear();
     delta.removed_edges.push(second);
     assert_delta_parity(&mut view, &graph, state, &delta);
     assert_eq!(view.edge_route(first).unwrap().path, single);
-    assert!(view.selection.is_empty());
+    assert!(view.selection().is_empty());
     assert_eq!(
         view.pick_node(&graph, ViewPoint::new(120.0, 120.0)),
         Some(a)
@@ -1694,22 +1782,22 @@ fn incremental_geometry_does_not_revisit_unrelated_selection() {
     view.sync_graph(&graph);
     let unsynced_node = NodeId::from_u64(999);
     let unsynced_edge = EdgeId::from_u64(999);
-    view.selection.nodes.extend([start, unsynced_node]);
-    view.selection.edges.extend([edge, unsynced_edge]);
-    let selection = view.selection.clone();
+    view.selection_mut().nodes.extend([start, unsynced_node]);
+    view.selection_mut().edges.extend([edge, unsynced_edge]);
+    let selection = view.selection().clone();
     graph.nodes.get_mut(&start).unwrap().pos.x += 12.0;
     let mut delta = GraphDelta::default();
     delta.dirty_nodes.push(start);
     view.sync_delta(&graph, &delta);
-    assert_eq!(view.selection, selection);
+    assert_eq!(view.selection(), &selection);
 
     graph.edges.get_mut(&edge).unwrap().hidden = true;
     delta.dirty_nodes.clear();
     delta.dirty_edges.push(edge);
     view.sync_delta(&graph, &delta);
-    assert_eq!(view.selection.nodes, selection.nodes);
+    assert_eq!(view.selection().nodes, selection.nodes);
     assert_eq!(
-        view.selection.edges.into_iter().collect::<Vec<_>>(),
+        view.selection().edges.iter().copied().collect::<Vec<_>>(),
         [unsynced_edge]
     );
 }
@@ -1727,7 +1815,8 @@ fn delta_document_switch_clears_view_state_even_when_ids_and_revisions_match() {
 
     let mut view = CanvasView::new();
     view.sync_graph(&original);
-    view.selection.select_node(node, SelectionMode::Replace);
+    view.selection_mut()
+        .select_node(node, SelectionMode::Replace);
     assert!(view.set_view_collapsed(&original, node, Some(true)));
     assert!(view.set_focus_root(&original, Some(node)));
     let measured = CanvasRect::new(CanvasPoint::new(100.0, 100.0), CanvasSize::new(42.0, 32.0));
@@ -1791,6 +1880,70 @@ impl<S: GraphSource> GraphSource for ObservedSource<'_, S> {
     fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
         self.count_read();
         self.source.for_each_edge(f);
+    }
+}
+
+struct RecordingTarget {
+    store: GraphStore,
+    last_batch: Option<ChangeBatch>,
+    versioned: bool,
+}
+
+impl RecordingTarget {
+    fn new(store: GraphStore) -> Self {
+        Self {
+            store,
+            last_batch: None,
+            versioned: true,
+        }
+    }
+
+    fn without_revisions(mut self) -> Self {
+        self.versioned = false;
+        self
+    }
+}
+
+impl GraphSource for RecordingTarget {
+    fn source_id(&self) -> GraphId {
+        self.store.source_id()
+    }
+
+    fn revisions(&self) -> Option<GraphRevisions> {
+        self.versioned.then_some(self.store.revisions())
+    }
+
+    fn policy(&self) -> GraphPolicy {
+        self.store.policy()
+    }
+
+    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+        self.store.node(id)
+    }
+
+    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+        self.store.for_each_node(f);
+    }
+
+    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
+        self.store.edge(id)
+    }
+
+    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
+        self.store.for_each_edge(f);
+    }
+}
+
+impl GraphCommandTarget for RecordingTarget {
+    fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+        if let Err(error) = batch.validate(self) {
+            return ApplyOutcome::Rejected(error);
+        }
+        let transported = json_roundtrip(batch);
+        assert_eq!(&transported, batch);
+        let outcome = self.store.apply_change_batch(&transported);
+        self.last_batch = Some(transported);
+        outcome
     }
 }
 
@@ -1928,37 +2081,27 @@ fn cyclic_external_branch_and_container_hierarchies_terminate() {
     graph.add_node(card(3, 400.0, 100.0).with_branch_parent(b, 0));
     let root = graph.add_node(card(4, 50.0, 280.0));
     assert!(graph.validate().is_err());
-    let source = ObservedSource::new(&graph);
-    let mut engine = CanvasEngine::default();
-    engine.sync(&source);
-    assert_eq!(engine.view.ancestors(a), [c, b]);
-    assert_eq!(engine.view.descendants(a), [b, c]);
-    assert_eq!(engine.view.container_children(a), [b]);
-    assert_eq!(engine.view.container_children(b), [a]);
-    assert_eq!(engine.view.build_outline_projection()[0].node, root);
-    assert!(engine.view.set_focus_root(&source, Some(a)));
-    let outline = engine.view.build_outline_projection();
+    let mut target = RecordingTarget::new(GraphStore::new(graph)).without_revisions();
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    engine.sync(&target);
+    assert_eq!(engine.view().ancestors(a), [c, b]);
+    assert_eq!(engine.view().descendants(a), [b, c]);
+    assert_eq!(engine.view().container_children(a), [b]);
+    assert_eq!(engine.view().container_children(b), [a]);
+    assert_eq!(engine.view().build_outline_projection()[0].node, root);
+    assert!(engine.set_focus_root(&target, Some(a)));
+    let outline = engine.view().build_outline_projection();
     let rows: Vec<_> = outline
         .iter()
         .map(|row| (row.node, row.depth, row.parent))
         .collect();
     assert_eq!(rows, [(a, 0, None), (b, 1, Some(a)), (c, 2, Some(b))]);
 
-    let policy = GraphPolicy::default();
     let start = ViewPoint::new(140.0, 120.0);
     let end = ViewPoint::new(290.0, 120.0);
-    engine.session.on_node_drag_down(
-        &source,
-        &mut engine.view,
-        a,
-        start,
-        ModifiersState::default(),
-        &policy,
-    );
-    engine
-        .session
-        .on_pointer_move(&source, &mut engine.view, end, VIEWPORT, &policy, None);
-    let presentation = engine.session.presentation(&source, &engine.view);
+    start_drag(&mut engine, &mut target, start);
+    drag_move(&mut engine, &mut target, end);
+    let presentation = engine.presentation(&target);
     assert_eq!(
         presentation
             .dragging_nodes
@@ -1971,17 +2114,19 @@ fn cyclic_external_branch_and_container_hierarchies_terminate() {
         presentation.drop_preview.unwrap().intent,
         DropIntent::Canvas { .. }
     ));
-    let effects = engine.session.on_pointer_up(
-        &source,
-        &mut engine.view,
-        Some(PointerButton::Left),
-        end,
-        &policy,
-        None,
+    let effects = release(&mut engine, &mut target, end);
+    let receipt = applied(effects.apply_outcome.unwrap());
+    assert_eq!(receipt.delta.dirty_nodes, [a, b, c]);
+    assert!(!receipt.delta.hierarchy_changed);
+    let batch = target.last_batch.as_ref().unwrap();
+    assert!(
+        matches!(batch.changes.as_slice(), [GraphChange::MoveNodes(moves)] if moves.len() == 3)
     );
-    assert!(matches!(effects.changes(), [GraphChange::MoveNodes(moves)] if moves.len() == 3));
+    assert_eq!(batch.source_id, Some(target.source_id()));
+    assert_eq!(batch.expected_topology_rev, None);
+    assert_eq!(batch.expected_geometry_rev, None);
     assert_eq!(effects.capture, PointerCaptureEffect::Release);
-    assert!(!engine.session.needs_tick());
+    assert!(!engine.needs_tick());
 }
 
 #[test]
@@ -2021,9 +2166,10 @@ fn five_thousand_nodes_combine_typing_subtree_drag_minimap_and_animation() {
     let next_root = NodeId::from_u64(101);
     assert_eq!(store.graph().nodes.len(), 5_000);
     assert_eq!(store.graph().edges.len(), 4_950);
-    let mut config = InteractionConfig::default();
-    config.alignment_snap_px = None;
-    let mut engine = CanvasEngine::new(config);
+    let mut profile = CanvasProfile::mindmap();
+    profile.gestures.alignment_snap_px = None;
+    profile.scene.minimap_size = ViewSize::new(180.0, 160.0);
+    let mut engine = CanvasEngine::new(profile);
 
     let observed = ObservedSource::new(&store);
     engine.sync(&observed);
@@ -2041,29 +2187,26 @@ fn five_thousand_nodes_combine_typing_subtree_drag_minimap_and_animation() {
     assert!(store.revisions().content > revisions.content);
 
     let gap = ViewPoint::new(490.0, 172.0);
-    start_drag(&mut engine, &store, root, ViewPoint::new(120.0, 140.0));
+    start_drag(&mut engine, &mut store, ViewPoint::new(120.0, 140.0));
     for y in [165.0, 174.0, 168.0, gap.y] {
-        drag_move(&mut engine, &store, ViewPoint::new(gap.x, y));
+        drag_move(&mut engine, &mut store, ViewPoint::new(gap.x, y));
         assert!(
-            matches!(engine.session.drop_preview(&store, &engine.view).unwrap().intent,
+            matches!(engine.presentation(&store).drop_preview.unwrap().intent,
             DropIntent::InsertSibling { parent: Some(parent), .. } if parent == next_root)
         );
     }
-    let options = RenderLayoutOptions::default().with_viewport_size(VIEWPORT);
-    let (presentation, layout) = engine.plan_frame(&store, &store.policy(), options);
+    let layout = frame(&mut engine, &store, VIEWPORT);
+    let presentation = layout.presentation;
     assert_eq!(presentation.dragging_nodes.len(), ROWS as usize);
     assert!(layout.foreground_nodes.iter().any(|item| item.id == root));
     assert!(layout.foreground_nodes.len() < 100);
 
-    let world =
-        MiniMapProjection::world_bounds(&store, &engine.view, &presentation, VIEWPORT).unwrap();
-    let panel = ViewRect::new(ViewPoint::new(800.0, 600.0), ViewSize::new(180.0, 160.0));
-    let projection = MiniMapProjection::build(world, panel, 6.0).unwrap();
+    let projection = layout.minimap_projection.unwrap();
     let mut minimap_options = MiniMapOptions::default();
     minimap_options.max_edges = Some(64);
     let minimap = build_minimap_scene(
         &store,
-        &engine.view,
+        engine.view(),
         &presentation,
         VIEWPORT,
         projection,
@@ -2072,7 +2215,7 @@ fn five_thousand_nodes_combine_typing_subtree_drag_minimap_and_animation() {
     assert_eq!(minimap.nodes.len(), 5_000);
     assert_eq!(minimap.edges.len(), 64);
     let live_rect = engine
-        .view
+        .view()
         .node_rect(&store, root)
         .unwrap()
         .translated(presentation.drag_delta)
@@ -2088,58 +2231,48 @@ fn five_thousand_nodes_combine_typing_subtree_drag_minimap_and_animation() {
     );
 
     let before = engine.capture_layout_snapshot(&store);
-    let effects = release(&mut engine, &store, gap);
-    assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
+    let receipt = applied(release(&mut engine, &mut store, gap).apply_outcome.unwrap());
+    assert!(
+        (1..=ROWS)
+            .map(NodeId::from_u64)
+            .all(|id| receipt.delta.dirty_nodes.contains(&id))
+    );
+    assert!(receipt.delta.hierarchy_changed);
     assert_eq!(store.node(root).unwrap().branch_parent, Some(next_root));
     assert_eq!(
-        &engine.view.branch_children(Some(next_root))[..3],
+        &engine.view().branch_children(Some(next_root))[..3],
         [NodeId::from_u64(102), root, NodeId::from_u64(103)]
     );
     assert!(engine.animate_layout_from(&before, &store));
     let target = ViewportTransform::new(CanvasPoint::new(-140.0, -25.0), 0.8).unwrap();
     assert!(
         engine
-            .session
-            .animate_viewport_to(&mut engine.view, target, ViewportTransition::FAST)
+            .animate_viewport_to(target, ViewportTransition::FAST)
             .needs_tick
     );
-    assert!(engine.session.viewport_animator().is_active());
-    assert!(engine.session.layout_animator().is_active());
-    for _ in 0..120 {
-        if !engine.session.needs_tick() {
-            break;
-        }
-        engine.session.on_tick(
-            &store,
-            &mut engine.view,
-            1.0 / 60.0,
-            VIEWPORT,
-            &store.policy(),
-            None,
-        );
-    }
-    assert_eq!(engine.view.viewport, target);
+    assert_eq!(engine.viewport_destination(), target);
+    assert_ne!(engine.viewport(), target);
     assert!(
         engine
-            .session
-            .presentation(&store, &engine.view)
+            .presentation(&store)
             .node_visual_overrides
-            .is_empty()
+            .contains_key(&root)
     );
-    assert!(!engine.session.needs_tick());
-    let idle = engine.session.on_tick(
-        &store,
-        &mut engine.view,
-        1.0 / 60.0,
-        VIEWPORT,
-        &store.policy(),
-        None,
-    );
-    assert!(!idle.needs_tick && !idle.needs_redraw);
+    for _ in 0..120 {
+        if !engine.needs_tick() {
+            break;
+        }
+        tick(&mut engine, &mut store, 1.0 / 60.0);
+    }
+    assert_eq!(engine.viewport(), target);
+    assert!(engine.presentation(&store).node_visual_overrides.is_empty());
+    assert!(!engine.needs_tick());
+    let idle = tick(&mut engine, &mut store, 1.0 / 60.0);
+    assert!(!idle.needs_tick && !idle.redraw);
 }
 
 #[test]
-fn seeded_gestures_and_graph_deltas_keep_session_and_store_consistent() {
+fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
     #[derive(Clone, Copy)]
     enum Step {
         Tool(ToolMode),
@@ -2155,22 +2288,26 @@ fn seeded_gestures_and_graph_deltas_keep_session_and_store_consistent() {
     let a = graph.add_node(card(20, 150.0, 140.0).with_resizable(true));
     let b = graph.add_node(card(21, 480.0, 140.0));
     let child = graph.add_node(card(22, 330.0, 360.0).with_branch_parent(a, 0));
+    let output = graph.add_port(Port::new(a, "out", PortDirection::Out));
+    let input = graph.add_port(Port::new(b, "in", PortDirection::In));
     graph.add_edge(
         Edge::between_nodes(child, b)
             .with_kind(EdgeKind::Reference)
             .with_id(EdgeId::from_u64(1)),
     );
     let mut store = GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
-    let policy = store.policy();
-    let mut config = InteractionConfig::default();
-    config.alignment_snap_px = None;
-    let mut engine = CanvasEngine::new(config);
+    let mut profile = CanvasProfile::mindmap();
+    profile.gestures.alignment_snap_px = None;
+    profile.drop.merge_mode = DropMergeMode::CenterZone;
+    profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
+    let mut engine = CanvasEngine::new(profile);
     engine.sync(&store);
     let mut steps = [
         Step::Tool(ToolMode::Select),
         Step::Tool(ToolMode::Hand),
         Step::Tool(ToolMode::Connect),
         Step::Tool(ToolMode::Lasso),
+        Step::Tool(ToolMode::Cut),
         Step::Tool(ToolMode::Passthrough),
         Step::ExternalDrop(true),
         Step::ExternalDrop(false),
@@ -2188,8 +2325,8 @@ fn seeded_gestures_and_graph_deltas_keep_session_and_store_consistent() {
         }
         let jitter = ((seed >> 32) % 10) as f32 + 6.0;
         for step in steps {
-            let rect = engine.view.node_rect(&store, a).unwrap();
-            let viewport = engine.view.viewport;
+            let rect = engine.view().node_rect(&store, a).unwrap();
+            let viewport = engine.viewport();
             let start = viewport
                 .screen_point_for_canvas(rect.center().unwrap())
                 .unwrap();
@@ -2197,280 +2334,329 @@ fn seeded_gestures_and_graph_deltas_keep_session_and_store_consistent() {
                 .screen_point_for_canvas(CanvasPoint::new(520.0, 160.0))
                 .unwrap();
             let shifted = ViewPoint::new(start.x, start.y + 90.0 + jitter);
-            let mut delta = GraphDelta::default();
-            let before = engine.view.save_state();
-            engine.session.set_tool_mode(ToolMode::Select);
+            let before = engine.view().save_state();
+            engine.set_tool_mode(ToolMode::Select);
             match step {
                 Step::Tool(mode) => {
-                    engine.session.set_tool_mode(mode);
+                    engine.set_tool_mode(mode);
                     match mode {
                         ToolMode::Select => {
-                            start_drag(&mut engine, &store, a, start);
-                            drag_move(&mut engine, &store, shifted);
-                            assert!(
-                                engine
-                                    .session
-                                    .presentation(&store, &engine.view)
-                                    .dragging_nodes
-                                    .contains(&a)
+                            start_drag(&mut engine, &mut store, start);
+                            drag_move(&mut engine, &mut store, shifted);
+                            assert!(engine.presentation(&store).dragging_nodes.contains(&a));
+                            let mut wrong = pointer(shifted);
+                            wrong.button = PointerButton::Right;
+                            let wrong_button = engine.dispatch(
+                                &mut store,
+                                CanvasInput::PointerUp(wrong),
+                                input_context(),
                             );
-                            let wrong_button = engine.session.on_pointer_up(
-                                &store,
-                                &mut engine.view,
-                                Some(PointerButton::Right),
-                                shifted,
-                                &policy,
-                                None,
-                            );
-                            assert!(wrong_button.batch.is_empty());
-                            assert_eq!(engine.session.captured_button(), Some(PointerButton::Left));
-                            let escape = engine.session.on_key_action(
-                                &store,
-                                &mut engine.view,
-                                CanvasKeyAction::Escape,
-                                &policy,
+                            assert!(wrong_button.apply_outcome.is_none());
+                            assert_eq!(engine.captured_button(), Some(PointerButton::Left));
+                            let escape = key(
+                                &mut engine,
+                                &mut store,
+                                LogicalKey::Escape,
+                                ModifiersState::default(),
                             );
                             assert_eq!(escape.capture, PointerCaptureEffect::Release);
                             assert!(
-                                escape.batch.is_empty()
-                                    && release(&mut engine, &store, shifted).batch.is_empty()
+                                escape.apply_outcome.is_none()
+                                    && release(&mut engine, &mut store, shifted)
+                                        .apply_outcome
+                                        .is_none()
                             );
                         }
                         ToolMode::Hand => {
-                            start_drag(&mut engine, &store, a, start);
+                            start_drag(&mut engine, &mut store, start);
                             let end = ViewPoint::new(start.x + jitter, start.y - jitter);
-                            drag_move(&mut engine, &store, end);
-                            assert!(release(&mut engine, &store, end).batch.is_empty());
-                            assert_ne!(engine.view.viewport, viewport);
-                            assert_eq!(engine.view.node_rect(&store, a), Some(rect));
+                            drag_move(&mut engine, &mut store, end);
+                            assert!(
+                                release(&mut engine, &mut store, end)
+                                    .apply_outcome
+                                    .is_none()
+                            );
+                            assert_ne!(engine.viewport(), viewport);
+                            assert_eq!(engine.view().node_rect(&store, a), Some(rect));
                         }
                         ToolMode::Connect => {
-                            start_drag(&mut engine, &store, a, start);
-                            drag_move(&mut engine, &store, target);
-                            let wire = engine
-                                .session
-                                .presentation(&store, &engine.view)
-                                .connection_preview
-                                .unwrap();
+                            let use_ports = round % 2 == 0;
+                            let (from, to) = if use_ports {
+                                engine.set_selection(&store, Selection::default());
+                                let plan = frame(&mut engine, &store, VIEWPORT);
+                                let port_pos = |port| {
+                                    let anchor = engine.view().port_anchor(&store, port).unwrap();
+                                    let pos =
+                                        viewport.screen_point_for_canvas(anchor.point).unwrap();
+                                    assert_eq!(
+                                        plan.hit_plan.pick(engine.view(), &store, pos),
+                                        HitTarget::Port(port)
+                                    );
+                                    pos
+                                };
+                                (port_pos(output), port_pos(input))
+                            } else {
+                                (start, target)
+                            };
+                            start_drag(&mut engine, &mut store, from);
+                            drag_move(&mut engine, &mut store, to);
+                            let wire = engine.presentation(&store).connection_preview.unwrap();
+                            let (endpoint, decision) = wire.target.unwrap();
+                            assert!(decision.is_allowed());
+                            assert_eq!((wire.from.node, endpoint.node), (a, b));
+                            assert_eq!(wire.from.anchor.port_id(), use_ports.then_some(output));
+                            assert_eq!(endpoint.anchor.port_id(), use_ports.then_some(input));
+                            if use_ports {
+                                assert_eq!(engine.port_compatibility(&store, input), Some(true));
+                                assert_eq!(engine.port_compatibility(&store, output), None);
+                            }
+                            let receipt = applied(
+                                release(&mut engine, &mut store, to).apply_outcome.unwrap(),
+                            );
+                            let [edge] = receipt.delta.added_edges.as_slice() else {
+                                panic!("expected one added wire");
+                            };
+                            let edge = store.edge(*edge).unwrap();
+                            assert_eq!((edge.source, edge.target), (a, b));
                             assert_eq!(
-                                (wire.from_node, wire.target_node, wire.valid),
-                                (a, Some(b), Some(true))
+                                (edge.source_anchor, edge.target_anchor),
+                                (wire.from.anchor, endpoint.anchor)
                             );
-                            let effects = release(&mut engine, &store, target);
-                            assert!(
-                                matches!(effects.changes(), [GraphChange::Connect { source, target, .. }] if *source == a && *target == b)
-                            );
-                            assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
                             assert!(store.undo());
                             engine.sync(&store);
+
+                            let empty = ViewPoint::new(start.x + 150.0, start.y - 62.0);
+                            start_drag(&mut engine, &mut store, from);
+                            drag_move(&mut engine, &mut store, empty);
+                            let dropped = release(&mut engine, &mut store, empty);
+                            assert!(
+                                matches!(dropped.events.as_slice(), [CanvasEvent::WireDropped(wire)]
+                                if wire.from.node == a && wire.from.anchor.port_id() == use_ports.then_some(output))
+                            );
+                            assert!(dropped.apply_outcome.is_none());
                         }
                         ToolMode::Lasso => {
                             let corner = ViewPoint::new(start.x - 55.0, start.y - 35.0);
-                            engine.session.on_canvas_pointer_down(
-                                &store,
-                                &mut engine.view,
-                                PointerButton::Left,
-                                corner,
-                                ModifiersState::default(),
-                                &policy,
-                            );
+                            start_drag(&mut engine, &mut store, corner);
                             for (x, y) in
                                 [(55.0, -35.0), (55.0, 35.0), (-55.0, 35.0), (-55.0, -35.0)]
                             {
                                 drag_move(
                                     &mut engine,
-                                    &store,
+                                    &mut store,
                                     ViewPoint::new(start.x + x, start.y + y),
                                 );
                             }
+                            assert!(engine.presentation(&store).lasso_polygon.len() >= 4);
                             assert!(
-                                engine
-                                    .session
-                                    .presentation(&store, &engine.view)
-                                    .lasso_polygon
-                                    .len()
-                                    >= 4
+                                release(&mut engine, &mut store, corner)
+                                    .apply_outcome
+                                    .is_none()
                             );
-                            assert!(release(&mut engine, &store, corner).batch.is_empty());
-                            assert!(engine.view.selection.nodes.contains(&a));
+                            assert!(engine.view().selection().nodes.contains(&a));
                         }
                         ToolMode::Cut => {
-                            let down = engine.session.on_canvas_pointer_down(
-                                &store,
-                                &mut engine.view,
-                                PointerButton::Left,
-                                start,
-                                ModifiersState::default(),
-                                &policy,
-                            );
-                            assert_eq!(
-                                down.capture,
-                                PointerCaptureEffect::Capture(PointerButton::Left)
-                            );
-                            drag_move(&mut engine, &store, shifted);
-                            assert!(
-                                !engine
-                                    .session
-                                    .presentation(&store, &engine.view)
-                                    .cut_polyline
-                                    .is_empty()
-                            );
-                            let _ = release(&mut engine, &store, shifted);
+                            start_drag(&mut engine, &mut store, start);
+                            drag_move(&mut engine, &mut store, shifted);
+                            assert!(!engine.presentation(&store).cut_polyline.is_empty());
+                            release(&mut engine, &mut store, shifted);
                         }
                         ToolMode::Passthrough => {
-                            let ignored = engine.session.on_node_drag_down(
-                                &store,
-                                &mut engine.view,
-                                a,
-                                start,
-                                ModifiersState::default(),
-                                &policy,
-                            );
+                            let ignored = press(&mut engine, &mut store, start);
                             assert_eq!(ignored.capture, PointerCaptureEffect::NoChange);
-                            assert!(release(&mut engine, &store, shifted).batch.is_empty());
-                            assert_eq!(engine.view.save_state(), before);
+                            assert!(
+                                release(&mut engine, &mut store, shifted)
+                                    .apply_outcome
+                                    .is_none()
+                            );
+                            assert_eq!(engine.view().save_state(), before);
                         }
                         _ => {}
                     }
                 }
                 Step::ExternalDrop(commit) => {
                     let payload = format!("excerpt-{round}");
-                    engine.session.on_external_drag_enter(
-                        &store,
-                        &engine.view,
-                        target,
-                        Some(payload.clone()),
+                    engine.dispatch(
+                        &mut store,
+                        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+                            payload_id: payload.clone(),
+                            sample: pointer(target),
+                        }),
+                        input_context(),
                     );
-                    let motion = engine.session.on_external_drag_move(
-                        &store,
-                        &engine.view,
-                        ViewPoint::new(2.0, 400.0),
-                        VIEWPORT,
+                    let motion = engine.dispatch(
+                        &mut store,
+                        CanvasInput::ExternalDrag(ExternalDragInput::Move(pointer(
+                            ViewPoint::new(2.0, 400.0),
+                        ))),
+                        input_context(),
                     );
                     assert!(motion.needs_tick);
-                    let result = if commit {
-                        engine
-                            .session
-                            .on_external_drag_drop(&store, &engine.view, start)
-                    } else {
-                        engine.session.on_external_drag_cancel();
-                        engine
-                            .session
-                            .on_external_drag_drop(&store, &engine.view, start)
-                    };
-                    assert!(result.batch.is_empty());
+                    let drop = CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(start)));
                     if commit {
+                        let muted = store.node(a).unwrap().muted;
+                        let result = engine.dispatch_with_hook(&mut store, drop, input_context(), |_, request, batch| {
+                            assert!(matches!(request, CanvasEvent::DropRequested {
+                                preview, dragged_nodes, external_payload_id: Some(id),
+                            } if preview.intent == (DropIntent::MergeInto { target: a }) && dragged_nodes.is_empty() && id == &payload));
+                            assert!(batch.is_empty());
+                            batch.changes.push(GraphChange::SetNodesMuted { nodes: vec![a], muted: !muted });
+                            Ok(())
+                        });
                         assert!(
-                            matches!(result.events.as_slice(), [CanvasEvent::DropCommitted { preview, dragged_nodes, external_payload_id: Some(id) }]
+                            matches!(result.events.as_slice(), [CanvasEvent::DropRequested { .. }, CanvasEvent::DropCommitted { preview, dragged_nodes, external_payload_id: Some(id) }]
                             if preview.intent == (DropIntent::MergeInto { target: a }) && dragged_nodes.is_empty() && id == &payload)
                         );
+                        assert_eq!(
+                            applied(result.apply_outcome.unwrap()).delta.dirty_nodes,
+                            [a]
+                        );
+                        assert_eq!(store.node(a).unwrap().muted, !muted);
+                        assert!(store.undo());
+                        assert_eq!(store.node(a).unwrap().muted, muted);
+                        engine.sync(&store);
                     } else {
-                        assert!(result.events.is_empty());
+                        engine.dispatch(
+                            &mut store,
+                            CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
+                            input_context(),
+                        );
+                        let result = engine.dispatch(&mut store, drop, input_context());
+                        assert!(result.events.is_empty() && result.apply_outcome.is_none());
                     }
                 }
                 Step::ResizeEscape => {
-                    let handle = viewport
-                        .screen_point_for_canvas(CanvasPoint::new(rect.right(), rect.top() + 20.0))
-                        .unwrap();
+                    engine.select_node(&store, Some(a));
+                    let handle = resize_handle_pos(&mut engine, &store, a, ResizeHandle::Right);
                     let end = ViewPoint::new(handle.x + jitter + 80.0, handle.y);
-                    let down = engine.session.on_resize_handle_down(
-                        &store,
-                        &mut engine.view,
-                        a,
-                        ResizeHandle::Right,
-                        handle,
-                        &policy,
-                    );
-                    assert_eq!(
-                        down.capture,
-                        PointerCaptureEffect::Capture(PointerButton::Left)
-                    );
-                    drag_move(&mut engine, &store, end);
+                    start_drag(&mut engine, &mut store, handle);
+                    drag_move(&mut engine, &mut store, end);
                     assert!(
                         engine
-                            .session
-                            .presentation(&store, &engine.view)
+                            .presentation(&store)
                             .resizing_node
-                            .is_some()
+                            .is_some_and(|preview| preview.node == a)
                     );
-                    let cancel = engine.session.on_key_action(
-                        &store,
-                        &mut engine.view,
-                        CanvasKeyAction::Escape,
-                        &policy,
+                    let cancel = key(
+                        &mut engine,
+                        &mut store,
+                        LogicalKey::Escape,
+                        ModifiersState::default(),
                     );
                     assert_eq!(cancel.capture, PointerCaptureEffect::Release);
                     assert!(
-                        cancel.batch.is_empty()
-                            && release(&mut engine, &store, end).batch.is_empty()
+                        cancel.apply_outcome.is_none()
+                            && release(&mut engine, &mut store, end)
+                                .apply_outcome
+                                .is_none()
                     );
-                    assert_eq!(engine.view.node_rect(&store, a), Some(rect));
+                    assert_eq!(engine.view().node_rect(&store, a), Some(rect));
                 }
                 Step::StaleDrop => {
-                    let topology = store.revisions().topology;
+                    let expected = store.revisions();
                     let original = store.node(a).unwrap().pos;
-                    start_drag(&mut engine, &store, a, start);
-                    drag_move(&mut engine, &store, shifted);
+                    start_drag(&mut engine, &mut store, start);
+                    drag_move(&mut engine, &mut store, shifted);
                     let collapsed = store.node(b).unwrap().collapsed;
                     store.set_collapsed(b, !collapsed).unwrap();
                     engine.sync(&store);
-                    let committed = release(&mut engine, &store, shifted);
-                    assert_eq!(committed.batch.base_topology_rev, Some(topology));
-                    let report = engine.apply_effects(&mut store, &committed).unwrap();
-                    assert!(
-                        !report.applied
-                            && report.error.unwrap().starts_with("stale topology revision")
+                    let actual = store.revisions();
+                    let rejected = release(&mut engine, &mut store, shifted);
+                    let error = CommitError::StaleRevision {
+                        expected_topology: Some(expected.topology),
+                        actual_topology: actual.topology,
+                        expected_geometry: Some(expected.geometry),
+                        actual_geometry: actual.geometry,
+                    };
+                    assert_eq!(
+                        rejected.apply_outcome,
+                        Some(ApplyOutcome::Rejected(error.clone()))
                     );
+                    assert_eq!(rejected.events, [CanvasEvent::MutationRejected(error)]);
+                    assert_eq!(store.revisions(), actual);
                     assert_eq!(store.node(a).unwrap().pos, original);
                     assert_eq!(store.node(b).unwrap().collapsed, !collapsed);
                 }
                 Step::Move => {
-                    store
-                        .move_nodes([(a, CanvasPoint::new(150.0 + jitter, 140.0))])
-                        .unwrap();
-                    delta.dirty_nodes.push(a);
-                    assert_delta_parity(&mut engine.view, &store, before, &delta);
+                    let mut incremental = engine.view().clone();
+                    let pos = CanvasPoint::new(150.0 + jitter, 140.0 + round as f32);
+                    let receipt = applied(
+                        engine.command(&mut store, vec![GraphChange::MoveNodes(vec![(a, pos)])]),
+                    );
+                    assert_eq!(receipt.delta.dirty_nodes, [a]);
+                    assert_delta_parity(&mut incremental, &store, before, &receipt.delta);
+                    assert_eq!(engine.view().save_state(), incremental.save_state());
+                    assert_eq!(
+                        engine.view().node_rect(&store, a),
+                        incremental.node_rect(&store, a)
+                    );
                 }
                 Step::Reparent => {
+                    let mut incremental = engine.view().clone();
                     let parent = if store.node(child).unwrap().branch_parent == Some(a) {
                         b
                     } else {
                         a
                     };
-                    store.reparent_branch(child, Some(parent), 0, None).unwrap();
-                    delta.dirty_nodes.push(child);
+                    let receipt = applied(engine.command(
+                        &mut store,
+                        vec![GraphChange::ReparentBranch {
+                            node: child,
+                            parent: Some(parent),
+                            sibling_order: 0,
+                            side: None,
+                        }],
+                    ));
+                    let mut delta = receipt.delta;
+                    assert_eq!(delta.dirty_nodes, [child]);
+                    assert!(delta.hierarchy_changed);
                     delta.hierarchy_changed = round % 2 == 0;
-                    assert_delta_parity(&mut engine.view, &store, before, &delta);
+                    assert_delta_parity(&mut incremental, &store, before, &delta);
+                    assert_eq!(engine.view().save_state(), incremental.save_state());
+                    assert_eq!(
+                        engine.view().build_outline_projection(),
+                        incremental.build_outline_projection()
+                    );
                 }
                 Step::AddDelete => {
+                    let mut incremental = engine.view().clone();
                     let temporary = store
                         .add_node(card(1 + round, rect.left(), rect.top()))
                         .unwrap();
-                    delta.dirty_nodes.push(temporary);
-                    assert_delta_parity(&mut engine.view, &store, before, &delta);
-                    assert_eq!(engine.view.draw_order.last(), Some(&temporary));
-                    assert_eq!(engine.view.pick_node(&store, start), Some(temporary));
-                    engine
-                        .view
-                        .selection
-                        .select_node(temporary, SelectionMode::Add);
-                    let before_delete = engine.view.save_state();
-                    store.delete([temporary], []);
-                    delta.dirty_nodes.clear();
-                    delta.removed_nodes.push(temporary);
-                    assert_delta_parity(&mut engine.view, &store, before_delete, &delta);
-                    assert!(!engine.view.selection.nodes.contains(&temporary));
+                    let mut delta = GraphDelta::default();
+                    delta.added_nodes.push(temporary);
+                    assert_delta_parity(&mut incremental, &store, before, &delta);
+                    engine.sync(&store);
+                    assert_eq!(engine.view().save_state(), incremental.save_state());
+                    assert_eq!(engine.view().draw_order().last(), Some(&temporary));
+                    assert_eq!(engine.view().pick_node(&store, start), Some(temporary));
+                    let mut selection = engine.view().selection().clone();
+                    selection.select_node(temporary, SelectionMode::Add);
+                    engine.set_selection(&store, selection.clone());
+                    *incremental.selection_mut() = selection;
+                    let before_delete = incremental.save_state();
+                    let receipt = applied(engine.command(
+                        &mut store,
+                        vec![GraphChange::Delete {
+                            nodes: vec![temporary],
+                            edges: Vec::new(),
+                        }],
+                    ));
+                    assert_eq!(receipt.delta.removed_nodes, [temporary]);
+                    assert_delta_parity(&mut incremental, &store, before_delete, &receipt.delta);
+                    assert_eq!(engine.view().save_state(), incremental.save_state());
+                    assert!(!engine.view().selection().nodes.contains(&temporary));
                 }
             }
-            let idle = engine.session.presentation(&store, &engine.view);
+            let idle = engine.presentation(&store);
             assert!(
                 idle.drop_preview.is_none()
                     && idle.resizing_node.is_none()
                     && idle.connection_preview.is_none()
             );
             assert!(idle.dragging_nodes.is_empty() && idle.lasso_polygon.is_empty());
-            assert!(engine.session.captured_button().is_none() && !engine.session.needs_tick());
-            assert!(engine.view.viewport.is_valid());
+            assert!(engine.captured_button().is_none() && !engine.needs_tick());
+            assert!(engine.viewport().is_valid());
         }
     }
 }
@@ -2557,22 +2743,24 @@ fn serde_roundtrips_v1_geometry_and_graph_changes() {
         },
     ];
     assert_eq!(json_roundtrip(&changes), changes);
-    let batch = ChangeBatch::new(changes, Some(u64::MAX));
+    let batch = ChangeBatch::new(changes)
+        .with_source_id(GraphId::from_u64(10))
+        .with_expected_topology_rev(u64::MAX)
+        .with_expected_geometry_rev(42);
     assert_eq!(json_roundtrip(&batch), batch);
 }
 
 fn assert_painted_proxies(
-    engine: &mut CanvasEngine,
-    store: &GraphStore,
-    presentation: &InteractionPresentation,
+    frame: &FramePlan,
+    view: &CanvasView,
     expected_anchor: CanvasPoint,
     dynamic: bool,
 ) {
-    let plan = engine.plan_edges(store, VIEWPORT, presentation);
-    let edges: Vec<_> = plan
+    let edges: Vec<_> = frame
+        .edge_plan
         .resting_edges
         .iter()
-        .chain(&plan.elevated_edges)
+        .chain(&frame.edge_plan.elevated_edges)
         .collect();
     assert_eq!(edges.len(), 2);
     for (id, endpoint) in [(1, EdgePathAnchor::Source), (2, EdgePathAnchor::Target)] {
@@ -2582,7 +2770,7 @@ fn assert_painted_proxies(
             .unwrap();
         assert!(item.proxied);
         assert_eq!(matches!(item.path, EdgePathRef::Dynamic(_)), dynamic);
-        let path = item.path.path(&engine.view).unwrap();
+        let path = item.path.path(view).unwrap();
         assert_eq!(path.sample(endpoint).unwrap().point, expected_anchor);
     }
 }
@@ -2612,17 +2800,18 @@ fn restored_folded_ancestor_keeps_proxy_edges_live_through_drag_resize_and_anima
             .with_kind(EdgeKind::Reference),
     );
     let policy = GraphPolicy::default().with_resizable(true);
-    let mut store = GraphStore::new(json_roundtrip(&graph)).with_policy(policy);
+    let mut target =
+        RecordingTarget::new(GraphStore::new(json_roundtrip(&graph)).with_policy(policy));
     let mut initial = CanvasView::new();
-    initial.sync_graph(&store);
-    assert!(initial.set_view_collapsed(&store, focus, Some(false)));
-    assert!(initial.set_view_collapsed(&store, folded, Some(true)));
-    assert!(initial.set_focus_root(&store, Some(focus)));
+    initial.sync_graph(&target);
+    assert!(initial.set_view_collapsed(&target, focus, Some(false)));
+    assert!(initial.set_view_collapsed(&target, folded, Some(true)));
+    assert!(initial.set_focus_root(&target, Some(focus)));
     initial
-        .selection
+        .selection_mut()
         .select_node(folded, SelectionMode::Replace);
     initial
-        .selection
+        .selection_mut()
         .select_edge(EdgeId::from_u64(2), SelectionMode::Add);
     assert!(initial.bring_to_front(folded));
     let state = json_roundtrip(&initial.save_state());
@@ -2631,232 +2820,234 @@ fn restored_folded_ancestor_keeps_proxy_edges_live_through_drag_resize_and_anima
     assert_eq!(state.fold_overrides.get(&folded), Some(&true));
     assert_eq!(state.focus_root, Some(focus));
 
-    let mut config = InteractionConfig::default();
-    config.alignment_snap_px = None;
-    let mut engine = CanvasEngine::new(config);
-    engine.sync(&store);
-    engine.view.restore_state(state.clone(), &store);
-    assert_eq!(engine.view.save_state(), state);
-    assert!(!engine.view.is_node_effectively_visible(outside));
+    let mut profile = CanvasProfile::mindmap();
+    profile.gestures.alignment_snap_px = None;
+    let mut engine = CanvasEngine::new(profile);
+    assert!(engine.restore_view_state(&target, state.clone()).redraw);
+    let panned = ViewportTransform::new(CanvasPoint::new(-1100.0, 0.0), 1.0).unwrap();
+    let card_center = ViewPoint::new(140.0, 120.0);
+    assert_eq!(engine.view().save_state(), state);
+    assert!(!engine.view().is_node_effectively_visible(outside));
     assert_eq!(
-        engine.view.visible_endpoint_or_proxy(first_hidden),
+        engine.view().visible_endpoint_or_proxy(first_hidden),
         Some(folded)
     );
-    assert_eq!(engine.view.collapsed_descendant_count(folded), 2);
+    assert_eq!(engine.view().collapsed_descendant_count(folded), 2);
 
-    let options = RenderLayoutOptions::default().with_viewport_size(VIEWPORT);
-    let (idle, _) = engine.plan_frame(&store, &policy, options);
-    let culled = engine.plan_edges(&store, VIEWPORT, &idle);
+    let culled = frame(&mut engine, &target, VIEWPORT).edge_plan;
     assert!(culled.resting_edges.is_empty() && culled.elevated_edges.is_empty());
-    let panned = ViewportTransform::new(CanvasPoint::new(-1100.0, 0.0), 1.0).unwrap();
-    engine.session.set_viewport(&mut engine.view, panned);
-    start_drag(&mut engine, &store, folded, ViewPoint::new(140.0, 120.0));
-    engine
-        .session
-        .set_viewport(&mut engine.view, ViewportTransform::default());
-    let destination = ViewPoint::new(440.0, 120.0);
-    drag_move(&mut engine, &store, destination);
-    let (drag, layout) = engine.plan_frame(&store, &policy, options);
-    assert!(drag.dragging_nodes.contains(&first_hidden));
-    assert!(
-        layout
-            .foreground_nodes
-            .iter()
-            .any(|item| item.id == folded && item.accepts_canonical_measurement())
+    engine.set_viewport(panned);
+    let mount = engine.begin_frame(&target, VIEWPORT);
+    let measured_size = CanvasSize::new(140.0, 40.0);
+    let measured = engine.finish_frame(
+        &target,
+        mount,
+        [NodeMeasurement::new(
+            folded,
+            measured_size,
+            PortMeasurement::Unreported,
+        )],
     );
-    let measured = CanvasRect::new(CanvasPoint::new(400.0, 100.0), CanvasSize::new(140.0, 40.0));
-    assert!(engine.view.set_node_geometry(
-        &store,
-        folded,
-        measured,
-        None,
-        MeasurementKind::Canonical
-    ));
+    assert_eq!(engine.view().node_size(folded), Some(measured_size));
     assert_painted_proxies(
-        &mut engine,
-        &store,
-        &drag,
-        CanvasPoint::new(540.0, 120.0),
-        true,
-    );
-    let mut effects = release(&mut engine, &store, destination);
-    effects.batch = json_roundtrip(&effects.batch);
-    assert!(engine.apply_effects(&mut store, &effects).unwrap().applied);
-    assert_eq!(store.node(first_hidden).unwrap().pos.x, 660.0);
-    let (idle, _) = engine.plan_frame(&store, &policy, options);
-    assert_painted_proxies(
-        &mut engine,
-        &store,
-        &idle,
-        CanvasPoint::new(540.0, 120.0),
+        &measured,
+        engine.view(),
+        CanvasPoint::new(1340.0, 120.0),
         false,
     );
 
-    store
-        .move_nodes([(folded, CanvasPoint::new(1200.0, 100.0))])
+    let expected_revisions = target.revisions().unwrap();
+    start_drag(&mut engine, &mut target, card_center);
+    engine.set_viewport(ViewportTransform::default());
+    let destination = ViewPoint::new(440.0, 120.0);
+    drag_move(&mut engine, &mut target, destination);
+    let mount = engine.begin_frame(&target, VIEWPORT);
+    let item = mount
+        .foreground_nodes
+        .iter()
+        .find(|item| item.id == folded)
         .unwrap();
-    engine.sync(&store);
-    engine.session.set_viewport(&mut engine.view, panned);
-    let down = engine.session.on_resize_handle_down(
-        &store,
-        &mut engine.view,
-        folded,
-        ResizeHandle::Right,
-        ViewPoint::new(240.0, 120.0),
-        &policy,
+    assert!(item.moving && !item.accepts_canonical_measurement());
+    let drag = engine.finish_frame(
+        &target,
+        mount,
+        [NodeMeasurement::new(
+            folded,
+            CanvasSize::new(260.0, 120.0),
+            PortMeasurement::Unreported,
+        )],
+    );
+    assert!(drag.presentation.dragging_nodes.contains(&first_hidden));
+    assert_eq!(engine.view().node_size(folded), Some(measured_size));
+    assert_painted_proxies(&drag, engine.view(), CanvasPoint::new(540.0, 120.0), true);
+
+    let receipt = applied(
+        release(&mut engine, &mut target, destination)
+            .apply_outcome
+            .unwrap(),
     );
     assert_eq!(
-        down.capture,
-        PointerCaptureEffect::Capture(PointerButton::Left)
+        receipt.delta.dirty_nodes,
+        [folded, first_hidden, second_hidden]
     );
-    engine
-        .session
-        .set_viewport(&mut engine.view, ViewportTransform::default());
-    drag_move(&mut engine, &store, ViewPoint::new(1420.0, 120.0));
-    let (resize, layout) = engine.plan_frame(
-        &store,
-        &policy,
-        options.with_viewport_size(ViewSize::new(1600.0, 800.0)),
+    let batch = target.last_batch.as_ref().unwrap();
+    assert_eq!(batch.source_id, Some(target.source_id()));
+    assert_eq!(
+        batch.expected_topology_rev,
+        Some(expected_revisions.topology)
     );
-    let preview_rect = resize.resizing_node.unwrap().rect;
-    let item = layout
+    assert_eq!(
+        batch.expected_geometry_rev,
+        Some(expected_revisions.geometry)
+    );
+    assert_eq!(target.node(first_hidden).unwrap().pos.x, 660.0);
+    let idle = frame(&mut engine, &target, VIEWPORT);
+    assert_painted_proxies(&idle, engine.view(), CanvasPoint::new(540.0, 120.0), false);
+
+    applied(engine.command(
+        &mut target,
+        vec![GraphChange::MoveNodes(vec![(
+            folded,
+            CanvasPoint::new(1200.0, 100.0),
+        )])],
+    ));
+    engine.set_viewport(panned);
+    let handle = resize_handle_pos(&mut engine, &target, folded, ResizeHandle::Right);
+    assert_eq!(handle, ViewPoint::new(240.0, 120.0));
+    start_drag(&mut engine, &mut target, handle);
+    engine.set_viewport(ViewportTransform::default());
+    let wide_viewport = ViewSize::new(1600.0, 800.0);
+    let sample = pointer_at(ViewPoint::new(1420.0, 120.0), wide_viewport);
+    assert!(
+        engine
+            .dispatch(
+                &mut target,
+                CanvasInput::PointerMove(sample),
+                input_context()
+            )
+            .redraw
+    );
+    let mount = engine.begin_frame(&target, wide_viewport);
+    let preview_rect = mount.presentation.resizing_node.unwrap().rect;
+    let item = mount
         .foreground_nodes
         .iter()
         .find(|item| item.id == folded)
         .unwrap();
     assert_eq!(item.lod, NodeLod::Full);
     assert!(item.resizing);
-    let measurement_kind = if item.accepts_canonical_measurement() {
-        MeasurementKind::Canonical
-    } else {
-        MeasurementKind::PresentationOnly
-    };
-    assert!(
-        !engine
-            .view
-            .set_node_geometry(&store, folded, preview_rect, None, measurement_kind)
+    assert!(!item.accepts_canonical_measurement());
+    let resize = engine.finish_frame(
+        &target,
+        mount,
+        [NodeMeasurement::new(
+            folded,
+            preview_rect.size,
+            PortMeasurement::Unreported,
+        )],
     );
     assert_painted_proxies(
-        &mut engine,
-        &store,
         &resize,
+        engine.view(),
         CanvasPoint::new(1420.0, 120.0),
         true,
     );
-    engine
-        .session
-        .on_key_action(&store, &mut engine.view, CanvasKeyAction::Escape, &policy);
+    assert_eq!(engine.view().node_size(folded), Some(measured_size));
+    let cancel = key(
+        &mut engine,
+        &mut target,
+        LogicalKey::Escape,
+        ModifiersState::default(),
+    );
+    assert_eq!(cancel.capture, PointerCaptureEffect::Release);
+    assert!(cancel.apply_outcome.is_none());
     assert_eq!(
-        engine.view.node_rect(&store, folded).unwrap().size.width,
+        engine.view().node_rect(&target, folded).unwrap().size.width,
         140.0
     );
-    assert!(!engine.session.needs_tick());
+    assert!(!engine.needs_tick());
 
-    store
-        .move_nodes([(folded, CanvasPoint::new(700.0, 100.0))])
-        .unwrap();
-    let before = engine.capture_layout_snapshot(&store);
-    store
-        .move_nodes([(folded, CanvasPoint::new(1350.0, 100.0))])
-        .unwrap();
-    assert!(engine.animate_layout_from(&before, &store));
+    applied(engine.command(
+        &mut target,
+        vec![GraphChange::MoveNodes(vec![(
+            folded,
+            CanvasPoint::new(700.0, 100.0),
+        )])],
+    ));
+    let before = engine.capture_layout_snapshot(&target);
+    applied(engine.command(
+        &mut target,
+        vec![GraphChange::MoveNodes(vec![(
+            folded,
+            CanvasPoint::new(1350.0, 100.0),
+        )])],
+    ));
+    assert!(engine.animate_layout_from(&before, &target));
     let mut prev_x = 700.0;
     for _ in 0..60 {
-        if !engine.session.needs_tick() {
+        if !engine.needs_tick() {
             break;
         }
-        let (motion, _) = engine.plan_frame(&store, &policy, options);
-        let x = motion.node_visual_overrides[&folded].x;
+        let motion = frame(&mut engine, &target, VIEWPORT);
+        let x = motion.presentation.node_visual_overrides[&folded].x;
         assert!((prev_x..1350.0).contains(&x));
         assert_painted_proxies(
-            &mut engine,
-            &store,
             &motion,
+            engine.view(),
             CanvasPoint::new(x + 140.0, 120.0),
             true,
         );
         prev_x = x;
-        engine.session.on_tick(
-            &store,
-            &mut engine.view,
-            1.0 / 60.0,
-            VIEWPORT,
-            &policy,
-            None,
-        );
+        tick(&mut engine, &mut target, 1.0 / 60.0);
     }
     assert!(prev_x > 700.0);
-    assert!(!engine.session.needs_tick());
-    let (idle, _) = engine.plan_frame(&store, &policy, options);
-    let culled = engine.plan_edges(&store, VIEWPORT, &idle);
+    assert!(!engine.needs_tick());
+    let culled = frame(&mut engine, &target, VIEWPORT).edge_plan;
     assert!(culled.resting_edges.is_empty() && culled.elevated_edges.is_empty());
-    engine.session.set_viewport(&mut engine.view, panned);
-    let (idle, _) = engine.plan_frame(&store, &policy, options);
-    assert_painted_proxies(
-        &mut engine,
-        &store,
-        &idle,
-        CanvasPoint::new(1490.0, 120.0),
-        false,
-    );
+    engine.set_viewport(panned);
+    let idle = frame(&mut engine, &target, VIEWPORT);
+    assert_painted_proxies(&idle, engine.view(), CanvasPoint::new(1490.0, 120.0), false);
 }
 
 #[test]
 fn container_size_animation_protects_canonical_measurements_and_settles_without_idle_ticks() {
     let mut graph = Graph::<(), (), ()>::new();
-    let mut frame = Node::new("frame", CanvasPoint::new(40.0, 40.0), ())
+    let mut container = Node::new("frame", CanvasPoint::new(40.0, 40.0), ())
         .with_fixed_size(CanvasSize::new(300.0, 200.0))
         .with_z_index(-1);
-    frame.is_container = true;
-    let fid = graph.add_node(frame);
+    container.is_container = true;
+    let fid = graph.add_node(container);
     let mut store = GraphStore::new(graph);
 
     let mut engine = CanvasEngine::default();
     engine.sync(&store);
-    engine.session.layout_animator_mut().duration_secs = 0.20;
 
     let before = engine.capture_layout_rect_snapshot(&store);
-    assert!(
-        store
-            .apply_change_batch(&ChangeBatch::new(
-                vec![
-                    GraphChange::MoveNodes(vec![(fid, CanvasPoint::new(80.0, 60.0))]),
-                    GraphChange::ResizeNode {
-                        node: fid,
-                        sizing: NodeSizing::fixed(500.0, 320.0),
-                    },
-                ],
-                None,
-            ))
-            .applied
-    );
-    engine.sync(&store);
+    let receipt = applied(engine.command(
+        &mut store,
+        vec![
+            GraphChange::MoveNodes(vec![(fid, CanvasPoint::new(80.0, 60.0))]),
+            GraphChange::ResizeNode {
+                node: fid,
+                sizing: NodeSizing::fixed(500.0, 320.0),
+            },
+        ],
+    ));
+    assert_eq!(receipt.delta.dirty_nodes, [fid]);
     assert!(engine.animate_layout_from_rect_snapshot(&before, &store));
-    assert!(engine.session.needs_tick());
+    assert!(engine.needs_tick());
 
-    // Halfway through animation: size smoothly interpolated and canonical measurement protected.
-    let tick = engine.session.on_tick(
-        &store,
-        &mut engine.view,
-        0.10,
-        VIEWPORT,
-        &store.policy(),
-        None,
-    );
-    assert!(tick.needs_tick);
-    let (pres, plan) = engine.plan_frame(
-        &store,
-        &store.policy(),
-        RenderLayoutOptions::default().with_viewport_size(VIEWPORT),
-    );
-    let anim_size = pres
+    assert!(tick(&mut engine, &mut store, 0.10).needs_tick);
+    let mount = engine.begin_frame(&store, VIEWPORT);
+    let anim_size = mount
+        .presentation
         .node_size_overrides
         .get(&fid)
         .copied()
         .expect("frame size override active mid-animation");
     assert!(anim_size.width > 300.0 && anim_size.width < 500.0);
     assert!(anim_size.height > 200.0 && anim_size.height < 320.0);
-    let item = plan
+    let item = mount
         .backdrop_nodes
         .iter()
         .find(|n| n.id == fid)
@@ -2866,23 +3057,22 @@ fn container_size_animation_protects_canonical_measurements_and_settles_without_
         !item.accepts_canonical_measurement(),
         "animating container must not overwrite canonical measurements"
     );
+    let plan = engine.finish_frame(
+        &store,
+        mount,
+        [NodeMeasurement::new(
+            fid,
+            anim_size,
+            PortMeasurement::Unreported,
+        )],
+    );
+    assert_eq!(plan.backdrop_nodes[0].known_size, anim_size);
+    assert_eq!(engine.view().node_size(fid), None);
 
-    // Completing animation settles cleanly with zero idle ticks.
-    let done = engine.session.on_tick(
-        &store,
-        &mut engine.view,
-        0.15,
-        VIEWPORT,
-        &store.policy(),
-        None,
-    );
-    assert!(!done.needs_tick);
-    assert!(!engine.session.needs_tick());
-    let (_, settled_plan) = engine.plan_frame(
-        &store,
-        &store.policy(),
-        RenderLayoutOptions::default().with_viewport_size(VIEWPORT),
-    );
+    assert!(!tick(&mut engine, &mut store, 1.0).needs_tick);
+    assert!(!engine.needs_tick());
+    assert!(!tick(&mut engine, &mut store, 0.10).redraw);
+    let settled_plan = frame(&mut engine, &store, VIEWPORT);
     let settled_item = settled_plan
         .backdrop_nodes
         .iter()
@@ -2901,49 +3091,55 @@ fn keyboard_toggle_collapse_triggers_spawn_animation_and_engine_commands_work() 
     child_node.branch_parent = Some(root);
     child_node.branch_side = BranchSide::Right;
     let child = graph.add_node(child_node);
-    graph.add_edge(Edge::between_nodes(root, child).with_kind(EdgeKind::Structural));
+    let edge = graph.add_edge(Edge::between_nodes(root, child).with_kind(EdgeKind::Structural));
     let mut store = GraphStore::new(graph);
 
     let mut engine = CanvasEngine::default();
     engine.sync(&store);
     engine.select_node(&store, Some(root));
 
-    // Press F to fold -> child becomes hidden.
-    let _ = engine.session.on_key_action(
-        &store,
-        &mut engine.view,
-        CanvasKeyAction::ToggleCollapse,
-        &store.policy(),
+    key(
+        &mut engine,
+        &mut store,
+        LogicalKey::Char('f'),
+        ModifiersState::default(),
     );
-    assert!(!engine.view.is_node_effectively_visible(child));
+    assert!(!engine.view().is_node_effectively_visible(child));
 
-    // Press F again to unfold -> child reveals with spawn animation starting from parent anchor.
-    let effects = engine.session.on_key_action(
-        &store,
-        &mut engine.view,
-        CanvasKeyAction::ToggleCollapse,
-        &store.policy(),
+    let effects = key(
+        &mut engine,
+        &mut store,
+        LogicalKey::Char('f'),
+        ModifiersState::default(),
     );
-    assert!(engine.view.is_node_effectively_visible(child));
-    assert!(effects.needs_redraw);
+    assert!(engine.view().is_node_effectively_visible(child));
+    assert!(effects.redraw);
     assert!(
-        engine.session.needs_tick(),
+        engine.needs_tick(),
         "keyboard F unfold must animate revealed descendants"
     );
     assert_eq!(
-        engine
-            .session
-            .layout_animator()
-            .visual_pos(child, CanvasPoint::new(340.0, 100.0)),
+        engine.presentation(&store).node_visual_overrides[&child],
         CanvasPoint::new(80.0, 100.0)
     );
 
-    // High-level CanvasEngine command helpers auto-sync and are atomic Undo steps.
-    assert!(engine.set_nodes_muted(&mut store, vec![child], true));
+    assert_eq!(
+        applied(engine.set_nodes_muted(&mut store, vec![child], true))
+            .delta
+            .dirty_nodes,
+        [child]
+    );
     assert!(store.graph().nodes[&child].muted);
-    assert!(engine.set_nodes_locked(&mut store, vec![child], true));
+    assert_eq!(
+        applied(engine.set_nodes_locked(&mut store, vec![child], true))
+            .delta
+            .dirty_nodes,
+        [child]
+    );
     assert_eq!(store.graph().nodes[&child].draggable, Some(false));
-    assert!(engine.dissolve_node(&mut store, child));
+    let receipt = applied(engine.dissolve_node(&mut store, child));
+    assert_eq!(receipt.delta.removed_nodes, [child]);
+    assert_eq!(receipt.delta.removed_edges, [edge]);
     assert!(!store.graph().nodes.contains_key(&child));
     assert!(store.undo());
     assert!(store.graph().nodes.contains_key(&child));

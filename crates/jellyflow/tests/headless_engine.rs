@@ -1,16 +1,66 @@
 use serde::{Deserialize, Serialize};
 
 use jellyflow::{
-    CanvasController, CanvasKeyAction, CanvasPoint, CanvasPressAction, CanvasRect, CanvasSize,
-    CanvasView, ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection, Edge,
-    EdgeAnchor, EdgeEndpoint, EdgeHitTestOptions, EdgeKind, EdgePathAnchor, EdgeReconnectable,
-    EdgeRoute, Graph, GraphChange, GraphPolicy, GraphStore, HandlePosition,
-    HierarchicalSpatialIndex, InteractionConfig, MeasuredPort, MeasurementKind, Node, NodeId,
-    NodeSizing, Port, PortCapacity, PortDirection, PortId, ResizeHandle, SelectionMode, StoreError,
-    ViewPoint, ViewRect, ViewSize, ViewportConstraints, ViewportTransform,
-    edge_path_contains_point, edge_path_distance, orthogonal_edge_path, resolve_edge_path,
-    zoom_viewport,
+    ApplyOutcome, CanvasEffects, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint,
+    CanvasProfile, CanvasRect, CanvasSize, CanvasView, ConnectionDecision, ConnectionEndpoint,
+    ConnectionMode, ConnectionRejection, Edge, EdgeAnchor, EdgeEndpoint, EdgeHitTestOptions,
+    EdgeKind, EdgePathAnchor, EdgeReconnectable, EdgeRoute, FramePlan, Graph, GraphChange,
+    GraphCommandTarget, GraphPolicy, GraphSource, GraphStore, HandlePosition,
+    HierarchicalSpatialIndex, HitTarget, InputContext, KeySample, LogicalKey, MeasuredPort,
+    MeasurementKind, ModifiersState, Node, NodeId, NodeMeasurement, NodeSizing, PasteOutcome,
+    PinchSample, PointerButton, PointerCaptureEffect, PointerSample, Port, PortCapacity,
+    PortDirection, PortId, PortMeasurement, Selection, SelectionMode, StoreError, ViewDelta,
+    ViewPoint, ViewRect, ViewSize, ViewportConstraints, ViewportTransform, ViewportTransition,
+    WheelSample, edge_path_contains_point, edge_path_distance, orthogonal_edge_path,
+    resolve_edge_path, zoom_viewport,
 };
+
+const VIEWPORT: ViewSize = ViewSize::new(1000.0, 700.0);
+
+fn pointer(
+    engine: &mut CanvasEngine,
+    target: &mut impl GraphCommandTarget,
+    input: fn(PointerSample) -> CanvasInput,
+    pos: (f32, f32),
+) -> CanvasEffects {
+    engine.dispatch(
+        target,
+        input(PointerSample::new(
+            ViewPoint::new(pos.0, pos.1),
+            engine.captured_button().unwrap_or(PointerButton::Left),
+            ModifiersState::default(),
+            VIEWPORT,
+            f64::NAN,
+            1,
+        )),
+        InputContext::default(),
+    )
+}
+
+fn frame(engine: &mut CanvasEngine, source: &impl GraphSource) -> FramePlan {
+    let mount = engine.begin_frame(source, VIEWPORT);
+    engine.finish_frame(source, mount, [])
+}
+
+fn select_edge(engine: &mut CanvasEngine, source: &impl GraphSource, edge: jellyflow::EdgeId) {
+    let mut selection = Selection::default();
+    selection.select_edge(edge, SelectionMode::Replace);
+    engine.set_selection(source, selection);
+}
+
+fn key(
+    engine: &mut CanvasEngine,
+    target: &mut impl GraphCommandTarget,
+    key: LogicalKey,
+) -> CanvasEffects {
+    let mut context = InputContext::default();
+    context.has_keyboard_focus = true;
+    engine.dispatch(
+        target,
+        CanvasInput::Key(KeySample::new(key, ModifiersState::default())),
+        context,
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct MathNode {
@@ -389,107 +439,59 @@ fn orthogonal_route_axis_symmetry_and_high_zoom_hit_testing() {
 #[test]
 fn click_to_connect_works_across_arbitrarily_distant_ports() {
     let (mut store, n1, p1, n2, p2) = two_node_store();
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let vp_size = ViewSize::new(1000.0, 700.0);
-    let policy = store.policy();
-
-    view.set_node_geometry(
-        &store,
-        n1,
-        CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(200.0, 100.0)),
-        Some(&[MeasuredPort {
-            id: p1,
-            rect_in_node: CanvasRect::new(
-                CanvasPoint::new(194.0, 44.0),
-                CanvasSize::new(12.0, 12.0),
-            ),
-            side: HandlePosition::Right,
-        }]),
-        MeasurementKind::Canonical,
+    store
+        .move_nodes([(n2, CanvasPoint::new(640.0, 40.0))])
+        .unwrap();
+    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (200.0, 50.0),
     );
-    view.set_node_geometry(
-        &store,
-        n2,
-        CanvasRect::new(CanvasPoint::new(320.0, 40.0), CanvasSize::new(200.0, 100.0)),
-        Some(&[MeasuredPort {
-            id: p2,
-            rect_in_node: CanvasRect::new(
-                CanvasPoint::new(-6.0, 44.0),
-                CanvasSize::new(12.0, 12.0),
-            ),
-            side: HandlePosition::Left,
-        }]),
-        MeasurementKind::Canonical,
+    let armed = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (200.0, 50.0),
     );
-
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.connect_on_click = true;
-        __cfg
-    });
-
-    // Step 1: click (down + up) on p1
-    ctrl.on_port_pointer_down(
-        &store,
-        &mut view,
-        p1,
-        ViewPoint::new(206.0, 50.0),
-        &policy,
-        None,
-    );
-    let arm_out = ctrl.on_pointer_up(
-        &store,
-        &mut view,
-        ViewPoint::new(206.0, 50.0),
-        &policy,
-        None,
-    );
-    assert!(arm_out.changes().is_empty());
-    assert!(ctrl.is_connecting());
-    assert!(
-        !ctrl.is_pointer_captured(),
-        "ClickArmed does not capture pointer"
-    );
-
-    // Step 2: move mouse > 100px across canvas toward p2 (must stay ClickArmed!)
-    let move_out = ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(314.0, 90.0),
-        vp_size,
-        &policy,
-        None,
-    );
-    assert!(move_out.needs_redraw);
-    assert!(!move_out.needs_tick, "ClickArmed must not auto-pan");
+    assert!(armed.apply_outcome.is_none());
+    assert_eq!(engine.captured_button(), None);
     assert_eq!(
-        ctrl.connection_preview_target(),
-        Some((ConnectionEndpoint::port(n2, p2), true))
+        engine.presentation(&store).connection_preview.unwrap().from,
+        ConnectionEndpoint::port(n1, p1)
     );
 
-    // Step 3: click p2 -> commits the connection!
-    let commit_out = ctrl.on_port_pointer_down(
-        &store,
-        &mut view,
-        p2,
-        ViewPoint::new(314.0, 90.0),
-        &policy,
-        None,
+    let moved = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (640.0, 90.0),
     );
+    assert!(moved.redraw && !moved.needs_tick);
+    let (endpoint, decision) = engine
+        .presentation(&store)
+        .connection_preview
+        .unwrap()
+        .target
+        .unwrap();
+    assert_eq!(endpoint, ConnectionEndpoint::port(n2, p2));
+    assert!(decision.is_allowed());
+    let committed = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (640.0, 90.0),
+    );
+    let Some(ApplyOutcome::Applied(receipt)) = committed.apply_outcome else {
+        panic!("wire not committed: {:?}", committed.apply_outcome);
+    };
+    let edge = &store.graph().edges[&receipt.summary.added_edges[0]];
     assert_eq!(
-        commit_out.changes(),
-        vec![GraphChange::Connect {
-            source: n1,
-            source_anchor: EdgeAnchor::Port(p1),
-            target: n2,
-            target_anchor: EdgeAnchor::Port(p2),
-            kind: EdgeKind::Flow
-        }]
+        (edge.source_anchor, edge.target_anchor),
+        (EdgeAnchor::Port(p1), EdgeAnchor::Port(p2))
     );
-    assert!(ctrl.is_idle());
-    store.apply_changes(commit_out.changes()).unwrap();
-    assert_eq!(store.graph().edges.len(), 1);
+    assert!(engine.presentation(&store).connection_preview.is_none());
 }
 
 #[test]
@@ -810,19 +812,21 @@ fn reconnect_respects_policy_multi_capacity_and_valid_target_priority() {
 
     // Pressing an occupied Multi-capacity input port starts a NEW wire instead of detaching!
     store.set_policy(GraphPolicy::default());
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let mut ctrl = CanvasController::default();
-    let policy = store.policy();
-    ctrl.on_port_pointer_down(
-        &store,
-        &mut view,
-        multi_in,
-        ViewPoint::new(320.0, 90.0),
-        &policy,
-        None,
+    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+    let first = frame(&mut engine, &store);
+    let anchor = engine.view().port_anchor(&store, multi_in).unwrap();
+    let pos = first
+        .viewport
+        .screen_point_for_canvas(anchor.point)
+        .unwrap();
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (pos.x, pos.y),
     );
-    let preview = ctrl.presentation(&store, &view).connection_preview.unwrap();
+    let preview = engine.presentation(&store).connection_preview.unwrap();
+    assert_eq!(preview.from, ConnectionEndpoint::port(n2, multi_in));
     assert_eq!(
         preview.reconnecting_edge, None,
         "Multi-capacity port must not detach existing edges"
@@ -863,7 +867,7 @@ fn spatial_index_covers_extreme_finite_canvas_rectangles() {
 
 #[test]
 fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
-    for connect_on_click in [false, true] {
+    for mut profile in [CanvasProfile::shader_graph(), CanvasProfile::workflow()] {
         let (mut store, _n1, p1, n2, p2) = two_node_store();
         let other_port = store
             .add_port(
@@ -872,67 +876,66 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
             )
             .unwrap();
         let (edge, _) = store.connect_ports(p1, p2).unwrap();
-        let policy = store.policy();
-        let mut view = CanvasView::new();
-        view.sync_graph(&store);
-        view.selection.select_edge(edge, SelectionMode::Replace);
-        let mut ctrl = CanvasController::new({
-            let mut __cfg = InteractionConfig::default();
-            __cfg.connect_on_click = connect_on_click;
-            __cfg
-        });
-        let knob = ViewPoint::new(306.0, 90.0);
-        let viewport = ViewSize::new(1000.0, 700.0);
-
-        ctrl.begin_edge_reconnect(&store, &view, edge, EdgeEndpoint::Target, knob, &policy);
-        assert!(ctrl.is_pointer_captured());
-        let click = ctrl.on_pointer_up(&store, &mut view, knob, &policy, None);
-        assert!(click.changes().is_empty());
-        assert!(click.dropped_wire.is_none());
-        assert!(click.needs_redraw && ctrl.is_idle());
-        assert!(view.selection.edges.contains(&edge));
+        profile.connection.empty_wire_drop = jellyflow::EmptyWireDropPolicy::Disconnect;
+        let mut engine = CanvasEngine::new(profile);
+        select_edge(&mut engine, &store, edge);
+        let target_knob = |plan: FramePlan| {
+            let knob = plan
+                .reconnect_knobs
+                .iter()
+                .find(|knob| knob.endpoint == EdgeEndpoint::Target)
+                .unwrap();
+            (knob.screen_pos.x, knob.screen_pos.y)
+        };
+        let knob = target_knob(frame(&mut engine, &store));
+        let pressed = pointer(&mut engine, &mut store, CanvasInput::PointerDown, knob);
+        assert_eq!(
+            pressed.capture,
+            PointerCaptureEffect::Capture(PointerButton::Left)
+        );
+        let click = pointer(&mut engine, &mut store, CanvasInput::PointerUp, knob);
+        assert_eq!(click.capture, PointerCaptureEffect::Release);
+        assert!(click.apply_outcome.is_none());
+        assert!(click.redraw && engine.presentation(&store).connection_preview.is_none());
+        assert!(engine.view().selection().edges.contains(&edge));
         assert_eq!(
             store.graph().edges[&edge].target_anchor,
             EdgeAnchor::Port(p2)
         );
 
-        ctrl.begin_edge_reconnect(&store, &view, edge, EdgeEndpoint::Target, knob, &policy);
-        let target = ViewPoint::new(420.0, 140.0);
-        ctrl.on_pointer_move(&store, &mut view, target, viewport, &policy, None);
-        assert_eq!(
-            ctrl.connection_preview_target(),
-            Some((ConnectionEndpoint::port(n2, other_port), true))
-        );
-        let drag = ctrl.on_pointer_up(&store, &mut view, target, &policy, None);
-        assert_eq!(
-            drag.changes(),
-            [GraphChange::Reconnect {
-                edge,
-                endpoint: EdgeEndpoint::Target,
-                node: n2,
-                anchor: EdgeAnchor::Port(other_port),
-            }]
-        );
-        store.apply_changes(drag.changes()).unwrap();
+        pointer(&mut engine, &mut store, CanvasInput::PointerDown, knob);
+        let target = (420.0, 140.0);
+        pointer(&mut engine, &mut store, CanvasInput::PointerMove, target);
+        let (endpoint, decision) = engine
+            .presentation(&store)
+            .connection_preview
+            .unwrap()
+            .target
+            .unwrap();
+        assert_eq!(endpoint, ConnectionEndpoint::port(n2, other_port));
+        assert!(decision.is_allowed());
+        let drag = pointer(&mut engine, &mut store, CanvasInput::PointerUp, target);
+        assert!(matches!(drag.apply_outcome, Some(ApplyOutcome::Applied(_))));
         assert_eq!(
             store.graph().edges[&edge].target_anchor,
             EdgeAnchor::Port(other_port)
         );
 
-        view.sync_graph(&store);
-        ctrl.begin_edge_reconnect(
-            &store,
-            &view,
-            edge,
-            EdgeEndpoint::Target,
-            ViewPoint::new(420.0, 154.0),
-            &policy,
+        let knob = target_knob(frame(&mut engine, &store));
+        pointer(&mut engine, &mut store, CanvasInput::PointerDown, knob);
+        let empty = (700.0, 400.0);
+        pointer(&mut engine, &mut store, CanvasInput::PointerMove, empty);
+        let drop = pointer(&mut engine, &mut store, CanvasInput::PointerUp, empty);
+        assert!(
+            !drop
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::WireDropped(_)))
         );
-        let empty = ViewPoint::new(700.0, 400.0);
-        ctrl.on_pointer_move(&store, &mut view, empty, viewport, &policy, None);
-        let drop = ctrl.on_pointer_up(&store, &mut view, empty, &policy, None);
-        assert_eq!(drop.changes(), [GraphChange::Disconnect(edge)]);
-        assert!(drop.dropped_wire.is_none());
+        let Some(ApplyOutcome::Applied(receipt)) = drop.apply_outcome else {
+            panic!("expected disconnect");
+        };
+        assert_eq!(receipt.delta.removed_edges, [edge]);
     }
 }
 
@@ -982,186 +985,136 @@ fn viewport_zoom_preserves_anchor_and_routes_hit_test_accurately() {
 }
 
 #[test]
-fn canvas_view_and_controller_handle_drag_snap_connect_marquee_and_delete() {
+fn engine_handles_drag_snap_connect_marquee_and_delete() {
     let (mut store, n1, p1, n2, p2) = two_node_store();
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let vp_size = ViewSize::new(1000.0, 700.0);
-    let policy = store.policy();
-
-    view.set_node_geometry(
-        &store,
-        n1,
-        CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(200.0, 100.0)),
-        Some(&[MeasuredPort {
-            id: p1,
-            rect_in_node: CanvasRect::new(
-                CanvasPoint::new(192.0, 44.0),
-                CanvasSize::new(12.0, 12.0),
-            ),
-            side: HandlePosition::Right,
-        }]),
-        MeasurementKind::Canonical,
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.alignment_snap_px = Some(8.0);
+    let mut engine = CanvasEngine::new(profile);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (400.0, 80.0),
     );
-    view.set_node_geometry(
-        &store,
-        n2,
-        CanvasRect::new(CanvasPoint::new(320.0, 40.0), CanvasSize::new(200.0, 100.0)),
-        Some(&[MeasuredPort {
-            id: p2,
-            rect_in_node: CanvasRect::new(
-                CanvasPoint::new(-4.0, 44.0),
-                CanvasSize::new(12.0, 12.0),
-            ),
-            side: HandlePosition::Left,
-        }]),
-        MeasurementKind::Canonical,
+    let move_out = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (400.0, 43.0),
     );
-
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.alignment_snap_px = Some(8.0);
-        __cfg
-    });
-
-    // 1. Drag node 2 vertically by -37px so its top snaps to node 1's top (0)
-    ctrl.on_node_pointer_down(
-        &store,
-        &mut view,
-        n2,
-        ViewPoint::new(400.0, 80.0),
-        SelectionMode::Replace,
-        &policy,
-    );
-    let move_out = ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(400.0, 43.0),
-        vp_size,
-        &policy,
-        None,
-    );
-    assert!(move_out.needs_redraw);
-    let pres = ctrl.presentation(&store, &view);
+    assert!(move_out.redraw);
+    let pres = engine.presentation(&store);
     assert!(pres.dragging_nodes.contains(&n2));
     assert!((pres.drag_delta.y - (-40.0)).abs() < 0.01);
     assert!(!pres.alignment_guides.is_empty());
 
-    let up_out = ctrl.on_pointer_up(
-        &store,
-        &mut view,
-        ViewPoint::new(400.0, 43.0),
-        &policy,
-        None,
+    let released = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (400.0, 43.0),
     );
-    store.apply_changes(up_out.changes()).unwrap();
-    view.sync_graph(&store);
-    assert!((store.graph().nodes[&n2].pos.y - 0.0).abs() < 0.01);
+    assert!(matches!(
+        released.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
+    assert_eq!(store.graph().nodes[&n2].pos.y, 0.0);
 
-    // 2. Drag wire from p1 to p2
-    ctrl.on_port_pointer_down(
-        &store,
-        &mut view,
-        p1,
-        ViewPoint::new(204.0, 50.0),
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (200.0, 50.0),
     );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(316.0, 50.0),
-        vp_size,
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (320.0, 50.0),
     );
-    let conn_out = ctrl.on_pointer_up(
-        &store,
-        &mut view,
-        ViewPoint::new(316.0, 50.0),
-        &policy,
-        None,
+    let connection = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (320.0, 50.0),
     );
-    let summary = store.apply_changes(conn_out.changes()).unwrap();
-    assert_eq!(summary.added_edges.len(), 1);
-    let edge_id = summary.added_edges[0];
-    view.sync_graph(&store);
+    let Some(ApplyOutcome::Applied(receipt)) = connection.apply_outcome else {
+        panic!("expected a connected edge");
+    };
+    let edge_id = receipt.delta.added_edges[0];
+    let edge = &store.graph().edges[&edge_id];
+    assert_eq!(
+        (edge.source, edge.source_anchor, edge.target_anchor),
+        (n1, EdgeAnchor::Port(p1), EdgeAnchor::Port(p2))
+    );
 
-    // 3. Marquee selects BOTH nodes AND the connecting edge!
-    ctrl.on_canvas_pointer_down(
-        &store,
-        &mut view,
-        ViewPoint::new(-20.0, -20.0),
-        CanvasPressAction::SelectOrMarquee,
-        SelectionMode::Replace,
-        &policy,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (-20.0, -20.0),
     );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(600.0, 200.0),
-        vp_size,
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (600.0, 200.0),
     );
-    ctrl.on_pointer_up(
-        &store,
-        &mut view,
-        ViewPoint::new(600.0, 200.0),
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (600.0, 200.0),
     );
-    assert_eq!(view.selection.nodes.len(), 2);
-    assert!(view.selection.edges.contains(&edge_id));
+    assert_eq!(engine.view().selection().nodes.len(), 2);
+    assert!(engine.view().selection().edges.contains(&edge_id));
 
-    // 4. DeleteSelection removes nodes and edges cleanly
-    let del_out = ctrl.on_key(&store, &mut view, CanvasKeyAction::DeleteSelection, &policy);
-    store.apply_changes(del_out.changes()).unwrap();
-    view.sync_graph(&store);
+    let deleted = key(&mut engine, &mut store, LogicalKey::Delete);
+    assert!(matches!(
+        deleted.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
     assert!(store.graph().nodes.is_empty());
-    assert!(view.selection.is_empty());
-
-    let _ = Edge::<()>::between_ports(n1, p1, n2, p2);
+    assert!(engine.view().selection().is_empty());
 }
 
 #[test]
 fn node_resize_handles_clamping_top_left_origin_and_single_undo() {
     let (mut store, n1, _p1, _n2, _p2) = two_node_store();
     store.set_policy(GraphPolicy::default().with_resizable(true));
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let policy = store.policy();
-    let vp_size = ViewSize::new(1000.0, 700.0);
-
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.min_node_size = CanvasSize::new(120.0, 64.0);
-        __cfg
-    });
+    let mut engine = CanvasEngine::default();
+    engine.select_node(&store, Some(n1));
 
     // 1. Resize TopLeft corner inward by (+40, +20) -> opposite bottom-right (200, 100) stays pinned!
-    ctrl.on_resize_handle_pointer_down(
-        &store,
-        &mut view,
-        n1,
-        ResizeHandle::TopLeft,
-        ViewPoint::new(0.0, 0.0),
-        &policy,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (0.0, 0.0),
     );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(40.0, 20.0),
-        vp_size,
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (40.0, 20.0),
     );
-    let preview = ctrl.resizing_node().expect("active resize preview");
+    let preview = engine
+        .presentation(&store)
+        .resizing_node
+        .expect("active resize preview");
     assert_eq!(preview.size(), CanvasSize::new(160.0, 80.0));
     assert_eq!(preview.pos, CanvasPoint::new(40.0, 20.0));
 
-    let up_out = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(40.0, 20.0), &policy, None);
-    store.apply_changes(up_out.changes()).unwrap();
+    let up_out = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (40.0, 20.0),
+    );
+    assert!(matches!(
+        up_out.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(40.0, 20.0));
     assert_eq!(
         store.graph().nodes[&n1].sizing.explicit_size(),
@@ -1177,23 +1130,19 @@ fn node_resize_handles_clamping_top_left_origin_and_single_undo() {
     );
 
     // 2. Clamping to min_node_size when shrinking past minimum
-    ctrl.on_resize_handle_pointer_down(
-        &store,
-        &mut view,
-        n1,
-        ResizeHandle::BottomRight,
-        ViewPoint::new(200.0, 100.0),
-        &policy,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (200.0, 100.0),
     );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(20.0, 10.0),
-        vp_size,
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (20.0, 10.0),
     );
-    let clamped = ctrl.resizing_node().unwrap();
+    let clamped = engine.presentation(&store).resizing_node.unwrap();
     assert_eq!(clamped.size(), CanvasSize::new(120.0, 64.0));
 }
 
@@ -1205,18 +1154,26 @@ fn subgraph_clipboard_copy_cascading_paste_and_single_undo() {
     assert!(store.copy_to_clipboard([n1, n2]));
     assert!(store.has_clipboard());
 
-    let (nodes_a, edges_a) = store
-        .paste_from_clipboard(CanvasPoint::new(30.0, 20.0))
-        .unwrap();
+    let PasteOutcome::Inserted {
+        nodes: nodes_a,
+        edges: edges_a,
+    } = store.paste_from_clipboard(CanvasPoint::new(30.0, 20.0))
+    else {
+        panic!("expected first paste");
+    };
     assert_eq!(nodes_a.len(), 2);
     assert_eq!(edges_a.len(), 1);
     assert_eq!(store.graph().nodes.len(), 4);
     assert_eq!(store.graph().edges.len(), 2);
 
     // Second paste cascades by 2x offset!
-    let (nodes_b, edges_b) = store
-        .paste_from_clipboard(CanvasPoint::new(30.0, 20.0))
-        .unwrap();
+    let PasteOutcome::Inserted {
+        nodes: nodes_b,
+        edges: edges_b,
+    } = store.paste_from_clipboard(CanvasPoint::new(30.0, 20.0))
+    else {
+        panic!("expected second paste");
+    };
     assert_eq!(nodes_b.len(), 2);
     assert_eq!(edges_b.len(), 1);
     assert_eq!(store.graph().nodes.len(), 6);
@@ -1250,35 +1207,24 @@ fn resize_alignment_snap_emits_guides_and_snaps_edges_flush_to_neighbor() {
         Node::new("box", CanvasPoint::new(120.0, 140.0), ())
             .with_fixed_size(CanvasSize::new(200.0, 100.0)),
     );
-    let store = GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let policy = store.policy();
-    let vp_size = ViewSize::new(1000.0, 700.0);
-
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.alignment_snap_px = Some(8.0);
-        __cfg
-    });
-    ctrl.on_resize_handle_pointer_down(
-        &store,
-        &mut view,
-        n1,
-        ResizeHandle::BottomRight,
-        ViewPoint::new(200.0, 100.0),
-        &policy,
+    let mut store = GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.alignment_snap_px = Some(8.0);
+    let mut engine = CanvasEngine::new(profile);
+    engine.select_node(&store, Some(n1));
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (200.0, 100.0),
     );
-    // Drag near neighbor's right edge (320) and bottom edge (240) within 4px tolerance
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(317.0, 236.0),
-        vp_size,
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (317.0, 236.0),
     );
-    let pres = ctrl.presentation(&store, &view);
+    let pres = engine.presentation(&store);
     let resize = pres.resizing_node.expect("active resize preview");
     assert_eq!(resize.size(), CanvasSize::new(320.0, 240.0));
     assert!(pres.alignment_guides.iter().any(|g| {
@@ -1290,7 +1236,7 @@ fn resize_alignment_snap_emits_guides_and_snaps_edges_flush_to_neighbor() {
 }
 
 #[test]
-fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
+fn engine_port_compatibility_reflects_policy_cycles_and_custom_validator() {
     let mut graph: Graph<(), (), &str> = Graph::new();
     let n1 = graph.add_node(
         Node::new("a", CanvasPoint::new(0.0, 0.0), ())
@@ -1317,68 +1263,59 @@ fn controller_port_compatibility_reflects_policy_cycles_and_custom_validator() {
                 Err(format!("type mismatch: {a} -> {b}"))
             }
         });
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let policy = store.policy();
-    let validator = |a, b, k| store.validate_custom_connection(a, b, k);
-    let mut ctrl = CanvasController::default();
+    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
 
     // Idle returns None for every port
-    assert_eq!(
-        ctrl.port_compatibility(&store, n2_in_ok, &policy, Some(&validator)),
-        None
-    );
+    assert_eq!(engine.port_compatibility(&store, n2_in_ok), None);
 
     // Start wire from n1_out
-    ctrl.on_port_pointer_down(
-        &store,
-        &mut view,
-        n1_out,
-        ViewPoint::new(180.0, 40.0),
-        &policy,
-        Some(&validator),
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (180.0, 40.0),
     );
     assert_eq!(
-        ctrl.port_compatibility(&store, n1_out, &policy, Some(&validator)),
+        engine.port_compatibility(&store, n1_out),
         None,
         "origin port should return None"
     );
     assert_eq!(
-        ctrl.port_compatibility(&store, n1_in, &policy, Some(&validator)),
+        engine.port_compatibility(&store, n1_in),
         Some(false),
         "self-loop must be incompatible"
     );
     assert_eq!(
-        ctrl.port_compatibility(&store, n2_out, &policy, Some(&validator)),
+        engine.port_compatibility(&store, n2_out),
         Some(false),
         "same-direction Out->Out must be incompatible"
     );
     assert_eq!(
-        ctrl.port_compatibility(&store, n2_in_bad, &policy, Some(&validator)),
+        engine.port_compatibility(&store, n2_in_bad),
         Some(false),
         "custom type validator mismatch must be incompatible"
     );
     assert_eq!(
-        ctrl.port_compatibility(&store, n2_in_ok, &policy, Some(&validator)),
+        engine.port_compatibility(&store, n2_in_ok),
         Some(true),
         "matching float Out->In must be compatible"
     );
 
     // Connect n1 -> n2, then verify n2_out -> n1_in is rejected as a cycle!
-    ctrl.cancel();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerCancel,
+        InputContext::default(),
+    );
     store.connect_ports(n1_out, n2_in_ok).unwrap();
-    view.sync_graph(&store);
-    let validator = |a, b, k| store.validate_custom_connection(a, b, k);
-    ctrl.on_port_pointer_down(
-        &store,
-        &mut view,
-        n2_out,
-        ViewPoint::new(480.0, 40.0),
-        &policy,
-        Some(&validator),
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (480.0, 40.0),
     );
     assert_eq!(
-        ctrl.port_compatibility(&store, n1_in, &policy, Some(&validator)),
+        engine.port_compatibility(&store, n1_in),
         Some(false),
         "cycle-creating target must be incompatible"
     );
@@ -1407,7 +1344,6 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
     let mut store = GraphStore::new(graph);
     let mut view = CanvasView::new();
     view.sync_graph(&store);
-    let policy = store.policy();
     let vp_rect = ViewRect::new(ViewPoint::default(), ViewSize::new(1000.0, 700.0));
 
     // 1. Even after bringing backdrop group_id to front, inner_id (z=0) stays strictly above group_id (z=-1)!
@@ -1427,30 +1363,31 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
     assert_eq!(view.nodes_contained_in(&store, group_id), vec![inner_id]);
 
     // 2. Dragging group_id carries inner_id atomically (1 Undo reverts both!), outer_id untouched
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.alignment_snap_px = None;
-        __cfg
-    });
-    ctrl.on_node_pointer_down(
-        &store,
-        &mut view,
-        group_id,
-        ViewPoint::new(20.0, 12.0),
-        SelectionMode::Replace,
-        &policy,
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.alignment_snap_px = None;
+    let mut engine = CanvasEngine::new(profile);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (20.0, 12.0),
     );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(70.0, 42.0),
-        vp_rect.size,
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (70.0, 42.0),
     );
-    let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(70.0, 42.0), &policy, None);
-    store.apply_changes(up.changes()).unwrap();
-    view.sync_graph(&store);
+    let released = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (70.0, 42.0),
+    );
+    assert!(matches!(
+        released.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
     assert_eq!(
         store.graph().nodes[&group_id].pos,
         CanvasPoint::new(50.0, 30.0)
@@ -1465,7 +1402,6 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
     );
 
     assert!(store.undo());
-    view.sync_graph(&store);
     assert_eq!(
         store.graph().nodes[&group_id].pos,
         CanvasPoint::new(0.0, 0.0)
@@ -1476,25 +1412,23 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
     );
 
     // 3. Alt-detached drag (`carry_group_members = false`) moves ONLY the group frame!
-    ctrl.on_node_pointer_down_with_carry(
-        &store,
-        &mut view,
-        group_id,
-        ViewPoint::new(20.0, 12.0),
-        SelectionMode::Replace,
-        &policy,
-        false,
-    );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(45.0, 22.0),
-        vp_rect.size,
-        &policy,
-        None,
-    );
-    let up_alt = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(45.0, 22.0), &policy, None);
-    store.apply_changes(up_alt.changes()).unwrap();
+    let alt = |pos| {
+        PointerSample::new(
+            pos,
+            PointerButton::Left,
+            ModifiersState::new(false, true, false, false, false),
+            VIEWPORT,
+            f64::NAN,
+            1,
+        )
+    };
+    for input in [
+        CanvasInput::PointerDown(alt(ViewPoint::new(20.0, 12.0))),
+        CanvasInput::PointerMove(alt(ViewPoint::new(45.0, 22.0))),
+        CanvasInput::PointerUp(alt(ViewPoint::new(45.0, 22.0))),
+    ] {
+        engine.dispatch(&mut store, input, InputContext::default());
+    }
     assert_eq!(
         store.graph().nodes[&group_id].pos,
         CanvasPoint::new(25.0, 10.0)
@@ -1534,34 +1468,50 @@ fn backdrop_click_uses_release_position_and_only_raises_selected_group() {
         CanvasRect::new(CanvasPoint::new(100.0, 0.0), size),
         (),
     ));
-    let store = GraphStore::new(graph);
-    let policy = store.policy();
-    let mut view = CanvasView::new();
-    view.draw_order = vec![right, left];
-    view.sync_graph(&store);
-    view.selection.nodes.insert(right);
-    let mut ctrl = CanvasController::default();
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.container_drag_border_px = 0.0;
+    profile.scene.handle_hit_radius_px = 1.0;
+    let mut engine = CanvasEngine::new(profile);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (40.0, 12.0),
+    );
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (40.0, 12.0),
+    );
+    engine.select_node(&store, Some(right));
 
     for (selected, draw_order) in [(false, [right, left]), (true, [left, right])] {
-        ctrl.on_canvas_pointer_down(
-            &store,
-            &mut view,
-            ViewPoint::new(99.0, 50.0),
-            CanvasPressAction::SelectOrMarquee,
-            SelectionMode::Toggle,
-            &policy,
+        let toggle = |x| {
+            PointerSample::new(
+                ViewPoint::new(x, 50.0),
+                PointerButton::Left,
+                ModifiersState::new(false, false, false, false, true),
+                VIEWPORT,
+                f64::NAN,
+                1,
+            )
+        };
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(toggle(98.0)),
+            InputContext::default(),
         );
-        let click = ctrl.on_pointer_up(
-            &store,
-            &mut view,
-            ViewPoint::new(101.0, 50.0),
-            &policy,
-            None,
+        let click = engine.dispatch(
+            &mut store,
+            CanvasInput::PointerUp(toggle(102.0)),
+            InputContext::default(),
         );
-        assert!(click.needs_redraw);
-        assert!(!view.selection.nodes.contains(&left));
-        assert_eq!(view.selection.nodes.contains(&right), selected);
-        assert_eq!(view.draw_order, draw_order);
+        assert!(click.redraw);
+        assert!(!engine.view().selection().nodes.contains(&left));
+        assert_eq!(engine.view().selection().nodes.contains(&right), selected);
+        assert_eq!(engine.view().draw_order(), draw_order);
     }
 }
 
@@ -1576,46 +1526,31 @@ fn edge_bend_preview_starts_at_the_resolved_same_side_label() {
             graph.edges.get_mut(&edge).unwrap().route = route;
         })
         .unwrap();
-    let policy = store.policy();
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let mut ctrl = CanvasController::default();
-
-    let pointer = ViewPoint::new(602.0, 72.0);
-    ctrl.on_edge_bend_pointer_down(&store, &mut view, edge, pointer, &policy);
-    let preview = ctrl.bending_edge().unwrap();
-    assert_eq!(preview.handle_pos, CanvasPoint::new(600.0, 70.0));
-    assert_eq!(preview.route, route);
-    let click = ctrl.on_pointer_up(&store, &mut view, pointer, &policy, None);
-    assert!(click.changes().is_empty());
+    let mut engine = CanvasEngine::default();
+    select_edge(&mut engine, &store, edge);
+    let plan = frame(&mut engine, &store);
+    assert_eq!(plan.bend_handles[0].screen_pos, ViewPoint::new(600.0, 70.0));
+    let pressed = (602.0, 72.0);
+    pointer(&mut engine, &mut store, CanvasInput::PointerDown, pressed);
+    assert!(engine.presentation(&store).bending_edge.is_none());
+    let click = pointer(&mut engine, &mut store, CanvasInput::PointerUp, pressed);
+    assert!(click.apply_outcome.is_none());
 
     // Dragging the bend handle must also keep `handle_pos` pinned to the resolved
     // same-side midpoint instead of jumping to the raw cursor Y coordinate.
-    ctrl.on_edge_bend_pointer_down(&store, &mut view, edge, pointer, &policy);
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(620.0, 200.0),
-        ViewSize::new(1000.0, 700.0),
-        &policy,
-        None,
-    );
-    let moved = ctrl.bending_edge().unwrap();
+    let end = (620.0, 200.0);
+    pointer(&mut engine, &mut store, CanvasInput::PointerDown, pressed);
+    pointer(&mut engine, &mut store, CanvasInput::PointerMove, end);
+    let moved = engine.presentation(&store).bending_edge.unwrap();
     assert_eq!(moved.handle_pos, CanvasPoint::new(620.0, 70.0));
-    assert_eq!(moved.route.center(), Some(CanvasPoint::new(620.0, 200.0)));
-    let committed = ctrl.on_pointer_up(
-        &store,
-        &mut view,
-        ViewPoint::new(620.0, 200.0),
-        &policy,
-        None,
-    );
-    assert_eq!(committed.changes().len(), 1);
-    store.apply_changes(committed.changes()).unwrap();
-    assert_eq!(
-        store.graph().edges[&edge].route.center(),
-        Some(CanvasPoint::new(620.0, 200.0))
-    );
+    let expected = Some(CanvasPoint::new(620.0, 200.0));
+    assert_eq!(moved.route.center(), expected);
+    let committed = pointer(&mut engine, &mut store, CanvasInput::PointerUp, end);
+    assert!(matches!(
+        committed.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
+    assert_eq!(store.graph().edges[&edge].route.center(), expected);
 }
 
 #[test]
@@ -1644,51 +1579,45 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
     assert!(!EdgeRoute::Straight.supports_bend_handle());
 
     let mut store = GraphStore::new(graph);
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    view.refresh_routes(&store);
-    let policy = store.policy();
-    let vp_size = ViewSize::new(1000.0, 700.0);
-
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.grid_snap = Some(CanvasSize::new(20.0, 20.0));
-        __cfg
-    });
-    ctrl.on_edge_bend_pointer_down(
-        &store,
-        &mut view,
-        edge_id,
-        ViewPoint::new(280.0, 100.0),
-        &policy,
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.grid_snap = Some(CanvasSize::new(20.0, 20.0));
+    let mut engine = CanvasEngine::new(profile);
+    select_edge(&mut engine, &store, edge_id);
+    let handle = frame(&mut engine, &store).bend_handles[0].screen_pos;
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (handle.x, handle.y),
     );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(337.0, 143.0),
-        vp_size,
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (337.0, 143.0),
     );
-    let preview = ctrl.bending_edge().expect("active bend preview");
+    let preview = engine
+        .presentation(&store)
+        .bending_edge
+        .expect("active bend preview");
     assert_eq!(preview.edge, edge_id);
     assert_eq!(preview.handle_pos, CanvasPoint::new(340.0, 140.0));
     assert_eq!(preview.route.center(), Some(CanvasPoint::new(340.0, 140.0)));
 
     let facts = jellyflow::GraphSource::edge(&store, edge_id).unwrap();
-    let live_route = view
+    let live_route = engine
+        .view()
         .resolve_edge_with_route(&store, &facts, preview.route)
         .expect("live bent route");
     assert!((live_route.path.label.point.x - 340.0).abs() < 0.01);
 
-    let up = ctrl.on_pointer_up(
-        &store,
-        &mut view,
-        ViewPoint::new(337.0, 143.0),
-        &policy,
-        None,
+    let up = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (337.0, 143.0),
     );
-    store.apply_changes(up.changes()).unwrap();
+    assert!(matches!(up.apply_outcome, Some(ApplyOutcome::Applied(_))));
     assert_eq!(
         store.graph().edges[&edge_id].route.center(),
         Some(CanvasPoint::new(340.0, 140.0))
@@ -1697,9 +1626,17 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
     assert!(store.undo());
     assert_eq!(store.graph().edges[&edge_id].route.center(), None);
 
-    assert!(view.fit_nodes(&store, &[n3], vp_size, 40.0, 0.1, 2.0));
-    let n3_center = view.node_rect(&store, n3).unwrap().center().unwrap();
-    let screen_n3 = view.viewport.screen_point_for_canvas(n3_center).unwrap();
+    assert!(engine.fit_nodes(&store, &[n3], VIEWPORT, 40.0, None));
+    let n3_center = engine
+        .view()
+        .node_rect(&store, n3)
+        .unwrap()
+        .center()
+        .unwrap();
+    let screen_n3 = engine
+        .viewport()
+        .screen_point_for_canvas(n3_center)
+        .unwrap();
     assert!((screen_n3.x - 500.0).abs() < 2.0 && (screen_n3.y - 350.0).abs() < 2.0);
 }
 
@@ -1735,7 +1672,7 @@ fn wave7_view_size_reset_dead_node_port_side_hidden_selection_and_spatial_deskto
     );
     assert_eq!(
         view.node_rect(&store, n1).unwrap().size,
-        view.default_node_size
+        view.default_node_size()
     );
 
     // 2. set_node_geometry on a dead/unknown NodeId is ignored without polluting measured_sizes
@@ -1758,7 +1695,7 @@ fn wave7_view_size_reset_dead_node_port_side_hidden_selection_and_spatial_deskto
     view.set_node_geometry(
         &store,
         n1,
-        CanvasRect::new(CanvasPoint::new(0.0, 0.0), view.default_node_size),
+        CanvasRect::new(CanvasPoint::new(0.0, 0.0), view.default_node_size()),
         Some(&[measured_port]),
         MeasurementKind::Canonical,
     );
@@ -1779,19 +1716,19 @@ fn wave7_view_size_reset_dead_node_port_side_hidden_selection_and_spatial_deskto
     );
 
     // 4. Hiding a selected node prunes both that node and its effectively-hidden edge from selection
-    view.selection.nodes.insert(n1);
-    view.selection.nodes.insert(n2);
-    view.selection.edges.insert(edge_id);
+    view.selection_mut().nodes.insert(n1);
+    view.selection_mut().nodes.insert(n2);
+    view.selection_mut().edges.insert(edge_id);
     store
         .mutate(|g| {
             g.nodes.get_mut(&n1).unwrap().hidden = true;
         })
         .unwrap();
     view.sync_graph(&store);
-    assert!(!view.selection.nodes.contains(&n1));
-    assert!(view.selection.nodes.contains(&n2));
+    assert!(!view.selection().nodes.contains(&n1));
+    assert!(view.selection().nodes.contains(&n2));
     assert!(
-        !view.selection.edges.contains(&edge_id),
+        !view.selection().edges.contains(&edge_id),
         "effectively hidden edge must be pruned from selection"
     );
 
@@ -1880,75 +1817,55 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
     );
 
     let mut store = GraphStore::new(graph);
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let policy = store.policy();
-    let vp_size = ViewSize::new(1000.0, 700.0);
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.alignment_snap_px = None;
-        __cfg.nudge_step_canvas = 10.0;
-        __cfg
-    });
-
-    // 1. Live drag preview & commit of outer_group transitively carries inner_group, n1, n2 AND translates bent edge center!
-    ctrl.on_node_pointer_down(
-        &store,
-        &mut view,
-        outer_group,
-        ViewPoint::new(10.0, 10.0),
-        SelectionMode::Replace,
-        &policy,
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.alignment_snap_px = None;
+    profile.gestures.nudge_step_canvas = 10.0;
+    let mut engine = CanvasEngine::new(profile);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (10.0, 10.0),
     );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(60.0, 40.0),
-        vp_size,
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (60.0, 40.0),
     );
-    let pres = ctrl.presentation(&store, &view);
+    let pres = engine.presentation(&store);
     assert!(pres.dragging_nodes.contains(&outer_group));
     assert!(pres.dragging_nodes.contains(&inner_group));
     assert!(pres.dragging_nodes.contains(&n1));
     assert!(pres.dragging_nodes.contains(&n2));
     let facts = jellyflow::GraphSource::edge(&store, edge_id).unwrap();
-    let live = view
+    let live = engine
+        .view()
         .resolve_edge_if_moved(&store, &facts, &pres.dragging_nodes, pres.drag_delta)
         .expect("live shifted route");
-    assert!(
-        (live.path.label.point.x - (bent_center.x + 50.0)).abs() < 1.0,
-        "live preview must translate bent center"
-    );
+    assert!((live.path.label.point.x - (bent_center.x + 50.0)).abs() < 1.0);
 
-    let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(60.0, 40.0), &policy, None);
-    store.apply_changes(up.changes()).unwrap();
-    view.sync_graph(&store);
-    assert_eq!(
-        store.graph().nodes[&n1].pos,
-        CanvasPoint::new(90.0, 110.0),
-        "transitive nested group drag must carry leaf nodes"
+    let released = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (60.0, 40.0),
     );
+    assert!(matches!(
+        released.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
+    assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(90.0, 110.0));
     assert_eq!(
         store.graph().edges[&edge_id].route.center(),
-        Some(CanvasPoint::new(350.0, 220.0)),
-        "dragging both endpoints must translate EdgeRoute::center"
+        Some(CanvasPoint::new(350.0, 220.0))
     );
 
-    // 2. Keyboard Nudge on outer_group also carries members and translates bent edge center
-    let nudge_out = ctrl.on_key(
-        &store,
-        &mut view,
-        CanvasKeyAction::Nudge {
-            dx: 1,
-            dy: 0,
-            fast: false,
-        },
-        &policy,
-    );
-    store.apply_changes(nudge_out.changes()).unwrap();
-    view.sync_graph(&store);
+    let nudged = key(&mut engine, &mut store, LogicalKey::ArrowRight);
+    assert!(matches!(
+        nudged.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(100.0, 110.0));
     assert_eq!(
         store.graph().edges[&edge_id].route.center(),
@@ -1957,9 +1874,13 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
 
     // 3. Subgraph copy + paste translates bent edge center by paste offset
     assert!(store.copy_to_clipboard([n1, n2]));
-    let (_, pasted_edges) = store
-        .paste_from_clipboard(CanvasPoint::new(40.0, 25.0))
-        .unwrap();
+    let PasteOutcome::Inserted {
+        edges: pasted_edges,
+        ..
+    } = store.paste_from_clipboard(CanvasPoint::new(40.0, 25.0))
+    else {
+        panic!("expected clipboard paste");
+    };
     assert_eq!(pasted_edges.len(), 1);
     assert_eq!(
         store.graph().edges[&pasted_edges[0]].route.center(),
@@ -2049,123 +1970,109 @@ fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
     let policy = GraphPolicy::default()
         .with_connection_mode(ConnectionMode::Loose)
         .with_cycles(false);
-    let store = GraphStore::new(graph).with_policy(policy);
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let vp_size = ViewSize::new(1000.0, 700.0);
-
-    // 1. Loose + !allow_cycles + EdgeEndpoint::Source reconnect checks direction (new_source -> anchor_target)
-    let mut ctrl = CanvasController::default();
-    ctrl.begin_edge_reconnect(
-        &store,
-        &view,
-        e_ab,
-        EdgeEndpoint::Source,
-        ViewPoint::new(140.0, 30.0),
-        &policy,
-    );
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(480.0, 30.0),
-        vp_size,
-        &policy,
-        None,
-    );
-    let preview = ctrl.presentation(&store, &view).connection_preview.unwrap();
-    assert_eq!(preview.target_port, Some(pc));
-    assert_eq!(
-        preview.rejection,
-        Some(ConnectionRejection::CycleDetected),
-        "reconnecting Source of A->B onto C creates C->B->C cycle and must be rejected"
-    );
-    ctrl.cancel();
-
-    ctrl.begin_edge_reconnect(
-        &store,
-        &view,
-        e_bc,
-        EdgeEndpoint::Source,
-        ViewPoint::new(380.0, 30.0),
-        &policy,
-    );
-    let recorder = std::cell::Cell::new(None);
-    let record_validator = |from: ConnectionEndpoint, to: ConnectionEndpoint, _k: EdgeKind| {
-        recorder.set(Some((
-            from.anchor.port_id().unwrap(),
-            to.anchor.port_id().unwrap(),
-        )));
-        Ok(())
+    let recorder = std::rc::Rc::new(std::cell::Cell::new(None));
+    let record = recorder.clone();
+    let mut store = GraphStore::new(graph)
+        .with_policy(policy)
+        .with_connection_validator(move |_, from, to, _| {
+            record.set(Some((from.anchor.port_id(), to.anchor.port_id())));
+            Ok(())
+        });
+    let mut engine = CanvasEngine::new(CanvasProfile::shader_graph());
+    let source_knob = |plan: FramePlan| {
+        let knob = plan
+            .reconnect_knobs
+            .iter()
+            .find(|knob| knob.endpoint == EdgeEndpoint::Source)
+            .unwrap();
+        (knob.screen_pos.x, knob.screen_pos.y)
     };
+    select_edge(&mut engine, &store, e_ab);
+    let knob = source_knob(frame(&mut engine, &store));
+    pointer(&mut engine, &mut store, CanvasInput::PointerDown, knob);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (480.0, 30.0),
+    );
     assert_eq!(
-        ctrl.port_compatibility(&store, pa, &policy, Some(&record_validator)),
-        Some(true),
-        "reconnecting Source of B->C onto A yields acyclic A->C"
+        engine
+            .presentation(&store)
+            .connection_preview
+            .unwrap()
+            .target,
+        Some((
+            ConnectionEndpoint::port(c, pc),
+            ConnectionDecision::Rejected(ConnectionRejection::CycleDetected)
+        )),
     );
-    let seen_pair = recorder.get();
-    assert_eq!(
-        seen_pair,
-        Some((pa, pc)),
-        "validator must receive (new_source, anchor_target) in Loose Source reconnect"
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerCancel,
+        InputContext::default(),
     );
-    ctrl.cancel();
 
-    // 2. connect_on_click: false (Blueprint mode) zero-drag click cancels cleanly without disconnecting or firing WireDrop
-    let mut bp_ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.connect_on_click = false;
-        __cfg
-    });
-    bp_ctrl.on_port_pointer_down(
-        &store,
-        &mut view,
-        pb_in,
-        ViewPoint::new(240.0, 30.0),
-        &policy,
-        None,
+    select_edge(&mut engine, &store, e_bc);
+    let knob = source_knob(frame(&mut engine, &store));
+    pointer(&mut engine, &mut store, CanvasInput::PointerDown, knob);
+    assert_eq!(engine.port_compatibility(&store, pa), Some(true));
+    assert_eq!(recorder.get(), Some((Some(pa), Some(pc))));
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerCancel,
+        InputContext::default(),
     );
-    let click_up = bp_ctrl.on_pointer_up(
-        &store,
-        &mut view,
-        ViewPoint::new(240.0, 30.0),
-        &policy,
-        None,
-    );
-    assert!(
-        click_up.changes().is_empty(),
-        "zero-drag click must not disconnect edge"
-    );
-    assert!(
-        click_up.dropped_wire.is_none(),
-        "zero-drag click must not emit WireDrop"
-    );
-    assert!(bp_ctrl.is_idle());
 
-    // 3. Auto-panning via on_tick near right viewport edge shifts pan left
-    ctrl.on_node_pointer_down(
-        &store,
-        &mut view,
-        a,
-        ViewPoint::new(40.0, 20.0),
-        SelectionMode::Replace,
-        &policy,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (240.0, 30.0),
     );
-    let move_out = ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(995.0, 350.0),
-        vp_size,
-        &policy,
-        None,
+    let clicked = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (240.0, 30.0),
     );
-    assert!(move_out.needs_tick);
-    let pan_before = view.viewport.pan.x;
-    let tick_out = ctrl.on_tick(&store, &mut view, 0.05, vp_size, &policy, None);
-    assert!(tick_out.needs_redraw);
-    assert!(view.viewport.pan.x < pan_before);
-    // Invalid dt_secs is a clean no-op
-    let bad_tick = ctrl.on_tick(&store, &mut view, f32::NAN, vp_size, &policy, None);
-    assert!(!bad_tick.needs_redraw);
+    assert!(clicked.apply_outcome.is_none());
+    assert!(
+        !clicked
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::WireDropped(_)))
+    );
+    assert!(engine.presentation(&store).connection_preview.is_none());
+    assert!(store.graph().edges.contains_key(&e_ab));
+
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (40.0, 20.0),
+    );
+    let moved = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (995.0, 350.0),
+    );
+    assert!(moved.needs_tick);
+    let pan_before = engine.viewport().pan.x;
+    let tick = engine.dispatch(
+        &mut store,
+        CanvasInput::Tick { dt_secs: 0.05 },
+        InputContext::default(),
+    );
+    assert!(tick.redraw);
+    assert!(engine.viewport().pan.x < pan_before);
+    let invalid = engine.dispatch(
+        &mut store,
+        CanvasInput::Tick { dt_secs: f32::NAN },
+        InputContext::default(),
+    );
+    assert!(!invalid.redraw);
 }
 
 #[cfg(feature = "json")]
@@ -2214,8 +2121,7 @@ fn wave7_json_roundtrip_and_invalid_route_validation() {
 
 #[test]
 fn measured_port_hit_size_drives_ports_near_and_connection_hysteresis() {
-    let (store, _n1, p1, n2, p2) = two_node_store();
-    let policy = store.policy();
+    let (mut store, _n1, p1, n2, p2) = two_node_store();
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     let n2_rect = view.node_rect(&store, n2).unwrap();
@@ -2281,98 +2187,84 @@ fn measured_port_hit_size_drives_ports_near_and_connection_hysteresis() {
     );
 
     // Connection target acquisition and hysteresis honor the same expanded measured box.
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.connection_acquire_radius_px = 4.0;
-        __cfg.connection_release_radius_px = 8.0;
-        __cfg
-    });
-    let p1_center = view.port_anchor(&store, p1).unwrap().point;
-    ctrl.on_port_pointer_down(
+    let mut profile = CanvasProfile::workflow();
+    profile.scene.min_measured_port_hit_size_px = Some(28.0);
+    profile.connection.acquire_radius_px = 4.0;
+    profile.connection.release_radius_px = 8.0;
+    let mut engine = CanvasEngine::new(profile);
+    let mount = engine.begin_frame(&store, VIEWPORT);
+    engine.finish_frame(
         &store,
-        &mut view,
-        p1,
-        ViewPoint::new(p1_center.x, p1_center.y),
-        &policy,
-        None,
+        mount,
+        [NodeMeasurement::new(
+            n2,
+            n2_rect.size,
+            PortMeasurement::Measured(vec![MeasuredPort {
+                id: p2,
+                rect_in_node: small_port_in_node,
+                side: HandlePosition::Left,
+            }]),
+        )],
     );
-    // 12px from anchor (> acquire 4px, > release 8px) yet inside 28px box -> acquires p2.
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(p2_center.x - 12.0, p2_center.y),
-        ViewSize::new(1000.0, 700.0),
-        &policy,
-        None,
+    let p1_center = engine.view().port_anchor(&store, p1).unwrap().point;
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (p1_center.x, p1_center.y),
     );
-    assert_eq!(
-        ctrl.connection_preview_target(),
-        Some((ConnectionEndpoint::port(n2, p2), true))
-    );
-
-    // 13px from anchor (still inside 28px box, outside release 8px) -> retains p2 via hysteresis.
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(p2_center.x - 13.0, p2_center.y),
-        ViewSize::new(1000.0, 700.0),
-        &policy,
-        None,
-    );
-    assert_eq!(
-        ctrl.connection_preview_target(),
-        Some((ConnectionEndpoint::port(n2, p2), true))
-    );
-
-    // 16px from anchor (outside both 28px box and release 8px) -> releases p2.
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(p2_center.x - 16.0, p2_center.y),
-        ViewSize::new(1000.0, 700.0),
-        &policy,
-        None,
-    );
-    assert_eq!(ctrl.connection_preview_target(), None);
+    for (distance, expected) in [(12.0, Some(p2)), (13.0, Some(p2)), (16.0, None)] {
+        pointer(
+            &mut engine,
+            &mut store,
+            CanvasInput::PointerMove,
+            (p2_center.x - distance, p2_center.y),
+        );
+        let candidate = engine
+            .presentation(&store)
+            .connection_preview
+            .unwrap()
+            .target;
+        assert_eq!(
+            candidate.and_then(|(endpoint, decision)| {
+                assert!(decision.is_allowed());
+                endpoint.anchor.port_id()
+            }),
+            expected
+        );
+    }
 }
 
 #[test]
 fn nan_snap_tolerance_never_produces_spurious_snap() {
-    let (store, n1, _p1, _n2, _p2) = two_node_store();
-    let policy = store.policy();
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let mut ctrl = CanvasController::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.alignment_snap_px = Some(f32::NAN);
-        __cfg
-    });
-    ctrl.on_node_pointer_down(
-        &store,
-        &mut view,
-        n1,
-        ViewPoint::new(40.0, 40.0),
-        SelectionMode::Replace,
-        &policy,
+    let (mut store, n1, _, _, _) = two_node_store();
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.alignment_snap_px = Some(f32::NAN);
+    let mut engine = CanvasEngine::new(profile);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (40.0, 40.0),
     );
-    // Drag n1 by (0, +38) so its top edge is 2px from n2's top edge (y=40).
-    ctrl.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(40.0, 78.0),
-        ViewSize::new(1000.0, 700.0),
-        &policy,
-        None,
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (40.0, 78.0),
     );
-    assert!(ctrl.presentation(&store, &view).alignment_guides.is_empty());
-    let up = ctrl.on_pointer_up(&store, &mut view, ViewPoint::new(40.0, 78.0), &policy, None);
-    assert_eq!(
-        up.changes(),
-        vec![GraphChange::MoveNodes(vec![(
-            n1,
-            CanvasPoint::new(0.0, 38.0)
-        )])]
+    assert!(engine.presentation(&store).alignment_guides.is_empty());
+    let released = pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        (40.0, 78.0),
     );
+    assert!(matches!(
+        released.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
+    assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(0.0, 38.0));
 }
 
 fn scene_graph() -> (
@@ -2418,7 +2310,7 @@ fn scene_picking_follows_all_five_paint_layers() {
         Node::new("cover", CanvasPoint::new(210.0, 65.0), ())
             .with_fixed_size(CanvasSize::new(50.0, 50.0)),
     );
-    let store = GraphStore::new(graph);
+    let mut store = GraphStore::new(graph);
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     let bounds = view.node_rect(&store, end).unwrap();
@@ -2466,97 +2358,88 @@ fn scene_picking_follows_all_five_paint_layers() {
         view.pick_node(&store, ViewPoint::new(70.0, 90.0)),
         Some(start)
     );
-    let mut controller = CanvasController::default();
-    controller.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(220.0, 90.0),
-        ViewSize::new(800.0, 600.0),
-        &store.policy(),
-        None,
+    let mut engine = CanvasEngine::default();
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (220.0, 90.0),
     );
-    assert_eq!(controller.hovered_edge(), None);
-    controller.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(300.0, 90.0),
-        ViewSize::new(800.0, 600.0),
-        &store.policy(),
-        None,
+    assert_eq!(engine.presentation(&store).hovered_edge, None);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (300.0, 90.0),
     );
-    assert_eq!(controller.hovered_edge(), Some(edge));
+    assert_eq!(engine.presentation(&store).hovered_edge, Some(edge));
 }
 
 #[test]
 fn idle_hover_refreshes_dirty_routes_and_reuses_the_cache() {
-    let (store, _, _, end, to, edge) = scene_graph();
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    view.refresh_routes(&store);
-    let old_target = view.edge_route(edge).unwrap().endpoints.target;
-    let bounds = view.node_rect(&store, end).unwrap();
-    view.set_node_geometry(
+    let (mut store, _, _, end, to, edge) = scene_graph();
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+    let old_target = engine.view().edge_route(edge).unwrap().endpoints.target;
+    let mount = engine.begin_frame(&store, VIEWPORT);
+    engine.finish_frame(
         &store,
-        end,
-        bounds,
-        Some(&[MeasuredPort {
-            id: to,
-            rect_in_node: CanvasRect::new(CanvasPoint::new(0.0, 62.0), CanvasSize::new(12.0, 12.0)),
-            side: HandlePosition::Left,
-        }]),
-        MeasurementKind::Canonical,
+        mount,
+        [NodeMeasurement::new(
+            end,
+            CanvasSize::new(120.0, 80.0),
+            PortMeasurement::Measured(vec![MeasuredPort {
+                id: to,
+                rect_in_node: CanvasRect::new(
+                    CanvasPoint::new(0.0, 62.0),
+                    CanvasSize::new(12.0, 12.0),
+                ),
+                side: HandlePosition::Left,
+            }]),
+        )],
     );
-    let target = view.port_anchor(&store, to).unwrap();
+    let target = engine.view().port_anchor(&store, to).unwrap();
     assert_ne!(target, old_target);
-    let mut controller = CanvasController::default();
-    let size = ViewSize::new(800.0, 600.0);
-    let policy = store.policy();
-    for pos in [ViewPoint::new(730.0, 450.0), ViewPoint::new(735.0, 450.0)] {
-        controller.on_pointer_move(&store, &mut view, pos, size, &policy, None);
-        assert_eq!(view.edge_route(edge).unwrap().endpoints.target, target);
+    for pos in [(730.0, 450.0), (735.0, 450.0)] {
+        pointer(&mut engine, &mut store, CanvasInput::PointerMove, pos);
+        assert_eq!(
+            engine.view().edge_route(edge).unwrap().endpoints.target,
+            target
+        );
     }
 }
 
 #[test]
 fn deleted_hover_targets_are_absent_from_presentation() {
     let (mut store, _, _, _, port, edge) = scene_graph();
-    let policy = store.policy();
-    let size = ViewSize::new(800.0, 600.0);
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let mut controller = CanvasController::default();
-    controller.on_pointer_move(
-        &store,
-        &mut view,
-        ViewPoint::new(300.0, 90.0),
-        size,
-        &policy,
-        None,
+    let mut engine = CanvasEngine::default();
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (300.0, 90.0),
     );
-    assert_eq!(
-        controller.presentation(&store, &view).hovered_edge,
-        Some(edge)
-    );
+    assert_eq!(engine.presentation(&store).hovered_edge, Some(edge));
     store.disconnect(edge).unwrap();
-    assert_eq!(controller.presentation(&store, &view).hovered_edge, None);
-    controller.prune_hover(&store, &view);
+    engine.sync(&store);
+    assert_eq!(engine.presentation(&store).hovered_edge, None);
     assert!(store.undo());
-    assert_eq!(controller.presentation(&store, &view).hovered_edge, None);
-    view.sync_graph(&store);
-    let port_pos = view
-        .viewport
-        .screen_point_for_canvas(view.port_anchor(&store, port).unwrap().point)
-        .unwrap();
-    controller.on_pointer_move(&store, &mut view, port_pos, size, &policy, None);
-    assert_eq!(
-        controller.presentation(&store, &view).hovered_port,
-        Some(port)
+    engine.sync(&store);
+    assert_eq!(engine.presentation(&store).hovered_edge, None);
+    let pos = engine.view().port_anchor(&store, port).unwrap().point;
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (pos.x, pos.y),
     );
+    assert_eq!(engine.presentation(&store).hovered_port, Some(port));
     store.remove_port(port).unwrap();
-    assert_eq!(controller.presentation(&store, &view).hovered_port, None);
-    controller.prune_hover(&store, &view);
+    engine.sync(&store);
+    assert_eq!(engine.presentation(&store).hovered_port, None);
     assert!(store.undo());
-    assert_eq!(controller.presentation(&store, &view).hovered_port, None);
+    engine.sync(&store);
+    assert_eq!(engine.presentation(&store).hovered_port, None);
 }
 
 #[test]
@@ -2573,8 +2456,8 @@ fn layout_plan_mounts_measure_only_and_projects_drag_resize_and_knobs() {
     let store = GraphStore::new(graph);
     let mut view = CanvasView::new();
     view.sync_graph(&store);
-    view.selection.nodes.insert(start);
-    view.selection.edges.insert(edge);
+    view.selection_mut().nodes.insert(start);
+    view.selection_mut().edges.insert(edge);
     let options = {
         let mut __cfg = RenderLayoutOptions::default();
         __cfg.viewport_size = ViewSize::new(800.0, 600.0);
@@ -2609,12 +2492,12 @@ fn layout_plan_mounts_measure_only_and_projects_drag_resize_and_knobs() {
     presentation.drag_delta = CanvasPoint::new(20.0, 25.0);
     let pos = CanvasPoint::new(410.0, 60.0);
     let size = CanvasSize::new(160.0, 100.0);
-    presentation.resizing_node = Some(NodeResizePreview {
-        node: end,
-        rect: CanvasRect::new(pos, size),
+    presentation.resizing_node = Some(NodeResizePreview::new(
+        end,
+        CanvasRect::new(pos, size),
         pos,
-        sizing: NodeSizing::fixed_size(size),
-    });
+        NodeSizing::fixed_size(size),
+    ));
     let moved = view.build_render_layout_plan(&store, &presentation, &store.policy(), {
         let mut __cfg = RenderLayoutOptions::default();
         __cfg.min_resize_handle_extent_px = 110.0;
@@ -2652,7 +2535,7 @@ fn layout_plan_mounts_measure_only_and_projects_drag_resize_and_knobs() {
 fn paint_plan_uses_post_measurement_cached_paths_and_hides_reconnects() {
     use jellyflow::{EdgePathRef, InteractionPresentation};
 
-    let (store, _, start, end, target, edge) = scene_graph();
+    let (mut store, _, start, end, target, edge) = scene_graph();
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     let size = ViewSize::new(800.0, 600.0);
@@ -2694,23 +2577,36 @@ fn paint_plan_uses_post_measurement_cached_paths_and_hides_reconnects() {
         EdgePathRef::Dynamic(_)
     ));
 
-    let mut controller = CanvasController::default();
-    let mouse = ViewPoint::new(140.0, 90.0);
-    controller.begin_edge_reconnect(
-        &store,
-        &view,
-        edge,
-        EdgeEndpoint::Source,
-        mouse,
-        &store.policy(),
+    let mut engine = CanvasEngine::default();
+    select_edge(&mut engine, &store, edge);
+    let plan = frame(&mut engine, &store);
+    let knob = plan
+        .reconnect_knobs
+        .iter()
+        .find(|item| item.endpoint == EdgeEndpoint::Source)
+        .unwrap()
+        .screen_pos;
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (knob.x, knob.y),
     );
-    let reconnecting = controller.presentation(&store, &view);
+    let hidden = frame(&mut engine, &store);
     assert_eq!(
-        reconnecting.connection_preview.as_ref().unwrap().from_port,
+        hidden
+            .presentation
+            .connection_preview
+            .as_ref()
+            .unwrap()
+            .from
+            .anchor
+            .port_id(),
         Some(target)
     );
-    let hidden = view.build_edge_paint_plan(&store, size, &reconnecting);
-    assert!(hidden.resting_edges.is_empty() && hidden.elevated_edges.is_empty());
+    assert!(
+        hidden.edge_plan.resting_edges.is_empty() && hidden.edge_plan.elevated_edges.is_empty()
+    );
 }
 
 #[test]
@@ -2744,11 +2640,11 @@ fn minimap_round_trip_and_frozen_drag_use_the_same_projection() {
     let target = CanvasPoint::new(620.0, 380.0);
     let cursor = projection.canvas_to_minimap(target);
     assert!(target.distance_to(projection.minimap_to_canvas(cursor)) < 1e-3);
-    let pan = projection.viewport_pan_for_center(target, view.viewport, size);
+    let pan = projection.viewport_pan_for_center(target, view.viewport(), size);
     assert_eq!(pan, CanvasPoint::new(-220.0, -80.0));
-    view.viewport.pan = pan;
+    view.set_viewport(ViewportTransform::new(pan, view.viewport().zoom).unwrap());
     assert_eq!(
-        view.viewport.screen_point_for_canvas(target),
+        view.viewport().screen_point_for_canvas(target),
         Some(ViewPoint::new(400.0, 300.0)),
     );
     let moved = build_minimap_scene(
@@ -2787,7 +2683,7 @@ fn malformed_nodes_do_not_hide_valid_content_bounds_or_minimap() {
     });
     let mut view = CanvasView::new();
     view.sync_graph(&graph);
-    view.selection.nodes.extend(ids);
+    view.selection_mut().nodes.extend(ids);
     let expected = CanvasRect::new(CanvasPoint::new(20.0, 40.0), CanvasSize::new(280.0, 160.0));
     assert_eq!(view.bounds_for_nodes(&graph, &ids), Some(expected));
     assert_eq!(view.content_bounds(&graph, false), Some(expected));
@@ -2853,8 +2749,9 @@ fn minimap_world_projection_stays_inside_tiny_panels() {
     let (store, _, node, _, _, _) = scene_graph();
     let mut view = CanvasView::new();
     view.sync_graph(&store);
-    view.selection.select_node(node, SelectionMode::Replace);
-    let pres = CanvasController::default().presentation(&store, &view);
+    view.selection_mut()
+        .select_node(node, SelectionMode::Replace);
+    let pres = jellyflow::InteractionPresentation::default();
     let plan = view.build_render_layout_plan(&store, &pres, &store.policy(), {
         let mut __cfg = jellyflow::RenderLayoutOptions::default();
         __cfg.viewport_size = ViewSize::new(800.0, 600.0);
@@ -2865,316 +2762,220 @@ fn minimap_world_projection_stays_inside_tiny_panels() {
 }
 
 #[test]
-fn input_session_preserves_chords_and_distinguishes_blueprint_pan_from_menu() {
-    use jellyflow::{
-        CanvasHitTarget, CanvasInputSession, InputPreset, ModifiersState, PointerButton,
-        PointerCaptureEffect,
+fn dispatch_preserves_chords_and_distinguishes_blueprint_pan_from_menu() {
+    use PointerButton::{Left, Right};
+    use PointerCaptureEffect::{Capture, NoChange, Release};
+
+    let (mut store, _, _, _, port, _) = scene_graph();
+    let mut profile = CanvasProfile::shader_graph();
+    profile.bindings.context_menu = true;
+    let mut engine = CanvasEngine::new(profile);
+    let context = InputContext::default();
+    let sample = |button, x, y| {
+        PointerSample::new(
+            ViewPoint::new(x, y),
+            button,
+            ModifiersState::default(),
+            VIEWPORT,
+            f64::NAN,
+            1,
+        )
     };
-
-    let (store, _, node, _, port, _) = scene_graph();
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let mut session = CanvasInputSession::default();
-    let policy = store.policy();
-    let mods = ModifiersState::default();
-    let size = ViewSize::new(800.0, 600.0);
-    let point = ViewPoint::new(600.0, 400.0);
-    session.set_preset(InputPreset::Blueprint);
-    session.set_context_menu_enabled(true);
-    session.set_interaction_config(InteractionConfig::default());
-    assert!(!session.controller().config.connect_on_click);
+    let node = sample(Left, 80.0, 70.0);
+    let right = sample(Right, 600.0, 400.0);
     assert_eq!(
-        session
-            .on_node_drag_down(&store, &mut view, node, point, mods, &policy)
+        engine
+            .dispatch(&mut store, CanvasInput::PointerDown(node), context)
             .capture,
-        PointerCaptureEffect::Capture(PointerButton::Left)
+        Capture(Left)
+    );
+    for input in [
+        CanvasInput::PointerDown(right),
+        CanvasInput::PointerUp(right),
+    ] {
+        assert_eq!(
+            engine.dispatch(&mut store, input, context).capture,
+            NoChange
+        );
+        assert_eq!(engine.captured_button(), Some(Left));
+    }
+    assert_eq!(
+        engine
+            .dispatch(&mut store, CanvasInput::PointerUp(node), context)
+            .capture,
+        Release
     );
     assert_eq!(
-        session
-            .on_canvas_pointer_down(
-                &store,
-                &mut view,
-                PointerButton::Right,
-                point,
-                mods,
-                &policy
+        engine
+            .dispatch(&mut store, CanvasInput::PointerDown(right), context)
+            .capture,
+        Capture(Right)
+    );
+    for input in [CanvasInput::PointerDown(node), CanvasInput::PointerUp(node)] {
+        assert_eq!(
+            engine.dispatch(&mut store, input, context).capture,
+            NoChange
+        );
+        assert_eq!(engine.captured_button(), Some(Right));
+    }
+    let pan = sample(Right, 603.0, 404.0);
+    engine.dispatch(&mut store, CanvasInput::PointerMove(pan), context);
+    assert_eq!(engine.viewport().pan, CanvasPoint::new(3.0, 4.0));
+    let released = engine.dispatch(&mut store, CanvasInput::PointerUp(pan), context);
+    assert_eq!(released.capture, Release);
+    assert!(
+        released
+            .events
+            .iter()
+            .all(|event| !matches!(event, CanvasEvent::ContextMenuRequested(_)))
+    );
+
+    let anchor = engine.view().port_anchor(&store, port).unwrap().point;
+    let pos = engine.viewport().screen_point_for_canvas(anchor).unwrap();
+    let click = sample(Right, pos.x, pos.y);
+    engine.dispatch(&mut store, CanvasInput::PointerDown(click), context);
+    let released = engine.dispatch(&mut store, CanvasInput::PointerUp(click), context);
+    assert_eq!(released.capture, Release);
+    let [CanvasEvent::ContextMenuRequested(menu)] = released.events.as_slice() else {
+        panic!("expected context menu");
+    };
+    assert_eq!(menu.target, HitTarget::Port(port));
+    assert_eq!(menu.canvas_pos, anchor);
+    assert_eq!(menu.view_pos, pos);
+
+    let mut focused = context;
+    focused.has_keyboard_focus = true;
+    let alt = ModifiersState::new(false, true, false, false, false);
+    assert!(
+        !engine
+            .dispatch(
+                &mut store,
+                CanvasInput::Key(KeySample::new(LogicalKey::Space, alt)),
+                focused
             )
-            .capture,
-        PointerCaptureEffect::NoChange
+            .consumed
     );
-    session.on_pointer_up(
-        &store,
-        &mut view,
-        Some(PointerButton::Right),
-        point,
-        &policy,
-        None,
+    assert!(key(&mut engine, &mut store, LogicalKey::Space).consumed);
+    engine.dispatch(&mut store, CanvasInput::PointerDown(right), context);
+    assert_eq!(
+        key(&mut engine, &mut store, LogicalKey::Escape).capture,
+        Release
     );
-    assert_eq!(session.captured_button(), Some(PointerButton::Left));
-    session.on_pointer_up(
-        &store,
-        &mut view,
-        Some(PointerButton::Left),
-        point,
-        &policy,
-        None,
+    assert!(
+        !engine
+            .dispatch(
+                &mut store,
+                CanvasInput::Key(
+                    KeySample::new(LogicalKey::Space, ModifiersState::default())
+                        .with_pressed(false)
+                ),
+                focused
+            )
+            .consumed
     );
-    assert!(session.controller().is_idle());
 
-    session.on_canvas_pointer_down(
-        &store,
-        &mut view,
-        PointerButton::Right,
-        point,
-        mods,
-        &policy,
+    let mut profile = CanvasProfile::workflow();
+    profile.bindings.context_menu = true;
+    engine.set_profile(profile);
+    let port_click = sample(Left, pos.x, pos.y);
+    engine.dispatch(&mut store, CanvasInput::PointerDown(port_click), context);
+    engine.dispatch(&mut store, CanvasInput::PointerUp(port_click), context);
+    assert!(engine.presentation(&store).connection_preview.is_some());
+    assert_eq!(engine.captured_button(), None);
+    let menu = engine.dispatch(&mut store, CanvasInput::PointerDown(right), context);
+    assert!(
+        menu.events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::ContextMenuRequested(_)))
     );
-    assert!(session.has_pending_right_click());
-    session.on_node_select_down(&store, &mut view, node, mods, &policy);
-    session.on_pointer_up(
-        &store,
-        &mut view,
-        Some(PointerButton::Left),
-        point,
-        &policy,
-        None,
-    );
-    assert_eq!(session.captured_button(), Some(PointerButton::Right));
-    let moved = ViewPoint::new(point.x + 3.0, point.y + 4.0);
-    session.on_pointer_move(&store, &mut view, moved, size, &policy, None);
-    assert_eq!(view.viewport.pan, CanvasPoint::new(3.0, 4.0));
-    assert!(!session.has_pending_right_click());
-    let release = session.on_pointer_up(&store, &mut view, None, moved, &policy, None);
-    assert_eq!(release.capture, PointerCaptureEffect::Release);
-    assert!(release.context_menu.is_none());
-
-    let anchor = view.port_anchor(&store, port).unwrap();
-    let port_screen = view.viewport.screen_point_for_canvas(anchor.point).unwrap();
-    session.on_canvas_pointer_down(
-        &store,
-        &mut view,
-        PointerButton::Right,
-        port_screen,
-        mods,
-        &policy,
-    );
-    let click = session.on_pointer_up(
-        &store,
-        &mut view,
-        Some(PointerButton::Right),
-        port_screen,
-        &policy,
-        None,
-    );
-    assert_eq!(click.capture, PointerCaptureEffect::Release);
-    let menu = click.context_menu.unwrap();
-    assert_eq!(menu.target, CanvasHitTarget::Port(port));
-    assert_eq!(menu.canvas_pos, anchor.point);
-    assert_eq!(menu.view_pos, port_screen);
-
-    assert!(!session.on_space_key_down(ModifiersState { alt: true, ..mods }));
-    session.on_space_key_up();
-    assert!(!session.should_intercept_canvas_left_down());
-    assert!(session.on_space_key_down(mods));
-    assert!(session.should_intercept_canvas_left_down());
-    session.on_canvas_pointer_down(
-        &store,
-        &mut view,
-        PointerButton::Right,
-        point,
-        mods,
-        &policy,
-    );
-    let escape = session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy);
-    assert_eq!(escape.capture, PointerCaptureEffect::Release);
-    assert!(session.controller().is_idle() && !session.space_held());
-
-    session.set_preset(InputPreset::Mouse);
-    session.on_port_pointer_down(&store, &mut view, port, port_screen, &policy, None);
-    session.on_pointer_up(
-        &store,
-        &mut view,
-        Some(PointerButton::Left),
-        port_screen,
-        &policy,
-        None,
-    );
-    assert!(session.controller().is_connecting());
-    assert_eq!(session.captured_button(), None);
-    let right = session.on_canvas_pointer_down(
-        &store,
-        &mut view,
-        PointerButton::Right,
-        point,
-        mods,
-        &policy,
-    );
-    assert!(right.context_menu.is_some());
-    assert!(session.controller().is_idle());
+    assert!(engine.presentation(&store).connection_preview.is_none());
 }
 
 #[test]
-fn input_session_capture_remains_consistent_across_adversarial_event_sequences() {
-    use jellyflow::{
-        CanvasInputSession, InputPreset, ModifiersState, PointerButton, PointerCaptureEffect,
-    };
+fn engine_capture_remains_consistent_across_adversarial_event_sequences() {
+    use PointerButton::{Left, Middle, Right};
+    use PointerCaptureEffect::{Capture, NoChange, Release};
+    use jellyflow::{InputBindings, InputPreset};
 
-    let (store, _, node, _, port, edge) = scene_graph();
+    let (store, _, _, _, _, _) = scene_graph();
     let mut rng = 0x8675_309d_u32;
-    let policy = store.policy();
-    let viewport = ViewSize::new(800.0, 600.0);
-    let buttons = [
-        PointerButton::Left,
-        PointerButton::Middle,
-        PointerButton::Right,
-    ];
+    let mut ctx = InputContext::default();
+    ctx.has_keyboard_focus = true;
     for preset in [
         InputPreset::Mouse,
         InputPreset::Trackpad,
         InputPreset::Dify,
         InputPreset::Blueprint,
     ] {
-        let mut view = CanvasView::new();
-        view.sync_graph(&store);
-        let mut session = CanvasInputSession::default();
-        session.set_preset(preset);
-        session.set_context_menu_enabled(true);
-        let mut space_pan_count = 0;
+        let mut store = GraphStore::new(store.graph().clone());
+        let mut profile = CanvasProfile::workflow();
+        profile.bindings = InputBindings::for_preset(preset);
+        profile.bindings.context_menu = true;
+        let mut engine = CanvasEngine::new(profile);
         for step in 0..1000 {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             let pos = ViewPoint::new(((rng >> 9) % 810) as f32, ((rng >> 19) % 620) as f32);
-            let button = buttons[((rng >> 24) % 3) as usize];
-            let mods = ModifiersState {
-                shift: rng & 8 != 0,
-                alt: rng & 16 != 0,
-                secondary: rng & 32 != 0,
-                ..ModifiersState::default()
-            };
-            let before = session.captured_button();
-            let effects = match (rng >> 5) % 23 {
-                0..=2 => {
-                    let space_pan = before.is_none()
-                        && button == PointerButton::Left
-                        && session.should_intercept_canvas_left_down();
-                    let effects = session
-                        .on_canvas_pointer_down(&store, &mut view, button, pos, mods, &policy);
-                    if space_pan {
-                        assert_eq!(effects.capture, PointerCaptureEffect::Capture(button));
-                        space_pan_count += 1;
-                    }
-                    effects
-                }
-                3 => session.on_node_drag_down(&store, &mut view, node, pos, mods, &policy),
-                4 => session.on_node_select_down(&store, &mut view, node, mods, &policy),
-                5 => session.on_port_pointer_down(&store, &mut view, port, pos, &policy, None),
-                6 => session.on_resize_handle_down(
-                    &store,
-                    &mut view,
-                    node,
-                    ResizeHandle::BottomRight,
-                    pos,
-                    &policy,
-                ),
-                7 => session.on_edge_reconnect_down(
-                    &store,
-                    &view,
-                    edge,
-                    EdgeEndpoint::Target,
-                    pos,
-                    &policy,
-                ),
-                8 => session.on_edge_bend_down(&store, &mut view, edge, pos, &policy),
-                9 | 10 => session.on_pointer_move(&store, &mut view, pos, viewport, &policy, None),
-                11 => session.on_pointer_up(&store, &mut view, Some(button), pos, &policy, None),
-                12 => session.on_pointer_up(&store, &mut view, None, pos, &policy, None),
-                13 => session.on_pointer_leave(),
-                14 => session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy),
-                15 => session.on_tick(&store, &mut view, 1.0 / 60.0, viewport, &policy, None),
-                16 | 18 => {
-                    let space_mods = if rng & 0x100 == 0 {
-                        ModifiersState::default()
-                    } else {
-                        mods
-                    };
-                    assert_eq!(session.on_space_key_down(space_mods), !space_mods.any());
-                    {
-                        let mut __e = jellyflow::SessionEffects::default();
-                        __e.needs_tick = session.needs_tick();
-                        __e
-                    }
-                }
-                17 => {
-                    session.on_space_key_up();
-                    {
-                        let mut __e = jellyflow::SessionEffects::default();
-                        __e.needs_tick = session.needs_tick();
-                        __e
-                    }
-                }
-                19 => session.on_wheel(
-                    &mut view,
-                    jellyflow::ViewDelta::new(
-                        (((rng >> 11) % 41) as f32) - 20.0,
-                        (((rng >> 17) % 41) as f32) - 20.0,
-                    ),
-                    pos,
-                    mods,
-                ),
-                20 => session.on_pinch(&mut view, 0.85 + (((rng >> 13) % 31) as f32) * 0.01, pos),
-                21 => {
-                    let target = ViewportTransform::new(
-                        CanvasPoint::new(
-                            (((rng >> 10) % 200) as f32) - 100.0,
-                            (((rng >> 18) % 200) as f32) - 100.0,
-                        ),
-                        0.75 + (((rng >> 25) % 10) as f32) * 0.1,
-                    )
-                    .unwrap();
-                    session.animate_viewport_to(
-                        &mut view,
-                        target,
-                        jellyflow::ViewportTransition::FAST,
-                    )
-                }
-                _ => {
-                    let effect = session.on_cancel();
-                    assert_eq!(session.captured_button(), None);
-                    assert!(!session.space_held());
-                    assert!(session.controller().is_idle());
-                    assert_eq!(effect.needs_tick, session.viewport_animator().is_active());
-                    effect
-                }
-            };
-            let after = session.captured_button();
-            assert_eq!(
-                after.is_some(),
-                session.has_pending_right_click() || session.controller().is_pointer_captured(),
-                "{preset:?}, step {step}"
+            let button = [Left, Middle, Right][((rng >> 24) % 3) as usize];
+            let mods = ModifiersState::new(
+                rng & 8 != 0,
+                rng & 16 != 0,
+                rng & 32 != 0,
+                false,
+                rng & 32 != 0,
             );
+            let sample =
+                PointerSample::new(pos, button, mods, VIEWPORT, f64::from(step) * 0.016, 1);
+            let before = engine.captured_button();
+            let input = match (rng >> 5) % 20 {
+                0..=4 => CanvasInput::PointerDown(sample),
+                5..=7 => CanvasInput::PointerMove(sample),
+                8..=10 => CanvasInput::PointerUp(sample),
+                11 => CanvasInput::PointerLeave,
+                12 => CanvasInput::Key(KeySample::new(LogicalKey::Escape, mods)),
+                13 => CanvasInput::Tick {
+                    dt_secs: 1.0 / 60.0,
+                },
+                14 => {
+                    CanvasInput::Key(KeySample::new(LogicalKey::Space, ModifiersState::default()))
+                }
+                15 => CanvasInput::Key(KeySample::new(LogicalKey::Space, mods).with_pressed(false)),
+                16 => CanvasInput::Wheel(WheelSample::new(
+                    pos,
+                    ViewDelta::new(5.0, -12.0),
+                    mods,
+                    VIEWPORT,
+                )),
+                17 => CanvasInput::Pinch(PinchSample::new(pos, 1.1, VIEWPORT)),
+                18 => CanvasInput::PointerCancel,
+                _ => CanvasInput::FocusLost,
+            };
+            let must_cancel = matches!(input, CanvasInput::PointerCancel | CanvasInput::FocusLost);
+            let effects = engine.dispatch(&mut store, input, ctx);
+            let after = engine.captured_button();
             match effects.capture {
-                PointerCaptureEffect::Capture(owner) => {
-                    assert_eq!((before, after), (None, Some(owner)))
-                }
-                PointerCaptureEffect::Release => {
-                    assert!(before.is_some());
-                    assert_eq!(after, None);
-                }
-                PointerCaptureEffect::NoChange => assert_eq!(before, after),
+                Capture(owner) => assert_eq!(
+                    (before, after),
+                    (None, Some(owner)),
+                    "{preset:?}, step {step}"
+                ),
+                Release => assert!(
+                    before.is_some() && after.is_none(),
+                    "{preset:?}, step {step}"
+                ),
+                NoChange => assert_eq!(before, after, "{preset:?}, step {step}"),
+                _ => panic!("unknown capture effect"),
             }
-            assert_eq!(effects.needs_tick, session.needs_tick());
+            if must_cancel {
+                assert_eq!(after, None);
+                assert!(effects.apply_outcome.is_none());
+                assert!(!engine.presentation(&store).has_active_gesture());
+            }
+            assert_eq!(effects.needs_tick, engine.needs_tick());
         }
-        assert!(
-            space_pan_count > 0,
-            "{preset:?} did not exercise Space+Left"
-        );
-
-        // No-op `animate_viewport_to` onto the already-active viewport emits `needs_redraw == false`.
-        let settled = view.viewport;
-        session.set_viewport(&mut view, settled);
-        let noop =
-            session.animate_viewport_to(&mut view, settled, jellyflow::ViewportTransition::FAST);
-        assert!(!noop.needs_redraw);
-        assert!(!noop.needs_tick);
+        let settled = engine.viewport();
+        engine.set_viewport(settled);
+        let noop = engine.animate_viewport_to(settled, ViewportTransition::FAST);
+        assert!(!noop.redraw && !noop.needs_tick);
     }
 }
 
@@ -3235,130 +3036,142 @@ fn viewport_animator_interpolates_log_zoom_and_straight_canvas_center() {
 }
 
 #[test]
-fn input_session_camera_snaps_or_interrupts_without_scheduling_idle_ticks() {
-    use jellyflow::{
-        CanvasInputSession, ModifiersState, PointerButton, ViewDelta, ViewportTransition,
-    };
-
-    let (store, _, node, _, _, _) = scene_graph();
-    let policy = store.policy();
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let mut session = CanvasInputSession::default();
-    let point = ViewPoint::new(500.0, 350.0);
-    let size = ViewSize::new(800.0, 600.0);
-    let from = view.viewport;
+fn engine_camera_snaps_or_interrupts_without_scheduling_idle_ticks() {
+    let (mut store, _, _, _, _, _) = scene_graph();
+    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+    frame(&mut engine, &store);
+    let point = ViewPoint::new(700.0, 350.0);
+    let from = engine.viewport();
     let target = ViewportTransform::new(CanvasPoint::new(-200.0, -100.0), 2.0).unwrap();
+    let ctx = InputContext::default();
     let mods = ModifiersState::default();
     for duration_secs in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-        session.set_viewport(&mut view, from);
-        let effects =
-            session.animate_viewport_to(&mut view, target, ViewportTransition { duration_secs });
-        assert_eq!(view.viewport, target);
-        assert!(!effects.needs_tick && !session.needs_tick());
+        engine.set_viewport(from);
+        let effects = engine.animate_viewport_to(target, ViewportTransition { duration_secs });
+        assert_eq!(engine.viewport(), target);
+        assert!(!effects.needs_tick);
     }
     assert!(
-        !session
-            .animate_viewport_to(&mut view, target, ViewportTransition::FAST)
+        !engine
+            .animate_viewport_to(target, ViewportTransition::FAST)
             .needs_tick
     );
     for interrupt in 0..6 {
-        session.set_viewport(&mut view, from);
+        engine.set_viewport(from);
         assert!(
-            session
-                .animate_viewport_to(&mut view, target, ViewportTransition::FAST)
+            engine
+                .animate_viewport_to(target, ViewportTransition::FAST)
                 .needs_tick
         );
-        let first = session.on_tick(&store, &mut view, 0.04, size, &policy, None);
-        assert!(first.needs_tick && first.needs_redraw);
-        assert!(view.viewport.zoom > from.zoom && view.viewport.zoom < target.zoom);
+        let first = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.04 }, ctx);
+        assert!(first.needs_tick && first.redraw);
+        assert!(engine.viewport().zoom > from.zoom && engine.viewport().zoom < target.zoom);
         let stop = match interrupt {
-            0 => session.on_wheel(&mut view, ViewDelta::new(0.0, 20.0), point, mods),
-            1 => session.on_pinch(&mut view, 1.1, point),
-            2 => session.on_canvas_pointer_down(
-                &store,
-                &mut view,
-                PointerButton::Middle,
-                point,
-                mods,
-                &policy,
+            0 => engine.dispatch(
+                &mut store,
+                CanvasInput::Wheel(WheelSample::new(
+                    point,
+                    ViewDelta::new(0.0, 20.0),
+                    mods,
+                    VIEWPORT,
+                )),
+                ctx,
             ),
-            3 => session.on_node_drag_down(&store, &mut view, node, point, mods, &policy),
-            4 => session.set_viewport(&mut view, target),
-            _ => session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy),
+            1 => engine.dispatch(
+                &mut store,
+                CanvasInput::Pinch(PinchSample::new(point, 1.1, VIEWPORT)),
+                ctx,
+            ),
+            2 => engine.dispatch(
+                &mut store,
+                CanvasInput::PointerDown(PointerSample::new(
+                    point,
+                    PointerButton::Middle,
+                    mods,
+                    VIEWPORT,
+                    0.0,
+                    1,
+                )),
+                ctx,
+            ),
+            3 => {
+                let node = CanvasPoint::new(80.0, 75.0);
+                let point = engine.viewport().screen_point_for_canvas(node).unwrap();
+                engine.dispatch(
+                    &mut store,
+                    CanvasInput::PointerDown(PointerSample::new(
+                        point,
+                        PointerButton::Left,
+                        mods,
+                        VIEWPORT,
+                        0.0,
+                        1,
+                    )),
+                    ctx,
+                )
+            }
+            4 => engine.set_viewport(target),
+            _ => key(&mut engine, &mut store, LogicalKey::Escape),
         };
-        assert!(!stop.needs_tick && !session.viewport_animator().is_active());
-        let idle = session.on_tick(&store, &mut view, 1.0, size, &policy, None);
-        assert!(!idle.needs_tick && !idle.needs_redraw);
-        session.on_cancel();
+        assert!(!stop.needs_tick);
+        let idle = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 1.0 }, ctx);
+        assert!(!idle.needs_tick && !idle.redraw);
+        engine.dispatch(&mut store, CanvasInput::PointerCancel, ctx);
     }
-    session.set_viewport(&mut view, from);
-    session.animate_viewport_to(&mut view, target, ViewportTransition::FAST);
-    let final_step = session.on_tick(&store, &mut view, 0.3, size, &policy, None);
-    assert_eq!(view.viewport, target);
+    engine.set_viewport(from);
+    engine.animate_viewport_to(target, ViewportTransition::FAST);
+    let final_step = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.3 }, ctx);
+    assert_eq!(engine.viewport(), target);
     assert!(!final_step.needs_tick);
 }
 
 #[test]
 fn native_cancel_preserves_camera_motion_and_releases_only_owned_capture() {
-    use jellyflow::{
-        CanvasInputSession, InputPreset, ModifiersState, PointerButton, PointerCaptureEffect,
-        ViewportTransition,
-    };
-
-    let (store, _, _, _, _, _) = scene_graph();
-    let policy = store.policy();
-    let mut view = CanvasView::new();
-    view.sync_graph(&store);
-    let mut session = CanvasInputSession::default();
-    session.set_preset(InputPreset::Blueprint);
-    session.set_context_menu_enabled(true);
+    let (mut store, _, _, _, _, _) = scene_graph();
+    let mut profile = CanvasProfile::shader_graph();
+    profile.bindings.context_menu = true;
+    let mut engine = CanvasEngine::new(profile);
     let target = ViewportTransform::new(CanvasPoint::new(-200.0, -100.0), 2.0).unwrap();
-    let point = ViewPoint::new(700.0, 350.0);
-    let size = ViewSize::new(800.0, 600.0);
-    assert!(session.on_space_key_down(ModifiersState::default()));
-    session.on_canvas_pointer_down(
-        &store,
-        &mut view,
+    let ctx = InputContext::default();
+    let point = PointerSample::new(
+        ViewPoint::new(700.0, 350.0),
         PointerButton::Right,
-        point,
         ModifiersState::default(),
-        &policy,
+        VIEWPORT,
+        0.0,
+        1,
     );
-    assert!(session.has_pending_right_click());
-    session.animate_viewport_to(&mut view, target, ViewportTransition::FAST);
-    let canceled = session.on_cancel();
+    assert!(key(&mut engine, &mut store, LogicalKey::Space).consumed);
+    engine.dispatch(&mut store, CanvasInput::PointerDown(point), ctx);
+    engine.animate_viewport_to(target, ViewportTransition::FAST);
+    let canceled = engine.dispatch(&mut store, CanvasInput::PointerCancel, ctx);
     assert!(canceled.needs_tick);
     assert_eq!(canceled.capture, PointerCaptureEffect::Release);
-    assert!(session.captured_button().is_none() && !session.space_held());
-    assert!(session.controller().is_idle());
-    let finished = session.on_tick(&store, &mut view, 1.0, size, &policy, None);
+    assert_eq!(engine.captured_button(), None);
+    assert!(!engine.presentation(&store).has_active_gesture());
+    let finished = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 1.0 }, ctx);
     assert!(!finished.needs_tick);
-    assert_eq!(view.viewport, target);
+    assert_eq!(engine.viewport(), target);
 
     let from = ViewportTransform::default();
-    session.set_viewport(&mut view, from);
-    session.animate_viewport_to(&mut view, target, ViewportTransition::FAST);
-    let escaped = session.on_key_action(&store, &mut view, CanvasKeyAction::Escape, &policy);
+    engine.set_viewport(from);
+    engine.animate_viewport_to(target, ViewportTransition::FAST);
+    let escaped = key(&mut engine, &mut store, LogicalKey::Escape);
     assert_eq!(escaped.capture, PointerCaptureEffect::NoChange);
     assert!(!escaped.needs_tick);
-    assert_eq!(view.viewport, from);
+    assert_eq!(engine.viewport(), from);
 }
 
 #[test]
 fn camera_ignores_empty_or_invalid_scroll_input_and_clamps_large_wheel_deltas() {
-    use jellyflow::{
-        CanvasInputSession, InputPreset, ModifiersState, ViewDelta, ViewportTransition,
-    };
+    use jellyflow::{InputBindings, InputPreset};
 
-    let mut view = CanvasView::new();
-    let mut session = CanvasInputSession::default();
+    let mut store = GraphStore::<(), (), ()>::default();
     let target = ViewportTransform::new(CanvasPoint::new(-200.0, -100.0), 2.0).unwrap();
     let point = ViewPoint::new(500.0, 350.0);
     let invalid_pos = ViewPoint::new(f32::NAN, 350.0);
     let mods = ModifiersState::default();
-    let start = view.viewport;
-    session.animate_viewport_to(&mut view, target, ViewportTransition::FAST);
+    let ctx = InputContext::default();
     for (preset, delta, pos) in [
         (InputPreset::Mouse, ViewDelta::default(), point),
         (InputPreset::Mouse, ViewDelta::new(20.0, 0.0), point),
@@ -3370,49 +3183,78 @@ fn camera_ignores_empty_or_invalid_scroll_input_and_clamps_large_wheel_deltas() 
         ),
         (InputPreset::Trackpad, ViewDelta::default(), point),
     ] {
-        session.set_preset(preset);
-        let effects = session.on_wheel(&mut view, delta, pos, mods);
+        let mut profile = CanvasProfile::workflow();
+        profile.bindings = InputBindings::for_preset(preset);
+        let mut engine = CanvasEngine::new(profile);
+        engine.sync(&store);
+        let start = engine.viewport();
+        engine.animate_viewport_to(target, ViewportTransition::FAST);
+        let effects = engine.dispatch(
+            &mut store,
+            CanvasInput::Wheel(WheelSample::new(pos, delta, mods, VIEWPORT)),
+            ctx,
+        );
         assert!(
-            effects.needs_tick && !effects.needs_redraw,
+            effects.needs_tick && !effects.redraw,
             "{preset:?} {delta:?} {pos:?}"
         );
-        assert_eq!(view.viewport, start);
+        assert_eq!(engine.viewport(), start);
     }
-    assert!(session.on_pinch(&mut view, 1.0, point).needs_tick);
-    assert!(session.on_pinch(&mut view, 1.1, invalid_pos).needs_tick);
-    session.set_preset(InputPreset::Mouse);
-    let config = session.controller().config;
-    assert!(
-        session
-            .on_wheel(&mut view, ViewDelta::new(0.0, f32::MAX), point, mods)
-            .needs_redraw
-    );
-    assert_eq!(view.viewport.zoom, config.max_zoom);
-    assert!(!session.needs_tick());
-    assert!(
-        session
-            .on_wheel(&mut view, ViewDelta::new(0.0, -f32::MAX), point, mods)
-            .needs_redraw
-    );
-    assert_eq!(view.viewport.zoom, config.min_zoom);
+    let mut profile = CanvasProfile::shader_graph();
+    profile.bindings = InputBindings::for_preset(InputPreset::Mouse);
+    let mut engine = CanvasEngine::new(profile);
+    engine.sync(&store);
+    engine.animate_viewport_to(target, ViewportTransition::FAST);
+    for (scale, pos) in [(1.0, point), (1.1, invalid_pos)] {
+        let effects = engine.dispatch(
+            &mut store,
+            CanvasInput::Pinch(PinchSample::new(pos, scale, VIEWPORT)),
+            ctx,
+        );
+        assert!(effects.needs_tick && !effects.redraw);
+    }
+    let range = profile.camera.zoom_range;
+    for (delta, zoom) in [(f32::MAX, range.max()), (-f32::MAX, range.min())] {
+        let effects = engine.dispatch(
+            &mut store,
+            CanvasInput::Wheel(WheelSample::new(
+                point,
+                ViewDelta::new(0.0, delta),
+                mods,
+                VIEWPORT,
+            )),
+            ctx,
+        );
+        assert!(effects.redraw && !effects.needs_tick);
+        assert_eq!(engine.viewport().zoom, zoom);
+    }
 }
 
 #[test]
-fn default_bindings_follow_interaction_config_until_a_profile_is_selected() {
-    use jellyflow::{CanvasInputSession, InputPreset};
+fn canvas_profile_keeps_bindings_and_connection_triggers_independent() {
+    use jellyflow::{ConnectTriggerMode, InputBindings, InputPreset};
 
-    let mut session = CanvasInputSession::new({
-        let mut __cfg = InteractionConfig::default();
-        __cfg.connect_on_click = false;
-        __cfg
-    });
-    assert!(!session.bindings().connect_on_click);
-    session.set_interaction_config(InteractionConfig::default());
-    assert!(session.bindings().connect_on_click);
-    session.set_preset(InputPreset::Blueprint);
-    session.set_interaction_config(InteractionConfig::default());
-    assert!(!session.bindings().connect_on_click);
-    assert!(!session.controller().config.connect_on_click);
+    let mut profile = CanvasProfile::shader_graph();
+    assert_eq!(
+        profile.connection.port_trigger,
+        ConnectTriggerMode::DragOnly
+    );
+    profile.bindings = InputBindings::for_preset(InputPreset::Mouse);
+    let mut engine = CanvasEngine::new(profile);
+    assert_eq!(
+        engine.profile().connection.port_trigger,
+        ConnectTriggerMode::DragOnly
+    );
+    profile.connection.port_trigger = ConnectTriggerMode::ClickOrDrag;
+    engine.set_profile(profile);
+    assert_eq!(
+        engine.profile().bindings,
+        InputBindings::for_preset(InputPreset::Mouse)
+    );
+    assert_eq!(
+        engine.profile().connection.port_trigger,
+        ConnectTriggerMode::ClickOrDrag
+    );
 }
 
 #[test]
@@ -3445,16 +3287,18 @@ fn node_focus_traverses_reading_order_and_cardinal_neighbors() {
         (false, [up, left, center, right, down, up]),
         (true, [down, right, center, left, up, down]),
     ] {
-        view.selection.clear();
+        view.selection_mut().clear();
         for expected in order {
             assert_eq!(
                 view.focus_next_node(&store, &policy, reverse),
                 Some(expected)
             );
-            view.selection.select_node(expected, SelectionMode::Replace);
+            view.selection_mut()
+                .select_node(expected, SelectionMode::Replace);
         }
     }
-    view.selection.select_node(center, SelectionMode::Replace);
+    view.selection_mut()
+        .select_node(center, SelectionMode::Replace);
     for (dx, dy, expected) in [
         (1.0, 0.0, right),
         (-1.0, 0.0, left),

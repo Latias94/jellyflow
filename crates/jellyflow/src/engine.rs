@@ -1,222 +1,401 @@
-//! Optional ergonomic headless facade combining [`CanvasView`] and [`CanvasInputSession`].
-//!
-//! Adapters that prefer fine-grained borrow splitting can continue composing [`CanvasView`],
-//! [`CanvasInputSession`], and [`crate::LayoutAnimator`] directly; `CanvasEngine` provides a
-//! turnkey two-phase frame + command-application loop with minimal boilerplate.
+//! Canvas interaction, scene, camera, and command orchestration.
+
+mod camera;
+mod clicks;
+mod commands;
+mod dispatch;
+mod frame;
+mod pointer;
 
 use rustc_hash::FxHashMap;
 
+use crate::interaction::CanvasController;
 use crate::{
-    CanvasEvent, CanvasInputSession, CanvasPoint, CanvasView, ChangeApplyReport, ChangeBatch,
-    DropIntent, EdgeAnchor, EdgeId, EdgePaintPlan, GraphChange, GraphCommandTarget, GraphPolicy,
-    GraphSource, InteractionConfig, InteractionPresentation, LayoutSnapshot, NodeId,
-    RenderLayoutOptions, RenderLayoutPlan, SelectionMode, SessionEffects, ViewPoint, ViewSize,
-    ViewportBookmark, ViewportConstraints, ViewportTransform, ViewportTransition, zoom_viewport,
+    CanvasEffects, CanvasPoint, CanvasProfile, CanvasView, EdgeId, EmphasisMode,
+    GraphCommandTarget, GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan,
+    InteractionPresentation, LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId,
+    PointerButton, PointerSample, PortId, Selection, SelectionMode, ToolMode, ViewPoint, ViewSize,
+    ViewState, ViewportAnimator, ViewportHistory,
 };
 
-/// Ergonomic headless canvas coordinator wrapping [`CanvasView`] + [`CanvasInputSession`].
-#[derive(Debug, Clone, Default)]
+use self::clicks::ClickTracker;
+use self::frame::OverlayRegistration;
+
+#[derive(Debug, Clone, Copy)]
+enum HeldPointer {
+    Gesture(PointerButton),
+    RightClickOrPan(ViewPoint),
+    EdgeClick(EdgeId),
+    MiniMap(MiniMapProjection),
+}
+
+impl HeldPointer {
+    fn button(self) -> PointerButton {
+        match self {
+            Self::Gesture(button) => button,
+            Self::RightClickOrPan(_) => PointerButton::Right,
+            Self::EdgeClick(_) | Self::MiniMap(_) => PointerButton::Left,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DocumentStamp {
+    id: GraphId,
+    revisions: Option<GraphRevisions>,
+}
+
+impl DocumentStamp {
+    fn from_source<S: GraphSource + ?Sized>(source: &S) -> Self {
+        Self {
+            id: source.source_id(),
+            revisions: source.revisions(),
+        }
+    }
+
+    fn spatial_key(self) -> (GraphId, Option<(u64, u64)>) {
+        (
+            self.id,
+            self.revisions.map(|rev| (rev.topology, rev.geometry)),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EditState {
+    node: NodeId,
+    focus_root: Option<NodeId>,
+    collapsed: bool,
+}
+
+/// A renderer-neutral canvas. Adapters supply native samples and measurements, then carry out
+/// returned effects; only this engine decides gesture ownership and when to submit a command.
+#[derive(Debug, Clone)]
 pub struct CanvasEngine {
-    pub view: CanvasView,
-    pub session: CanvasInputSession,
+    view: CanvasView,
+    controller: CanvasController,
+    document: Option<GraphId>,
+    spatial_stamp: Option<(GraphId, Option<(u64, u64)>)>,
+    graph_policy: Option<GraphPolicy>,
+    gesture_stamp: Option<DocumentStamp>,
+    pointer: Option<HeldPointer>,
+    last_sample: Option<PointerSample>,
+    release_pending: bool,
+    space_held: bool,
+    edit: Option<EditState>,
+    clicks: ClickTracker,
+    animator: ViewportAnimator,
+    viewport_history: ViewportHistory,
+    layout_animator: LayoutAnimator,
+    viewport_size: ViewSize,
+    frame_rev: u64,
+    pending_frame: Option<u64>,
+    hit_plan: Option<HitPlan>,
+    overlays: Vec<OverlayRegistration>,
+}
+
+impl Default for CanvasEngine {
+    fn default() -> Self {
+        Self::new(CanvasProfile::default())
+    }
 }
 
 impl CanvasEngine {
     #[must_use]
-    pub fn new(config: InteractionConfig) -> Self {
+    pub fn new(profile: CanvasProfile) -> Self {
+        let mut view = CanvasView::new();
+        view.viewport = profile
+            .camera
+            .constrain(view.viewport)
+            .unwrap_or(view.viewport);
+        view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         Self {
-            view: CanvasView::new(),
-            session: CanvasInputSession::new(config),
+            view,
+            controller: CanvasController::new(profile),
+            document: None,
+            spatial_stamp: None,
+            graph_policy: None,
+            gesture_stamp: None,
+            pointer: None,
+            last_sample: None,
+            release_pending: false,
+            space_held: false,
+            edit: None,
+            clicks: ClickTracker::default(),
+            animator: ViewportAnimator::default(),
+            viewport_history: ViewportHistory::default(),
+            layout_animator: LayoutAnimator::default(),
+            viewport_size: ViewSize::default(),
+            frame_rev: 0,
+            pending_frame: None,
+            hit_plan: None,
+            overlays: Vec::new(),
         }
     }
 
-    /// Synchronizes the view cache with `source` (`O(1)` no-op when spatial revisions match) and
-    /// prunes stale hover targets.
+    #[must_use]
+    pub const fn view(&self) -> &CanvasView {
+        &self.view
+    }
+
+    #[must_use]
+    pub const fn profile(&self) -> &CanvasProfile {
+        &self.controller.profile
+    }
+
+    pub fn set_profile(&mut self, profile: CanvasProfile) -> CanvasEffects {
+        let mut effects = self.cancel_gesture();
+        self.space_held = false;
+        self.controller.profile = profile;
+        self.view
+            .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
+        self.animator.cancel();
+        effects.events.extend(
+            self.update_viewport(self.viewport(), crate::ChangeOrigin::Programmatic)
+                .events,
+        );
+        effects.redraw = true;
+        self.finish_effects(effects)
+    }
+
+    #[must_use]
+    pub const fn tool_mode(&self) -> ToolMode {
+        self.controller.tool_mode
+    }
+
+    pub fn set_tool_mode(&mut self, tool: ToolMode) -> CanvasEffects {
+        if tool == self.tool_mode() {
+            return self.finish_effects(CanvasEffects::default());
+        }
+        let mut effects = self.cancel_gesture();
+        self.controller.tool_mode = tool;
+        effects.redraw = true;
+        self.invalidate_frame();
+        self.finish_effects(effects)
+    }
+
+    #[must_use]
+    pub const fn document(&self) -> Option<GraphId> {
+        self.document
+    }
+
+    #[must_use]
+    pub fn captured_button(&self) -> Option<PointerButton> {
+        self.pointer.map(HeldPointer::button)
+    }
+
+    #[must_use]
+    pub fn needs_tick(&self) -> bool {
+        self.animator.is_active()
+            || self.layout_animator.is_active()
+            || self
+                .last_sample
+                .is_some_and(|sample| self.controller.auto_pan_active(&self.view, sample))
+    }
+
+    #[must_use]
+    pub const fn editing_node(&self) -> Option<NodeId> {
+        if let Some(edit) = self.edit {
+            Some(edit.node)
+        } else {
+            None
+        }
+    }
+
+    /// Called by the host only once an editor actually mounts, or to signal that it closed.
+    pub fn set_editing_node(&mut self, node: Option<NodeId>) {
+        let next = node
+            .filter(|&id| self.view.is_node_effectively_visible(id))
+            .map(|node| EditState {
+                node,
+                focus_root: self.view.focus_root(),
+                collapsed: self.view.is_collapsed(node),
+            });
+        if self.edit != next {
+            self.edit = next;
+            self.clicks.clear();
+        }
+    }
+
+    /// Synchronizes the view; changing document invalidates all document-bound transient state.
+    /// The next dispatch releases any previously requested native capture.
     pub fn sync<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        let stamp = DocumentStamp::from_source(source);
+        if self.document != Some(stamp.id) {
+            self.cancel_gesture();
+            self.controller.on_pointer_leave();
+            self.animator.cancel();
+            self.layout_animator.clear();
+            self.viewport_history.clear();
+            self.edit = None;
+            self.space_held = false;
+            self.overlays.clear();
+            self.document = Some(stamp.id);
+        }
+        let before = self.view.scene_rev();
+        let policy = source.policy();
+        if policy.is_read_only() && self.controller.has_document_gesture() {
+            self.cancel_gesture();
+        }
         self.view.sync_graph(source);
-        self.session
-            .controller_mut()
-            .prune_hover(source, &self.view);
+        if self.spatial_stamp != Some(stamp.spatial_key())
+            || self.view.scene_rev() != before
+            || self.graph_policy != Some(policy)
+        {
+            self.invalidate_frame();
+        }
+        self.graph_policy = Some(policy);
+        self.spatial_stamp = Some(stamp.spatial_key());
+        self.prune_transients(source);
+    }
+
+    fn prune_transients<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.controller.prune_hover(source, &self.view);
+        self.edit = self.edit.and_then(|edit| {
+            let collapsed = self.view.is_collapsed(edit.node);
+            (self.view.is_node_effectively_visible(edit.node)
+                && self.view.focus_root() == edit.focus_root
+                && (!collapsed || edit.collapsed))
+                .then_some(EditState { collapsed, ..edit })
+        });
+    }
+
+    fn invalidate_frame(&mut self) {
+        self.frame_rev = self.frame_rev.wrapping_add(1);
+        self.pending_frame = None;
+        self.hit_plan = None;
+    }
+
+    fn set_viewport_size(&mut self, size: ViewSize) {
+        if size.is_positive_finite() && size != self.viewport_size {
+            self.viewport_size = size;
+            self.invalidate_frame();
+        }
+    }
+
+    #[must_use]
+    pub fn presentation<S: GraphSource + ?Sized>(&self, source: &S) -> InteractionPresentation {
+        if self.document != Some(source.source_id()) {
+            return InteractionPresentation::default();
+        }
+        let mut presentation = self.controller.presentation(source, &self.view);
+        presentation.gesture_active |= self.pointer.is_some();
+        if self.layout_animator.is_active() {
+            for (id, pos) in self.layout_animator.visual_overrides() {
+                presentation.node_visual_overrides.entry(id).or_insert(pos);
+            }
+            for (id, size) in self.layout_animator.size_overrides() {
+                presentation.node_size_overrides.entry(id).or_insert(size);
+            }
+            self.controller
+                .refresh_connection_preview(source, &self.view, &mut presentation);
+        }
+        presentation
+    }
+
+    /// Evaluates a port against the active wire, using the target's connection validator.
+    #[must_use]
+    pub fn port_compatibility<T: GraphCommandTarget + ?Sized>(
+        &self,
+        target: &T,
+        port: PortId,
+    ) -> Option<bool> {
+        if self.document != Some(target.source_id()) {
+            return None;
+        }
+        let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
+        self.controller
+            .port_compatibility(target, port, &target.policy(), Some(&validator))
     }
 
     #[must_use]
     pub fn reduce_motion(&self) -> bool {
-        self.session.layout_animator().reduce_motion
+        self.layout_animator.reduce_motion
     }
 
-    /// Sets reduced-motion preference on the engine's layout animator and suppresses animated
-    /// viewport transitions in high-level navigation helpers.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        self.session.layout_animator_mut().reduce_motion = reduce_motion;
-    }
-
-    #[must_use]
-    pub fn can_navigate_back(&self) -> bool {
-        self.session.viewport_history().can_go_back()
-    }
-
-    #[must_use]
-    pub fn can_navigate_forward(&self) -> bool {
-        self.session.viewport_history().can_go_forward()
-    }
-
-    /// Navigates to `target`, recording camera history and respecting [`Self::reduce_motion`].
-    pub fn navigate_to(
-        &mut self,
-        target: ViewportTransform,
-        transition: Option<ViewportTransition>,
-    ) -> SessionEffects {
-        let tr = if self.reduce_motion() {
-            None
-        } else {
-            transition
-        };
-        self.session.navigate_to(&mut self.view, target, tr)
-    }
-
-    /// Navigates back in spatial camera history. Returns `false` if history is empty.
-    pub fn navigate_back(&mut self, transition: Option<ViewportTransition>) -> bool {
-        if !self.can_navigate_back() {
-            return false;
+        self.layout_animator.reduce_motion = reduce_motion;
+        if reduce_motion {
+            if let Some(destination) = self.animator.target() {
+                self.move_viewport(destination, None, crate::ChangeOrigin::Programmatic);
+            }
+            self.layout_animator.clear();
+            self.invalidate_frame();
         }
-        let tr = if self.reduce_motion() {
-            None
-        } else {
-            transition
-        };
-        let _ = self.session.navigate_back(&mut self.view, tr);
-        true
     }
 
-    /// Navigates forward in spatial camera history. Returns `false` if at the newest entry.
-    pub fn navigate_forward(&mut self, transition: Option<ViewportTransition>) -> bool {
-        if !self.can_navigate_forward() {
-            return false;
-        }
-        let tr = if self.reduce_motion() {
-            None
-        } else {
-            transition
-        };
-        let _ = self.session.navigate_forward(&mut self.view, tr);
-        true
-    }
-
-    /// Captures the current camera transform and view-local focus root as a [`ViewportBookmark`].
-    #[must_use]
-    pub fn capture_bookmark(&self, name: impl Into<String>) -> ViewportBookmark {
-        ViewportBookmark::new(name, self.view.viewport).with_focus_root(self.view.focus_root())
-    }
-
-    /// Restores a previously captured [`ViewportBookmark`] (focus root + camera transform).
-    pub fn restore_bookmark<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        bookmark: &ViewportBookmark,
-        transition: Option<ViewportTransition>,
-    ) {
-        let _ = self.view.set_focus_root(source, bookmark.focus_root);
-        let _ = self.navigate_to(bookmark.viewport, transition);
-    }
-
-    /// Fits all visible graph content inside `viewport_size` with `padding_px`, recording camera
-    /// history and optionally animating.
-    pub fn fit_view<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        viewport_size: ViewSize,
-        padding_px: f32,
-        transition: Option<ViewportTransition>,
-    ) -> bool {
-        if !viewport_size.is_positive_finite() {
-            return false;
-        }
+    pub fn set_selection<S: GraphSource + ?Sized>(&mut self, source: &S, selection: Selection) {
         self.sync(source);
-        let cfg = self.session.controller().config;
-        let prev = self.view.viewport;
-        if !self.view.fit_view(
-            source,
-            viewport_size,
-            padding_px,
-            cfg.min_zoom,
-            cfg.max_zoom,
-            false,
-        ) {
-            return false;
-        }
-        let target = self.view.viewport;
-        self.view.viewport = prev;
-        let _ = self.navigate_to(target, transition);
-        true
+        self.view.selection = selection;
+        self.invalidate_frame();
     }
 
-    /// Centers `world` at the center of `viewport_size` at `zoom` (clamped to config limits).
-    pub fn center_on(
+    /// Restores persisted view-local state under the current profile's camera constraints.
+    pub fn restore_view_state<S: GraphSource + ?Sized>(
         &mut self,
-        viewport_size: ViewSize,
-        world: CanvasPoint,
-        zoom: f32,
-        transition: Option<ViewportTransition>,
-    ) -> bool {
-        if !viewport_size.is_positive_finite()
-            || !world.is_finite()
-            || !zoom.is_finite()
-            || zoom <= 0.0
-        {
-            return false;
+        source: &S,
+        mut state: ViewState,
+    ) -> CanvasEffects {
+        self.sync(source);
+        let before = self.viewport();
+        let mut effects = self.cancel_gesture();
+        self.edit = None;
+        self.space_held = false;
+        self.animator.cancel();
+        self.layout_animator.clear();
+        self.viewport_history.clear();
+        state.viewport = self
+            .profile()
+            .camera
+            .constrain(state.viewport)
+            .unwrap_or(before);
+        self.view.restore_state(state, source);
+        self.prune_transients(source);
+        if before != self.viewport() {
+            effects.events.push(crate::CanvasEvent::ViewportChanged {
+                viewport: self.viewport(),
+                origin: crate::ChangeOrigin::Programmatic,
+            });
         }
-        let cfg = self.session.controller().config;
-        let zoom = zoom.clamp(cfg.min_zoom, cfg.max_zoom);
-        let pan = CanvasPoint::new(
-            viewport_size.width * 0.5 / zoom - world.x,
-            viewport_size.height * 0.5 / zoom - world.y,
-        );
-        let Some(target) = ViewportTransform::new(pan, zoom) else {
-            return false;
-        };
-        let _ = self.navigate_to(target, transition);
-        true
+        effects.redraw = true;
+        self.finish_effects(effects)
     }
 
-    /// Zooms around the center of `viewport_size` by `factor` (clamped to config limits).
-    pub fn zoom_by(
+    /// Replaces the selection with one node, or clears it. Programmatic selections may reference
+    /// folded nodes; user commands still check effective visibility before editing them.
+    pub fn select_node<S: GraphSource + ?Sized>(&mut self, source: &S, node: Option<NodeId>) {
+        let mut selection = Selection::default();
+        if let Some(node) = node.filter(|&id| source.node(id).is_some()) {
+            selection.select_node(node, SelectionMode::Replace);
+        }
+        self.set_selection(source, selection);
+    }
+
+    pub fn set_emphasis_mode(&mut self, mode: EmphasisMode) -> bool {
+        let changed = self.view.set_emphasis_mode(mode);
+        if changed {
+            self.invalidate_frame();
+        }
+        changed
+    }
+
+    pub fn set_focus_root<S: GraphSource + ?Sized>(
         &mut self,
-        viewport_size: ViewSize,
-        factor: f32,
-        transition: Option<ViewportTransition>,
+        source: &S,
+        root: Option<NodeId>,
     ) -> bool {
-        if !viewport_size.is_positive_finite() || !factor.is_finite() || factor <= 0.0 {
-            return false;
+        self.sync(source);
+        let changed = self.view.set_focus_root(source, root);
+        if changed {
+            self.edit = None;
+            self.cancel_gesture();
+            self.prune_transients(source);
+            self.invalidate_frame();
         }
-        let center = ViewPoint::new(viewport_size.width * 0.5, viewport_size.height * 0.5);
-        let cfg = self.session.controller().config;
-        let current = self.view.viewport;
-        let next_zoom = (current.zoom * factor).clamp(cfg.min_zoom, cfg.max_zoom);
-        let Some(target) = zoom_viewport(
-            current,
-            center,
-            next_zoom,
-            cfg.min_zoom,
-            cfg.max_zoom,
-            ViewportConstraints::default(),
-        ) else {
-            return false;
-        };
-        let tr = if self.reduce_motion() {
-            None
-        } else {
-            transition
-        };
-        if let Some(tr) = tr {
-            let _ = self.session.animate_viewport_to(&mut self.view, target, tr);
-        } else {
-            let _ = self.session.set_viewport(&mut self.view, target);
-        }
-        true
+        changed
     }
 
-    /// Sets a view-local branch fold override on `node`, pruning hover and triggering smooth
-    /// spawn animations for newly revealed descendants (respecting [`Self::reduce_motion`]).
+    /// Overrides a branch fold in this view and animates newly revealed descendants.
     pub fn set_view_collapsed<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -227,266 +406,92 @@ impl CanvasEngine {
         let Some(parent) = source.node(node) else {
             return false;
         };
-        let was_collapsed = self.view.is_collapsed(node);
-        let target_collapsed = collapsed.unwrap_or(parent.collapsed);
-        let expanding = was_collapsed && !target_collapsed;
-        let mut descendants = if expanding || target_collapsed {
-            self.view.descendants(node)
-        } else {
-            Vec::new()
-        };
+        let mut descendants = self.view.descendants(node);
+        let expanding = self.view.is_collapsed(node) && !collapsed.unwrap_or(parent.collapsed);
         if expanding {
             descendants.retain(|&id| !self.view.is_node_effectively_visible(id));
         }
         if !self.view.set_view_collapsed(source, node, collapsed) {
             return false;
         }
-        self.session
-            .controller_mut()
-            .prune_hover(source, &self.view);
-
-        let animator = self.session.layout_animator_mut();
-        if expanding {
-            let anchor = animator.visual_pos(node, parent.pos);
-            let revealed = descendants
-                .into_iter()
-                .filter(|&id| self.view.is_node_effectively_visible(id))
-                .filter_map(|id| source.node(id).map(|n| (id, n.pos)));
-            animator.animate_spawn_from(anchor, revealed);
-        } else {
-            for id in descendants {
-                if !self.view.is_node_effectively_visible(id) {
-                    animator.cancel_node(id);
-                }
-            }
-        }
+        self.prune_transients(source);
+        self.animate_fold(source, node, expanding, descendants);
+        self.invalidate_frame();
         true
     }
 
-    /// Toggles the view-local collapsed state of `node` with smooth unfold spawn animation.
     pub fn toggle_view_collapsed<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         node: NodeId,
     ) -> bool {
         self.sync(source);
-        let collapsed = self.view.is_collapsed(node);
-        self.set_view_collapsed(source, node, Some(!collapsed))
+        self.set_view_collapsed(source, node, Some(!self.view.is_collapsed(node)))
     }
 
-    /// Sets or clears the view-local focus root (branch hoist).
-    pub fn set_focus_root<S: GraphSource + ?Sized>(
+    fn animate_fold<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        root: Option<NodeId>,
-    ) -> bool {
-        self.sync(source);
-        self.view.set_focus_root(source, root)
-    }
-
-    /// Replaces the current selection with `node` (or clears selection when `None`).
-    pub fn select_node<S: GraphSource + ?Sized>(&mut self, source: &S, node: Option<NodeId>) {
-        self.sync(source);
-        if let Some(id) = node {
-            self.view.selection.select_node(id, SelectionMode::Replace);
+        node: NodeId,
+        expanding: bool,
+        descendants: Vec<NodeId>,
+    ) {
+        if expanding {
+            if let Some(parent) = source.node(node) {
+                let anchor = self.layout_animator.visual_pos(node, parent.pos);
+                let revealed = descendants
+                    .into_iter()
+                    .filter(|&id| self.view.is_node_effectively_visible(id))
+                    .filter_map(|id| source.node(id).map(|child| (id, child.pos)));
+                self.layout_animator.animate_spawn_from(anchor, revealed);
+            }
         } else {
-            self.view.selection.clear();
-        }
-    }
-
-    /// Applies any emitted `ChangeBatch` in `effects` to `target` and immediately resynchronizes
-    /// the view cache. Returns `Some(report)` when a non-empty batch was submitted.
-    pub fn apply_effects<T: GraphCommandTarget + ?Sized>(
-        &mut self,
-        target: &mut T,
-        effects: &SessionEffects,
-    ) -> Option<ChangeApplyReport> {
-        self.apply_effects_with_splice(
-            target,
-            effects,
-            None::<fn(&T, EdgeId, NodeId) -> Option<(EdgeAnchor, EdgeAnchor)>>,
-        )
-    }
-
-    /// Applies `effects.batch` to `target`, optionally merging any committed single-node
-    /// [`DropIntent::SpliceEdge`] into the exact same atomic [`ChangeBatch`] / Undo step.
-    pub fn apply_effects_with_splice<T, F>(
-        &mut self,
-        target: &mut T,
-        effects: &SessionEffects,
-        mut splice_resolver: Option<F>,
-    ) -> Option<ChangeApplyReport>
-    where
-        T: GraphCommandTarget + ?Sized,
-        F: FnMut(&T, EdgeId, NodeId) -> Option<(EdgeAnchor, EdgeAnchor)>,
-    {
-        let mut batch: ChangeBatch = effects.batch.clone();
-        if let Some(resolver) = splice_resolver.as_mut() {
-            for ev in &effects.events {
-                if let CanvasEvent::DropCommitted {
-                    preview,
-                    dragged_nodes,
-                    external_payload_id: None,
-                } = ev
-                    && let DropIntent::SpliceEdge { edge, .. } = preview.intent
-                    && dragged_nodes.len() == 1
-                    && let Some((in_anchor, out_anchor)) = resolver(target, edge, dragged_nodes[0])
-                {
-                    batch.changes.push(GraphChange::SpliceNodeOntoEdge {
-                        edge,
-                        node: dragged_nodes[0],
-                        in_anchor,
-                        out_anchor,
-                    });
+            for id in descendants {
+                if !self.view.is_node_effectively_visible(id) {
+                    self.layout_animator.cancel_node(id);
                 }
             }
         }
-        if batch.is_empty() {
-            return None;
-        }
-        let report = target.apply_change_batch(&batch);
-        self.sync(target);
-        Some(report)
     }
 
-    /// Dissolves `node` in one atomic Undo step and resynchronizes the view cache.
-    pub fn dissolve_node<T: GraphCommandTarget + ?Sized>(
-        &mut self,
-        target: &mut T,
-        node: NodeId,
-    ) -> bool {
-        let batch = ChangeBatch::new(vec![GraphChange::DissolveNode { node }], None);
-        let applied = target.apply_change_batch(&batch).applied;
-        if applied {
-            self.sync(target);
-        }
-        applied
-    }
-
-    /// Mutes or unmutes `nodes` in one atomic Undo step and resynchronizes the view cache.
-    pub fn set_nodes_muted<T: GraphCommandTarget + ?Sized>(
-        &mut self,
-        target: &mut T,
-        nodes: Vec<NodeId>,
-        muted: bool,
-    ) -> bool {
-        let batch = ChangeBatch::new(vec![GraphChange::SetNodesMuted { nodes, muted }], None);
-        let applied = target.apply_change_batch(&batch).applied;
-        if applied {
-            self.sync(target);
-        }
-        applied
-    }
-
-    /// Locks or unlocks `nodes` in one atomic Undo step and resynchronizes the view cache.
-    pub fn set_nodes_locked<T: GraphCommandTarget + ?Sized>(
-        &mut self,
-        target: &mut T,
-        nodes: Vec<NodeId>,
-        locked: bool,
-    ) -> bool {
-        let batch = ChangeBatch::new(vec![GraphChange::SetNodesLocked { nodes, locked }], None);
-        let applied = target.apply_change_batch(&batch).applied;
-        if applied {
-            self.sync(target);
-        }
-        applied
-    }
-
-    /// Captures current visual node positions before a layout reflow or collapse transition.
     #[must_use]
     pub fn capture_layout_snapshot<S: GraphSource + ?Sized>(
         &self,
         source: &S,
     ) -> FxHashMap<NodeId, CanvasPoint> {
-        self.session.layout_animator().capture_positions(source)
+        self.layout_animator.capture_positions(source)
     }
 
-    /// Captures current visual node positions AND container/fixed-frame sizes before a layout reflow.
     #[must_use]
     pub fn capture_layout_rect_snapshot<S: GraphSource + ?Sized>(
         &self,
         source: &S,
     ) -> LayoutSnapshot {
-        self.session
-            .layout_animator()
+        self.layout_animator
             .capture_snapshot(source, Some(&self.view))
     }
 
-    /// Starts smooth layout motion from `before` positions to the current positions in `source`.
     pub fn animate_layout_from<S: GraphSource + ?Sized>(
         &mut self,
         before: &FxHashMap<NodeId, CanvasPoint>,
         source: &S,
     ) -> bool {
-        self.session
-            .layout_animator_mut()
-            .animate_from_snapshot(before, source)
+        self.sync(source);
+        let active = self.layout_animator.animate_from_snapshot(before, source);
+        self.invalidate_frame();
+        active
     }
 
-    /// Starts smooth layout motion for BOTH node positions and container/frame sizes relative to `before`.
     pub fn animate_layout_from_rect_snapshot<S: GraphSource + ?Sized>(
         &mut self,
         before: &LayoutSnapshot,
         source: &S,
     ) -> bool {
-        self.session
-            .layout_animator_mut()
-            .animate_from_layout_snapshot(before, source)
-    }
-
-    /// Phase A convenience: syncs `source`, computes merged interaction + layout-animation
-    /// [`InteractionPresentation`], and builds [`RenderLayoutPlan`].
-    pub fn plan_frame<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        policy: &GraphPolicy,
-        options: RenderLayoutOptions,
-    ) -> (InteractionPresentation, RenderLayoutPlan) {
         self.sync(source);
-        let presentation = self.session.presentation(source, &self.view);
-        let plan = self
-            .view
-            .build_render_layout_plan(source, &presentation, policy, options);
-        (presentation, plan)
-    }
-
-    /// Phase B convenience: resolves [`EdgePaintPlan`] from post-flush geometry using the same
-    /// frame's [`InteractionPresentation`].
-    pub fn plan_edges<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        viewport_size: ViewSize,
-        presentation: &InteractionPresentation,
-    ) -> EdgePaintPlan {
-        self.view
-            .build_edge_paint_plan(source, viewport_size, presentation)
-    }
-
-    /// Phase B fast path: reuses [`RenderLayoutPlan::visible_edges`] computed in Phase A on the
-    /// same frame when viewport transform, viewport dimensions, and view edge-route revision all
-    /// still match; otherwise falls back automatically to a full spatial query.
-    pub fn plan_edges_from_layout<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        viewport_size: ViewSize,
-        presentation: &InteractionPresentation,
-        layout_plan: &RenderLayoutPlan,
-    ) -> EdgePaintPlan {
-        self.view.refresh_dirty_routes(source);
-        if viewport_size.is_positive_finite()
-            && layout_plan.viewport == self.view.viewport
-            && layout_plan.viewport_size == viewport_size
-            && layout_plan.scene_rev == self.view.scene_rev()
-        {
-            self.view.build_edge_paint_plan_for_edges(
-                source,
-                presentation,
-                &layout_plan.visible_edges,
-            )
-        } else {
-            self.view
-                .build_edge_paint_plan(source, viewport_size, presentation)
-        }
+        let active = self
+            .layout_animator
+            .animate_from_layout_snapshot(before, source);
+        self.invalidate_frame();
+        active
     }
 }

@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use rustc_hash::FxHashSet;
 
@@ -6,11 +7,13 @@ use crate::geometry::{
     CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewRect, ViewSize,
 };
 use crate::ids::NodeId;
-use crate::model::{HandlePosition, NodeExtent};
+use crate::model::NodeExtent;
+use crate::profile::GestureSettings;
 use crate::store::GraphSource;
 use crate::view::CanvasView;
 
-use super::{AlignmentAxis, AlignmentGuide, InteractionConfig, ResizeHandle};
+use super::container_fit::position_in_rect;
+use super::{AlignmentAxis, AlignmentGuide, ResizeHandle};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct AlignmentSnapLocks {
@@ -29,7 +32,7 @@ pub(super) struct AxisSnapLock {
 pub(super) fn auto_pan_velocity(
     pointer: ViewPoint,
     viewport: ViewSize,
-    config: InteractionConfig,
+    config: GestureSettings,
 ) -> ViewDelta {
     if !pointer.is_finite()
         || !viewport.is_positive_finite()
@@ -64,52 +67,68 @@ pub(super) fn auto_pan_velocity(
     ViewDelta::new(vx, vy)
 }
 
-/// Clamps a candidate drag `delta` so any node with a `NodeExtent::Container` (whose container is
-/// not moving along with it) or `NodeExtent::Rect(bounds)` stays within its allowed bounds.
+/// Finds a common translation for all moved nodes, or `None` for incompatible candidate extents.
 pub(super) fn clamp_drag_delta_to_extents<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     origins: &[(NodeId, CanvasPoint)],
-    mut delta: CanvasPoint,
-) -> CanvasPoint {
-    let moving_set: FxHashSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
+    moving: &FxHashSet<NodeId>,
+    containers: &BTreeMap<NodeId, Option<NodeId>>,
+    delta: CanvasPoint,
+) -> Option<CanvasPoint> {
+    let mut x = AxisLimits::unbounded();
+    let mut y = AxisLimits::unbounded();
     for &(id, _) in origins {
-        let Some(facts) = source.node(id) else {
+        let Some(node) = source.node(id) else {
             continue;
         };
-        let Some(rect) = view.node_rect(source, id) else {
-            continue;
-        };
-        let clamp_rect = match facts.extent {
+        let container = containers.get(&id).copied().unwrap_or(node.container);
+        let extent = match node.extent {
             NodeExtent::Unbounded => None,
-            NodeExtent::Rect(bounds) if bounds.is_positive_finite() => Some(bounds),
-            NodeExtent::Rect(_) => None,
-            NodeExtent::Container => {
-                if let Some(cid) = facts.container
-                    && !moving_set.contains(&cid)
-                    && !facts.expand_container
-                {
-                    view.node_rect(source, cid)
-                } else {
-                    None
-                }
-            }
+            NodeExtent::Rect(bounds) => Some(bounds),
+            NodeExtent::Container => container
+                .filter(|id| !moving.contains(id) && !node.expand_container)
+                .and_then(|id| view.node_rect(source, id)),
         };
-        if let Some(bounds) = clamp_rect {
-            let min_dx = bounds.left() - rect.left();
-            let max_dx = (bounds.right() - rect.right()).max(min_dx);
-            let min_dy = bounds.top() - rect.top();
-            let max_dy = (bounds.bottom() - rect.bottom()).max(min_dy);
-            delta.x = delta.x.clamp(min_dx, max_dx);
-            delta.y = delta.y.clamp(min_dy, max_dy);
+        if let (Some(bounds), Some(rect)) = (
+            extent.filter(|r| r.is_positive_finite()),
+            view.node_rect(source, id),
+        ) {
+            x.intersect(bounds.left() - rect.left(), bounds.right() - rect.right());
+            y.intersect(bounds.top() - rect.top(), bounds.bottom() - rect.bottom());
         }
     }
-    delta
+    Some(CanvasPoint::new(x.clamp(delta.x)?, y.clamp(delta.y)?))
+}
+
+struct AxisLimits {
+    min: f32,
+    max: f32,
+}
+
+impl AxisLimits {
+    const fn unbounded() -> Self {
+        Self {
+            min: f32::NEG_INFINITY,
+            max: f32::INFINITY,
+        }
+    }
+
+    fn intersect(&mut self, min: f32, max: f32) {
+        if min.is_finite() && max.is_finite() {
+            self.min = self.min.max(min);
+            self.max = self.max.min(max.max(min));
+        }
+    }
+
+    fn clamp(self, delta: f32) -> Option<f32> {
+        (delta.is_finite() && self.min <= self.max).then(|| delta.clamp(self.min, self.max))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
-    config: InteractionConfig,
+    config: GestureSettings,
     source: &S,
     view: &CanvasView,
     viewport_size: ViewSize,
@@ -214,8 +233,6 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
         }
     }
 
-    delta = clamp_drag_delta_to_extents(source, view, origins, delta);
-
     (delta, guides, next_locks)
 }
 
@@ -224,7 +241,7 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
 /// `BottomRight`, `Bottom`, `BottomLeft`, `Left`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
-    config: InteractionConfig,
+    config: GestureSettings,
     source: &S,
     view: &CanvasView,
     viewport_size: ViewSize,
@@ -402,15 +419,8 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
         (bottom - top).max(1.0)
     };
     let rect = CanvasRect::new(CanvasPoint::new(left, top), CanvasSize::new(width, height));
-    let pos = CanvasPoint::new(
-        rect.origin.x + rect.size.width * origin.0,
-        rect.origin.y + rect.size.height * origin.1,
-    );
+    let pos = position_in_rect(rect, origin);
     (rect, pos, guides)
-}
-
-pub(super) const fn opposite_side(side: HandlePosition) -> HandlePosition {
-    side.opposite()
 }
 
 fn visible_alignment_candidates<S: GraphSource + ?Sized>(

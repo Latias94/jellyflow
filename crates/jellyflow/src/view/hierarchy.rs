@@ -334,6 +334,7 @@ impl CanvasView {
     }
 
     pub(super) fn recompute_visibility_and_folds<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.touch_scene();
         let mut changed = FxHashSet::default();
         self.rebuild_hierarchy_and_visibility(&mut changed);
         self.cached_content_bounds = None;
@@ -453,12 +454,14 @@ impl CanvasView {
         }
 
         // Sync spatial index & collect changed visibility nodes.
+        self.effectively_visible_nodes = 0;
         for (&id, node) in &self.nodes {
             let now = (node.effectively_visible, node.visible_ancestor_proxy);
             if prev_vis.get(&id).copied() != Some(now) {
                 changed_nodes.insert(id);
             }
             if node.effectively_visible {
+                self.effectively_visible_nodes += 1;
                 self.node_index.upsert(id, node.rect);
             } else {
                 self.node_index.remove(id);

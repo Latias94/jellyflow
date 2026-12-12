@@ -1,18 +1,28 @@
 //! Framework-neutral two-phase scene planning, split at the adapter's geometry flush.
 
+mod frame;
+mod hit;
+
 use std::borrow::Cow;
 
 use rustc_hash::FxHashSet;
 
 use crate::geometry::include_canvas_rect;
 use crate::model::{EdgeKind, EdgeMarkerKind, NodeSizing, normalized_origin};
-use crate::view::{NodeEmphasis, shared_edge_translation};
+use crate::view::{
+    NodeEmphasis, has_visual_override, shared_edge_translation, visual_node_ids,
+    visual_position_size,
+};
 use crate::{
     CachedEdgeRoute, CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeEndpoint, EdgeFacts,
     EdgeId, EdgePath, EdgePathAnchor, GraphPolicy, GraphSource, HandlePosition,
     InteractionPresentation, NodeId, PortId, ResizeHandle, ViewPoint, ViewRect, ViewSize,
     ViewportTransform,
 };
+
+pub(crate) use self::frame::minimap_panel;
+pub use self::frame::{FramePlan, MountPlan, NodeMeasurement, PortMeasurement};
+pub use self::hit::{HitPlan, HitTarget, NodeConnectHandleItem, OverlayId};
 
 /// The topmost canvas target, in visual layer order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,9 +114,6 @@ impl RenderLayoutOptions {
 
     #[must_use]
     pub fn resolve_lod(&self, zoom: f32) -> NodeLod {
-        if self.include_unmeasured_offscreen {
-            return NodeLod::Full;
-        }
         if self
             .overview_zoom_threshold
             .is_some_and(|t| t.is_finite() && t > 0.0 && zoom < t)
@@ -152,6 +159,8 @@ pub struct NodeLayoutItem {
     pub resizing: bool,
     /// Whether this item is showing an in-flight visual size animation from [`crate::LayoutAnimator`].
     pub animating_size: bool,
+    /// Whether this item is translated by an active drag or layout animation.
+    pub moving: bool,
     pub is_container: bool,
     pub collapsed: bool,
     pub collapsed_descendant_count: usize,
@@ -171,11 +180,12 @@ impl NodeLayoutItem {
     /// Returns whether this item is eligible to report canonical (`Full`, resting) measurements.
     #[must_use]
     pub const fn accepts_canonical_measurement(&self) -> bool {
-        matches!(self.lod, NodeLod::Full) && !self.resizing && !self.animating_size
+        matches!(self.lod, NodeLod::Full) && !self.resizing && !self.animating_size && !self.moving
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ResizeHandleItem {
     pub node: NodeId,
     pub handle: ResizeHandle,
@@ -195,6 +205,7 @@ pub struct EdgeLabelItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct BendHandleItem {
     pub edge: EdgeId,
     pub screen_pos: ViewPoint,
@@ -202,6 +213,7 @@ pub struct BendHandleItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ReconnectKnobItem {
     pub edge: EdgeId,
     pub endpoint: EdgeEndpoint,
@@ -223,7 +235,6 @@ pub struct RenderLayoutPlan {
     /// Visible edge candidates collected during Phase A so Phase B can reuse them on the same
     /// frame without re-querying the edge spatial index.
     pub visible_edges: Vec<EdgeId>,
-    pub(crate) scene_rev: u64,
     pub resize_handles: Vec<ResizeHandleItem>,
     pub edge_labels: Vec<EdgeLabelItem>,
     pub bend_handles: Vec<BendHandleItem>,
@@ -292,8 +303,22 @@ impl CanvasView {
         policy: &GraphPolicy,
         options: RenderLayoutOptions,
     ) -> RenderLayoutPlan {
+        let mut plan = self.build_node_layout(source, presentation, policy, options);
+        plan.visible_edges =
+            self.scene_edges(source, viewport_rect(options.viewport_size), presentation);
+        self.fill_edge_chrome(source, presentation, policy, options, &mut plan, true);
+        plan
+    }
+
+    fn build_node_layout<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        policy: &GraphPolicy,
+        options: RenderLayoutOptions,
+    ) -> RenderLayoutPlan {
         let viewport = self.viewport;
-        let view_rect = ViewRect::new(ViewPoint::default(), options.viewport_size);
+        let view_rect = viewport_rect(options.viewport_size);
         let lod = options.resolve_lod(viewport.zoom);
         let overview_mode = lod == NodeLod::Overview;
         let show_chrome = viewport.is_valid()
@@ -312,19 +337,13 @@ impl CanvasView {
             let margin = options.cull_margin_px.max(0.0);
             let mut ids = self.visible_nodes(source, view_rect, margin);
             let expanded = bounds.expand(margin / viewport.zoom).unwrap_or(bounds);
+            ids.retain(|&id| !has_visual_override(presentation, id));
             let mut seen: FxHashSet<NodeId> = ids.iter().copied().collect();
             let visible_count = ids.len();
-            for id in presentation
-                .dragging_nodes
-                .iter()
-                .copied()
-                .chain(presentation.resizing_node.map(|r| r.node))
-                .chain(presentation.node_visual_overrides.keys().copied())
-                .chain(presentation.node_size_overrides.keys().copied())
-            {
+            for id in visual_node_ids(presentation) {
                 if seen.insert(id)
-                    && self.is_node_effectively_visible(id)
-                    && live_node_rect(source, self, presentation, id)
+                    && self
+                        .effective_node_rect(id, presentation)
                         .is_some_and(|rect| rect.intersects(expanded))
                 {
                     ids.push(id);
@@ -369,16 +388,6 @@ impl CanvasView {
             };
             let resize = presentation.resizing_node.filter(|r| r.node == id);
             let canonical_pos = resize.map_or(node.pos, |r| r.pos);
-            let pos = if resize.is_some() {
-                canonical_pos
-            } else if presentation.dragging_nodes.contains(&id) {
-                canonical_pos.offset(presentation.drag_delta)
-            } else if let Some(&animated_pos) = presentation.node_visual_overrides.get(&id) {
-                animated_pos
-            } else {
-                canonical_pos
-            };
-
             let animated_size = if resize.is_none() {
                 presentation.node_size_overrides.get(&id).copied()
             } else {
@@ -393,13 +402,14 @@ impl CanvasView {
                 .map(|r| r.rect.size)
                 .or(animated_size)
                 .or_else(|| effective_sizing.explicit_size());
-            let known_size = if let Some(r) = resize {
-                r.rect.size
-            } else if let Some(sz) = animated_size {
-                sz
-            } else {
-                effective_sizing.resolve(self.node_size(id), self.default_node_size)
+            let Some(rect) = self.effective_node_rect(id, presentation) else {
+                continue;
             };
+            let pos = resize.map_or_else(
+                || visual_position_size(presentation, id, canonical_pos, rect.size).0,
+                |resize| resize.pos,
+            );
+            let known_size = rect.size;
             let origin = normalized_origin(node.origin);
             let layer = if measure_only {
                 NodeLayer::MeasureOnly
@@ -420,10 +430,7 @@ impl CanvasView {
                 explicit_size,
                 known_size,
                 screen_top_left: viewport
-                    .screen_point_for_canvas(CanvasPoint::new(
-                        pos.x - known_size.width * origin.0,
-                        pos.y - known_size.height * origin.1,
-                    ))
+                    .screen_point_for_canvas(rect.origin)
                     .unwrap_or_default(),
                 screen_size: ViewSize::new(
                     known_size.width * viewport.zoom,
@@ -435,6 +442,8 @@ impl CanvasView {
                 resizable: policy.node_resizable(&node),
                 resizing: resize.is_some(),
                 animating_size: animated_size.is_some(),
+                moving: presentation.dragging_nodes.contains(&id)
+                    || presentation.node_visual_overrides.contains_key(&id),
                 is_container: node.is_container,
                 collapsed: self.is_collapsed(id),
                 collapsed_descendant_count: self.collapsed_descendant_count(id),
@@ -460,30 +469,41 @@ impl CanvasView {
                     );
                 }
             }
-            let min_extent = options.min_resize_handle_extent_px;
             if !measure_only
                 && item_lod == NodeLod::Full
                 && item.selected
                 && item.resizable
-                && item.screen_size.is_positive_finite()
-                && min_extent.is_finite()
-                && item.screen_size.width >= min_extent.max(0.0)
-                && item.screen_size.height >= min_extent.max(0.0)
+                && shows_resize_handles(item.screen_rect(), options)
             {
-                push_resize_handles(&mut plan.resize_handles, item);
+                push_resize_handles(&mut plan.resize_handles, id, item.screen_rect());
             }
         }
 
-        // Elevate every actively dragged card above stationary cards while preserving internal z-order.
         if !presentation.dragging_nodes.is_empty() && plan.foreground_nodes.len() > 1 {
             plan.foreground_nodes
                 .sort_by_key(|item| presentation.dragging_nodes.contains(&item.id));
         }
+        plan
+    }
 
-        let scene_edges = self.scene_edges(source, view_rect, presentation);
-        plan.visible_edges = scene_edges.clone();
-        plan.scene_rev = self.scene_rev();
-        for edge in scene_edges {
+    fn fill_edge_chrome<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        policy: &GraphPolicy,
+        options: RenderLayoutOptions,
+        plan: &mut RenderLayoutPlan,
+        assign_emphasis: bool,
+    ) {
+        let emphasis_reach = assign_emphasis
+            .then(|| self.resolve_emphasis(source))
+            .flatten();
+        let viewport = self.viewport;
+        let view_rect = viewport_rect(options.viewport_size);
+        let show_chrome = viewport.is_valid()
+            && view_rect.is_positive_finite()
+            && !presentation.has_active_gesture();
+        for &edge in &plan.visible_edges {
             let Some(facts) = source.edge(edge) else {
                 continue;
             };
@@ -501,9 +521,13 @@ impl CanvasView {
                 .bending_edge
                 .filter(|b| b.edge == edge)
                 .map_or(facts.route, |b| b.route);
-            let has_bend_handle =
-                selected && !route.proxied && effective_route.supports_bend_handle();
-            if let Some(screen_pos) = viewport.screen_point_for_canvas(route.path.label.point) {
+            let has_bend_handle = !policy.is_read_only()
+                && selected
+                && !route.proxied
+                && effective_route.supports_bend_handle();
+            if let Some(screen_pos) = viewport.screen_point_for_canvas(route.path.label.point)
+                && hit::rect_contains(view_rect, screen_pos)
+            {
                 if show_chrome && hovered && !route.proxied {
                     plan.hovered_edge_midpoint = Some((edge, screen_pos));
                 }
@@ -539,7 +563,6 @@ impl CanvasView {
                 );
             }
         }
-        plan
     }
 
     /// Resolves paths and layer membership from post-flush measurements.
@@ -589,7 +612,7 @@ impl CanvasView {
                 facts
                     .target_anchor
                     .port_id()
-                    .map_or(0.0, |pid| self.target_border_backoff_px(source, pid))
+                    .map_or(0.0, |pid| self.target_border_backoff_px(pid, presentation))
             };
             let item = EdgePaintItem {
                 edge,
@@ -621,13 +644,7 @@ impl CanvasView {
         if !viewport.is_positive_finite() {
             return Vec::new();
         }
-        let mut active_nodes = FxHashSet::default();
-        active_nodes.extend(presentation.dragging_nodes.iter().copied());
-        if let Some(r) = presentation.resizing_node {
-            active_nodes.insert(r.node);
-        }
-        active_nodes.extend(presentation.node_visual_overrides.keys().copied());
-        active_nodes.extend(presentation.node_size_overrides.keys().copied());
+        let active_nodes: FxHashSet<_> = visual_node_ids(presentation).collect();
 
         let extra = (!active_nodes.is_empty()).then_some(&active_nodes);
         let mut edges = self.visible_edge_ids(source, viewport, extra);
@@ -652,17 +669,6 @@ impl CanvasView {
         let bend = presentation.bending_edge.filter(|b| b.edge == edge.id);
         let eff_src = self.visible_endpoint_or_proxy(edge.source)?;
         let eff_dst = self.visible_endpoint_or_proxy(edge.target)?;
-        let has_drag = (presentation.drag_delta.x != 0.0 || presentation.drag_delta.y != 0.0)
-            && (presentation.dragging_nodes.contains(&eff_src)
-                || presentation.dragging_nodes.contains(&eff_dst));
-        let has_resize = presentation
-            .resizing_node
-            .is_some_and(|r| r.node == eff_src || r.node == eff_dst);
-        let has_anim = presentation.node_visual_overrides.contains_key(&eff_src)
-            || presentation.node_visual_overrides.contains_key(&eff_dst)
-            || presentation.node_size_overrides.contains_key(&eff_src)
-            || presentation.node_size_overrides.contains_key(&eff_dst);
-
         let translation = |nid| {
             if presentation.resizing_node.is_some_and(|r| r.node == nid)
                 || presentation.node_size_overrides.contains_key(&nid)
@@ -676,9 +682,8 @@ impl CanvasView {
                 None
             }
         };
-        if !has_drag
-            && !has_resize
-            && !has_anim
+        if !has_visual_override(presentation, eff_src)
+            && !has_visual_override(presentation, eff_dst)
             && bend.is_none()
             && shared_edge_translation(edge, translation).is_none()
         {
@@ -689,17 +694,24 @@ impl CanvasView {
             source,
             edge,
             bend.map(|b| b.route),
-            |nid| live_node_rect(source, self, presentation, nid),
+            |nid| self.effective_node_rect(nid, presentation),
             translation,
         )
         .map(Cow::Owned)
     }
 
-    fn target_border_backoff_px<S: GraphSource + ?Sized>(&self, source: &S, port: PortId) -> f32 {
+    fn target_border_backoff_px(
+        &self,
+        port: PortId,
+        presentation: &InteractionPresentation,
+    ) -> f32 {
         let Some(geom) = self.port_geometry(port) else {
             return 0.0;
         };
-        let Some(node) = self.node_rect(source, geom.node) else {
+        let Some(node) = self.effective_node_rect(geom.node, presentation) else {
+            return 0.0;
+        };
+        let Some(geom) = self.port_geometry_for_rect(port, geom.node, node) else {
             return 0.0;
         };
         let r = geom.rect_in_node;
@@ -717,9 +729,17 @@ impl CanvasView {
     }
 }
 
-fn push_resize_handles(out: &mut Vec<ResizeHandleItem>, item: NodeLayoutItem) {
-    let ViewPoint { x, y } = item.screen_top_left;
-    let ViewSize { width, height } = item.screen_size;
+fn shows_resize_handles(rect: ViewRect, options: RenderLayoutOptions) -> bool {
+    let extent = options.min_resize_handle_extent_px;
+    rect.is_positive_finite()
+        && extent.is_finite()
+        && rect.size.width >= extent.max(0.0)
+        && rect.size.height >= extent.max(0.0)
+}
+
+fn push_resize_handles(out: &mut Vec<ResizeHandleItem>, node: NodeId, rect: ViewRect) {
+    let ViewPoint { x, y } = rect.origin;
+    let ViewSize { width, height } = rect.size;
     let mx = x + width * 0.5;
     let my = y + height * 0.5;
     out.extend(
@@ -734,7 +754,7 @@ fn push_resize_handles(out: &mut Vec<ResizeHandleItem>, item: NodeLayoutItem) {
             (ResizeHandle::Left, x, my),
         ]
         .map(|(handle, hx, hy)| ResizeHandleItem {
-            node: item.id,
+            node,
             handle,
             screen_pos: ViewPoint::new(hx, hy),
         }),
@@ -788,36 +808,8 @@ fn reconnecting_edge(presentation: &InteractionPresentation) -> Option<EdgeId> {
         .and_then(|preview| preview.reconnecting_edge)
 }
 
-fn live_node_rect<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    presentation: &InteractionPresentation,
-    node: NodeId,
-) -> Option<CanvasRect> {
-    if let Some(resize) = presentation.resizing_node.filter(|r| r.node == node) {
-        return Some(resize.rect);
-    }
-    let rect = view.node_rect(source, node)?;
-    let anim_size = presentation.node_size_overrides.get(&node).copied();
-    let pos_override = presentation.node_visual_overrides.get(&node).copied();
-    if presentation.dragging_nodes.contains(&node) {
-        rect.translated(presentation.drag_delta)
-    } else if anim_size.is_some() || pos_override.is_some() {
-        let facts = source.node(node)?;
-        let pos = pos_override.unwrap_or(facts.pos);
-        let size = anim_size.unwrap_or(rect.size);
-        let origin = normalized_origin(facts.origin);
-        let out = CanvasRect::new(
-            CanvasPoint::new(
-                pos.x - size.width * origin.0,
-                pos.y - size.height * origin.1,
-            ),
-            size,
-        );
-        out.is_positive_finite().then_some(out)
-    } else {
-        Some(rect)
-    }
+fn viewport_rect(size: ViewSize) -> ViewRect {
+    ViewRect::new(ViewPoint::default(), size)
 }
 
 // ---------------------------------------------------------------------------
@@ -870,19 +862,14 @@ impl MiniMapProjection {
         presentation: &InteractionPresentation,
         canvas_viewport_size: ViewSize,
     ) -> Option<CanvasRect> {
-        let has_live_motion = !presentation.dragging_nodes.is_empty()
-            || presentation.resizing_node.is_some()
-            || !presentation.node_visual_overrides.is_empty()
-            || !presentation.node_size_overrides.is_empty();
+        let has_live_motion = visual_node_ids(presentation).next().is_some();
 
         let content = if !has_live_motion {
             view.content_bounds(source, false)
         } else {
             let mut acc = None::<CanvasRect>;
             for &id in &view.draw_order {
-                if view.is_node_effectively_visible(id)
-                    && let Some(rect) = live_node_rect(source, view, presentation, id)
-                {
+                if let Some(rect) = view.effective_node_rect(id, presentation) {
                     include_canvas_rect(&mut acc, rect);
                 }
             }
@@ -1033,8 +1020,7 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
         let Some(node) = source.node(id) else {
             continue;
         };
-        let Some(rect) = live_node_rect(source, view, presentation, id).filter(|r| r.is_finite())
-        else {
+        let Some(rect) = view.effective_node_rect(id, presentation) else {
             continue;
         };
         let is_container = node.z_index < 0 || node.is_container;
@@ -1071,8 +1057,8 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
                 return;
             }
             let (Some(src_rect), Some(dst_rect)) = (
-                live_node_rect(source, view, presentation, eff_src),
-                live_node_rect(source, view, presentation, eff_dst),
+                view.effective_node_rect(eff_src, presentation),
+                view.effective_node_rect(eff_dst, presentation),
             ) else {
                 return;
             };

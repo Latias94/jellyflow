@@ -1,0 +1,304 @@
+//! Shared canvas presets and behavior settings.
+
+use crate::{
+    CanvasRect, CanvasSize, ChildDropZoneMode, DropMergeMode, DropPolicy, EdgeKind, InputBindings,
+    InputPreset, RenderLayoutOptions, ViewPoint, ViewSize, ViewportConstraints, ViewportTransform,
+    ZoomRange, constrain_viewport,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct GestureSettings {
+    pub node_drag_threshold_px: f32,
+    pub connection_drag_threshold_px: f32,
+    pub canvas_drag_threshold_px: f32,
+    pub auto_pan_band_px: f32,
+    pub auto_pan_speed_px_per_sec: f32,
+    pub grid_snap: Option<CanvasSize>,
+    pub alignment_snap_px: Option<f32>,
+    pub nudge_step_canvas: f32,
+    pub min_node_size: CanvasSize,
+    pub carry_container_members: bool,
+    pub carry_branch_subtree: bool,
+    /// Header height in canvas units. `None` allows dragging from the whole frame.
+    pub container_drag_header_height: Option<f32>,
+    pub container_drag_border_px: f32,
+}
+
+impl Default for GestureSettings {
+    fn default() -> Self {
+        Self {
+            node_drag_threshold_px: 4.0,
+            connection_drag_threshold_px: 4.0,
+            canvas_drag_threshold_px: 5.0,
+            auto_pan_band_px: 36.0,
+            auto_pan_speed_px_per_sec: 420.0,
+            grid_snap: None,
+            alignment_snap_px: Some(6.0),
+            nudge_step_canvas: 10.0,
+            min_node_size: CanvasSize::new(120.0, 64.0),
+            carry_container_members: true,
+            carry_branch_subtree: false,
+            container_drag_header_height: Some(36.0),
+            container_drag_border_px: 8.0,
+        }
+    }
+}
+
+impl GestureSettings {
+    /// Tests the top header and screen-pixel border of a draggable container.
+    #[must_use]
+    pub fn hits_container_drag_handle(
+        self,
+        rect: CanvasRect,
+        view_pos: ViewPoint,
+        viewport: ViewportTransform,
+    ) -> bool {
+        let Some(header) = self.container_drag_header_height else {
+            return true;
+        };
+        let Some(pos) = view_pos.to_canvas_point(viewport) else {
+            return false;
+        };
+        let header = if header.is_finite() {
+            header.max(0.0)
+        } else {
+            0.0
+        };
+        let border = if self.container_drag_border_px.is_finite() {
+            self.container_drag_border_px.max(0.0) / viewport.zoom
+        } else {
+            0.0
+        };
+        rect.contains_point(pos)
+            && (pos.y <= rect.top() + header.max(border)
+                || pos.x <= rect.left() + border
+                || pos.x >= rect.right() - border
+                || pos.y >= rect.bottom() - border)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CameraSettings {
+    pub zoom_range: ZoomRange,
+    pub constraints: ViewportConstraints,
+    pub fit_view_padding_px: f32,
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self {
+            zoom_range: ZoomRange::default(),
+            constraints: ViewportConstraints::unconstrained(),
+            fit_view_padding_px: 48.0,
+        }
+    }
+}
+
+impl CameraSettings {
+    pub(crate) fn constrain(self, target: ViewportTransform) -> Option<ViewportTransform> {
+        if !target.is_valid() {
+            return None;
+        }
+        constrain_viewport(
+            ViewportTransform {
+                zoom: self.zoom_range.clamp(target.zoom),
+                ..target
+            },
+            self.constraints,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectTriggerMode {
+    DragOnly,
+    ClickOrDrag,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EmptyWireDropPolicy {
+    Cancel,
+    EmitWireDrop,
+    /// Disconnects an existing edge when a reconnect drag finishes over empty space.
+    Disconnect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ConnectionPolicy {
+    pub acquire_radius_px: f32,
+    pub release_radius_px: f32,
+    pub default_port_edge_kind: EdgeKind,
+    pub default_node_edge_kind: EdgeKind,
+    pub port_trigger: ConnectTriggerMode,
+    pub node_handle_trigger: ConnectTriggerMode,
+    pub empty_wire_drop: EmptyWireDropPolicy,
+    pub show_node_connect_handles: bool,
+    pub node_connect_handle_offset_px: f32,
+    pub node_connect_handle_radius_px: f32,
+    pub node_connect_handle_hit_radius_px: f32,
+}
+
+impl Default for ConnectionPolicy {
+    fn default() -> Self {
+        Self {
+            acquire_radius_px: 20.0,
+            release_radius_px: 26.0,
+            default_port_edge_kind: EdgeKind::Flow,
+            default_node_edge_kind: EdgeKind::Reference,
+            port_trigger: ConnectTriggerMode::ClickOrDrag,
+            node_handle_trigger: ConnectTriggerMode::DragOnly,
+            empty_wire_drop: EmptyWireDropPolicy::EmitWireDrop,
+            show_node_connect_handles: false,
+            node_connect_handle_offset_px: 16.0,
+            node_connect_handle_radius_px: 4.0,
+            node_connect_handle_hit_radius_px: 8.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TextDragPolicy {
+    #[default]
+    SelectText,
+    DragCardUnlessEditing,
+    SelectWithModifier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct SceneSettings {
+    pub compact_zoom: Option<f32>,
+    pub overview_zoom: Option<f32>,
+    pub overscan_px: f32,
+    pub min_node_hit_size_px: Option<f32>,
+    pub min_measured_port_hit_size_px: Option<f32>,
+    pub handle_hit_radius_px: f32,
+    pub edge_pick_radius_px: f32,
+    pub minimap_min_viewport: ViewSize,
+    pub minimap_size: ViewSize,
+    pub minimap_margin_px: f32,
+    pub include_unmeasured_offscreen: bool,
+    pub include_unlabeled_edge_labels: bool,
+}
+
+impl Default for SceneSettings {
+    fn default() -> Self {
+        Self {
+            compact_zoom: None,
+            overview_zoom: None,
+            overscan_px: 128.0,
+            min_node_hit_size_px: None,
+            min_measured_port_hit_size_px: None,
+            handle_hit_radius_px: 9.0,
+            edge_pick_radius_px: 12.0,
+            minimap_min_viewport: ViewSize::new(420.0, 260.0),
+            minimap_size: ViewSize::new(196.0, 126.0),
+            minimap_margin_px: 8.0,
+            include_unmeasured_offscreen: false,
+            include_unlabeled_edge_labels: false,
+        }
+    }
+}
+
+impl SceneSettings {
+    #[must_use]
+    pub fn layout_options(self, viewport_size: ViewSize) -> RenderLayoutOptions {
+        RenderLayoutOptions::default()
+            .with_viewport_size(viewport_size)
+            .with_cull_margin(self.overscan_px)
+            .with_lod_thresholds(self.compact_zoom, self.overview_zoom)
+            .with_include_unmeasured_offscreen(self.include_unmeasured_offscreen)
+            .with_include_unlabeled_edge_labels(self.include_unlabeled_edge_labels)
+    }
+}
+
+/// The complete input, camera, interaction, and scene policy for one canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CanvasProfile {
+    pub bindings: InputBindings,
+    pub gestures: GestureSettings,
+    pub camera: CameraSettings,
+    pub connection: ConnectionPolicy,
+    pub drop: DropPolicy,
+    pub text: TextDragPolicy,
+    pub scene: SceneSettings,
+}
+
+impl Default for CanvasProfile {
+    fn default() -> Self {
+        Self::spatial_hypertext()
+    }
+}
+
+impl CanvasProfile {
+    #[must_use]
+    pub fn spatial_hypertext() -> Self {
+        Self {
+            bindings: InputBindings::for_preset(InputPreset::Dify),
+            gestures: GestureSettings::default(),
+            camera: CameraSettings::default(),
+            connection: ConnectionPolicy {
+                show_node_connect_handles: true,
+                empty_wire_drop: EmptyWireDropPolicy::Cancel,
+                ..ConnectionPolicy::default()
+            },
+            drop: DropPolicy {
+                merge_mode: DropMergeMode::Disabled,
+                child_zone: ChildDropZoneMode::ExternalSideBadge {
+                    width_px: 88.0,
+                    height_px: 32.0,
+                    gap_px: 10.0,
+                },
+                enable_sibling_reorder: false,
+                single_node_reparent_only: true,
+                single_node_merge_only: true,
+                ..DropPolicy::default()
+            },
+            text: TextDragPolicy::DragCardUnlessEditing,
+            scene: SceneSettings::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn mindmap() -> Self {
+        let mut profile = Self::spatial_hypertext();
+        profile.gestures.carry_branch_subtree = true;
+        profile.drop.merge_mode = DropMergeMode::AltOnly;
+        profile.drop.child_zone = ChildDropZoneMode::BodyEdgeRatio(0.36);
+        profile.drop.enable_sibling_reorder = true;
+        profile.scene.compact_zoom = Some(0.50);
+        profile.scene.overview_zoom = Some(0.28);
+        profile
+    }
+
+    #[must_use]
+    pub fn workflow() -> Self {
+        let mut profile = Self::spatial_hypertext();
+        profile.bindings.branch_shortcuts = false;
+        profile.drop.child_zone = ChildDropZoneMode::Disabled;
+        profile.drop.enable_edge_splice = true;
+        profile.drop.edge_splice_radius_px = 22.0;
+        profile.connection = ConnectionPolicy::default();
+        profile.text = TextDragPolicy::SelectText;
+        profile
+    }
+
+    #[must_use]
+    pub fn shader_graph() -> Self {
+        let mut profile = Self::workflow();
+        profile.bindings = InputBindings::for_preset(InputPreset::Blueprint);
+        profile.drop.edge_splice_radius_px = 26.0;
+        profile.connection.acquire_radius_px = 18.0;
+        profile.connection.port_trigger = ConnectTriggerMode::DragOnly;
+        profile.scene.edge_pick_radius_px = 14.0;
+        profile.scene.min_node_hit_size_px = Some(30.0);
+        profile
+    }
+}

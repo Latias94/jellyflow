@@ -7,16 +7,12 @@ use crate::geometry::{CanvasPoint, CanvasRect};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{EdgeAnchor, EdgeRoute, FloatingStrategy, HandlePosition};
 use crate::routing::{
-    DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
-    EdgeFlattenOptions, EdgePosition, flatten_edge_path, handle_anchor_position,
-    resolve_anchor_position, resolve_edge_path_ex,
+    DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeFlattenOptions,
+    EdgePosition, flatten_edge_path, resolve_anchor_position, resolve_edge_path_ex,
 };
 use crate::store::{EdgeFacts, GraphSource};
 
-use super::geometry::sizes_close;
 use super::{CachedEdgeRoute, CanvasView, EdgeRouteFingerprint};
-
-const SYNC_GEOMETRY_EPSILON: f32 = 1e-3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ParallelAnchor {
@@ -40,6 +36,21 @@ impl ParallelAnchor {
 pub(super) type ParallelPair = (ParallelAnchor, ParallelAnchor);
 
 impl CanvasView {
+    pub(crate) fn incident_route_ids(
+        &self,
+        nodes: impl Iterator<Item = NodeId>,
+    ) -> FxHashSet<EdgeId> {
+        nodes
+            .flat_map(|id| {
+                self.node_route_edges
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+            })
+            .collect()
+    }
+
     /// Borrows a cached route for `edge`.
     #[must_use]
     pub fn edge_route(&self, edge: EdgeId) -> Option<&CachedEdgeRoute> {
@@ -111,22 +122,12 @@ impl CanvasView {
         };
 
         let src_port_anchor = src_anchor_spec.port_id().and_then(|pid| {
-            self.resolved_port_anchor_for_rect(
-                source,
-                pid,
-                eff_src,
-                src_rect,
-                delta_for_node(eff_src),
-            )
+            self.port_geometry_for_rect(pid, eff_src, src_rect)
+                .map(|port| port.anchor)
         });
         let dst_port_anchor = dst_anchor_spec.port_id().and_then(|pid| {
-            self.resolved_port_anchor_for_rect(
-                source,
-                pid,
-                eff_dst,
-                dst_rect,
-                delta_for_node(eff_dst),
-            )
+            self.port_geometry_for_rect(pid, eff_dst, dst_rect)
+                .map(|port| port.anchor)
         });
 
         let src_fallback = src_anchor_spec
@@ -195,43 +196,6 @@ impl CanvasView {
                 .interaction_width
                 .unwrap_or(DEFAULT_EDGE_INTERACTION_WIDTH),
         })
-    }
-
-    fn resolved_port_anchor_for_rect<S: GraphSource + ?Sized>(
-        &self,
-        source: &S,
-        port_id: PortId,
-        node_id: NodeId,
-        live_rect: CanvasRect,
-        pure_translation: Option<CanvasPoint>,
-    ) -> Option<EdgeEndpointPosition> {
-        if let Some(cached) = self.port_geometry.get(&port_id)
-            && cached.geometry.node == node_id
-        {
-            if let Some(delta) = pure_translation {
-                let mut anchor = cached.geometry.anchor;
-                anchor.point = anchor.point.offset(delta);
-                return anchor.point.is_finite().then_some(anchor);
-            }
-            if let Some(orig) = self.nodes.get(&node_id).map(|n| n.rect)
-                && sizes_close(orig.size, live_rect.size, SYNC_GEOMETRY_EPSILON)
-            {
-                let delta = CanvasPoint::new(
-                    live_rect.origin.x - orig.origin.x,
-                    live_rect.origin.y - orig.origin.y,
-                );
-                let mut anchor = cached.geometry.anchor;
-                anchor.point = anchor.point.offset(delta);
-                return anchor.point.is_finite().then_some(anchor);
-            }
-            // During live node resize, project port proportionally along its side on `live_rect`.
-            let side = cached.geometry.anchor.position;
-            return handle_anchor_position(live_rect, None, side);
-        }
-        let side = source
-            .port(port_id)
-            .map_or(HandlePosition::Right, |p| p.resolved_side());
-        handle_anchor_position(live_rect, None, side)
     }
 
     /// Computes a live edge route when a nonzero `delta` translates an effective endpoint
@@ -308,7 +272,7 @@ impl CanvasView {
         }
     }
 
-    pub(super) fn resolve_effective_edge_endpoints(
+    pub(crate) fn resolve_effective_edge_endpoints(
         &self,
         edge: &EdgeFacts<'_>,
     ) -> (Option<NodeId>, Option<NodeId>, bool) {

@@ -122,6 +122,7 @@ impl CanvasView {
             return false;
         }
         self.emphasis_mode = mode;
+        self.touch_scene();
         true
     }
 

@@ -1,4 +1,5 @@
 mod clipboard;
+mod delta;
 mod history;
 mod ops;
 mod source;
@@ -36,20 +37,26 @@ pub struct GraphRevisions {
     pub content: u64,
 }
 
-/// Optional fine-grained mutation hint for `O(dirty)` view synchronization via
-/// [`crate::CanvasView::sync_delta`].
+/// Net document changes for incremental view synchronization via [`crate::CanvasView::sync_delta`].
+///
+/// Dirty IDs refer to surviving records whose facts changed. Added, removed, and dirty lists are
+/// disjoint for each record type. A node change can invalidate incident routes even when their edge
+/// records do not appear in `dirty_edges`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GraphDelta {
+    pub added_nodes: Vec<NodeId>,
     pub dirty_nodes: Vec<NodeId>,
     pub removed_nodes: Vec<NodeId>,
+    pub added_edges: Vec<EdgeId>,
     pub dirty_edges: Vec<EdgeId>,
     pub removed_edges: Vec<EdgeId>,
+    /// Whether node membership, branch order, fold state, or container ownership changed.
     pub hierarchy_changed: bool,
 }
 
 /// Read-only projection of one node for renderer-neutral view, layout, and interaction queries.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct NodeFacts<'a> {
     pub id: NodeId,
@@ -87,7 +94,7 @@ pub struct PortFacts<'a> {
 }
 
 /// Read-only projection of one edge.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeFacts<'a> {
     pub id: EdgeId,
@@ -120,6 +127,11 @@ pub trait GraphSource {
 
     /// Optional split revision counters enabling `O(1)` no-op syncs and content-only fast paths.
     fn revisions(&self) -> Option<GraphRevisions>;
+
+    /// Document policy shared by scene planning, interaction, and command validation.
+    fn policy(&self) -> GraphPolicy {
+        GraphPolicy::default()
+    }
 
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>>;
     fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>));
@@ -240,6 +252,9 @@ pub enum GraphChange {
         node: NodeId,
         in_anchor: EdgeAnchor,
         out_anchor: EdgeAnchor,
+        /// Allows replacement of occupied single-capacity connections when the policy permits it.
+        #[serde(default)]
+        allow_replace_existing: bool,
     },
     /// Atomically dissolves `node` (`A -> node -> B` becomes `A -> B`, promoting branch children
     /// and container members to the dissolved node's parent/container).
@@ -259,10 +274,15 @@ pub enum GraphChange {
 
 /// Version-stamped batch of [`GraphChange`] items emitted by an interactive gesture.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ChangeBatch {
-    /// Topology revision observed when the gesture started (allows controlled stores to detect
-    /// concurrent edits cleanly).
-    pub base_topology_rev: Option<u64>,
+    /// Document on which the command was based, when known.
+    pub source_id: Option<GraphId>,
+    /// Topology revision the command depends on, when known.
+    #[serde(alias = "base_topology_rev")]
+    pub expected_topology_rev: Option<u64>,
+    /// Geometry revision the command depends on, when known.
+    pub expected_geometry_rev: Option<u64>,
     pub changes: Vec<GraphChange>,
 }
 
@@ -276,21 +296,74 @@ pub struct ChangeSummary {
     pub removed_nodes: Vec<NodeId>,
 }
 
-/// Structured receipt returned after applying a [`ChangeBatch`] so UI adapters and external
-/// observers (such as a PDF reader) know whether edits succeeded or were rejected.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// Why a user command was rejected without changing the document or undo history.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub struct ChangeApplyReport {
-    pub applied: bool,
+pub enum CommitError {
+    #[error("stale document (expected {expected}, actual {actual})")]
+    StaleDocument { expected: GraphId, actual: GraphId },
+    #[error(
+        "stale graph revision (topology expected {expected_topology:?}, actual {actual_topology}, geometry expected {expected_geometry:?}, actual {actual_geometry})"
+    )]
+    StaleRevision {
+        expected_topology: Option<u64>,
+        actual_topology: u64,
+        expected_geometry: Option<u64>,
+        actual_geometry: u64,
+    },
+    #[error("document is read-only")]
+    ReadOnly,
+    #[error("node {0} cannot be deleted under the current policy")]
+    NotDeletable(NodeId),
+    #[error("splice would replace existing edge {existing_edge}")]
+    SpliceWouldReplaceEdge { existing_edge: EdgeId },
+    #[error("{0}")]
+    Validation(String),
+    #[error("{0}")]
+    Store(String),
+}
+
+/// Committed changes and post-commit revisions for one document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChangeReceipt {
+    pub document: GraphId,
+    pub revisions: GraphRevisions,
+    pub delta: GraphDelta,
     pub summary: ChangeSummary,
-    pub error: Option<String>,
+    /// Whether the target needs a full view resync because it could not report precise changes.
+    pub full_resync: bool,
+}
+
+/// Result of an atomic command batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "return the receipt without an extra allocation"
+)]
+pub enum ApplyOutcome {
+    Applied(ChangeReceipt),
+    Noop,
+    Rejected(CommitError),
+}
+
+/// Result of pasting from a target's clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PasteOutcome {
+    Inserted {
+        nodes: Vec<NodeId>,
+        edges: Vec<EdgeId>,
+    },
+    Empty,
+    Rejected(CommitError),
 }
 
 /// Renderer-neutral write/command contract shared by all UI adapters (`gpui-kit`, `egui`, `iced`,
 /// web). Implemented directly for [`GraphStore`] (uncontrolled mode) or any controlled host domain.
+/// Targets should validate each batch with [`ChangeBatch::validate`] before applying it atomically.
 pub trait GraphCommandTarget: GraphSource {
-    fn policy(&self) -> GraphPolicy;
-
     /// Optional custom domain connection validator evaluated after structural policy checks.
     fn validate_custom_connection(
         &self,
@@ -301,7 +374,7 @@ pub trait GraphCommandTarget: GraphSource {
         Ok(())
     }
 
-    fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ChangeApplyReport;
+    fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome;
 
     fn undo(&mut self) -> bool {
         false
@@ -315,8 +388,13 @@ pub trait GraphCommandTarget: GraphSource {
         false
     }
 
-    fn paste_clipboard(&mut self, _offset: CanvasPoint) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
-        None
+    /// Pastes once. The target owns the paste count and applies `step` for each successive paste.
+    fn paste_clipboard(&mut self, _step: CanvasPoint) -> PasteOutcome {
+        if self.policy().is_read_only() {
+            PasteOutcome::Rejected(CommitError::ReadOnly)
+        } else {
+            PasteOutcome::Empty
+        }
     }
 
     fn duplicate_selection(
@@ -353,8 +431,12 @@ pub enum StoreError {
         edge: EdgeId,
         endpoint: EdgeEndpoint,
     },
-    #[error("stale topology revision: expected {expected}, actual {actual}")]
-    StaleRevision { expected: u64, actual: u64 },
+    #[error("document is read-only")]
+    ReadOnly,
+    #[error("node {0} cannot be deleted under the current policy")]
+    NotDeletable(NodeId),
+    #[error("splice would replace existing edge {existing_edge}")]
+    SpliceWouldReplaceEdge { existing_edge: EdgeId },
     #[error(transparent)]
     ConnectionRejected(#[from] ConnectionRejection),
     #[error("graph validation failed with {0} error(s)")]
@@ -379,6 +461,10 @@ type StoreValidator<N, E, P> = Box<
 >;
 
 /// Owned, synchronous, undo-capable graph store (uncontrolled mode).
+///
+/// [`GraphCommandTarget`] is the user command boundary and enforces the document policy. Hosts can
+/// use trusted maintenance methods such as [`Self::mutate`], [`Self::replace_graph`], or direct
+/// geometry setters to update their own document independently of canvas permissions.
 pub struct GraphStore<N = (), E = (), P = ()> {
     graph: Graph<N, E, P>,
     index: GraphIndex,
@@ -539,6 +625,9 @@ impl<N, E, P> GraphStore<N, E, P> {
         b: PortId,
         ignoring_edge: Option<EdgeId>,
     ) -> ConnectionDecision {
+        if self.policy.is_read_only() {
+            return ConnectionDecision::Rejected(ConnectionRejection::ReadOnly);
+        }
         let Some(pa) = self.graph.ports.get(&a) else {
             return ConnectionDecision::Rejected(ConnectionRejection::MissingPort(a));
         };
@@ -562,7 +651,9 @@ impl<N, E, P> GraphStore<N, E, P> {
         self.index = GraphIndex::rebuild(&self.graph);
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.bump_revision(RevisionBump::Topology);
+        for bump in RevisionBump::ALL {
+            self.bump_revision(bump);
+        }
         Ok(())
     }
 }

@@ -1,176 +1,87 @@
 use std::collections::BTreeSet;
 
-use crate::geometry::{CanvasPoint, CanvasRect, ViewPoint};
+use crate::geometry::{CanvasPoint, CanvasRect};
 use crate::ids::{EdgeId, NodeId};
+use crate::input::{CanvasEffects, PointerSample};
 use crate::policy::GraphPolicy;
+use crate::scene::HitTarget;
 use crate::store::GraphSource;
 use crate::view::{CanvasView, Selection, SelectionMode};
 
-use super::{
-    CanvasController, CanvasEvent, CanvasPressAction, ChangeOrigin, InteractionMode,
-    InteractionOutput, edge_effectively_visible,
-};
+use super::{CanvasController, CanvasPressAction, InteractionMode, edge_effectively_visible};
 
 impl CanvasController {
-    /// Selects and raises `node` without starting a drag gesture.
-    pub fn select_node_only<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        view: &mut CanvasView,
-        node: NodeId,
-        selection_mode: SelectionMode,
-        policy: &GraphPolicy,
-    ) -> InteractionOutput {
-        let mut needs_redraw = !self.is_idle();
-        self.mode = InteractionMode::Idle;
-        let Some(facts) = source.node(node) else {
-            return InteractionOutput {
-                cursor: self.cursor_hint(),
-                needs_redraw,
-                ..InteractionOutput::default()
-            };
-        };
-        let mut events = Vec::new();
-        if policy.node_selectable(&facts) && view.is_node_effectively_visible(node) {
-            let before = view.selection.clone();
-            view.selection.select_node(node, selection_mode);
-            if view.selection != before {
-                needs_redraw = true;
-                events.push(CanvasEvent::SelectionChanged {
-                    selection: view.selection.clone(),
-                    origin: ChangeOrigin::User,
-                });
-            }
-            if view.bring_to_front(node) {
-                needs_redraw = true;
-            }
-        }
-        InteractionOutput {
-            events,
-            cursor: self.cursor_hint(),
-            needs_redraw,
-            ..InteractionOutput::default()
-        }
-    }
-
-    /// Handles pointer press on empty canvas background.
+    /// Starts a canvas gesture from the interaction target already resolved by the engine.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_canvas_pointer_down<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &mut CanvasView,
-        pos: ViewPoint,
+        sample: PointerSample,
         action: CanvasPressAction,
         selection_mode: SelectionMode,
         policy: &GraphPolicy,
-    ) -> InteractionOutput {
-        if matches!(self.mode, InteractionMode::Connecting { .. }) {
-            self.mode = InteractionMode::Idle;
-            return InteractionOutput {
-                cursor: self.cursor_hint(),
-                needs_redraw: true,
-                ..InteractionOutput::default()
-            };
+        target: HitTarget,
+    ) -> CanvasEffects {
+        if action == CanvasPressAction::CutEdges && policy.is_read_only() {
+            return self.reject_read_only();
         }
-
-        if action == CanvasPressAction::Pan {
-            if !pos.is_finite() {
-                return self.idle_output();
+        if action == CanvasPressAction::SelectOrMarquee && self.is_connecting() {
+            return self.cancel();
+        }
+        let pos = sample.view_pos;
+        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
+            return self.idle_output();
+        };
+        let container = match target {
+            HitTarget::Node(id)
+                if source
+                    .node(id)
+                    .is_some_and(|node| node.is_container || node.z_index < 0) =>
+            {
+                Some(id)
             }
-            let had_hover = self.set_hover(None, None, None);
-            self.mode = InteractionMode::Panning { last_view: pos };
-            return InteractionOutput {
-                cursor: self.cursor_hint(),
-                needs_redraw: had_hover,
-                ..InteractionOutput::default()
-            };
-        }
-
-        if action == CanvasPressAction::Lasso {
-            let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
-                return self.idle_output();
-            };
-            let had_hover = self.set_hover(None, None, None);
-            self.mode = InteractionMode::PendingLasso {
+            _ => None,
+        };
+        let replaced = !self.is_idle();
+        let had_hover = self.set_hover(None, None, None);
+        self.mode = match action {
+            CanvasPressAction::Pan => InteractionMode::Panning { last_view: pos },
+            CanvasPressAction::Lasso => InteractionMode::PendingLasso {
                 start_view: pos,
                 start_canvas,
                 selection_mode,
                 baseline: view.selection.clone(),
-            };
-            return InteractionOutput {
-                cursor: self.cursor_hint(),
-                needs_redraw: had_hover,
-                ..InteractionOutput::default()
-            };
-        }
-
-        if action == CanvasPressAction::CutEdges {
-            let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
-                return self.idle_output();
-            };
-            self.set_hover(None, None, None);
-            let mut hit_edges = BTreeSet::new();
-            if let Some(eid) = view.pick_edge(source, pos, self.config.edge_pick_radius_px * 0.5)
-                && !view.is_edge_proxied(eid)
-                && source.edge(eid).is_some_and(|e| {
-                    edge_effectively_visible(view, &e) && policy.edge_deletable(&e)
-                })
-            {
-                hit_edges.insert(eid);
+                container,
+            },
+            CanvasPressAction::CutEdges => {
+                let mut hit_edges = BTreeSet::new();
+                if let HitTarget::Edge(id) = target
+                    && !view.is_edge_proxied(id)
+                    && source.edge(id).is_some_and(|edge| {
+                        edge_effectively_visible(view, &edge) && policy.edge_deletable(&edge)
+                    })
+                {
+                    hit_edges.insert(id);
+                }
+                InteractionMode::CuttingEdges {
+                    polyline: vec![start_canvas],
+                    hit_edges,
+                }
             }
-            self.mode = InteractionMode::CuttingEdges {
-                current_view: pos,
-                polyline: vec![start_canvas],
-                hit_edges,
-                base_topology_rev: source.revisions().map(|r| r.topology),
-            };
-            return InteractionOutput {
-                cursor: self.cursor_hint(),
-                needs_redraw: true,
-                ..InteractionOutput::default()
-            };
-        }
-
-        if let Some(edge_id) = view.pick_edge(source, pos, self.config.edge_pick_radius_px)
-            && let Some(edge) = source.edge(edge_id)
-            && edge_effectively_visible(view, &edge)
-            && policy.edge_selectable(&edge)
-        {
-            let before = view.selection.clone();
-            view.selection.select_edge(edge_id, selection_mode);
-            self.mode = InteractionMode::Idle;
-            let mut events = vec![CanvasEvent::EdgeClicked {
-                edge: edge_id,
-                view_pos: pos,
-            }];
-            if view.selection != before {
-                events.push(CanvasEvent::SelectionChanged {
-                    selection: view.selection.clone(),
-                    origin: ChangeOrigin::User,
-                });
-            }
-            return InteractionOutput {
-                events,
-                cursor: self.cursor_hint(),
-                needs_redraw: true,
-                ..InteractionOutput::default()
-            };
-        }
-
-        let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
-            return self.idle_output();
+            CanvasPressAction::SelectOrMarquee => InteractionMode::PendingMarquee {
+                start_view: pos,
+                start_canvas,
+                selection_mode,
+                baseline: view.selection.clone(),
+                container,
+            },
         };
-        let baseline = view.selection.clone();
-        let had_hover = self.set_hover(None, None, None);
-        self.mode = InteractionMode::PendingMarquee {
-            start_view: pos,
-            start_canvas,
-            selection_mode,
-            baseline,
-        };
-        InteractionOutput {
-            cursor: self.cursor_hint(),
-            needs_redraw: had_hover,
-            ..InteractionOutput::default()
+        self.track_pointer(sample, view.viewport);
+        CanvasEffects {
+            redraw: had_hover || replaced || action == CanvasPressAction::CutEdges,
+            needs_tick: self.auto_pan_active(view, sample),
+            ..self.idle_output()
         }
     }
 }
