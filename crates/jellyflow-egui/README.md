@@ -11,7 +11,7 @@ Live interactive playground: <https://frankorz.com/jellyflow/demo/>
 - **Interactive node content**: `ctx.nodrag_response` gives buttons and inline editors their egui hit area. `ctx.selectable_text` follows the canvas profile's `TextDragPolicy`.
 - **Multi-touch & AccessKit accessibility**: native two-finger pan & pinch-zoom (`egui::MultiTouchInfo`) with automatic single-pointer drag cancellation, plus semantic AccessKit/ARIA widget metadata (`ctx.set_accessible_label`, `ctx.track_port_labeled`, canvas `Role::Region`).
 - **Semantic drag-and-drop**: `FlowCanvasCallbacks::before_drop` can extend or reject a drop's change batch before commit. Read the engine's `FlowCanvasResponse::events` or use `FlowCanvasResponse::external_drop()` for a palette payload.
-- **Full v1 + Wave 5 interaction parity**:
+- **Full interaction parity**:
   - Shared presets (`with_spatial_preset`, `with_mindmap_preset`, `with_shader_graph_preset`, `with_workflow_preset`)
   - Typed per-edge colors, two-tone gradients, marching-dash flow animation (`EdgeStyleResolver`), live port compatibility (`ctx.port_compatibility`), Knife Cut, atomic drop-on-edge splicing (`EdgeSpliceResolver`), `DissolveNode`, `EmphasisMode`, semantic `MiniMapStyleResolver`
   - `Shift` axis-lock drag / aspect-lock resize and `Alt` snap bypass

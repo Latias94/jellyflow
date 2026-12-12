@@ -8,4 +8,4 @@ Headless Rust node-graph engine for typed editors and native UI adapters. The sy
 - Implement domain-specific drop handling with `dispatch_with_hook`. Changes appended by the hook commit atomically with the gesture and share its undo step.
 - `CanvasView` can also be used on its own for headless geometry, routing, visibility, and navigation queries.
 
-The core denies unsafe code and has no UI dependencies. Enable the `json` feature for `GraphStore` JSON import and export. [Architecture](../../docs/architecture.md) · [Immediate-mode adapter example](tests/adapter_contract.rs)
+The core denies unsafe code and has no UI dependencies. Enable the `json` feature for `GraphStore` JSON import and export. [Architecture](../../ARCHITECTURE.md) · [Immediate-mode adapter example](tests/adapter_contract.rs)

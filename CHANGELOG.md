@@ -4,6 +4,52 @@ All notable changes to Jellyflow are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-13
+
+Major architectural refinement introducing standalone official Zed `gpui 0.3` support (`jellyflow-gpui`) alongside a dedicated `gpui-kit 0.13` adapter (`jellyflow-gpui-kit`), a consolidated single-entry `CanvasEngine` + `CanvasProfile` core, spatial-hypertext-first interaction presets, outside-card connect handles, unified `jellyflow-layout` request/routing APIs, and hardened CI/release automation.
+
+### Breaking Changes
+- **Official Zed `gpui 0.3` vs. `gpui-kit 0.13` crate split**:
+  - `jellyflow-gpui` now targets **official Zed `gpui = "0.3.0"`** directly with zero `gpui-kit` dependencies (re-exporting `gpui` and `jellyflow`), accompanied by the new `examples/gpui-minimal` desktop example.
+  - Applications built on `gpui-kit` (`gpui-pre` / `gpui-fast`) should migrate from `jellyflow-gpui` to the new **`jellyflow-gpui-kit`** crate (`gpui-kit 0.13.0`, `gpui-pre` default, `gpui-fast` opt-in), which preserves `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance`, and `gpui_kit::base::Root` text-selection arbitration.
+- **Consolidated core facade (`jellyflow`)**:
+  - Collapsed `CanvasController` + `CanvasInputSession` into **`CanvasEngine`**, configured by a single-source **`CanvasProfile`** (`spatial_hypertext`, `mindmap`, `workflow`, `shader_graph`), and removed `InteractionOutput` and `CanvasDataSource`.
+  - Replaced legacy controlled-mode mutations with **`GraphCommandTarget`**, revision-stamped **`ChangeBatch`**, and explicit **`ApplyOutcome`** / **`ChangeReceipt`** / **`CommitError`** reporting.
+  - Unified the two-phase frame pipeline around `CanvasEngine::begin_frame` (`MountPlan`) -> `finish_frame` (`FramePlan` + `HitPlan`), `PortMeasurement::{Measured, Empty, Unreported}`, `PointerSample`, `FocusLost`, `PendingResize`, `EditState`, and `ZoomRange`.
+- **Unified layout & routing API (`jellyflow-layout`)**:
+  - Replaced per-algorithm entry points (`layout_mindmap_tree`, `layout_shoal`, `fit_containers_*`, `route_obstacles*`, `LayoutResult::into_*_changes`) with **`LayoutRequest`** + **`LayoutAlgorithm::{Tree, Shoal, Dagre, Radial, Freeform, Grid, Force}`**, **`LayoutGeometry::from_view`**, **`LayoutScope::Branches`**, **`LayoutResult::into_changes`**, **`fit_containers`**, and **`route_edges`**.
+- **Unified GPUI drop hooks (`jellyflow-gpui`, `jellyflow-gpui-kit`)**:
+  - Replaced `EdgeSpliceResolver` on GPUI adapters with **`FlowCanvas::with_drop_hook`**, allowing hosts to append atomic domain edits (including `GraphChange::SpliceNodeOntoEdge` or branch merges) or reject drops before commit in one undo step.
+
+### Added
+- **5-crate workspace with standalone official GPUI (`jellyflow-gpui`, `jellyflow-gpui-kit`, `examples/gpui-minimal`)**:
+  - Canonical shared GPUI canvas implementation maintained under `crates/jellyflow-gpui/src/shared/` and deterministically mirrored into `crates/jellyflow-gpui-kit/src/shared/` via `tools/sync_gpui_sources.py --check`.
+  - Added `examples/gpui-minimal` demonstrating official Zed `gpui 0.3` + `gpui_platform::application()`, and migrated `examples/study-canvas` and `examples/shader-graph` to `jellyflow-gpui-kit`.
+- **Spatial-hypertext-first preset & explicit side drop badge (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Added `CanvasProfile::spatial_hypertext()` (`with_spatial_preset()` on all adapters): `carry_branch_subtree: false`, `DropMergeMode::Disabled`, single-node reparent guard (multi-node drags never reparent or merge), and zoom-invariant screen-space `ExternalSideBadge` drop targets.
+- **Text-selection vs. card-drag arbitration (`jellyflow`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Added `TextDragPolicy::{DragCardUnlessEditing, SelectText}` and explicit `set_editing_node` state so selected non-editing cards drag cleanly over body text while active editors select text smoothly.
+  - Added root-cause `GlobalState::suppress_text_selection` + `TextSelection::end` coordination in `jellyflow-gpui-kit` on all canvas-owned left presses (both standalone and inside `gpui_kit::base::Root`).
+- **First-class outside-card edge connect handles (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Rendered hover/selected 4-side external connection handles (`NodeConnectHandleItem`) outside card bounds with hover-bridge gap protection (including cards over backdrop frames), live drag-out wire preview, and clean empty-canvas cancellation.
+- **Zero-allocation off-screen viewport helpers (`jellyflow`, all adapters)**:
+  - Added `CanvasEngine::has_visible_nodes`, `is_content_offscreen`, and `back_to_content` (mirrored on `FlowCanvas` and `FlowCanvasState`) so hosts can surface a "Back to content" control without duplicating bounds math.
+- **Hardened CI & Release automation (`.github/workflows/`, `tools/`)**:
+  - Added `tools/release_changelog.py` (`--verify` and `--extract`) so GitHub Releases automatically validate and publish the matching `CHANGELOG.md` section and compare link instead of empty release notes.
+  - Added `tools/check_boundaries.py` enforcing all 4 headless SPDX/dependency trees plus 3 GPUI backend isolation trees.
+  - Added a `preflight` job to `.github/workflows/release.yml`, Linux `lld` + `DEBUG=0` + pooled `Swatinem/rust-cache@v2` across workspace and examples in `.github/workflows/ci.yml`, GPUI Kit `gpui-pre` & `gpui-fast` test coverage, and `.github/workflows/update-caches.yml`.
+
+### Fixed
+- **Cross-document external drag safety (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`)**: suppressed cancelled or swapped-document external drags so native `on_drag_move` / `on_drop` callbacks can never revive a stale drag onto a replacement document.
+- **Transaction, policy, and atomic graph invariants (`jellyflow`)**: enforced strict `SpliceNodeOntoEdge` validation, true `GraphPolicy::read_only()` enforcement, `policy.edge_deletable` checks on `GraphChange::Disconnect`, non-evicting multi-bridge `DissolveNode`, unified cycle detection, authoritative `SelectionChanged` pruning inside `CanvasEngine`, and restored keyboard clipboard events (`ClipboardCopied` / `ClipboardPasted`).
+- **Spatial revision & live animation fidelity (`jellyflow`)**: preserved `expected_geometry_rev` across all spatial drops and cuts (including `MergeInto`) before pre-commit hooks, aligned knife cut and drop-zone picking with live layout animation overrides, filtered hidden resize/bend/reconnect chrome in both `FramePlan` and `HitPlan`, invalidated cached drag samples when `view.scene_rev` advances, prioritized `Cut`/`Lasso` over `nodrag` children, and scaled `min_measured_port_hit_size_px` by `1 / zoom`.
+- **GPUI & egui adapter ergonomics (`jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`, `examples/egui-studio`)**:
+  - Fixed middle/right-button pan focus capture and restored capture-phase `focus_before_press` so embedded focusable editors receive Backspace/Delete cleanly in GPUI.
+  - Scoped egui `Ctrl+V` empty-clipboard key-up fallback to `(Context, viewport, canvas_id, doc_id)`, isolated multi-touch ownership per `(Context, viewport)` without unfocused repaint busy-loops, synced appearance handle flags into `SceneSettings`, computed current-frame `minimap_rect` before input dispatch, and normalized sibling ordering on Study drops.
+- **Layout precision (`jellyflow-layout`)**: preferred measured non-container sizes in `LayoutApplyOptions::fitted`, restored pinned container positions under `after_moves`, and added scale-aware `f32` boundary tolerance in `force.rs` for flush pinned members.
+
+---
+
 ## [0.8.0] - 2026-12-09
 
 Upgrades the GPUI stack to `gpui-kit 0.13.0` (`gpui-pre 0.3.16` and `gpui-fast 0.1.22`) across `jellyflow-gpui` and the GPUI showcases.
@@ -139,6 +185,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
+[0.9.0]: https://github.com/Latias94/jellyflow/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/Latias94/jellyflow/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Latias94/jellyflow/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Latias94/jellyflow/compare/v0.4.0...v0.7.0
 [0.4.0]: https://github.com/Latias94/jellyflow/compare/v0.3.0...v0.4.0

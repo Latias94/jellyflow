@@ -1,0 +1,98 @@
+name: Update CI Caches
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'examples/**/Cargo.toml'
+      - 'examples/**/Cargo.lock'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/update-caches.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-caches-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  warm:
+    name: warm-cache (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025-vs2026]
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Install Linux system dependencies and lld
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: jellyflow-ci-v3
+          workspaces: |
+            . -> target
+            examples/study-canvas -> target
+            examples/shader-graph -> target
+            examples/egui-studio -> target
+            examples/gpui-minimal -> target
+          cache-on-failure: false
+          save-if: true
+
+      - name: Warm workspace and GPUI Kit backend targets
+        run: |
+          cargo check --workspace --all-targets --all-features --locked
+          cargo check -p jellyflow-gpui-kit --no-default-features --features gpui-fast --all-targets --locked
+          cargo check -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked
+
+      - name: Warm WASM32 targets
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
+          cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
+          cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
+
+      - name: Warm showcase example targets
+        run: |
+          cargo check --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked
+          cargo check --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked
+          cargo check --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked
+          cargo check --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked

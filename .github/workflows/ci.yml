@@ -15,12 +15,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -33,13 +35,14 @@ jobs:
           components: clippy,rustfmt
           targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@nextest
-      - uses: Swatinem/rust-cache@v2
 
-      - name: Install Linux system dependencies
+      - name: Install Linux system dependencies and lld
         if: matrix.os == 'ubuntu-24.04'
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            lld \
             pkg-config \
             libfontconfig1-dev \
             libfreetype6-dev \
@@ -51,6 +54,23 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libgl1-mesa-dev
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: jellyflow-ci-v3
+          workspaces: |
+            . -> target
+            examples/study-canvas -> target
+            examples/shader-graph -> target
+            examples/egui-studio -> target
+            examples/gpui-minimal -> target
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Shared GPUI mirror check
+        if: matrix.os == 'ubuntu-24.04'
+        run: python3 tools/sync_gpui_sources.py --check
 
       - name: Format
         if: matrix.os == 'ubuntu-24.04'
@@ -59,25 +79,31 @@ jobs:
           cargo fmt --manifest-path examples/study-canvas/Cargo.toml --check
           cargo fmt --manifest-path examples/shader-graph/Cargo.toml --check
           cargo fmt --manifest-path examples/egui-studio/Cargo.toml --check
+          cargo fmt --manifest-path examples/gpui-minimal/Cargo.toml --check
 
       - name: Workspace tests (all-features)
         run: cargo nextest run --workspace --all-features --locked --cargo-quiet
 
+      - name: GPUI Kit backend tests (gpui-pre & gpui-fast)
+        run: |
+          cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-pre --locked --cargo-quiet
+          cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-fast --locked --cargo-quiet
+
       - name: Headless tests (no-default-features)
         run: cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --cargo-quiet
 
-      - name: Workspace doctests and rustdoc
+      - name: Workspace doctests, rustdoc, and bench compilation
         if: matrix.os == 'ubuntu-24.04'
         run: |
           cargo test --workspace --doc --all-features --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+          cargo bench -p jellyflow --no-run --locked
 
-      - name: Workspace clippy and dual GPUI backend check
+      - name: Workspace clippy (all-features & headless no-default)
         if: matrix.os == 'ubuntu-24.04'
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
-          cargo check -p jellyflow-gpui --no-default-features --features gpui-fast --locked
 
       - name: WASM32 headless & egui check
         if: matrix.os == 'ubuntu-24.04'
@@ -88,107 +114,24 @@ jobs:
           cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
           cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 
-      - name: Headless dependency and license boundary check
+      - name: Dependency, SPDX & GPUI isolation boundary check
         if: matrix.os == 'ubuntu-24.04'
-        shell: bash
+        run: python3 tools/check_boundaries.py
+
+      - name: Study Canvas showcase clippy & tests
         run: |
-          python3 - <<'PY'
-          import re
-          import subprocess
-          import sys
+          cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path examples/study-canvas/Cargo.toml --locked
 
-          FORBIDDEN_CRATES = re.compile(
-              r"\b(gpui|gpui-kit|gpui-pre|gpui-fast|open-gpui|egui|iced|winit|serde_json|merman-elk-layered)\b"
-          )
-          COPYLEFT_TOKEN = re.compile(r"\b(EPL|GPL|AGPL|LGPL)\b", re.IGNORECASE)
+      - name: Shader Graph showcase clippy & tests
+        run: |
+          cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path examples/shader-graph/Cargo.toml --locked
 
-          CONFIGS = [
-              ["-p", "jellyflow"],
-              ["-p", "jellyflow", "--no-default-features"],
-              ["-p", "jellyflow-layout"],
-              ["-p", "jellyflow-layout", "--no-default-features"],
-          ]
+      - name: egui Studio showcase clippy & tests
+        run: |
+          cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path examples/egui-studio/Cargo.toml --locked
 
-          def has_permissive_choice(expr: str) -> bool:
-              # Recursive-descent SPDX evaluator: every AND term must be satisfied by at least one
-              # permissive (non-copyleft) OR alternative.
-              tokens = re.findall(r"\(|\)|\bAND\b|\bOR\b|[^\s()]+", expr)
-              pos = 0
-
-              def parse_or() -> bool:
-                  nonlocal pos
-                  val = parse_and()
-                  while pos < len(tokens) and tokens[pos] == "OR":
-                      pos += 1
-                      rhs = parse_and()
-                      val = val or rhs
-                  return val
-
-              def parse_and() -> bool:
-                  nonlocal pos
-                  val = parse_atom()
-                  while pos < len(tokens) and tokens[pos] == "AND":
-                      pos += 1
-                      rhs = parse_atom()
-                      val = val and rhs
-                  return val
-
-              def parse_atom() -> bool:
-                  nonlocal pos
-                  if pos >= len(tokens):
-                      return True
-                  tok = tokens[pos]
-                  if tok == "(":
-                      pos += 1
-                      val = parse_or()
-                      if pos < len(tokens) and tokens[pos] == ")":
-                          pos += 1
-                      return val
-                  pos += 1
-                  # Consume license exceptions (e.g. WITH ...)
-                  while pos + 1 < len(tokens) and tokens[pos] == "WITH":
-                      pos += 2
-                  return COPYLEFT_TOKEN.search(tok) is None
-
-              return parse_or()
-
-          for cfg in CONFIGS:
-              cmd = [
-                  "cargo", "tree", "--locked", "--target", "all",
-                  "--edges", "normal", "--prefix", "none", "--format", "{p} ||| {l}",
-                  *cfg,
-              ]
-              out = subprocess.check_output(cmd, text=True)
-              for raw in out.splitlines():
-                  line = raw.strip()
-                  if not line:
-                      continue
-                  pkg, _, lic = line.partition("|||")
-                  pkg = pkg.strip()
-                  lic = lic.strip()
-                  if FORBIDDEN_CRATES.search(pkg):
-                      print(f"FAIL [{cfg}]: forbidden dependency: {pkg}", file=sys.stderr)
-                      sys.exit(1)
-                  if lic and not has_permissive_choice(lic):
-                      print(f"FAIL [{cfg}]: copyleft-only license on {pkg}: {lic}", file=sys.stderr)
-                      sys.exit(1)
-              print(f"OK {cfg}")
-          PY
-
-      - name: Study Canvas showcase clippy
-        run: cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
-
-      - name: Study Canvas showcase unit tests
-        run: cargo test --manifest-path examples/study-canvas/Cargo.toml --locked
-
-      - name: Shader Graph showcase clippy
-        run: cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
-
-      - name: Shader Graph showcase unit tests
-        run: cargo test --manifest-path examples/shader-graph/Cargo.toml --locked
-
-      - name: egui Studio showcase clippy
-        run: cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
-
-      - name: egui Studio showcase unit tests
-        run: cargo test --manifest-path examples/egui-studio/Cargo.toml --locked
+      - name: GPUI Minimal example clippy
+        run: cargo clippy --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked -- -D warnings
