@@ -174,25 +174,37 @@ jobs:
             examples/gpui-minimal -> target
           save-if: false
 
+      - name: Check pending workspace crates on crates.io
+        id: status
+        run: python3 tools/publish_workspace.py --check --github-output "$GITHUB_OUTPUT"
+
       - name: Authenticate with crates.io via OIDC
         id: auth
+        if: steps.status.outputs.has_pending == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Publish workspace crates in dependency order
+      - name: Publish pending workspace crates in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          HAS_PENDING: ${{ steps.status.outputs.has_pending }}
         run: |
           set -euo pipefail
-          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "::error::crates.io OIDC authentication returned an empty token."
-            exit 1
-          fi
           if [ "$DRY_RUN" = "true" ]; then
-            echo "OIDC token minted cleanly; running cargo publish --workspace --dry-run --locked"
-            cargo publish --workspace --dry-run --locked
+            if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+              echo "::error::crates.io OIDC authentication returned an empty token."
+              exit 1
+            fi
+            echo "OIDC token minted cleanly; running idempotent dry-run check."
+            python3 tools/publish_workspace.py --dry-run
+          elif [ "$HAS_PENDING" != "true" ]; then
+            echo "All workspace crates are already published on crates.io; skipping upload."
           else
-            cargo publish --workspace --locked
+            if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+              echo "::error::crates.io OIDC authentication returned an empty token."
+              exit 1
+            fi
+            python3 tools/publish_workspace.py
           fi
 
   github-release:
