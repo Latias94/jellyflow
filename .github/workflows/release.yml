@@ -19,17 +19,19 @@ concurrency:
   group: crates-io-release
   cancel-in-progress: false
 
+# Keep env strictly aligned with update-caches.yml and ci.yml for 100% cache hits.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   preflight:
     name: release-preflight
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 40
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -82,7 +84,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
-          targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@nextest
 
       - name: Install Linux system dependencies and lld
@@ -104,16 +105,20 @@ jobs:
             libgl1-mesa-dev
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Compute 4-tier native cache keys
+        id: cache_keys
+        run: python3 tools/ci_cache.py keys --slot native --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore tiered native cache
+        uses: actions/cache/restore@v4
         with:
-          shared-key: jellyflow-ci-v3
-          workspaces: |
-            . -> target
-            examples/study-canvas -> target
-            examples/shader-graph -> target
-            examples/egui-studio -> target
-            examples/gpui-minimal -> target
-          save-if: false
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache_keys.outputs.key }}
+          restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
 
       - name: Verify dependency, SPDX & GPUI isolation boundaries
         run: python3 tools/check_boundaries.py
@@ -125,16 +130,16 @@ jobs:
           cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-fast --locked --cargo-quiet
           cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --cargo-quiet
 
+      # `cargo publish --workspace --dry-run --locked` packages and builds every crate in
+      # topological order; omit a separate `cargo package` pass to avoid compiling tarballs twice.
       - name: Verify crate packaging and publish dry-run
-        run: |
-          cargo package --workspace --locked
-          cargo publish --workspace --dry-run --locked
+        run: cargo publish --workspace --dry-run --locked
 
   publish:
     name: publish-crates
     needs: preflight
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 40
     environment: crates.io
     permissions:
       contents: read
@@ -163,16 +168,20 @@ jobs:
             libgl1-mesa-dev
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Compute 4-tier native cache keys
+        id: cache_keys
+        run: python3 tools/ci_cache.py keys --slot native --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore tiered native cache
+        uses: actions/cache/restore@v4
         with:
-          shared-key: jellyflow-ci-v3
-          workspaces: |
-            . -> target
-            examples/study-canvas -> target
-            examples/shader-graph -> target
-            examples/egui-studio -> target
-            examples/gpui-minimal -> target
-          save-if: false
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache_keys.outputs.key }}
+          restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
 
       - name: Check pending workspace crates on crates.io
         id: status
