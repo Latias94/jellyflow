@@ -4,6 +4,22 @@ All notable changes to Jellyflow are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-14
+
+Upgrades `jellyflow-gpui-kit` and the GPUI Kit showcases to **`gpui-kit 1.0.0`** (which moves its default backend from `gpui-pre` snapshots to the official standalone Zed **`gpui 0.3.0`** crate and bumps `gpui-fast` to `0.1.23`), and adopts Bevy-style 4-tier CI caching with shared `CARGO_TARGET_DIR`.
+
+### Breaking Changes
+- **`gpui-kit 1.0.0` public dependency upgrade (`jellyflow-gpui-kit`)**: upgraded `gpui-kit` from `0.13.0` to `1.0.0` (`gpui-base 1.0`, `gpui-component 1.0`, `gpui-kit-assets 1.0`). The default `gpui-pre` feature now resolves directly to the official standalone **`gpui = "=0.3.0"`** runtime (sharing one runtime with `jellyflow-gpui` and plain GPUI apps), while `--no-default-features --features gpui-fast` targets `gpui-fast 0.1.23`. Downstream apps using `jellyflow-gpui-kit` should upgrade their `gpui-kit` dependency to `1.0` and drop any direct `gpui-pre` runtime dependency in favor of official `gpui = "0.3.0"` or `gpui_kit::*`.
+
+### Changed
+- **Standalone lockfile for `jellyflow-gpui-kit`**: isolated `crates/jellyflow-gpui-kit` with its own `[workspace]` and `Cargo.lock` so `gpui-kit 1.0.0` (`gpui_platform_web 0.3.0`, which pins `unicode-properties = "=0.1.3"`) and `jellyflow-egui` (`egui 0.38` / `epaint 0.38`, requiring `unicode-properties = "^0.1.5"`) coexist cleanly in the repository with zero compromises to either adapter.
+- **GPUI Kit showcases (`examples/study-canvas`, `examples/shader-graph`)**: upgraded to `gpui-kit 1.0.0` (`component`, `assets`).
+- **CI, caching, and release tooling (`.github/workflows/`, `tools/`)**:
+  - Updated `tools/check_boundaries.py` to enforce that `jellyflow-gpui-kit --features gpui-pre` resolves to `gpui-kit v1.x` + official `gpui v0.3.x` with zero `gpui-pre` runtime snapshots.
+  - Added Bevy-style 4-tier read/write separated caching (`tools/ci_cache.py`, `actions/cache@v5`), shared `CARGO_TARGET_DIR`, parallel `lint & wasm32` job, idempotent sparse-index publishing (`tools/publish_workspace.py` covering both root workspace and standalone `crates/jellyflow-gpui-kit`), and deduplicated `release-preflight` packaging.
+
+---
+
 ## [0.9.0] - 2026-12-13
 
 Major architectural refinement introducing standalone official Zed `gpui 0.3` support (`jellyflow-gpui`) alongside a dedicated `gpui-kit 0.13` adapter (`jellyflow-gpui-kit`), a consolidated single-entry `CanvasEngine` + `CanvasProfile` core, spatial-hypertext-first interaction presets, outside-card connect handles, unified `jellyflow-layout` request/routing APIs, and hardened CI/release automation.
@@ -185,6 +201,7 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
+[0.10.0]: https://github.com/Latias94/jellyflow/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Latias94/jellyflow/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Latias94/jellyflow/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Latias94/jellyflow/compare/v0.7.0...v0.7.1

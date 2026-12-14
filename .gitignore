@@ -2,9 +2,11 @@
 target/
 Cargo.lock
 !/Cargo.lock
+!/crates/jellyflow-gpui-kit/Cargo.lock
 !/examples/study-canvas/Cargo.lock
 !/examples/shader-graph/Cargo.lock
 !/examples/egui-studio/Cargo.lock
+!/examples/gpui-minimal/Cargo.lock
 site/demo/pkg/
 repo-ref/
 __pycache__/

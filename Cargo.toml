@@ -3,11 +3,13 @@ members = [
     "crates/jellyflow",
     "crates/jellyflow-layout",
     "crates/jellyflow-gpui",
-    "crates/jellyflow-gpui-kit",
     "crates/jellyflow-egui",
 ]
 exclude = [
     "repo-ref/*",
+    # Standalone lockfile: gpui-kit 1.0.0 pulls gpui_platform_web 0.3.0 (unicode-properties = "=0.1.3"),
+    # which cannot share a Cargo.lock with egui 0.38 / epaint 0.38 (unicode-properties = "^0.1.5").
+    "crates/jellyflow-gpui-kit",
     "examples/study-canvas",
     "examples/shader-graph",
     "examples/gpui-minimal",
@@ -16,7 +18,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
@@ -28,8 +30,7 @@ homepage = "https://frankorz.com/jellyflow/"
 dugong = "0.12.1"
 egui = "0.38"
 gpui = "0.3.0"
-gpui-kit = { version = "0.13.0", default-features = false }
-jellyflow = { version = "0.9.0", path = "crates/jellyflow" }
+jellyflow = { version = "0.10.0", path = "crates/jellyflow" }
 manatee = "0.12.1"
 merman-layout-shoal = "0.12.1"
 rustc-hash = "2"

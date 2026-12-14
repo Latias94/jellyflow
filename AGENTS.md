@@ -8,17 +8,22 @@ Run all gates before committing. For parallel worktrees, use a dedicated `--targ
 python3 tools/sync_gpui_sources.py --check
 python3 tools/check_boundaries.py
 cargo fmt --all --check
+cargo fmt --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --check
 cargo fmt --manifest-path examples/study-canvas/Cargo.toml --check
 cargo fmt --manifest-path examples/shader-graph/Cargo.toml --check
 cargo fmt --manifest-path examples/egui-studio/Cargo.toml --check
 cargo fmt --manifest-path examples/gpui-minimal/Cargo.toml --check
 cargo nextest run --workspace --all-features --locked
-cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-pre --locked
-cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-fast --locked
+cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked
+cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked
 cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked
 cargo test --workspace --doc --all-features --locked
+cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-deps --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
+cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
 cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
 cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
@@ -39,13 +44,13 @@ Release verification (before tagging `vX.Y.Z`):
 
 ```sh
 python3 tools/release_changelog.py --verify --version X.Y.Z
-cargo publish --workspace --dry-run --locked
+python3 tools/publish_workspace.py --dry-run
 ```
 
 ## Repository Invariants
 
 - **Renderer-agnostic synchronous core**: `jellyflow` and `jellyflow-layout` enforce `#![forbid(unsafe_code)]`, stay strictly synchronous (`&self` / `&mut self`, zero `Rc<RefCell>`, zero system-clock reads — host supplies `dt_secs`), compile on `wasm32-unknown-unknown`, and keep default normal deps free of UI frameworks, `serde_json`, and copyleft crates (MIT OR Apache-2.0 only).
-- **Isolated GPUI adapters & deterministic mirror**: `jellyflow-gpui` depends strictly on official Zed `gpui 0.3` (zero `gpui-kit` deps); `jellyflow-gpui-kit` depends strictly on `gpui-kit 0.13` (`gpui-pre` default, `gpui-fast` opt-in; zero official `gpui 0.3` deps). Canonical shared adapter code lives under `crates/jellyflow-gpui/src/shared/`; after editing any file there, run `python3 tools/sync_gpui_sources.py` and verify with `--check`.
+- **Isolated GPUI adapters & deterministic mirror**: `jellyflow-gpui` depends strictly on official Zed `gpui 0.3` (zero `gpui-kit` deps); `jellyflow-gpui-kit` (standalone `[workspace]` + `Cargo.lock`) depends strictly on `gpui-kit 1.0` (`gpui-pre` default targeting official `gpui 0.3`, `gpui-fast` opt-in targeting `gpui-fast 0.1.23`). Canonical shared adapter code lives under `crates/jellyflow-gpui/src/shared/`; after editing any file there, run `python3 tools/sync_gpui_sources.py` and verify with `--check`.
 - **Document vs. view ownership**: Persistent topology and payloads belong to `Graph<N, E, P>` / `GraphSource` / `GraphCommandTarget`. Ephemeral measurements, spatial indexes, routed paths, selection, hover, animations, and view-local fold/focus overrides belong to `CanvasView` / `CanvasEngine`. Never store `selected`, `dragging`, or `measured` on `Node<N>`.
 - **Canonical measurement protection**: Only `NodeLod::Full` resting passes (`NodeLayoutItem::accepts_canonical_measurement()`) update canonical `measured_sizes`. Live resize previews, animations, and `Compact`/`Overview` LOD passes render from ephemeral presentation without mutating canonical measurements.
 - **Tri-axis topology separation**: Ordered branch hierarchy (`branch_parent`, `sibling_order`, `branch_side`), canvas container membership (`container`, `extent`, `expand_container`), and edges (`source`, `target`, `EdgeAnchor`, `EdgeKind`) are orthogonal. Reference/cross-link edges never participate in tree layout.

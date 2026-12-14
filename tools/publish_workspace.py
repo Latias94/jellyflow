@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idempotent Cargo workspace publisher backed by the crates.io sparse index."""
+"""Idempotent Cargo workspace + standalone crate publisher backed by crates.io sparse index."""
 
 from __future__ import annotations
 
@@ -13,6 +13,9 @@ import urllib.request
 
 USER_AGENT = "jellyflow-release-ci (+https://github.com/Latias94/jellyflow)"
 SPARSE_INDEX_BASE = "https://index.crates.io"
+
+# Publishable crates with standalone lockfiles (published after root workspace dependencies).
+STANDALONE_MANIFESTS: tuple[str, ...] = ("crates/jellyflow-gpui-kit/Cargo.toml",)
 
 
 def sparse_index_url(crate_name: str) -> str:
@@ -52,11 +55,11 @@ def is_version_published(crate_name: str, version: str, timeout: float = 20.0) -
     return False
 
 
-def publishable_workspace_crates() -> list[tuple[str, str]]:
-    out = subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
-        text=True,
-    )
+def publishable_crates_for_manifest(manifest_path: str | None) -> list[tuple[str, str]]:
+    cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"]
+    if manifest_path:
+        cmd.extend(["--manifest-path", manifest_path])
+    out = subprocess.check_output(cmd, text=True)
     meta = json.loads(out)
     members = set(meta["workspace_members"])
     crates: list[tuple[str, str]] = []
@@ -74,7 +77,7 @@ def publishable_workspace_crates() -> list[tuple[str, str]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Publish unpublished workspace crates via `cargo publish --workspace`."
+        description="Publish unpublished root workspace and standalone crates idempotently."
     )
     parser.add_argument(
         "--check",
@@ -84,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Pass --dry-run to cargo publish without uploading.",
+        help="Run dry-run publish / packaging checks without uploading.",
     )
     parser.add_argument(
         "--github-output",
@@ -92,35 +95,55 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    crates = publishable_workspace_crates()
-    if not crates:
-        print("ERROR: No publishable workspace crates found.", file=sys.stderr)
+    root_crates = publishable_crates_for_manifest(None)
+    if not root_crates:
+        print("ERROR: No publishable root workspace crates found.", file=sys.stderr)
         return 1
 
-    published: list[str] = []
-    pending: list[str] = []
-    for name, version in crates:
+    standalone_entries: list[tuple[str, str, str]] = []
+    for manifest in STANDALONE_MANIFESTS:
+        pkgs = publishable_crates_for_manifest(manifest)
+        if len(pkgs) != 1:
+            print(
+                f"ERROR: Expected 1 publishable package in {manifest}, found {len(pkgs)}.",
+                file=sys.stderr,
+            )
+            return 1
+        standalone_entries.append((manifest, pkgs[0][0], pkgs[0][1]))
+
+    root_published: list[str] = []
+    root_pending: list[str] = []
+    jellyflow_published = False
+    for name, version in root_crates:
         if is_version_published(name, version):
             print(f"SKIP {name} v{version} (already published on crates.io)")
-            published.append(name)
+            root_published.append(name)
+            if name == "jellyflow":
+                jellyflow_published = True
         else:
             print(f"PENDING {name} v{version}")
-            pending.append(name)
+            root_pending.append(name)
+
+    standalone_pending: list[tuple[str, str, str]] = []
+    for manifest, name, version in standalone_entries:
+        if is_version_published(name, version):
+            print(f"SKIP {name} v{version} (already published on crates.io)")
+        else:
+            print(f"PENDING {name} v{version} ({manifest})")
+            standalone_pending.append((manifest, name, version))
+
+    total_pending = len(root_pending) + len(standalone_pending)
 
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(f"has_pending={'true' if pending else 'false'}\n")
-            fh.write(f"pending_count={len(pending)}\n")
+            fh.write(f"has_pending={'true' if total_pending else 'false'}\n")
+            fh.write(f"pending_count={total_pending}\n")
 
     if args.check:
         return 0
 
-    if not pending:
-        if args.dry_run:
-            cmd = ["cargo", "publish", "--workspace", "--dry-run", "--locked"]
-            print(f"All crates already published; running dry-run verification: {' '.join(cmd)}")
-            return subprocess.call(cmd)
-        print("All workspace crates are already published at this version; nothing to upload.")
+    if not args.dry_run and total_pending == 0:
+        print("All workspace and standalone crates are already published; nothing to upload.")
         return 0
 
     if not args.dry_run and not os.environ.get("CARGO_REGISTRY_TOKEN"):
@@ -130,14 +153,55 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    cmd = ["cargo", "publish", "--workspace", "--locked"]
-    for name in published:
-        cmd.extend(["--exclude", name])
-    if args.dry_run:
-        cmd.append("--dry-run")
+    # 1. Root workspace crates (published first in topological order, e.g. `jellyflow` before dependents).
+    if args.dry_run or root_pending:
+        cmd = ["cargo", "publish", "--workspace", "--locked"]
+        if not args.dry_run:
+            for name in root_published:
+                cmd.extend(["--exclude", name])
+        else:
+            cmd.append("--dry-run")
+        print(f"Running: {' '.join(cmd)}")
+        rc = subprocess.call(cmd)
+        if rc != 0:
+            return rc
 
-    print(f"Running: {' '.join(cmd)}")
-    return subprocess.call(cmd)
+    # 2. Standalone crates (e.g. `crates/jellyflow-gpui-kit/Cargo.toml`).
+    targets = standalone_entries if args.dry_run else standalone_pending
+    for manifest, name, version in targets:
+        if args.dry_run:
+            if jellyflow_published:
+                cmd = [
+                    "cargo",
+                    "publish",
+                    "--manifest-path",
+                    manifest,
+                    "--dry-run",
+                    "--locked",
+                ]
+            else:
+                # Before `jellyflow` at the new version is live on crates.io, a standalone
+                # workspace cannot resolve `jellyflow = "X.Y.Z"` from the registry during
+                # `cargo package` / `cargo publish --dry-run`. Verify the exact packaged file
+                # list cleanly here; full compilation/tests against `../jellyflow` already ran
+                # in preflight, and live `publish` verifies against crates.io right after
+                # `jellyflow` finishes publishing.
+                cmd = [
+                    "cargo",
+                    "package",
+                    "--manifest-path",
+                    manifest,
+                    "--list",
+                    "--locked",
+                ]
+        else:
+            cmd = ["cargo", "publish", "--manifest-path", manifest, "--locked"]
+        print(f"Running: {' '.join(cmd)}")
+        rc = subprocess.call(cmd)
+        if rc != 0:
+            return rc
+
+    return 0
 
 
 if __name__ == "__main__":

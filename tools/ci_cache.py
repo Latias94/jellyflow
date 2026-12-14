@@ -20,6 +20,8 @@ SLOT_INPUTS: dict[str, tuple[str, ...]] = {
     "native": (
         "Cargo.lock",
         "Cargo.toml",
+        "crates/jellyflow-gpui-kit/Cargo.lock",
+        "crates/jellyflow-gpui-kit/Cargo.toml",
         "examples/study-canvas/Cargo.lock",
         "examples/shader-graph/Cargo.lock",
         "examples/egui-studio/Cargo.lock",

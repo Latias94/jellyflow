@@ -9,6 +9,8 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'crates/jellyflow-gpui-kit/Cargo.toml'
+      - 'crates/jellyflow-gpui-kit/Cargo.lock'
       - 'examples/**/Cargo.toml'
       - 'examples/**/Cargo.lock'
       - '.github/workflows/ci.yml'
@@ -67,7 +69,7 @@ jobs:
       # Bevy-style lookup-only check: skip rebuild completely if today's exact cache already exists.
       - name: Check if exact tiered cache already exists
         id: cache_lookup
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry/index/
@@ -79,7 +81,7 @@ jobs:
 
       - name: Restore closest fallback tier (L2 lock -> L3 rustc -> L4 slot)
         if: steps.cache_lookup.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry/index/
@@ -114,18 +116,20 @@ jobs:
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       # Warm REAL test + clippy dependency codegen (.rlib & .rmeta) into the shared CARGO_TARGET_DIR.
-      - name: Warm native workspace test & clippy dependencies
+      - name: Warm native workspace & GPUI Kit test dependencies
         if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native'
         run: |
           cargo nextest run --workspace --all-features --locked --no-run --cargo-quiet
-          cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-pre --locked --no-run --cargo-quiet
-          cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-fast --locked --no-run --cargo-quiet
+          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --no-run --cargo-quiet
+          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --no-run --cargo-quiet
           cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --no-run --cargo-quiet
 
       - name: Warm Linux workspace clippy and bench dependencies
         if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native' && matrix.os == 'ubuntu-24.04'
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
+          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
           cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
           cargo bench -p jellyflow --no-run --locked
 
@@ -158,7 +162,7 @@ jobs:
 
       - name: Save tiered dependency cache
         if: steps.cache_lookup.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: |
             ~/.cargo/registry/index/

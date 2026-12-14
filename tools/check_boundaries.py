@@ -26,13 +26,25 @@ GPUI_ISOLATION_CONFIGS: list[tuple[list[str], list[re.Pattern[str]], re.Pattern[
         re.compile(r"^(gpui-kit|gpui-pre|gpui-fast|gpui-base|gpui-component)\b"),
     ),
     (
-        ["-p", "jellyflow-gpui-kit", "--no-default-features", "--features", "gpui-pre"],
-        [re.compile(r"^gpui-kit v"), re.compile(r"^gpui-pre v")],
-        re.compile(r"^gpui v"),
+        [
+            "--manifest-path",
+            "crates/jellyflow-gpui-kit/Cargo.toml",
+            "--no-default-features",
+            "--features",
+            "gpui-pre",
+        ],
+        [re.compile(r"^gpui-kit v1\."), re.compile(r"^gpui v0\.3\.")],
+        re.compile(r"^(gpui-pre v|gpui-fast v)"),
     ),
     (
-        ["-p", "jellyflow-gpui-kit", "--no-default-features", "--features", "gpui-fast"],
-        [re.compile(r"^gpui-kit v"), re.compile(r"^gpui-fast v")],
+        [
+            "--manifest-path",
+            "crates/jellyflow-gpui-kit/Cargo.toml",
+            "--no-default-features",
+            "--features",
+            "gpui-fast",
+        ],
+        [re.compile(r"^gpui-kit v1\."), re.compile(r"^gpui-fast v")],
         re.compile(r"^gpui v"),
     ),
 ]

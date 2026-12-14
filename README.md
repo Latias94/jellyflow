@@ -21,7 +21,7 @@ A renderer-agnostic, synchronous Rust node-graph and spatial-knowledge canvas en
 - **Pure synchronous headless core** — `jellyflow` and `jellyflow-layout` enforce `#![forbid(unsafe_code)]`, stay strictly `&self` / `&mut self` (zero `Rc<RefCell>`, caller-supplied `dt_secs`), compile cleanly to `wasm32-unknown-unknown`, and keep normal dependency trees free of UI frameworks, `serde_json`, and copyleft crates.
 - **Editor-grade interaction out of the box** — Single-entry `CanvasEngine` + `CanvasProfile` (`spatial_hypertext`, `mindmap`, `workflow`, `shader_graph`), revision-stamped `GraphCommandTarget` & `ApplyOutcome` receipts, atomic splice/dissolve/mute/lock, `TextDragPolicy` selection-vs-drag arbitration, 4-side outside-card connect handles, zoom-invariant side drop badges, zero-alloc off-screen viewport helpers (`is_content_offscreen` / `back_to_content`), Knife Cut, Lasso, `Shift` axis/aspect lock & `Alt` snap bypass, dual-layer fold & `focus_root` hoist, smooth position + container size animations, external drag-and-drop, multi-touch pan/pinch, AccessKit/ARIA semantics, and strict zero-idle frame ticks.
 - **Unified layout & obstacle routing** — `LayoutRequest` dispatches cleanly across zero-dependency `O(N)` `FlexTree` mindmaps (`Bilateral`, `Right`, `Left`, `TopDown`, `BottomUp`, `IndentOutline`), port-ratio-aware `merman-layout-shoal` compound DAGs, swimlanes, `CardGrid`, `Radial`, `Freeform`, opt-in `Dagre`/`Force`, `fit_containers` (`Tight` / `ExpandOnly`), and obstacle-avoiding `route_edges`.
-- **Unstyled multi-framework adapters** — Ship with **`jellyflow-gpui`** (official Zed `gpui 0.3`, zero `gpui-kit` deps), **`jellyflow-gpui-kit`** (`gpui-kit 0.13` with `gpui-pre` / `gpui-fast` & `SelectableText`), or **`jellyflow-egui`** (`egui 0.38`, Native + WebAssembly), or drive any custom renderer directly from `MountPlan` / `FramePlan`.
+- **Unstyled multi-framework adapters** — Ship with **`jellyflow-gpui`** (official Zed `gpui 0.3`, zero `gpui-kit` deps), **`jellyflow-gpui-kit`** (`gpui-kit 1.0` over official `gpui 0.3` by default or opt-in `gpui-fast`, plus `SelectableText`), or **`jellyflow-egui`** (`egui 0.38`, Native + WebAssembly), or drive any custom renderer directly from `MountPlan` / `FramePlan`.
 
 ---
 
@@ -55,7 +55,7 @@ Graph / GraphSource / GraphCommandTarget
         │
         ├──▶ jellyflow-layout    (Tree · Shoal · Dagre · Radial · Grid · Force · Fit · Route)
         ├──▶ jellyflow-gpui      (official Zed gpui 0.3, zero gpui-kit deps)
-        ├──▶ jellyflow-gpui-kit  (gpui-kit 0.13: gpui-pre / gpui-fast + SelectableText)
+        ├──▶ jellyflow-gpui-kit  (gpui-kit 1.0: official gpui 0.3 / gpui-fast + SelectableText)
         ├──▶ jellyflow-egui      (egui 0.38: Native Desktop + WebAssembly)
         └──▶ any custom UI host  (consumes MountPlan, FramePlan & HitPlan)
 ```
@@ -71,7 +71,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md), the ADRs in [docs/adr/](docs/adr/), and 
 | [`jellyflow`](crates/jellyflow) | `#![forbid(unsafe_code)]` headless graph store, tri-axis view, routing, interaction, animation & `CanvasEngine` | None | `json` (`GraphStore::from_json` / `to_json_pretty`) |
 | [`jellyflow-layout`](crates/jellyflow-layout) | `#![forbid(unsafe_code)]` unified `LayoutRequest` (`Tree`, `Shoal`, `Grid`, `Radial`, `Freeform`), `fit_containers` & `route_edges` | `shoal` (`merman-layout-shoal`) | `dagre` (`dugong`), `force` (`manatee`); `--no-default-features` keeps zero-dep `Tree` / `Radial` / `Freeform` / alignment / container fit |
 | [`jellyflow-gpui`](crates/jellyflow-gpui) | `#![forbid(unsafe_code)]` unstyled canvas adapter for **official Zed `gpui 0.3`** (zero `gpui-kit` deps) | None | Works directly with `gpui = "0.3"` and `gpui_platform` |
-| [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `#![forbid(unsafe_code)]` unstyled canvas adapter for **`gpui-kit 0.13`** (`SelectableText`, `ThemeAppearance`, `Root` arbitration) | `gpui-pre` | `gpui-fast` (`--no-default-features --features gpui-fast`) |
+| [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `#![forbid(unsafe_code)]` unstyled canvas adapter for **`gpui-kit 1.0`** (`SelectableText`, `ThemeAppearance`, `Root` arbitration) | `gpui-pre` (official `gpui 0.3`) | `gpui-fast` (`--no-default-features --features gpui-fast`) |
 | [`jellyflow-egui`](crates/jellyflow-egui) | `#![forbid(unsafe_code)]` unstyled `egui 0.38` adapter (Native + `wasm32`, multi-touch, AccessKit, external DnD) | None | Works on Native Desktop and `wasm32-unknown-unknown` with zero extra flags |
 | [`examples/gpui-minimal`](examples/gpui-minimal) | Minimal desktop canvas using official Zed `gpui 0.3` + `jellyflow-gpui` | Default | — |
 | [`examples/study-canvas`](examples/study-canvas) | 3-pane `gpui-kit` Study & Mindmap Studio (`jellyflow-gpui-kit`) | `gpui-pre` | `gpui-fast` |
@@ -199,17 +199,22 @@ cargo run --manifest-path examples/egui-studio/Cargo.toml
 python3 tools/sync_gpui_sources.py --check
 python3 tools/check_boundaries.py
 cargo fmt --all --check
+cargo fmt --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --check
 cargo fmt --manifest-path examples/study-canvas/Cargo.toml --check
 cargo fmt --manifest-path examples/shader-graph/Cargo.toml --check
 cargo fmt --manifest-path examples/egui-studio/Cargo.toml --check
 cargo fmt --manifest-path examples/gpui-minimal/Cargo.toml --check
 cargo nextest run --workspace --all-features --locked
-cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-pre --locked
-cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-fast --locked
+cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked
+cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked
 cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked
 cargo test --workspace --doc --all-features --locked
+cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-deps --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
+cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
 cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
 cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked

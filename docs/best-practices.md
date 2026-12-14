@@ -131,7 +131,7 @@ let changes = layout(src, &request)?
 ## 5. Choosing Between `jellyflow-gpui` and `jellyflow-gpui-kit`
 
 - **Use `jellyflow-gpui`** when your app depends directly on **official Zed `gpui 0.3`** (`gpui_platform::application()`). It brings zero `gpui-kit` dependencies and derives themes from native window appearance via `CanvasTheme::for_window_appearance`.
-- **Use `jellyflow-gpui-kit`** when your app is built on **`gpui-kit 0.13`** (`gpui-pre` default, or `--no-default-features --features gpui-fast`). It adds `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance(ThemeAppearance)`, and automatic text-selection arbitration with `gpui_kit::base::Root`.
+- **Use `jellyflow-gpui-kit`** when your app is built on **`gpui-kit 1.0`** (`gpui-pre` default over official `gpui 0.3`, or `--no-default-features --features gpui-fast`). It adds `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance(ThemeAppearance)`, and automatic text-selection arbitration with `gpui_kit::base::Root`.
 
 ---
 

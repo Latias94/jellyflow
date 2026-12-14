@@ -1,10 +1,10 @@
 # jellyflow-gpui-kit
 
-Unstyled Jellyflow canvas for [`gpui-kit`](https://github.com/longbridge/gpui-kit) 0.13.
+Unstyled Jellyflow canvas for [`gpui-kit`](https://github.com/longbridge/gpui-kit) 1.0.
 Use `FlowCanvas<S>` with a `GraphCommandTarget` and renderers written against the re-exported
 `gpui_kit` types. The `study-canvas` and `shader-graph` examples demonstrate this adapter.
 
-The default feature is `gpui-pre`. Select Fast with `--no-default-features --features gpui-fast`.
+The default feature is `gpui-pre`, which targets official Zed `gpui 0.3.0` via `gpui-kit 1.0`. Select GPUI Fast (`0.1.23`) with `--no-default-features --features gpui-fast`.
 If both features are enabled, GPUI Kit selects Fast.
 
 `CanvasTheme::for_appearance` accepts `gpui_kit::base::ThemeAppearance`. Use

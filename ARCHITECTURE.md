@@ -33,7 +33,7 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |    LayoutGeometry::from_view          |   |    (official Zed gpui 0.3,        |
 |  - Native FlexTree (Tree/Radial/      |   |     canonical `src/shared/`)      |
 |    Freeform), Shoal compound DAG &    |   |  - `jellyflow-gpui-kit`           |
-|    CardGrid, opt-in Dagre & Force     |   |    (gpui-kit 0.13: pre/fast,      |
+|    CardGrid, opt-in Dagre & Force     |   |    (gpui-kit 1.0: official gpui 0.3 |
 |  - Single fit_containers (Tight /     |   |     SelectableText, Root layer)   |
 |    ExpandOnly) & route_edges          |   |  - `jellyflow-egui`               |
 |  - LayoutResult::into_changes         |   |    (egui 0.38 Native + WASM,      |
@@ -49,7 +49,7 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 - `crates/jellyflow/src/engine/` & `crates/jellyflow/src/interaction/` — `CanvasEngine` (`dispatch`, `dispatch_with_hook`, `begin_frame`, `finish_frame`, camera navigation, bookmarks, view-local fold/focus, `EditState`), `CanvasProfile`, `TextDragPolicy`, and gesture state machines.
 - `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult::into_changes`, `Tree` (`FlexTree`), `Shoal`, `Dagre`, `Force`, `Radial`, `Freeform`, `Grid`, `fit_containers`, `route_edges`, and selection alignment/distribution.
 - `crates/jellyflow-gpui/src/` — Official Zed `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules).
-- `crates/jellyflow-gpui-kit/src/` — `gpui-kit 0.13` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `ThemeAppearance`, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
+- `crates/jellyflow-gpui-kit/src/` — `gpui-kit 1.0` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `ThemeAppearance`, standalone lockfile, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
 - `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas.rs`, `node.rs`, `paint.rs`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with `InteractionSnapshot`-aligned `nodrag_response`, scoped multi-canvas paste/multi-touch ownership, AccessKit/ARIA widget semantics, and `ExternalDragPayload` drop previews.
 
 ## Core Data & Ownership Contracts

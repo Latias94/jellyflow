@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Verify version consistency across tag, workspace, and examples
+      - name: Verify version consistency across tag, workspace, standalone crates, and examples
         id: version
         shell: bash
         run: |
@@ -55,6 +55,14 @@ jobs:
               sys.exit(
                   f"workspace.dependencies.jellyflow.version ({dep_ver}) != workspace.package.version ({ws_ver})"
               )
+
+          kit_path = Path("crates/jellyflow-gpui-kit/Cargo.toml")
+          kit = tomllib.loads(kit_path.read_text(encoding="utf-8"))
+          if kit["package"]["version"] != ws_ver:
+              sys.exit(f"{kit_path} version ({kit['package']['version']}) != workspace.package.version ({ws_ver})")
+          kit_dep = kit["dependencies"]["jellyflow"]["version"]
+          if kit_dep != ws_ver:
+              sys.exit(f"{kit_path} jellyflow dep ({kit_dep}) != workspace.package.version ({ws_ver})")
 
           for example in ("study-canvas", "shader-graph", "egui-studio", "gpui-minimal"):
               manifest = Path("examples") / example / "Cargo.toml"
@@ -110,7 +118,7 @@ jobs:
         run: python3 tools/ci_cache.py keys --slot native --github-output "$GITHUB_OUTPUT"
 
       - name: Restore tiered native cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry/index/
@@ -126,14 +134,12 @@ jobs:
       - name: Run release test suite
         run: |
           cargo nextest run --workspace --all-features --locked --cargo-quiet
-          cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-pre --locked --cargo-quiet
-          cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-fast --locked --cargo-quiet
+          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
+          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
           cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --cargo-quiet
 
-      # `cargo publish --workspace --dry-run --locked` packages and builds every crate in
-      # topological order; omit a separate `cargo package` pass to avoid compiling tarballs twice.
       - name: Verify crate packaging and publish dry-run
-        run: cargo publish --workspace --dry-run --locked
+        run: python3 tools/publish_workspace.py --dry-run
 
   publish:
     name: publish-crates
@@ -173,7 +179,7 @@ jobs:
         run: python3 tools/ci_cache.py keys --slot native --github-output "$GITHUB_OUTPUT"
 
       - name: Restore tiered native cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry/index/

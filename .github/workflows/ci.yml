@@ -39,6 +39,7 @@ jobs:
       - name: Format
         run: |
           cargo fmt --all --check
+          cargo fmt --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --check
           cargo fmt --manifest-path examples/study-canvas/Cargo.toml --check
           cargo fmt --manifest-path examples/shader-graph/Cargo.toml --check
           cargo fmt --manifest-path examples/egui-studio/Cargo.toml --check
@@ -53,7 +54,7 @@ jobs:
 
       # Read-only tiered restore (written by update-caches.yml).
       - name: Restore tiered wasm cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry/index/
@@ -116,7 +117,7 @@ jobs:
 
       # Read-only tiered restore (L1 exact -> L2 lock -> L3 rustc -> L4 OS slot; written by update-caches.yml).
       - name: Restore tiered native cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry/index/
@@ -131,8 +132,8 @@ jobs:
 
       - name: GPUI Kit backend tests (gpui-pre & gpui-fast)
         run: |
-          cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-pre --locked --cargo-quiet
-          cargo nextest run -p jellyflow-gpui-kit --no-default-features --features gpui-fast --locked --cargo-quiet
+          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
+          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
 
       - name: Headless tests (no-default-features)
         run: cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --cargo-quiet
@@ -141,13 +142,17 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: |
           cargo test --workspace --doc --all-features --locked
+          cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-deps --locked
           cargo bench -p jellyflow --no-run --locked
 
-      - name: Workspace clippy (all-features & headless no-default)
+      - name: Workspace & GPUI Kit clippy
         if: matrix.os == 'ubuntu-24.04'
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
+          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
           cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
 
       - name: Study Canvas showcase clippy & tests
