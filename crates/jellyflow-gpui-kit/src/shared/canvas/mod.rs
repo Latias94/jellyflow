@@ -12,15 +12,15 @@ use std::time::Instant;
 
 use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ChangeBatch, ChangeOrigin,
-    CommitError, ContextMenuRequest, CursorHint, DropIntent, EmphasisMode, GraphCommandTarget,
-    GraphId, InputBindings, InputPreset, NodeId, RenderLayoutOptions, ToolMode, ViewPoint,
-    ViewRect, ViewSize, ViewportBookmark, WireDrop,
+    CommitError, ContextMenuRequest, CursorHint, DropIntent, DropPreview, EmphasisMode,
+    GraphCommandTarget, GraphId, InputBindings, InputPreset, InteractionPresentation, NodeId,
+    RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportBookmark, WireDrop,
 };
 
 use crate::backend::*;
 use crate::{
-    CanvasAppearance, EdgeHoverActionRenderer, EdgeLabelRenderer, EdgeStyleResolver,
-    ExternalDragPayload, GridStyle, MiniMapPlacement, MiniMapStyleResolver,
+    CanvasAppearance, DropPreviewRenderer, EdgeHoverActionRenderer, EdgeLabelRenderer,
+    EdgeStyleResolver, ExternalDragPayload, GridStyle, MiniMapPlacement, MiniMapStyleResolver,
     NodeHoverChromeRenderer, NodeRenderer, SelectionOverlayRenderer,
 };
 
@@ -33,9 +33,10 @@ pub type DropHook<S> = dyn Fn(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), 
 pub enum FlowCanvasEvent {
     /// An engine event, including selection, viewport, edit requests, and internal semantic drops.
     Engine(CanvasEvent),
-    /// An accepted drop request for a native payload dragged from another pane.
+    /// An accepted drop request for a native or imperative external drag payload.
     ExternalDrop {
         payload: ExternalDragPayload,
+        preview: DropPreview,
         intent: DropIntent,
         canvas_pos: CanvasPoint,
     },
@@ -57,6 +58,7 @@ struct ActiveExternalDrag {
     id: String,
     document: GraphId,
     inside_viewport: bool,
+    native_drag: bool,
 }
 
 /// Unstyled, retained GPUI canvas wrapping [`CanvasEngine`].
@@ -70,6 +72,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
     node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
     edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
+    drop_preview_renderer: Option<DropPreviewRenderer<S>>,
     edge_style_resolver: Option<EdgeStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     drop_hook: Option<Rc<DropHook<S>>>,
@@ -123,6 +126,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             selection_overlay_renderer: None,
             node_hover_chrome_renderer: None,
             edge_hover_action_renderer: None,
+            drop_preview_renderer: None,
             edge_style_resolver: None,
             minimap_style_resolver: None,
             drop_hook: None,
@@ -259,6 +263,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self
     }
 
+    /// Augments or replaces the live semantic drop preview overlay during card and external drags.
+    #[must_use]
+    pub fn with_drop_preview_renderer(mut self, renderer: DropPreviewRenderer<S>) -> Self {
+        self.drop_preview_renderer = Some(renderer);
+        self
+    }
+
+    pub fn set_drop_preview_renderer(
+        &mut self,
+        renderer: Option<DropPreviewRenderer<S>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_preview_renderer = renderer;
+        cx.notify();
+    }
+
     #[must_use]
     pub fn with_minimap_style_resolver(mut self, resolver: MiniMapStyleResolver<S>) -> Self {
         self.minimap_style_resolver = Some(resolver);
@@ -323,6 +343,38 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     #[must_use]
     pub fn engine_mut(&self) -> RefMut<'_, CanvasEngine> {
         self.engine.borrow_mut()
+    }
+
+    /// Projects the current live interaction presentation (including `drag_roots`, `dragging_nodes`,
+    /// `drop_preview`, and `external_payload_id`).
+    #[must_use]
+    pub fn current_presentation(&self, cx: &App) -> InteractionPresentation {
+        self.engine.borrow().presentation(self.source.read(cx))
+    }
+
+    /// Returns the active semantic drop preview, if a card drag or external drag is hovering.
+    #[must_use]
+    pub fn drop_preview(&self, cx: &App) -> Option<DropPreview> {
+        self.current_presentation(cx).drop_preview
+    }
+
+    /// Returns the explicitly dragged root nodes during an active card drag (excludes carried
+    /// branch descendants and carried container members).
+    #[must_use]
+    pub fn drag_roots(&self, cx: &App) -> Vec<NodeId> {
+        self.current_presentation(cx)
+            .drag_roots
+            .into_iter()
+            .collect()
+    }
+
+    /// Returns the identifier of the active external drag hovering this canvas, if any.
+    #[must_use]
+    pub fn active_external_drag_id(&self) -> Option<&str> {
+        self.active_external_drag
+            .as_ref()
+            .filter(|active| active.inside_viewport)
+            .map(|active| active.id.as_str())
     }
 
     #[must_use]

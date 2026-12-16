@@ -129,7 +129,8 @@ impl CanvasEngine {
                 ApplyOutcome::Applied(receipt),
                 Some(CanvasEvent::DropRequested {
                     preview,
-                    dragged_nodes,
+                    drag_roots,
+                    dragging_nodes,
                     external_payload_id,
                 }),
             ) if match preview.intent {
@@ -146,7 +147,8 @@ impl CanvasEngine {
             {
                 Some(CanvasEvent::DropCommitted {
                     preview: *preview,
-                    dragged_nodes: dragged_nodes.clone(),
+                    drag_roots: drag_roots.clone(),
+                    dragging_nodes: dragging_nodes.clone(),
                     external_payload_id: external_payload_id.clone(),
                 })
             }

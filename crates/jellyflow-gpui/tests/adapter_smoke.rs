@@ -16,9 +16,10 @@ use jellyflow::{
     ViewportTransition,
 };
 use jellyflow_gpui::{
-    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload, FlowCanvas,
-    FlowCanvasEvent, GridStyle, MiniMapPlacement, NodeViewCache, edge_hover_action_renderer,
-    edge_style_resolver, node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,
+    CanvasAppearance, CanvasTheme, DropPreviewOverlay, EdgeStyle, EdgeStyleTarget,
+    ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapPlacement, NodeViewCache,
+    drop_preview_renderer, edge_hover_action_renderer, edge_style_resolver,
+    node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,
 };
 use rustc_hash::FxHashSet;
 
@@ -1406,11 +1407,11 @@ fn drop_hook_commits_drag_and_splice_in_single_atomic_undo(cx: &mut TestAppConte
             .with_drop_hook(|_, event, batch| {
                 if let CanvasEvent::DropRequested {
                     preview,
-                    dragged_nodes,
+                    drag_roots,
                     ..
                 } = event
                     && let jellyflow::DropIntent::SpliceEdge { edge, .. } = preview.intent
-                    && let [node] = dragged_nodes.as_slice()
+                    && let [node] = drag_roots.as_slice()
                 {
                     batch.changes.push(GraphChange::SpliceNodeOntoEdge {
                         edge,
@@ -2019,4 +2020,236 @@ fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContex
             assert!(!c.engine().needs_tick());
         });
     });
+}
+
+#[gpui::test]
+fn stationary_modifiers_and_drop_preview_renderer_update_live(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let root = graph.add_node(
+        Node::new("root", CanvasPoint::new(80.0, 100.0), ())
+            .with_sizing(NodeSizing::fixed(120.0, 60.0)),
+    );
+    let child = graph.add_node(
+        Node::new("child", CanvasPoint::new(80.0, 220.0), ())
+            .with_sizing(NodeSizing::fixed(120.0, 60.0))
+            .with_branch_parent(root, 0),
+    );
+    let target = graph.add_node(
+        Node::new("target", CanvasPoint::new(360.0, 100.0), ())
+            .with_sizing(NodeSizing::fixed(160.0, 80.0)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+
+    let seen_roles: Rc<RefCell<Vec<(NodeId, bool, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_roles_ref = seen_roles.clone();
+    let renderer = node_renderer(move |_: &Entity<GraphStore>, ctx, _, _| {
+        seen_roles_ref
+            .borrow_mut()
+            .push((ctx.id(), ctx.is_dragged, ctx.is_drag_root));
+        div().size_full()
+    });
+
+    type SeenPreview = (jellyflow::DropIntent, Vec<NodeId>, Vec<NodeId>);
+    let seen_preview: Rc<RefCell<Option<SeenPreview>>> = Rc::new(RefCell::new(None));
+    let seen_preview_ref = seen_preview.clone();
+    let preview_renderer = drop_preview_renderer(move |_: &Entity<GraphStore>, ctx, _, _| {
+        *seen_preview_ref.borrow_mut() = Some((
+            ctx.preview.intent,
+            ctx.drag_roots.clone(),
+            ctx.dragging_nodes.clone(),
+        ));
+        Some(DropPreviewOverlay::augment(div().size_full()))
+    });
+
+    let (_window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new("live-mod-canvas", store, renderer, cx)
+            .with_mindmap_preset()
+            .with_drop_preview_renderer(preview_renderer)
+    });
+
+    // Drag root onto target's left outer edge (380, 140) without Alt -> AsChild.
+    vcx.simulate_mouse_down(
+        point(px(140.0), px(130.0)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    seen_roles.borrow_mut().clear();
+    vcx.simulate_mouse_move(
+        point(px(380.0), px(140.0)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    vcx.refresh().unwrap();
+
+    // Verify NodeRenderContext splits is_drag_root vs is_dragged and DropPreviewRenderer sees roots.
+    assert!(seen_roles.borrow().contains(&(root, true, true)));
+    assert!(seen_roles.borrow().contains(&(child, true, false)));
+    assert_eq!(
+        seen_preview
+            .borrow()
+            .as_ref()
+            .map(|(i, r, d)| (*i, r.clone(), d.clone())),
+        Some((
+            jellyflow::DropIntent::AsChild {
+                parent: target,
+                side: jellyflow::BranchSide::Left,
+            },
+            vec![root],
+            vec![root, child],
+        ))
+    );
+
+    // Press Alt WITHOUT moving the mouse -> immediately flips preview to MergeInto.
+    vcx.simulate_event(gpui::ModifiersChangedEvent {
+        modifiers: Modifiers::alt(),
+        capslock: gpui::Capslock::default(),
+    });
+    vcx.refresh().unwrap();
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).drop_preview(cx).map(|p| p.intent)),
+        Some(jellyflow::DropIntent::MergeInto { target })
+    );
+    assert_eq!(
+        seen_preview.borrow().as_ref().map(|(i, _, _)| *i),
+        Some(jellyflow::DropIntent::MergeInto { target })
+    );
+
+    // Release Alt WITHOUT moving the mouse -> reverts immediately to AsChild.
+    vcx.simulate_event(gpui::ModifiersChangedEvent {
+        modifiers: Modifiers::default(),
+        capslock: gpui::Capslock::default(),
+    });
+    vcx.refresh().unwrap();
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).drop_preview(cx).map(|p| p.intent)),
+        Some(jellyflow::DropIntent::AsChild {
+            parent: target,
+            side: jellyflow::BranchSide::Left,
+        })
+    );
+}
+
+#[gpui::test]
+fn imperative_external_drag_survives_frames_syncs_modifiers_and_emits_full_preview(
+    cx: &mut TestAppContext,
+) {
+    let mut graph = Graph::new();
+    let target = graph.add_node(
+        Node::new("target", CanvasPoint::new(300.0, 120.0), ())
+            .with_sizing(NodeSizing::fixed(180.0, 100.0)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size_full());
+
+    let seen_badges = Rc::new(Cell::new(0usize));
+    let seen_badges_ref = seen_badges.clone();
+    let seen_ext_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let seen_ext_id_ref = seen_ext_id.clone();
+    let preview_renderer = drop_preview_renderer(move |_: &Entity<GraphStore>, ctx, _, _| {
+        seen_badges_ref.set(ctx.side_badge_screen_rects().len());
+        *seen_ext_id_ref.borrow_mut() = ctx.external_payload_id.clone();
+        Some(DropPreviewOverlay::replace(div().size_full()))
+    });
+
+    let mut profile = jellyflow::CanvasProfile::spatial_hypertext();
+    profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
+    let (_window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new("imperative-ext-canvas", store, renderer, cx)
+            .with_profile(profile)
+            .with_drop_preview_renderer(preview_renderer)
+    });
+
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    vcx.update(|_, cx| {
+        let emitted = emitted.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            emitted.borrow_mut().push(event.clone());
+        })
+        .detach();
+    });
+
+    // Hover target card body via imperative external drag -> arms both side badges.
+    let body_pos = point(px(390.0), px(170.0));
+    let preview = vcx.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.update_external_drag("pdf-excerpt", body_pos, Modifiers::default(), window, cx)
+        })
+    });
+    assert!(preview.is_some());
+    assert_eq!(preview.unwrap().side_badges_iter().count(), 2);
+
+    // Refreshing frames must NOT cancel an imperative external drag even when !cx.has_active_drag().
+    vcx.refresh().unwrap();
+    assert_eq!(seen_badges.get(), 2);
+    assert_eq!(seen_ext_id.borrow().as_deref(), Some("pdf-excerpt"));
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).active_external_drag_id().map(str::to_owned)),
+        Some("pdf-excerpt".to_owned())
+    );
+
+    // Syncing Alt modifier while stationary flips to MergeInto without any mouse move.
+    vcx.update(|window, cx| {
+        canvas.update(cx, |c, cx| c.sync_modifiers(Modifiers::alt(), window, cx));
+    });
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).drop_preview(cx).map(|p| p.intent)),
+        Some(jellyflow::DropIntent::MergeInto { target })
+    );
+
+    // Commit imperative drag -> emits FlowCanvasEvent::ExternalDrop carrying full DropPreview.
+    let committed = vcx.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.commit_external_drag(
+                ExternalDragPayload::new("pdf-excerpt", "Excerpt", "Quote"),
+                body_pos,
+                Modifiers::alt(),
+                window,
+                cx,
+            )
+        })
+    });
+    assert!(committed.is_some());
+    assert!(emitted.borrow().iter().any(|event| matches!(
+        event,
+        FlowCanvasEvent::ExternalDrop {
+            payload,
+            preview,
+            intent,
+            ..
+        } if payload.id == "pdf-excerpt"
+            && *intent == (jellyflow::DropIntent::MergeInto { target })
+            && preview.target_node == Some(target)
+            && preview.target_rect.is_some()
+    )));
+}
+
+#[gpui::test]
+fn native_external_drag_pauses_on_window_exit_and_resumes_on_reentry(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    graph.add_node(
+        Node::new("target", CanvasPoint::new(200.0, 120.0), ())
+            .with_sizing(NodeSizing::fixed(160.0, 90.0)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let renderer = node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size_full());
+    let canvas = cx.new(|cx| FlowCanvas::new("exit-resume-canvas", store, renderer, cx));
+    let (_window, mut vcx, _) = mount_with_side_pane(cx, canvas.clone());
+    vcx.refresh().unwrap();
+
+    let pos = point(px(400.0), px(200.0));
+    begin_native_excerpt_drag(&mut vcx);
+    vcx.simulate_mouse_move(pos, Some(MouseButton::Left), Modifiers::default());
+    assert!(vcx.read(|cx| canvas.read(cx).drop_preview(cx).is_some()));
+
+    // Brief cursor exit from the window pauses the preview without permanently suppressing it.
+    vcx.simulate_event(gpui::MouseExitEvent {
+        position: point(px(-10.0), px(200.0)),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    assert!(vcx.read(|cx| canvas.read(cx).drop_preview(cx).is_none()));
+
+    // Moving back into the canvas resumes the live drop preview immediately.
+    vcx.simulate_mouse_move(pos, Some(MouseButton::Left), Modifiers::default());
+    assert!(vcx.read(|cx| canvas.read(cx).drop_preview(cx).is_some()));
 }

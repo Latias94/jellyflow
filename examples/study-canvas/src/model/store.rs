@@ -73,8 +73,9 @@ impl StudyStore {
         self.prepared_drop.borrow_mut().take();
         let CanvasEvent::DropRequested {
             preview,
-            dragged_nodes,
+            drag_roots,
             external_payload_id: None,
+            ..
         } = event
         else {
             return Ok(None);
@@ -82,7 +83,7 @@ impl StudyStore {
         batch.validate(self)?;
 
         let merge_target = if let DropIntent::MergeInto { target } = preview.intent {
-            validate_merge(self, target, dragged_nodes)?;
+            validate_merge(self, target, drag_roots)?;
             Some(target)
         } else {
             None
@@ -104,7 +105,7 @@ impl StudyStore {
         };
         let new_size = merge_target
             .map(|target| {
-                merge_cards(&mut graph, target, dragged_nodes)?;
+                merge_cards(&mut graph, target, drag_roots)?;
                 Ok::<_, CommitError>((target, measure(study_card(&graph, target)?)))
             })
             .transpose()?;

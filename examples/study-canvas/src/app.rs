@@ -432,6 +432,7 @@ impl StudyCanvasWorkspace {
                 payload,
                 intent,
                 canvas_pos,
+                ..
             } => {
                 self.handle_excerpt_drop(payload, *intent, *canvas_pos, window, cx);
             }
@@ -1822,6 +1823,13 @@ impl Render for StudyCanvasWorkspace {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
+                    this.canvas.update(cx, |canvas, cx| {
+                        canvas.sync_modifiers(event.modifiers, window, cx);
+                    });
+                },
+            ))
             .child(toolbar)
             .child(
                 div().flex_1().min_h_0().w_full().child(
@@ -2197,9 +2205,9 @@ mod tests {
             effects.apply_outcome,
             Some(ApplyOutcome::Applied(_))
         ));
-        assert_eq!(effects.events.iter().filter(|event| matches!(event, CanvasEvent::DropCommitted { preview, dragged_nodes, .. }
+        assert_eq!(effects.events.iter().filter(|event| matches!(event, CanvasEvent::DropCommitted { preview, drag_roots, .. }
             if matches!(preview.intent, DropIntent::MergeInto { target: id } if id == target)
-                && dragged_nodes.len() == 2 && dragged_nodes.contains(&title_only) && dragged_nodes.contains(&excerpt))).count(), 1);
+                && drag_roots.len() == 2 && drag_roots.contains(&title_only) && drag_roots.contains(&excerpt))).count(), 1);
 
         let merged = store.graph().clone();
         let target_data = &merged.nodes[&target].data;
@@ -2293,7 +2301,8 @@ mod tests {
                     Some(destination),
                     None,
                 ),
-                dragged_nodes: dragged,
+                drag_roots: dragged.clone(),
+                dragging_nodes: dragged,
                 external_payload_id: None,
             };
             let mut batch = ChangeBatch::default();

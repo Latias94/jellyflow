@@ -14,11 +14,11 @@ use crate::backend::{prelude::FluentBuilder as _, *};
 use crate::shared::node::PortRecorder;
 use crate::shared::paint::{paint_background_and_grid, paint_edges, paint_overlays};
 use crate::{
-    CanvasAppearance, EdgeHoverActionContext, EdgeHoverActionRenderer, EdgeLabelRenderContext,
-    EdgeLabelRenderer, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, MiniMapNodeStyle,
-    MiniMapNodeTarget, MiniMapPlacement, MiniMapStyleResolver, NodeHoverChromeContext,
-    NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer, SelectionOverlayContext,
-    SelectionOverlayRenderer,
+    CanvasAppearance, DropPreviewRenderContext, DropPreviewRenderer, EdgeHoverActionContext,
+    EdgeHoverActionRenderer, EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyle,
+    EdgeStyleResolver, EdgeStyleTarget, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
+    MiniMapStyleResolver, NodeHoverChromeContext, NodeHoverChromeRenderer, NodeRenderContext,
+    NodeRenderer, SelectionOverlayContext, SelectionOverlayRenderer,
 };
 
 use super::input::convert_cursor_hint;
@@ -74,6 +74,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             selection_overlay_renderer: self.selection_overlay_renderer.clone(),
             node_hover_chrome_renderer: self.node_hover_chrome_renderer.clone(),
             edge_hover_action_renderer: self.edge_hover_action_renderer.clone(),
+            drop_preview_renderer: self.drop_preview_renderer.clone(),
             edge_style_resolver: self.edge_style_resolver.clone(),
             minimap_style_resolver: self.minimap_style_resolver.clone(),
             viewport_bounds: self.viewport_bounds.clone(),
@@ -83,7 +84,10 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             edge_anim_phase: self.edge_anim_phase.clone(),
             last_edge_anim_at: self.last_edge_anim_at.clone(),
             press_over_child: self.press_over_child.clone(),
-            has_external_drag: self.active_external_drag.is_some()
+            has_native_external_drag: self
+                .active_external_drag
+                .as_ref()
+                .is_some_and(|active| active.native_drag)
                 || self.suppressed_external_drag_id.is_some(),
         };
         div()
@@ -107,6 +111,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                     .on_pinch(cx.listener(Self::handle_pinch))
                     .on_key_down(cx.listener(Self::handle_key_down))
                     .on_key_up(cx.listener(Self::handle_key_up))
+                    .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
                     .on_drag_move(cx.listener(Self::handle_external_drag_move))
                     .on_drop(cx.listener(Self::handle_external_drop))
                     .child(viewport),
@@ -124,6 +129,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
     node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
     edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
+    drop_preview_renderer: Option<DropPreviewRenderer<S>>,
     edge_style_resolver: Option<EdgeStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -133,7 +139,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
     press_over_child: Rc<Cell<bool>>,
-    has_external_drag: bool,
+    has_native_external_drag: bool,
 }
 
 #[derive(Default)]
@@ -141,6 +147,8 @@ struct ViewportPrepaintState {
     backdrop: Vec<AnyElement>,
     foreground: Vec<AnyElement>,
     labels: Vec<AnyElement>,
+    drop_preview: Option<AnyElement>,
+    show_default_drop_preview: bool,
     chrome: Vec<AnyElement>,
     frame: Option<FramePlan>,
 }
@@ -219,6 +227,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 viewport,
                 selected_count,
                 presentation.dragging_nodes.contains(&item.id),
+                presentation.drag_roots.contains(&item.id),
                 presentation
                     .drop_preview
                     .filter(|drop| drop.target_node == Some(item.id))
@@ -348,6 +357,8 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             );
         }
         let labels = self.prepaint_labels(&frame, mask, window, cx);
+        let (drop_preview, show_default_drop_preview) =
+            self.prepaint_drop_preview(&frame, mask, window, cx);
         let chrome = self.prepaint_screen_chrome(&frame, mask, window, cx);
         if measurement_changed {
             let weak = self.canvas.clone();
@@ -362,6 +373,8 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             backdrop,
             foreground,
             labels,
+            drop_preview,
+            show_default_drop_preview,
             chrome,
             frame: Some(frame),
         }
@@ -410,8 +423,12 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 preview_style,
                 &minimap_styles,
                 phase,
+                state.show_default_drop_preview,
                 window,
             );
+            if let Some(overlay) = &mut state.drop_preview {
+                overlay.paint(window, cx);
+            }
             for el in &mut state.chrome {
                 el.paint(window, cx);
             }
@@ -469,6 +486,57 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             labels.push(element);
         }
         labels
+    }
+
+    fn prepaint_drop_preview(
+        &self,
+        frame: &FramePlan,
+        mask: ContentMask<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Option<AnyElement>, bool) {
+        let Some(render) = &self.drop_preview_renderer else {
+            return (None, true);
+        };
+        let Some(preview) = frame.presentation.drop_preview else {
+            return (None, true);
+        };
+        let viewport = frame.viewport;
+        let project_rect = |rect: CanvasRect| {
+            let origin = viewport.screen_point_for_canvas(rect.origin)?;
+            let size = ViewSize::new(
+                rect.size.width * viewport.zoom,
+                rect.size.height * viewport.zoom,
+            );
+            size.is_positive_finite()
+                .then_some(ViewRect::new(origin, size))
+        };
+        let context = DropPreviewRenderContext {
+            preview,
+            viewport,
+            viewport_size: frame.viewport_size,
+            zoom: viewport.zoom,
+            drag_roots: frame.presentation.drag_roots.iter().copied().collect(),
+            dragging_nodes: frame.presentation.dragging_nodes.iter().copied().collect(),
+            external_payload_id: frame.presentation.external_payload_id.clone(),
+            target_screen_rect: preview.target_rect.and_then(project_rect),
+            badge_screen_rect: preview.badge_rect.and_then(project_rect),
+        };
+        let Some(mut overlay) = render(&self.source, &context, window, cx) else {
+            return (None, true);
+        };
+        overlay.element.layout_as_root(
+            size(
+                AvailableSpace::Definite(mask.bounds.size.width),
+                AvailableSpace::Definite(mask.bounds.size.height),
+            ),
+            window,
+            cx,
+        );
+        window.with_content_mask(Some(mask), |window| {
+            overlay.element.prepaint_at(mask.bounds.origin, window, cx);
+        });
+        (Some(overlay.element), overlay.show_default_preview)
     }
 
     fn prepaint_screen_chrome(
@@ -709,7 +777,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 let _ = weak.update(cx, |canvas, cx| canvas.handle_mouse_exit(event, window, cx));
             }
         });
-        if self.has_external_drag && !cx.has_active_drag() {
+        if self.has_native_external_drag && !cx.has_active_drag() {
             let weak = self.canvas.clone();
             window.on_next_frame(move |window, cx| {
                 let _ = weak.update(cx, |canvas, cx| canvas.finish_external_drag(window, cx));

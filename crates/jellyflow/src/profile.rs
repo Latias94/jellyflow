@@ -20,6 +20,10 @@ pub struct GestureSettings {
     pub min_node_size: CanvasSize,
     pub carry_container_members: bool,
     pub carry_branch_subtree: bool,
+    /// When `true` (default), holding `Alt` at pointer-down disables container/subtree carry so a
+    /// single card can be detached in isolation. Set to `false` if hosts prefer `Alt` to act
+    /// purely as a snap-bypass / merge modifier from the start of a drag.
+    pub alt_disables_drag_carry: bool,
     /// Header height in canvas units. `None` allows dragging from the whole frame.
     pub container_drag_header_height: Option<f32>,
     pub container_drag_border_px: f32,
@@ -39,6 +43,7 @@ impl Default for GestureSettings {
             min_node_size: CanvasSize::new(120.0, 64.0),
             carry_container_members: true,
             carry_branch_subtree: false,
+            alt_disables_drag_carry: true,
             container_drag_header_height: Some(36.0),
             container_drag_border_px: 8.0,
         }

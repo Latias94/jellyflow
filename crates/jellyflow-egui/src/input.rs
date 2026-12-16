@@ -190,6 +190,7 @@ pub(crate) struct NativeInput {
     external: Option<DragPayload>,
     cancel_external: bool,
     last_capture: Option<(PointerSample, ViewportTransform)>,
+    last_modifiers: Option<ModifiersState>,
     time: Option<f64>,
     had_focus: bool,
     copy_key: bool,
@@ -373,6 +374,14 @@ impl NativeInput {
                 frame.engine.captured_button().is_some() || frame.contains(touch.start_pos)
             });
         let (touch_owner, touch_claimed) = touch_owner(ctx, canvas, any_touches, can_claim_touch);
+        let mods_state = modifiers(mods);
+        if self.last_modifiers != Some(mods_state) {
+            self.last_modifiers = Some(mods_state);
+            frame.send(
+                CanvasInput::ModifiersChanged(mods_state),
+                InputContext::default(),
+            );
+        }
         if touch_canceled {
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             if self.external.take().is_some_and(|drag| drag.entered) {
@@ -411,16 +420,9 @@ impl NativeInput {
                 InputContext::default(),
             );
         } else if touch_owner.is_none() && touch.is_none() && self.external.is_some() {
-            self.handle_external(&mut frame, &events, pointer, modifiers(mods));
+            self.handle_external(&mut frame, &events, pointer, mods_state);
         } else if touch_owner.is_none() && touch.is_none() {
-            self.handle_events(
-                &mut frame,
-                &events,
-                &paste,
-                canvas,
-                pointer,
-                modifiers(mods),
-            );
+            self.handle_events(&mut frame, &events, &paste, canvas, pointer, mods_state);
             if let Some(pos) = hover_pos.filter(|&pos| frame.contains(pos)) {
                 let (interactive, text) = self.widgets.hit(ctx, pos);
                 frame.effects.yields_cursor = interactive || (text && !self.suppress_text);
@@ -807,11 +809,12 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                 .dispatch_with_hook(self.target, input, context, |source, event, batch| {
                     if let CanvasEvent::DropRequested {
                         preview,
-                        dragged_nodes,
+                        drag_roots,
                         external_payload_id: None,
+                        ..
                     } = event
                         && let DropIntent::SpliceEdge { edge, .. } = preview.intent
-                        && let [node] = dragged_nodes.as_slice()
+                        && let [node] = drag_roots.as_slice()
                         && let Some(resolver) = self.callbacks.edge_splice.as_mut()
                     {
                         let (in_anchor, out_anchor) =

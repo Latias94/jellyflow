@@ -31,7 +31,7 @@ pub use self::container_fit::fit_container_rect;
 use self::container_fit::position_in_rect;
 pub use self::drop_zone::{
     ChildDropZoneMode, DragSubject, DropIntent, DropMergeMode, DropPolicy, DropPreview,
-    evaluate_drop_zone,
+    DropSideBadge, evaluate_drop_zone,
 };
 use self::snap::{AlignmentSnapLocks, auto_pan_velocity};
 pub use self::types::{
@@ -53,6 +53,7 @@ enum ConnectPhase {
 #[derive(Debug, Clone)]
 struct NodeDrag {
     primary_nodes: Vec<NodeId>,
+    has_locked_selection: bool,
     origins: Vec<(NodeId, CanvasPoint)>,
     branch_excluded: FxHashSet<NodeId>,
     moving_nodes: FxHashSet<NodeId>,
@@ -103,7 +104,7 @@ enum InteractionMode {
         carry_members: bool,
     },
     SuppressedClick,
-    DraggingNodes(NodeDrag),
+    DraggingNodes(Box<NodeDrag>),
     PendingResize {
         start_view: ViewPoint,
         state: ResizeState,
@@ -559,6 +560,16 @@ impl CanvasController {
         )
     }
 
+    pub fn has_modifier_sensitive_gesture(&self) -> bool {
+        matches!(
+            self.mode,
+            InteractionMode::DraggingNodes(_)
+                | InteractionMode::ResizingNode(_)
+                | InteractionMode::BendingEdge(_)
+                | InteractionMode::ExternalDragging { .. }
+        )
+    }
+
     /// Projects active interaction state into render-ready overlays.
     #[must_use]
     pub fn presentation<S: GraphSource + ?Sized>(
@@ -577,6 +588,7 @@ impl CanvasController {
         };
         let fitted = match &self.mode {
             InteractionMode::DraggingNodes(state) => {
+                out.drag_roots = state.primary_nodes.iter().copied().collect();
                 out.dragging_nodes = state
                     .moving_nodes
                     .iter()
@@ -635,8 +647,12 @@ impl CanvasController {
                 out.cut_polyline = polyline.clone();
                 out.cut_edges = hit_edges.clone();
             }
-            InteractionMode::ExternalDragging { drop_preview, .. } => {
+            InteractionMode::ExternalDragging {
+                payload_id,
+                drop_preview,
+            } => {
                 out.drop_preview = Some(*drop_preview);
+                out.external_payload_id = Some(payload_id.clone());
             }
             _ => {}
         }

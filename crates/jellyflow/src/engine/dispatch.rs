@@ -2,7 +2,7 @@ use crate::interaction::GestureHits;
 use crate::{
     ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeBatch,
     ChangeOrigin, CommitError, ExternalDragInput, GraphCommandTarget, HostShortcut, InputContext,
-    KeyBinding, KeySample, LogicalKey, PointerCaptureEffect, ToolMode, ViewPoint,
+    KeyBinding, KeySample, LogicalKey, ModifiersState, PointerCaptureEffect, ToolMode, ViewPoint,
     ViewportTransition,
 };
 
@@ -61,6 +61,7 @@ impl CanvasEngine {
             }
             CanvasInput::PointerLeave => self.controller.on_pointer_leave(),
             CanvasInput::Key(sample) => self.key(target, sample, context),
+            CanvasInput::ModifiersChanged(modifiers) => self.modifiers_changed(target, modifiers),
             CanvasInput::Wheel(sample) if self.tool_mode() != ToolMode::Passthrough => {
                 self.on_wheel(sample)
             }
@@ -232,14 +233,54 @@ impl CanvasEngine {
             }
             ExternalDragInput::Drop(sample) => {
                 self.set_viewport_size(sample.viewport_size);
+                self.last_sample = None;
                 self.controller
                     .on_external_drag_drop(target, &self.view, sample, layout.as_ref())
             }
-            ExternalDragInput::Cancel => self.controller.on_external_drag_cancel(),
+            ExternalDragInput::Cancel => {
+                if self.controller.is_external_dragging() {
+                    self.last_sample = None;
+                }
+                self.controller.on_external_drag_cancel()
+            }
             ExternalDragInput::Move(_) => CanvasEffects::default(),
         };
         effects.consumed |= effects.redraw;
         effects
+    }
+
+    fn modifiers_changed<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &T,
+        modifiers: ModifiersState,
+    ) -> CanvasEffects {
+        if self.tool_mode() == ToolMode::Passthrough {
+            return CanvasEffects::default();
+        }
+        let Some(mut sample) = self.last_sample else {
+            return CanvasEffects::default();
+        };
+        if sample.modifiers == modifiers {
+            return CanvasEffects::default();
+        }
+        sample.modifiers = modifiers;
+        self.last_sample = Some(sample);
+        if self.controller.is_external_dragging() {
+            let layout = self.animated_hit_geometry(target);
+            return self.controller.on_external_drag_move(
+                target,
+                &self.view,
+                sample,
+                layout.as_ref(),
+            );
+        }
+        if !self.controller.has_modifier_sensitive_gesture() {
+            return CanvasEffects::default();
+        }
+        let policy = target.policy();
+        let layout = self.gesture_layout_geometry(target);
+        self.controller
+            .on_modifiers_changed(target, &self.view, sample, &policy, layout.as_ref())
     }
 
     fn key<T: GraphCommandTarget + ?Sized>(

@@ -68,15 +68,25 @@ use jellyflow_layout::{
 };
 
 // 1-line spatial-hypertext adapter setup:
-// - `carry_branch_subtree = false`, `DropMergeMode::Disabled`
-// - zoom-invariant outside side drop badge (`AsChild`) & single-node reparent guard
+// - `carry_branch_subtree = false`, `DropMergeMode::Disabled` (or `DropMergeMode::AltOnly`)
+// - zoom-invariant outside side drop badges (`ExternalSideBadge` armed on hover + active on hit)
 // - `TextDragPolicy::DragCardUnlessEditing` & 4-side outside-card connect handles
+// - optional `with_drop_preview_renderer` for custom semantic drop pills during card & external drags
 let canvas = FlowCanvas::new("study-canvas", store, renderer, cx)
     .with_spatial_preset()
     .with_drop_hook(|source, event, batch| {
-        // Append atomic branch/merge/container edits into `batch`, or return Err(...) to reject.
+        // Inspect `CanvasEvent::DropRequested { preview, drag_roots, dragging_nodes, .. }`:
+        // use `drag_roots` (never `dragging_nodes`) for semantic reparenting or Alt-merge.
         Ok(())
     });
+
+// For split-pane apps where a sibling pane (e.g. PDF reader) keeps focus during external drags,
+// forward the parent container's `.on_modifiers_changed` so stationary Alt toggles live previews:
+//   .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+//       this.canvas.update(cx, |c, cx| c.sync_modifiers(ev.modifiers, window, cx));
+//   }))
+// Non-native drag gestures can drive the exact same DropPolicy via `update_external_drag`,
+// `commit_external_drag`, and `cancel_external_drag`.
 
 // Bilateral FlexTree layout + tight frame fitting from measured view geometry:
 let request = LayoutRequest::tree(TreeMode::Bilateral)
@@ -114,8 +124,8 @@ let canvas = FlowCanvas::new("shader-canvas", store, renderer, cx)
     .with_shader_graph_preset()
     .with_edge_style_resolver(edge_style_resolver(...))
     .with_drop_hook(|source, event, batch| {
-        // Inspect `CanvasEvent::DropRequested { intent: DropIntent::SpliceEdge { edge }, .. }`
-        // and push `GraphChange::SpliceNodeOntoEdge { ... }` into `batch`.
+        // Inspect `CanvasEvent::DropRequested { preview, drag_roots, .. }` for
+        // `DropIntent::SpliceEdge { edge, .. }` and push `GraphChange::SpliceNodeOntoEdge { ... }`.
         Ok(())
     });
 

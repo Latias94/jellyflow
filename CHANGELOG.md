@@ -4,6 +4,43 @@ All notable changes to Jellyflow are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-16
+
+First-principles drag/drop ergonomics and live modifier overhaul across `jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui`, plus across-the-board dependency refreshes (`dugong`/`manatee`/`merman-layout-shoal 0.12.4`, `egui`/`eframe 0.38.1`).
+
+### Breaking Changes
+- **Explicit `drag_roots` vs. `dragging_nodes` split (`jellyflow`, all adapters)**:
+  - Renamed `dragged_nodes` on `CanvasEvent::DropRequested` and `CanvasEvent::DropCommitted` to **`drag_roots`** (explicitly dragged root nodes only — never containing carried branch descendants, carried container members, or locked cards) and added **`dragging_nodes`** (deterministic sorted list of all visually translated nodes, including carried subtrees and container members).
+  - Added `InteractionPresentation::drag_roots` and `InteractionPresentation::external_payload_id` alongside `InteractionPresentation::dragging_nodes`, and added `NodeRenderContext::is_drag_root` on `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui` (plus `is_dragged` on `jellyflow-egui`).
+  - When `carry_branch_subtree = true`, selecting both an ancestor and its branch descendant now collapses the descendant out of `drag_roots` (keeping it in `dragging_nodes`) so semantic reparenting, `single_node_*` guards, and `Alt`-Merge never flatten or swallow unselected/carried subtrees.
+- **Full `DropPreview` context on external drops (`jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Added `preview: DropPreview` to `FlowCanvasEvent::ExternalDrop` (GPUI / GPUI-Kit) and `ExternalDrop` (egui) so hosts receive target bounds, active side badges, and target edge/node metadata directly.
+
+### Added
+- **Live stationary modifier updates (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Added `CanvasInput::ModifiersChanged(ModifiersState)` to refresh all modifier-sensitive gestures in place without requiring pointer motion: `DropMergeMode::AltOnly` card/external merge preview, `Shift` drag axis-lock, `Alt` drag/resize/bend snap bypass, and `Shift` resize aspect-ratio lock.
+  - Wired `.on_modifiers_changed` directly on `FlowCanvas`, added `FlowCanvas::sync_modifiers(...)` for split-pane hosts keeping focus in a sibling pane during cross-pane drags, and wired `Event::ModifiersChanged` in `jellyflow-egui`.
+- **Imperative external drag API & custom drop preview renderer (`jellyflow-gpui`, `jellyflow-gpui-kit`)**:
+  - Added `FlowCanvas::update_external_drag`, `commit_external_drag`, `cancel_external_drag`, `current_presentation`, `drop_preview`, `drag_roots`, and `active_external_drag_id` so host apps with custom drag gestures (such as PDF text-selection drags or non-`ExternalDragPayload` pointers) reuse Jellyflow's native `DropPolicy`, `drop_hook`, and `ExternalDrop` pipeline directly without custom hit-test or release-capture glue.
+  - Added `DropPreviewRenderContext`, `DropPreviewOverlay::{augment, replace}`, `DropPreviewRenderer<S>`, `drop_preview_renderer`, and `FlowCanvas::with_drop_preview_renderer` / `set_drop_preview_renderer` to customize or augment live semantic drop overlays during both internal and external drags.
+- **Armed & active `ExternalSideBadge` discovery (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Added `DropSideBadge` and `DropPreview::side_badges` (`side_badges_iter`) so hovering a card body or crossing the `gap_px` bridge toward its left/right side badges surfaces both badges in an armed discovery state without prematurely committing `AsChild` or flickering across the gap; built-in GPUI and egui painters now render distinct armed vs. active side-badge visuals out of the box.
+- **Configurable `Alt`-drag carry override (`jellyflow`)**:
+  - Added `GestureSettings::alt_disables_drag_carry` (default `true`) so hosts using `DropMergeMode::AltOnly` can opt into keeping subtree/container carry active even when `Alt` is already held at pointer-down.
+
+### Changed
+- **Dependency upgrades across all workspaces and examples**:
+  - Upgraded `dugong`, `manatee`, and `merman-layout-shoal` to `0.12.4`, `egui` and `eframe` to `0.38.1`, and refreshed all 6 lockfiles (`rustc-hash 2.1.5`, `serde 1.0.230`, `serde_json 1.0.157`, `thiserror 2.0.21`, `uuid 1.29.3`, `wasm-bindgen 0.2.130`, etc.).
+- **Showcases (`examples/study-canvas`, `examples/shader-graph`, `examples/egui-studio`)**:
+  - Migrated drop hooks and tests to `drag_roots` and wired `StudyCanvasWorkspace` root `.on_modifiers_changed` -> `canvas.sync_modifiers(...)` for live cross-pane `Alt`-merge previews.
+
+### Fixed
+- **`DropMergeMode::AltOnly` body priority (`jellyflow`)**: holding `Alt` over any part of a target card body under `DropMergeMode::AltOnly` now immediately resolves to `DropIntent::MergeInto` instead of being shadowed on the outer 72% of the card by `ChildDropZoneMode::BodyEdgeRatio`.
+- **Window-exit external drag recovery (`jellyflow-gpui`, `jellyflow-gpui-kit`)**: leaving the window briefly during an active external drag (`MouseExitEvent`) now pauses the drop preview cleanly instead of permanently suppressing that drag session upon re-entry.
+- **Smaller idle `CanvasController` footprint (`jellyflow`)**: boxed `NodeDrag` inside `InteractionMode::DraggingNodes` to eliminate enum variant bloat when idle or connecting.
+
+---
+
 ## [0.10.0] - 2026-12-14
 
 Upgrades `jellyflow-gpui-kit` and the GPUI Kit showcases to **`gpui-kit 1.0.0`** (which moves its default backend from `gpui-pre` snapshots to the official standalone Zed **`gpui 0.3.0`** crate and bumps `gpui-fast` to `0.1.23`), and adopts Bevy-style 4-tier CI caching with shared `CARGO_TARGET_DIR`.
@@ -201,6 +238,7 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
+[0.11.0]: https://github.com/Latias94/jellyflow/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Latias94/jellyflow/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Latias94/jellyflow/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Latias94/jellyflow/compare/v0.7.1...v0.8.0

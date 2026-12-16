@@ -90,7 +90,7 @@ impl CanvasController {
             }
             InteractionMode::PendingResize { .. } | InteractionMode::PendingBend { .. } => true,
             InteractionMode::DraggingNodes(state) => {
-                finish_drag(source, view, state, &mut effects);
+                finish_drag(source, view, *state, &mut effects);
                 false
             }
             InteractionMode::ResizingNode(state) => {
@@ -307,6 +307,12 @@ fn finish_drag<S: GraphSource + ?Sized>(
         ..
     } = state;
     primary_nodes.retain(|id| moving_nodes.contains(id));
+    let mut dragging_nodes: Vec<_> = origins
+        .iter()
+        .map(|&(node, _)| node)
+        .filter(|node| source.node(*node).is_some() && !fitted_containers.contains_key(node))
+        .collect();
+    dragging_nodes.sort_unstable();
     let mut changes = Vec::new();
     if delta != CanvasPoint::default()
         && !drop_preview
@@ -371,7 +377,8 @@ fn finish_drag<S: GraphSource + ?Sized>(
         if requested {
             effects.events.push(CanvasEvent::DropRequested {
                 preview,
-                dragged_nodes: primary_nodes,
+                drag_roots: primary_nodes,
+                dragging_nodes,
                 external_payload_id: None,
             });
         }

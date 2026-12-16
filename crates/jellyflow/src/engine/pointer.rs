@@ -295,7 +295,7 @@ impl CanvasEngine {
         }
         let gestures = self.profile().gestures;
         let carry = (gestures.carry_container_members || gestures.carry_branch_subtree)
-            && !sample.modifiers.alt;
+            && (!gestures.alt_disables_drag_carry || !sample.modifiers.alt);
         self.controller.on_node_pointer_down_with_carry(
             target,
             &mut self.view,

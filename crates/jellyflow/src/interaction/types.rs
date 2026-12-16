@@ -105,12 +105,20 @@ pub enum CanvasEvent {
     },
     DropRequested {
         preview: DropPreview,
-        dragged_nodes: Vec<NodeId>,
+        /// Explicitly dragged root nodes (empty for external drags).
+        drag_roots: Vec<NodeId>,
+        /// All nodes translated by the drag, including carried branch descendants and carried
+        /// container members (empty for external drags).
+        dragging_nodes: Vec<NodeId>,
         external_payload_id: Option<String>,
     },
     DropCommitted {
         preview: DropPreview,
-        dragged_nodes: Vec<NodeId>,
+        /// Explicitly dragged root nodes (empty for external drags).
+        drag_roots: Vec<NodeId>,
+        /// All nodes translated by the drag, including carried branch descendants and carried
+        /// container members (empty for external drags).
+        dragging_nodes: Vec<NodeId>,
         external_payload_id: Option<String>,
     },
     WireDropped(WireDrop),
@@ -308,6 +316,11 @@ pub struct ConnectionPreview {
 #[non_exhaustive]
 pub struct InteractionPresentation {
     pub(crate) gesture_active: bool,
+    /// Explicitly dragged root nodes (excludes visually carried branch descendants, carried
+    /// container members, and non-draggable locked nodes).
+    pub drag_roots: BTreeSet<NodeId>,
+    /// All nodes currently translated by the drag (roots plus carried subtrees and container
+    /// members, excluding containers expanding in place).
     pub dragging_nodes: BTreeSet<NodeId>,
     pub drag_delta: CanvasPoint,
     pub resizing_node: Option<NodeResizePreview>,
@@ -321,6 +334,8 @@ pub struct InteractionPresentation {
     pub cut_edges: BTreeSet<EdgeId>,
     pub connection_preview: Option<ConnectionPreview>,
     pub drop_preview: Option<DropPreview>,
+    /// Identifier of the active external drag payload while hovering over the canvas.
+    pub external_payload_id: Option<String>,
     pub hovered_node: Option<NodeId>,
     pub hovered_edge: Option<EdgeId>,
     pub hovered_port: Option<PortId>,
@@ -335,6 +350,7 @@ impl InteractionPresentation {
     #[must_use]
     pub fn has_active_gesture(&self) -> bool {
         self.gesture_active
+            || !self.drag_roots.is_empty()
             || !self.dragging_nodes.is_empty()
             || self.resizing_node.is_some()
             || self.bending_edge.is_some()
@@ -343,5 +359,6 @@ impl InteractionPresentation {
             || !self.cut_polyline.is_empty()
             || self.connection_preview.is_some()
             || self.drop_preview.is_some()
+            || self.external_payload_id.is_some()
     }
 }

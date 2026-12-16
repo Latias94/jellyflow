@@ -81,7 +81,7 @@ fn drop_subject_size_is_independent_of_branch_exclusions() {
     drop.merge_mode = DropMergeMode::AltOnly;
     drop.child_zone = ChildDropZoneMode::BodyEdgeRatio(0.36);
     drop.enable_sibling_reorder = true;
-    let at = |point, subject| {
+    let at = |point, subject, alt| {
         evaluate_drop_zone(
             &store,
             &view,
@@ -90,31 +90,35 @@ fn drop_subject_size_is_independent_of_branch_exclusions() {
             &excluded,
             &excluded,
             drop,
-            ModifiersState::new(false, true, false, false, false),
+            ModifiersState::new(false, alt, false, false, false),
             1.0,
         )
     };
     let center = CanvasPoint::new(100.0, 50.0);
     let left = CanvasPoint::new(10.0, 50.0);
     let top = CanvasPoint::new(100.0, 5.0);
+    // Holding Alt under AltOnly resolves to MergeInto anywhere on the target card body.
+    for point in [center, left, top] {
+        assert_eq!(
+            at(point, DragSubject::Node(a), true).intent,
+            DropIntent::MergeInto { target: parent }
+        );
+    }
+    // Without Alt, normal sibling and child body zones apply.
     assert_eq!(
-        at(center, DragSubject::Node(a)).intent,
-        DropIntent::MergeInto { target: parent }
-    );
-    assert_eq!(
-        at(left, DragSubject::Node(a)).intent,
+        at(left, DragSubject::Node(a), false).intent,
         DropIntent::AsChild {
             parent,
             side: BranchSide::Left
         }
     );
     assert!(matches!(
-        at(top, DragSubject::Node(a)).intent,
+        at(top, DragSubject::Node(a), false).intent,
         DropIntent::InsertSibling { .. }
     ));
-    for point in [center, left, top] {
+    for (point, alt) in [(center, true), (left, false), (top, false)] {
         assert_eq!(
-            at(point, DragSubject::Nodes(&dragged)).intent,
+            at(point, DragSubject::Nodes(&dragged), alt).intent,
             DropIntent::Canvas { pos: point }
         );
     }
@@ -180,4 +184,72 @@ fn fitted_inner_rect_can_expand_its_parent_with_asymmetric_padding() {
         )
     );
     assert_eq!(fit_container_rect(Some(parent), inner, [f32::NAN; 4]), None);
+}
+
+#[test]
+fn external_side_badges_arm_on_card_bridge_gap_and_yield_to_alt_merge() {
+    let mut graph: Graph = Graph::new();
+    let dragged = graph.add_node(Node::new("dragged", CanvasPoint::new(-500.0, 0.0), ()));
+    let card = CanvasRect::new(
+        CanvasPoint::new(200.0, 100.0),
+        CanvasSize::new(180.0, 100.0),
+    );
+    let parent = graph.add_node(Node::new("parent", card.origin, ()).with_fixed_size(card.size));
+    let store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let mut policy = CanvasProfile::spatial_hypertext().drop;
+    policy.merge_mode = DropMergeMode::AltOnly;
+    let excluded = [dragged].into_iter().collect();
+    let center = card.center().unwrap();
+    let eval = |pos, alt| {
+        evaluate_drop_zone(
+            &store,
+            &view,
+            pos,
+            DragSubject::Node(dragged),
+            &excluded,
+            &excluded,
+            policy,
+            ModifiersState::new(false, alt, false, false, false),
+            1.0,
+        )
+    };
+
+    // Hovering the card body without Alt keeps spatial Canvas placement while arming both badges.
+    let body = eval(center, false);
+    assert!(matches!(body.intent, DropIntent::Canvas { .. }));
+    assert!(body.badge_rect.is_none());
+    let armed: Vec<_> = body.side_badges_iter().collect();
+    assert_eq!(armed.len(), 2);
+    assert!(
+        armed
+            .iter()
+            .all(|badge| badge.parent == parent && !badge.active)
+    );
+
+    // Crossing the 10px gap toward the right badge keeps badges armed without committing AsChild.
+    let gap = eval(CanvasPoint::new(card.right() + 5.0, center.y), false);
+    assert!(matches!(gap.intent, DropIntent::Canvas { .. }));
+    assert_eq!(gap.side_badges, body.side_badges);
+
+    // Entering the right badge activates AsChild and marks only the right badge active.
+    let hit = eval(CanvasPoint::new(card.right() + 54.0, center.y), false);
+    assert_eq!(
+        hit.intent,
+        DropIntent::AsChild {
+            parent,
+            side: BranchSide::Right
+        }
+    );
+    assert!(hit.badge_rect.is_some());
+    let badges: Vec<_> = hit.side_badges_iter().collect();
+    assert_eq!(badges.len(), 2);
+    assert!(!badges[0].active && badges[0].side == BranchSide::Left);
+    assert!(badges[1].active && badges[1].side == BranchSide::Right);
+
+    // Holding Alt over any part of the card switches cleanly to MergeInto with no armed badges.
+    let merged = eval(CanvasPoint::new(card.left() + 12.0, center.y), true);
+    assert_eq!(merged.intent, DropIntent::MergeInto { target: parent });
+    assert_eq!(merged.side_badges_iter().count(), 0);
 }

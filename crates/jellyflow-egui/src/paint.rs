@@ -456,6 +456,36 @@ pub(crate) fn interaction(
         painter.add(Shape::line(knife, Stroke::new(2.4, theme.cut)));
     }
     if let Some(drop) = presentation.drop_preview {
+        let mut painted_side_badge = false;
+        for badge in drop.side_badges_iter() {
+            if let Some(rect) = project_rect(projection, badge.rect) {
+                let border_color = if badge.active {
+                    theme.valid
+                } else {
+                    theme.valid.gamma_multiply(0.55)
+                };
+                let fill_color = if badge.active {
+                    theme.valid.gamma_multiply(0.16)
+                } else {
+                    theme.surface.gamma_multiply(0.90)
+                };
+                painter.rect(
+                    rect,
+                    6,
+                    fill_color,
+                    Stroke::new(if badge.active { 1.8 } else { 1.2 }, border_color),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "+ Child",
+                    FontId::proportional(12.0),
+                    border_color,
+                );
+                painted_side_badge = true;
+            }
+        }
         match drop.intent {
             DropIntent::InsertSibling {
                 indicator_start,
@@ -486,7 +516,7 @@ pub(crate) fn interaction(
                         Stroke::new(2.0, theme.valid),
                         StrokeKind::Inside,
                     );
-                    if drop.badge_rect.is_none() {
+                    if drop.badge_rect.is_none() && !painted_side_badge {
                         let (ax, sx) = match side {
                             jellyflow::BranchSide::Left => (rect.left(), rect.left() - 22.0),
                             _ => (rect.right(), rect.right() + 22.0),
@@ -499,9 +529,10 @@ pub(crate) fn interaction(
                         painter.circle_filled(pos2(sx, cy), 4.5, theme.valid);
                     }
                 }
-                if let Some(rect) = drop
-                    .badge_rect
-                    .and_then(|rect| project_rect(projection, rect))
+                if !painted_side_badge
+                    && let Some(rect) = drop
+                        .badge_rect
+                        .and_then(|rect| project_rect(projection, rect))
                 {
                     painter.rect(
                         rect,

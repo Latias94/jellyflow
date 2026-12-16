@@ -560,11 +560,11 @@ impl ShaderGraphWorkspace {
                 }
                 CanvasEvent::DropCommitted {
                     preview,
-                    dragged_nodes,
+                    drag_roots,
                     ..
                 } => {
                     if matches!(preview.intent, DropIntent::SpliceEdge { .. })
-                        && let Some(&nid) = dragged_nodes.first()
+                        && let Some(&nid) = drag_roots.first()
                     {
                         let title = self
                             .store
@@ -2504,8 +2504,9 @@ fn append_shader_splice(
 ) -> Result<(), CommitError> {
     let CanvasEvent::DropRequested {
         preview,
-        dragged_nodes,
+        drag_roots,
         external_payload_id: None,
+        ..
     } = event
     else {
         return Ok(());
@@ -2513,7 +2514,7 @@ fn append_shader_splice(
     let DropIntent::SpliceEdge { edge, .. } = preview.intent else {
         return Ok(());
     };
-    let &[node] = dragged_nodes.as_slice() else {
+    let &[node] = drag_roots.as_slice() else {
         return Err(CommitError::Validation(
             "Wire splicing requires exactly one shader node.".into(),
         ));

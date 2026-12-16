@@ -15,6 +15,8 @@ pub struct NodeRenderContext<'a> {
     pub viewport: ViewportTransform,
     pub rect: Rect,
     pub(crate) editing: bool,
+    pub(crate) is_dragged: bool,
+    pub(crate) is_drag_root: bool,
     pub(crate) suppress_text: bool,
     pub(crate) ports: PortMeasurement,
     pub(crate) widgets: WidgetRegions,
@@ -33,6 +35,17 @@ impl NodeRenderContext<'_> {
 
     pub const fn is_editing(&self) -> bool {
         self.editing
+    }
+
+    /// `true` for every visually translated node during an active drag (roots plus carried
+    /// subtrees and container members).
+    pub const fn is_dragged(&self) -> bool {
+        self.is_dragged
+    }
+
+    /// `true` strictly for explicitly dragged root nodes (excludes carried followers).
+    pub const fn is_drag_root(&self) -> bool {
+        self.is_drag_root
     }
 
     pub const fn is_muted(&self) -> bool {

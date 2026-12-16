@@ -1,5 +1,5 @@
 use jellyflow::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CursorHint, DropIntent,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CursorHint, DropIntent, DropPreview,
     ExternalDragInput, FocusEffect, GraphCommandTarget, GraphId, InputContext, ModifiersState,
     PinchSample, PointerButton, PointerCaptureEffect, PointerSample, ViewDelta, ViewPoint,
     ViewRect, ViewSize, WheelSample,
@@ -335,7 +335,37 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 cx,
             );
         }
-        self.cancel_external_drag(window, cx);
+        self.pause_external_drag(window, cx);
+    }
+
+    pub(super) fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_modifiers(event.modifiers, window, cx);
+    }
+
+    /// Synchronizes keyboard modifier state without pointer movement, immediately refreshing live
+    /// drop merge previews (`DropMergeMode::AltOnly`), axis/aspect locks, and snap overrides.
+    ///
+    /// `FlowCanvas` listens to `.on_modifiers_changed` automatically when focused. Host apps that
+    /// keep focus in a sibling pane during cross-pane external drags can forward their split-pane
+    /// root's `.on_modifiers_changed` here in one line.
+    pub fn sync_modifiers(
+        &mut self,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let converted = convert_modifiers(modifiers, cx);
+        self.forward(
+            CanvasInput::ModifiersChanged(converted),
+            InputContext::default(),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn handle_hover(
@@ -388,42 +418,83 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
     }
 
+    /// Updates a host-driven (non-GPUI-`.on_drag`) external drag session at window coordinates
+    /// `window_pos` with live `modifiers`, updating Jellyflow's native `DropPolicy` preview and
+    /// returning the resolved [`DropPreview`] when the cursor is inside the canvas viewport.
+    pub fn update_external_drag(
+        &mut self,
+        payload_id: impl Into<String>,
+        window_pos: Point<Pixels>,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DropPreview> {
+        let payload_id = payload_id.into();
+        self.update_external_drag_inner(&payload_id, window_pos, modifiers, false, window, cx)
+    }
+
+    /// Commits a host-driven external drag at window coordinates `window_pos` through the same
+    /// `DropPolicy`, `drop_hook`, and [`FlowCanvasEvent::ExternalDrop`] pipeline used by native
+    /// GPUI `.on_drag::<ExternalDragPayload>` drops.
+    pub fn commit_external_drag(
+        &mut self,
+        payload: ExternalDragPayload,
+        window_pos: Point<Pixels>,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DropPreview> {
+        self.commit_external_drop_at(&payload, window_pos, modifiers, window, cx)
+    }
+
     pub(super) fn handle_external_drag_move(
         &mut self,
         event: &DragMoveEvent<ExternalDragPayload>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let document = self.source.read(cx).source_id();
-        self.sync_external_drag_document(document);
-        let payload_id = &event.drag(cx).id;
-        if self.suppressed_external_drag_id.as_ref() == Some(payload_id) {
-            return;
-        }
-        self.suppressed_external_drag_id = None;
-        if !self.viewport_bounds.get().contains(&event.event.position) {
-            self.pause_external_drag(window, cx);
-            return;
-        }
-        let sample = self.pointer_sample(
+        let payload_id = event.drag(cx).id.clone();
+        let _ = self.update_external_drag_inner(
+            &payload_id,
             event.event.position,
-            PointerButton::Left,
             event.event.modifiers,
-            0,
+            true,
+            window,
             cx,
         );
-        let input = if self
-            .active_external_drag
-            .as_ref()
-            .is_some_and(|active| &active.id == payload_id && active.inside_viewport)
-        {
+    }
+
+    fn update_external_drag_inner(
+        &mut self,
+        payload_id: &str,
+        window_pos: Point<Pixels>,
+        modifiers: Modifiers,
+        native_drag: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DropPreview> {
+        let document = self.source.read(cx).source_id();
+        self.sync_external_drag_document(document);
+        if self.suppressed_external_drag_id.as_deref() == Some(payload_id) {
+            return None;
+        }
+        self.suppressed_external_drag_id = None;
+        if !self.viewport_bounds.get().contains(&window_pos) {
+            self.pause_external_drag(window, cx);
+            return None;
+        }
+        let sample = self.pointer_sample(window_pos, PointerButton::Left, modifiers, 0, cx);
+        let input = if self.active_external_drag.as_ref().is_some_and(|active| {
+            active.id == payload_id && active.inside_viewport && active.native_drag == native_drag
+        }) {
             ExternalDragInput::Move(sample)
         } else {
-            let payload_id = payload_id.clone();
+            let payload_id = payload_id.to_owned();
             self.active_external_drag = Some(ActiveExternalDrag {
                 id: payload_id.clone(),
                 document,
                 inside_viewport: true,
+                native_drag,
             });
             ExternalDragInput::Enter { payload_id, sample }
         };
@@ -433,6 +504,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             window,
             cx,
         );
+        self.drop_preview(cx)
     }
 
     pub(super) fn sync_external_drag_document(&mut self, document: GraphId) {
@@ -449,21 +521,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let Some(active) = self.active_external_drag.take() else {
             return false;
         };
-        self.suppressed_external_drag_id = Some(active.id);
+        if active.native_drag {
+            self.suppressed_external_drag_id = Some(active.id);
+        }
         true
     }
 
-    pub(super) fn cancel_external_drag(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    /// Cancels any active native or imperative external drag session and clears its preview.
+    pub fn cancel_external_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.pause_external_drag(window, cx);
         self.suppress_external_drag()
     }
 
     fn pause_external_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Leaving the viewport hides the preview but keeps the native drag bound to its document.
+        // Leaving the viewport hides the preview but keeps the drag resumable on re-entry.
         if let Some(active) = &mut self.active_external_drag
             && std::mem::take(&mut active.inside_viewport)
         {
@@ -477,9 +548,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub(super) fn finish_external_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !cx.has_active_drag() {
+        let native_active = self
+            .active_external_drag
+            .as_ref()
+            .is_some_and(|active| active.native_drag);
+        if !cx.has_active_drag() && (native_active || self.active_external_drag.is_none()) {
             self.pause_external_drag(window, cx);
-            self.active_external_drag = None;
+            if native_active {
+                self.active_external_drag = None;
+            }
             self.suppressed_external_drag_id = None;
         }
     }
@@ -490,17 +567,33 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.commit_external_drop_at(
+            payload,
+            window.mouse_position(),
+            window.modifiers(),
+            window,
+            cx,
+        );
+    }
+
+    fn commit_external_drop_at(
+        &mut self,
+        payload: &ExternalDragPayload,
+        pos: Point<Pixels>,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DropPreview> {
         let document = self.source.read(cx).source_id();
         self.sync_external_drag_document(document);
         if self.suppressed_external_drag_id.take().as_deref() == Some(payload.id.as_str()) {
-            return;
+            return None;
         }
-        let pos = window.mouse_position();
         if !self.viewport_bounds.get().contains(&pos) {
             self.cancel_external_drag(window, cx);
-            return;
+            return None;
         }
-        let sample = self.pointer_sample(pos, PointerButton::Left, window.modifiers(), 0, cx);
+        let sample = self.pointer_sample(pos, PointerButton::Left, modifiers, 0, cx);
         if self
             .active_external_drag
             .take()
@@ -521,7 +614,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             InputContext::default(),
             cx,
         );
-        if !matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(_)))
+        let accepted = if !matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(_)))
             && let Some(preview) = effects.events.iter().find_map(|event| match event {
                 CanvasEvent::DropRequested {
                     preview,
@@ -529,8 +622,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                     ..
                 } if id == &payload.id => Some(*preview),
                 _ => None,
-            })
-        {
+            }) {
             let canvas_pos = match preview.intent {
                 DropIntent::Canvas { pos } => pos,
                 _ => sample
@@ -540,11 +632,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             };
             cx.emit(FlowCanvasEvent::ExternalDrop {
                 payload: payload.clone(),
+                preview,
                 intent: preview.intent,
                 canvas_pos,
             });
-        }
+            Some(preview)
+        } else {
+            None
+        };
         self.apply_effects(effects, window, cx);
+        accepted
     }
 }
 

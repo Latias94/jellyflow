@@ -38,8 +38,8 @@ pub use input::{
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, ChangeOrigin, ChildDropZoneMode,
     ConnectionPreview, CursorHint, DragSubject, DropIntent, DropMergeMode, DropPolicy, DropPreview,
-    EdgeBendPreview, InteractionPresentation, NodeResizePreview, ResizeHandle, ToolMode, WireDrop,
-    evaluate_drop_zone, fit_container_rect,
+    DropSideBadge, EdgeBendPreview, InteractionPresentation, NodeResizePreview, ResizeHandle,
+    ToolMode, WireDrop, evaluate_drop_zone, fit_container_rect,
 };
 pub use model::{
     AxisSize, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,

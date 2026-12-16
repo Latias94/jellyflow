@@ -11,8 +11,9 @@ use crate::backend::{
     ParentElement as _, Pixels, Styled as _, Window, canvas, div,
 };
 use jellyflow::{
-    ConnectionPreview, DropIntent, EdgeId, EdgeKind, EdgeLabelItem, HandlePosition, NodeEmphasis,
-    NodeId, NodeLayoutItem, PortId, ViewPoint, ViewRect, ViewportTransform,
+    CanvasPoint, CanvasRect, ConnectionPreview, DropIntent, DropPreview, DropSideBadge, EdgeId,
+    EdgeKind, EdgeLabelItem, HandlePosition, NodeEmphasis, NodeId, NodeLayoutItem, PortId,
+    ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -47,7 +48,10 @@ pub struct NodeRenderContext {
     pub zoom: f32,
     pub viewport: ViewportTransform,
     pub selected_count: usize,
+    /// `true` for every visually translated node (drag roots plus carried subtrees/members).
     pub is_dragged: bool,
+    /// `true` strictly for explicitly dragged root nodes (excludes carried followers).
+    pub is_drag_root: bool,
     pub drop_intent: Option<DropIntent>,
     /// Populated while the user is dragging or arming a connection wire anywhere on the canvas.
     pub active_connection: Option<ConnectionPreview>,
@@ -65,6 +69,7 @@ impl NodeRenderContext {
         viewport: ViewportTransform,
         selected_count: usize,
         is_dragged: bool,
+        is_drag_root: bool,
         drop_intent: Option<DropIntent>,
         active_connection: Option<ConnectionPreview>,
         port_compat: Rc<FxHashMap<PortId, bool>>,
@@ -79,6 +84,7 @@ impl NodeRenderContext {
             viewport,
             selected_count,
             is_dragged,
+            is_drag_root,
             drop_intent,
             active_connection,
             port_compat,
@@ -321,6 +327,110 @@ where
     E: IntoElement,
 {
     Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())
+}
+
+/// Frame context passed to a [`DropPreviewRenderer`] while dragging cards or external payloads.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DropPreviewRenderContext {
+    pub preview: DropPreview,
+    pub viewport: ViewportTransform,
+    pub viewport_size: ViewSize,
+    pub zoom: f32,
+    /// Explicitly dragged root nodes (empty during external drags).
+    pub drag_roots: Vec<NodeId>,
+    /// All visually translated nodes including carried subtrees/members (empty during external drags).
+    pub dragging_nodes: Vec<NodeId>,
+    /// Active external drag payload identifier, if an external drag owns this preview.
+    pub external_payload_id: Option<String>,
+    /// Target card or container bounds in canvas-local screen pixels, when present.
+    pub target_screen_rect: Option<ViewRect>,
+    /// Active side-badge bounds in canvas-local screen pixels, when present.
+    pub badge_screen_rect: Option<ViewRect>,
+}
+
+impl DropPreviewRenderContext {
+    /// Projects a canvas-space point into canvas-local screen pixels.
+    #[must_use]
+    pub fn canvas_to_view(&self, point: CanvasPoint) -> Option<ViewPoint> {
+        self.viewport.screen_point_for_canvas(point)
+    }
+
+    /// Projects a canvas-space rectangle into canvas-local screen pixels.
+    #[must_use]
+    pub fn canvas_rect_to_view(&self, rect: CanvasRect) -> Option<ViewRect> {
+        let origin = self.viewport.screen_point_for_canvas(rect.origin)?;
+        let size = ViewSize::new(
+            rect.size.width * self.viewport.zoom,
+            rect.size.height * self.viewport.zoom,
+        );
+        size.is_positive_finite()
+            .then_some(ViewRect::new(origin, size))
+    }
+
+    /// Projects any populated left/right external side badges into canvas-local screen pixels.
+    #[must_use]
+    pub fn side_badge_screen_rects(&self) -> Vec<(DropSideBadge, ViewRect)> {
+        self.preview
+            .side_badges_iter()
+            .filter_map(|badge| Some((badge, self.canvas_rect_to_view(badge.rect)?)))
+            .collect()
+    }
+}
+
+/// Visual overlay returned by a [`DropPreviewRenderer`], positioned over the full canvas viewport.
+pub struct DropPreviewOverlay {
+    pub element: AnyElement,
+    /// When `true` (default), paints Jellyflow's built-in vector drop preview behind `element`.
+    /// Set to `false` to replace the built-in drop preview completely.
+    pub show_default_preview: bool,
+}
+
+impl DropPreviewOverlay {
+    /// Paints `element` on top of the built-in vector drop highlight.
+    #[must_use]
+    pub fn augment(element: impl IntoElement) -> Self {
+        Self {
+            element: element.into_any_element(),
+            show_default_preview: true,
+        }
+    }
+
+    /// Replaces the built-in vector drop highlight with `element`.
+    #[must_use]
+    pub fn replace(element: impl IntoElement) -> Self {
+        Self {
+            element: element.into_any_element(),
+            show_default_preview: false,
+        }
+    }
+}
+
+/// Optional callback augmenting or replacing the live semantic drop preview overlay during both
+/// internal card drags and external drags.
+pub type DropPreviewRenderer<S> = Rc<
+    dyn Fn(
+        &Entity<S>,
+        &DropPreviewRenderContext,
+        &mut Window,
+        &mut App,
+    ) -> Option<DropPreviewOverlay>,
+>;
+
+/// Wraps a closure as a [`DropPreviewRenderer`].
+#[must_use]
+pub fn drop_preview_renderer<S, F>(render: F) -> DropPreviewRenderer<S>
+where
+    S: 'static,
+    F: Fn(
+            &Entity<S>,
+            &DropPreviewRenderContext,
+            &mut Window,
+            &mut App,
+        ) -> Option<DropPreviewOverlay>
+        + 'static,
+{
+    Rc::new(render)
 }
 
 /// Custom per-edge or live-wire visual override returned by [`EdgeStyleResolver`].

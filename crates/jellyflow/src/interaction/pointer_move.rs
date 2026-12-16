@@ -20,9 +20,9 @@ use super::snap::{
     snap_resize_rect_with_config,
 };
 use super::{
-    AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, ChangeOrigin, ConnectPhase,
-    DragSubject, DropIntent, GestureHits, InteractionMode, NodeDrag, ResizeHandle, ResizeState,
-    edge_effectively_visible,
+    AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, ChangeOrigin, ChildDropZoneMode,
+    ConnectPhase, DragSubject, DropIntent, DropMergeMode, GestureHits, InteractionMode, NodeDrag,
+    ResizeHandle, ResizeState, edge_effectively_visible,
 };
 
 impl CanvasController {
@@ -36,6 +36,97 @@ impl CanvasController {
         hits: GestureHits<'_>,
     ) -> CanvasEffects {
         self.advance_pointer(source, view, sample, policy, validator, hits, false)
+    }
+
+    /// Re-evaluates the active gesture in place when keyboard modifiers change while the pointer
+    /// stays stationary (for example toggling `Alt` merge preview, `Shift` axis/aspect lock, or
+    /// `Alt` snap bypass).
+    pub fn on_modifiers_changed<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        sample: PointerSample,
+        policy: &GraphPolicy,
+        layout: Option<&LiveGeometry>,
+    ) -> CanvasEffects {
+        let Some(canvas_pos) = sample.view_pos.to_canvas_point(view.viewport) else {
+            return self.idle_output();
+        };
+        if policy.is_read_only() && self.mode.mutates_document() {
+            return self.reject_read_only();
+        }
+        let settings = self.profile.gestures;
+        let redraw = match &mut self.mode {
+            InteractionMode::ExternalDragging { .. } => {
+                return self.on_external_drag_move(source, view, sample, layout);
+            }
+            InteractionMode::DraggingNodes(state) => {
+                let before = (
+                    state.delta,
+                    state.guides.clone(),
+                    state.drop_preview,
+                    state.container_overrides.clone(),
+                    state.fitted_containers.clone(),
+                );
+                state.update(source, view, sample, canvas_pos, self.profile, layout);
+                before
+                    != (
+                        state.delta,
+                        state.guides.clone(),
+                        state.drop_preview,
+                        state.container_overrides.clone(),
+                        state.fitted_containers.clone(),
+                    )
+            }
+            InteractionMode::ResizingNode(state) => {
+                let before = (
+                    state.current_rect,
+                    state.current_pos,
+                    state.current_sizing,
+                    state.guides.clone(),
+                    state.fitted_containers.clone(),
+                );
+                state.update(source, view, sample, canvas_pos, settings);
+                before
+                    != (
+                        state.current_rect,
+                        state.current_pos,
+                        state.current_sizing,
+                        state.guides.clone(),
+                        state.fitted_containers.clone(),
+                    )
+            }
+            InteractionMode::BendingEdge(state) => {
+                let before = (state.current_route, state.handle_pos);
+                let snapped = match settings.grid_snap {
+                    Some(g) if !sample.modifiers.alt && g.is_positive_finite() => CanvasPoint::new(
+                        (canvas_pos.x / g.width).round() * g.width,
+                        (canvas_pos.y / g.height).round() * g.height,
+                    ),
+                    _ => canvas_pos,
+                };
+                state.current_route = if canvas_pos == state.start_canvas {
+                    state.initial_route
+                } else {
+                    state.initial_route.with_center(Some(snapped))
+                };
+                state.handle_pos = source
+                    .edge(state.edge)
+                    .and_then(|facts| {
+                        view.resolve_edge_with_route(source, &facts, state.current_route)
+                    })
+                    .map_or(snapped, |route| route.path.label.point);
+                before != (state.current_route, state.handle_pos)
+            }
+            _ => false,
+        };
+        self.track_pointer(sample, view);
+        CanvasEffects {
+            redraw,
+            cursor: self.cursor_hint(),
+            needs_tick: self.auto_pan_active(view, sample),
+            ..CanvasEffects::default()
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -283,10 +374,9 @@ impl CanvasController {
                         policy,
                         settings,
                     )
-                    .map_or(
-                        InteractionMode::SuppressedClick,
-                        InteractionMode::DraggingNodes,
-                    )
+                    .map_or(InteractionMode::SuppressedClick, |drag| {
+                        InteractionMode::DraggingNodes(Box::new(drag))
+                    })
                 }
             }
             InteractionMode::PendingResize { state, .. } => InteractionMode::ResizingNode(state),
@@ -349,15 +439,29 @@ impl NodeDrag {
             );
         }
         let mut primary_nodes = Vec::new();
+        let mut has_locked_selection = false;
         let mut moving = Vec::new();
         for id in candidates {
             if !view.is_node_effectively_visible(id) {
                 continue;
             }
-            primary_nodes.push(id);
             if source.node(id).is_some_and(|n| policy.node_draggable(&n)) {
+                primary_nodes.push(id);
                 moving.push(id);
+            } else {
+                has_locked_selection = true;
             }
+        }
+        if carry_members && settings.carry_branch_subtree && primary_nodes.len() > 1 {
+            // Collapse selected branch descendants whose ancestor is already being carried so
+            // `drag_roots` and single-root reparent/merge guards reflect subtree roots cleanly.
+            let selected_roots: FxHashSet<_> = primary_nodes.iter().copied().collect();
+            primary_nodes.retain(|&id| {
+                !view
+                    .ancestors(id)
+                    .iter()
+                    .any(|ancestor| selected_roots.contains(ancestor))
+            });
         }
         if carry_members {
             expand_drag_carry(source, view, policy, settings, &mut moving);
@@ -369,7 +473,8 @@ impl NodeDrag {
         if origins.is_empty() {
             return None;
         }
-        let moving_nodes = origins.iter().map(|&(id, _)| id).collect();
+        let moving_nodes: FxHashSet<_> = origins.iter().map(|&(id, _)| id).collect();
+        primary_nodes.retain(|id| moving_nodes.contains(id));
         let mut branch_excluded = FxHashSet::default();
         let mut stack = moving;
         stack.extend(primary_nodes.iter().copied());
@@ -380,6 +485,7 @@ impl NodeDrag {
         }
         Some(Self {
             primary_nodes,
+            has_locked_selection,
             origins,
             branch_excluded,
             moving_nodes,
@@ -449,14 +555,12 @@ impl NodeDrag {
             guides.push(AlignmentGuide { axis, coordinate });
         }
         let mut rules = profile.drop;
-        if self
-            .primary_nodes
-            .iter()
-            .any(|id| !self.moving_nodes.contains(id))
-        {
+        if self.has_locked_selection {
             // Locked selections count for the multi-node rules but cannot enter a semantic batch.
-            rules.single_node_reparent_only = true;
-            rules.single_node_merge_only = true;
+            rules.merge_mode = DropMergeMode::Disabled;
+            rules.child_zone = ChildDropZoneMode::Disabled;
+            rules.enable_sibling_reorder = false;
+            rules.enable_edge_splice = false;
         }
         let subject = DragSubject::Nodes(&self.primary_nodes);
         let (mut preview, container) = evaluate_drop_with_container(

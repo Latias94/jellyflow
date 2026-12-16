@@ -194,7 +194,8 @@ impl CanvasController {
         {
             effects.events.push(CanvasEvent::DropRequested {
                 preview,
-                dragged_nodes: Vec::new(),
+                drag_roots: Vec::new(),
+                dragging_nodes: Vec::new(),
                 external_payload_id: Some(payload_id),
             });
         }

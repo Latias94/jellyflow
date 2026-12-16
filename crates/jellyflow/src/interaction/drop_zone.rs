@@ -19,8 +19,9 @@ pub enum DropMergeMode {
     /// Hovering the center target of a card directly activates `MergeInto`.
     #[default]
     CenterZone,
-    /// Requires holding the `Alt` (`Option`) modifier while hovering the center target;
-    /// without `Alt`, the center falls back cleanly to `AsChild` (left/right by pointer half).
+    /// Requires holding the `Alt` (`Option`) modifier while hovering a target card;
+    /// holding `Alt` over any part of the card body immediately activates `MergeInto`, while
+    /// releasing `Alt` falls back to normal sibling / child / free-canvas resolution.
     AltOnly,
     /// Never activates `MergeInto` (center falls back to `AsChild`).
     Disabled,
@@ -135,6 +136,19 @@ pub enum DropIntent {
     },
 }
 
+/// One external side-badge drop affordance shown beside a hovered target card when
+/// [`ChildDropZoneMode::ExternalSideBadge`] is active.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DropSideBadge {
+    pub parent: NodeId,
+    pub side: BranchSide,
+    pub rect: CanvasRect,
+    /// `true` when the pointer is currently inside this badge and releasing will commit
+    /// [`DropIntent::AsChild`] on `side`; `false` when shown in an armed discovery state.
+    pub active: bool,
+}
+
 /// Live drop preview projected into [`crate::InteractionPresentation`] while dragging cards or
 /// external items (such as PDF excerpts from a reader pane).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -146,6 +160,10 @@ pub struct DropPreview {
     pub target_rect: Option<CanvasRect>,
     #[serde(default)]
     pub badge_rect: Option<CanvasRect>,
+    /// Available left/right external side-badge drop targets shown while hovering a card or
+    /// crossing the gap toward its side badges under [`ChildDropZoneMode::ExternalSideBadge`].
+    #[serde(default)]
+    pub side_badges: [Option<DropSideBadge>; 2],
 }
 
 impl DropPreview {
@@ -161,6 +179,7 @@ impl DropPreview {
             target_edge: None,
             target_rect,
             badge_rect: None,
+            side_badges: [None, None],
         }
     }
 
@@ -172,12 +191,24 @@ impl DropPreview {
             target_edge: Some(target_edge),
             target_rect: None,
             badge_rect: None,
+            side_badges: [None, None],
         }
     }
 
     #[must_use]
     pub const fn canvas(pos: CanvasPoint) -> Self {
         Self::new(DropIntent::Canvas { pos }, None, None)
+    }
+
+    #[must_use]
+    pub const fn with_side_badges(mut self, side_badges: [Option<DropSideBadge>; 2]) -> Self {
+        self.side_badges = side_badges;
+        self
+    }
+
+    /// Iterates over any populated left/right external side badges on this preview.
+    pub fn side_badges_iter(&self) -> impl Iterator<Item = DropSideBadge> + '_ {
+        self.side_badges.into_iter().flatten()
     }
 }
 
@@ -275,6 +306,7 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     let mut foreground_hit = None;
     let mut container_hit = None;
     let mut badge_hit = None;
+    let mut bridge_hit = None;
     let mut gap_candidates = FxHashMap::<_, FxHashMap<NodeId, CanvasRect>>::default();
     let explicit_container = subject
         .nodes()
@@ -326,6 +358,11 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
                         .and_then(|badge| badge.hit(rect, canvas_pos))
                         .map(|(side, badge_rect)| (id, rect, side, badge_rect));
                 }
+                if bridge_hit.is_none()
+                    && badge.is_some_and(|badge| badge.hits_bridge(rect, canvas_pos))
+                {
+                    bridge_hit = Some((id, rect));
+                }
                 if expanded.is_some() && parent.is_none_or(|id| !branch_excludes(id)) {
                     gap_candidates.entry(parent).or_default().insert(id, rect);
                 }
@@ -341,7 +378,17 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     }
 
     let with_container = |preview| (preview, container_hit.map(|(id, _)| id));
+    let mut armed_side_badges = [None, None];
     if let Some((target_id, rect, parent)) = foreground_hit {
+        // Explicit modifier-gated merge overrides body sub-zones across the whole card.
+        if merge && config.merge_mode == DropMergeMode::AltOnly {
+            return with_container(DropPreview::new(
+                DropIntent::MergeInto { target: target_id },
+                Some(target_id),
+                Some(rect),
+            ));
+        }
+
         let u = ((canvas_pos.x - rect.origin.x) / rect.size.width).clamp(0.0, 1.0);
         let v = ((canvas_pos.y - rect.origin.y) / rect.size.height).clamp(0.0, 1.0);
         let sib_band = config.sibling_band_ratio.clamp(0.0, 0.45);
@@ -400,7 +447,7 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
             ));
         }
 
-        // 3. Center zone -> MergeInto (when active under `merge_mode`), else fallback to AsChild.
+        // 3. Center zone -> MergeInto (when active under `CenterZone`), else fallback to AsChild.
         if merge {
             return with_container(DropPreview::new(
                 DropIntent::MergeInto { target: target_id },
@@ -423,9 +470,15 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
                 Some(rect),
             ));
         }
+        if let Some(badge) = badge {
+            armed_side_badges = badge.side_badges(target_id, rect, None);
+        }
     } else if let Some((parent, rect, side, badge_rect)) = badge_hit {
         return with_container(DropPreview {
             badge_rect: Some(badge_rect),
+            side_badges: badge.map_or([None, None], |badge| {
+                badge.side_badges(parent, rect, Some(side))
+            }),
             ..DropPreview::new(
                 DropIntent::AsChild { parent, side },
                 Some(parent),
@@ -433,6 +486,11 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
             )
         });
     } else {
+        if let Some((parent, rect)) = bridge_hit
+            && let Some(badge) = badge
+        {
+            armed_side_badges = badge.side_badges(parent, rect, None);
+        }
         let horizontal_miss = |rect: CanvasRect| {
             (rect.left() - canvas_pos.x)
                 .max(canvas_pos.x - rect.right())
@@ -516,16 +574,22 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     }
 
     if let Some((container_id, rect)) = container_hit {
-        return with_container(DropPreview::new(
-            DropIntent::InsideContainer {
-                container: container_id,
-            },
-            Some(container_id),
-            Some(rect),
-        ));
+        return with_container(
+            DropPreview::new(
+                DropIntent::InsideContainer {
+                    container: container_id,
+                },
+                Some(container_id),
+                Some(rect),
+            )
+            .with_side_badges(armed_side_badges),
+        );
     }
 
-    (DropPreview::canvas(canvas_pos), None)
+    (
+        DropPreview::canvas(canvas_pos).with_side_badges(armed_side_badges),
+        None,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -559,19 +623,57 @@ impl BadgeGeometry {
         CanvasRect::from_points(point - spread, point + spread)
     }
 
+    fn rect_for_side(self, node: CanvasRect, side: BranchSide) -> Option<CanvasRect> {
+        let left = match side {
+            BranchSide::Left => node.left() - self.gap - self.width,
+            BranchSide::Right | BranchSide::Auto => node.right() + self.gap,
+        };
+        Some(CanvasRect::new(
+            CanvasPoint::new(left, node.center()?.y - self.height * 0.5),
+            CanvasSize::new(self.width, self.height),
+        ))
+    }
+
+    fn side_badges(
+        self,
+        parent: NodeId,
+        node: CanvasRect,
+        active_side: Option<BranchSide>,
+    ) -> [Option<DropSideBadge>; 2] {
+        let make = |side| {
+            self.rect_for_side(node, side).map(|rect| DropSideBadge {
+                parent,
+                side,
+                rect,
+                active: active_side == Some(side),
+            })
+        };
+        [make(BranchSide::Left), make(BranchSide::Right)]
+    }
+
     fn hit(self, node: CanvasRect, point: CanvasPoint) -> Option<(BranchSide, CanvasRect)> {
-        let (side, left) = if point.x < node.left() {
-            (BranchSide::Left, node.left() - self.gap - self.width)
+        let side = if point.x < node.left() {
+            BranchSide::Left
         } else if point.x > node.right() {
-            (BranchSide::Right, node.right() + self.gap)
+            BranchSide::Right
         } else {
             return None;
         };
-        let bounds = CanvasRect::new(
-            CanvasPoint::new(left, node.center()?.y - self.height * 0.5),
-            CanvasSize::new(self.width, self.height),
-        );
+        let bounds = self.rect_for_side(node, side)?;
         bounds.contains_point(point).then_some((side, bounds))
+    }
+
+    fn hits_bridge(self, node: CanvasRect, point: CanvasPoint) -> bool {
+        let Some(center) = node.center() else {
+            return false;
+        };
+        let half_h = self.height * 0.5;
+        if point.y < center.y - half_h || point.y > center.y + half_h {
+            return false;
+        }
+        let in_left = point.x >= node.left() - self.gap && point.x < node.left();
+        let in_right = point.x > node.right() && point.x <= node.right() + self.gap;
+        in_left || in_right
     }
 }
 

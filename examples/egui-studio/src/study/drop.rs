@@ -53,8 +53,9 @@ pub(super) fn prepare_drop(
 ) -> Result<(), CommitError> {
     let CanvasEvent::DropRequested {
         preview,
-        dragged_nodes,
+        drag_roots,
         external_payload_id: None,
+        ..
     } = event
     else {
         return Ok(());
@@ -64,7 +65,7 @@ pub(super) fn prepare_drop(
             canvas.drop.set(Some(StudyDrop::Branch));
         }
         DropIntent::MergeInto { target } => {
-            let [source] = dragged_nodes.as_slice() else {
+            let [source] = drag_roots.as_slice() else {
                 return Err(CommitError::Validation("Select one card to merge.".into()));
             };
             let source = *source;

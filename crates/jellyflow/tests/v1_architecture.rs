@@ -427,8 +427,8 @@ fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
         context,
         |source, request, batch| {
             assert!(
-                matches!(request, CanvasEvent::DropRequested { preview, dragged_nodes, .. }
-                if preview.intent == reparent && dragged_nodes.as_slice() == [d])
+                matches!(request, CanvasEvent::DropRequested { preview, drag_roots, .. }
+                if preview.intent == reparent && drag_roots.as_slice() == [d])
             );
             assert_eq!(batch.source_id, Some(source.source_id()));
             assert_eq!(batch.expected_topology_rev, Some(before.topology));
@@ -453,8 +453,8 @@ fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
         up.events
             .iter()
             .filter(|event| matches!(event,
-                CanvasEvent::DropCommitted { preview, dragged_nodes, .. }
-                    if preview.intent == reparent && dragged_nodes.as_slice() == [d]
+                CanvasEvent::DropCommitted { preview, drag_roots, .. }
+                    if preview.intent == reparent && drag_roots.as_slice() == [d]
             ))
             .count(),
         1
@@ -984,9 +984,9 @@ fn drop_on_edge_splice_and_atomic_store_splice_roundtrip_undo_redo() {
         context,
         |_, request, batch| {
             assert!(
-                matches!(request, CanvasEvent::DropRequested { preview, dragged_nodes, .. }
+                matches!(request, CanvasEvent::DropRequested { preview, drag_roots, .. }
                 if matches!(preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id)
-                    && dragged_nodes.as_slice() == [mid])
+                    && drag_roots.as_slice() == [mid])
             );
             batch.changes.push(GraphChange::SpliceNodeOntoEdge {
                 edge: edge_id,

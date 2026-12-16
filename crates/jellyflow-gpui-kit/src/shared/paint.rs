@@ -980,6 +980,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
     preview_style: Option<EdgeStyle>,
     minimap_styles: &FxHashMap<NodeId, MiniMapNodeStyle>,
     edge_anim_phase: f32,
+    show_drop_preview: bool,
     window: &mut Window,
 ) -> bool {
     let viewport = frame.viewport;
@@ -997,7 +998,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
     }
 
     // 2. Semantic DropZone preview (InsertSibling / AsChild / MergeInto / SpliceEdge / InsideContainer).
-    if let Some(preview) = presentation.drop_preview {
+    if show_drop_preview && let Some(preview) = presentation.drop_preview {
         paint_drop_preview(origin, viewport, preview, theme, window);
     }
 
@@ -1316,6 +1317,71 @@ fn paint_guide(
     }
 }
 
+fn paint_side_badge(
+    origin: Point<Pixels>,
+    viewport: ViewportTransform,
+    badge: CanvasRect,
+    active: bool,
+    theme: &CanvasTheme,
+    window: &mut Window,
+) {
+    let fill_color = if active {
+        Hsla {
+            a: 0.16,
+            ..theme.drop_attach
+        }
+    } else {
+        Hsla {
+            a: 0.86,
+            ..theme.handle_fill
+        }
+    };
+    let border_color = if active {
+        theme.drop_attach
+    } else {
+        Hsla {
+            a: theme.drop_attach.a * 0.55,
+            ..theme.drop_attach
+        }
+    };
+    paint_canvas_box(
+        origin,
+        viewport,
+        badge,
+        fill_color,
+        border_color,
+        if active { 2.0 } else { 1.5 },
+        8.0,
+        if active {
+            BorderStyle::Solid
+        } else {
+            BorderStyle::Dashed
+        },
+        window,
+    );
+    if let Some(center) = badge
+        .center()
+        .and_then(|center| canvas_to_window(origin, viewport, center))
+    {
+        let arm = px(5.0);
+        let thickness = px(1.0);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(center.x - arm, center.y - thickness),
+                size(arm * 2.0, thickness * 2.0),
+            ),
+            border_color,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(
+                point(center.x - thickness, center.y - arm),
+                size(thickness * 2.0, arm * 2.0),
+            ),
+            border_color,
+        ));
+    }
+}
+
 fn paint_drop_preview(
     origin: Point<Pixels>,
     viewport: ViewportTransform,
@@ -1323,39 +1389,20 @@ fn paint_drop_preview(
     theme: &CanvasTheme,
     window: &mut Window,
 ) {
-    if let Some(badge) = preview.badge_rect {
-        paint_canvas_box(
+    let mut painted_side_badge = false;
+    for side_badge in preview.side_badges_iter() {
+        paint_side_badge(
             origin,
             viewport,
-            badge,
-            theme.handle_fill,
-            theme.drop_attach,
-            2.0,
-            8.0,
-            BorderStyle::Solid,
+            side_badge.rect,
+            side_badge.active,
+            theme,
             window,
         );
-        if let Some(center) = badge
-            .center()
-            .and_then(|center| canvas_to_window(origin, viewport, center))
-        {
-            let arm = px(5.0);
-            let thickness = px(1.0);
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(center.x - arm, center.y - thickness),
-                    size(arm * 2.0, thickness * 2.0),
-                ),
-                theme.drop_attach,
-            ));
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(center.x - thickness, center.y - arm),
-                    size(thickness * 2.0, arm * 2.0),
-                ),
-                theme.drop_attach,
-            ));
-        }
+        painted_side_badge = true;
+    }
+    if !painted_side_badge && let Some(badge) = preview.badge_rect {
+        paint_side_badge(origin, viewport, badge, true, theme, window);
     }
     match preview.intent {
         DropIntent::InsertSibling {

@@ -148,11 +148,15 @@ pub enum CanvasInput {
     PointerCancel,
     PointerLeave,
     Key(KeySample),
+    /// Keyboard modifiers changed without pointer movement (refreshes active gestures in place).
+    ModifiersChanged(ModifiersState),
     Wheel(WheelSample),
     Pinch(PinchSample),
     ExternalDrag(ExternalDragInput),
     FocusLost,
-    Tick { dt_secs: f32 },
+    Tick {
+        dt_secs: f32,
+    },
 }
 
 /// Native hit and focus facts that a renderer-neutral engine cannot infer.

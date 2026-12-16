@@ -4,11 +4,11 @@ use egui::{
 };
 use jellyflow::{
     AxisSize, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize,
-    ContextMenuRequest, DropIntent, EmphasisMode, FramePlan, GraphCommandTarget, GraphId,
-    GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset, MiniMapProjection, NodeId,
-    NodeLayoutItem, NodeMeasurement, OverlayId, PortMeasurement, SceneSettings, ToolMode,
-    ViewPoint, ViewRect, ViewSize, ViewportBookmark, ViewportTransform, ViewportTransition,
-    WireDrop, build_minimap_scene,
+    ContextMenuRequest, DropIntent, DropPreview, EmphasisMode, FramePlan, GraphCommandTarget,
+    GraphId, GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset,
+    InteractionPresentation, MiniMapProjection, NodeId, NodeLayoutItem, NodeMeasurement, OverlayId,
+    PortMeasurement, SceneSettings, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
+    ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
 };
 use rustc_hash::FxHashMap;
 
@@ -42,6 +42,7 @@ impl ExternalDragPayload {
 #[non_exhaustive]
 pub struct ExternalDrop {
     pub payload: ExternalDragPayload,
+    pub preview: DropPreview,
     pub intent: DropIntent,
     pub canvas_pos: CanvasPoint,
 }
@@ -84,6 +85,7 @@ impl FlowCanvasResponse {
                 ..
             } if id == &payload.id => Some(ExternalDrop {
                 payload: payload.clone(),
+                preview: *preview,
                 intent: preview.intent,
                 canvas_pos: match preview.intent {
                     DropIntent::Canvas { pos } => pos,
@@ -463,6 +465,7 @@ impl FlowCanvasState {
         };
         let card_painter = CardRenderer {
             engine: &self.engine,
+            presentation: &mount.presentation,
             projection,
             suppress_text: input.suppress_text,
             canvas_id: response.id,
@@ -497,6 +500,7 @@ impl FlowCanvasState {
         }
         let card_painter = CardRenderer {
             engine: &self.engine,
+            presentation: &mount.presentation,
             projection,
             suppress_text: input.suppress_text,
             canvas_id: response.id,
@@ -802,6 +806,7 @@ fn overlay_bottom(
 
 struct CardRenderer<'a> {
     engine: &'a CanvasEngine,
+    presentation: &'a InteractionPresentation,
     projection: Projection,
     suppress_text: bool,
     canvas_id: Id,
@@ -832,6 +837,8 @@ impl CardRenderer<'_> {
             viewport: projection.viewport,
             rect: node_rect,
             editing: self.engine.editing_node() == Some(item.id),
+            is_dragged: self.presentation.dragging_nodes.contains(&item.id),
+            is_drag_root: self.presentation.drag_roots.contains(&item.id),
             suppress_text: self.suppress_text,
             ports: PortMeasurement::Empty,
             widgets: WidgetRegions::default(),
