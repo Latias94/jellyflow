@@ -36,20 +36,24 @@ env:
 
 jobs:
   warm:
-    name: warm-cache (${{ matrix.slot }} / ${{ matrix.os }})
+    name: warm-cache (${{ matrix.slot }} / ${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - label: linux
+            os: ubuntu-latest
             slot: native
-          - os: macos-15
+          - label: macos
+            os: macos-latest
             slot: native
-          - os: windows-2025-vs2026
+          - label: windows
+            os: windows-latest
             slot: native
-          - os: ubuntu-24.04
+          - label: linux
+            os: ubuntu-latest
             slot: wasm
 
     steps:
@@ -96,11 +100,11 @@ jobs:
         uses: taiki-e/install-action@nextest
 
       - name: Install Linux system dependencies and lld
-        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.os == 'ubuntu-24.04' && matrix.slot == 'native'
+        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.label == 'linux' && matrix.slot == 'native'
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             lld \
             pkg-config \
             libfontconfig1-dev \
@@ -125,7 +129,7 @@ jobs:
           cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --no-run --cargo-quiet
 
       - name: Warm Linux workspace clippy and bench dependencies
-        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native' && matrix.os == 'ubuntu-24.04'
+        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native' && matrix.label == 'linux'
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings

@@ -30,7 +30,7 @@ env:
 jobs:
   preflight:
     name: release-preflight
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -97,8 +97,8 @@ jobs:
       - name: Install Linux system dependencies and lld
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             lld \
             pkg-config \
             libfontconfig1-dev \
@@ -144,7 +144,7 @@ jobs:
   publish:
     name: publish-crates
     needs: preflight
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     environment: crates.io
     permissions:
@@ -158,8 +158,8 @@ jobs:
       - name: Install Linux system dependencies and lld
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             lld \
             pkg-config \
             libfontconfig1-dev \
@@ -226,7 +226,7 @@ jobs:
     name: create-github-release
     needs: [preflight, publish]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write

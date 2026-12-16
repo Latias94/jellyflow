@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Keep env strictly aligned with update-caches.yml and release.yml for 100% cache hits.
 env:
@@ -22,8 +22,8 @@ env:
 
 jobs:
   lint-and-wasm:
-    name: lint & wasm32 (ubuntu-24.04)
-    runs-on: ubuntu-24.04
+    name: lint & wasm32 (linux)
+    runs-on: ubuntu-latest
     timeout-minutes: 20
 
     steps:
@@ -73,13 +73,19 @@ jobs:
           cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 
   rust:
-    name: rust (${{ matrix.os }})
+    name: rust (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025-vs2026]
+        include:
+          - label: linux
+            os: ubuntu-latest
+          - label: macos
+            os: macos-latest
+          - label: windows
+            os: windows-latest
 
     steps:
       - uses: actions/checkout@v6
@@ -89,11 +95,11 @@ jobs:
       - uses: taiki-e/install-action@nextest
 
       - name: Install Linux system dependencies and lld
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.label == 'linux'
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             lld \
             pkg-config \
             libfontconfig1-dev \
@@ -139,7 +145,7 @@ jobs:
         run: cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --cargo-quiet
 
       - name: Workspace doctests, rustdoc, and bench compilation
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.label == 'linux'
         run: |
           cargo test --workspace --doc --all-features --locked
           cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
@@ -148,7 +154,7 @@ jobs:
           cargo bench -p jellyflow --no-run --locked
 
       - name: Workspace & GPUI Kit clippy
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.label == 'linux'
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings

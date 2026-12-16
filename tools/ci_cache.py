@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 
-CACHE_SCHEMA = "jf-v4"
+CACHE_SCHEMA = "jf-v5"
 
 # Lockfiles and manifests that govern dependency resolution per cache slot.
 SLOT_INPUTS: dict[str, tuple[str, ...]] = {
@@ -87,11 +87,12 @@ def emit_keys(slot: str, github_output: str | None) -> int:
 
     runner_os = os.environ.get("RUNNER_OS") or platform.system()
     runner_arch = os.environ.get("RUNNER_ARCH") or platform.machine()
+    image_os = os.environ.get("ImageOS") or runner_os
     rustc_id = rustc_fingerprint()
     lock_hash = hash_files(SLOT_INPUTS[slot])
     utc_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
 
-    prefix_slot = f"{CACHE_SCHEMA}-{runner_os}-{runner_arch}-{slot}"
+    prefix_slot = f"{CACHE_SCHEMA}-{image_os}-{runner_arch}-{slot}"
     prefix_rustc = f"{prefix_slot}-{rustc_id}"
     prefix_lock = f"{prefix_rustc}-{lock_hash}"
     exact_key = f"{prefix_lock}-{utc_date}"
