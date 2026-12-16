@@ -2084,6 +2084,8 @@ fn stationary_modifiers_and_drop_preview_renderer_update_live(cx: &mut TestAppCo
     // Verify NodeRenderContext splits is_drag_root vs is_dragged and DropPreviewRenderer sees roots.
     assert!(seen_roles.borrow().contains(&(root, true, true)));
     assert!(seen_roles.borrow().contains(&(child, true, false)));
+    let mut expected_dragging = vec![root, child];
+    expected_dragging.sort();
     assert_eq!(
         seen_preview
             .borrow()
@@ -2095,7 +2097,7 @@ fn stationary_modifiers_and_drop_preview_renderer_update_live(cx: &mut TestAppCo
                 side: jellyflow::BranchSide::Left,
             },
             vec![root],
-            vec![root, child],
+            expected_dragging,
         ))
     );
 
