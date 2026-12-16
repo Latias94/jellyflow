@@ -4,6 +4,25 @@ All notable changes to Jellyflow are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-16
+
+100% backward-compatible additive release adding first-class camera quiescence (`ViewportSettled`), live viewport/layout motion queries, and semantic `NodeLod` inspection across `jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui` — letting hosts defer expensive post-pan/zoom work (high-res thumbnails, plugin refreshes, heavy card re-renders) with zero custom debounce timers and zero idle frame ticks.
+
+### Added
+- **Clock-free camera/layout motion & LOD signals (`jellyflow`)**:
+  - Added `CanvasEngine::is_viewport_moving`, `CanvasEngine::is_layout_animating`, and `CanvasEngine::lod` (derived from the active zoom and `SceneSettings` thresholds).
+  - Added `InteractionPresentation::is_viewport_moving` and `InteractionPresentation::is_layout_animating` so renderers see live motion state directly on every frame without querying input modes.
+  - Added `CanvasEvent::LayoutAnimationSettled`, emitted once on the exact tick where a layout transition finishes settling while preserving strictly zero idle frame ticks (`needs_tick() == false`).
+- **Zero-intermediate-redraw `ViewportSettled` & motion context (`jellyflow-gpui`, `jellyflow-gpui-kit`)**:
+  - Added `FlowCanvasEvent::ViewportSettled { viewport, viewport_size, lod }`: emits at 0ms on pan drag release, minimap drag release, smooth camera animation completion, and immediate programmatic camera moves, and debounces wheel/pinch/viewport-resize bursts (default `150ms`, configurable via `with_viewport_settle_delay` / `set_viewport_settle_delay` / `viewport_settle_delay`) with a cancellable background timer and zero intermediate redraws.
+  - Added `FlowCanvas::is_viewport_moving`, `FlowCanvas::is_layout_animating`, `FlowCanvas::lod`, and `NodeRenderContext::is_viewport_moving` (true during active pan/minimap/auto-pan/camera animation or pending wheel/pinch/resize settle debounce).
+  - Document swaps (`sync_now`) and zero-pixel pan clicks cancel or skip settle notifications cleanly, and unrelated hover moves never prematurely fire an active debounce timer.
+- **Zero-idle-repaint `ViewportSettled` parity (`jellyflow-egui`)**:
+  - Added `ViewportSettled { viewport, viewport_size, lod }` and `FlowCanvasResponse::viewport_settled()`, backed by `request_repaint_after` for wheel/pinch/resize quiescence (preserving zero idle repaints) and 0ms immediate settle on pan release, camera animation finish, and immediate programmatic moves.
+  - Added `FlowCanvasState::{with_viewport_settle_delay, set_viewport_settle_delay, viewport_settle_delay, is_viewport_moving, is_layout_animating, lod}` and `NodeRenderContext::is_viewport_moving()`.
+
+---
+
 ## [0.11.0] - 2026-12-16
 
 First-principles drag/drop ergonomics and live modifier overhaul across `jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui`, plus across-the-board dependency refreshes (`dugong`/`manatee`/`merman-layout-shoal 0.12.4`, `egui`/`eframe 0.38.1`).
@@ -238,6 +257,7 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
+[0.11.1]: https://github.com/Latias94/jellyflow/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Latias94/jellyflow/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Latias94/jellyflow/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Latias94/jellyflow/compare/v0.8.0...v0.9.0

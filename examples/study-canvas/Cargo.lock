@@ -3457,7 +3457,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jellyflow"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "rustc-hash 2.1.5",
  "serde",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "jellyflow-gpui-kit"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "gpui-kit",
  "jellyflow",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "jellyflow-layout"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "jellyflow",
  "merman-layout-shoal",
@@ -6329,7 +6329,7 @@ dependencies = [
 
 [[package]]
 name = "study-canvas"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "gpui-kit",
  "jellyflow",

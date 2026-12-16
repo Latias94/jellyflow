@@ -298,16 +298,24 @@ fn kit_native_frame_callbacks_settle_a_layout_animation(cx: &mut TestAppContext)
     });
     let measured_events = Rc::new(std::cell::Cell::new(0usize));
     let measured_counter = measured_events.clone();
+    let layout_settled_events = Rc::new(std::cell::Cell::new(0usize));
+    let layout_settled_counter = layout_settled_events.clone();
     vcx.update(|window, cx| {
         cx.subscribe(&canvas, move |_, event, _| {
             if matches!(event, FlowCanvasEvent::GeometryMeasured) {
                 measured_counter.set(measured_counter.get() + 1);
+            } else if matches!(
+                event,
+                FlowCanvasEvent::Engine(CanvasEvent::LayoutAnimationSettled)
+            ) {
+                layout_settled_counter.set(layout_settled_counter.get() + 1);
             }
         })
         .detach();
         cx.set_reduce_motion(false);
         canvas.update(cx, |canvas, cx| canvas.toggle_collapse(root, window, cx));
     });
+    assert!(vcx.read(|cx| canvas.read(cx).is_layout_animating()));
 
     let mut previous_x = origin.x;
     let mut frames = 0;
@@ -329,6 +337,8 @@ fn kit_native_frame_callbacks_settle_a_layout_animation(cx: &mut TestAppContext)
     }
     assert!(frames > 1);
     assert!(!vcx.read(|cx| canvas.read(cx).engine().needs_tick()));
+    assert!(!vcx.read(|cx| canvas.read(cx).is_layout_animating()));
+    assert_eq!(layout_settled_events.get(), 1);
     // Settling allows the newly revealed child's first canonical measurement, emitting one
     // deferred GeometryMeasured notification before the canvas goes completely idle.
     let measured_before_drain = measured_events.get();

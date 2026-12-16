@@ -244,6 +244,10 @@ impl CanvasController {
         self.mode.mutates_document()
     }
 
+    pub fn is_panning(&self) -> bool {
+        matches!(self.mode, InteractionMode::Panning { .. })
+    }
+
     pub fn is_pointer_captured(&self) -> bool {
         !matches!(
             self.mode,

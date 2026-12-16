@@ -14,7 +14,7 @@ use crate::view::LiveGeometry;
 use crate::{
     CanvasEffects, CanvasPoint, CanvasProfile, CanvasView, EdgeId, EmphasisMode,
     GraphCommandTarget, GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan,
-    InteractionPresentation, LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId,
+    InteractionPresentation, LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId, NodeLod,
     PointerButton, PointerSample, PortId, SceneSettings, Selection, SelectionMode, ToolMode,
     ViewPoint, ViewSize, ViewState, ViewportAnimator, ViewportHistory,
 };
@@ -204,6 +204,33 @@ impl CanvasEngine {
                 .is_some_and(|sample| self.controller.auto_pan_active(&self.view, sample))
     }
 
+    /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
+    /// running a [`ViewportAnimator`] transition.
+    #[must_use]
+    pub fn is_viewport_moving(&self) -> bool {
+        self.animator.is_active()
+            || self.controller.is_panning()
+            || matches!(self.pointer, Some(HeldPointer::MiniMap(_)))
+            || self
+                .last_sample
+                .is_some_and(|sample| self.controller.auto_pan_active(&self.view, sample))
+    }
+
+    /// `true` while [`LayoutAnimator`] is interpolating node positions or container sizes.
+    #[must_use]
+    pub fn is_layout_animating(&self) -> bool {
+        self.layout_animator.is_active()
+    }
+
+    /// Resolves the active semantic level-of-detail tier from the current zoom and scene profile.
+    #[must_use]
+    pub fn lod(&self) -> NodeLod {
+        self.profile()
+            .scene
+            .layout_options(self.viewport_size)
+            .resolve_lod(self.view.viewport.zoom)
+    }
+
     #[must_use]
     pub const fn editing_node(&self) -> Option<NodeId> {
         if let Some(edit) = self.edit {
@@ -291,6 +318,8 @@ impl CanvasEngine {
         }
         let mut presentation = self.controller.presentation(source, &self.view);
         presentation.gesture_active |= self.pointer.is_some();
+        presentation.is_viewport_moving = self.is_viewport_moving();
+        presentation.is_layout_animating = self.layout_animator.is_active();
         if self.layout_animator.is_active() {
             self.add_layout_overrides(&mut presentation);
             self.controller

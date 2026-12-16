@@ -2255,3 +2255,170 @@ fn native_external_drag_pauses_on_window_exit_and_resumes_on_reentry(cx: &mut Te
     vcx.simulate_mouse_move(pos, Some(MouseButton::Left), Modifiers::default());
     assert!(vcx.read(|cx| canvas.read(cx).drop_preview(cx).is_some()));
 }
+
+#[gpui::test]
+fn viewport_settled_and_moving_signals_cover_pan_animation_wheel_debounce_and_doc_swap(
+    cx: &mut TestAppContext,
+) {
+    let mut graph = Graph::new();
+    graph.add_node(
+        Node::new("card", CanvasPoint::new(160.0, 120.0), ())
+            .with_sizing(NodeSizing::fixed(180.0, 90.0)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+
+    let observed_moving = Rc::new(Cell::new(false));
+    let observed_moving_ref = observed_moving.clone();
+    let renderer = node_renderer(move |_: &Entity<GraphStore>, ctx, _, _| {
+        observed_moving_ref.set(ctx.is_viewport_moving);
+        div().size_full()
+    });
+
+    let mut profile = jellyflow::CanvasProfile::default();
+    profile.scene.compact_zoom = Some(0.55);
+    profile.scene.overview_zoom = Some(0.28);
+    let (_window, mut vcx, canvas) = mount_canvas(cx, {
+        let store = store.clone();
+        move |cx| {
+            FlowCanvas::new("viewport-settled-canvas", store, renderer, cx)
+                .with_profile(profile)
+                .with_viewport_settle_delay(Duration::from_millis(150))
+        }
+    });
+
+    let settled_events: Rc<
+        RefCell<Vec<(ViewportTransform, jellyflow::ViewSize, jellyflow::NodeLod)>>,
+    > = Rc::new(RefCell::new(Vec::new()));
+    vcx.update(|_, cx| {
+        cx.set_reduce_motion(false);
+        let settled_events = settled_events.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            if let FlowCanvasEvent::ViewportSettled {
+                viewport,
+                viewport_size,
+                lod,
+            } = *event
+            {
+                settled_events
+                    .borrow_mut()
+                    .push((viewport, viewport_size, lod));
+            }
+        })
+        .detach();
+    });
+
+    // 1. Initial mount is calm: no spurious ViewportSettled, not moving, Full LOD.
+    assert!(settled_events.borrow().is_empty());
+    assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).lod()),
+        jellyflow::NodeLod::Full
+    );
+    assert!(!observed_moving.get());
+
+    // 2. Zero-pixel middle-mouse press+release does not emit ViewportSettled.
+    let pan_start = point(px(500.0), px(340.0));
+    vcx.simulate_mouse_down(pan_start, MouseButton::Middle, Modifiers::default());
+    vcx.simulate_mouse_up(pan_start, MouseButton::Middle, Modifiers::default());
+    assert!(settled_events.borrow().is_empty());
+
+    // 3. Real pan drag marks moving during drag and settles at 0ms on mouse-up.
+    vcx.simulate_mouse_down(pan_start, MouseButton::Middle, Modifiers::default());
+    vcx.simulate_mouse_move(
+        point(px(620.0), px(390.0)),
+        Some(MouseButton::Middle),
+        Modifiers::default(),
+    );
+    vcx.refresh().unwrap();
+    assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    assert!(observed_moving.get());
+    assert!(settled_events.borrow().is_empty());
+
+    vcx.simulate_mouse_up(
+        point(px(620.0), px(390.0)),
+        MouseButton::Middle,
+        Modifiers::default(),
+    );
+    assert_eq!(settled_events.borrow().len(), 1);
+    assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    vcx.refresh().unwrap();
+    assert!(!observed_moving.get());
+    let (pan_vp, pan_size, pan_lod) = settled_events.borrow()[0];
+    assert_eq!(pan_vp, vcx.read(|cx| canvas.read(cx).viewport()));
+    assert!(pan_size.is_positive_finite());
+    assert_eq!(pan_lod, jellyflow::NodeLod::Full);
+
+    // 4. Smooth camera animation settles on the exact completion tick with updated LOD.
+    vcx.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_zoom(0.45, Some(ViewportTransition::FAST), window, cx);
+        });
+    });
+    assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    assert_eq!(settled_events.borrow().len(), 1);
+    for _ in 0..32 {
+        if !vcx.read(|cx| canvas.read(cx).engine().needs_tick()) {
+            break;
+        }
+        vcx.executor().advance_clock(Duration::from_millis(16));
+        assert!(vcx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+    }
+    assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    assert_eq!(settled_events.borrow().len(), 2);
+    assert_eq!(settled_events.borrow()[1].2, jellyflow::NodeLod::Compact);
+
+    // 5. Wheel zoom burst debounces cleanly; unrelated hover does NOT fire settle early.
+    let wheel = gpui::ScrollEvent {
+        position: point(px(450.0), px(320.0)),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::default(),
+    };
+    vcx.simulate_event(wheel.clone());
+    vcx.refresh().unwrap();
+    assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    assert!(observed_moving.get());
+    assert_eq!(settled_events.borrow().len(), 2);
+
+    vcx.executor().advance_clock(Duration::from_millis(60));
+    vcx.simulate_mouse_move(point(px(460.0), px(325.0)), None, Modifiers::default());
+    assert_eq!(
+        settled_events.borrow().len(),
+        2,
+        "unrelated pointer move during wheel debounce must not settle early"
+    );
+    assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+
+    // A second wheel tick resets the 150ms quiescence timer.
+    vcx.simulate_event(wheel.clone());
+    vcx.executor().advance_clock(Duration::from_millis(100));
+    assert_eq!(settled_events.borrow().len(), 2);
+    assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+
+    // Advancing past the remaining 50ms fires ViewportSettled exactly once and clears moving state.
+    vcx.executor().advance_clock(Duration::from_millis(60));
+    vcx.run_until_parked();
+    vcx.refresh().unwrap();
+    assert_eq!(settled_events.borrow().len(), 3);
+    assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    assert!(!observed_moving.get());
+    assert_eq!(
+        settled_events.borrow()[2].0,
+        vcx.read(|cx| canvas.read(cx).viewport())
+    );
+
+    // 6. Document swap cancels any pending debounce timer cleanly.
+    vcx.simulate_event(wheel);
+    assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    vcx.update(|_, cx| {
+        store.update(cx, |s, cx| {
+            *s = GraphStore::new(Graph::new());
+            cx.notify();
+        });
+    });
+    vcx.executor().advance_clock(Duration::from_millis(300));
+    vcx.run_until_parked();
+    assert_eq!(settled_events.borrow().len(), 3);
+    assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+}

@@ -347,10 +347,75 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 origin: ChangeOrigin::Programmatic,
             }));
         }
+        self.reconcile_viewport_settle(viewport != before, false, cx);
         if changed {
             self.ensure_tick_scheduled(window, cx);
             cx.notify();
         }
         changed
+    }
+
+    pub(super) fn reset_viewport_settle_state(&mut self) {
+        self.viewport_settle_task = None;
+        self.viewport_dirty = false;
+        self.was_viewport_moving = false;
+    }
+
+    pub(super) fn on_viewport_resized(&mut self, cx: &mut Context<Self>) {
+        self.reconcile_viewport_settle(true, true, cx);
+    }
+
+    pub(super) fn reconcile_viewport_settle(
+        &mut self,
+        viewport_changed: bool,
+        debounce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let moving = self.engine.borrow().is_viewport_moving();
+        if viewport_changed {
+            self.viewport_dirty = true;
+        }
+        if moving {
+            self.was_viewport_moving = true;
+            self.viewport_settle_task = None;
+            return;
+        }
+        let ended_motion = std::mem::take(&mut self.was_viewport_moving);
+        if !self.viewport_dirty {
+            return;
+        }
+        if !ended_motion && !viewport_changed {
+            return;
+        }
+        if ended_motion || !debounce || self.viewport_settle_delay.is_zero() {
+            self.viewport_settle_task = None;
+            self.viewport_dirty = false;
+            self.emit_viewport_settled(cx);
+            return;
+        }
+        let delay = self.viewport_settle_delay;
+        self.viewport_settle_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = weak.update(cx, |canvas, cx| {
+                canvas.viewport_settle_task = None;
+                if canvas.viewport_dirty && !canvas.engine.borrow().is_viewport_moving() {
+                    canvas.viewport_dirty = false;
+                    canvas.emit_viewport_settled(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn emit_viewport_settled(&self, cx: &mut Context<Self>) {
+        let (viewport, lod) = {
+            let engine = self.engine.borrow();
+            (engine.viewport(), engine.lod())
+        };
+        cx.emit(FlowCanvasEvent::ViewportSettled {
+            viewport,
+            viewport_size: self.viewport_size(),
+            lod,
+        });
     }
 }

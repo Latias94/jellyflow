@@ -8,7 +8,9 @@ mod node;
 mod paint;
 mod theme;
 
-pub use canvas::{ExternalDragPayload, ExternalDrop, FlowCanvasResponse, FlowCanvasState};
+pub use canvas::{
+    ExternalDragPayload, ExternalDrop, FlowCanvasResponse, FlowCanvasState, ViewportSettled,
+};
 pub use jellyflow::{self, CanvasProfile, EmphasisMode, InputPreset, ToolMode};
 pub use node::{
     DropHook, EdgeHoverActionContext, EdgeLabelContext, EdgeSpliceResolver, EdgeStyle,

@@ -8,13 +8,14 @@ mod viewport;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ChangeBatch, ChangeOrigin,
     CommitError, ContextMenuRequest, CursorHint, DropIntent, DropPreview, EmphasisMode,
     GraphCommandTarget, GraphId, InputBindings, InputPreset, InteractionPresentation, NodeId,
-    RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportBookmark, WireDrop,
+    NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
+    ViewportTransform, WireDrop,
 };
 
 use crate::backend::*;
@@ -52,7 +53,16 @@ pub enum FlowCanvasEvent {
     MutationRejected(CommitError),
     /// Selected nodes were copied to the command target's clipboard.
     ClipboardCopied,
+    /// Emitted once the camera and viewport size settle after pan/minimap drags, camera
+    /// animations, immediate programmatic camera moves, wheel/pinch bursts, or split-pane resizes.
+    ViewportSettled {
+        viewport: ViewportTransform,
+        viewport_size: ViewSize,
+        lod: NodeLod,
+    },
 }
+
+const DEFAULT_VIEWPORT_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
 struct ActiveExternalDrag {
     id: String,
@@ -81,6 +91,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     focus_before_press: Option<FocusHandle>,
     press_over_child: Rc<Cell<bool>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    last_viewport_size: Rc<Cell<ViewSize>>,
     minimap_rect: Rc<Cell<Option<ViewRect>>>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
     tick_scheduled: Rc<Cell<bool>>,
@@ -88,6 +99,10 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
     input_started_at: Instant,
+    viewport_settle_delay: Duration,
+    viewport_settle_task: Option<Task<()>>,
+    viewport_dirty: bool,
+    was_viewport_moving: bool,
     active_external_drag: Option<ActiveExternalDrag>,
     suppressed_external_drag_id: Option<String>,
     cursor: CursorHint,
@@ -135,6 +150,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             focus_before_press: None,
             press_over_child: Rc::new(Cell::new(false)),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
+            last_viewport_size: Rc::new(Cell::new(ViewSize::default())),
             minimap_rect: Rc::new(Cell::new(None)),
             mounted_nodes: Rc::new(RefCell::new(Vec::new())),
             tick_scheduled: Rc::new(Cell::new(false)),
@@ -142,6 +158,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             edge_anim_phase: Rc::new(Cell::new(0.0)),
             last_edge_anim_at: Rc::new(Cell::new(None)),
             input_started_at: Instant::now(),
+            viewport_settle_delay: DEFAULT_VIEWPORT_SETTLE_DELAY,
+            viewport_settle_task: None,
+            viewport_dirty: false,
+            was_viewport_moving: false,
             active_external_drag: None,
             suppressed_external_drag_id: None,
             cursor: CursorHint::Default,
@@ -423,6 +443,45 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.engine.borrow().tool_mode()
     }
 
+    /// Configures the quiescence delay before emitting [`FlowCanvasEvent::ViewportSettled`]
+    /// after stateless wheel, pinch, or viewport-resize streams (default `150ms`).
+    ///
+    /// Pan drags, minimap drags, camera animations, and immediate programmatic camera moves emit
+    /// immediately (`0ms`) on completion regardless of this delay.
+    #[must_use]
+    pub fn with_viewport_settle_delay(mut self, delay: Duration) -> Self {
+        self.viewport_settle_delay = delay;
+        self
+    }
+
+    pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
+        self.viewport_settle_delay = delay;
+    }
+
+    #[must_use]
+    pub const fn viewport_settle_delay(&self) -> Duration {
+        self.viewport_settle_delay
+    }
+
+    /// `true` while the camera is actively panning, animating, or inside a wheel/pinch/resize
+    /// settle window.
+    #[must_use]
+    pub fn is_viewport_moving(&self) -> bool {
+        self.engine.borrow().is_viewport_moving() || self.viewport_settle_task.is_some()
+    }
+
+    /// `true` while `LayoutAnimator` is interpolating node positions or container sizes.
+    #[must_use]
+    pub fn is_layout_animating(&self) -> bool {
+        self.engine.borrow().is_layout_animating()
+    }
+
+    /// Returns the active semantic level-of-detail tier (`Full`, `Compact`, or `Overview`).
+    #[must_use]
+    pub fn lod(&self) -> NodeLod {
+        self.engine.borrow().lod()
+    }
+
     /// IDs of the cards mounted on the most recent frame, including overscan.
     #[must_use]
     pub fn visible_node_ids(&self) -> Vec<NodeId> {
@@ -449,10 +508,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
         let document = self.source.read(cx).source_id();
         self.sync_external_drag_document(document);
-        let mut engine = self.engine.borrow_mut();
-        if engine.document() != Some(document) {
+        let doc_changed = self.engine.borrow().document() != Some(document);
+        if doc_changed {
             self.bookmarks.clear();
+            self.reset_viewport_settle_state();
         }
+        let mut engine = self.engine.borrow_mut();
         let before = engine.view().selection().clone();
         engine.sync(self.source.read(cx));
         let selection = engine.view().selection();

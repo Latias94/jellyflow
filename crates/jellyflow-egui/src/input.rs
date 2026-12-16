@@ -203,6 +203,7 @@ pub(crate) struct FrameInputEffects {
     pub focused: bool,
     pub events: Vec<CanvasEvent>,
     pub changed: bool,
+    pub viewport_debounced: bool,
     pub cursor: Option<CursorHint>,
     pub external_release: Option<(ExternalDragPayload, CanvasPoint)>,
     pub hover_pos: Option<Pos2>,
@@ -409,7 +410,7 @@ impl NativeInput {
                 )
             {
                 let effects = frame.engine.set_viewport(viewport);
-                frame.collect(effects);
+                frame.collect_with_debounce(effects, true);
             }
             frame.send(
                 CanvasInput::Pinch(PinchSample::new(
@@ -804,6 +805,7 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
     }
 
     fn send(&mut self, input: CanvasInput, context: InputContext) -> bool {
+        let debounce = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
         let effects =
             self.engine
                 .dispatch_with_hook(self.target, input, context, |source, event, batch| {
@@ -835,11 +837,11 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                     Ok(())
                 });
         let consumed = effects.consumed;
-        self.collect(effects);
+        self.collect_with_debounce(effects, debounce);
         consumed
     }
 
-    fn collect(&mut self, effects: jellyflow::CanvasEffects) {
+    fn collect_with_debounce(&mut self, effects: jellyflow::CanvasEffects, debounce: bool) {
         let ctx = &self.response.ctx;
         if effects.focus == FocusEffect::RequestCanvas {
             self.response.request_focus();
@@ -853,6 +855,14 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
         }
         if effects.clear_text_selection || effects.suppress_text_selection {
             ctx.plugin::<LabelSelectionState>().lock().clear_selection();
+        }
+        if debounce
+            && effects
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::ViewportChanged { .. }))
+        {
+            self.effects.viewport_debounced = true;
         }
         self.effects.suppress_text |= effects.suppress_text_selection;
         self.effects.cursor = Some(effects.cursor);

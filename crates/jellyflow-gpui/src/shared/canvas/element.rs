@@ -56,11 +56,18 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                     }
                 }));
         }
-        {
+        let reduce_motion_snapped = {
             let mut engine = self.engine.borrow_mut();
             if engine.reduce_motion() != cx.reduce_motion() {
+                let before = engine.viewport();
                 engine.set_reduce_motion(cx.reduce_motion());
+                engine.viewport() != before
+            } else {
+                false
             }
+        };
+        if reduce_motion_snapped {
+            self.reconcile_viewport_settle(true, false, cx);
         }
         self.ensure_tick_scheduled(window, cx);
 
@@ -78,12 +85,14 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             edge_style_resolver: self.edge_style_resolver.clone(),
             minimap_style_resolver: self.minimap_style_resolver.clone(),
             viewport_bounds: self.viewport_bounds.clone(),
+            last_viewport_size: self.last_viewport_size.clone(),
             minimap_rect: self.minimap_rect.clone(),
             mounted_nodes: self.mounted_nodes.clone(),
             edge_anim_scheduled: self.edge_anim_scheduled.clone(),
             edge_anim_phase: self.edge_anim_phase.clone(),
             last_edge_anim_at: self.last_edge_anim_at.clone(),
             press_over_child: self.press_over_child.clone(),
+            viewport_settle_pending: self.viewport_settle_task.is_some(),
             has_native_external_drag: self
                 .active_external_drag
                 .as_ref()
@@ -133,12 +142,14 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     edge_style_resolver: Option<EdgeStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    last_viewport_size: Rc<Cell<ViewSize>>,
     minimap_rect: Rc<Cell<Option<ViewRect>>>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
     press_over_child: Rc<Cell<bool>>,
+    viewport_settle_pending: bool,
     has_native_external_drag: bool,
 }
 
@@ -194,6 +205,8 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             self.minimap_rect.set(None);
             return ViewportPrepaintState::default();
         }
+        let previous_size = self.last_viewport_size.replace(size);
+        let viewport_resized = previous_size.is_positive_finite() && previous_size != size;
         let mask = ContentMask { bounds };
         let (mount, selected_count, editing_node, port_compat) = {
             let mut engine = self.engine.borrow_mut();
@@ -228,6 +241,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 selected_count,
                 presentation.dragging_nodes.contains(&item.id),
                 presentation.drag_roots.contains(&item.id),
+                presentation.is_viewport_moving || self.viewport_settle_pending,
                 presentation
                     .drop_preview
                     .filter(|drop| drop.target_node == Some(item.id))
@@ -360,12 +374,17 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let (drop_preview, show_default_drop_preview) =
             self.prepaint_drop_preview(&frame, mask, window, cx);
         let chrome = self.prepaint_screen_chrome(&frame, mask, window, cx);
-        if measurement_changed {
+        if measurement_changed || viewport_resized {
             let weak = self.canvas.clone();
             window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |_, cx| {
-                    cx.emit(FlowCanvasEvent::GeometryMeasured);
-                    cx.notify();
+                let _ = weak.update(cx, |canvas, cx| {
+                    if viewport_resized {
+                        canvas.on_viewport_resized(cx);
+                    }
+                    if measurement_changed {
+                        cx.emit(FlowCanvasEvent::GeometryMeasured);
+                        cx.notify();
+                    }
                 });
             });
         }

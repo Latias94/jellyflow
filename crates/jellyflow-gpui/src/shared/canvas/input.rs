@@ -37,9 +37,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub(super) fn publish_effects(&mut self, effects: CanvasEffects, cx: &mut Context<Self>) {
+        self.publish_effects_with_settle(effects, false, cx);
+    }
+
+    fn publish_effects_with_settle(
+        &mut self,
+        effects: CanvasEffects,
+        debounce_viewport_settle: bool,
+        cx: &mut Context<Self>,
+    ) {
         let cursor_changed = self.cursor != effects.cursor;
         self.cursor = effects.cursor;
+        let mut viewport_changed = false;
         for event in effects.events {
+            if matches!(event, CanvasEvent::ViewportChanged { .. }) {
+                viewport_changed = true;
+            }
             let event = match event {
                 CanvasEvent::WireDropped(wire) => FlowCanvasEvent::WireDropped(wire),
                 CanvasEvent::ContextMenuRequested(request) => FlowCanvasEvent::ContextMenu(request),
@@ -60,6 +73,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
             cx.emit(FlowCanvasEvent::GraphMutated);
         }
+        self.reconcile_viewport_settle(viewport_changed, debounce_viewport_settle, cx);
         if effects.redraw || cursor_changed {
             cx.notify();
         }
@@ -68,6 +82,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn apply_effects(
         &mut self,
         effects: CanvasEffects,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_effects_with_settle(effects, false, window, cx);
+    }
+
+    fn apply_effects_with_settle(
+        &mut self,
+        effects: CanvasEffects,
+        debounce_viewport_settle: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -94,7 +118,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if effects.needs_tick {
             self.ensure_tick_scheduled(window, cx);
         }
-        self.publish_effects(effects, cx);
+        self.publish_effects_with_settle(effects, debounce_viewport_settle, cx);
     }
 
     fn forward(
@@ -104,9 +128,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let debounce = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
         let effects = self.dispatch_input(input, context, cx);
         let consumed = effects.consumed;
-        self.apply_effects(effects, window, cx);
+        self.apply_effects_with_settle(effects, debounce, window, cx);
         consumed
     }
 

@@ -3481,3 +3481,136 @@ fn stationary_modifiers_changed_refreshes_drag_resize_bend_and_external_drag() {
         }
     );
 }
+
+#[test]
+fn viewport_motion_layout_animation_settled_and_lod_signals() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(100.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 90.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.scene.compact_zoom = Some(0.55);
+    profile.scene.overview_zoom = Some(0.28);
+    let mut engine = CanvasEngine::new(profile);
+    let mount = engine.begin_frame(&store, VIEWPORT);
+    let _ = engine.finish_frame(&store, mount, []);
+
+    // Resting state: idle camera, idle layout animation, Full LOD.
+    assert!(!engine.is_viewport_moving());
+    assert!(!engine.is_layout_animating());
+    assert_eq!(engine.lod(), NodeLod::Full);
+    let idle_pres = engine.presentation(&store);
+    assert!(!idle_pres.is_viewport_moving);
+    assert!(!idle_pres.is_layout_animating);
+
+    // Middle-button pan sets is_viewport_moving until release.
+    let mid_down = PointerSample::new(
+        ViewPoint::new(500.0, 320.0),
+        PointerButton::Middle,
+        ModifiersState::default(),
+        VIEWPORT,
+        0.1,
+        0,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(mid_down),
+        input_context(),
+    );
+    assert!(engine.is_viewport_moving());
+    assert!(engine.presentation(&store).is_viewport_moving);
+
+    let mid_move = PointerSample::new(
+        ViewPoint::new(580.0, 350.0),
+        PointerButton::Middle,
+        ModifiersState::default(),
+        VIEWPORT,
+        0.12,
+        0,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(mid_move),
+        input_context(),
+    );
+    assert!(engine.is_viewport_moving());
+
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(mid_move),
+        input_context(),
+    );
+    assert!(!engine.is_viewport_moving());
+    assert!(!engine.presentation(&store).is_viewport_moving);
+
+    // Smooth camera animation reports is_viewport_moving until completion, and lod() tracks zoom.
+    let target = ViewportTransform::new(CanvasPoint::default(), 0.45).unwrap();
+    let _ = engine.animate_viewport_to(target, ViewportTransition::FAST);
+    assert!(engine.is_viewport_moving());
+    assert!(engine.presentation(&store).is_viewport_moving);
+    for _ in 0..32 {
+        if !engine.needs_tick() {
+            break;
+        }
+        engine.dispatch(
+            &mut store,
+            CanvasInput::Tick { dt_secs: 0.03 },
+            input_context(),
+        );
+    }
+    assert!(!engine.is_viewport_moving());
+    assert_eq!(engine.lod(), NodeLod::Compact);
+
+    let _ = engine.set_viewport(ViewportTransform::new(CanvasPoint::default(), 0.2).unwrap());
+    assert_eq!(engine.lod(), NodeLod::Overview);
+
+    // Layout animation reports is_layout_animating and emits LayoutAnimationSettled exactly once.
+    let before = engine.capture_layout_snapshot(&store);
+    let _ = engine.command(
+        &mut store,
+        vec![GraphChange::MoveNodes(vec![(
+            a,
+            CanvasPoint::new(360.0, 220.0),
+        )])],
+    );
+    engine.sync(&store);
+    assert!(engine.animate_layout_from(&before, &store));
+    assert!(engine.is_layout_animating());
+    assert!(engine.presentation(&store).is_layout_animating);
+
+    let mut settled_count = 0usize;
+    for _ in 0..48 {
+        if !engine.needs_tick() {
+            break;
+        }
+        let effects = engine.dispatch(
+            &mut store,
+            CanvasInput::Tick { dt_secs: 0.025 },
+            input_context(),
+        );
+        settled_count += effects
+            .events
+            .iter()
+            .filter(|event| matches!(event, CanvasEvent::LayoutAnimationSettled))
+            .count();
+    }
+    assert_eq!(settled_count, 1);
+    assert!(!engine.is_layout_animating());
+    assert!(!engine.presentation(&store).is_layout_animating);
+    assert!(!engine.needs_tick());
+
+    // Extra idle tick must not re-emit LayoutAnimationSettled.
+    let idle_tick = engine.dispatch(
+        &mut store,
+        CanvasInput::Tick { dt_secs: 0.025 },
+        input_context(),
+    );
+    assert!(
+        !idle_tick
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::LayoutAnimationSettled))
+    );
+}

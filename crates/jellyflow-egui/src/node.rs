@@ -17,6 +17,7 @@ pub struct NodeRenderContext<'a> {
     pub(crate) editing: bool,
     pub(crate) is_dragged: bool,
     pub(crate) is_drag_root: bool,
+    pub(crate) is_viewport_moving: bool,
     pub(crate) suppress_text: bool,
     pub(crate) ports: PortMeasurement,
     pub(crate) widgets: WidgetRegions,
@@ -46,6 +47,13 @@ impl NodeRenderContext<'_> {
     /// `true` strictly for explicitly dragged root nodes (excludes carried followers).
     pub const fn is_drag_root(&self) -> bool {
         self.is_drag_root
+    }
+
+    /// `true` while the camera is actively panning, animating, auto-panning, or within the
+    /// post-wheel/pinch/resize settle window. Hosts can defer heavy per-card refreshes until this
+    /// returns `false` or [`crate::FlowCanvasResponse::viewport_settled`] fires.
+    pub const fn is_viewport_moving(&self) -> bool {
+        self.is_viewport_moving
     }
 
     pub const fn is_muted(&self) -> bool {

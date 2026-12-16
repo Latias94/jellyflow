@@ -2791,3 +2791,222 @@ fn drag_roots_stationary_alt_modifier_and_external_drop_preview_align_with_core(
     assert_eq!(drop.preview.target_node, Some(target));
     assert!(drop.preview.target_rect.is_some());
 }
+
+#[test]
+fn viewport_settled_and_moving_signals_cover_pan_wheel_resize_and_zero_idle_repaint() {
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("card", CanvasPoint::new(120.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 90.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default()
+        .with_viewport_settle_delay(std::time::Duration::from_millis(150));
+    let egui = egui::Context::default();
+
+    let run_sized = |canvas: &mut FlowCanvasState,
+                     store: &mut GraphStore,
+                     time: f64,
+                     size: Vec2,
+                     events: Vec<Event>| {
+        let mut raw = raw_frame(time, events);
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+        let mut settled = None;
+        let mut card_saw_moving = None;
+        let out = run_frame(&egui, raw, |ui| {
+            let mut draw = |_: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+                card_saw_moving = Some(ctx.is_viewport_moving());
+            };
+            let mut cb = FlowCanvasCallbacks::new(&mut draw);
+            settled = canvas.show(ui, store, &mut cb).viewport_settled();
+        });
+        let repaint_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        (settled, card_saw_moving, repaint_delay)
+    };
+
+    let size_a = vec2(640.0, 480.0);
+
+    // 1. Initial mount is quiet: no settle, not moving, zero idle repaint after egui warm-up.
+    let (settled, card_moving, _) = run_sized(&mut canvas, &mut store, 0.0, size_a, vec![]);
+    assert_eq!(settled, None);
+    assert_eq!(card_moving, Some(false));
+    let (settled, _, _) = run_sized(&mut canvas, &mut store, 0.02, size_a, vec![]);
+    assert_eq!(settled, None);
+    let (settled, card_moving, delay) = run_sized(&mut canvas, &mut store, 0.05, size_a, vec![]);
+    assert_eq!(settled, None);
+    assert_eq!(card_moving, Some(false));
+    assert!(!canvas.is_viewport_moving());
+    assert_eq!(canvas.lod(), jellyflow::NodeLod::Full);
+    assert!(
+        delay.as_secs_f32() > 1.0,
+        "resting idle frame must not request repaint, got {delay:?}"
+    );
+
+    // 2. Zero-pixel middle-mouse press+release does not emit ViewportSettled.
+    let pan_start = pos2(420.0, 300.0);
+    let (settled, _, _) = run_sized(
+        &mut canvas,
+        &mut store,
+        0.10,
+        size_a,
+        vec![
+            Event::PointerButton {
+                pos: pan_start,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: pan_start,
+                button: PointerButton::Middle,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(settled, None);
+
+    // 3. Real pan drag marks moving during drag and settles at 0ms on release.
+    let (settled, card_moving, _) = run_sized(
+        &mut canvas,
+        &mut store,
+        0.20,
+        size_a,
+        vec![
+            Event::PointerButton {
+                pos: pan_start,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerMoved(pos2(500.0, 340.0)),
+        ],
+    );
+    assert_eq!(settled, None);
+    assert!(canvas.is_viewport_moving());
+    assert_eq!(card_moving, Some(true));
+
+    let (settled, card_moving, _) = run_sized(
+        &mut canvas,
+        &mut store,
+        0.25,
+        size_a,
+        vec![Event::PointerButton {
+            pos: pos2(500.0, 340.0),
+            button: PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let settled = settled.expect("pan release must emit ViewportSettled immediately");
+    assert_eq!(settled.viewport, canvas.engine.viewport());
+    assert_eq!(
+        settled.viewport_size,
+        jellyflow::ViewSize::new(640.0, 480.0)
+    );
+    assert_eq!(settled.lod, jellyflow::NodeLod::Full);
+    assert!(!canvas.is_viewport_moving());
+    assert!(!canvas.engine.needs_tick());
+    assert_eq!(card_moving, Some(false));
+    let (settled_1, _, _) = run_sized(&mut canvas, &mut store, 0.30, size_a, vec![]);
+    let (settled_2, _, delay) = run_sized(&mut canvas, &mut store, 0.35, size_a, vec![]);
+    assert_eq!(settled_1, None);
+    assert_eq!(settled_2, None);
+    assert!(
+        delay.as_secs_f32() > 1.0,
+        "resting canvas after pan settle must be idle, got {delay:?}"
+    );
+
+    // 4. Wheel burst debounces via request_repaint_after; unrelated hover does not fire early.
+    let wheel_event = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -6.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    let (settled, card_moving, delay) = run_sized(
+        &mut canvas,
+        &mut store,
+        1.00,
+        size_a,
+        vec![Event::PointerMoved(pos2(320.0, 240.0)), wheel_event.clone()],
+    );
+    assert_eq!(settled, None);
+    assert!(canvas.is_viewport_moving());
+    assert_eq!(card_moving, Some(true));
+    assert!(
+        delay.as_secs_f32() <= 0.20,
+        "wheel debounce must schedule a delayed repaint, got {delay:?}"
+    );
+
+    let (settled, _, _) = run_sized(
+        &mut canvas,
+        &mut store,
+        1.05,
+        size_a,
+        vec![Event::PointerMoved(pos2(330.0, 245.0))],
+    );
+    assert_eq!(settled, None);
+    assert!(canvas.is_viewport_moving());
+
+    // Second wheel event resets the 150ms deadline to 1.23.
+    let (settled, _, _) = run_sized(&mut canvas, &mut store, 1.08, size_a, vec![wheel_event]);
+    assert_eq!(settled, None);
+    let (settled, _, _) = run_sized(&mut canvas, &mut store, 1.18, size_a, vec![]);
+    assert_eq!(settled, None);
+    assert!(canvas.is_viewport_moving());
+
+    // At 1.23s the debounce expires, emits ViewportSettled once, and returns to zero idle repaint.
+    let (settled, card_moving, _) = run_sized(&mut canvas, &mut store, 1.23, size_a, vec![]);
+    let settled = settled.expect("wheel debounce expiry must emit ViewportSettled");
+    assert_eq!(settled.viewport, canvas.engine.viewport());
+    assert!(!canvas.is_viewport_moving());
+    assert!(!canvas.engine.needs_tick());
+    assert_eq!(card_moving, Some(false));
+    let (settled_1, _, _) = run_sized(&mut canvas, &mut store, 1.28, size_a, vec![]);
+    let (settled_2, _, delay) = run_sized(&mut canvas, &mut store, 1.33, size_a, vec![]);
+    assert_eq!(settled_1, None);
+    assert_eq!(settled_2, None);
+    assert!(
+        delay.as_secs_f32() > 1.0,
+        "settled frame must return to zero idle repaint, got {delay:?}"
+    );
+
+    // 5. Viewport resize debounces and settles with the new viewport_size.
+    let size_b = vec2(800.0, 520.0);
+    let (settled, _, delay) = run_sized(&mut canvas, &mut store, 2.00, size_b, vec![]);
+    assert_eq!(settled, None);
+    assert!(canvas.is_viewport_moving());
+    assert!(delay.as_secs_f32() <= 0.20);
+
+    let (settled, _, _) = run_sized(&mut canvas, &mut store, 2.16, size_b, vec![]);
+    let settled = settled.expect("viewport resize must settle after debounce delay");
+    assert_eq!(
+        settled.viewport_size,
+        jellyflow::ViewSize::new(800.0, 520.0)
+    );
+    assert!(!canvas.is_viewport_moving());
+    assert!(!canvas.engine.needs_tick());
+    let (settled_1, _, _) = run_sized(&mut canvas, &mut store, 2.20, size_b, vec![]);
+    let (settled_2, _, delay) = run_sized(&mut canvas, &mut store, 2.25, size_b, vec![]);
+    assert_eq!(settled_1, None);
+    assert_eq!(settled_2, None);
+    assert!(delay.as_secs_f32() > 1.0);
+
+    // 6. Programmatic immediate fit_view settles at 0ms on the next frame.
+    assert!(canvas.fit_view(&store, 24.0, None));
+    let (settled, _, _) = run_sized(&mut canvas, &mut store, 3.00, size_b, vec![]);
+    let settled = settled.expect("immediate programmatic fit_view must settle on next frame");
+    assert_eq!(settled.viewport, canvas.engine.viewport());
+    assert!(!canvas.is_viewport_moving());
+    assert!(!canvas.engine.needs_tick());
+    let (settled_1, _, _) = run_sized(&mut canvas, &mut store, 3.05, size_b, vec![]);
+    let (settled_2, _, delay) = run_sized(&mut canvas, &mut store, 3.10, size_b, vec![]);
+    assert_eq!(settled_1, None);
+    assert_eq!(settled_2, None);
+    assert!(
+        delay.as_secs_f32() > 1.0,
+        "frame after programmatic fit_view settle must be idle, got {delay:?}"
+    );
+}

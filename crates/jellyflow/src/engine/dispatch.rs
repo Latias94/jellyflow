@@ -153,9 +153,13 @@ impl CanvasEngine {
             .map_or_else(CanvasEffects::default, |next| {
                 self.update_viewport(next, ChangeOrigin::Programmatic)
             });
+        let layout_was_active = self.layout_animator.is_active();
         let layout_changed = self.layout_animator.advance(dt_secs);
         if layout_changed {
             self.invalidate_frame();
+        }
+        if layout_was_active && !self.layout_animator.is_active() {
+            effects.events.push(CanvasEvent::LayoutAnimationSettled);
         }
         effects.redraw |= layout_changed;
         if let Some(sample) = self.last_sample

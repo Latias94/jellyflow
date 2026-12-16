@@ -52,6 +52,9 @@ pub struct NodeRenderContext {
     pub is_dragged: bool,
     /// `true` strictly for explicitly dragged root nodes (excludes carried followers).
     pub is_drag_root: bool,
+    /// `true` while the camera is actively panning, animating, or inside a brief wheel/pinch/resize
+    /// settle window so heavy cards can defer high-res thumbnails or expensive relayouts.
+    pub is_viewport_moving: bool,
     pub drop_intent: Option<DropIntent>,
     /// Populated while the user is dragging or arming a connection wire anywhere on the canvas.
     pub active_connection: Option<ConnectionPreview>,
@@ -70,6 +73,7 @@ impl NodeRenderContext {
         selected_count: usize,
         is_dragged: bool,
         is_drag_root: bool,
+        is_viewport_moving: bool,
         drop_intent: Option<DropIntent>,
         active_connection: Option<ConnectionPreview>,
         port_compat: Rc<FxHashMap<PortId, bool>>,
@@ -85,6 +89,7 @@ impl NodeRenderContext {
             selected_count,
             is_dragged,
             is_drag_root,
+            is_viewport_moving,
             drop_intent,
             active_connection,
             port_compat,

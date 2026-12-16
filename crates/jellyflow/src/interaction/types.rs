@@ -137,6 +137,9 @@ pub enum CanvasEvent {
     EdgesCut {
         edges: Vec<EdgeId>,
     },
+    /// Emitted once on the tick where [`crate::LayoutAnimator`] finishes all in-flight node
+    /// position and container size transitions.
+    LayoutAnimationSettled,
 }
 
 /// Interactive resize handle corner or edge on a selected resizable node (full 8-way).
@@ -342,6 +345,11 @@ pub struct InteractionPresentation {
     pub node_visual_overrides: BTreeMap<NodeId, CanvasPoint>,
     /// Active interpolated visual sizes (e.g. smooth container frame reflow transitions).
     pub node_size_overrides: BTreeMap<NodeId, CanvasSize>,
+    /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
+    /// running a [`crate::ViewportAnimator`] transition.
+    pub is_viewport_moving: bool,
+    /// `true` while [`crate::LayoutAnimator`] is interpolating node positions or container sizes.
+    pub is_layout_animating: bool,
     pub cursor: CursorHint,
 }
 

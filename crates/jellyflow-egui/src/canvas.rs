@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use egui::{
     Color32, FontId, Id, Order, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui,
     UiBuilder, Vec2, WidgetInfo, pos2, vec2,
@@ -6,9 +8,9 @@ use jellyflow::{
     AxisSize, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize,
     ContextMenuRequest, DropIntent, DropPreview, EmphasisMode, FramePlan, GraphCommandTarget,
     GraphId, GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset,
-    InteractionPresentation, MiniMapProjection, NodeId, NodeLayoutItem, NodeMeasurement, OverlayId,
-    PortMeasurement, SceneSettings, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
-    ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
+    InteractionPresentation, MiniMapProjection, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement,
+    OverlayId, PortMeasurement, SceneSettings, ToolMode, ViewPoint, ViewRect, ViewSize,
+    ViewportBookmark, ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
 };
 use rustc_hash::FxHashMap;
 
@@ -47,6 +49,18 @@ pub struct ExternalDrop {
     pub canvas_pos: CanvasPoint,
 }
 
+const DEFAULT_VIEWPORT_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+/// Camera quiescence snapshot emitted by [`FlowCanvasResponse::viewport_settled`] after panning,
+/// camera animations, wheel/pinch bursts, programmatic moves, or viewport resizes settle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ViewportSettled {
+    pub viewport: ViewportTransform,
+    pub viewport_size: ViewSize,
+    pub lod: NodeLod,
+}
+
 /// Result emitted by [`FlowCanvasState::show`] for one immediate-mode frame.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -55,10 +69,17 @@ pub struct FlowCanvasResponse {
     pub events: Vec<CanvasEvent>,
     pub changed: bool,
     pub animated: bool,
+    viewport_settled: Option<ViewportSettled>,
     external_release: Option<(ExternalDragPayload, CanvasPoint)>,
 }
 
 impl FlowCanvasResponse {
+    /// Returns `Some` on the frame where the camera finishes settling after interactive panning,
+    /// camera animations, wheel/pinch bursts, programmatic navigation, or viewport resizes.
+    #[must_use]
+    pub const fn viewport_settled(&self) -> Option<ViewportSettled> {
+        self.viewport_settled
+    }
     #[must_use]
     pub fn context_menu(&self) -> Option<ContextMenuRequest> {
         self.events.iter().rev().find_map(|event| match event {
@@ -105,6 +126,11 @@ pub struct FlowCanvasState {
     input: NativeInput,
     last_document: Option<GraphId>,
     last_viewport_rect: Option<Rect>,
+    viewport_settle_delay: Duration,
+    last_viewport: Option<ViewportTransform>,
+    viewport_dirty: bool,
+    was_viewport_moving: bool,
+    viewport_settle_deadline: Option<f64>,
 }
 
 impl Default for FlowCanvasState {
@@ -123,6 +149,11 @@ impl FlowCanvasState {
             input: NativeInput::default(),
             last_document: None,
             last_viewport_rect: None,
+            viewport_settle_delay: DEFAULT_VIEWPORT_SETTLE_DELAY,
+            last_viewport: None,
+            viewport_dirty: false,
+            was_viewport_moving: false,
+            viewport_settle_deadline: None,
         }
     }
 
@@ -176,6 +207,46 @@ impl FlowCanvasState {
     pub fn with_shader_graph_preset(mut self) -> Self {
         self.engine.set_profile(CanvasProfile::shader_graph());
         self
+    }
+
+    /// Configures the quiescence delay before [`FlowCanvasResponse::viewport_settled`] fires after
+    /// wheel, pinch, or viewport-resize bursts. Continuous pan drags, minimap drags, smooth camera
+    /// animations, and immediate programmatic camera moves settle at 0ms regardless of this delay.
+    /// Defaults to 150ms. Passing `Duration::ZERO` disables debouncing.
+    #[must_use]
+    pub fn with_viewport_settle_delay(mut self, delay: Duration) -> Self {
+        self.viewport_settle_delay = delay;
+        self
+    }
+
+    /// Updates the debounce delay used for wheel, pinch, and viewport-resize settle notifications.
+    pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
+        self.viewport_settle_delay = delay;
+    }
+
+    /// Returns the debounce delay used for wheel, pinch, and viewport-resize settle notifications.
+    #[must_use]
+    pub const fn viewport_settle_delay(&self) -> Duration {
+        self.viewport_settle_delay
+    }
+
+    /// `true` while the camera is actively panning, animating, auto-panning, or within the
+    /// post-wheel/pinch/resize settle debounce window.
+    #[must_use]
+    pub fn is_viewport_moving(&self) -> bool {
+        self.engine.is_viewport_moving() || self.viewport_settle_deadline.is_some()
+    }
+
+    /// `true` while a layout transition animation is in flight.
+    #[must_use]
+    pub fn is_layout_animating(&self) -> bool {
+        self.engine.is_layout_animating()
+    }
+
+    /// Current semantic level of detail derived from the active zoom and profile thresholds.
+    #[must_use]
+    pub fn lod(&self) -> NodeLod {
+        self.engine.lod()
     }
 
     pub fn set_tool_mode(&mut self, mode: ToolMode) {
@@ -430,6 +501,9 @@ impl FlowCanvasState {
     ) -> FlowCanvasResponse {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (rect, response) = ui.allocate_exact_size(available, Sense::focusable_noninteractive());
+        let previous_size = self
+            .last_viewport_rect
+            .map(|prev| ViewSize::new(prev.width(), prev.height()));
         self.last_viewport_rect = Some(rect);
         if self.engine.reduce_motion() != self.reduce_motion {
             self.engine.set_reduce_motion(self.reduce_motion);
@@ -442,7 +516,10 @@ impl FlowCanvasState {
             .is_some_and(|last| last != document)
         {
             self.input.reset_document(&response);
+            self.reset_viewport_settle_state();
         }
+        self.last_viewport
+            .get_or_insert_with(|| self.engine.viewport());
         self.sync_scene_settings();
         let projection = Projection {
             rect,
@@ -457,6 +534,13 @@ impl FlowCanvasState {
         let input = self
             .input
             .handle(&response, projection, &mut self.engine, target, callbacks);
+        let viewport_settled = self.reconcile_viewport_settle(
+            previous_size,
+            projection.size(),
+            input.now,
+            input.viewport_debounced,
+        );
+        let viewport_moving = self.is_viewport_moving();
 
         let mut mount = self.engine.begin_frame(target, projection.size());
         let projection = Projection {
@@ -467,6 +551,7 @@ impl FlowCanvasState {
             engine: &self.engine,
             presentation: &mount.presentation,
             projection,
+            is_viewport_moving: viewport_moving,
             suppress_text: input.suppress_text,
             canvas_id: response.id,
         };
@@ -502,6 +587,7 @@ impl FlowCanvasState {
             engine: &self.engine,
             presentation: &mount.presentation,
             projection,
+            is_viewport_moving: viewport_moving,
             suppress_text: input.suppress_text,
             canvas_id: response.id,
         };
@@ -630,13 +716,92 @@ impl FlowCanvasState {
         }
         if input.focused && (self.engine.needs_tick() || animated) {
             ui.ctx().request_repaint();
+        } else if input.focused
+            && let Some(deadline) = self.viewport_settle_deadline
+        {
+            let remaining = (deadline - input.now).max(0.001);
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(remaining));
         }
         FlowCanvasResponse {
             response,
             events: input.events,
             changed: input.changed,
             animated,
+            viewport_settled,
             external_release: input.external_release,
+        }
+    }
+
+    fn reset_viewport_settle_state(&mut self) {
+        self.last_viewport = Some(self.engine.viewport());
+        self.viewport_dirty = false;
+        self.was_viewport_moving = false;
+        self.viewport_settle_deadline = None;
+    }
+
+    fn reconcile_viewport_settle(
+        &mut self,
+        previous_size: Option<ViewSize>,
+        current_size: ViewSize,
+        now: f64,
+        viewport_debounced: bool,
+    ) -> Option<ViewportSettled> {
+        let current_viewport = self.engine.viewport();
+        let viewport_changed = self
+            .last_viewport
+            .replace(current_viewport)
+            .is_some_and(|prev| prev != current_viewport);
+        let size_changed =
+            previous_size.is_some_and(|prev| prev.is_positive_finite() && prev != current_size);
+        let any_change = viewport_changed || size_changed;
+        if any_change {
+            self.viewport_dirty = true;
+        }
+        if self.engine.is_viewport_moving() {
+            self.was_viewport_moving = true;
+            self.viewport_settle_deadline = None;
+            return None;
+        }
+        let ended_motion = std::mem::take(&mut self.was_viewport_moving);
+        if !self.viewport_dirty {
+            self.viewport_settle_deadline = None;
+            return None;
+        }
+        if ended_motion {
+            self.viewport_dirty = false;
+            self.viewport_settle_deadline = None;
+            return Some(self.settled_snapshot(current_viewport, current_size));
+        }
+        if any_change {
+            let debounce = viewport_debounced || size_changed;
+            if !debounce || self.viewport_settle_delay.is_zero() {
+                self.viewport_dirty = false;
+                self.viewport_settle_deadline = None;
+                return Some(self.settled_snapshot(current_viewport, current_size));
+            }
+            self.viewport_settle_deadline = Some(now + self.viewport_settle_delay.as_secs_f64());
+            return None;
+        }
+        if let Some(deadline) = self.viewport_settle_deadline
+            && now + 1e-4 >= deadline
+        {
+            self.viewport_dirty = false;
+            self.viewport_settle_deadline = None;
+            return Some(self.settled_snapshot(current_viewport, current_size));
+        }
+        None
+    }
+
+    fn settled_snapshot(
+        &self,
+        viewport: ViewportTransform,
+        viewport_size: ViewSize,
+    ) -> ViewportSettled {
+        ViewportSettled {
+            viewport,
+            viewport_size,
+            lod: self.engine.lod(),
         }
     }
 
@@ -808,6 +973,7 @@ struct CardRenderer<'a> {
     engine: &'a CanvasEngine,
     presentation: &'a InteractionPresentation,
     projection: Projection,
+    is_viewport_moving: bool,
     suppress_text: bool,
     canvas_id: Id,
 }
@@ -839,6 +1005,7 @@ impl CardRenderer<'_> {
             editing: self.engine.editing_node() == Some(item.id),
             is_dragged: self.presentation.dragging_nodes.contains(&item.id),
             is_drag_root: self.presentation.drag_roots.contains(&item.id),
+            is_viewport_moving: self.is_viewport_moving,
             suppress_text: self.suppress_text,
             ports: PortMeasurement::Empty,
             widgets: WidgetRegions::default(),
