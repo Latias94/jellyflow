@@ -13,7 +13,7 @@ use crate::backend::{
 use jellyflow::{
     CanvasPoint, CanvasRect, ConnectionPreview, DropIntent, DropPreview, DropSideBadge, EdgeId,
     EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, NodeEmphasis, NodeId, NodeLayoutItem,
-    PortId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    PortId, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -341,7 +341,8 @@ pub struct EdgeHoverActionContext {
     pub zoom: f32,
 }
 
-/// Optional callback rendering an action centered on the hovered edge's label point.
+/// Optional action at an authored edge's label point. Derived branches have no edge row
+/// and expose their child ID through structural hit targets and selection instead.
 pub type EdgeHoverActionRenderer<S> =
     Rc<dyn Fn(&Entity<S>, &EdgeHoverActionContext, &mut Window, &mut App) -> AnyElement>;
 
@@ -655,6 +656,15 @@ impl EdgeStyle {
 )]
 pub enum EdgeStyleTarget {
     Edge {
+        /// Stable identity for both authored edges and branch-derived connectors.
+        view_edge: ViewEdgeId,
+        source: NodeId,
+        target: NodeId,
+        effective_source: NodeId,
+        effective_target: NodeId,
+        branch_depth: u16,
+        root_branch: Option<NodeId>,
+        /// Legacy ID for authored edges only. Use view_edge for lookups.
         edge: EdgeId,
         kind: EdgeKind,
         selected: bool,
@@ -665,6 +675,19 @@ pub enum EdgeStyleTarget {
         emphasis: NodeEmphasis,
     },
     ConnectionPreview(ConnectionPreview),
+}
+
+impl EdgeStyleTarget {
+    #[must_use]
+    pub const fn is_derived_structural(&self) -> bool {
+        matches!(
+            self,
+            Self::Edge {
+                view_edge: ViewEdgeId::Structural(_),
+                ..
+            }
+        )
+    }
 }
 
 /// Optional callback customizing per-edge colors, gradients, widths, dashes, and flow animation
@@ -742,7 +765,8 @@ where
 /// `.on_drag(ExternalDragPayload::new(...), ...)` to draggable blocks. Dragging over a
 /// [`crate::FlowCanvas`] dispatches [`jellyflow::ExternalDragInput`], displays
 /// live semantic drop previews (`InsertSibling`, `AsChild`, `MergeInto`, `SpliceEdge`,
-/// `InsideContainer`, `Canvas`), and emits [`crate::FlowCanvasEvent::ExternalDrop`] on release.
+/// `InsideContainer`, `Canvas`), and emits [`crate::FlowCanvasEvent::ExternalDrop`] only
+/// when the drop handler leaves the request unhandled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExternalDragPayload {

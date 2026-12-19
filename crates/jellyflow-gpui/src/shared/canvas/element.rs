@@ -3,15 +3,16 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use jellyflow::{
-    AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeId, FramePlan,
+    AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, FramePlan,
     GraphCommandTarget, MeasuredPort, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod,
-    NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewPoint, ViewRect, ViewSize,
+    NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewEdgeId, ViewPoint, ViewRect,
+    ViewSize,
 };
 use rustc_hash::FxHashMap;
 
 use crate::backend::{prelude::FluentBuilder as _, *};
 use crate::shared::node::PortRecorder;
-use crate::shared::paint::{paint_background_and_grid, paint_edges, paint_overlays};
+use crate::shared::paint::{edge_flags, paint_background_and_grid, paint_edges, paint_overlays};
 use crate::{
     CanvasAppearance, DropPreviewRenderContext, DropPreviewRenderer, EdgeHoverActionContext,
     EdgeHoverActionRenderer, EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyle,
@@ -45,10 +46,15 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             self.window_subscriptions
                 .push(cx.intercept_keystrokes(move |event, window, cx| {
                     if event.keystroke.key == "escape"
+                        && event.input_preference != InputPreference::CharacterInput
                         && window.window_handle().window_id() == window_id
                     {
                         let _ = weak.update(cx, |canvas, cx| {
-                            if canvas.cancel_external_drag(window, cx) {
+                            if canvas.editing_node().is_none()
+                                && (canvas.focus_handle.is_focused(window)
+                                    || !canvas.focus_handle.contains_focused(window, cx))
+                                && canvas.cancel_external_drag(window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         });
@@ -652,7 +658,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         &self,
         frame: &FramePlan,
         cx: &App,
-    ) -> (FxHashMap<EdgeId, EdgeStyle>, Option<EdgeStyle>) {
+    ) -> (FxHashMap<ViewEdgeId, EdgeStyle>, Option<EdgeStyle>) {
         let mut styles = FxHashMap::default();
         let Some(resolve) = &self.edge_style_resolver else {
             return (styles, None);
@@ -664,23 +670,29 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             .iter()
             .chain(&frame.edge_plan.elevated_edges)
         {
+            let (marked_for_cut, splice_target) = edge_flags(item.view_edge, presentation);
             let style = resolve(
                 &self.source,
                 &EdgeStyleTarget::Edge {
+                    view_edge: item.view_edge,
+                    source: item.source,
+                    target: item.target,
+                    effective_source: item.effective_source,
+                    effective_target: item.effective_target,
+                    branch_depth: item.branch_depth,
+                    root_branch: item.root_branch,
                     edge: item.edge,
                     kind: item.kind,
                     selected: item.selected,
                     hovered: item.hovered,
                     proxied: item.proxied,
-                    marked_for_cut: presentation.cut_edges.contains(&item.edge),
-                    splice_target: presentation
-                        .drop_preview
-                        .is_some_and(|drop| drop.target_edge == Some(item.edge)),
+                    marked_for_cut,
+                    splice_target,
                     emphasis: item.emphasis,
                 },
                 cx,
             );
-            styles.insert(item.edge, style);
+            styles.insert(item.view_edge, style);
         }
         let preview = presentation.connection_preview.clone().map(|preview| {
             resolve(

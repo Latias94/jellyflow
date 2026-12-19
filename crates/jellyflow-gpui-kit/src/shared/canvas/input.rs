@@ -1,14 +1,14 @@
 use jellyflow::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CursorHint, DropIntent, DropPreview,
-    ExternalDragInput, FocusEffect, GraphCommandTarget, GraphId, InputContext, ModifiersState,
-    PinchSample, PointerButton, PointerCaptureEffect, PointerSample, ViewDelta, ViewPoint,
-    WheelSample,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CursorHint, DropCommitOutcome,
+    DropIntent, DropPreview, ExternalDragInput, FocusEffect, GraphCommandTarget, GraphId,
+    InputContext, ModifiersState, PinchSample, PointerButton, PointerCaptureEffect, PointerSample,
+    ViewDelta, ViewPoint, WheelSample,
 };
 
 use crate::ExternalDragPayload;
 use crate::backend::*;
 
-use super::{ActiveExternalDrag, FlowCanvas, FlowCanvasEvent};
+use super::{ActiveExternalDrag, DropCallback, FlowCanvas, FlowCanvasEvent};
 
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn dispatch_input(
@@ -21,12 +21,30 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_minimap();
         let mut engine = self.engine.borrow_mut();
         self.source.update(cx, |source, cx| {
-            let effects = if let Some(hook) = &self.drop_hook {
-                engine.dispatch_with_hook(source, input, context, |source, event, changes| {
-                    hook(source, event, changes)
-                })
+            // Only releases can commit. Keep legacy batch translation in core while
+            // allowing a legacy host to use the synchronous preview callback.
+            let effects = if let Some(DropCallback::Legacy(hook)) = &self.drop_callback
+                && matches!(
+                    input,
+                    CanvasInput::PointerUp(_)
+                        | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
+                ) {
+                engine.dispatch_with_hook(source, input, context, hook)
             } else {
-                engine.dispatch(source, input, context)
+                engine.dispatch_with_handlers(
+                    source,
+                    input,
+                    context,
+                    |source, view, preview, roots| {
+                        self.drag_preview
+                            .as_ref()
+                            .and_then(|handler| handler(source, view, preview, roots))
+                    },
+                    |source, request| match &self.drop_callback {
+                        Some(DropCallback::Handler(handler)) => handler(source, request),
+                        _ => DropCommitOutcome::Unhandled,
+                    },
+                )
             };
             if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
                 cx.notify();
@@ -58,10 +76,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 CanvasEvent::MutationRejected(error) => FlowCanvasEvent::MutationRejected(error),
                 CanvasEvent::ClipboardCopied => FlowCanvasEvent::ClipboardCopied,
                 CanvasEvent::DropRequested {
-                    external_payload_id: Some(_),
-                    ..
-                }
-                | CanvasEvent::DropCommitted {
                     external_payload_id: Some(_),
                     ..
                 } => continue,
@@ -468,7 +482,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     /// Commits a host-driven external drag at window coordinates `window_pos` through the same
-    /// `DropPolicy`, `drop_hook`, and [`FlowCanvasEvent::ExternalDrop`] pipeline used by native
+    /// drop policy, handler, and [`FlowCanvasEvent::ExternalDrop`] fallback used by native
     /// GPUI `.on_drag::<ExternalDragPayload>` drops.
     pub fn commit_external_drag(
         &mut self,
@@ -657,19 +671,21 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 } if id == &payload.id => Some(*preview),
                 _ => None,
             }) {
-            let canvas_pos = match preview.intent {
-                DropIntent::Canvas { pos } => pos,
-                _ => sample
-                    .view_pos
-                    .to_canvas_point(self.viewport())
-                    .unwrap_or_default(),
-            };
-            cx.emit(FlowCanvasEvent::ExternalDrop {
-                payload: payload.clone(),
-                preview,
-                intent: preview.intent,
-                canvas_pos,
-            });
+            if !effects.drop_handled {
+                let canvas_pos = match preview.intent {
+                    DropIntent::Canvas { pos } | DropIntent::DetachBranch { pos } => pos,
+                    _ => sample
+                        .view_pos
+                        .to_canvas_point(self.viewport())
+                        .unwrap_or_default(),
+                };
+                cx.emit(FlowCanvasEvent::ExternalDrop {
+                    payload: payload.clone(),
+                    preview,
+                    intent: preview.intent,
+                    canvas_pos,
+                });
+            }
             Some(preview)
         } else {
             None

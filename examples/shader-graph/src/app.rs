@@ -13,10 +13,11 @@ use gpui_kit::{
 };
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasInput, CanvasPoint, CanvasProfile, CanvasSize, CanvasView,
-    ChangeBatch, CommitError, ConnectionEndpoint, ContextMenuRequest, DropIntent, EdgeAnchor,
-    EdgeId, EdgeKind, EdgePathAnchor, EdgeRoute, EmphasisMode, GraphChange, HitTarget,
-    InputContext, ModifiersState, Node, NodeId, NodeSizing, PointerButton, PointerSample,
-    PortCapacity, PortDirection, ToolMode, ViewPoint, ViewSize, ViewportTransition, WireDrop,
+    ChangeBatch, CommitError, ConnectionEndpoint, ContextMenuRequest, DropCommitOutcome,
+    DropIntent, DropRequest, EdgeAnchor, EdgeId, EdgeKind, EdgePathAnchor, EdgeRoute, EmphasisMode,
+    GraphChange, HitTarget, InputContext, ModifiersState, Node, NodeId, NodeSizing, PointerButton,
+    PointerSample, PortCapacity, PortDirection, ToolMode, ViewPoint, ViewSize, ViewportTransition,
+    WireDrop,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasTheme, FlowCanvas, FlowCanvasEvent, MiniMapNodeStyle,
@@ -273,7 +274,7 @@ impl ShaderGraphWorkspace {
                 .with_profile(profile)
                 .with_appearance(appearance)
                 .with_edge_style_resolver(edge_resolver)
-                .with_drop_hook(append_shader_splice)
+                .with_drop_handler(commit_shader_splice)
                 .with_minimap_style_resolver(minimap_resolver)
                 .with_selection_overlay_renderer(selection_renderer)
                 .with_edge_hover_action_renderer(wire_renderer)
@@ -2497,34 +2498,23 @@ fn dissolve_shader_nodes(
     })
 }
 
-fn append_shader_splice(
-    store: &ShaderStore,
-    event: &CanvasEvent,
-    batch: &mut ChangeBatch,
-) -> Result<(), CommitError> {
-    let CanvasEvent::DropRequested {
-        preview,
-        drag_roots,
-        external_payload_id: None,
-        ..
-    } = event
+fn commit_shader_splice(store: &mut ShaderStore, request: DropRequest) -> DropCommitOutcome {
+    let (None, DropIntent::SpliceEdge { edge, .. }) =
+        (request.external_payload_id, request.preview.intent)
     else {
-        return Ok(());
+        return DropCommitOutcome::Unhandled;
     };
-    let DropIntent::SpliceEdge { edge, .. } = preview.intent else {
-        return Ok(());
-    };
-    let &[node] = drag_roots.as_slice() else {
-        return Err(CommitError::Validation(
+    let &[node] = request.drag_roots.as_slice() else {
+        return DropCommitOutcome::Rejected(CommitError::Validation(
             "Wire splicing requires exactly one shader node.".into(),
         ));
     };
-    let (input, output) =
-        find_compatible_splice_ports(store.graph(), edge, node).ok_or_else(|| {
-            CommitError::Validation(
-                "The node has no available compatible sockets for this wire.".into(),
-            )
-        })?;
+    let Some((input, output)) = find_compatible_splice_ports(store.graph(), edge, node) else {
+        return DropCommitOutcome::Rejected(CommitError::Validation(
+            "The node has no available compatible sockets for this wire.".into(),
+        ));
+    };
+    let mut batch = request.default_batch;
     batch.changes.push(GraphChange::SpliceNodeOntoEdge {
         edge,
         node,
@@ -2532,7 +2522,14 @@ fn append_shader_splice(
         out_anchor: EdgeAnchor::Port(output),
         allow_replace_existing: false,
     });
-    Ok(())
+    match store.apply_change_batch(&batch) {
+        ApplyOutcome::Applied(receipt) => DropCommitOutcome::Committed {
+            receipt,
+            semantic_completed: true,
+        },
+        ApplyOutcome::Rejected(error) => DropCommitOutcome::Rejected(error),
+        _ => DropCommitOutcome::Noop,
+    }
 }
 
 /// Finds a non-destructive, slot-ordered compatible `(in_port, out_port)` pair on `node_id` for
@@ -2639,11 +2636,11 @@ mod tests {
             CanvasInput::PointerMove(pointer(target, 1.1)),
             context,
         );
-        engine.dispatch_with_hook(
+        engine.dispatch_with_drop_handler(
             store,
             CanvasInput::PointerUp(pointer(target, 1.2)),
             context,
-            append_shader_splice,
+            commit_shader_splice,
         )
     }
 
