@@ -1,6 +1,6 @@
 use crate::{
     MindmapCommand, MindmapError, MindmapPolicy,
-    ordering::{descendants, facts, orientation, root},
+    ordering::{BranchIndex, Measurements, descendants, facts, root},
     planner::{finish, prepare},
 };
 use jellyflow::{
@@ -72,17 +72,21 @@ pub fn plan_ghost_slot(
         None,
         ChangeBatch::default(),
     ));
-    let geometry = LayoutGeometry::default();
-    let (draft, mut plan) = prepare(source, policy, &geometry, scratch, &command).ok()?;
-    let hovered = root(&draft, target).ok()?;
-    plan.affected_roots = vec![hovered];
-    let mut sizes = LayoutGeometry::default();
-    for id in descendants(&draft, &[hovered]) {
-        if let Some(size) = view.node_size(id) {
-            sizes.node_sizes.insert(id, size);
-        }
+    if !view.is_node_effectively_visible(target) {
+        return None;
     }
-    finish(&draft, policy, &sizes, scratch, &command, &mut plan).ok()?;
+    let hovered = view.focus_root().or_else(|| root(source, target).ok())?;
+    let mut roots = vec![hovered];
+    roots.extend_from_slice(drag_roots);
+    let geometry = visible_geometry(source, view, &roots);
+    let (draft, mut plan) = prepare(source, policy, &geometry, scratch, &command).ok()?;
+    plan.affected_roots = vec![hovered];
+    let mut local = policy.clone();
+    local.default_layout = BranchIndex::new(source, policy, Measurements::View(view))
+        .get(hovered)
+        .ok()?
+        .mode;
+    finish(&draft, &local, geometry, scratch, &command, &mut plan).ok()?;
     Some(plan.preview_positions)
 }
 
@@ -95,7 +99,21 @@ pub fn compact_view_for_fold(
     scratch: &mut LayoutScratch,
 ) -> Result<FxHashMap<NodeId, CanvasPoint>, MindmapError> {
     facts(source, root)?;
-    let visible = descendants(source, &[root])
+    let geometry = visible_geometry(source, view, &[root]);
+    let mut local = policy.clone();
+    local.default_layout = BranchIndex::new(source, policy, Measurements::View(view))
+        .get(root)?
+        .mode;
+    let result = solve(source, &local, geometry, &[root], None, scratch)?;
+    Ok(result.nodes.into_iter().map(|p| (p.node, p.pos)).collect())
+}
+
+fn visible_geometry(
+    source: &dyn GraphSource,
+    view: &CanvasView,
+    roots: &[NodeId],
+) -> LayoutGeometry {
+    let visible = descendants(source, roots)
         .into_iter()
         .filter(|&id| view.is_node_effectively_visible(id));
     let mut geometry = LayoutGeometry::default().with_visible_nodes(visible);
@@ -104,8 +122,5 @@ pub fn compact_view_for_fold(
             geometry.node_sizes.insert(id, size);
         }
     }
-    let mut local = policy.clone();
-    local.default_layout = orientation(source, policy, root)?.0;
-    let result = solve(source, &local, geometry, &[root], None, scratch)?;
-    Ok(result.nodes.into_iter().map(|p| (p.node, p.pos)).collect())
+    geometry
 }

@@ -1,7 +1,9 @@
 use crate::{MindmapError, MindmapPolicy};
 use jellyflow::{
-    BranchLayoutMode as Mode, BranchSide as Side, GraphSource, NodeFacts, NodeId, StoreError,
+    BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, CanvasView, GraphSource,
+    NodeFacts, NodeId, StoreError,
 };
+use jellyflow_layout::LayoutGeometry;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) fn facts(source: &dyn GraphSource, id: NodeId) -> Result<NodeFacts<'_>, MindmapError> {
@@ -31,50 +33,114 @@ pub(crate) fn root(source: &dyn GraphSource, id: NodeId) -> Result<NodeId, Mindm
     Ok(*ancestry(source, id)?.last().unwrap())
 }
 
-/// The bilateral section starts at a document root or a change of layout mode.
-/// Descendants inherit the section's first-level wing, even if their own side is Auto.
-pub(crate) fn orientation(
-    source: &dyn GraphSource,
-    policy: &MindmapPolicy,
-    id: NodeId,
-) -> Result<(Mode, Option<Side>), MindmapError> {
-    let mut mode = policy.default_layout;
-    let mut wing = None;
-    let mut parent_x = None;
-    for node in ancestry(source, id)?.into_iter().rev() {
-        let n = facts(source, node)?;
-        let next = n.branch_layout.unwrap_or(mode);
-        if next != mode {
-            wing = None;
-        } else if mode == Mode::Bilateral
-            && wing.is_none()
-            && let Some(x) = parent_x
-        {
-            wing = Some(match n.branch_side {
-                Side::Auto if n.pos.x < x => Side::Left,
-                Side::Auto => Side::Right,
-                side => side,
-            });
-        }
-        mode = next;
-        parent_x = Some(n.pos.x);
+#[derive(Clone, Copy)]
+pub(crate) struct Branch {
+    pub root: NodeId,
+    pub mode: Mode,
+    pub wing: Option<Side>,
+}
+
+impl Branch {
+    pub fn splits(self) -> bool {
+        self.mode == Mode::Bilateral && self.wing.is_none()
     }
-    Ok((mode, wing))
 }
-pub(crate) fn splits(
-    source: &dyn GraphSource,
-    policy: &MindmapPolicy,
-    parent: Option<NodeId>,
-) -> bool {
-    parent.is_some_and(|p| matches!(orientation(source, policy, p), Ok((Mode::Bilateral, None))))
+
+pub(crate) enum Measurements<'a> {
+    Authored,
+    Layout(&'a LayoutGeometry),
+    View(&'a CanvasView),
 }
-pub(crate) fn side_of(source: &dyn GraphSource, id: NodeId) -> Option<Side> {
-    let n = source.node(id)?;
-    Some(match n.branch_side {
-        Side::Auto if n.pos.x < source.node(n.branch_parent?)?.pos.x => Side::Left,
-        Side::Auto => Side::Right,
-        side => side,
-    })
+
+/// Resolve the original hierarchy once per command, before any reparenting.
+pub(crate) struct BranchIndex<'a> {
+    source: &'a dyn GraphSource,
+    policy: &'a MindmapPolicy,
+    measurements: Measurements<'a>,
+    branches: FxHashMap<NodeId, Branch>,
+}
+
+impl<'a> BranchIndex<'a> {
+    pub fn new(
+        source: &'a dyn GraphSource,
+        policy: &'a MindmapPolicy,
+        measurements: Measurements<'a>,
+    ) -> Self {
+        Self {
+            source,
+            policy,
+            measurements,
+            branches: FxHashMap::default(),
+        }
+    }
+
+    fn center_x(&self, n: &NodeFacts<'_>) -> Option<f32> {
+        let measured = match self.measurements {
+            Measurements::View(view) => {
+                return Some(view.node_rect(self.source, n.id)?.center()?.x);
+            }
+            Measurements::Layout(geometry) => geometry.node_sizes.get(&n.id).copied(),
+            Measurements::Authored => None,
+        };
+        let size = n.sizing.resolve(measured, self.policy.default_card_size);
+        let origin = CanvasPoint::new(
+            n.pos.x - n.origin.0 * size.width,
+            n.pos.y - n.origin.1 * size.height,
+        );
+        Some(CanvasRect::new(origin, size).center()?.x)
+    }
+
+    pub fn side_of(&self, id: NodeId) -> Option<Side> {
+        let n = self.source.node(id)?;
+        if n.branch_side != Side::Auto {
+            return Some(n.branch_side);
+        }
+        let parent = self.source.node(n.branch_parent?)?;
+        Some(if self.center_x(&n)? < self.center_x(&parent)? {
+            Side::Left
+        } else {
+            Side::Right
+        })
+    }
+
+    pub fn get(&mut self, id: NodeId) -> Result<Branch, MindmapError> {
+        let mut path = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut next = Some(id);
+        while let Some(node) = next {
+            if self.branches.contains_key(&node) {
+                break;
+            }
+            if !seen.insert(node) {
+                return Err(MindmapError::Invalid("cyclic branch hierarchy"));
+            }
+            let n = facts(self.source, node)?;
+            path.push((node, n.branch_layout));
+            next = n.branch_parent;
+        }
+        let mut branch = next.map(|p| self.branches[&p]);
+        for (node, layout) in path.into_iter().rev() {
+            let mode =
+                layout.unwrap_or_else(|| branch.map_or(self.policy.default_layout, |p| p.mode));
+            let wing = match branch {
+                Some(p) if layout.is_none() && p.splits() => self.side_of(node),
+                Some(p) if layout.is_none() => p.wing,
+                _ => None,
+            };
+            let info = Branch {
+                root: branch.map_or(node, |p| p.root),
+                mode,
+                wing,
+            };
+            self.branches.insert(node, info);
+            branch = Some(info);
+        }
+        Ok(self.branches[&id])
+    }
+
+    pub fn splits(&mut self, parent: Option<NodeId>) -> bool {
+        parent.is_some_and(|p| self.get(p).is_ok_and(Branch::splits))
+    }
 }
 
 /// Index in the complete child list, including hidden and opposite-wing records.
@@ -88,7 +154,7 @@ pub fn document_slot(
     after_vis: Option<NodeId>,
 ) -> usize {
     slot(
-        source,
+        &BranchIndex::new(source, &MindmapPolicy::default(), Measurements::Authored),
         &children(source, parent),
         visible_wing,
         before_vis,
@@ -96,7 +162,7 @@ pub fn document_slot(
     )
 }
 pub(crate) fn slot(
-    source: &dyn GraphSource,
+    index: &BranchIndex<'_>,
     ids: &[NodeId],
     wing: Option<Side>,
     before: Option<NodeId>,
@@ -104,8 +170,8 @@ pub(crate) fn slot(
 ) -> usize {
     let wing = wing.filter(|s| *s != Side::Auto);
     let visible = |id: NodeId| {
-        source.node(id).is_some_and(|n| !n.hidden)
-            && wing.is_none_or(|s| side_of(source, id) == Some(s))
+        index.source.node(id).is_some_and(|n| !n.hidden)
+            && wing.is_none_or(|s| index.side_of(id) == Some(s))
     };
     let index = |id| ids.iter().position(|&n| n == id && visible(id));
     after
@@ -121,9 +187,29 @@ pub(crate) fn selected_roots(
 ) -> Result<Vec<NodeId>, MindmapError> {
     let set: FxHashSet<_> = nodes.iter().copied().collect();
     let mut ordered = vec![];
+    let mut covered = FxHashMap::default();
     for &id in &set {
-        if !ancestry(source, id)?[1..].iter().any(|n| set.contains(n)) {
-            let n = facts(source, id)?;
+        let n = facts(source, id)?;
+        let mut next = n.branch_parent;
+        let mut path = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut selected = false;
+        while let Some(parent) = next {
+            if !seen.insert(parent) || parent == id {
+                return Err(MindmapError::Invalid("cyclic branch hierarchy"));
+            }
+            if let Some(&known) = covered.get(&parent) {
+                selected = known;
+                break;
+            }
+            path.push(parent);
+            next = facts(source, parent)?.branch_parent;
+        }
+        for parent in path.into_iter().rev() {
+            selected |= set.contains(&parent);
+            covered.insert(parent, selected);
+        }
+        if !selected {
             ordered.push((n.branch_parent, n.sibling_order, id));
         }
     }

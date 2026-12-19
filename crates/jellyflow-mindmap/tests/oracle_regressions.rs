@@ -7,6 +7,9 @@ use jellyflow_layout::{LayoutGeometry, LayoutScratch};
 use jellyflow_mindmap::*;
 use std::cell::Cell;
 
+#[path = "oracle_regressions/audit.rs"]
+mod audit;
+
 fn id(i: u64) -> NodeId {
     NodeId::from_u64(i)
 }
@@ -638,6 +641,18 @@ fn stationary_ghost_escape_and_release_are_exact() {
 struct Meter<'a> {
     store: &'a GraphStore,
     reads: Cell<usize>,
+    node_reads: Cell<usize>,
+    scans: Option<Cell<usize>>,
+}
+impl<'a> Meter<'a> {
+    fn new(store: &'a GraphStore) -> Self {
+        Self {
+            store,
+            reads: Cell::new(0),
+            node_reads: Cell::new(0),
+            scans: None,
+        }
+    }
 }
 impl GraphSource for Meter<'_> {
     fn source_id(&self) -> GraphId {
@@ -647,16 +662,31 @@ impl GraphSource for Meter<'_> {
         GraphSource::revisions(self.store)
     }
     fn index_capabilities(&self) -> GraphIndexCapabilities {
-        self.store.index_capabilities()
+        if self.scans.is_some() {
+            GraphIndexCapabilities::NONE
+        } else {
+            self.store.index_capabilities()
+        }
     }
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+        self.node_reads.set(self.node_reads.get() + 1);
         self.store.node(id)
     }
-    fn for_each_node(&self, _: &mut dyn FnMut(NodeFacts<'_>)) {
-        panic!("unexpected full node scan")
+    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+        let scans = self.scans.as_ref().expect("unexpected full node scan");
+        scans.set(scans.get() + 1);
+        self.store.for_each_node(f);
     }
     fn for_each_branch_child(&self, id: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
+        assert!(self.scans.is_none(), "unexpected unindexed child lookup");
         self.store.for_each_branch_child(id, f);
+    }
+    fn for_each_container_child(&self, id: NodeId, f: &mut dyn FnMut(NodeId)) {
+        assert!(
+            self.scans.is_none(),
+            "unexpected unindexed container lookup"
+        );
+        self.store.for_each_container_child(id, f);
     }
     fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
         self.reads.set(self.reads.get() + 1);
@@ -695,10 +725,7 @@ fn five_thousand_node_drop_zero_edge_reads_and_exact_undo() {
             side: Right,
         },
     );
-    let meter = Meter {
-        store: &s,
-        reads: Cell::new(0),
-    };
+    let meter = Meter::new(&s);
     let plan = plan_mindmap_command(
         &meter,
         &MindmapPolicy::default(),

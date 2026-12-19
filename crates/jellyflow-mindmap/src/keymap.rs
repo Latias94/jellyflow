@@ -52,7 +52,7 @@ pub fn resolve_mindmap_key(scope: FocusScope, sample: KeySample) -> Option<Mindm
         Key::Tab if scope == FocusScope::OutlineRow => Indent,
         Key::Tab => InsertChild,
         Key::F2 => Edit,
-        Key::Delete | Key::Backspace => Delete,
+        Key::Delete | Key::Backspace if !m.shift => Delete,
         Key::ArrowUp => Navigate(ArrowDirection::Up),
         Key::ArrowDown => Navigate(ArrowDirection::Down),
         Key::ArrowLeft => Navigate(ArrowDirection::Left),

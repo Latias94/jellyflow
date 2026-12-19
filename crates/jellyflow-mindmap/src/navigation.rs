@@ -1,8 +1,10 @@
 use crate::{
     MindmapPolicy,
-    ordering::{orientation, side_of, splits},
+    ordering::{BranchIndex, Measurements},
 };
-use jellyflow::{BranchLayoutMode as Mode, BranchSide, CanvasView, GraphSource, NodeId};
+use jellyflow::{
+    BranchLayoutMode as Mode, BranchSide, CanvasView, GraphSource, HandlePosition, NodeId,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArrowDirection {
@@ -25,7 +27,26 @@ pub fn navigate_branch(
         return None;
     }
     let parent = source.node(current)?.branch_parent;
-    let (mode, wing) = orientation(source, policy, current).ok()?;
+    let mut index = BranchIndex::new(source, policy, Measurements::View(view));
+    let outgoing = index.get(current).ok()?;
+    let zone = match parent {
+        Some(p) => index.get(p).ok()?,
+        None => outgoing,
+    };
+    let split = parent.is_some() && zone.splits();
+    let wing = if split {
+        index.side_of(current)
+    } else {
+        zone.wing
+    };
+    let incoming = zone.mode.resolve_axes(wing);
+    let growth = outgoing.mode.resolve_axes(outgoing.wing).growth_handle;
+    let handle = match dir {
+        Up => HandlePosition::Top,
+        Down => HandlePosition::Bottom,
+        Left => HandlePosition::Left,
+        Right => HandlePosition::Right,
+    };
     let adjacent = |ids: Vec<NodeId>, prev: bool| {
         let index = ids.iter().position(|&id| id == current)?;
         ids.get(if prev {
@@ -35,7 +56,10 @@ pub fn navigate_branch(
         })
         .copied()
     };
-    if mode == Mode::IndentOutline && matches!(dir, Up | Down) {
+    if zone.mode == Mode::IndentOutline
+        && outgoing.mode == Mode::IndentOutline
+        && matches!(dir, Up | Down)
+    {
         return adjacent(
             view.build_outline_projection()
                 .into_iter()
@@ -49,37 +73,36 @@ pub fn navigate_branch(
         .iter()
         .copied()
         .filter(|&id| view.is_node_effectively_visible(id));
-    if mode == Mode::Bilateral && wing.is_none() && matches!(dir, Left | Right) {
+    // A new zone may grow along the incoming or sibling axis. Prefer an
+    // actual child on that axis, then fall back to the parent zone.
+    if outgoing.splits() && matches!(dir, Left | Right) {
         let side = if dir == Left {
             BranchSide::Left
         } else {
             BranchSide::Right
         };
-        return children.find(|&id| side_of(source, id) == Some(side));
+        if let Some(child) = children.find(|&id| index.side_of(id) == Some(side)) {
+            return Some(child);
+        }
+    } else if handle == growth
+        && let Some(child) = children.next()
+    {
+        return Some(child);
     }
-    let (inward, outward, prev) = match mode {
-        Mode::TopDown => (Up, Down, Left),
-        Mode::BottomUp => (Down, Up, Left),
-        Mode::Left => (Right, Left, Up),
-        Mode::Bilateral if wing == Some(BranchSide::Left) => (Right, Left, Up),
-        _ => (Left, Right, Up),
-    };
-    if dir == inward {
+    if handle == incoming.incoming_handle {
         return parent.filter(|&id| view.is_node_effectively_visible(id));
     }
-    if dir == outward {
-        return children.next();
+    if handle == incoming.growth_handle {
+        return None;
     }
-    let split = splits(source, policy, parent);
     adjacent(
         view.branch_children(parent)
             .iter()
             .copied()
             .filter(|&id| {
-                view.is_node_effectively_visible(id)
-                    && (!split || side_of(source, id) == side_of(source, current))
+                view.is_node_effectively_visible(id) && (!split || index.side_of(id) == wing)
             })
             .collect(),
-        dir == prev,
+        matches!(dir, Up | Left),
     )
 }

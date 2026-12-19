@@ -1,0 +1,563 @@
+use super::*;
+use jellyflow_layout::ContainerFitOptions;
+
+fn plan(source: &dyn GraphSource, policy: &MindmapPolicy, cmd: &Cmd) -> MindmapPlan {
+    plan_mindmap_command(
+        source,
+        policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        cmd,
+    )
+    .unwrap()
+}
+
+fn frame(i: u64, p: u64) -> Node {
+    let mut n = card(i, p, Right);
+    n.is_container = true;
+    n
+}
+
+#[test]
+fn container_drop_carries_independent_tree_and_keeps_each_move_once() {
+    let mut member = card(2, 0, Auto);
+    member.container = Some(id(1));
+    let original = graph([
+        frame(1, 0),
+        member,
+        card(3, 2, Right),
+        card(4, 1, Right),
+        frame(5, 0),
+    ]);
+    let mut s = GraphStore::new(original.clone());
+    let mut r = request(
+        &[1],
+        DropIntent::Canvas {
+            pos: CanvasPoint::default(),
+        },
+    );
+    r.drag_delta = CanvasPoint::new(84., 27.);
+    r.dragging_nodes = [1, 2, 3, 4].map(id).to_vec();
+    let sizing = NodeSizing::fixed(480., 350.);
+    let moves = (1..=4)
+        .map(|i| (id(i), pos(&s, i) + r.drag_delta))
+        .collect();
+    r.default_batch = ChangeBatch::new(vec![
+        GraphChange::MoveNodes(moves),
+        GraphChange::SetContainer {
+            node: id(1),
+            container: Some(id(5)),
+        },
+        GraphChange::ResizeNode {
+            node: id(5),
+            sizing,
+        },
+    ]);
+    let plan = check(&mut s, Cmd::Drop(r.clone()));
+    let mut seen = std::collections::HashSet::new();
+    for change in &plan.changes {
+        if let GraphChange::MoveNodes(moves) = change {
+            for &(node, point) in moves {
+                assert!(seen.insert(node));
+                assert_eq!(plan.preview_positions[&node], point);
+            }
+        }
+    }
+    assert_eq!(seen.len(), 4);
+    for i in 1..=3 {
+        assert_eq!(pos(&s, i), original.nodes[&id(i)].pos + r.drag_delta);
+    }
+    assert_ne!(pos(&s, 4), original.nodes[&id(4)].pos + r.drag_delta);
+    assert_eq!(s.node(id(1)).unwrap().container, Some(id(5)));
+    assert_eq!(s.node(id(5)).unwrap().sizing, sizing);
+    undo(&mut s, &original);
+}
+
+#[test]
+fn external_drop_retains_checked_container_edits_in_the_transaction() {
+    let original = graph([frame(1, 0), card(2, 0, Auto)]);
+    let mut s = GraphStore::new(original.clone());
+    let mut r = request(
+        &[],
+        DropIntent::AsChild {
+            parent: id(2),
+            side: Right,
+        },
+    );
+    r.external_payload_id = Some("excerpt".into());
+    r.default_batch = ChangeBatch::new(vec![GraphChange::SetContainer {
+        node: id(3),
+        container: Some(id(1)),
+    }])
+    .with_expected_geometry_rev(s.revisions().geometry);
+    let result = handle_mindmap_drop(
+        &mut s,
+        &MindmapPolicy::default(),
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        r,
+        |_, _| unreachable!(),
+        |_| Some(card(3, 0, Auto)),
+    );
+    assert!(matches!(result, DropCommitOutcome::Committed { .. }));
+    let n = s.node(id(3)).unwrap();
+    assert_eq!(n.branch_parent, Some(id(2)));
+    assert_eq!(n.container, Some(id(1)));
+    undo(&mut s, &original);
+}
+
+#[test]
+fn unconstrained_member_can_leave_frame_on_blank_drop() {
+    let mut member = card(2, 0, Auto);
+    member.container = Some(id(1));
+    let original = graph([frame(1, 0), member]);
+    let mut s = GraphStore::new(original.clone());
+    let mut r = request(
+        &[2],
+        DropIntent::Canvas {
+            pos: CanvasPoint::default(),
+        },
+    );
+    r.drag_delta = CanvasPoint::new(500., 0.);
+    let target = pos(&s, 2) + r.drag_delta;
+    let release = GraphChange::SetContainer {
+        node: id(2),
+        container: None,
+    };
+    r.default_batch = ChangeBatch::new(vec![
+        GraphChange::MoveNodes(vec![(id(2), target)]),
+        release.clone(),
+    ]);
+    let p = plan(&s, &MindmapPolicy::default(), &Cmd::Drop(r.clone()));
+    assert!(p.changes.contains(&release));
+    assert!(matches!(
+        drop_commit(&mut s, r),
+        DropCommitOutcome::Committed { .. }
+    ));
+    assert_eq!(s.node(id(2)).unwrap().container, None);
+    assert_eq!(pos(&s, 2), target);
+    undo(&mut s, &original);
+}
+
+#[test]
+fn deleting_nested_frames_fits_promoted_members_identically_in_both_modes() {
+    let mut middle = frame(2, 1);
+    middle.container = Some(id(10));
+    let mut inner = frame(3, 2);
+    inner.container = Some(id(2));
+    let mut member = card(4, 1, Right);
+    member.container = Some(id(3));
+    let original = graph([
+        card(1, 0, Auto),
+        middle,
+        inner,
+        member,
+        card(5, 3, Auto),
+        frame(10, 0),
+    ]);
+    let mut policy = MindmapPolicy::default();
+    policy.container_fit = Some(ContainerFitOptions::default());
+    for mode in [
+        BranchDeleteMode::PromoteChildren,
+        BranchDeleteMode::DeleteSubtree,
+    ] {
+        let mut s = GraphStore::new(original.clone());
+        let cmd = Cmd::Delete {
+            nodes: vec![id(3), id(2)],
+            mode,
+        };
+        let preview = plan(&s, &policy, &cmd);
+        let outcome = apply_mindmap_command(
+            &mut s,
+            &policy,
+            &LayoutGeometry::default(),
+            &mut LayoutScratch::default(),
+            &cmd,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied(_)));
+        assert_eq!(s.node(id(4)).unwrap().container, Some(id(10)));
+        assert_eq!(preview.preview_positions[&id(10)], pos(&s, 10));
+        assert_ne!(pos(&s, 10), original.nodes[&id(10)].pos);
+        let sizing = s.node(id(10)).unwrap().sizing;
+        assert!(preview.changes.contains(&GraphChange::ResizeNode {
+            node: id(10),
+            sizing
+        }));
+        for (node, point) in preview.preview_positions {
+            assert_eq!(s.node(node).unwrap().pos, point);
+        }
+        if mode == BranchDeleteMode::PromoteChildren {
+            assert_eq!(children(&s, 1), [id(5), id(4)]);
+        } else {
+            assert_eq!(children(&s, 1), [id(4)]);
+        }
+        undo(&mut s, &original);
+    }
+}
+
+#[test]
+fn pinned_frame_preview_uses_authored_position() {
+    let mut s = GraphStore::new(graph([card(1, 0, Auto), frame(2, 1)]));
+    let mut policy = MindmapPolicy::default();
+    policy.container_fit = Some(ContainerFitOptions::default().with_pinned_containers([id(2)]));
+    let before = pos(&s, 2);
+    let preview = plan(&s, &policy, &tidy());
+    assert_eq!(preview.preview_positions[&id(2)], before);
+    apply_mindmap_command(
+        &mut s,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        &tidy(),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(pos(&s, 2), before);
+}
+
+#[test]
+fn reused_template_cannot_override_pending_layout_or_visibility() {
+    let mut s = GraphStore::new(graph([card(1, 0, Auto), frame(2, 0)]));
+    let mut new_node = spec(3);
+    new_node.origin = (0.5, 1.);
+    new_node.container = Some(id(2));
+    new_node.sizing = NodeSizing::fixed_width(100.);
+    let cmd = Cmd::InsertChild {
+        parent: id(1),
+        new_node,
+        side: Some(Left),
+    };
+    let policy = MindmapPolicy::default();
+    let preview = plan(&s, &policy, &cmd);
+    let expected = &preview.create_nodes[0];
+    apply_mindmap_command(
+        &mut s,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        &cmd,
+        |_| {
+            let mut template = frame(99, 98).with_branch_layout(Mode::TopDown);
+            template.hidden = true;
+            template.branch_offset = CanvasPoint::new(78., 23.);
+            template
+        },
+    )
+    .unwrap();
+    let n = s.node(id(3)).unwrap();
+    assert!(!n.is_container && !n.hidden);
+    assert_eq!(n.pos, expected.pos);
+    assert_eq!(n.sizing, new_node.sizing);
+    assert_eq!(n.origin, new_node.origin);
+    assert_eq!(n.container, new_node.container);
+    assert_eq!(n.branch_parent, expected.branch_parent);
+    assert_eq!(n.sibling_order, expected.sibling_order);
+    assert_eq!(n.branch_side, expected.branch_side);
+    assert_eq!(n.branch_side_locked, expected.branch_side_locked);
+    assert_eq!(n.branch_layout, None);
+    assert_eq!(n.branch_offset, CanvasPoint::default());
+}
+
+#[test]
+fn nested_bilateral_resets_wings_for_navigation_collection_indent_and_switch() {
+    use ArrowDirection as D;
+    let mut s = GraphStore::new(graph([
+        card(1, 0, Auto).with_branch_layout(Mode::Bilateral),
+        card(2, 1, Left).with_branch_layout(Mode::Bilateral),
+        card(3, 2, Right),
+        card(4, 2, Left),
+        card(5, 2, Right),
+    ]));
+    let policy = MindmapPolicy::default();
+    let mut view = CanvasView::default();
+    view.sync_graph(&s);
+    let nav = |i, dir| navigate_branch(&s, &view, &policy, id(i), dir);
+    assert_eq!(nav(2, D::Right), Some(id(3)));
+    assert_eq!(nav(2, D::Left), Some(id(4)));
+    assert_eq!(nav(3, D::Down), Some(id(5)));
+    assert_eq!(nav(3, D::Left), Some(id(2)));
+    let mut target = CollectorTarget::new(id(2));
+    target.side = Some(Left);
+    assert_eq!(target.resolve(&s, &policy).unwrap().index, 2);
+    let cmd = target.next_command(&s, &policy, spec(6)).unwrap();
+    check(&mut s, cmd);
+    assert!(s.node(id(6)).unwrap().branch_side_locked);
+    check(&mut s, Cmd::Indent { nodes: vec![id(5)] });
+    assert_eq!(children(&s, 3), [id(5)]);
+    check(
+        &mut s,
+        Cmd::SwitchSide {
+            node: id(3),
+            side: Left,
+        },
+    );
+    assert_eq!(s.node(id(3)).unwrap().branch_side, Left);
+}
+
+#[test]
+fn mixed_boundary_uses_incoming_parent_and_peer_axes_and_outgoing_children() {
+    use ArrowDirection as D;
+    let s = GraphStore::new(graph([
+        card(1, 0, Auto).with_branch_layout(Mode::Right),
+        card(2, 1, Auto),
+        card(3, 1, Auto).with_branch_layout(Mode::TopDown),
+        card(4, 3, Auto).with_branch_layout(Mode::Left),
+        card(5, 3, Auto),
+        card(6, 4, Auto),
+    ]));
+    let mut view = CanvasView::default();
+    view.sync_graph(&s);
+    let nav = |i, d| navigate_branch(&s, &view, &MindmapPolicy::default(), id(i), d);
+    assert_eq!(nav(3, D::Left), Some(id(1)));
+    assert_eq!(nav(3, D::Up), Some(id(2)));
+    assert_eq!(nav(3, D::Down), Some(id(4)));
+    assert_eq!(nav(4, D::Up), Some(id(3)));
+    assert_eq!(nav(4, D::Right), Some(id(5)));
+    assert_eq!(nav(4, D::Left), Some(id(6)));
+}
+
+#[test]
+fn auto_anchor_uses_rect_centers_and_persists_without_locking() {
+    let mut anchor = card(2, 1, Auto);
+    anchor.origin = (1., 0.);
+    let mut s = GraphStore::new(graph([card(1, 0, Auto), anchor]));
+    assert!(pos(&s, 2).x > pos(&s, 1).x);
+    let mut view = CanvasView::default();
+    view.sync_graph(&s);
+    assert_eq!(
+        navigate_branch(
+            &s,
+            &view,
+            &MindmapPolicy::default(),
+            id(1),
+            ArrowDirection::Left
+        ),
+        Some(id(2))
+    );
+    assert_eq!(
+        document_slot(&s, Some(id(1)), Some(Left), None, Some(id(2))),
+        0
+    );
+    let mut target = CollectorTarget::new(id(1));
+    target.after_sibling = Some(id(2));
+    let cmd = target
+        .next_command(&s, &MindmapPolicy::default(), spec(3))
+        .unwrap();
+    check(&mut s, cmd);
+    for i in [2, 3] {
+        let n = s.node(id(i)).unwrap();
+        assert_eq!(n.branch_side, Left);
+        assert!(!n.branch_side_locked);
+    }
+    check(
+        &mut s,
+        Cmd::TidySubtree {
+            root: id(1),
+            clear_manual_offsets: false,
+            rebalance_wings: true,
+        },
+    );
+    assert_ne!(
+        s.node(id(2)).unwrap().branch_side,
+        s.node(id(3)).unwrap().branch_side
+    );
+}
+
+#[test]
+fn measured_width_determines_unpersisted_anchor_wing() {
+    let mut root = card(1, 0, Auto);
+    root.sizing = NodeSizing::auto();
+    let mut anchor = card(2, 1, Auto);
+    anchor.pos.x = 500.;
+    let s = GraphStore::new(graph([root, anchor]));
+    let mut geometry = LayoutGeometry::default();
+    geometry
+        .node_sizes
+        .insert(id(1), CanvasSize::new(700., 80.));
+    let cmd = Cmd::InsertSibling {
+        anchor: id(2),
+        position: SiblingPosition::Before,
+        new_node: spec(3),
+        side: None,
+    };
+    let p = plan_mindmap_command(
+        &s,
+        &MindmapPolicy::default(),
+        &geometry,
+        &mut LayoutScratch::default(),
+        &cmd,
+    )
+    .unwrap();
+    assert_eq!(p.create_nodes[0].branch_side, Left);
+    assert!(p.changes.iter().any(|c| matches!(c, GraphChange::ReparentBranch { node, side: Some(Left), .. } if *node == id(2))));
+}
+
+#[test]
+fn fallback_collection_advances_after_the_resolved_sibling() {
+    let mut s = GraphStore::new(graph([
+        card(1, 0, Auto),
+        card(2, 1, Right),
+        card(3, 1, Left),
+        card(4, 1, Left),
+    ]));
+    let policy = MindmapPolicy::default();
+    let mut target = CollectorTarget::new(id(2));
+    target.fallback_root = Some(id(1));
+    check(
+        &mut s,
+        Cmd::Delete {
+            nodes: vec![id(2)],
+            mode: BranchDeleteMode::DeleteSubtree,
+        },
+    );
+    for i in [5, 6] {
+        target.after_sibling = Some(id(if i == 5 { 3 } else { 5 }));
+        let slot = target.resolve(&s, &policy).unwrap();
+        assert_eq!(slot.after_sibling, target.after_sibling);
+        assert_eq!(slot.side, Some(Left));
+        let command = target.next_command(&s, &policy, spec(i)).unwrap();
+        check(&mut s, command);
+        let n = s.node(id(i)).unwrap();
+        assert_eq!(n.branch_side, Left);
+        assert!(!n.branch_side_locked);
+    }
+    assert_eq!(children(&s, 1), [3, 5, 6, 4].map(id));
+}
+
+#[test]
+fn ghost_slot_obeys_each_windows_fold_and_focus() {
+    let mut s = GraphStore::new(graph([
+        card(1, 0, Auto),
+        card(2, 1, Right),
+        card(3, 1, Right),
+        card(4, 2, Auto),
+        card(5, 2, Auto),
+        card(6, 2, Auto),
+        card(7, 1, Right),
+        card(8, 3, Auto),
+        card(9, 3, Auto),
+    ]));
+    apply(&mut s, &tidy());
+    let mut expanded = CanvasView::default();
+    expanded.sync_graph(&s);
+    let mut folded = expanded.clone();
+    folded.set_view_collapsed(&s, id(2), Some(true));
+    let ghost = |view: &CanvasView, parent, drag| {
+        let r = request(
+            &[drag],
+            DropIntent::AsChild {
+                parent: id(parent),
+                side: Right,
+            },
+        );
+        plan_ghost_slot(
+            &s,
+            view,
+            &MindmapPolicy::default(),
+            &r.preview,
+            &r.drag_roots,
+            &mut LayoutScratch::default(),
+        )
+        .unwrap()
+    };
+    let a = ghost(&folded, 1, 7);
+    let b = ghost(&expanded, 1, 7);
+    assert!(!a.contains_key(&id(4)));
+    assert!(b.contains_key(&id(4)));
+    assert!(a[&id(3)].y - a[&id(2)].y < b[&id(3)].y - b[&id(2)].y);
+    let compact = compact_view_for_fold(
+        &s,
+        &folded,
+        &MindmapPolicy::default(),
+        id(1),
+        &mut LayoutScratch::default(),
+    )
+    .unwrap();
+    assert_eq!(a, compact);
+    expanded.set_focus_root(&s, Some(id(2)));
+    let focused = ghost(&expanded, 2, 6);
+    assert!(focused.contains_key(&id(2)));
+    assert!(!focused.contains_key(&id(1)));
+    assert!(!focused.contains_key(&id(3)));
+}
+
+#[test]
+fn shift_delete_and_backspace_stay_available_to_the_host() {
+    for key in [LogicalKey::Delete, LogicalKey::Backspace] {
+        let mut sample = KeySample::new(key, Default::default());
+        assert_eq!(
+            resolve_mindmap_key(FocusScope::CanvasNode, sample),
+            Some(MindmapKeyIntent::Delete)
+        );
+        sample.modifiers.shift = true;
+        for scope in [FocusScope::CanvasNode, FocusScope::OutlineRow] {
+            assert_eq!(resolve_mindmap_key(scope, sample), None);
+        }
+    }
+}
+
+#[test]
+fn wide_batch_promotion_emits_one_final_sibling_list() {
+    let mut s = GraphStore::new(graph((1..=4001).map(|i| card(i, u64::from(i != 1), Right))));
+    let cmd = Cmd::Delete {
+        nodes: (2..=4000).step_by(2).map(id).collect(),
+        mode: BranchDeleteMode::PromoteChildren,
+    };
+    let preview = plan(&s, &MindmapPolicy::default(), &cmd);
+    let mut unindexed = Meter::new(&s);
+    unindexed.scans = Some(Cell::new(0));
+    assert_eq!(plan(&unindexed, &MindmapPolicy::default(), &cmd), preview);
+    assert!(unindexed.scans.unwrap().get() <= 2);
+    let orders: Vec<_> = preview
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            GraphChange::ReorderSiblings { ordered_nodes, .. } => Some(ordered_nodes),
+            _ => None,
+        })
+        .collect();
+    let survivors: Vec<_> = (3..=4001).step_by(2).map(id).collect();
+    assert_eq!(orders, [&survivors]);
+    assert!(matches!(apply(&mut s, &cmd), ApplyOutcome::Applied(_)));
+    assert_eq!(children(&s, 1), survivors);
+}
+
+#[test]
+fn deep_reflow_and_tidy_reuse_ancestry_and_wide_indent_visits_peers_once() {
+    let deep = GraphStore::new(graph((1..=2000).map(|i| card(i, i - 1, Right))));
+    let wide = GraphStore::new(graph((1..=2000).map(|i| card(i, u64::from(i != 1), Right))));
+    for (store, command) in [
+        (
+            &deep,
+            Cmd::ReflowOnSizeChange {
+                changed_nodes: (1..=2000).rev().map(id).collect(),
+                anchor: None,
+            },
+        ),
+        (
+            &deep,
+            Cmd::TidyAllForest {
+                clear_manual_offsets: true,
+                rebalance_wings: true,
+            },
+        ),
+        (
+            &wide,
+            Cmd::Indent {
+                nodes: (3..=2000).map(id).collect(),
+            },
+        ),
+    ] {
+        let meter = Meter::new(store);
+        let preview = plan(&meter, &MindmapPolicy::default(), &command);
+        assert_eq!(preview.affected_roots, [id(1)]);
+        assert_eq!(preview.preview_positions.len(), 2000);
+        assert!(
+            meter.node_reads.get() < 2000 * 50,
+            "{} node reads",
+            meter.node_reads.get()
+        );
+    }
+}

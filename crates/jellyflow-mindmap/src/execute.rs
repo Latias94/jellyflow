@@ -1,6 +1,6 @@
 use crate::{
     MindmapCommand, MindmapError, MindmapPlan, MindmapPolicy, PendingNodeSpec,
-    planner::{finish, prepare},
+    planner::{document_sizes, finish, prepare},
 };
 use jellyflow::{
     ApplyOutcome, CanvasPoint, CommitError, DropCommitOutcome, DropIntent, DropRequest,
@@ -26,6 +26,8 @@ where
         for p in &plan.create_nodes {
             let mut node = make_node(&p.spec);
             node.id = p.spec.id;
+            node.hidden = false;
+            node.is_container = false;
             node.origin = p.spec.origin;
             node.sizing = p.spec.sizing;
             node.container = p.spec.container;
@@ -55,7 +57,7 @@ fn commit<N: Clone, E: Clone + Default, P: Clone>(
     finish(
         &tx.as_source(),
         policy,
-        geometry,
+        document_sizes(geometry),
         scratch,
         command,
         &mut plan,
@@ -112,7 +114,10 @@ where
         }
         request.drag_roots = vec![node.id];
         request.drag_delta = CanvasPoint::default();
-        request.default_batch = Default::default();
+        // The store already checked both stamps. The transaction has no
+        // revisions, but still needs the container edits from the drop.
+        request.default_batch.expected_topology_rev = None;
+        request.default_batch.expected_geometry_rev = None;
         store.try_transaction_receipt(|tx| {
             tx.add_node_with_ports(node, [])?;
             let command = MindmapCommand::Drop(request);

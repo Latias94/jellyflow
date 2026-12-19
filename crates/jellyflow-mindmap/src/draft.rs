@@ -5,36 +5,42 @@ use jellyflow::{
     NodeFacts, NodeId, StoreError,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeSet;
 
 pub(crate) struct Draft<'a> {
     base: &'a dyn GraphSource,
     edits: FxHashMap<NodeId, NodeFacts<'a>>,
     deleted: FxHashSet<NodeId>,
-    // Only parents whose membership or ordering changed need new child indexes.
-    lists: FxHashMap<Option<NodeId>, BTreeSet<(i64, NodeId)>>,
+    // Indexed sources need only the lists rewritten by this command.
+    lists: FxHashMap<Option<NodeId>, Vec<NodeId>>,
     added: Vec<NodeId>,
 }
 impl<'a> Draft<'a> {
     pub fn new(base: &'a dyn GraphSource) -> Self {
+        let mut lists = FxHashMap::default();
+        if !base.index_capabilities().branch_children {
+            // The default visitor scans the full graph on every child lookup.
+            let mut groups = FxHashMap::<_, Vec<_>>::default();
+            base.for_each_node(&mut |n| {
+                groups
+                    .entry(n.branch_parent)
+                    .or_default()
+                    .push((n.sibling_order, n.id));
+            });
+            for (parent, mut children) in groups {
+                children.sort_unstable();
+                lists.insert(parent, children.into_iter().map(|(_, id)| id).collect());
+            }
+        }
         Self {
             base,
             edits: Default::default(),
             deleted: Default::default(),
-            lists: Default::default(),
+            lists,
             added: vec![],
         }
     }
-    fn list(&mut self, parent: Option<NodeId>) -> &mut BTreeSet<(i64, NodeId)> {
-        self.lists.entry(parent).or_insert_with(|| {
-            let mut list = BTreeSet::new();
-            self.base.for_each_branch_child(parent, &mut |id| {
-                if let Some(n) = self.base.node(id) {
-                    list.insert((n.sibling_order, id));
-                }
-            });
-            list
-        })
+    pub fn set_children(&mut self, parent: Option<NodeId>, ids: Vec<NodeId>) {
+        self.lists.insert(parent, ids);
     }
     pub fn edit(&mut self, id: NodeId) -> Result<&mut NodeFacts<'a>, MindmapError> {
         if self.deleted.contains(&id) {
@@ -54,14 +60,8 @@ impl<'a> Draft<'a> {
         order: i64,
     ) -> Result<(), MindmapError> {
         let n = self.edit(id)?;
-        let old = (n.branch_parent, n.sibling_order);
         n.branch_parent = parent;
         n.sibling_order = order;
-        // New cards have no old membership. Avoid enumerating unrelated document roots.
-        if !self.added.contains(&id) || old.0.is_some() {
-            self.list(old.0).remove(&(old.1, id));
-        }
-        self.list(parent).insert((order, id));
         Ok(())
     }
     pub fn add(&mut self, spec: PendingNodeSpec, pos: CanvasPoint) -> Result<(), MindmapError> {
@@ -91,11 +91,48 @@ impl<'a> Draft<'a> {
         self.edits.insert(id, n);
         Ok(())
     }
-    pub fn remove(&mut self, id: NodeId) -> Result<(), MindmapError> {
-        let n = self.edit(id)?;
-        let (parent, order) = (n.branch_parent, n.sibling_order);
-        self.list(parent).remove(&(order, id));
-        self.deleted.insert(id);
+    pub fn remove(&mut self, removed: FxHashSet<NodeId>) -> Result<(), MindmapError> {
+        // Deletion is the only edit in this command. Read membership from the
+        // original index and resolve each deleted container chain once.
+        let mut members = Vec::new();
+        if self.base.index_capabilities().container_children {
+            for &id in &removed {
+                self.base.for_each_container_child(id, &mut |child| {
+                    if !removed.contains(&child) {
+                        members.push((child, id));
+                    }
+                });
+            }
+        } else {
+            self.base.for_each_node(&mut |n| {
+                if let Some(parent) = n.container
+                    && removed.contains(&parent)
+                    && !removed.contains(&n.id)
+                {
+                    members.push((n.id, parent));
+                }
+            });
+        }
+        let mut promoted = FxHashMap::default();
+        for (member, parent) in members {
+            let mut next = Some(parent);
+            let mut path = Vec::new();
+            while let Some(id) = next.filter(|id| removed.contains(id)) {
+                if let Some(&ancestor) = promoted.get(&id) {
+                    next = ancestor;
+                    break;
+                }
+                // A repeated entry in this walk breaks a malformed cycle.
+                promoted.insert(id, None);
+                path.push(id);
+                next = self.base.node(id).and_then(|n| n.container);
+            }
+            for id in path {
+                promoted.insert(id, next);
+            }
+            self.edit(member)?.container = next.filter(|&id| id != member);
+        }
+        self.deleted = removed;
         Ok(())
     }
 }
@@ -108,6 +145,7 @@ impl GraphSource for Draft<'_> {
     }
     fn index_capabilities(&self) -> GraphIndexCapabilities {
         let mut indexes = self.base.index_capabilities();
+        indexes.branch_children = true;
         indexes.container_children = false;
         indexes
     }
@@ -130,12 +168,19 @@ impl GraphSource for Draft<'_> {
         }
     }
     fn for_each_branch_child(&self, p: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
-        if let Some(list) = self.lists.get(&p) {
-            for &(_, id) in list {
+        let mut visit = |id| {
+            if !self.deleted.contains(&id)
+                && self.edits.get(&id).is_none_or(|n| n.branch_parent == p)
+            {
                 f(id);
             }
-        } else {
-            self.base.for_each_branch_child(p, f);
+        };
+        if let Some(list) = self.lists.get(&p) {
+            for &id in list {
+                visit(id);
+            }
+        } else if self.base.index_capabilities().branch_children {
+            self.base.for_each_branch_child(p, &mut visit);
         }
     }
     fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
