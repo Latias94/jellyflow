@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{CanvasPoint, CanvasRect, ViewDelta, ViewInsets, ViewPoint, ViewSize};
 use crate::ids::NodeId;
 
+const SETTLE_SPEED_PX_PER_SEC: f64 = 4.0;
+const SETTLE_LOG_ZOOM_PER_SEC: f64 = 0.01;
 const VIEWPORT_HISTORY_CAPACITY: usize = 32;
 const VIEWPORT_HISTORY_EPSILON: f32 = 1e-4;
 
@@ -281,8 +283,13 @@ impl ViewportTransition {
 
     #[must_use]
     pub const fn millis(ms: u32) -> Self {
+        Self::seconds(ms as f32 * 0.001)
+    }
+
+    #[must_use]
+    pub const fn seconds(secs: f32) -> Self {
         Self {
-            duration_secs: ms as f32 * 0.001,
+            duration_secs: secs,
             curve: CameraCurve::EaseOutCubic,
         }
     }
@@ -360,6 +367,8 @@ struct Flight {
     from: ViewportTransform,
     target: ViewportTransform,
     anchor_screen: Option<ViewPoint>,
+    zoom_range: ZoomRange,
+    is_wheel_smooth: bool,
     elapsed: f64,
     incoming: Option<Velocity>,
     velocity: Velocity,
@@ -375,10 +384,12 @@ enum ViewportMotion {
         flight: Flight,
         omega: f64,
         damping: f64,
+        max_elapsed_secs: f64,
     },
     Coast {
-        current: ViewportTransform,
-        velocity: ViewDelta,
+        pan: [f64; 2],
+        zoom: f32,
+        velocity: Velocity,
         inertia: PanInertia,
     },
 }
@@ -393,13 +404,7 @@ impl ViewportMotion {
                     Some(flight.velocity)
                 }
             }
-            Self::Coast {
-                current, velocity, ..
-            } => Some(Velocity {
-                x: f64::from(velocity.x) / f64::from(current.zoom),
-                y: f64::from(velocity.y) / f64::from(current.zoom),
-                log_zoom: 0.0,
-            }),
+            Self::Coast { velocity, .. } => Some(velocity),
         }
     }
 }
@@ -482,7 +487,16 @@ impl Flight {
         let z0 = f64::from(self.from.zoom);
         let z1 = f64::from(self.target.zoom);
         let (dz, vz) = response.sample((z0 / z1).ln(), incoming.log_zoom);
-        let zoom = z1 * dz.exp();
+        // The anchor is projected with the same zoom that the renderer will receive.
+        let zoom = f64::from(self.zoom_range.clamp((z1 * dz.exp()) as f32));
+        let vz = bounded_velocity(
+            zoom,
+            vz,
+            (
+                f64::from(self.zoom_range.min()),
+                f64::from(self.zoom_range.max()),
+            ),
+        );
         let axis = |screen: f32, from: f32, to: f32, pan_speed: f64| {
             let a = f64::from(screen);
             let start = a / z0 - f64::from(from);
@@ -505,9 +519,9 @@ impl Flight {
         };
         if spring
             && dx.hypot(dy) * zoom < 0.25
-            && vx.hypot(vy) * zoom < 4.0
+            && vx.hypot(vy) * zoom < SETTLE_SPEED_PX_PER_SEC
             && dz.abs() < 0.0005
-            && vz.abs() < 0.01
+            && vz.abs() < SETTLE_LOG_ZOOM_PER_SEC
         {
             return None;
         }
@@ -530,11 +544,29 @@ impl ViewportAnimator {
     /// Returns the constrained destination. Coasting has no fixed destination.
     #[must_use]
     pub fn target(&self) -> Option<ViewportTransform> {
-        match self.motion? {
+        self.flight().map(|flight| flight.target)
+    }
+
+    fn flight(&self) -> Option<&Flight> {
+        match self.motion.as_ref()? {
             ViewportMotion::EaseOut { flight, .. } | ViewportMotion::Spring { flight, .. } => {
-                Some(flight.target)
+                Some(flight)
             }
             ViewportMotion::Coast { .. } => None,
+        }
+    }
+
+    /// Only smooth wheel events accumulate onto a previous wheel destination.
+    #[must_use]
+    pub fn wheel_smoothing_target(&self) -> Option<ViewportTransform> {
+        self.flight()
+            .filter(|flight| flight.is_wheel_smooth)
+            .map(|flight| flight.target)
+    }
+
+    pub(crate) fn mark_wheel_smoothing(&mut self) {
+        if let Some(ViewportMotion::EaseOut { flight, .. }) = &mut self.motion {
+            flight.is_wheel_smooth = true;
         }
     }
 
@@ -558,14 +590,52 @@ impl ViewportAnimator {
         transition: ViewportTransition,
         constraints: ViewportConstraints,
     ) -> Option<ViewportTransform> {
-        let target = constrain_viewport(target, constraints)?;
+        self.start_with_zoom_range(
+            from,
+            target,
+            anchor_screen,
+            transition,
+            constraints,
+            ZoomRange::default(),
+        )
+    }
+
+    /// Starts an anchored move with zoom limits applied to the endpoints and every sample.
+    pub fn start_with_zoom_range(
+        &mut self,
+        from: ViewportTransform,
+        target: ViewportTransform,
+        anchor_screen: impl Into<Option<ViewPoint>>,
+        transition: ViewportTransition,
+        constraints: ViewportConstraints,
+        zoom_range: ZoomRange,
+    ) -> Option<ViewportTransform> {
+        let constrain = |mut v: ViewportTransform| {
+            if !v.is_valid() {
+                return None;
+            }
+            v.zoom = zoom_range.clamp(v.zoom);
+            constrain_viewport(v, constraints)
+        };
+        let target = constrain(target)?;
         let incoming = self.motion.take().and_then(ViewportMotion::velocity);
-        let Some(from) = constrain_viewport(from, constraints).filter(|v| *v != target) else {
+        let Some(from) = constrain(from) else {
             return Some(target);
         };
+        if from == target
+            && (!matches!(transition.curve, CameraCurve::Spring { .. })
+                || incoming.is_none_or(|v| {
+                    v.x.hypot(v.y) * f64::from(from.zoom) < SETTLE_SPEED_PX_PER_SEC
+                        && v.log_zoom.abs() < SETTLE_LOG_ZOOM_PER_SEC
+                }))
+        {
+            return Some(target);
+        }
         let flight = Flight {
             from,
             target,
+            zoom_range,
+            is_wheel_smooth: false,
             anchor_screen: anchor_screen.into().filter(|p| p.is_finite()),
             elapsed: 0.0,
             incoming,
@@ -588,10 +658,12 @@ impl ViewportAnimator {
                 && damping_ratio.is_finite()
                 && damping_ratio > 0.0 =>
             {
+                let response_secs = f64::from(response_secs.clamp(0.01, 5.0));
                 ViewportMotion::Spring {
                     flight,
-                    omega: std::f64::consts::TAU / f64::from(response_secs),
-                    damping: damping_ratio.into(),
+                    omega: std::f64::consts::TAU / response_secs,
+                    damping: f64::from(damping_ratio.clamp(0.15, 4.0)),
+                    max_elapsed_secs: (response_secs * 25.0).max(4.0),
                 }
             }
             _ => return Some(target),
@@ -609,7 +681,7 @@ impl ViewportAnimator {
     ) -> Option<ViewportTransform> {
         self.cancel();
         let current = constrain_viewport(from, constraints)?;
-        let mut velocity = velocity_px_per_sec;
+        let velocity = velocity_px_per_sec;
         let speed = velocity.x.hypot(velocity.y);
         if [
             speed,
@@ -621,12 +693,16 @@ impl ViewportAnimator {
         .all(|v| v.is_finite() && v > 0.0)
             && speed.min(inertia.max_speed_px_per_sec) >= inertia.stop_speed_px_per_sec
         {
-            let scale = (inertia.max_speed_px_per_sec / speed).min(1.0);
-            velocity.x *= scale;
-            velocity.y *= scale;
+            let scale = f64::from((inertia.max_speed_px_per_sec / speed).min(1.0))
+                / f64::from(current.zoom);
             self.motion = Some(ViewportMotion::Coast {
-                current,
-                velocity,
+                pan: [f64::from(current.pan.x), f64::from(current.pan.y)],
+                zoom: current.zoom,
+                velocity: Velocity {
+                    x: f64::from(velocity.x) * scale,
+                    y: f64::from(velocity.y) * scale,
+                    log_zoom: 0.0,
+                },
                 inertia,
             });
         }
@@ -659,30 +735,38 @@ impl ViewportAnimator {
                 flight,
                 omega,
                 damping,
+                max_elapsed_secs,
             } => {
                 flight.elapsed += dt;
+                if flight.elapsed >= *max_elapsed_secs {
+                    return constrain_viewport(flight.target, constraints);
+                }
                 let response = Response::spring(flight.elapsed, *omega, *damping);
                 (flight, response, true)
             }
             ViewportMotion::Coast {
-                current,
+                pan,
+                zoom,
                 velocity,
                 inertia,
             } => {
                 let rate = f64::from(inertia.decay_rate);
-                let factor = (-rate * dt).exp() as f32;
-                let travel = (-(-rate * dt).exp_m1() / rate) as f32;
-                let delta = ViewDelta::new(velocity.x * travel, velocity.y * travel);
-                let candidate =
-                    pan_viewport(*current, delta, ViewportConstraints::unconstrained())?;
-                let next = constrain_viewport(candidate, constraints)?;
-                velocity.x *= factor;
-                velocity.y *= factor;
-                if next == candidate
-                    && next != *current
-                    && velocity.x.hypot(velocity.y) >= inertia.stop_speed_px_per_sec
+                let factor = (-rate * dt).exp();
+                let travel = -(-rate * dt).exp_m1() / rate;
+                let bounds = pan_bounds(*zoom, constraints)?;
+                for ((pos, speed), limits) in pan
+                    .iter_mut()
+                    .zip([&mut velocity.x, &mut velocity.y])
+                    .zip(bounds)
                 {
-                    *current = next;
+                    *pos = (*pos + *speed * travel).clamp(limits.0, limits.1);
+                    *speed = bounded_velocity(*pos, *speed * factor, limits);
+                }
+                let next =
+                    ViewportTransform::new(CanvasPoint::new(pan[0] as f32, pan[1] as f32), *zoom)?;
+                if velocity.x.hypot(velocity.y) * f64::from(*zoom)
+                    >= f64::from(inertia.stop_speed_px_per_sec)
+                {
                     self.motion = Some(motion);
                 }
                 return Some(next);
@@ -692,6 +776,9 @@ impl ViewportAnimator {
             && let Some(candidate) = flight.sample(response, viewport_size, spring)
             && let Some(next) = constrain_viewport(candidate, constraints)
         {
+            let [x, y] = pan_bounds(next.zoom, constraints)?;
+            flight.velocity.x = bounded_velocity(f64::from(next.pan.x), flight.velocity.x, x);
+            flight.velocity.y = bounded_velocity(f64::from(next.pan.y), flight.velocity.y, y);
             self.motion = Some(motion);
             return Some(next);
         }
@@ -759,26 +846,50 @@ pub fn constrain_viewport(
     if !transform.is_valid() {
         return None;
     }
+    let [x, y] = pan_bounds(transform.zoom, constraints)?;
+    ViewportTransform::new(
+        CanvasPoint::new(
+            f64::from(transform.pan.x).clamp(x.0, x.1) as f32,
+            f64::from(transform.pan.y).clamp(y.0, y.1) as f32,
+        ),
+        transform.zoom,
+    )
+}
+
+fn bounded_velocity(pos: f64, velocity: f64, (min, max): (f64, f64)) -> f64 {
+    if (pos <= min && velocity < 0.0) || (pos >= max && velocity > 0.0) {
+        0.0
+    } else {
+        velocity
+    }
+}
+
+fn pan_bounds(zoom: f32, constraints: ViewportConstraints) -> Option<[(f64, f64); 2]> {
     let Some(TranslateExtent {
         viewport_size,
         extent,
     }) = constraints.translate_extent
     else {
-        return Some(transform);
+        return Some([(f64::NEG_INFINITY, f64::INFINITY); 2]);
     };
     if !viewport_size.is_positive_finite() || !extent.is_positive_finite() {
         return None;
     }
-    let visible_width = viewport_size.width / transform.zoom;
-    let visible_height = viewport_size.height / transform.zoom;
     let max = extent.checked_max()?;
-    ViewportTransform::new(
-        CanvasPoint {
-            x: constrain_axis(transform.pan.x, visible_width, extent.origin.x, max.x),
-            y: constrain_axis(transform.pan.y, visible_height, extent.origin.y, max.y),
-        },
-        transform.zoom,
-    )
+    let axis = |visible: f32, min: f32, max: f32| {
+        let lower = visible - max;
+        let upper = -min;
+        if lower <= upper {
+            (f64::from(lower), f64::from(upper))
+        } else {
+            let center = f64::from((lower + upper) * 0.5);
+            (center, center)
+        }
+    };
+    Some([
+        axis(viewport_size.width / zoom, extent.origin.x, max.x),
+        axis(viewport_size.height / zoom, extent.origin.y, max.y),
+    ])
 }
 
 /// Fits a canvas rectangle into a viewport with symmetric screen-pixel padding.
@@ -823,16 +934,6 @@ pub fn fit_viewport_with_insets(
         CanvasPoint::new(anchor.x / zoom - center.x, anchor.y / zoom - center.y),
         zoom,
     )
-}
-
-fn constrain_axis(pan: f32, visible: f32, extent_min: f32, extent_max: f32) -> f32 {
-    let lower = visible - extent_max;
-    let upper = -extent_min;
-    if lower <= upper {
-        pan.clamp(lower, upper)
-    } else {
-        (lower + upper) * 0.5
-    }
 }
 
 const fn valid_zoom(zoom: f32) -> bool {

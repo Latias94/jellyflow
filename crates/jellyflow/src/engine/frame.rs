@@ -61,14 +61,14 @@ impl CanvasEngine {
         };
         let presentation = self.presentation(source);
         let profile = *self.profile();
-        let frozen = self.frozen_minimap();
+        let minimap = self.minimap_projection(source, &presentation, None);
         let mut frame = self.view.complete_frame(
             source,
             &source.policy(),
             &profile,
             mount,
             presentation,
-            frozen,
+            minimap,
         );
         frame.hit_plan.occluders.clone_from(&self.occluders);
         self.overlays.clear();
@@ -77,11 +77,13 @@ impl CanvasEngine {
     }
 
     pub(super) fn refresh_drop_preview<S: GraphSource + ?Sized>(&mut self, source: &S) {
-        if let Some(sample) = self
+        if let Some((sample, panel)) = self
             .last_sample
             .filter(|_| self.controller.has_drop_preview())
         {
             let layout = self.animated_hit_geometry(source);
+            let pointer_occluded =
+                self.pointer_occluded(sample.view_pos, sample.viewport_size, panel);
             self.controller.on_pointer_move(
                 source,
                 &mut self.view,
@@ -89,6 +91,7 @@ impl CanvasEngine {
                 &source.policy(),
                 None,
                 crate::interaction::GestureHits {
+                    pointer_occluded,
                     layout: layout.as_ref(),
                     ..Default::default()
                 },
@@ -105,11 +108,15 @@ impl CanvasEngine {
         if let Some(plan) = &mut self.hit_plan {
             plan.occluders.clone_from(&self.occluders);
         }
-        if self
-            .last_sample
-            .is_some_and(|sample| self.occluded(sample.view_pos))
-        {
+        self.refresh_occlusion();
+    }
+
+    fn refresh_occlusion(&mut self) {
+        if self.last_sample.is_some_and(|(sample, panel)| {
+            self.pointer_occluded(sample.view_pos, sample.viewport_size, panel)
+        }) {
             self.controller.on_pointer_leave();
+            self.controller.clear_occluded_targets();
             if self.controller.is_external_dragging() {
                 self.last_sample = None;
                 self.controller.pause_external_drag(None);
@@ -126,12 +133,60 @@ impl CanvasEngine {
         self.occluders.iter().any(|rect| rect.contains_point(point))
     }
 
+    /// Overrides the minimap without changing scene settings. Pass `Some(Some(rect))` to
+    /// force a panel, `Some(None)` to hide it, or `None` to restore scene placement.
+    /// Inner padding defaults to 8 logical pixels. The override persists until replaced.
+    pub fn set_minimap_override(
+        &mut self,
+        panel: Option<Option<ViewRect>>,
+        inner_padding_px: Option<f32>,
+    ) {
+        let panel = panel.map(|p| p.filter(|r| r.is_positive_finite()));
+        let padding = inner_padding_px
+            .filter(|p| p.is_finite())
+            .unwrap_or(8.0)
+            .max(0.0);
+        if (self.minimap_override, self.minimap_padding_px) == (panel, padding) {
+            return;
+        }
+        self.minimap_override = panel;
+        self.minimap_padding_px = padding;
+        // A changed panel invalidates a captured projection, but not pending node measurements.
+        if self.frozen_minimap().is_some() {
+            self.cancel_gesture();
+        }
+        self.hit_plan = None;
+        self.refresh_occlusion();
+    }
+
     #[must_use]
     pub fn minimap_panel_rect(&self) -> Option<ViewRect> {
-        self.frozen_minimap()
-            .map(|p| p.panel_rect)
-            .or_else(|| self.hit_plan.as_ref().and_then(HitPlan::minimap_panel_rect))
-            .or_else(|| crate::scene::minimap_panel(self.viewport_size, self.profile().scene))
+        self.resolve_minimap_panel(self.viewport_size, None)
+    }
+
+    fn resolve_minimap_panel(
+        &self,
+        size: ViewSize,
+        legacy_panel: Option<ViewRect>,
+    ) -> Option<ViewRect> {
+        self.minimap_override.unwrap_or_else(|| {
+            self.frozen_minimap()
+                .map(|p| p.panel_rect)
+                .or_else(|| legacy_panel.filter(|r| r.is_positive_finite()))
+                .or_else(|| crate::scene::minimap_panel(size, self.profile().scene))
+        })
+    }
+
+    pub(super) fn pointer_occluded(
+        &self,
+        pos: ViewPoint,
+        size: ViewSize,
+        panel: Option<ViewRect>,
+    ) -> bool {
+        self.occluded(pos)
+            || self
+                .resolve_minimap_panel(size, panel)
+                .is_some_and(|r| r.contains_point(pos))
     }
 
     /// Registers a native overlay for canvas hit testing until the next completed frame. Use the
@@ -162,14 +217,14 @@ impl CanvasEngine {
         if self.hit_plan.is_none() {
             let profile = *self.profile();
             let presentation = self.presentation(source);
-            let frozen = self.frozen_minimap();
+            let minimap = self.minimap_panel_rect();
             let mut plan = self.view.rebuild_hit_plan(
                 source,
                 &source.policy(),
                 &profile,
                 self.viewport_size,
                 &presentation,
-                frozen,
+                minimap,
             );
             plan.occluders.clone_from(&self.occluders);
             for overlay in &self.overlays {
@@ -194,15 +249,15 @@ impl CanvasEngine {
         let Some(plan) = &self.hit_plan else {
             return (HitTarget::Background, None);
         };
-        let minimap = ctx.minimap_rect.filter(|rect| rect.is_positive_finite());
+        let minimap = self.resolve_minimap_panel(self.viewport_size, ctx.minimap_rect);
         let hit = if self.occluded(pos) {
-            HitTarget::Overlay(OverlayId::OCCLUDER)
+            HitTarget::Occluder
         } else if minimap.is_some_and(|rect| rect.contains_point(pos)) {
             HitTarget::MiniMap
         } else if let Some(overlay) = ctx.over_overlay {
             HitTarget::Overlay(overlay)
         } else {
-            plan.pick_with_minimap(&self.view, source, pos, minimap.is_none())
+            plan.pick_with_minimap(&self.view, source, pos, false)
         };
         (hit, plan.hover_owner(source, pos, hit))
     }
@@ -218,13 +273,19 @@ impl CanvasEngine {
     pub(super) fn minimap_projection<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        viewport_size: ViewSize,
+        presentation: &crate::InteractionPresentation,
         panel: Option<ViewRect>,
     ) -> Option<MiniMapProjection> {
-        let scene = self.profile().scene;
-        let rect = panel.or_else(|| crate::scene::minimap_panel(viewport_size, scene))?;
-        let presentation = self.presentation(source);
-        self.view
-            .project_minimap(source, viewport_size, &presentation, rect)
+        if let Some(frozen) = self.frozen_minimap() {
+            return Some(frozen);
+        }
+        let rect = self.resolve_minimap_panel(self.viewport_size, panel)?;
+        self.view.project_minimap(
+            source,
+            self.viewport_size,
+            presentation,
+            rect,
+            self.minimap_padding_px,
+        )
     }
 }

@@ -17,7 +17,8 @@ impl CanvasEngine {
         ctx: InputContext,
         stamp: DocumentStamp,
     ) -> CanvasEffects {
-        if self.pointer.is_some()
+        if self.occluded(sample.view_pos)
+            || self.pointer.is_some()
             || self.controller.is_external_dragging()
             || !sample.view_pos.is_finite()
             || self.tool_mode() == ToolMode::Passthrough
@@ -61,7 +62,7 @@ impl CanvasEngine {
                         TextDragPolicy::SelectWithModifier => sample.modifiers.alt,
                     }));
 
-        let mut effects = if matches!(hit, HitTarget::Overlay(_))
+        let mut effects = if matches!(hit, HitTarget::Overlay(_) | HitTarget::Occluder)
             || yield_text
             || (ctx.over_interactive_child && !is_pan && !canvas_tool && hit != HitTarget::MiniMap)
         {
@@ -119,7 +120,7 @@ impl CanvasEngine {
             self.pointer = Some(HeldPointer::Gesture(sample.button));
         }
         if self.pointer.is_some() {
-            self.last_sample = Some(sample);
+            self.last_sample = Some((sample, ctx.minimap_rect));
             if self.gesture_stamp.is_none() {
                 self.gesture_stamp = Some(stamp);
             }
@@ -321,7 +322,7 @@ impl CanvasEngine {
         }
         self.set_viewport_size(sample.viewport_size);
         self.clicks.moved(sample);
-        self.last_sample = Some(sample);
+        self.last_sample = Some((sample, ctx.minimap_rect));
         match self.pointer {
             Some(HeldPointer::MiniMap(projection)) => return self.pan_minimap(projection, sample),
             Some(HeldPointer::RightClickOrPan(start)) => {
@@ -349,7 +350,9 @@ impl CanvasEngine {
                 .controller
                 .on_hover(target, &self.view, hit, sample.view_pos, bridge);
         }
-        if self.controller.is_connecting() {
+        let pointer_occluded =
+            self.pointer_occluded(sample.view_pos, sample.viewport_size, ctx.minimap_rect);
+        if self.controller.is_connecting() && !pointer_occluded {
             self.ensure_hit_plan(target);
         }
         let layout = self.gesture_layout_geometry(target);
@@ -361,6 +364,7 @@ impl CanvasEngine {
             &target.policy(),
             Some(&validator),
             GestureHits {
+                pointer_occluded,
                 plan: self.hit_plan.as_ref(),
                 layout: layout.as_ref(),
             },
@@ -395,14 +399,14 @@ impl CanvasEngine {
             HeldPointer::MiniMap(projection) => (self.pan_minimap(projection, sample), false),
             HeldPointer::RightClickOrPan(start) => {
                 if self.promote_right_pan(target, start, sample) {
-                    self.release_machine(target, sample)
+                    self.release_machine(target, sample, ctx)
                 } else {
                     let hit = self.input_hit(target, start.view_pos, ctx).0;
                     (self.context_menu(hit, start.view_pos), false)
                 }
             }
             HeldPointer::EdgeClick(_) => (CanvasEffects::default(), true),
-            HeldPointer::Gesture(_) => self.release_machine(target, sample),
+            HeldPointer::Gesture(_) => self.release_machine(target, sample, ctx),
         };
         let click = if confirmed {
             self.clicks.release(hit, sample)
@@ -414,7 +418,7 @@ impl CanvasEngine {
             effects = self.select_edge(target, edge, sample);
         }
         self.pointer = None;
-        self.last_sample = Some(sample);
+        self.last_sample = Some((sample, ctx.minimap_rect));
         effects.redraw = true;
         effects.consumed = true;
         if let Some((hit, true)) = click {
@@ -427,8 +431,11 @@ impl CanvasEngine {
         &mut self,
         target: &T,
         sample: PointerSample,
+        ctx: InputContext,
     ) -> (CanvasEffects, bool) {
-        if self.controller.is_connecting() {
+        let pointer_occluded =
+            self.pointer_occluded(sample.view_pos, sample.viewport_size, ctx.minimap_rect);
+        if self.controller.is_connecting() && !pointer_occluded {
             self.ensure_hit_plan(target);
         }
         let layout = self.gesture_layout_geometry(target);
@@ -441,6 +448,7 @@ impl CanvasEngine {
             &target.policy(),
             Some(&validator),
             GestureHits {
+                pointer_occluded,
                 plan: self.hit_plan.as_ref(),
                 layout: layout.as_ref(),
             },
@@ -570,7 +578,8 @@ impl CanvasEngine {
         sample: PointerSample,
         panel: Option<ViewRect>,
     ) -> CanvasEffects {
-        let Some(projection) = self.minimap_projection(source, sample.viewport_size, panel) else {
+        let presentation = self.presentation(source);
+        let Some(projection) = self.minimap_projection(source, &presentation, panel) else {
             return CanvasEffects::default();
         };
         self.controller.cancel();

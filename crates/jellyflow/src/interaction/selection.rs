@@ -48,7 +48,7 @@ impl CanvasController {
         self.mode = match action {
             CanvasPressAction::Pan => InteractionMode::Panning {
                 last_view: pos,
-                samples: [None, None, None, Some((sample.timestamp_secs, pos))],
+                samples: super::PanSamples::new(sample),
             },
             CanvasPressAction::Lasso => InteractionMode::PendingLasso {
                 start_view: pos,

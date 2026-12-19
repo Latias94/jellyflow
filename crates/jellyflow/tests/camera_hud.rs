@@ -1,10 +1,12 @@
 use jellyflow::{
     CanvasEffects, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CanvasProfile, CanvasRect,
-    CanvasSize, Edge, EdgeId, EdgeKind, EdgeRoute, ExternalDragInput, FramePlan, Graph, GraphStore,
-    HandlePosition, HitTarget, InputContext, ModifiersState, Node, NodeId, OverlayId, PanInertia,
-    PointerButton, PointerSample, Selection, SelectionMode, SideMask, ViewDelta, ViewInsets,
-    ViewPoint, ViewRect, ViewSize, ViewportAnimator, ViewportConstraints, ViewportTransform,
-    ViewportTransition, WheelMode, WheelSample, fit_viewport, fit_viewport_with_insets,
+    CanvasSize, DropIntent, Edge, EdgeId, EdgeKind, EdgeRoute, EmptyWireDropPolicy,
+    ExternalDragInput, FramePlan, Graph, GraphStore, HandlePosition, HitTarget, InputContext,
+    MiniMapProjection, ModifiersState, Node, NodeId, OverlayId, PanInertia, PinchSample,
+    PointerButton, PointerSample, Selection, SelectionMode, SideMask, ToolMode, ViewDelta,
+    ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportAnimator, ViewportConstraints,
+    ViewportTransform, ViewportTransition, WheelMode, WheelSample, ZoomRange, fit_viewport,
+    fit_viewport_with_insets,
 };
 
 const SIZE: ViewSize = ViewSize::new(1000.0, 700.0);
@@ -467,7 +469,7 @@ fn persistent_occluders_win_over_nodes_background_and_minimap() {
     let dock = ViewRect::new(ViewPoint::new(80.0, 100.0), ViewSize::new(360.0, 320.0));
     engine.set_occluders(vec![dock, panel]);
     assert_eq!(engine.occluders(), &[dock, panel]);
-    let blocked = HitTarget::Overlay(OverlayId::OCCLUDER);
+    let blocked = HitTarget::Occluder;
     assert_eq!(
         engine.hit_plan().unwrap().pick(engine.view(), &store, card),
         blocked
@@ -581,4 +583,589 @@ fn auto_pan_bands_follow_the_safe_edges() {
     assert_eq!(engine.viewport().pan.y, 0.0);
     let away = ExternalDragInput::Move(sample(SAFE_CENTER, 0.1));
     assert!(!send(&mut engine, &mut store, CanvasInput::ExternalDrag(away)).needs_tick);
+}
+
+#[test]
+fn maximum_overlay_id_retains_its_owner_behind_a_distinct_occluder() {
+    let (mut store, a, _) = scene();
+    let mut engine = CanvasEngine::default();
+    let plan = frame(&mut engine, &store);
+    let owner = plan
+        .foreground_nodes
+        .iter()
+        .find(|n| n.screen_rect().origin.x == 100.0)
+        .unwrap()
+        .screen_rect();
+    let rect = ViewRect::new(ViewPoint::new(300.0, 140.0), ViewSize::new(40.0, 40.0));
+    let pos = rect.center().unwrap();
+    let id = OverlayId::new(u64::MAX);
+
+    for (occluders, expected, node) in [
+        (vec![], HitTarget::Overlay(id), Some(a)),
+        (vec![rect], HitTarget::Occluder, None),
+        (vec![], HitTarget::Overlay(id), Some(a)),
+    ] {
+        engine.set_occluders(occluders);
+        frame(&mut engine, &store);
+        engine.register_overlay(id, rect, Some((a, owner)));
+        assert_eq!(
+            engine.hit_plan().unwrap().pick(engine.view(), &store, pos),
+            expected
+        );
+        send(
+            &mut engine,
+            &mut store,
+            CanvasInput::PointerMove(sample(pos, 0.0)),
+        );
+        let hover = engine.presentation(&store);
+        assert_eq!((hover.hovered_target, hover.hovered_node), (expected, node));
+    }
+}
+
+#[test]
+fn minimap_override_controls_frames_rebuilt_hits_and_captured_projection() {
+    let (mut store, _, _) = scene();
+    let mut engine = CanvasEngine::default();
+    let scene = engine.profile().scene;
+    let initial = frame(&mut engine, &store).minimap_projection.unwrap();
+    let panel = ViewRect::new(ViewPoint::new(30.0, 375.0), ViewSize::new(220.0, 150.0));
+    let pos = ViewPoint::new(90.0, 425.0);
+    let old = initial.panel_rect.center().unwrap();
+    let expected = MiniMapProjection::build(initial.world, panel, 27.0).unwrap();
+    let mount = engine.begin_frame(&store, SIZE);
+    engine.set_minimap_override(Some(Some(panel)), Some(27.0));
+    let plan = engine.finish_frame(&store, mount, []);
+    assert_eq!(plan.minimap_projection, Some(expected));
+    assert_eq!(engine.minimap_panel_rect(), Some(panel));
+    assert_eq!(plan.hit_plan.minimap_panel_rect(), Some(panel));
+    assert_eq!(
+        plan.hit_plan.pick(engine.view(), &store, pos),
+        HitTarget::MiniMap
+    );
+    assert_eq!(
+        plan.hit_plan.pick(engine.view(), &store, old),
+        HitTarget::Background
+    );
+    let mut ctx = InputContext::default();
+    ctx.minimap_rect = Some(initial.panel_rect);
+    let pan =
+        expected.viewport_pan_for_center(expected.minimap_to_canvas(pos), engine.viewport(), SIZE);
+    engine.dispatch(&mut store, CanvasInput::PointerDown(sample(pos, 1.0)), ctx);
+    assert_eq!(engine.viewport().pan, pan);
+    assert_eq!(
+        frame(&mut engine, &store).minimap_projection,
+        Some(expected)
+    );
+    engine.set_minimap_override(Some(None), None);
+    assert_eq!(engine.captured_button(), None);
+    assert_eq!(engine.minimap_panel_rect(), None);
+    for point in [pos, old] {
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(sample(point, 1.1)),
+            ctx,
+        );
+        assert_ne!(
+            engine.presentation(&store).hovered_target,
+            HitTarget::MiniMap
+        );
+    }
+    let hidden = frame(&mut engine, &store);
+    assert!(hidden.minimap_projection.is_none());
+    assert_eq!(hidden.hit_plan.minimap_panel_rect(), None);
+    for (setting, rect) in [(Some(Some(panel)), panel), (None, initial.panel_rect)] {
+        engine.set_minimap_override(setting, None);
+        send(
+            &mut engine,
+            &mut store,
+            CanvasInput::PointerMove(sample(rect.origin, 2.0)),
+        );
+        let hits = engine.hit_plan().unwrap();
+        assert_eq!(hits.minimap_panel_rect(), Some(rect));
+        assert_eq!(
+            hits.pick(engine.view(), &store, rect.origin),
+            HitTarget::MiniMap
+        );
+        let projection = frame(&mut engine, &store).minimap_projection.unwrap();
+        assert_eq!(
+            Some(projection),
+            MiniMapProjection::build(projection.world, rect, 8.0)
+        );
+    }
+    assert_eq!(engine.profile().scene, scene);
+}
+
+#[test]
+fn paused_external_enter_is_consumed_and_cancel_releases_the_session() {
+    let (mut store, _, _) = scene();
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+    let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(280.0, 240.0));
+    engine.set_occluders(vec![hud]);
+    for panel in [hud, engine.minimap_panel_rect().unwrap()] {
+        let enter = ExternalDragInput::Enter {
+            payload_id: "card".into(),
+            sample: sample(panel.origin, 1.0),
+        };
+        let effects = send(&mut engine, &mut store, CanvasInput::ExternalDrag(enter));
+        assert!(effects.consumed && !effects.needs_tick);
+        let cancel = send(
+            &mut engine,
+            &mut store,
+            CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
+        );
+        assert!(cancel.consumed && !cancel.needs_tick);
+        let stale = ExternalDragInput::Move(sample(SAFE_CENTER, 1.1));
+        assert!(!send(&mut engine, &mut store, CanvasInput::ExternalDrag(stale)).consumed);
+        assert!(engine.presentation(&store).external_payload_id.is_none());
+    }
+}
+
+#[test]
+fn blocked_camera_inputs_preserve_editing_and_in_flight_motion() {
+    let (mut store, a, _) = scene();
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+    engine.set_editing_node(Some(a));
+    let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(260.0, 200.0));
+    engine.set_occluders(vec![hud]);
+    let target = ViewportTransform::new(CanvasPoint::new(200.0, 0.0), 2.0).unwrap();
+    engine.animate_viewport_to(target, ViewportTransition::SMOOTH);
+    let mut inputs = vec![CanvasInput::PointerDown(sample(hud.origin, 0.0))];
+    for pos in [hud.origin, engine.minimap_panel_rect().unwrap().origin] {
+        inputs.extend([
+            wheel(pos),
+            CanvasInput::Pinch(PinchSample::new(pos, 1.2, SIZE)),
+        ]);
+    }
+    for input in inputs {
+        let effects = send(&mut engine, &mut store, input);
+        assert!(!effects.consumed && !effects.redraw && effects.events.is_empty());
+        assert_eq!(engine.viewport(), ViewportTransform::default());
+        assert_eq!(engine.editing_node(), Some(a));
+        assert!(engine.needs_tick());
+    }
+    settle(&mut engine, &mut store);
+    assert_eq!(engine.viewport(), target);
+}
+
+fn cover_drop_area(engine: &mut CanvasEngine, minimap: bool) {
+    let rect = ViewRect::new(ViewPoint::new(570.0, 120.0), ViewSize::new(80.0, 80.0));
+    if minimap {
+        engine.set_minimap_override(Some(Some(rect)), None);
+    } else {
+        engine.set_occluders(vec![rect]);
+    }
+}
+
+#[test]
+fn covered_wire_clears_sticky_snap_resumes_and_cancels_without_empty_drop() {
+    for minimap in [false, true] {
+        let (mut store, _, edge) = scene();
+        store.disconnect(edge).unwrap();
+        let mut profile = CanvasProfile::default();
+        profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
+        let mut engine = CanvasEngine::new(profile);
+        engine.set_tool_mode(ToolMode::Connect);
+        cover_drop_area(&mut engine, minimap);
+        let start = sample(ViewPoint::new(180.0, 160.0), 1.0);
+        let exposed = sample(ViewPoint::new(569.0, 160.0), 1.1);
+        let covered = sample(ViewPoint::new(571.0, 160.0), 1.2);
+        send(&mut engine, &mut store, CanvasInput::PointerDown(start));
+        for (point, snapped) in [(exposed, true), (covered, false), (exposed, true)] {
+            send(&mut engine, &mut store, CanvasInput::PointerMove(point));
+            let preview = engine.presentation(&store).connection_preview.unwrap();
+            assert_eq!(preview.target.is_some(), snapped);
+        }
+        let release = send(&mut engine, &mut store, CanvasInput::PointerUp(covered));
+        assert!(release.apply_outcome.is_none());
+        assert!(
+            !release
+                .events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::WireDropped(_)))
+        );
+        assert!(store.graph().edges.is_empty());
+        assert!(engine.presentation(&store).connection_preview.is_none());
+        assert!(engine.captured_button().is_none() && !engine.needs_tick());
+    }
+}
+
+#[test]
+fn covered_reconnect_does_not_disconnect_the_original_edge() {
+    let (mut store, _, edge) = scene();
+    let mut profile = CanvasProfile::default();
+    profile.connection.empty_wire_drop = EmptyWireDropPolicy::Disconnect;
+    let mut engine = CanvasEngine::new(profile);
+    let mut selection = Selection::default();
+    selection.select_edge(edge, SelectionMode::Replace);
+    engine.set_selection(&store, selection);
+    let plan = frame(&mut engine, &store);
+    let knob = plan.reconnect_knobs[0].screen_pos;
+    let hidden = sample(plan.minimap_projection.unwrap().panel_rect.origin, 1.1);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown(sample(knob, 1.0)),
+    );
+    send(&mut engine, &mut store, CanvasInput::PointerMove(hidden));
+    assert_eq!(
+        engine
+            .presentation(&store)
+            .connection_preview
+            .unwrap()
+            .reconnecting_edge,
+        Some(edge)
+    );
+    let release = send(&mut engine, &mut store, CanvasInput::PointerUp(hidden));
+    assert!(release.apply_outcome.is_none() && store.graph().edges.contains_key(&edge));
+    assert!(engine.presentation(&store).connection_preview.is_none());
+}
+
+#[test]
+fn covered_node_drag_keeps_only_the_position_change() {
+    for minimap in [false, true] {
+        let mut graph: Graph<()> = Graph::new();
+        let node = graph.add_node(
+            Node::new("node", CanvasPoint::new(100.0, 120.0), ())
+                .with_fixed_size(CanvasSize::new(100.0, 80.0)),
+        );
+        let container = graph.add_node(
+            Node::new("group", CanvasPoint::new(400.0, 50.0), ())
+                .with_fixed_size(CanvasSize::new(350.0, 300.0))
+                .with_is_container(true),
+        );
+        let mut store = GraphStore::new(graph);
+        let mut profile = CanvasProfile::default();
+        profile.drop.enable_container_drop = true;
+        let mut engine = CanvasEngine::new(profile);
+        cover_drop_area(&mut engine, minimap);
+        let start = sample(ViewPoint::new(150.0, 160.0), 1.0);
+        let exposed = sample(ViewPoint::new(550.0, 160.0), 1.1);
+        let covered = sample(ViewPoint::new(580.0, 160.0), 1.2);
+        send(&mut engine, &mut store, CanvasInput::PointerDown(start));
+        send(&mut engine, &mut store, CanvasInput::PointerMove(exposed));
+        assert_eq!(
+            engine.presentation(&store).drop_preview.unwrap().intent,
+            DropIntent::InsideContainer { container }
+        );
+        send(&mut engine, &mut store, CanvasInput::PointerMove(covered));
+        assert!(engine.presentation(&store).drop_preview.is_none());
+        let mut mods = ModifiersState::default();
+        mods.shift = true;
+        send(&mut engine, &mut store, CanvasInput::ModifiersChanged(mods));
+        assert!(engine.presentation(&store).drop_preview.is_none());
+        let release = send(&mut engine, &mut store, CanvasInput::PointerUp(covered));
+        assert!(
+            !release
+                .events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::DropRequested { .. }))
+        );
+        let moved = &store.graph().nodes[&node];
+        assert_eq!(moved.container, None);
+        assert!(moved.pos.x > 400.0);
+    }
+}
+
+#[test]
+fn underdamped_zoom_clamps_before_projecting_the_anchor_and_reverses_immediately() {
+    let (mut store, _, _) = scene();
+    let mut profile = CanvasProfile::default();
+    let range = ZoomRange::new(0.6, 2.5);
+    profile.camera.zoom_range = range;
+    let mut engine = CanvasEngine::new(profile);
+    frame(&mut engine, &store);
+    let world = CanvasPoint::new(125.0, 75.0);
+    let spring = ViewportTransition::spring(0.24, 0.2);
+    for (start, end) in [(range.min(), range.max()), (range.max(), range.min())] {
+        assert!(engine.center_on_with_insets(SIZE, world, start, HUD, None));
+        assert!(engine.center_on_with_insets(SIZE, world, end, HUD, Some(spring)));
+        for _ in 0..20 {
+            send(
+                &mut engine,
+                &mut store,
+                CanvasInput::Tick { dt_secs: 0.005 },
+            );
+            let current = engine.viewport();
+            assert!(
+                current
+                    .screen_point_for_canvas(world)
+                    .unwrap()
+                    .distance_to(SAFE_CENTER)
+                    < 0.5
+            );
+            if current.zoom == end {
+                break;
+            }
+        }
+        assert_eq!(engine.viewport().zoom, end);
+        assert!(engine.needs_tick());
+        assert!(engine.center_on_with_insets(SIZE, world, start, HUD, Some(spring)));
+        send(
+            &mut engine,
+            &mut store,
+            CanvasInput::Tick { dt_secs: 0.001 },
+        );
+        assert!((engine.viewport().zoom - end) * (start - end) > 0.0);
+    }
+}
+
+#[test]
+fn extreme_springs_are_bounded_invalid_parameters_snap_and_seconds_preserve_precision() {
+    const DURATION: ViewportTransition = ViewportTransition::seconds(0.01234);
+    assert_eq!(DURATION.duration_secs, 0.01234);
+    assert_eq!(DURATION.curve(), ViewportTransition::FAST.curve());
+    let (mut store, _, _) = scene();
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+    let target = ViewportTransform::new(CanvasPoint::new(300.0, 50.0), 2.0).unwrap();
+    let transition = ViewportTransition::spring(0.24, 1e20);
+    assert!(engine.animate_viewport_to(target, transition).needs_tick);
+    for _ in 0..610 {
+        if !engine.needs_tick() {
+            break;
+        }
+        send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.01 });
+    }
+    assert!(!engine.needs_tick());
+    assert_eq!(engine.viewport(), target);
+    let mut animator = ViewportAnimator::default();
+    let from = ViewportTransform::default();
+    for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+        for spring in [
+            ViewportTransition::spring(bad, 1.0),
+            ViewportTransition::spring(0.24, bad),
+        ] {
+            assert_eq!(animator.start(from, target, spring, FREE), Some(target));
+            assert!(!animator.is_active());
+        }
+    }
+    for (response, damping, bounded_response, bounded_damping) in
+        [(1e-9, 1e-9, 0.01, 0.15), (1e20, 1e20, 5.0, 4.0)]
+    {
+        animator.cancel();
+        let mut bounded = ViewportAnimator::default();
+        animator.start(
+            from,
+            target,
+            ViewportTransition::spring(response, damping),
+            FREE,
+        );
+        bounded.start(
+            from,
+            target,
+            ViewportTransition::spring(bounded_response, bounded_damping),
+            FREE,
+        );
+        assert_eq!(
+            animator.advance(0.001, SIZE, FREE),
+            bounded.advance(0.001, SIZE, FREE)
+        );
+    }
+    // Even a displacement far above the settling tolerance has a finite deadline.
+    let huge = ViewportTransform::new(CanvasPoint::new(1e25, 0.0), 1.0).unwrap();
+    animator.cancel();
+    animator.start(from, huge, transition, FREE);
+    assert_eq!(animator.advance(6.0, SIZE, FREE), Some(huge));
+    assert!(!animator.is_active());
+}
+
+#[test]
+fn spring_retarget_at_current_position_brakes_instead_of_stopping_abruptly() {
+    let mut animator = ViewportAnimator::default();
+    let from = ViewportTransform::default();
+    for transition in [
+        ViewportTransition::SPRING,
+        ViewportTransition::FAST,
+        ViewportTransition::INSTANT,
+    ] {
+        animator.start_coast(
+            from,
+            ViewDelta::new(2000.0, 0.0),
+            PanInertia::default(),
+            FREE,
+        );
+        assert_eq!(animator.start(from, from, transition, FREE), Some(from));
+        if transition == ViewportTransition::SPRING {
+            assert!(animator.advance(0.01, SIZE, FREE).unwrap().pan.x > 0.0);
+            assert_eq!(animator.advance(2.0, SIZE, FREE), Some(from));
+        }
+        assert!(!animator.is_active());
+    }
+    animator.start(from, from, ViewportTransition::SPRING, FREE);
+    assert!(!animator.is_active());
+}
+
+#[test]
+fn wall_contact_removes_only_outward_momentum() {
+    let mut animator = ViewportAnimator::default();
+    let bounds = ViewportConstraints::with_translate_extent(
+        SIZE,
+        CanvasRect::new(CanvasPoint::default(), CanvasSize::new(1500.0, 1200.0)),
+    );
+    let from = ViewportTransform::new(CanvasPoint::new(-180.0, -320.0), 1.0).unwrap();
+    let target = ViewportTransform::new(CanvasPoint::new(0.0, -500.0), 1.0).unwrap();
+    let spring = ViewportTransition::spring(0.24, 0.2);
+    animator.start(from, target, spring, bounds);
+    let wall = animator.advance(0.08, SIZE, bounds).unwrap();
+    assert_eq!(wall, target);
+    animator.start(wall, from, spring, bounds);
+    let reversed = animator.advance(0.001, SIZE, bounds).unwrap();
+    assert!(reversed.pan.x < wall.pan.x && reversed.pan.y > wall.pan.y);
+    animator.start_coast(
+        from,
+        ViewDelta::new(3000.0, 500.0),
+        PanInertia::default(),
+        bounds,
+    );
+    let wall = animator.advance(0.15, SIZE, bounds).unwrap();
+    assert_eq!(wall.pan.x, 0.0);
+    let slide = animator.advance(0.03, SIZE, bounds).unwrap();
+    assert_eq!(slide.pan.x, wall.pan.x);
+    assert!(slide.pan.y > wall.pan.y);
+}
+
+#[test]
+fn coast_accumulates_subpixel_steps_at_large_pan() {
+    let mut animator = ViewportAnimator::default();
+    let from = ViewportTransform::new(CanvasPoint::new(100_000.0, 0.0), 1.0).unwrap();
+    animator.start_coast(
+        from,
+        ViewDelta::new(3000.0, 0.0),
+        PanInertia::default(),
+        FREE,
+    );
+    let mut single = animator.clone();
+    let mut last = from;
+    for _ in 0..1000 {
+        last = animator.advance(1e-7, SIZE, FREE).unwrap();
+        assert!(animator.is_active());
+    }
+    assert!(last.pan.x > from.pan.x);
+    assert_eq!(Some(last), single.advance(1e-4, SIZE, FREE));
+}
+
+#[test]
+fn flick_history_coalesces_frame_bursts_and_rejects_reversed_or_invalid_time() {
+    let pan = |x, time| {
+        let mut p = sample(ViewPoint::new(x, 300.0), time);
+        p.button = PointerButton::Middle;
+        p
+    };
+    for time in [0.02, 0.005, f64::NAN, f64::INFINITY] {
+        let (mut store, _, _) = scene();
+        let mut profile = CanvasProfile::default();
+        profile.camera.pan_inertia = Some(PanInertia::default());
+        let mut engine = CanvasEngine::new(profile);
+        send(
+            &mut engine,
+            &mut store,
+            CanvasInput::PointerDown(pan(100.0, 0.0)),
+        );
+        send(
+            &mut engine,
+            &mut store,
+            CanvasInput::PointerMove(pan(120.0, 0.01)),
+        );
+        if time == 0.02 {
+            for x in 121..140 {
+                send(
+                    &mut engine,
+                    &mut store,
+                    CanvasInput::PointerMove(pan(x as f32, time)),
+                );
+            }
+        }
+        send(
+            &mut engine,
+            &mut store,
+            CanvasInput::PointerMove(pan(140.0, time)),
+        );
+        let release = send(
+            &mut engine,
+            &mut store,
+            CanvasInput::PointerUp(pan(140.0, 0.02)),
+        );
+        assert_eq!(release.needs_tick, time == 0.02);
+        if release.needs_tick {
+            send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.01 });
+            assert!(engine.viewport().pan.x > 58.0);
+        }
+    }
+}
+
+#[test]
+fn smooth_wheel_interrupts_fit_from_rendered_zoom_without_inheriting_velocity() {
+    let (mut store, _, _) = scene();
+    let mut profile = CanvasProfile::default();
+    profile.bindings.wheel_mode = WheelMode::Zoom;
+    profile.camera.wheel_zoom_smoothing_secs = 0.16;
+    let mut engine = CanvasEngine::new(profile);
+    assert!(engine.fit_view(&store, SIZE, 0.0, Some(ViewportTransition::SMOOTH)));
+    send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.01 });
+    let zoom = engine.viewport().zoom;
+    assert!(zoom > 1.0 && engine.viewport_destination().zoom > zoom);
+    let out = WheelSample::new(
+        SAFE_CENTER,
+        ViewDelta::new(0.0, -40.0),
+        ModifiersState::default(),
+        SIZE,
+    );
+    assert!(send(&mut engine, &mut store, CanvasInput::Wheel(out)).needs_tick);
+    assert!(engine.viewport_destination().zoom < zoom);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::Tick { dt_secs: 0.001 },
+    );
+    assert!(engine.viewport().zoom < zoom);
+}
+
+#[test]
+fn reduced_motion_reports_camera_and_layout_snaps_and_then_stays_idle() {
+    let (store, a, _) = scene();
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+    let target = ViewportTransform::new(CanvasPoint::new(123.0, 456.0), 1.5).unwrap();
+    engine.animate_viewport_to(target, ViewportTransition::SPRING);
+    let snap = engine.set_reduce_motion_with_effects(true);
+    assert!(snap.redraw && !snap.needs_tick);
+    assert!(
+        matches!(snap.events.as_slice(), [CanvasEvent::ViewportChanged {viewport, ..}] if *viewport == target)
+    );
+    assert!(!engine.set_reduce_motion_with_effects(true).redraw);
+    engine.set_reduce_motion(false);
+    let mut before = engine.capture_layout_snapshot(&store);
+    before.insert(a, CanvasPoint::default());
+    assert!(engine.animate_layout_from(&before, &store));
+    let snap = engine.set_reduce_motion_with_effects(true);
+    assert!(snap.redraw && snap.events.is_empty() && !snap.needs_tick);
+}
+
+#[test]
+fn legacy_minimap_keeps_stationary_drag_blocked_across_modifiers_and_ticks() {
+    let (mut store, _, _) = scene();
+    let mut engine = CanvasEngine::default();
+    let mut ctx = InputContext::default();
+    ctx.minimap_rect = Some(ViewRect::new(
+        ViewPoint::default(),
+        ViewSize::new(90.0, 200.0),
+    ));
+    let start = sample(ViewPoint::new(180.0, 160.0), 0.0);
+    let hidden = sample(ViewPoint::new(3.0, 160.0), 0.1);
+    engine.dispatch(&mut store, CanvasInput::PointerDown(start), ctx);
+    engine.dispatch(&mut store, CanvasInput::PointerMove(hidden), ctx);
+    let mut mods = ModifiersState::default();
+    mods.alt = true;
+    for input in [
+        CanvasInput::ModifiersChanged(mods),
+        CanvasInput::Tick { dt_secs: 0.02 },
+    ] {
+        let effects = send(&mut engine, &mut store, input);
+        let state = engine.presentation(&store);
+        assert!(!state.dragging_nodes.is_empty());
+        assert!(!effects.needs_tick && state.drop_preview.is_none());
+        assert_eq!(engine.viewport(), ViewportTransform::default());
+    }
 }

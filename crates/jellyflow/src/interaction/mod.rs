@@ -92,6 +92,33 @@ struct BendState {
 }
 
 #[derive(Debug, Clone)]
+struct PanSamples([Option<(f64, ViewPoint)>; 4]);
+
+impl PanSamples {
+    fn new(sample: PointerSample) -> Self {
+        let mut history = Self([None; 4]);
+        history.record(sample, true);
+        history
+    }
+
+    fn record(&mut self, sample: PointerSample, moved: bool) {
+        let time = sample.timestamp_secs;
+        if !time.is_finite() || self.0[3].is_some_and(|(last, _)| time < last) {
+            self.0.fill(None);
+            return;
+        }
+        if let Some((last, pos)) = &mut self.0[3]
+            && time == *last
+        {
+            *pos = sample.view_pos;
+        } else if moved {
+            self.0.rotate_left(1);
+            self.0[3] = Some((time, sample.view_pos));
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum InteractionMode {
     Idle,
     PendingClick {
@@ -117,7 +144,7 @@ enum InteractionMode {
     BendingEdge(BendState),
     Panning {
         last_view: ViewPoint,
-        samples: [Option<(f64, ViewPoint)>; 4],
+        samples: PanSamples,
     },
     PendingMarquee {
         start_view: ViewPoint,
@@ -198,6 +225,7 @@ pub(crate) struct CanvasController {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct GestureHits<'a> {
+    pub pointer_occluded: bool,
     pub plan: Option<&'a HitPlan>,
     pub layout: Option<&'a LiveGeometry>,
 }
@@ -328,7 +356,7 @@ impl CanvasController {
             HitTarget::Reconnect(edge, _) => (None, Some(edge), None, Some(CursorHint::Crosshair)),
             HitTarget::Connect(node, _) => (Some(node), None, None, Some(CursorHint::Crosshair)),
             HitTarget::Overlay(_) | HitTarget::Background => (hover_bridge, None, None, None),
-            HitTarget::MiniMap => (None, None, None, None),
+            HitTarget::MiniMap | HitTarget::Occluder => (None, None, None, None),
         };
         let interior = chrome_cursor.is_none()
             && port.is_none()
@@ -409,6 +437,14 @@ impl CanvasController {
         }
         effects.redraw = changed || chrome_changed;
         effects
+    }
+
+    pub(crate) fn clear_occluded_targets(&mut self) {
+        match &mut self.mode {
+            InteractionMode::DraggingNodes(state) => state.clear_drop(),
+            InteractionMode::Connecting { snapped_target, .. } => *snapped_target = None,
+            _ => {}
+        }
     }
 
     pub fn on_pointer_leave(&mut self) -> CanvasEffects {

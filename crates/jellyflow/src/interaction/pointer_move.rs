@@ -7,7 +7,7 @@ use crate::input::{CanvasEffects, PointerSample};
 use crate::policy::{ConnectionValidator, GraphPolicy};
 use crate::profile::CanvasProfile;
 use crate::store::GraphSource;
-use crate::view::{CanvasView, LiveGeometry, Selection};
+use crate::view::{CanvasView, Selection};
 
 use super::connect::resolve_connection_target;
 use super::container_fit::{expanded_containers, translated_rects};
@@ -47,7 +47,7 @@ impl CanvasController {
         view: &CanvasView,
         sample: PointerSample,
         policy: &GraphPolicy,
-        layout: Option<&LiveGeometry>,
+        hits: GestureHits<'_>,
     ) -> CanvasEffects {
         let Some(canvas_pos) = sample.view_pos.to_canvas_point(view.viewport) else {
             return self.idle_output();
@@ -58,7 +58,7 @@ impl CanvasController {
         let settings = self.profile.gestures;
         let redraw = match &mut self.mode {
             InteractionMode::ExternalDragging { .. } => {
-                return self.on_external_drag_move(source, view, sample, layout);
+                return self.on_external_drag_move(source, view, sample, hits.layout);
             }
             InteractionMode::DraggingNodes(state) => {
                 let before = (
@@ -68,7 +68,7 @@ impl CanvasController {
                     state.container_overrides.clone(),
                     state.fitted_containers.clone(),
                 );
-                state.update(source, view, sample, canvas_pos, self.profile, layout);
+                state.update(source, view, sample, canvas_pos, self.profile, hits);
                 before
                     != (
                         state.delta,
@@ -170,7 +170,7 @@ impl CanvasController {
                 return self.on_external_drag_move(source, view, sample, hits.layout);
             }
             InteractionMode::DraggingNodes(state) => {
-                state.update(source, view, sample, canvas_pos, self.profile, hits.layout);
+                state.update(source, view, sample, canvas_pos, self.profile, hits);
             }
             InteractionMode::ResizingNode(state) => {
                 state.update(source, view, sample, canvas_pos, settings);
@@ -196,9 +196,8 @@ impl CanvasController {
                     .map_or(snapped, |route| route.path.label.point);
             }
             InteractionMode::Panning { last_view, samples } => {
-                if !releasing && pos != *last_view {
-                    samples.rotate_left(1);
-                    samples[3] = Some((sample.timestamp_secs, pos));
+                if !releasing {
+                    samples.record(sample, pos != *last_view);
                 }
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
@@ -318,6 +317,7 @@ impl CanvasController {
                     validator,
                     self.profile,
                     hits.plan,
+                    hits.pointer_occluded,
                 );
             }
         }
@@ -423,6 +423,12 @@ pub(super) fn selection_changed(selection: &Selection) -> CanvasEvent {
 }
 
 impl NodeDrag {
+    pub(super) fn clear_drop(&mut self) {
+        self.drop_preview = None;
+        self.container_overrides.clear();
+        self.fitted_containers.clear();
+    }
+
     fn new<S: GraphSource + ?Sized>(
         source: &S,
         view: &CanvasView,
@@ -510,7 +516,7 @@ impl NodeDrag {
         sample: PointerSample,
         canvas_pos: CanvasPoint,
         profile: CanvasProfile,
-        layout: Option<&LiveGeometry>,
+        hits: GestureHits<'_>,
     ) {
         let mut raw = canvas_pos - self.start_canvas;
         let locked_axis = sample.modifiers.shift.then(|| {
@@ -558,6 +564,21 @@ impl NodeDrag {
             guides.retain(|guide| guide.axis != axis);
             guides.push(AlignmentGuide { axis, coordinate });
         }
+        if hits.pointer_occluded {
+            self.clear_drop();
+            self.delta = clamp_drag_delta_to_extents(
+                source,
+                view,
+                &self.origins,
+                &self.moving_nodes,
+                &self.container_overrides,
+                snapped,
+            )
+            .unwrap_or_default();
+            self.guides.clear();
+            self.locks = AlignmentSnapLocks::default();
+            return;
+        }
         let mut rules = profile.drop;
         if self.has_locked_selection {
             // Locked selections count for the multi-node rules but cannot enter a semantic batch.
@@ -577,7 +598,7 @@ impl NodeDrag {
             rules,
             sample.modifiers,
             view.viewport.zoom,
-            layout,
+            hits.layout,
         );
         let merge = matches!(preview.intent, DropIntent::MergeInto { .. });
         let container = if merge { None } else { container };

@@ -436,6 +436,7 @@ impl ViewSize {
 
 /// Space reserved along each viewport edge, in logical pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ViewInsets {
     pub top: f32,
     pub right: f32,

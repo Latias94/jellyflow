@@ -21,9 +21,6 @@ use super::{
 pub struct OverlayId(u64);
 
 impl OverlayId {
-    /// Reserved for persistent host UI that owns all hits in its bounds.
-    pub const OCCLUDER: Self = Self(u64::MAX);
-
     #[must_use]
     pub const fn new(id: u64) -> Self {
         Self(id)
@@ -45,6 +42,8 @@ pub struct NodeConnectHandleItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum HitTarget {
+    /// Persistent host UI owns this point.
+    Occluder,
     MiniMap,
     Overlay(OverlayId),
     Resize(NodeId, ResizeHandle),
@@ -184,7 +183,9 @@ impl HitPlan {
         self
     }
 
-    pub(crate) fn minimap_panel_rect(&self) -> Option<ViewRect> {
+    /// The resolved panel used for minimap hits in this plan.
+    #[must_use]
+    pub fn minimap_panel_rect(&self) -> Option<ViewRect> {
         self.geometry.minimap
     }
 
@@ -296,7 +297,7 @@ impl HitPlan {
     ) -> Option<HitTarget> {
         let geometry = &self.geometry;
         if self.occluders.iter().any(|rect| rect.contains_point(point)) {
-            return Some(HitTarget::Overlay(OverlayId::OCCLUDER));
+            return Some(HitTarget::Occluder);
         }
         if include_minimap
             && geometry
@@ -453,7 +454,7 @@ impl HitPlan {
                 })
         };
         match hit {
-            HitTarget::MiniMap | HitTarget::Overlay(OverlayId::OCCLUDER) => None,
+            HitTarget::MiniMap | HitTarget::Occluder => None,
             HitTarget::Overlay(id) => self
                 .overlays
                 .iter()

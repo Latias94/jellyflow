@@ -113,6 +113,7 @@ impl CanvasController {
     pub fn pause_external_drag(&mut self, entering: Option<String>) -> CanvasEffects {
         let mut effects = self.on_pointer_leave();
         if let Some(payload_id) = entering {
+            effects.consumed = true;
             self.mode = InteractionMode::ExternalDragging {
                 payload_id,
                 drop_preview: None,

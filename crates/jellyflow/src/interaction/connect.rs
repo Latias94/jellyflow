@@ -561,7 +561,11 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     validator: Option<ConnectionValidator<'_>>,
     profile: CanvasProfile,
     hit_plan: Option<&HitPlan>,
+    pointer_occluded: bool,
 ) -> Option<(ConnectionEndpoint, ConnectionDecision)> {
+    if pointer_occluded {
+        return None;
+    }
     let pointer = sample.view_pos;
     let config = profile.connection;
     let acquire = config.acquire_radius_px.max(0.0);

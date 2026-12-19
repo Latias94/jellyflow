@@ -80,7 +80,8 @@ pub struct CanvasEngine {
     graph_policy: Option<GraphPolicy>,
     gesture_stamp: Option<DocumentStamp>,
     pointer: Option<HeldPointer>,
-    last_sample: Option<PointerSample>,
+    // Retain the legacy input panel for stationary modifier updates and auto-pan ticks.
+    last_sample: Option<(PointerSample, Option<ViewRect>)>,
     release_pending: bool,
     space_held: bool,
     edit: Option<EditState>,
@@ -95,6 +96,8 @@ pub struct CanvasEngine {
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
     occluders: Vec<ViewRect>,
+    minimap_override: Option<Option<ViewRect>>,
+    minimap_padding_px: f32,
 }
 
 impl Default for CanvasEngine {
@@ -135,6 +138,8 @@ impl CanvasEngine {
             hit_plan: None,
             overlays: Vec::new(),
             occluders: Vec::new(),
+            minimap_override: None,
+            minimap_padding_px: 8.0,
         }
     }
 
@@ -199,13 +204,18 @@ impl CanvasEngine {
         self.pointer.map(HeldPointer::button)
     }
 
+    fn auto_pan_active(&self, sample: PointerSample, panel: Option<ViewRect>) -> bool {
+        self.controller.auto_pan_active(&self.view, sample)
+            && !self.pointer_occluded(sample.view_pos, sample.viewport_size, panel)
+    }
+
     #[must_use]
     pub fn needs_tick(&self) -> bool {
         self.animator.is_active()
             || self.layout_animator.is_active()
             || self
                 .last_sample
-                .is_some_and(|sample| self.controller.auto_pan_active(&self.view, sample))
+                .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel))
     }
 
     /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
@@ -217,7 +227,7 @@ impl CanvasEngine {
             || matches!(self.pointer, Some(HeldPointer::MiniMap(_)))
             || self
                 .last_sample
-                .is_some_and(|sample| self.controller.auto_pan_active(&self.view, sample))
+                .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel))
     }
 
     /// `true` while [`LayoutAnimator`] is interpolating node positions or container sizes.
@@ -379,15 +389,28 @@ impl CanvasEngine {
     }
 
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        self.layout_animator.reduce_motion = reduce_motion;
-        if reduce_motion {
-            if let Some(destination) = self.animator.target() {
-                self.move_viewport(destination, None, crate::ChangeOrigin::Programmatic);
-            }
-            self.animator.cancel();
-            self.layout_animator.clear();
+        if self.apply_reduce_motion(reduce_motion).redraw {
             self.invalidate_frame();
         }
+    }
+
+    /// Applies the motion preference and reports any camera or layout snap to the host.
+    pub fn set_reduce_motion_with_effects(&mut self, reduce_motion: bool) -> CanvasEffects {
+        let effects = self.apply_reduce_motion(reduce_motion);
+        self.finish_effects(effects)
+    }
+
+    fn apply_reduce_motion(&mut self, reduce_motion: bool) -> CanvasEffects {
+        self.layout_animator.reduce_motion = reduce_motion;
+        let mut effects = CanvasEffects::default();
+        if reduce_motion {
+            if let Some(destination) = self.animator.target() {
+                effects = self.update_viewport(destination, self.motion_origin);
+            }
+            effects.redraw |= self.animator.cancel() || self.layout_animator.is_active();
+            self.layout_animator.clear();
+        }
+        effects
     }
 
     pub fn set_selection<S: GraphSource + ?Sized>(&mut self, source: &S, selection: Selection) {

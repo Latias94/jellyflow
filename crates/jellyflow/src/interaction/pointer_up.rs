@@ -24,11 +24,11 @@ impl CanvasController {
             return None;
         };
         let now = sample.timestamp_secs;
-        let (last, _) = samples[3]?;
-        if !(0.0..=0.08).contains(&(now - last)) {
+        let (last, _) = samples.0[3]?;
+        if !now.is_finite() || !(0.0..=0.08).contains(&(now - last)) {
             return None;
         }
-        let &(time, pos) = samples.iter().flatten().find(|(t, _)| {
+        let &(time, pos) = samples.0.iter().flatten().find(|(t, _)| {
             let dt = now - t;
             dt > 0.0 && dt <= 0.12 && *t <= last
         })?;
@@ -55,6 +55,9 @@ impl CanvasController {
         };
         if policy.is_read_only() && self.mode.mutates_document() {
             return (self.reject_read_only(), false);
+        }
+        if hits.pointer_occluded && self.is_connecting() {
+            return (self.cancel(), false);
         }
         let pos = sample.view_pos;
         let needs_final_point = matches!(
@@ -109,7 +112,7 @@ impl CanvasController {
             }
             InteractionMode::PendingResize { .. } | InteractionMode::PendingBend { .. } => true,
             InteractionMode::DraggingNodes(state) => {
-                finish_drag(source, view, *state, &mut effects);
+                finish_drag(source, view, *state, hits.pointer_occluded, &mut effects);
                 false
             }
             InteractionMode::ResizingNode(state) => {
@@ -312,9 +315,13 @@ impl CanvasController {
 fn finish_drag<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
-    state: NodeDrag,
+    mut state: NodeDrag,
+    pointer_occluded: bool,
     effects: &mut CanvasEffects,
 ) {
+    if pointer_occluded {
+        state.clear_drop();
+    }
     let NodeDrag {
         mut primary_nodes,
         origins,

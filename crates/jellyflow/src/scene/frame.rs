@@ -191,7 +191,7 @@ impl CanvasView {
         profile: &CanvasProfile,
         mount: MountPlan,
         presentation: InteractionPresentation,
-        frozen_projection: Option<MiniMapProjection>,
+        minimap_projection: Option<MiniMapProjection>,
     ) -> FramePlan {
         let options = mount.options;
         let mut layout = self.build_node_layout(source, &presentation, policy, options);
@@ -214,10 +214,6 @@ impl CanvasView {
         let edge_plan =
             self.build_edge_paint_plan_for_edges(source, &presentation, &layout.visible_edges);
         let handles = connect_handles(self, source, policy, profile, &layout, &presentation);
-        let minimap_projection = frozen_projection.or_else(|| {
-            let panel = minimap_panel(options.viewport_size, profile.scene)?;
-            self.project_minimap(source, options.viewport_size, &presentation, panel)
-        });
         let hit_plan = HitPlan::build(
             self,
             source,
@@ -265,7 +261,7 @@ impl CanvasView {
         profile: &CanvasProfile,
         viewport_size: ViewSize,
         presentation: &InteractionPresentation,
-        frozen_projection: Option<MiniMapProjection>,
+        minimap: Option<ViewRect>,
     ) -> HitPlan {
         let options = profile.scene.layout_options(viewport_size);
         self.refresh_dirty_routes(source);
@@ -279,9 +275,6 @@ impl CanvasView {
             ..super::RenderLayoutPlan::default()
         };
         let handles = connect_handles(self, source, policy, profile, &layout, presentation);
-        let minimap = frozen_projection
-            .map(|projection| projection.panel_rect)
-            .or_else(|| minimap_panel(viewport_size, profile.scene));
         HitPlan::build(
             self,
             source,
@@ -300,6 +293,7 @@ impl CanvasView {
         viewport_size: ViewSize,
         presentation: &InteractionPresentation,
         panel_rect: ViewRect,
+        inner_padding_px: f32,
     ) -> Option<MiniMapProjection> {
         if !panel_rect.is_positive_finite() {
             return None;
@@ -308,7 +302,7 @@ impl CanvasView {
             self.ensure_content_bounds_cached();
         }
         let world = MiniMapProjection::world_bounds(source, self, presentation, viewport_size)?;
-        MiniMapProjection::build(world, panel_rect, 8.0)
+        MiniMapProjection::build(world, panel_rect, inner_padding_px)
     }
 }
 

@@ -59,7 +59,14 @@ impl CanvasEngine {
                 self.motion_origin = origin;
                 let from = camera.constrain(before).unwrap_or(target);
                 self.animator
-                    .start_anchored(from, target, anchor, transition, camera.constraints)
+                    .start_with_zoom_range(
+                        from,
+                        target,
+                        anchor,
+                        transition,
+                        camera.constraints,
+                        camera.zoom_range,
+                    )
                     .unwrap_or(target)
             }
             None => {
@@ -397,7 +404,7 @@ impl CanvasEngine {
                 f64::from(sample.delta_px.y) * f64::from(bindings.wheel_zoom_sensitivity);
             let smoothing = self.profile().camera.wheel_zoom_smoothing_secs;
             let transition = (smoothing.is_finite() && smoothing > 0.0 && !self.reduce_motion())
-                .then(|| ViewportTransition::millis((smoothing * 1000.0).round() as u32));
+                .then(|| ViewportTransition::seconds(smoothing));
             return self.zoom_from_input(
                 sample.view_pos,
                 exponent.clamp(-4.0, 4.0).exp(),
@@ -441,17 +448,21 @@ impl CanvasEngine {
             return CanvasEffects::default();
         }
         let range = self.profile().camera.zoom_range;
-        let base = if transition.is_some() {
-            self.viewport_destination()
-        } else {
-            self.viewport()
-        };
+        let wheel_target = transition.and_then(|_| self.animator.wheel_smoothing_target());
+        let base = wheel_target.unwrap_or(self.viewport());
         let zoom = (f64::from(base.zoom) * factor)
             .clamp(f64::from(range.min()), f64::from(range.max())) as f32;
         let Some(target) = self.anchored_zoom(anchor, zoom) else {
             return CanvasEffects::default();
         };
+        // Validate the anchor before interrupting an unrelated transition.
+        if transition.is_some() && wheel_target.is_none() {
+            self.animator.cancel();
+        }
         let mut effects = self.move_anchored(target, Some(anchor), transition, ChangeOrigin::User);
+        if transition.is_some() {
+            self.animator.mark_wheel_smoothing();
+        }
         effects.consumed = true;
         effects
     }
