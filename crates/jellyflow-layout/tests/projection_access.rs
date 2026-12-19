@@ -325,3 +325,61 @@ fn five_thousand_node_five_ary_tree_has_linear_access_and_identical_placements()
         })
         .unwrap();
 }
+
+#[test]
+fn indexed_wide_star_exhausts_budget_before_expanding_any_child() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1));
+    for i in 2..=5001 {
+        graph.add_node(card(i).with_branch_parent(root, i as i64));
+    }
+    let store = GraphStore::new(graph);
+    let source = Counted::new(&store);
+    let req = branch(root).with_budget(LayoutBudget::steps(8));
+    assert_eq!(layout(&source, &req), Err(LayoutError::WorkBudgetExceeded));
+    assert_eq!(source.children.get(), 1);
+    assert_eq!(source.lookups.get(), 1);
+}
+
+#[test]
+fn duplicate_roots_and_children_are_only_enqueued_once() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1));
+    let child = graph.add_node(card(2).with_branch_parent(root, 0));
+    let store = GraphStore::new(graph);
+    let source = Counted::new(&store);
+    let req = LayoutRequest::default()
+        .with_scope(LayoutScope::Branches([root, child].repeat(1000)))
+        .with_budget(LayoutBudget::steps(40));
+    assert_eq!(
+        layout(&source, &req).unwrap(),
+        layout(&store, &branch(root)).unwrap()
+    );
+    assert_eq!(source.children.get(), 2);
+    assert_eq!(source.lookups.get(), 4);
+}
+
+#[test]
+fn scoped_roots_share_the_ancestor_walk_and_charge_it_to_the_budget() {
+    let mut graph: Graph = Graph::new();
+    let mut parent = graph.add_node(card(1).with_branch_layout(BranchLayoutMode::TopDown));
+    for i in 2..=100 {
+        parent = graph.add_node(card(i).with_branch_parent(parent, 0));
+    }
+    let roots: Vec<_> = (101..=110)
+        .map(|i| graph.add_node(card(i).with_branch_parent(parent, i as i64)))
+        .collect();
+    let source = Counted::new(&graph);
+    let req = LayoutRequest::default()
+        .with_scope(LayoutScope::nodes(roots))
+        .with_edge_routes(false);
+    let result = layout(&source, &req).unwrap();
+    assert_eq!(result.nodes.len(), 10);
+    // One lookup per scoped node, one shared chain, then a single hop per sibling.
+    assert!(source.lookups.get() <= 119);
+    assert_eq!(source.scans.get(), 0);
+    assert_eq!(
+        layout(&source, &req.with_budget(LayoutBudget::steps(90))),
+        Err(LayoutError::WorkBudgetExceeded)
+    );
+}

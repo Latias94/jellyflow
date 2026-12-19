@@ -58,6 +58,8 @@ pub struct LayoutApplyOptions<'a> {
     pub include_container_sizes: bool,
     /// Persist route hints as polylines with interior waypoints. Use with matching node placement.
     pub include_edge_routes: bool,
+    /// Persist concrete bilateral wings without changing branch parents or sibling order.
+    pub persist_resolved_sides: bool,
     /// Overrides the request's fitting policy when `include_container_sizes` is enabled.
     pub fit_containers: Option<(&'a LayoutGeometry, ContainerFitOptions)>,
 }
@@ -81,6 +83,7 @@ impl<'a> LayoutApplyOptions<'a> {
             include_moves: true,
             include_container_sizes: true,
             include_edge_routes: false,
+            persist_resolved_sides: false,
             fit_containers: None,
         }
     }
@@ -103,6 +106,12 @@ impl<'a> LayoutApplyOptions<'a> {
     #[must_use]
     pub const fn with_container_sizes(mut self, include: bool) -> Self {
         self.include_container_sizes = include;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_persist_resolved_sides(mut self, persist: bool) -> Self {
+        self.persist_resolved_sides = persist;
         self
     }
 
@@ -235,6 +244,19 @@ impl LayoutResult {
         }
         if !moves.is_empty() {
             changes.insert(0, GraphChange::MoveNodes(moves));
+        }
+        if options.persist_resolved_sides {
+            changes.extend(self.resolved_sides.into_iter().filter_map(|(id, side)| {
+                let node = source.node(id)?;
+                (side != BranchSide::Auto && node.branch_side != side).then_some(
+                    GraphChange::ReparentBranch {
+                        node: id,
+                        parent: node.branch_parent,
+                        sibling_order: node.sibling_order,
+                        side: Some(side),
+                    },
+                )
+            }));
         }
         if options.include_edge_routes {
             changes.extend(route_changes(self.edge_routes, |id, waypoints| {
