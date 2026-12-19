@@ -1744,6 +1744,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jellyflow-mindmap"
+version = "0.12.0"
+dependencies = [
+ "jellyflow",
+ "jellyflow-layout",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
