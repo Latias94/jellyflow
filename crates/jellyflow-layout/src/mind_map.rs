@@ -134,9 +134,9 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
         cursor_x += width + comp_gap;
     }
 
-    work.charge(input.edges.len())?;
+    work.charge(input.route_edges().len())?;
     let edges = input
-        .edges
+        .route_edges()
         .iter()
         .filter(|edge| edge.kind != EdgeKind::Reference);
     placements_from_centers(centers, edges, frame)

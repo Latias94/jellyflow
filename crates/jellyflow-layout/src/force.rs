@@ -204,7 +204,7 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
         &membership,
         padding,
     )?;
-    let mut result = placements_from_centers(placements.nodes, &input.edges, frame)?;
+    let mut result = placements_from_centers(placements.nodes, input.route_edges(), frame)?;
     result.sizes = placements.sizes;
     Ok(result)
 }

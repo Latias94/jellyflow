@@ -80,7 +80,7 @@ fn branch_scope_moves_only_the_selected_subtree() {
 fn solvers_without_arbitrary_pins_report_participating_pins() {
     let mut graph: Graph = Graph::new();
     let first = graph.add_node(card(30.0, 50.0));
-    let second = graph.add_node(card(200.0, 50.0));
+    let second = graph.add_node(card(200.0, 50.0).with_branch_parent(first, 0));
     let check = |request: LayoutRequest| {
         let request =
             request.with_constraints(LayoutConstraints::default().with_pinned_nodes([second]));

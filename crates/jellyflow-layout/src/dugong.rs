@@ -61,7 +61,9 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
             Some(name.clone()),
             Some(EdgeLabel::default()),
         );
-        edge_keys.push((edge.id, src.clone(), dst.clone(), name));
+        if input.compute_edge_routes {
+            edge_keys.push((edge.id, src.clone(), dst.clone(), name));
+        }
     }
 
     dugong::layout_controlled(&mut projected, work).map_err(|error| match error {

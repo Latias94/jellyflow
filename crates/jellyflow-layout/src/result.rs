@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, EdgeId, EdgeRoute, GraphChange, GraphSource, NodeId,
-    NodeSizing,
+    BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeId, EdgeRoute, GraphChange, GraphSource,
+    NodeId, NodeSizing,
 };
 
 use crate::containers::{ProposedNode, ProposedNodes, fit_frames};
@@ -120,6 +120,8 @@ pub struct LayoutResult {
     pub nodes: Vec<LayoutNodePosition>,
     pub edge_routes: Vec<LayoutEdgeRoute>,
     pub bounds: Option<CanvasRect>,
+    /// Concrete wing assignments for direct children of each bilateral root.
+    pub resolved_sides: BTreeMap<NodeId, BranchSide>,
     /// Containers whose dimensions were computed by the backend.
     pub solved_containers: BTreeSet<NodeId>,
     pub(crate) pinned_nodes: BTreeSet<NodeId>,

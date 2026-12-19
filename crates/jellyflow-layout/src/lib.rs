@@ -45,9 +45,10 @@ pub use align::{
 pub use containers::{ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, fit_containers};
 pub use geometry::{LayoutGeometry, LayoutPortSource};
 pub use request::{
-    DagreOptions, ForceOptions, FreeformOptions, GridOptions, LayoutAlgorithm, LayoutBudget,
-    LayoutConstraints, LayoutDirection, LayoutRequest, LayoutScope, LayoutSpacing, RadialOptions,
-    ShoalOptions, TreeMode, TreeOptions, TreeSource,
+    BilateralBalancePolicy, DagreOptions, ForceOptions, FreeformOptions, GridOptions,
+    LayoutAlgorithm, LayoutBudget, LayoutConstraints, LayoutDirection, LayoutRequest, LayoutScope,
+    LayoutSpacing, RadialOptions, ShoalOptions, TreeForestPolicy, TreeMode, TreeOptions,
+    TreeSource,
 };
 pub use result::{LayoutApplyOptions, LayoutEdgeRoute, LayoutNodePosition, LayoutResult};
 pub use routing::{EdgeRouteRequest, EdgeRouteResult, route_edges};
@@ -119,7 +120,7 @@ pub fn layout_with_scratch<S: GraphSource + ?Sized>(
         LayoutAlgorithm::Freeform(_) => solve_layout(source, request, freeform::run),
         #[cfg(feature = "shoal")]
         LayoutAlgorithm::Shoal(options) => solve_layout(source, request, |input, work| {
-            scratch.shoal.solve(input, &options.swimlane_order, work)
+            scratch.shoal.solve(input, options, work)
         }),
         #[cfg(feature = "shoal")]
         LayoutAlgorithm::Grid(_) => solve_layout(source, request, shoal::card_grid),

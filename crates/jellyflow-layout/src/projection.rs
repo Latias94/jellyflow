@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use jellyflow::{
-    BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeFacts, EdgeId, EdgeKind, GraphSource,
-    NodeExtent, NodeFacts, NodeId, model::normalized_origin,
+    BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeFacts, EdgeId, EdgeKind,
+    GraphSource, NodeExtent, NodeFacts, NodeId, model::normalized_origin,
 };
 
 #[cfg(any(feature = "shoal", feature = "force"))]
@@ -11,7 +11,7 @@ use crate::GroupPadding;
 use crate::work::WorkBudget;
 use crate::{
     LayoutAlgorithm, LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutGeometry,
-    LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope, LayoutSpacing,
+    LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope, LayoutSpacing, TreeSource,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +33,9 @@ pub(crate) struct PreparedNode {
     pub branch_parent: Option<NodeId>,
     pub sibling_order: i64,
     pub branch_side: BranchSide,
+    pub branch_side_locked: bool,
+    pub branch_layout: Option<BranchLayoutMode>,
+    pub branch_offset: CanvasPoint,
     #[cfg(any(feature = "shoal", feature = "force"))]
     pub container: Option<NodeId>,
     #[cfg(any(feature = "shoal", feature = "force"))]
@@ -64,11 +67,20 @@ pub(crate) struct PreparedInput {
     pub group_padding: GroupPadding,
     pub nodes: Vec<PreparedNode>,
     pub edges: Vec<PreparedEdge>,
+    pub compute_edge_routes: bool,
     pub anchor: Option<NodeId>,
     pub scoped: bool,
 }
 
 impl PreparedInput {
+    pub fn route_edges(&self) -> &[PreparedEdge] {
+        if self.compute_edge_routes {
+            &self.edges
+        } else {
+            &[]
+        }
+    }
+
     pub fn pin_anchor(&self, node: PreparedNode) -> PreparedNode {
         PreparedNode {
             pinned: node.pinned || self.anchor == Some(node.id),
@@ -77,7 +89,7 @@ impl PreparedInput {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Point64 {
     pub x: f64,
     pub y: f64,
@@ -119,6 +131,7 @@ pub(crate) struct Placements {
     pub sizes: HashMap<NodeId, CanvasSize>,
     pub edge_routes: Vec<Route64>,
     pub frame: CoordinateFrame,
+    pub resolved_sides: BTreeMap<NodeId, BranchSide>,
 }
 
 impl Placements {
@@ -128,6 +141,7 @@ impl Placements {
             sizes: HashMap::new(),
             edge_routes: Vec::new(),
             frame,
+            resolved_sides: BTreeMap::new(),
         }
     }
 }
@@ -153,7 +167,10 @@ impl PreparedRun {
         );
         let supports_pins = matches!(
             request.algorithm,
-            LayoutAlgorithm::Radial(_) | LayoutAlgorithm::Freeform(_) | LayoutAlgorithm::Force(_)
+            LayoutAlgorithm::Tree(_)
+                | LayoutAlgorithm::Radial(_)
+                | LayoutAlgorithm::Freeform(_)
+                | LayoutAlgorithm::Force(_)
         );
         let swimlanes = match &request.algorithm {
             LayoutAlgorithm::Shoal(options) => options.swimlane_order.as_slice(),
@@ -240,6 +257,9 @@ impl PreparedRun {
                     branch_parent: node.branch_parent,
                     sibling_order: node.sibling_order,
                     branch_side: node.branch_side,
+                    branch_side_locked: node.branch_side_locked,
+                    branch_layout: node.branch_layout,
+                    branch_offset: node.branch_offset,
                     #[cfg(any(feature = "shoal", feature = "force"))]
                     container: node.container,
                     #[cfg(any(feature = "shoal", feature = "force"))]
@@ -278,7 +298,13 @@ impl PreparedRun {
                 });
             }
         };
-        if scoped {
+        let need_edges = request.compute_edge_routes
+            || match &request.algorithm {
+                LayoutAlgorithm::Tree(options) => options.source != TreeSource::BranchHierarchy,
+                LayoutAlgorithm::Radial(options) => options.source != TreeSource::BranchHierarchy,
+                _ => true,
+            };
+        if need_edges && scoped && source.index_capabilities().node_edges {
             let mut ids = BTreeSet::new();
             for node in &prepared {
                 let mut result = Ok(());
@@ -297,7 +323,7 @@ impl PreparedRun {
                     add_edge(edge);
                 }
             }
-        } else if !visible.is_empty() {
+        } else if need_edges && !visible.is_empty() {
             visit_edges(source, work, add_edge)?;
         }
 
@@ -310,6 +336,7 @@ impl PreparedRun {
                 group_padding: constraints.group_padding,
                 nodes: prepared,
                 edges,
+                compute_edge_routes: request.compute_edge_routes,
                 anchor: constraints.anchor_node,
                 scoped,
             },
@@ -370,7 +397,12 @@ impl PreparedRun {
         let mut nodes_out = Vec::with_capacity(nodes.len());
         for (node, center, size) in nodes {
             let geometry_error = || LayoutError::InvalidNodeGeometry(node.id);
-            let pos = if node.pinned || self.input.anchor == Some(node.id) {
+            // Preserve exact authored coordinates, including subpixel roots whose
+            // position would lose precision on a round trip through the card center.
+            let unchanged = matches!(placements.frame, CoordinateFrame::PreserveCanvasCoordinates)
+                && size == node.size
+                && center == node.current_center;
+            let pos = if unchanged || node.pinned || self.input.anchor == Some(node.id) {
                 node.pos
             } else {
                 let pos = center
@@ -413,6 +445,7 @@ impl PreparedRun {
             nodes: nodes_out,
             edge_routes,
             bounds,
+            resolved_sides: placements.resolved_sides,
             solved_containers: placements.sizes.into_keys().collect(),
             ..LayoutResult::default()
         })
@@ -487,34 +520,40 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
         return Ok(Some(Cow::Owned(BTreeSet::new())));
     }
     work.charge(roots.len())?;
-    let mut result = Ok(());
+    let indexed = source.index_capabilities().branch_children;
     let mut children = HashMap::<_, Vec<_>>::new();
-    source.for_each_node(&mut |node| {
-        if result.is_ok() {
-            result = work.charge(1);
-            if result.is_ok()
-                && let Some(parent) = node.branch_parent
-            {
-                children.entry(parent).or_default().push(node.id);
+    if !indexed {
+        let mut result = Ok(());
+        source.for_each_node(&mut |node| {
+            if result.is_ok() {
+                result = work.charge(1);
+                if result.is_ok()
+                    && let Some(parent) = node.branch_parent
+                {
+                    children.entry(parent).or_default().push(node.id);
+                }
             }
-        }
-    });
-    result?;
-
-    let mut pending: Vec<_> = roots
+        });
+        result?;
+    }
+    let mut pending: VecDeque<_> = roots
         .iter()
         .copied()
         .filter(|&id| source.node(id).is_some())
         .collect();
-    let mut nodes = BTreeSet::new();
-    while let Some(node) = pending.pop() {
+    let mut visited = HashSet::new();
+    while let Some(node) = pending.pop_front() {
         work.charge(1)?;
-        if nodes.insert(node)
-            && let Some(mut children) = children.remove(&node)
-        {
-            pending.append(&mut children);
+        if !visited.insert(node) {
+            continue;
+        }
+        if indexed {
+            source.for_each_branch_child(Some(node), &mut |child| pending.push_back(child));
+        } else if let Some(ids) = children.remove(&node) {
+            pending.extend(ids);
         }
     }
+    let nodes = visited.into_iter().collect();
     Ok(Some(Cow::Owned(nodes)))
 }
 

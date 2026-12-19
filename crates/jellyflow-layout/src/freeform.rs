@@ -46,7 +46,7 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
     )?;
     placements_from_centers(
         centers,
-        &input.edges,
+        input.route_edges(),
         CoordinateFrame::PreserveCanvasCoordinates,
     )
 }

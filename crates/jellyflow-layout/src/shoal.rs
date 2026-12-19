@@ -16,7 +16,7 @@ use crate::projection::{
 use crate::work::WorkBudget;
 use crate::{
     EdgeRouteRequest, EdgeRouteResult, LayoutDirection, LayoutEdgeRoute, LayoutError,
-    LayoutGeometry,
+    LayoutGeometry, ShoalOptions,
 };
 
 /// Reusable Shoal DAG solver storage for repeated layout passes.
@@ -29,16 +29,22 @@ impl ShoalScratch {
     pub(crate) fn solve(
         &mut self,
         input: &PreparedInput,
-        swimlanes: &[NodeId],
+        options: &ShoalOptions,
         work: &mut WorkBudget,
     ) -> Result<Placements, LayoutError> {
-        solve(input, swimlanes, work, |graph, options, work| {
-            if graph.nodes.is_empty() && graph.groups.is_empty() {
-                return Ok(kernel::LayoutGeometry::default());
-            }
-            kernel::layout_geometry_with_control(graph, options, &mut self.solver, work)
-                .map_err(map_error)
-        })
+        solve(
+            input,
+            &options.swimlane_order,
+            options.include_branch_hierarchy,
+            work,
+            |graph, options, work| {
+                if graph.nodes.is_empty() && graph.groups.is_empty() {
+                    return Ok(kernel::LayoutGeometry::default());
+                }
+                kernel::layout_geometry_with_control(graph, options, &mut self.solver, work)
+                    .map_err(map_error)
+            },
+        )
     }
 }
 
@@ -48,7 +54,7 @@ pub(crate) fn card_grid(
 ) -> Result<Placements, LayoutError> {
     use kernel::card_grid::{CardGridLayout, CardGridOptions};
 
-    solve(input, &[], work, |graph, options, work| {
+    solve(input, &[], false, work, |graph, options, work| {
         let result = kernel::card_grid::layout(graph, options, CardGridOptions::default(), work)
             .map_err(map_error)?;
         match result {
@@ -67,6 +73,7 @@ pub(crate) fn card_grid(
 fn solve(
     input: &PreparedInput,
     swimlanes: &[NodeId],
+    include_branches: bool,
     work: &mut WorkBudget,
     run: impl FnOnce(
         &kernel::Graph,
@@ -74,7 +81,7 @@ fn solve(
         &mut WorkBudget,
     ) -> Result<kernel::LayoutGeometry, LayoutError>,
 ) -> Result<Placements, LayoutError> {
-    let mut projected = CompoundGraph::prepare(input, swimlanes, work)?;
+    let mut projected = CompoundGraph::prepare(input, swimlanes, include_branches, work)?;
     projected.graph.direction = match input.direction {
         LayoutDirection::TopToBottom => kernel::Direction::Down,
         LayoutDirection::BottomToTop => kernel::Direction::Up,
@@ -103,6 +110,7 @@ impl<'a> CompoundGraph<'a> {
     fn prepare(
         input: &'a PreparedInput,
         swimlanes: &[NodeId],
+        include_branches: bool,
         work: &mut WorkBudget,
     ) -> Result<Self, LayoutError> {
         work.charge(input.nodes.len())?;
@@ -211,11 +219,31 @@ impl<'a> CompoundGraph<'a> {
             spec.target_port = port_hint(edge.ports.1, size_of(spec.target));
             graph.edges.push(spec);
         }
+        // Keep authored edges as a prefix. Virtual links have no document ID or route.
+        if include_branches {
+            work.charge(input.nodes.len())?;
+            let authored: HashSet<_> = input
+                .edges
+                .iter()
+                .filter(|edge| edge.kind != jellyflow::EdgeKind::Reference)
+                .map(|edge| (edge.source, edge.target))
+                .collect();
+            for node in &input.nodes {
+                if let Some(parent) = node.branch_parent
+                    && let Some(&source) = endpoints.get(&parent)
+                    && !authored.contains(&(parent, node.id))
+                {
+                    graph
+                        .edges
+                        .push(kernel::EdgeSpec::new(source, endpoints[&node.id]));
+                }
+            }
+        }
         Ok(Self {
             graph,
             nodes,
             groups,
-            edges: &input.edges,
+            edges: input.route_edges(),
         })
     }
 
@@ -225,21 +253,18 @@ impl<'a> CompoundGraph<'a> {
         separation: f64,
         work: &mut WorkBudget,
     ) -> Result<Placements, LayoutError> {
-        if let Some(cut) = solved.truncated_routes.first() {
-            let edge = self
-                .edges
-                .get(cut.edge.0 as usize)
-                .ok_or_else(|| {
-                    LayoutError::AlgorithmFailed("Shoal returned an unknown truncated edge".into())
-                })?
-                .id;
+        if let Some(edge) = solved
+            .truncated_routes
+            .iter()
+            .find_map(|cut| self.edges.get(cut.edge.0 as usize).map(|edge| edge.id))
+        {
             return Err(LayoutError::AlgorithmFailed(format!(
                 "Shoal truncated the route for edge {edge} at a container boundary"
             )));
         }
         if self.nodes.len() != solved.nodes.len()
             || self.groups.len() != solved.groups.len()
-            || self.edges.len() != solved.edges.len()
+            || self.graph.edges.len() != solved.edges.len()
         {
             return Err(LayoutError::AlgorithmFailed(
                 "Shoal returned incomplete geometry".into(),

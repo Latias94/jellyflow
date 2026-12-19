@@ -80,11 +80,40 @@ pub enum TreeSource {
     BranchWithFlowFallback,
 }
 
+/// How to position independent trees on the canvas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TreeForestPolicy {
+    #[default]
+    PackComponents,
+    /// Keep each root at its authored position unless a descendant is anchored.
+    PreserveRootPositions,
+}
+
+/// Which children of a bilateral root may change wings during layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BilateralBalancePolicy {
+    /// Balance only children without a concrete side.
+    #[default]
+    KeepExistingSide,
+    /// Preserve only locked concrete sides.
+    RebalanceUnlocked,
+    RebalanceAll,
+}
+
 /// Non-layered tree placement with variable node sizes. All distances are in canvas units.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct TreeOptions {
     pub mode: TreeMode,
+    pub forest_policy: TreeForestPolicy,
+    pub balance_policy: BilateralBalancePolicy,
+    /// Apply authored subtree displacements after contour placement.
+    pub apply_branch_offsets: bool,
     pub source: TreeSource,
     pub node_gap: f32,
     /// Separation along the growth axis, or indentation in [`TreeMode::IndentOutline`].
@@ -106,6 +135,9 @@ impl TreeOptions {
     pub const fn new(mode: TreeMode) -> Self {
         Self {
             mode,
+            forest_policy: TreeForestPolicy::PackComponents,
+            balance_policy: BilateralBalancePolicy::KeepExistingSide,
+            apply_branch_offsets: true,
             source: TreeSource::BranchHierarchy,
             node_gap: 48.0,
             rank_gap: 80.0,
@@ -118,6 +150,24 @@ impl TreeOptions {
     #[must_use]
     pub const fn with_source(mut self, source: TreeSource) -> Self {
         self.source = source;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_forest_policy(mut self, policy: TreeForestPolicy) -> Self {
+        self.forest_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_balance_policy(mut self, policy: BilateralBalancePolicy) -> Self {
+        self.balance_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_apply_branch_offsets(mut self, enabled: bool) -> Self {
+        self.apply_branch_offsets = enabled;
         self
     }
 
@@ -219,6 +269,9 @@ pub struct ShoalOptions {
     pub margin: CanvasSize,
     /// Include standalone, unconnected frames in whole-canvas placement.
     pub include_containers: bool,
+    /// Add missing branch links as solver-only DAG edges.
+    #[serde(default)]
+    pub include_branch_hierarchy: bool,
     /// Physical order of distinct root lanes. When set, it must cover every root frame, and each
     /// participating card must belong to a lane.
     pub swimlane_order: Vec<NodeId>,
@@ -231,12 +284,19 @@ impl Default for ShoalOptions {
             spacing: LayoutSpacing::default(),
             margin: DEFAULT_MARGIN,
             include_containers: false,
+            include_branch_hierarchy: false,
             swimlane_order: Vec::new(),
         }
     }
 }
 
 impl ShoalOptions {
+    #[must_use]
+    pub const fn with_include_branch_hierarchy(mut self, enabled: bool) -> Self {
+        self.include_branch_hierarchy = enabled;
+        self
+    }
+
     #[must_use]
     pub fn with_swimlane_order(mut self, lanes: impl IntoIterator<Item = NodeId>) -> Self {
         self.swimlane_order = lanes.into_iter().collect();
@@ -336,7 +396,8 @@ impl LayoutScope {
 #[non_exhaustive]
 pub struct LayoutConstraints {
     /// Pins keep authored positions, and pinned containers keep their bounds. Radial, Freeform,
-    /// and Force support participating pins. Other solvers return [`crate::LayoutError::UnsupportedPin`]
+    /// and Force support arbitrary pins. Tree supports component roots. Other solvers return
+    /// [`crate::LayoutError::UnsupportedPin`]
     /// for a participating pin. Pins outside the placement scope still protect frames during fitting.
     pub pinned_nodes: BTreeSet<NodeId>,
     /// Keep this exact authored position. A frame used as an anchor can grow around that position.
@@ -391,7 +452,7 @@ impl LayoutBudget {
 }
 
 /// Inputs for one layout pass. The default is a right-facing branch tree.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutRequest {
     pub algorithm: LayoutAlgorithm,
@@ -399,6 +460,21 @@ pub struct LayoutRequest {
     pub scope: LayoutScope,
     pub constraints: LayoutConstraints,
     pub budget: LayoutBudget,
+    /// Emit route hints. Hierarchy-only tree and radial passes can skip edge reads entirely.
+    pub compute_edge_routes: bool,
+}
+
+impl Default for LayoutRequest {
+    fn default() -> Self {
+        Self {
+            algorithm: LayoutAlgorithm::default(),
+            geometry: LayoutGeometry::default(),
+            scope: LayoutScope::default(),
+            constraints: LayoutConstraints::default(),
+            budget: LayoutBudget::default(),
+            compute_edge_routes: true,
+        }
+    }
 }
 
 impl LayoutRequest {
@@ -460,6 +536,12 @@ impl LayoutRequest {
     #[must_use]
     pub fn with_constraints(mut self, constraints: LayoutConstraints) -> Self {
         self.constraints = constraints;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_edge_routes(mut self, enabled: bool) -> Self {
+        self.compute_edge_routes = enabled;
         self
     }
 
