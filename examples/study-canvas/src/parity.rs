@@ -1,0 +1,441 @@
+//! End-to-end study workflow over the same document and drop handler as the native canvas.
+pub mod model;
+
+use jellyflow::{
+    ApplyOutcome, BranchSide, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CanvasSize,
+    ChangeBatch, DropCommitOutcome, DropIntent, DropPreview, DropRequest, Edge, EdgeAnchor, EdgeId,
+    EdgeKind, EdgeRoute, ExternalDragInput, Graph, GraphCommandTarget, GraphId, GraphSource,
+    InputContext, KeySample, LogicalKey, ModifiersState, Node, NodeId, NodeSizing, PointerButton,
+    PointerSample, Port, PortDirection, PortId, ToolMode, ViewPoint, ViewSize,
+};
+use jellyflow_layout::LayoutScratch;
+use jellyflow_mindmap::{
+    CollectorTarget, MindmapCommand, PendingNodeSpec, apply_mindmap_command, compact_view_for_fold,
+    plan_ghost_slot,
+};
+use model::{
+    AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyLayout, StudyStore,
+};
+
+const SCREEN: ViewSize = ViewSize::new(1200., 800.);
+const SIZE: CanvasSize = CanvasSize::new(120., 80.);
+
+fn id(n: u64) -> NodeId {
+    NodeId::from_u64(n)
+}
+
+fn topic(n: u64, x: f32, y: f32) -> Node<StudyCard> {
+    let mut node = Node::new(
+        "study.card",
+        CanvasPoint::new(x, y),
+        StudyCard::topic(format!("Topic {n}"), "", AccentColor::Indigo),
+    )
+    .with_sizing(NodeSizing::fixed(SIZE.width, SIZE.height));
+    node.id = id(n);
+    node
+}
+
+fn pointer(x: f32, y: f32) -> PointerSample {
+    PointerSample::new(
+        ViewPoint::new(x, y),
+        PointerButton::Left,
+        ModifiersState::default(),
+        SCREEN,
+        0.,
+        1,
+    )
+}
+
+fn children(store: &StudyStore, parent: NodeId) -> Vec<NodeId> {
+    let mut ids = Vec::new();
+    store.for_each_branch_child(Some(parent), &mut |child| ids.push(child));
+    ids
+}
+
+fn command(store: &mut StudyStore, layout: &StudyLayout, command: MindmapCommand) {
+    let outcome = apply_mindmap_command(
+        store.document_mut(),
+        &layout.mode.policy(),
+        &layout.geometry(),
+        &mut LayoutScratch::default(),
+        &command,
+        |spec| topic(spec.id.as_u128() as u64, 0., 0.),
+    )
+    .unwrap();
+    assert!(!matches!(outcome, ApplyOutcome::Rejected(_)));
+}
+
+#[test]
+fn study_mindmap_parity() {
+    let (root, left, right, other) = (id(1), id(2), id(3), id(4));
+    let mut graph = Graph::new();
+    graph.id = GraphId::from_u64(1);
+    graph.add_node(topic(1, 450., 260.));
+    let mut source = topic(2, 180., 260.)
+        .with_branch_parent(root, 10)
+        .with_branch_side(BranchSide::Left);
+    source.data = StudyCard::excerpt_card(
+        "Source",
+        "Quote",
+        "Annotation",
+        "p. 2",
+        "two",
+        AccentColor::Teal,
+        &["tag"],
+    );
+    graph.add_node(source);
+    let mut target = topic(3, 750., 260.)
+        .with_branch_parent(root, 20)
+        .with_branch_side(BranchSide::Right);
+    target.data = StudyCard::excerpt_card(
+        "Target",
+        "Original",
+        "Prior",
+        "p. 1",
+        "one",
+        AccentColor::Rose,
+        &[],
+    );
+    graph.add_node(target);
+    graph.add_node(topic(4, 0., 0.));
+    graph.add_node(topic(5, 10., 180.).with_branch_parent(left, 20));
+    graph.add_node(topic(6, 10., 380.).with_branch_parent(left, 10));
+    let mut port = Port::new(left, "reference", PortDirection::Out);
+    port.id = PortId::from_u64(1);
+    let port = graph.add_port(port);
+    let mut link = Edge::reference(left, right);
+    link.id = EdgeId::from_u64(1);
+    link.source_anchor = EdgeAnchor::Port(port);
+    link.label = Some("citation".into());
+    link.route = EdgeRoute::Polyline;
+    link.waypoints = vec![CanvasPoint::new(320., 580.)];
+    let link = graph.add_edge(link);
+    let mut layout = StudyLayout::new(root);
+    let mut store = StudyStore::new(graph.clone());
+    let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+    let mut context = InputContext::default();
+    context.has_keyboard_focus = true;
+    let mount = engine.begin_frame(&store, SCREEN);
+    engine.finish_frame(&store, mount, []);
+
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(240., 300.)),
+        context,
+    );
+    let end = pointer(800., 264.);
+    let mut slot = None;
+    engine.dispatch_with_handlers(
+        &mut store,
+        CanvasInput::PointerMove(end),
+        context,
+        |store, view, preview, roots| {
+            assert!(matches!(
+                preview.intent,
+                DropIntent::InsertSibling {
+                    side: Some(BranchSide::Right),
+                    ..
+                }
+            ));
+            slot = plan_ghost_slot(
+                store,
+                view,
+                &layout.mode.policy(),
+                preview,
+                roots,
+                &mut LayoutScratch::default(),
+            );
+            slot.clone()
+        },
+        |_, _| unreachable!(),
+    );
+    let slot = slot.unwrap();
+    assert_eq!(engine.drop_probe_pos(right), Some(graph.nodes[&right].pos));
+    assert_eq!(store.graph(), &graph);
+    let result = engine.dispatch_with_drop_handler(
+        &mut store,
+        CanvasInput::PointerUp(end),
+        context,
+        |store, request| store.handle_drop(request, &layout, &[], |_| SIZE),
+    );
+    assert!(matches!(
+        result.apply_outcome,
+        Some(ApplyOutcome::Applied(_))
+    ));
+    assert_eq!(store.card(left).unwrap().branch_side, BranchSide::Right);
+    assert_eq!(store.card(left).unwrap().pos, slot[&left]);
+    assert!(store.card(left).unwrap().pos.x > store.card(root).unwrap().pos.x);
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+    assert!(!store.document().can_undo());
+
+    for cut in [false, true] {
+        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mount = engine.begin_frame(&store, SCREEN);
+        engine.finish_frame(&store, mount, []);
+        assert_eq!(engine.view().structural_route(right).unwrap().parent, root);
+        let effects = if cut {
+            engine.set_tool_mode(ToolMode::Cut);
+            engine.dispatch(
+                &mut store,
+                CanvasInput::PointerDown(pointer(700., 250.)),
+                context,
+            );
+            engine.dispatch(
+                &mut store,
+                CanvasInput::PointerMove(pointer(700., 350.)),
+                context,
+            );
+            engine.dispatch(
+                &mut store,
+                CanvasInput::PointerUp(pointer(700., 350.)),
+                context,
+            )
+        } else {
+            engine.dispatch(
+                &mut store,
+                CanvasInput::PointerDown(pointer(700., 300.)),
+                context,
+            );
+            engine.dispatch(
+                &mut store,
+                CanvasInput::PointerUp(pointer(700., 300.)),
+                context,
+            );
+            engine.dispatch(
+                &mut store,
+                CanvasInput::Key(KeySample::new(LogicalKey::Delete, Default::default())),
+                context,
+            )
+        };
+        assert!(
+            effects
+                .events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::BranchesDetached { nodes } if nodes == &[right]))
+        );
+        assert_eq!(store.card(right).unwrap().branch_parent, None);
+        let mut reflowed = store.graph().clone();
+        let changes = layout.layout_changes(&reflowed, None, None).unwrap();
+        crate::model::apply_geometry_changes(&mut reflowed, changes);
+        let reflowed = StudyStore::new(reflowed);
+        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mount = engine.begin_frame(&reflowed, SCREEN);
+        engine.finish_frame(&reflowed, mount, []);
+        assert!(engine.view().structural_route(right).is_none());
+        assert!(store.undo());
+        assert_eq!(store.graph(), &graph);
+    }
+
+    let request = DropRequest::new(
+        DropPreview::new(DropIntent::MergeInto { target: right }, Some(right), None),
+        vec![left],
+        vec![left, id(5), id(6)],
+        CanvasPoint::default(),
+        CanvasPoint::default(),
+        None,
+        ChangeBatch::default(),
+    );
+    assert!(matches!(
+        store.handle_drop(request, &layout, &[], |_| SIZE),
+        DropCommitOutcome::Committed {
+            semantic_completed: true,
+            ..
+        }
+    ));
+    let merged = &store.card(right).unwrap().data;
+    assert_eq!(merged.passage_ids().collect::<Vec<_>>(), ["one", "two"]);
+    assert!(merged.note.contains("Prior") && merged.note.contains("Annotation"));
+    assert_eq!(children(&store, right), [id(6), id(5)]);
+    assert_eq!(store.graph().ports[&port].node, right);
+    let mut expected = graph.edges[&link].clone();
+    expected.source = right;
+    assert_eq!(store.graph().edges[&link], expected);
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+    assert!(!store.document().can_undo());
+
+    let mut collector = CollectorTarget::new(other);
+    for n in 10..20 {
+        let mut spec = PendingNodeSpec::new(id(n), SIZE);
+        spec.sizing = NodeSizing::fixed_width(120.);
+        let insert = collector
+            .next_command(&store, &layout.mode.policy(), spec)
+            .unwrap();
+        let passage = ReaderPassage {
+            id: format!("p{n}"),
+            section: "Reading".into(),
+            page_ref: format!("p. {n}"),
+            title: format!("Excerpt {n}"),
+            quote: format!("Text {n}"),
+            accent: AccentColor::Teal,
+        };
+        let result = apply_mindmap_command(
+            store.document_mut(),
+            &layout.mode.policy(),
+            &layout.geometry(),
+            &mut LayoutScratch::default(),
+            &insert,
+            |_| passage.excerpt_node(CanvasPoint::default()),
+        )
+        .unwrap();
+        assert!(matches!(result, ApplyOutcome::Applied(_)));
+        assert_eq!(
+            store.card(id(n)).unwrap().data.sources[0].passage_id,
+            passage.id
+        );
+        collector.after_sibling = Some(id(n));
+    }
+    assert_eq!(
+        children(&store, other),
+        (10..20).map(id).collect::<Vec<_>>()
+    );
+    assert!((10..20).all(|n| store.card(id(n)).unwrap().branch_parent == Some(other)));
+
+    assert_eq!(store.card(other).unwrap().pos, CanvasPoint::new(0., 0.));
+    let mut spec = PendingNodeSpec::new(id(7), SIZE);
+    spec.sizing = NodeSizing::fixed_width(120.);
+    command(
+        &mut store,
+        &layout,
+        MindmapCommand::InsertChild {
+            parent: root,
+            new_node: spec,
+            side: None,
+        },
+    );
+    assert_eq!(store.card(other).unwrap().pos, CanvasPoint::new(0., 0.));
+    let wings = |store: &StudyStore| {
+        children(store, root)
+            .into_iter()
+            .map(|id| (id, store.card(id).unwrap().branch_side))
+            .collect::<Vec<_>>()
+    };
+    let before = wings(&store);
+    assert_ne!(store.card(id(7)).unwrap().branch_side, BranchSide::Auto);
+    assert!(!store.card(id(7)).unwrap().branch_side_locked);
+    layout.sizes.insert(id(7), CanvasSize::new(120., 640.));
+    command(
+        &mut store,
+        &layout,
+        MindmapCommand::ReflowOnSizeChange {
+            changed_nodes: vec![id(7)],
+            anchor: None,
+        },
+    );
+    assert_eq!(wings(&store), before);
+    assert_eq!(store.card(other).unwrap().pos, CanvasPoint::new(0., 0.));
+
+    layout.mode = ActiveLayout::ShoalDag;
+    let changes = layout.layout_changes(store.graph(), None, None).unwrap();
+    store.document_mut().apply_changes(&changes).unwrap();
+    for node in store.graph().nodes.values() {
+        if let Some(parent) = node.branch_parent {
+            assert!(node.pos.x > store.card(parent).unwrap().pos.x);
+        }
+    }
+    assert_eq!(store.graph().edges.len(), 1);
+    assert_eq!(store.graph().edges[&link].kind, EdgeKind::Reference);
+}
+
+#[test]
+fn external_excerpt_is_created_or_merged_exactly_once() {
+    let mut graph = Graph::new();
+    let root = graph.add_node(topic(1, 400., 180.));
+    let passage = ReaderPassage {
+        id: "p1".into(),
+        section: "Reading".into(),
+        page_ref: "p. 1".into(),
+        title: "Excerpt".into(),
+        quote: "Text".into(),
+        accent: AccentColor::Teal,
+    };
+    let layout = StudyLayout::new(root);
+    for merge in [false, true] {
+        let mut store = StudyStore::new(graph.clone());
+        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mut sample = pointer(510., 220.);
+        sample.modifiers.alt = merge;
+        let context = InputContext::default();
+        engine.dispatch(
+            &mut store,
+            CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+                payload_id: passage.id.clone(),
+                sample,
+            }),
+            context,
+        );
+        let result = engine.dispatch_with_drop_handler(
+            &mut store,
+            CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
+            context,
+            |store, request| {
+                store.handle_drop(request, &layout, std::slice::from_ref(&passage), |_| SIZE)
+            },
+        );
+        assert!(result.drop_handled);
+        assert_eq!(
+            result
+                .events
+                .iter()
+                .filter(|e| matches!(e, CanvasEvent::DropCommitted { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(store.graph().nodes.len(), if merge { 1 } else { 2 });
+        let target = if merge {
+            root
+        } else {
+            children(&store, root)[0]
+        };
+        assert_eq!(
+            store
+                .card(target)
+                .unwrap()
+                .data
+                .passage_ids()
+                .collect::<Vec<_>>(),
+            ["p1"]
+        );
+        assert!(store.undo());
+        assert_eq!(store.graph(), &graph);
+        assert!(!store.document().can_undo());
+    }
+}
+
+#[test]
+fn folding_compacts_the_visible_tree_without_document_edits() {
+    let seed = model::build_initial_study_workspace();
+    let store = seed.store;
+    let revisions = store.document().revisions();
+    let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+    engine.sync(&store);
+    let root = seed.root_id;
+    let branch = seed.foldable_branch_id;
+    let policy = ActiveLayout::Bilateral.policy();
+    let mut scratch = LayoutScratch::default();
+    let expanded =
+        compact_view_for_fold(&store, engine.view(), &policy, root, &mut scratch).unwrap();
+    assert!(engine.set_view_collapsed(&store, branch, Some(true)));
+    let compact =
+        compact_view_for_fold(&store, engine.view(), &policy, root, &mut scratch).unwrap();
+    assert!(compact[&branch].y < expanded[&branch].y);
+    let pos = compact[&branch];
+    engine.set_view_layout_overrides(root, compact, true);
+    assert_eq!(engine.view().view_resting_pos(branch), Some(pos));
+    assert!(
+        engine
+            .view()
+            .branch_children(Some(branch))
+            .iter()
+            .all(|&id| !engine.view().is_node_effectively_visible(id))
+    );
+    engine.set_view_collapsed(&store, branch, Some(false));
+    engine.clear_view_layout_overrides(Some(root), true);
+    assert_eq!(
+        engine.view().view_resting_pos(branch),
+        Some(store.card(branch).unwrap().pos)
+    );
+    assert_eq!(store.document().revisions(), revisions);
+    assert!(!store.document().can_undo());
+}

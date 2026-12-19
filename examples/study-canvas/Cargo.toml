@@ -16,4 +16,9 @@ gpui-kit = { version = "1.0.0", default-features = false, features = ["component
 jellyflow = { path = "../../crates/jellyflow" }
 jellyflow-gpui-kit = { path = "../../crates/jellyflow-gpui-kit", default-features = false }
 jellyflow-layout = { path = "../../crates/jellyflow-layout" }
+jellyflow-mindmap = { path = "../../crates/jellyflow-mindmap" }
 rustc-hash = "2"
+
+[[test]]
+name = "study_mindmap_parity"
+path = "src/parity.rs"

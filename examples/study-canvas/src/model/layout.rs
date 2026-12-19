@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jellyflow::{CanvasSize, Graph, GraphChange, NodeId};
+use jellyflow::{BranchLayoutMode, CanvasSize, Graph, GraphChange, NodeId};
 use jellyflow_layout::{
-    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutAlgorithm,
-    LayoutApplyOptions, LayoutConstraints, LayoutError, LayoutGeometry, LayoutRequest, LayoutScope,
-    LayoutSpacing, ShoalOptions, TreeMode, TreeOptions, fit_containers, layout,
+    BilateralBalancePolicy, ContainerFitGeometry, ContainerFitMode, ContainerFitOptions,
+    GroupPadding, LayoutAlgorithm, LayoutApplyOptions, LayoutConstraints, LayoutError,
+    LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, ShoalOptions, TreeForestPolicy,
+    TreeMode, TreeOptions, fit_containers, layout,
 };
+use jellyflow_mindmap::MindmapPolicy;
 
 use super::StudyCard;
 
@@ -32,18 +34,43 @@ pub enum ActiveLayout {
 }
 
 impl ActiveLayout {
+    pub fn orientation(self) -> BranchLayoutMode {
+        match self {
+            Self::Bilateral => BranchLayoutMode::Bilateral,
+            Self::Right | Self::ShoalDag => BranchLayoutMode::Right,
+            Self::Outline => BranchLayoutMode::IndentOutline,
+        }
+    }
+
+    pub fn policy(self) -> MindmapPolicy {
+        let mut policy = MindmapPolicy::default();
+        policy.default_layout = self.orientation();
+        policy.default_card_size = CARD_SIZE;
+        policy.spacing = SPACING;
+        policy.container_fit = Some(ContainerFitOptions::new(
+            ContainerFitMode::Tight,
+            FRAME_PADDING,
+        ));
+        policy
+    }
+
     fn algorithm(self) -> LayoutAlgorithm {
         let mode = match self {
             Self::Bilateral => TreeMode::Bilateral,
             Self::Right => TreeMode::Right,
             Self::Outline => TreeMode::IndentOutline,
             Self::ShoalDag => {
-                let mut options = ShoalOptions::default();
+                let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
                 options.spacing = SPACING;
                 return LayoutAlgorithm::Shoal(options);
             }
         };
-        LayoutAlgorithm::Tree(TreeOptions::new(mode).with_gaps(SPACING.nodesep, SPACING.ranksep))
+        LayoutAlgorithm::Tree(
+            TreeOptions::new(mode)
+                .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
+                .with_balance_policy(BilateralBalancePolicy::KeepExistingSide)
+                .with_gaps(SPACING.nodesep, SPACING.ranksep),
+        )
     }
 }
 
@@ -60,6 +87,12 @@ impl StudyLayout {
             mode: ActiveLayout::default(),
             sizes: BTreeMap::new(),
         }
+    }
+
+    pub fn geometry(&self) -> LayoutGeometry {
+        LayoutGeometry::default()
+            .with_default_node_size(CARD_SIZE)
+            .with_node_sizes(self.sizes.clone())
     }
 
     pub fn layout_changes(
@@ -83,25 +116,17 @@ impl StudyLayout {
             })
             .map(|n| n.id)
             .collect();
-        let Some(first_root) = roots.first().copied() else {
+        if roots.is_empty() {
             return Ok(Vec::new());
-        };
-        let mut sizes = self.sizes.clone();
-        sizes.extend(new_size);
-        let geometry = LayoutGeometry::default()
-            .with_default_node_size(CARD_SIZE)
-            .with_node_sizes(sizes);
+        }
+        let mut geometry = self.geometry();
+        geometry.node_sizes.extend(new_size);
         let mut constraints = LayoutConstraints::default();
-        constraints.anchor_node = anchor.or_else(|| {
-            (self.mode != ActiveLayout::ShoalDag).then_some(if roots.contains(&self.root) {
-                self.root
-            } else {
-                first_root
-            })
-        });
+        constraints.anchor_node = anchor;
         let request = LayoutRequest::new(self.mode.algorithm())
             .with_scope(LayoutScope::Branches(roots))
             .with_geometry(geometry)
+            .with_edge_routes(self.mode == ActiveLayout::ShoalDag)
             .with_constraints(constraints);
         let result = layout(graph, &request)?;
         let fit = ContainerFitOptions::new(ContainerFitMode::Tight, FRAME_PADDING);
@@ -119,19 +144,6 @@ impl StudyLayout {
             ContainerFitGeometry::from_sizes(graph, &sizes).with_default_node_size(CARD_SIZE);
         let fit = ContainerFitOptions::new(ContainerFitMode::Tight, FRAME_PADDING);
         fit_containers(graph, &geometry, &fit)
-    }
-
-    pub fn reflow_and_fit(
-        &self,
-        graph: &mut Graph<StudyCard>,
-        anchor: Option<NodeId>,
-        new_size: Option<(NodeId, CanvasSize)>,
-    ) -> Result<(), LayoutError> {
-        let moves = self.layout_changes(graph, anchor, new_size)?;
-        apply_geometry_changes(graph, moves);
-        let fits = self.fit_changes(graph, new_size);
-        apply_geometry_changes(graph, fits);
-        Ok(())
     }
 }
 

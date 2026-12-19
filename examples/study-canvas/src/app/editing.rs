@@ -1,0 +1,296 @@
+use gpui_kit::{Focusable as _, Keystroke};
+use jellyflow::{KeySample, LogicalKey, ModifiersState};
+use jellyflow_mindmap::{
+    FocusScope, MindmapKeyIntent as Intent, apply_mindmap_command, navigate_branch,
+    resolve_mindmap_key,
+};
+
+use super::*;
+
+impl StudyCanvasWorkspace {
+    pub(super) fn editor_focused(&self, window: &Window, cx: &App) -> bool {
+        [&self.title_input, &self.note_input]
+            .iter()
+            .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn on_shortcut(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = key.modifiers;
+        if key.key == "f" && (mods.control || mods.platform) && !mods.alt && !mods.shift {
+            self.toggle_search(window, cx);
+        } else if key.key == "escape" && self.context_menu.take().is_some() {
+            cx.notify();
+        } else if self.editor_focused(window, cx) {
+            let ime_composing =
+                self.title_input.read(cx).is_composing() || self.note_input.read(cx).is_composing();
+            let scope = FocusScope::InlineTextEdit { ime_composing };
+            if key_intent(scope, key) != Some(Intent::ExitEdit) {
+                return;
+            }
+            self.finish_title_edit(false, window, cx);
+        } else if key.key == "escape"
+            && self.search.is_some()
+            && !self.search_input.read(cx).is_composing()
+        {
+            self.toggle_search(window, cx);
+        } else {
+            let canvas = self.canvas.read(cx);
+            let scope = if self.outline_focus.is_focused(window) {
+                FocusScope::OutlineRow
+            } else if canvas.focus_handle(cx).is_focused(window)
+                && self.canvas_mode == CanvasMode::Mindmap
+            {
+                FocusScope::CanvasNode
+            } else {
+                return;
+            };
+            let Some(node) = self
+                .active_node
+                .filter(|&node| self.store.read(cx).card(node).is_ok())
+            else {
+                return;
+            };
+            let Some(intent) = key_intent(scope, key) else {
+                return;
+            };
+            let nodes = canvas.selection().nodes.into_iter().collect();
+            match intent {
+                Intent::InsertSibling(position) => {
+                    self.add_branch(node, Some(position), window, cx)
+                }
+                Intent::InsertChild => self.add_branch(node, None, window, cx),
+                Intent::Navigate(direction) => {
+                    let next = navigate_branch(
+                        self.store.read(cx),
+                        canvas.engine().view(),
+                        &self.layout.borrow().mode.policy(),
+                        node,
+                        direction,
+                    );
+                    if let Some(next) = next {
+                        self.canvas.update(cx, |canvas, cx| {
+                            if canvas.visible_node_ids().contains(&next) {
+                                canvas.select_node(Some(next), cx);
+                            } else {
+                                canvas.focus_node(
+                                    next,
+                                    true,
+                                    Some(ViewportTransition::FAST),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                }
+                Intent::Edit => self.begin_title_edit(node, window, cx),
+                Intent::Outdent => {
+                    self.run_command(MindmapCommand::Outdent { nodes }, None, cx);
+                }
+                Intent::Indent => {
+                    self.run_command(MindmapCommand::Indent { nodes }, None, cx);
+                }
+                Intent::MoveSibling(direction) => {
+                    self.run_command(MindmapCommand::MoveSibling { node, direction }, None, cx);
+                }
+                Intent::Delete if scope == FocusScope::OutlineRow => {
+                    self.canvas
+                        .update(cx, |canvas, cx| canvas.delete_selection(window, cx));
+                }
+                Intent::CancelDragOrClearSelection if scope == FocusScope::OutlineRow => {
+                    self.canvas
+                        .update(cx, |canvas, cx| canvas.clear_selection(cx));
+                }
+                // Canvas Escape and Delete also handle live gestures and branch connectors.
+                _ => return,
+            }
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+    }
+
+    pub(super) fn add_branch(
+        &mut self,
+        anchor: NodeId,
+        position: Option<SiblingPosition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let node = chrome::new_topic(CanvasPoint::default());
+        let id = node.id;
+        let new_node = self.pending_card(&node);
+        let command = match position {
+            Some(position) => MindmapCommand::InsertSibling {
+                anchor,
+                position,
+                new_node,
+                side: None,
+            },
+            None => MindmapCommand::InsertChild {
+                parent: anchor,
+                new_node,
+                side: None,
+            },
+        };
+        if self.run_command(command, Some(node), cx) {
+            self.begin_title_edit(id, window, cx);
+        }
+    }
+
+    fn pending_card(&self, node: &Node<StudyCard>) -> PendingNodeSpec {
+        let mut spec = PendingNodeSpec::new(node.id, self.card_measurer.measure(node));
+        spec.sizing = node.sizing;
+        spec
+    }
+
+    pub(super) fn quick_add_excerpt(&mut self, index: usize, cx: &mut Context<Self>) {
+        let passage = &self.passages[index];
+        let store = self.store.read(cx);
+        let root = store
+            .card(self.root_id)
+            .ok()
+            .filter(|node| node.branch_parent.is_none())
+            .or_else(|| {
+                store
+                    .graph()
+                    .nodes
+                    .values()
+                    .find(|n| !n.is_container && !n.hidden && n.branch_parent.is_none())
+            })
+            .map(|n| n.id);
+        let parent = self
+            .active_node
+            .filter(|&id| store.card(id).is_ok())
+            .or(root);
+        let canvas = self.canvas.read(cx);
+        let size = canvas.viewport_size();
+        let pos = canvas
+            .viewport()
+            .canvas_point_at_screen(jellyflow::ViewPoint::new(
+                size.width * 0.5,
+                size.height * 0.5,
+            ))
+            .unwrap_or_default();
+        let node = passage.excerpt_node(pos);
+        let id = node.id;
+        let mut collector = parent.map(|parent| {
+            let mut target = self
+                .collector
+                .filter(|target| target.parent == parent)
+                .unwrap_or_else(|| CollectorTarget::new(parent));
+            target.fallback_root = root;
+            target
+        });
+        let command = collector.as_ref().and_then(|target| {
+            target.next_command(
+                store,
+                &self.layout.borrow().mode.policy(),
+                self.pending_card(&node),
+            )
+        });
+        if let Some(command) = command {
+            if !self.run_command(command, Some(node), cx) {
+                return;
+            }
+            if let Some(cursor) = &mut collector {
+                cursor.after_sibling = Some(id);
+            }
+            self.collector = collector;
+        } else {
+            let result = self.store.update(cx, |store, cx| {
+                let result = store
+                    .document_mut()
+                    .transaction(|tx| tx.add_node_with_ports(node, []));
+                if result.is_ok() {
+                    cx.notify();
+                }
+                result
+            });
+            if let Err(error) = result {
+                self.status_banner = format!("Could not add excerpt. {error}");
+                cx.notify();
+                return;
+            }
+        }
+        let passage = &self.passages[index];
+        self.recent_excerpts.insert(passage.id.clone(), id);
+        self.status_banner = format!(
+            "Collected “{}”. Click View to open the card.",
+            passage.title
+        );
+        cx.notify();
+    }
+
+    pub(super) fn run_command(
+        &mut self,
+        command: MindmapCommand,
+        mut node: Option<Node<StudyCard>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let policy = self.layout.borrow().mode.policy();
+        let canvas = self.canvas.read(cx);
+        let geometry = LayoutGeometry::sizes_from_view(canvas.engine().view());
+        let before = canvas.engine().capture_layout_snapshot(self.store.read(cx));
+        let result = self.store.update(cx, |store, cx| {
+            let result = apply_mindmap_command(
+                store.document_mut(),
+                &policy,
+                &geometry,
+                &mut LayoutScratch::default(),
+                &command,
+                |_| node.take().expect("insert commands supply one card"),
+            );
+            if matches!(result, Ok(ApplyOutcome::Applied(_))) {
+                cx.notify();
+            }
+            result
+        });
+        match result {
+            Ok(ApplyOutcome::Applied(_)) => {
+                self.canvas.update(cx, |canvas, cx| {
+                    canvas.sync_now(cx);
+                    cx.notify();
+                });
+                self.animate_canvas_from_snapshot(&before, cx);
+                return true;
+            }
+            Ok(ApplyOutcome::Rejected(error)) => {
+                self.status_banner = format!("Could not edit branch. {error}")
+            }
+            Err(error) => self.status_banner = format!("Could not edit branch. {error}"),
+            _ => return false,
+        }
+        cx.notify();
+        false
+    }
+}
+
+fn key_intent(scope: FocusScope, key: &Keystroke) -> Option<Intent> {
+    let logical = match key.key.as_str() {
+        "escape" => LogicalKey::Escape,
+        "enter" => LogicalKey::Enter,
+        "tab" => LogicalKey::Tab,
+        "up" => LogicalKey::ArrowUp,
+        "down" => LogicalKey::ArrowDown,
+        "left" => LogicalKey::ArrowLeft,
+        "right" => LogicalKey::ArrowRight,
+        "delete" => LogicalKey::Delete,
+        "backspace" => LogicalKey::Backspace,
+        "f2" => LogicalKey::F2,
+        _ => return None,
+    };
+    let m = key.modifiers;
+    let modifiers = ModifiersState::new(
+        m.shift,
+        m.alt,
+        m.control,
+        m.platform,
+        m.control || m.platform,
+    );
+    resolve_mindmap_key(scope, KeySample::new(logical, modifiers))
+}
