@@ -33,7 +33,6 @@ egui = "0.38.1"
 gpui = "0.3.0"
 jellyflow = { version = "0.12.0", path = "crates/jellyflow" }
 jellyflow-layout = { version = "0.12.0", path = "crates/jellyflow-layout", default-features = false }
-jellyflow-mindmap = { version = "0.12.0", path = "crates/jellyflow-mindmap" }
 manatee = "0.12.4"
 merman-layout-shoal = "0.12.4"
 rustc-hash = "2"

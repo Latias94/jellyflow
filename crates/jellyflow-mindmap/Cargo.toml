@@ -18,7 +18,7 @@ shoal = ["jellyflow-layout/shoal"]
 
 [dependencies]
 jellyflow = { workspace = true }
-jellyflow-layout = { version = "0.12.0", path = "../jellyflow-layout", default-features = false }
+jellyflow-layout = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

@@ -3471,14 +3471,15 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
             c.viewport_size(),
             &c.current_presentation(cx),
         );
-        assert_eq!(plan.fork_trunks.len(), 2);
+        // Each parent emits its horizontal stem plus vertical spine segment as deduplicated trunks.
+        assert_eq!(plan.fork_trunks.len(), 4);
         for parent in [root, a] {
             assert_eq!(
                 plan.fork_trunks
                     .iter()
                     .filter(|t| t.parent == parent)
                     .count(),
-                1
+                2
             );
         }
     });
