@@ -8,8 +8,8 @@ use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
     DropIntent, ExternalDragInput, FocusEffect, GraphChange, GraphCommandTarget, GraphId,
     HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample,
-    PointerButton, PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewRect,
-    ViewportTransform, WheelSample, pan_viewport,
+    PointerButton, PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewportTransform,
+    WheelSample, pan_viewport,
 };
 
 use crate::{ExternalDragPayload, FlowCanvasCallbacks, paint::Projection};
@@ -182,34 +182,10 @@ fn touch_owner(
     })
 }
 
-// Core captures a projection with 8 points of padding. Keep its world bounds
-// frozen and convert native motion into that projection for custom padding.
-#[derive(Clone, Copy)]
-struct MiniMapDrag {
-    panel: ViewRect,
-    padding: f32,
-    scale_ratio: f32,
-}
-
-impl MiniMapDrag {
-    fn sample(self, mut sample: PointerSample) -> PointerSample {
-        if self.scale_ratio != 1.0
-            && let Some(center) = self.panel.center()
-        {
-            let p = &mut sample.view_pos;
-            p.x = center.x + (p.x - center.x) * self.scale_ratio;
-            p.y = center.y + (p.y - center.y) * self.scale_ratio;
-        }
-        sample
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct NativeInput {
     widgets: WidgetRegions,
-    minimap_rect: Option<ViewRect>,
-    minimap_padding: f32,
-    captured_minimap: Option<MiniMapDrag>,
+    pub captured_minimap: bool,
     external: Option<DragPayload>,
     cancel_external: bool,
     last_capture: Option<(PointerSample, ViewportTransform)>,
@@ -236,7 +212,7 @@ pub(crate) struct FrameInputEffects {
 
 impl NativeInput {
     pub fn begin_external_drag(&mut self, payload: ExternalDragPayload) {
-        self.cancel_external_drag();
+        self.cancel_external |= self.external.is_some();
         self.external = Some(DragPayload {
             payload,
             entered: false,
@@ -244,7 +220,8 @@ impl NativeInput {
     }
 
     pub fn cancel_external_drag(&mut self) {
-        self.cancel_external |= self.external.take().is_some_and(|drag| drag.entered);
+        self.external = None;
+        self.cancel_external = true;
     }
 
     pub fn active_external_drag(&self) -> Option<&ExternalDragPayload> {
@@ -253,7 +230,6 @@ impl NativeInput {
 
     pub fn reset_document(&mut self, response: &Response) {
         self.widgets = WidgetRegions::default();
-        self.minimap_rect = None;
         self.reset_capture(response);
         self.external = None;
         self.cancel_external = false;
@@ -265,52 +241,8 @@ impl NativeInput {
             response.ctx.stop_dragging();
         }
         self.last_capture = None;
-        self.captured_minimap = None;
+        self.captured_minimap = false;
         self.suppress_text = false;
-    }
-
-    pub fn minimap_padding(&self) -> f32 {
-        self.captured_minimap
-            .map_or(self.minimap_padding, |drag| drag.padding)
-    }
-
-    pub fn set_minimap_rect(&mut self, minimap_rect: Option<ViewRect>, padding: f32) {
-        self.minimap_rect = minimap_rect;
-        self.minimap_padding = if padding.is_finite() {
-            padding.max(0.0)
-        } else {
-            8.0
-        };
-    }
-
-    fn minimap_drag<T: GraphCommandTarget + ?Sized>(
-        &self,
-        frame: &Dispatch<'_, '_, T>,
-        sample: PointerSample,
-    ) -> Option<MiniMapDrag> {
-        let panel = self.minimap_rect?;
-        if sample.button != PointerButton::Left || !panel.contains_point(sample.view_pos) {
-            return None;
-        }
-        let padding = self.minimap_padding;
-        let scale_ratio = if padding == 8.0 {
-            1.0
-        } else {
-            use jellyflow::MiniMapProjection;
-            let world = MiniMapProjection::world_bounds(
-                frame.target,
-                frame.engine.view(),
-                &frame.engine.presentation(frame.target),
-                sample.viewport_size,
-            )?;
-            MiniMapProjection::build(world, panel, 8.0)?.scale
-                / MiniMapProjection::build(world, panel, padding)?.scale
-        };
-        Some(MiniMapDrag {
-            panel,
-            padding,
-            scale_ratio,
-        })
     }
 
     pub fn finish_frame(&mut self, widgets: WidgetRegions) {
@@ -422,10 +354,7 @@ impl NativeInput {
             self.reset_capture(response);
         }
         if std::mem::take(&mut self.cancel_external) {
-            frame.send(
-                CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
-                InputContext::default(),
-            );
+            frame.cancel_external_drag();
         }
 
         let can_claim_touch = !touch_canceled
@@ -444,11 +373,8 @@ impl NativeInput {
         }
         if touch_canceled {
             frame.send(CanvasInput::PointerLeave, InputContext::default());
-            if self.external.take().is_some_and(|drag| drag.entered) {
-                frame.send(
-                    CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
-                    InputContext::default(),
-                );
+            if self.external.take().is_some() {
+                frame.cancel_external_drag();
             }
             frame.effects.hover_pos = None;
         } else if let Some(touch) = touch.filter(|_| {
@@ -457,7 +383,9 @@ impl NativeInput {
             if touch_claimed {
                 frame.send(CanvasInput::PointerCancel, InputContext::default());
                 self.reset_capture(response);
-                self.external = None;
+                if self.external.take().is_some() {
+                    frame.cancel_external_drag();
+                }
                 response.request_focus();
             }
             let delta = touch.translation_delta;
@@ -604,34 +532,18 @@ impl NativeInput {
                             .dragged_id()
                             .is_none_or(|id| id == frame.response.id || self.widgets.owns(id))
                     {
-                        let drag = self.minimap_drag(frame, sample);
-                        let mapped = drag.map_or(sample, |d| d.sample(sample));
-                        // A click in the outer padding may map beyond the core hit box.
-                        // Capture at the real point first in that case.
-                        let down = if drag.is_some_and(|d| {
-                            !d.panel.contains_point(mapped.view_pos)
-                                || frame.occluded(mapped.view_pos)
-                        }) {
-                            sample
-                        } else {
-                            mapped
-                        };
-                        frame.send(CanvasInput::PointerDown(down), context);
+                        frame.send(CanvasInput::PointerDown(sample), context);
                         if frame.engine.captured_button().is_some() {
-                            self.captured_minimap = drag;
-                            if down.view_pos != mapped.view_pos {
-                                frame.send(CanvasInput::PointerMove(mapped), context);
-                            }
+                            self.captured_minimap = button == PointerButton::Left
+                                && frame
+                                    .engine
+                                    .minimap_panel_rect()
+                                    .is_some_and(|panel| panel.contains_point(sample.view_pos));
                             self.last_capture = Some((sample, frame.engine.viewport()));
                             self.suppress_text |= frame.effects.suppress_text;
                         }
                     } else if !pressed && frame.engine.captured_button() == Some(button) {
-                        frame.send(
-                            CanvasInput::PointerUp(
-                                self.captured_minimap.map_or(sample, |d| d.sample(sample)),
-                            ),
-                            context,
-                        );
+                        frame.send(CanvasInput::PointerUp(sample), context);
                         self.reset_capture(frame.response);
                     }
                 }
@@ -661,6 +573,9 @@ impl NativeInput {
 
     fn lose_focus<T: GraphCommandTarget + ?Sized>(&mut self, frame: &mut Dispatch<'_, '_, T>) {
         frame.send(CanvasInput::FocusLost, InputContext::default());
+        if let Some(drag) = &mut self.external {
+            drag.entered = false;
+        }
         self.reset_capture(frame.response);
         self.copy_key = false;
         self.had_focus = false;
@@ -729,10 +644,7 @@ impl NativeInput {
         {
             return;
         }
-        frame.send(
-            CanvasInput::PointerMove(self.captured_minimap.map_or(sample, |d| d.sample(sample))),
-            self.context(frame, pos),
-        );
+        frame.send(CanvasInput::PointerMove(sample), self.context(frame, pos));
         if button.is_some() {
             self.last_capture = Some((sample, frame.engine.viewport()));
         }
@@ -770,10 +682,7 @@ impl NativeInput {
                     phase: egui::TouchPhase::Cancel,
                     ..
                 } => {
-                    frame.send(
-                        CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
-                        InputContext::default(),
-                    );
+                    frame.cancel_external_drag();
                     return;
                 }
                 _ => {}
@@ -784,7 +693,14 @@ impl NativeInput {
         let pos = release.or_else(|| pointer.filter(|_| held).map(|pos| (pos, mods)));
         if let Some((pos, mods)) = pos.filter(|&(pos, _)| frame.inside_layer(pos)) {
             let sample = frame.sample(pos, PointerButton::Left, mods);
-            if !drag.entered {
+            if drag.entered {
+                if release.is_none() {
+                    frame.send(
+                        CanvasInput::ExternalDrag(ExternalDragInput::Move(sample)),
+                        context,
+                    );
+                }
+            } else {
                 drag.entered = frame.send(
                     CanvasInput::ExternalDrag(ExternalDragInput::Enter {
                         payload_id: drag.payload.id.clone(),
@@ -793,8 +709,9 @@ impl NativeInput {
                     context,
                 );
             }
-            if let Some(canvas_pos) = sample.view_pos.to_canvas_point(frame.engine.viewport())
-                && release.is_some()
+            if release.is_some()
+                && drag.entered
+                && let Some(canvas_pos) = sample.view_pos.to_canvas_point(frame.engine.viewport())
             {
                 frame.send(
                     CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
@@ -805,17 +722,11 @@ impl NativeInput {
                 }
                 return;
             }
-            if drag.entered {
-                frame.send(
-                    CanvasInput::ExternalDrag(ExternalDragInput::Move(sample)),
-                    context,
-                );
+            if release.is_some() {
+                frame.cancel_external_drag();
             }
-        } else if drag.entered {
-            frame.send(
-                CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
-                context,
-            );
+        } else {
+            frame.cancel_external_drag();
             drag.entered = false;
         }
         if held && release.is_none() {
@@ -835,7 +746,6 @@ impl NativeInput {
             .plugin::<LabelSelectionState>()
             .lock()
             .has_selection();
-        context.minimap_rect = self.captured_minimap.map(|d| d.panel).or(self.minimap_rect);
         context
     }
 
@@ -862,6 +772,13 @@ struct Dispatch<'a, 'b, T: ?Sized> {
 }
 
 impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
+    fn cancel_external_drag(&mut self) {
+        self.send(
+            CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
+            InputContext::default(),
+        );
+    }
+
     fn occluded(&self, pos: jellyflow::ViewPoint) -> bool {
         self.engine
             .occluders()

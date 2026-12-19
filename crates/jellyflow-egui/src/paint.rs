@@ -10,6 +10,7 @@ use jellyflow::{
     NodeEmphasis, PathCommand, ViewPoint, ViewRect, ViewSize, ViewportTransform, flatten_edge_path,
 };
 
+use crate::theme::finite_opacity;
 use crate::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeHalo, EdgeStyle,
     EdgeStyleTarget, FlowCanvasCallbacks, GridStyle,
@@ -88,23 +89,17 @@ pub(crate) fn background(painter: &Painter, projection: Projection, appearance: 
         | BackgroundPattern::Lines { spacing, .. }
         | BackgroundPattern::Cross { spacing, .. } => spacing,
     };
-    let step = spacing * projection.viewport.zoom;
-    if step.is_finite()
+    let legacy = appearance.background.is_none();
+    let step = if legacy { spacing.max(8.0) } else { spacing } * projection.viewport.zoom;
+    if spacing.is_finite()
+        && spacing > 0.0
+        && step.is_finite()
         && step > 0.0
-        && let Some(origin) = projection.canvas(CanvasPoint::default())
+        && projection.viewport.is_valid()
     {
-        let layer =
-            |step, alpha| grid_layer(painter, origin, pattern, appearance.theme, step, alpha);
-        if appearance.background.is_some_and(|bg| bg.fade_at_low_zoom) && step < 16.0 {
-            // Cross-fade adjacent powers of two without changing the world origin.
-            let level = (16.0 / step).log2();
-            let fine = step * level.floor().exp2();
-            let t = level.fract();
-            let weight = t * t * (3.0 - 2.0 * t);
-            layer(fine, 1.0 - weight);
-            layer(2.0 * fine, weight);
-        } else {
-            layer(step * (12.0 / step).ceil().max(1.0), 1.0);
+        let fade = appearance.background.is_some_and(|bg| bg.fade_at_low_zoom);
+        for (step, alpha) in grid_octaves(step, legacy, fade) {
+            grid_layer(painter, projection, pattern, appearance.theme, step, alpha);
         }
     }
     if let Some(vignette) = appearance.background.and_then(|bg| bg.vignette) {
@@ -112,15 +107,34 @@ pub(crate) fn background(painter: &Painter, projection: Projection, appearance: 
     }
 }
 
+fn grid_octaves(mut step: f32, legacy: bool, fade: bool) -> [(f32, f32); 2] {
+    while step < 14.0 {
+        step *= 2.0;
+    }
+    if legacy {
+        while step > 96.0 {
+            step *= 0.5;
+        }
+    }
+    let blend = if fade {
+        let t = ((28.0 - step) / 14.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        0.0
+    };
+    [(step, 1.0 - blend), (step * 2.0, blend)]
+}
+
 fn grid_layer(
     painter: &Painter,
-    origin: Pos2,
+    projection: Projection,
     pattern: BackgroundPattern,
     theme: CanvasTheme,
     step: f32,
     alpha: f32,
 ) {
-    if !step.is_finite() || step < 1.0 || !(alpha > 0.0 && alpha <= 1.0) {
+    let alpha = finite_opacity(alpha, 0.0);
+    if !step.is_finite() || alpha == 0.0 {
         return;
     }
     let rect = painter.clip_rect();
@@ -151,22 +165,19 @@ fn grid_layer(
         Stroke::new(size, color.gamma_multiply(alpha))
     };
     // Use signed world indices so the major tier survives clipping and negative pans.
-    let ticks = |min: f32, max: f32, anchor: f32| {
-        let first = ((min - anchor) / step).ceil();
-        let start = anchor + first * step;
-        let count = ((max - min) / step).ceil() as usize;
-        (0..=count)
-            .map(move |i| {
-                let index = (first as i64).saturating_add(i as i64);
-                (
-                    start + i as f32 * step,
-                    every != 0 && index.rem_euclid(i64::from(every)) == 0,
-                )
-            })
-            .take_while(move |(pos, _)| *pos <= max)
+    let ticks = |min: f32, extent: f32, origin: f32, pan: f32| {
+        let offset = f64::from(pan) * f64::from(projection.viewport.zoom) + f64::from(origin - min);
+        let step = f64::from(step);
+        let first = -(offset / step).floor();
+        let start = offset.rem_euclid(step);
+        (0..((f64::from(extent) - start) / step).ceil() as usize).map(move |i| {
+            let major = every > 0 && (first + i as f64).rem_euclid(f64::from(every)) == 0.0;
+            (min + (start + step * i as f64) as f32, major)
+        })
     };
-    let xs = ticks(rect.left(), rect.right(), origin.x);
-    let ys = ticks(rect.top(), rect.bottom(), origin.y);
+    let pan = projection.viewport.pan;
+    let xs = ticks(rect.left(), rect.width(), projection.rect.left(), pan.x);
+    let ys = ticks(rect.top(), rect.height(), projection.rect.top(), pan.y);
     if matches!(pattern, BackgroundPattern::Lines { .. }) {
         for (x, major) in xs {
             painter.vline(x, rect.y_range(), ink(major));
@@ -196,14 +207,13 @@ fn grid_layer(
 
 fn paint_vignette(painter: &Painter, rect: Rect, vignette: BackgroundVignette) {
     let extent = vignette.extent_ratio.clamp(0.0, 0.5);
-    if !extent.is_finite() || extent == 0.0 {
+    let strength = finite_opacity(vignette.strength, 0.0);
+    if !extent.is_finite() || extent == 0.0 || strength == 0.0 {
         return;
     }
     let inner = rect.shrink2(rect.size() * extent);
     let mut mesh = egui::Mesh::default();
-    let edge = vignette
-        .color
-        .gamma_multiply(vignette.strength.clamp(0.0, 1.0));
+    let edge = vignette.color.gamma_multiply(strength);
     for (r, color) in [(rect, edge), (inner, Color32::TRANSPARENT)] {
         for corner in [
             r.left_top(),
@@ -227,6 +237,11 @@ pub(crate) struct EdgePainter {
     pub clip: Rect,
     pub appearance: CanvasAppearance,
     pub time: f64,
+    pub reduce_motion: bool,
+}
+
+fn positive(width: Option<f32>) -> Option<f32> {
+    width.filter(|w| w.is_finite() && *w > 0.0)
 }
 
 impl EdgePainter {
@@ -268,7 +283,9 @@ impl EdgePainter {
             };
             let mut start = style.color.unwrap_or(default);
             let mut end = style.target_color.unwrap_or(start);
-            let base_width = style.width.unwrap_or(self.appearance.edge_width);
+            let base_width = positive(style.width)
+                .or_else(|| positive(Some(self.appearance.edge_width)))
+                .unwrap_or(2.0);
             let mut width = base_width;
             let mut opacity = 1.0;
             if presentation.cut_edges.contains(&item.edge) {
@@ -284,7 +301,10 @@ impl EdgePainter {
                 end = blend(end, theme.accent, 0.55);
                 width += if item.selected { 1.5 } else { 0.8 };
             } else if item.emphasis == NodeEmphasis::Dimmed {
-                opacity = self.appearance.chrome.dimmed_edge_opacity.clamp(0.0, 1.0);
+                opacity = finite_opacity(
+                    self.appearance.chrome.dimmed_edge_opacity,
+                    crate::CanvasChromeStyle::default().dimmed_edge_opacity,
+                );
                 start = start.gamma_multiply(opacity);
                 end = end.gamma_multiply(opacity);
             }
@@ -301,20 +321,16 @@ impl EdgePainter {
                 marker_color: style
                     .marker_color
                     .map(|color| color.gamma_multiply(opacity)),
-                end_width: style.end_width.unwrap_or(base_width) + (width - base_width),
+                end_width: positive(style.end_width)
+                    .map_or(width, |end| end + (width - base_width)),
                 width,
                 start,
                 end,
                 dash: style.dash.unwrap_or(dashed.then_some((8.0, 5.0))),
-                phase: if style.animated {
-                    self.time * f64::from(style.speed)
-                } else {
-                    0.0
-                },
                 markers: [item.source_marker, item.target_marker],
                 target_backoff: item.target_marker_backoff_px,
             };
-            animated |= self.path(&mut shapes, path, ink) && style.animated;
+            animated |= self.path(&mut shapes, path, ink);
         }
         (shapes, animated)
     }
@@ -325,12 +341,12 @@ impl EdgePainter {
         source: &S,
         presentation: &InteractionPresentation,
         callbacks: &mut FlowCanvasCallbacks<'_, S>,
-    ) {
+    ) -> bool {
         let Some(wire) = presentation.connection_preview.as_ref() else {
-            return;
+            return false;
         };
         let Some(path) = wire.path.as_ref() else {
-            return;
+            return false;
         };
         let theme = self.appearance.theme;
         let target = EdgeStyleTarget::Wire {
@@ -355,15 +371,16 @@ impl EdgePainter {
             None => style.color.unwrap_or(theme.accent),
         };
         let mut shapes = Vec::new();
-        self.path(
+        let width = positive(style.width).unwrap_or(2.0);
+        let animated = self.path(
             &mut shapes,
             path,
             Ink {
                 style,
                 halo: style.halo.flatten(),
                 marker_color: style.marker_color,
-                end_width: style.end_width.or(style.width).unwrap_or(2.0),
-                width: style.width.unwrap_or(2.0),
+                end_width: positive(style.end_width).unwrap_or(width),
+                width,
                 start: color,
                 end: if valid.is_some() {
                     color
@@ -371,15 +388,16 @@ impl EdgePainter {
                     style.target_color.unwrap_or(color)
                 },
                 dash: style.dash.unwrap_or(Some((6.0, 4.0))),
-                phase: 0.0,
                 markers: [EdgeMarkerKind::None; 2],
                 target_backoff: 0.0,
             },
         );
         painter.extend(shapes);
+        animated
     }
 
-    fn path(&self, shapes: &mut Vec<Shape>, path: &EdgePath, ink: Ink) -> bool {
+    /// Paints the stroke and markers, returning whether the visible shaft needs another frame.
+    fn path(&self, shapes: &mut Vec<Shape>, path: &EdgePath, mut ink: Ink) -> bool {
         if !ink.width.is_finite()
             || !ink.end_width.is_finite()
             || ink.width.max(ink.end_width) <= 0.0
@@ -405,25 +423,34 @@ impl EdgePainter {
             .collect();
         let total: f32 = segments.iter().map(|segment| segment.2).sum();
         let start = ink.style.source_backoff_px.max(0.0);
-        let end = total - ink.style.target_backoff_px.max(0.0);
+        let target_backoff = ink.style.target_backoff_px.max(0.0) + ink.target_backoff.max(0.0);
+        let end = total - target_backoff;
         if !total.is_finite() || start >= end {
             return false;
         }
-        let mut visible = ribbon::paint(
-            shapes,
-            self.clip,
-            &segments,
-            &ink,
-            start,
-            end - ink.target_backoff.max(0.0),
-        );
+        ink.dash = ink
+            .dash
+            .filter(|(on, off)| (on + off).is_finite() && *on >= 1.0 && *off >= 1.0);
+        let moving = ink.dash.is_some()
+            && ink.style.animated
+            && !self.reduce_motion
+            && ink.style.speed.is_finite()
+            && ink.style.speed != 0.0;
+        let phase = if moving {
+            self.time * f64::from(ink.style.speed)
+        } else {
+            0.0
+        };
+        let has_visible_geometry =
+            ribbon::paint(shapes, self.clip, &segments, &ink, start, end, phase);
+        let animated = moving && has_visible_geometry;
         let scale = ink.style.marker_scale.unwrap_or(1.0);
         if !scale.is_finite() || scale <= 0.0 {
-            return visible;
+            return animated;
         }
         for (index, mut remaining, color, kind) in [
             (0, start, ink.start, ink.style.source_marker),
-            (1, total - end, ink.end, ink.style.target_marker),
+            (1, target_backoff, ink.end, ink.style.target_marker),
         ] {
             let kind = kind.unwrap_or(ink.markers[index]);
             if kind == EdgeMarkerKind::None {
@@ -438,7 +465,7 @@ impl EdgePainter {
                 }];
                 if remaining <= len {
                     let (tip, inside) = if index == 0 { (a, b) } else { (b, a) };
-                    visible |= marker(
+                    marker(
                         shapes,
                         self.clip,
                         kind,
@@ -452,7 +479,7 @@ impl EdgePainter {
                 remaining -= len;
             }
         }
-        visible
+        animated
     }
 }
 
@@ -465,7 +492,6 @@ struct Ink {
     start: Color32,
     end: Color32,
     dash: Option<(f32, f32)>,
-    phase: f64,
     markers: [EdgeMarkerKind; 2],
     target_backoff: f32,
 }
@@ -508,9 +534,9 @@ fn marker(
     direction: Vec2,
     color: Color32,
     scale: f32,
-) -> bool {
+) {
     if kind == EdgeMarkerKind::None || !clip.expand(17.0 * scale).contains(tip) {
-        return false;
+        return;
     }
     let unit = direction.normalized() * scale;
     let back = tip - unit * 9.0;
@@ -529,10 +555,9 @@ fn marker(
             color,
             Stroke::NONE,
         ),
-        _ => return false,
+        _ => return,
     };
     shapes.push(shape);
-    true
 }
 
 pub(crate) fn interaction(
@@ -916,29 +941,41 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             theme.flow
         };
         let opacity = if node.emphasis == NodeEmphasis::Dimmed {
-            appearance.chrome.dimmed_minimap_opacity.clamp(0.0, 1.0)
+            finite_opacity(
+                appearance.chrome.dimmed_minimap_opacity,
+                crate::CanvasChromeStyle::default().dimmed_minimap_opacity,
+            )
         } else {
             1.0
         };
         let rect = projection.screen_rect(node.rect);
         let rect = Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(2.0)));
+        let radius = if panel.node_corner_radius.is_finite() {
+            panel.node_corner_radius.max(0.0)
+        } else {
+            0.0
+        }
+        .min(rect.width().min(rect.height()) * 0.5);
         painter.rect(
             rect,
-            panel.node_corner_radius,
+            radius,
             style.fill.unwrap_or(base).gamma_multiply(opacity),
             style.border.map_or(Stroke::NONE, |color| {
                 Stroke::new(0.7, color.gamma_multiply(opacity))
             }),
             StrokeKind::Inside,
         );
-        if let Some(bar) = style.accent_bar {
-            let strip = Rect::from_min_size(
-                rect.min,
-                vec2((rect.width() * 0.2).clamp(1.0, 3.0), rect.height()),
-            );
+        if let Some(bar) = style.accent_bar
+            && rect.height() >= 4.0
+        {
+            let inset = radius.min(rect.width() * 0.25);
+            let top = if style.border.is_some() { 1.0 } else { 0.0 };
+            let strip_w = (rect.width() - 2.0 * inset).max(1.0);
+            let strip_h = (rect.height() * 0.25).clamp(1.5, 2.0);
+            let strip = Rect::from_min_size(rect.min + vec2(inset, top), vec2(strip_w, strip_h));
             painter.rect_filled(
                 strip,
-                panel.node_corner_radius.min(strip.width() * 0.5),
+                radius.min(strip_h * 0.5),
                 bar.gamma_multiply(opacity),
             );
         }
@@ -950,4 +987,69 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         Stroke::new(panel.viewport_border_width, theme.accent),
         StrokeKind::Inside,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StrokeCap;
+
+    #[test]
+    fn grid_octaves_cross_fade_at_world_aligned_thresholds() {
+        for (spacing, step, coarse) in [
+            (13.9, 27.8, 0.000606414),
+            (14.0, 14.0, 1.0),
+            (16.0, 16.0, 324.0 / 343.0),
+            (28.0, 28.0, 0.0),
+            (28.1, 28.1, 0.0),
+        ] {
+            let [(fine_step, a), (coarse_step, b)] = grid_octaves(spacing, false, true);
+            assert_eq!((fine_step, coarse_step), (step, step * 2.0));
+            assert!((b - coarse).abs() < 1e-6 && (a - (1.0 - coarse)).abs() < 1e-6);
+        }
+        assert_eq!(grid_octaves(7.0, false, false), [(14.0, 1.0), (28.0, 0.0)]);
+    }
+
+    #[test]
+    fn foldback_uses_independent_caps_at_the_same_gradient_and_taper_stop() {
+        let ink = Ink {
+            style: EdgeStyle::default().with_line_cap(StrokeCap::Butt),
+            halo: None,
+            marker_color: None,
+            width: 10.0,
+            end_width: 2.0,
+            start: Color32::RED,
+            end: Color32::BLUE,
+            dash: None,
+            markers: [EdgeMarkerKind::None; 2],
+            target_backoff: 0.0,
+        };
+        let a = pos2(10.0, 20.0);
+        let b = pos2(60.0, 20.0);
+        let mut shapes = Vec::new();
+        assert!(ribbon::paint(
+            &mut shapes,
+            Rect::EVERYTHING,
+            &[(a, b, 50.0), (b, a, 50.0)],
+            &ink,
+            0.0,
+            100.0,
+            0.0
+        ));
+        let [Shape::Mesh(mesh)] = shapes.as_slice() else {
+            panic!("missing ribbon")
+        };
+        assert_eq!(mesh.vertices.len(), 16);
+        assert_eq!(mesh.indices.len(), 36);
+        for i in [5, 6, 9, 10] {
+            let v = mesh.vertices[i];
+            assert_eq!(v.pos.distance(b), 3.0);
+            assert_eq!(v.color, blend(ink.start, ink.end, 0.5));
+        }
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            assert!(tri.iter().all(|i| *i < 8) || tri.iter().all(|i| *i >= 8));
+            let [p, q, r] = tri.map(|i| mesh.vertices[i as usize].pos);
+            assert!((q - p).x * (r - p).y - (q - p).y * (r - p).x > 0.0);
+        }
+    }
 }

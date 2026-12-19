@@ -18,16 +18,15 @@ pub(super) fn paint(
     ink: &Ink,
     start: f32,
     end: f32,
+    phase: f64,
 ) -> bool {
     if end <= start {
         return false;
     }
-    let dash = ink
-        .dash
-        .filter(|(on, off)| (on + off).is_finite() && *on >= 1.0 && *off >= 1.0);
+    let dash = ink.dash;
     let phase = dash.map_or(0.0, |(on, off)| {
-        if ink.phase.is_finite() {
-            ink.phase.rem_euclid(f64::from(on + off)) as f32
+        if phase.is_finite() {
+            phase.rem_euclid(f64::from(on + off)) as f32
         } else {
             0.0
         }
@@ -51,7 +50,7 @@ pub(super) fn paint(
         run.clear();
     };
     let mut distance = 0.0;
-    let mut visible = false;
+    let mut has_visible_geometry = false;
     for &(from, to, length) in segments {
         let base = distance;
         distance += length;
@@ -60,6 +59,7 @@ pub(super) fn paint(
         };
         let mut cursor = (lo * length).max(start - base);
         let limit = (hi * length).min(end - base);
+        has_visible_geometry |= cursor < limit;
         let stop = |offset: f32| {
             let t = ((base - start + offset) / (end - start)).clamp(0.0, 1.0);
             Stop {
@@ -86,16 +86,19 @@ pub(super) fn paint(
             if draw {
                 let a = stop(cursor);
                 let b = stop(next);
-                visible = true;
                 if simple && halo.is_none() {
                     shapes.push(Shape::line_segment(
                         [a.pos, b.pos],
                         Stroke::new(ink.width, ink.start),
                     ));
                 } else if a.pos != b.pos {
-                    if run
-                        .last()
-                        .is_some_and(|last| last.pos.distance_sq(a.pos) > 1e-6)
+                    // End both strips at a foldback, retaining the shared arc-length stop.
+                    if let [.., prev, last] = run.as_slice()
+                        && (last.pos.distance_sq(a.pos) > 1e-6
+                            || (last.pos - prev.pos)
+                                .normalized()
+                                .dot((b.pos - a.pos).normalized())
+                                < -0.95)
                     {
                         flush(&mut run);
                     }
@@ -116,7 +119,7 @@ pub(super) fn paint(
             shapes.push(Shape::mesh(mesh));
         }
     }
-    visible
+    has_visible_geometry
 }
 
 // Share cross-sections at flattened joins. Limit the miter at sharp corners.

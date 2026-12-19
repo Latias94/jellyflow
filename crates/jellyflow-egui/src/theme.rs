@@ -1,6 +1,14 @@
 use egui::{Color32, Vec2, vec2};
 use jellyflow::{MiniMapOptions, ViewInsets};
 
+pub(crate) fn finite_opacity(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GridStyle {

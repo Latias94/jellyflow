@@ -8,8 +8,8 @@ use jellyflow::{
     AxisSize, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize,
     ContextMenuRequest, DropIntent, DropPreview, EmphasisMode, FramePlan, GraphCommandTarget,
     GraphId, GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset,
-    InteractionPresentation, MiniMapProjection, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement,
-    OverlayId, PortMeasurement, SceneSettings, ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize,
+    InteractionPresentation, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
+    PortMeasurement, SceneSettings, ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize,
     ViewportBookmark, ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
 };
 use rustc_hash::FxHashMap;
@@ -124,6 +124,7 @@ pub struct FlowCanvasState {
     pub appearance: CanvasAppearance,
     pub reduce_motion: bool,
     input: NativeInput,
+    pending_motion_events: Vec<CanvasEvent>,
     last_document: Option<GraphId>,
     last_viewport_rect: Option<Rect>,
     minimap_bounds: Option<ViewRect>,
@@ -148,6 +149,7 @@ impl FlowCanvasState {
             appearance: CanvasAppearance::default(),
             reduce_motion: false,
             input: NativeInput::default(),
+            pending_motion_events: Vec::new(),
             last_document: None,
             last_viewport_rect: None,
             minimap_bounds: None,
@@ -306,19 +308,19 @@ impl FlowCanvasState {
         target: ViewportTransform,
         transition: Option<ViewportTransition>,
     ) {
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         let _ = self.engine.navigate_to(target, transition);
     }
 
     pub fn navigate_back(&mut self, transition: Option<ViewportTransition>) -> bool {
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         let can_navigate = self.engine.can_navigate_back();
         self.engine.navigate_back(transition);
         can_navigate
     }
 
     pub fn navigate_forward(&mut self, transition: Option<ViewportTransition>) -> bool {
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         let can_navigate = self.engine.can_navigate_forward();
         self.engine.navigate_forward(transition);
         can_navigate
@@ -335,7 +337,7 @@ impl FlowCanvasState {
         bookmark: &ViewportBookmark,
         transition: Option<ViewportTransition>,
     ) {
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         self.engine.restore_bookmark(source, bookmark, transition);
     }
 
@@ -378,7 +380,7 @@ impl FlowCanvasState {
 
     fn camera_size(&mut self) -> Option<ViewSize> {
         let rect = self.last_viewport_rect?;
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         Some(ViewSize::new(rect.width(), rect.height()))
     }
 
@@ -470,7 +472,7 @@ impl FlowCanvasState {
         let Some(rect) = self.last_viewport_rect else {
             return false;
         };
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         self.engine.fit_view(
             source,
             ViewSize::new(rect.width(), rect.height()),
@@ -483,7 +485,7 @@ impl FlowCanvasState {
         let Some(rect) = self.last_viewport_rect else {
             return;
         };
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         let _ = self.engine.zoom_by(
             ViewSize::new(rect.width(), rect.height()),
             factor,
@@ -501,7 +503,7 @@ impl FlowCanvasState {
         let Some(rect) = self.last_viewport_rect else {
             return false;
         };
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         self.engine.center_on(
             ViewSize::new(rect.width(), rect.height()),
             world,
@@ -516,7 +518,7 @@ impl FlowCanvasState {
         node: NodeId,
         collapsed: Option<bool>,
     ) -> bool {
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         self.engine.set_view_collapsed(source, node, collapsed)
     }
 
@@ -525,7 +527,7 @@ impl FlowCanvasState {
         source: &S,
         node: NodeId,
     ) -> bool {
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         self.engine.toggle_view_collapsed(source, node)
     }
 
@@ -562,7 +564,7 @@ impl FlowCanvasState {
         before: &FxHashMap<NodeId, CanvasPoint>,
         source: &S,
     ) -> bool {
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         self.engine.animate_layout_from(before, source)
     }
 
@@ -571,7 +573,7 @@ impl FlowCanvasState {
         before: &jellyflow::LayoutSnapshot,
         source: &S,
     ) -> bool {
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         self.engine
             .animate_layout_from_rect_snapshot(before, source)
     }
@@ -606,7 +608,7 @@ impl FlowCanvasState {
         let Some(rect) = self.last_viewport_rect else {
             return false;
         };
-        self.engine.set_reduce_motion(self.reduce_motion);
+        self.sync_reduce_motion();
         self.engine.back_to_content(
             source,
             ViewSize::new(rect.width(), rect.height()),
@@ -629,9 +631,6 @@ impl FlowCanvasState {
             .last_viewport_rect
             .map(|prev| ViewSize::new(prev.width(), prev.height()));
         self.last_viewport_rect = Some(rect);
-        if self.engine.reduce_motion() != self.reduce_motion {
-            self.engine.set_reduce_motion(self.reduce_motion);
-        }
         let document = target.source_id();
         self.engine.sync(target);
         if self
@@ -640,20 +639,23 @@ impl FlowCanvasState {
             .is_some_and(|last| last != document)
         {
             self.input.reset_document(&response);
+            self.pending_motion_events.clear();
             self.reset_viewport_settle_state();
         }
+        self.sync_reduce_motion();
         self.last_viewport
             .get_or_insert_with(|| self.engine.viewport());
         let projection = Projection {
             rect,
             viewport: self.engine.viewport(),
         };
-        let minimap_rect = self.sync_scene_settings(projection.size());
-        self.input
-            .set_minimap_rect(minimap_rect, self.appearance.minimap_style.inner_padding_px);
-        let input = self
-            .input
-            .handle(&response, projection, &mut self.engine, target, callbacks);
+        self.sync_scene_settings(projection.size());
+        let mut input =
+            self.input
+                .handle(&response, projection, &mut self.engine, target, callbacks);
+        input
+            .events
+            .splice(..0, self.pending_motion_events.drain(..));
         let viewport_settled = self.reconcile_viewport_settle(
             previous_size,
             projection.size(),
@@ -741,11 +743,12 @@ impl FlowCanvasState {
         };
         let edge_painter = EdgePainter {
             projection,
-            clip: rect,
+            clip: painter.clip_rect(),
+            reduce_motion: self.reduce_motion,
             appearance: self.appearance,
             time: input.now,
         };
-        let (edge_shapes, animated) = edge_painter.edges(
+        let (edge_shapes, mut animated) = edge_painter.edges(
             target,
             self.engine.view(),
             &frame.edge_plan,
@@ -759,7 +762,7 @@ impl FlowCanvasState {
                 .hit_plan
                 .pick(self.engine.view(), target, projection.local(pos))
         });
-        edge_painter.wire(&painter, target, &frame.presentation, callbacks);
+        animated |= edge_painter.wire(&painter, target, &frame.presentation, callbacks);
         paint::interaction(
             &painter,
             projection,
@@ -777,9 +780,7 @@ impl FlowCanvasState {
         }
         .paint_frame(target, &frame, callbacks);
 
-        let minimap = frame.minimap_projection.and_then(|map| {
-            MiniMapProjection::build(map.world, map.panel_rect, self.input.minimap_padding())
-        });
+        let minimap = frame.minimap_projection;
         self.minimap_bounds = minimap.map(|map| map.panel_rect);
         self.input.finish_frame(widgets);
         if let Some(map) = minimap {
@@ -926,41 +927,31 @@ impl FlowCanvasState {
         }
     }
 
-    fn sync_scene_settings(&mut self, viewport: ViewSize) -> Option<ViewRect> {
+    fn sync_reduce_motion(&mut self) {
+        if self.engine.reduce_motion() != self.reduce_motion {
+            // Camera helpers may synchronize the preference between two show calls.
+            let effects = self
+                .engine
+                .set_reduce_motion_with_effects(self.reduce_motion);
+            self.pending_motion_events.extend(effects.events);
+        }
+    }
+
+    fn sync_scene_settings(&mut self, viewport: ViewSize) {
         let mut scene = self.engine.profile().scene;
-        let style = self.appearance.minimap_style;
-        let size = style.size.unwrap_or(self.appearance.minimap_size);
-        let min = style
-            .min_viewport
-            .unwrap_or(self.appearance.minimap_min_viewport);
-        scene.minimap_size =
-            if self.appearance.minimap != MiniMapPlacement::Hidden && size.is_finite() {
-                ViewSize::new(size.x, size.y)
-            } else {
-                ViewSize::default()
-            };
-        scene.minimap_min_viewport = if min.is_finite() {
-            ViewSize::new(min.x, min.y)
-        } else {
-            ViewSize::default()
-        };
         scene.show_resize_handles = self.appearance.show_resize_handles;
         scene.show_bend_handles = self.appearance.show_bend_handles;
         scene.show_reconnect_knobs = self.appearance.show_reconnect_knobs;
-        let panel = minimap_rect(viewport, scene, self.appearance.minimap, style.insets);
-        // Core anchors at bottom right. Encode the resolved corner in its trailing
-        // insets so the HitPlan, external drags and paint all use the same panel.
-        scene.minimap_insets = panel.map(|rect| {
-            ViewInsets::new(
-                0.0,
-                (viewport.width - rect.size.width - rect.origin.x).max(0.0),
-                (viewport.height - rect.size.height - rect.origin.y).max(0.0),
-                0.0,
-            )
-        });
-        scene.minimap_size = panel.map_or(ViewSize::default(), |rect| rect.size);
         self.engine.set_scene_settings(scene);
-        panel
+        // Changing the override cancels a frozen core projection. Defer style changes until release.
+        if self.input.captured_minimap && self.engine.captured_button().is_some() {
+            return;
+        }
+        let panel = minimap_rect(viewport, scene, self.appearance);
+        self.engine.set_minimap_override(
+            Some(panel),
+            Some(self.appearance.minimap_style.inner_padding_px),
+        );
     }
 }
 
@@ -1273,13 +1264,29 @@ impl OverlayPainter<'_> {
 fn minimap_rect(
     viewport: ViewSize,
     scene: SceneSettings,
-    placement: MiniMapPlacement,
-    insets: Option<ViewInsets>,
+    appearance: CanvasAppearance,
 ) -> Option<ViewRect> {
-    if !viewport.is_positive_finite()
-        || !scene.minimap_size.is_positive_finite()
-        || viewport.width < scene.minimap_min_viewport.width
-        || viewport.height < scene.minimap_min_viewport.height
+    let placement = appearance.minimap;
+    let style = appearance.minimap_style;
+    let insets = style.insets.or(scene.minimap_insets);
+    let size = style.size.unwrap_or(appearance.minimap_size);
+    // Keep explicit legacy thresholds while allowing scene defaults to follow the host.
+    let min = style.min_viewport.unwrap_or_else(|| {
+        if scene.minimap_min_viewport == SceneSettings::default().minimap_min_viewport {
+            appearance.minimap_min_viewport
+        } else {
+            vec2(
+                scene.minimap_min_viewport.width,
+                scene.minimap_min_viewport.height,
+            )
+        }
+    });
+    if placement == MiniMapPlacement::Hidden
+        || !viewport.is_positive_finite()
+        || !size.is_finite()
+        || !min.is_finite()
+        || viewport.width < min.x
+        || viewport.height < min.y
         || (insets.is_none() && !scene.minimap_margin_px.is_finite())
     {
         return None;
@@ -1288,10 +1295,7 @@ fn minimap_rect(
         .unwrap_or(ViewInsets::all(scene.minimap_margin_px))
         .sanitized();
     let safe = insets.inset_rect(viewport)?;
-    let size = ViewSize::new(
-        scene.minimap_size.width.min(safe.size.width),
-        scene.minimap_size.height.min(safe.size.height),
-    );
+    let size = ViewSize::new(size.x.min(safe.size.width), size.y.min(safe.size.height));
     let x = if matches!(
         placement,
         MiniMapPlacement::TopLeft | MiniMapPlacement::BottomLeft
