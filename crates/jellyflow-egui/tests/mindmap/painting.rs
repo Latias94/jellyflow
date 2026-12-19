@@ -40,23 +40,6 @@ fn draw(
             _ => None,
         })
         .expect("missing edge layer");
-    if let Ok(dir) = std::env::var("WAVE6D_GRID") {
-        use std::io::Write;
-        let name = std::thread::current().name().unwrap().split("::").last().unwrap().to_string();
-        let mut file = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).create(true).open(format!("{dir}/{name}-{zoom}.dat")).unwrap());
-        writeln!(file, "scene").unwrap();
-        for shape in &shapes {
-            if let Shape::Mesh(mesh) = shape {
-                writeln!(file, "mesh").unwrap();
-                for v in &mesh.vertices {
-                    writeln!(file,"v {} {} {} {} {} {}",v.pos.x,v.pos.y,v.color[0],v.color[1],v.color[2],v.color[3]).unwrap();
-                }
-                for t in mesh.indices.chunks_exact(3) {
-                    writeln!(file,"t {} {} {}",t[0],t[1],t[2]).unwrap();
-                }
-            }
-        }
-    }
     for shape in &shapes {
         match shape {
             Shape::Mesh(mesh) => {
@@ -77,7 +60,9 @@ fn tapered() -> EdgeStyle {
 }
 
 fn core(mesh: &egui::Mesh) -> impl Iterator<Item = &egui::epaint::Vertex> {
-    mesh.vertices.iter().filter(|v| v.color != Color32::TRANSPARENT)
+    mesh.vertices
+        .iter()
+        .filter(|v| v.color != Color32::TRANSPARENT)
 }
 
 fn has_section(mesh: &egui::Mesh, center: Pos2, width: f32) -> bool {
@@ -142,9 +127,15 @@ fn bottom_underline_shares_the_cubic_join_and_tapers_to_the_far_corner() {
         assert!(has_section(mesh, start, 6.));
         assert!(has_section(mesh, end, 1.8));
         assert_eq!(components(mesh), 1);
-        let options = jellyflow::EdgeFlattenOptions::new(0.1).for_zoom(zoom).unwrap();
+        let options = jellyflow::EdgeFlattenOptions::new(0.1)
+            .for_zoom(zoom)
+            .unwrap();
         let path = jellyflow::flatten_edge_path(&route.path, options).unwrap();
-        let length: f32 = path.segments.iter().map(|s| s.from.distance_to(s.to) * zoom).sum();
+        let length: f32 = path
+            .segments
+            .iter()
+            .map(|s| s.from.distance_to(s.to) * zoom)
+            .sum();
         let radius = 0.9 + 2.1 * join.distance(end) / length;
         // The underline shares its outer boundary with the final cubic's round join.
         assert!(mesh.vertices.iter().enumerate().any(|(i, v)| {
@@ -176,11 +167,9 @@ fn floating_radial_ribbons_meet_both_rectangles_in_each_quadrant() {
         for dir in directions {
             let start = (pos2(240., 180.) + vec2(25., 20.) * dir) * zoom;
             let end = (pos2(240., 180.) + vec2(125., 100.) * dir) * zoom;
-            assert!(
-                shapes.iter().any(|s| matches!(s, Shape::Mesh(mesh)
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(mesh)
                     if has_section(mesh, start, 6.) && has_section(mesh, end, 1.8)
-                        && components(mesh) == 1))
-            );
+                        && components(mesh) == 1)));
         }
     }
 }
@@ -224,14 +213,22 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
         });
         let joint = pos2(128., 160.) * zoom;
         for shape in &shapes[..3] {
-            let Shape::Mesh(mesh) = shape else { panic!("missing fork trunk") };
+            let Shape::Mesh(mesh) = shape else {
+                panic!("missing fork trunk")
+            };
             assert!(has_section(mesh, joint, 4.));
             assert!(core(mesh).all(|v| v.color == Color32::GOLD));
             assert!(core(mesh).any(|v| v.pos == joint));
         }
-        let Shape::Mesh(stem) = &shapes[0] else { unreachable!() };
+        let Shape::Mesh(stem) = &shapes[0] else {
+            unreachable!()
+        };
         assert!(has_section(stem, pos2(100., 160.) * zoom, 4.));
-        assert!(shapes[3..].iter().all(|s| matches!(s, Shape::Mesh(m) if components(m) == 1)));
+        assert!(
+            shapes[3..]
+                .iter()
+                .all(|s| matches!(s, Shape::Mesh(m) if components(m) == 1))
+        );
     }
 }
 

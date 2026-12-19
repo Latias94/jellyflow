@@ -1187,7 +1187,11 @@ mod tests {
             panic!("missing ribbon")
         };
         let joint = blend(ink.start, ink.end, 0.5);
-        let tip: Vec<_> = mesh.vertices.iter().filter(|v| v.color == joint && v.pos.x >= b.x).collect();
+        let tip: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color == joint && v.pos.x >= b.x)
+            .collect();
         assert!(tip.len() > 4);
         for vertex in tip {
             let radius = vertex.pos.distance(b);
