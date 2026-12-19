@@ -1,3 +1,5 @@
+mod mindmap;
+
 use egui::{
     Color32, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Sense, Shape,
     Vec2, pos2, vec2,
@@ -2673,7 +2675,9 @@ fn drag_roots_stationary_alt_modifier_and_external_drop_preview_align_with_core(
             .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
     let mut store = GraphStore::new(graph);
-    let mut canvas = FlowCanvasState::default().with_mindmap_preset();
+    let mut profile = jellyflow::CanvasProfile::mindmap();
+    profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
+    let mut canvas = FlowCanvasState::new(profile);
     let egui = egui::Context::default();
 
     let mut roles = Vec::new();

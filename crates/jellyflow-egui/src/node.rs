@@ -1,9 +1,11 @@
 use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
 use jellyflow::{
-    CanvasEvent, CanvasPoint, CanvasRect, CanvasSize, ChangeBatch, CommitError, EdgeAnchor, EdgeId,
-    EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, MeasuredPort, MiniMapNodeRect,
-    NodeEmphasis, NodeId, NodeLayoutItem, PortId, PortMeasurement, ViewportTransform,
+    CanvasEvent, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ChangeBatch, CommitError,
+    DropCommitOutcome, DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem,
+    EdgeMarkerKind, HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId,
+    NodeLayoutItem, PortId, PortMeasurement, ViewEdgeId, ViewportTransform,
 };
+use rustc_hash::FxHashMap;
 
 use crate::input::WidgetRegions;
 
@@ -325,7 +327,15 @@ impl EdgeStyle {
 #[non_exhaustive]
 pub enum EdgeStyleTarget {
     Edge {
+        /// Legacy ID for authored edges only. Use view_edge for identity.
         id: EdgeId,
+        view_edge: ViewEdgeId,
+        source: NodeId,
+        target: NodeId,
+        effective_source: NodeId,
+        effective_target: NodeId,
+        branch_depth: u16,
+        root_branch: Option<NodeId>,
         kind: EdgeKind,
         proxied: bool,
         selected: bool,
@@ -337,6 +347,20 @@ pub enum EdgeStyleTarget {
         target_port: Option<PortId>,
         kind: EdgeKind,
     },
+}
+
+impl EdgeStyleTarget {
+    /// Branch-derived connectors have no backing graph edge.
+    #[must_use]
+    pub const fn is_derived_structural(&self) -> bool {
+        matches!(
+            self,
+            Self::Edge {
+                view_edge: ViewEdgeId::Structural(_),
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +396,9 @@ pub type EdgeSpliceResolver<'a, S> =
     dyn FnMut(&S, EdgeId, NodeId) -> Option<(EdgeAnchor, EdgeAnchor)> + 'a;
 pub type DropHook<'a, S> =
     dyn FnMut(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError> + 'a;
+pub type DropHandler<'a, S> = dyn FnMut(&mut S, DropRequest) -> DropCommitOutcome + 'a;
+pub type DragPreviewHandler<'a, S> = dyn FnMut(&S, &CanvasView, &DropPreview, &[NodeId]) -> Option<FxHashMap<NodeId, CanvasPoint>>
+    + 'a;
 type OverlayRenderer<'a, S, T> = dyn FnMut(&mut Ui, &S, T) + 'a;
 
 /// An overlay's extent in unzoomed screen points and its renderer. The canvas
@@ -430,8 +457,8 @@ pub struct EdgeHoverActionContext {
     pub zoom: f32,
 }
 
-/// Borrowed callbacks for one `show` call. Collect host actions in closures
-/// and apply them after the call, while rendering sees a shared graph snapshot.
+/// Borrowed callbacks for one `show` call. Drop handlers run synchronously before
+/// layout. Renderers see the resulting shared graph snapshot.
 #[non_exhaustive]
 pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub node: &'a mut NodeRenderer<'a, S>,
@@ -440,6 +467,10 @@ pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub edge_splice: Option<&'a mut EdgeSpliceResolver<'a, S>>,
     /// Extends or rejects the engine's semantic drop batch before it reaches the command target.
     pub before_drop: Option<&'a mut DropHook<'a, S>>,
+    /// Owns the entire commit, taking precedence over before_drop and edge_splice.
+    pub on_drop_handler: Option<&'a mut DropHandler<'a, S>>,
+    /// Returns speculative positions when the engine enters a new drop slot.
+    pub on_drag_preview: Option<&'a mut DragPreviewHandler<'a, S>>,
     pub edge_label: Option<ScreenOverlay<'a, S, EdgeLabelContext>>,
     pub selection_overlay: Option<ScreenOverlay<'a, S, SelectionOverlayContext>>,
     pub node_hover_chrome: Option<ScreenOverlay<'a, S, NodeHoverChromeContext>>,
@@ -454,10 +485,28 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             minimap_style: None,
             edge_splice: None,
             before_drop: None,
+            on_drop_handler: None,
+            on_drag_preview: None,
             edge_label: None,
             selection_overlay: None,
             node_hover_chrome: None,
             edge_hover_action: None,
         }
+    }
+
+    pub fn on_drop_handler(&mut self, handler: &'a mut DropHandler<'a, S>) -> &mut Self {
+        self.on_drop_handler = Some(handler);
+        self
+    }
+
+    pub fn on_drag_preview(&mut self, preview: &'a mut DragPreviewHandler<'a, S>) -> &mut Self {
+        self.on_drag_preview = Some(preview);
+        self
+    }
+
+    /// Compatibility hook for hosts that extend the default batch.
+    pub fn on_drop_hook(&mut self, hook: &'a mut DropHook<'a, S>) -> &mut Self {
+        self.before_drop = Some(hook);
+        self
     }
 }

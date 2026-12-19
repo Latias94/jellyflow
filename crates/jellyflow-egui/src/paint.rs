@@ -7,7 +7,8 @@ use jellyflow::{
     AlignmentAxis, CanvasPoint, CanvasView, ConnectionPolicy, DropIntent, EdgeAnchor,
     EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintPlan, EdgePath, FramePlan, GraphSource,
     HandlePosition, HitTarget, InteractionPresentation, MiniMapProjection, MiniMapScene,
-    NodeEmphasis, PathCommand, ViewPoint, ViewRect, ViewSize, ViewportTransform, flatten_edge_path,
+    NodeEmphasis, PathCommand, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    flatten_edge_path,
 };
 
 use crate::theme::finite_opacity;
@@ -256,12 +257,33 @@ impl EdgePainter {
         let mut shapes = Vec::new();
         let mut animated = false;
         let theme = self.appearance.theme;
+        let default_width = positive(Some(self.appearance.edge_width)).unwrap_or(2.0);
+        // The core emits one non-interactive stem per parent and wing, shared by both layers.
+        for trunk in &plan.fork_trunks {
+            if let (Some(a), Some(b)) = (
+                self.projection.canvas(trunk.start),
+                self.projection.canvas(trunk.end),
+            ) && let Some((start, end)) = clip_segment(a, b, self.clip.expand(default_width))
+            {
+                shapes.push(Shape::line_segment(
+                    [a.lerp(b, start), a.lerp(b, end)],
+                    Stroke::new(default_width, theme.structural),
+                ));
+            }
+        }
         for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
             let Some(path) = item.path.path(view) else {
                 continue;
             };
             let target = EdgeStyleTarget::Edge {
                 id: item.edge,
+                view_edge: item.view_edge,
+                source: item.source,
+                target: item.target,
+                effective_source: item.effective_source,
+                effective_target: item.effective_target,
+                branch_depth: item.branch_depth,
+                root_branch: item.root_branch,
                 kind: item.kind,
                 proxied: item.proxied,
                 selected: item.selected,
@@ -283,16 +305,20 @@ impl EdgePainter {
             };
             let mut start = style.color.unwrap_or(default);
             let mut end = style.target_color.unwrap_or(start);
-            let base_width = positive(style.width)
-                .or_else(|| positive(Some(self.appearance.edge_width)))
-                .unwrap_or(2.0);
+            let base_width = positive(style.width).unwrap_or(default_width);
             let mut width = base_width;
             let mut opacity = 1.0;
-            if presentation.cut_edges.contains(&item.edge) {
+            let cut = match item.view_edge {
+                ViewEdgeId::Authored(id) => presentation.cut_edges.contains(&id),
+                ViewEdgeId::Structural(child) => {
+                    presentation.cut_structural_branches.contains(&child)
+                }
+            };
+            if cut {
                 start = theme.cut;
                 end = start;
                 width += 2.0;
-            } else if presentation.drop_preview.is_some_and(|drop| matches!(drop.intent, DropIntent::SpliceEdge { edge, .. } if edge == item.edge)) {
+            } else if presentation.drop_preview.is_some_and(|drop| matches!(drop.intent, DropIntent::SpliceEdge { edge, .. } if item.view_edge == ViewEdgeId::Authored(edge))) {
                 start = theme.valid;
                 end = start;
                 width += 2.0;
@@ -666,7 +692,48 @@ pub(crate) fn interaction(
                     projection.canvas(indicator_start),
                     projection.canvas(indicator_end),
                 ) {
+                    // The core supplies oriented endpoints, including vertical sibling bands.
                     painter.line_segment([a, b], Stroke::new(3.0, theme.valid));
+                    for end in [a, b] {
+                        painter.circle_filled(end, 3.5, theme.valid);
+                    }
+                }
+            }
+            DropIntent::DetachBranch { pos } => {
+                if let Some(point) = projection.canvas(pos) {
+                    painter.circle_stroke(point, 8.0, Stroke::new(2.0, theme.accent));
+                    let card = frame
+                        .foreground_nodes
+                        .iter()
+                        .chain(&frame.backdrop_nodes)
+                        .filter(|item| presentation.drag_roots.contains(&item.id))
+                        .map(|item| projection.screen_rect(item.screen_rect()))
+                        .find(|rect| rect.contains(point))
+                        .unwrap_or_else(|| Rect::from_center_size(point, Vec2::splat(16.0)));
+                    let y = if card.top() - projection.rect.top() >= 32.0 {
+                        card.top() - 18.0
+                    } else {
+                        card.bottom() + 18.0
+                    };
+                    let badge = crate::canvas::clamp_overlay(
+                        Rect::from_center_size(pos2(point.x, y), vec2(66.0, 22.0)),
+                        projection.rect,
+                        4.0,
+                    );
+                    painter.rect(
+                        badge,
+                        chrome.drop_side_badge_corner_radius,
+                        theme.surface,
+                        Stroke::new(1.5, theme.accent),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        "Detach",
+                        FontId::proportional(12.0),
+                        theme.text,
+                    );
                 }
             }
             DropIntent::SpliceEdge { canvas_pos, .. } => {
@@ -792,6 +859,14 @@ pub(crate) fn interaction(
         }
     }
     if appearance.show_reconnect_knobs {
+        for &(child, pos) in &frame.branch_reconnect_knobs {
+            painter.circle(
+                projection.screen(pos),
+                chrome.reconnect_knob_radius * scale(HitTarget::StructuralBranch(child)),
+                theme.surface,
+                accent,
+            );
+        }
         for knob in &frame.reconnect_knobs {
             painter.circle(
                 projection.screen(knob.screen_pos),
