@@ -1,6 +1,6 @@
 use crate::{
-    MindmapCommand, MindmapPolicy, PendingNodeSpec, SiblingPosition, document_slot,
-    ordering::{side_of, splits},
+    MindmapCommand, MindmapPolicy, PendingNodeSpec, SiblingPosition,
+    ordering::{BranchIndex, Measurements, children, slot},
 };
 use jellyflow::{BranchSide, GraphSource, NodeId};
 
@@ -42,21 +42,21 @@ impl CollectorTarget {
             self.fallback_root
                 .filter(|&id| source.node(id).is_some_and(|n| n.branch_parent.is_none()))?
         };
-        let split = splits(source, policy, Some(parent));
+        let mut index = BranchIndex::new(source, policy, Measurements::Authored);
+        let split = index.splits(Some(parent));
         let side = self.side.filter(|s| split && *s != BranchSide::Auto);
         let after = self.after_sibling.filter(|&id| {
-            parent == self.parent
-                && source
-                    .node(id)
-                    .is_some_and(|n| !n.hidden && n.branch_parent == Some(parent))
-                && side.is_none_or(|s| side_of(source, id) == Some(s))
+            source
+                .node(id)
+                .is_some_and(|n| !n.hidden && n.branch_parent == Some(parent))
+                && side.is_none_or(|s| index.side_of(id) == Some(s))
         });
-        let side = side.or_else(|| after.filter(|_| split).and_then(|id| side_of(source, id)));
-        let index = document_slot(source, Some(parent), side, after, None);
+        let wing = side.or_else(|| after.filter(|_| split).and_then(|id| index.side_of(id)));
+        let index = slot(&index, &children(source, Some(parent)), wing, after, None);
         Some(CollectorSlot {
             parent,
             after_sibling: after,
-            side,
+            side: wing,
             index,
         })
     }
@@ -67,18 +67,21 @@ impl CollectorTarget {
         new_node: PendingNodeSpec,
     ) -> Option<MindmapCommand> {
         let slot = self.resolve(source, policy)?;
+        // The slot includes the inferred wing for positioning. Only a host
+        // choice should be passed to the planner as a persistent side lock.
+        let side = slot.side.filter(|&wing| self.side == Some(wing));
         Some(if let Some(anchor) = slot.after_sibling {
             MindmapCommand::InsertSibling {
                 anchor,
                 position: SiblingPosition::After,
                 new_node,
-                side: slot.side,
+                side,
             }
         } else {
             MindmapCommand::InsertChild {
                 parent: slot.parent,
                 new_node,
-                side: slot.side,
+                side,
             }
         })
     }

@@ -11,7 +11,11 @@ from pathlib import Path
 FORBIDDEN_HEADLESS_CRATES = re.compile(
     r"\b(gpui|gpui-kit|gpui-pre|gpui-fast|open-gpui|egui|iced|winit|serde_json|merman-elk-layered)\b"
 )
-COPYLEFT_TOKEN = re.compile(r"\b(EPL|GPL|AGPL|LGPL)\b", re.IGNORECASE)
+PERMISSIVE_LICENSES = {
+    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0",
+    "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "Unicode-3.0",
+    "Unlicense", "Zlib",
+}
 
 HEADLESS_CONFIGS: list[list[str]] = [
     ["-p", "jellyflow"],
@@ -19,6 +23,7 @@ HEADLESS_CONFIGS: list[list[str]] = [
     ["-p", "jellyflow-layout"],
     ["-p", "jellyflow-layout", "--no-default-features"],
     ["-p", "jellyflow-mindmap"],
+    ["-p", "jellyflow-mindmap", "--features", "shoal"],
     ["-p", "jellyflow-mindmap", "--no-default-features"],
 ]
 
@@ -54,7 +59,7 @@ GPUI_ISOLATION_CONFIGS: list[tuple[list[str], list[re.Pattern[str]], re.Pattern[
 
 
 def has_permissive_choice(expr: str) -> bool:
-    """Recursive-descent SPDX evaluator: every AND term needs a non-copyleft OR choice."""
+    """Recursive-descent SPDX evaluator: each AND term needs an allowed choice."""
     tokens = re.findall(r"\(|\)|\bAND\b|\bOR\b|[^\s()]+", expr)
     pos = 0
 
@@ -76,23 +81,68 @@ def has_permissive_choice(expr: str) -> bool:
             val = val and rhs
         return val
 
+    def identifier() -> str:
+        nonlocal pos
+        if pos == len(tokens) or tokens[pos] in {"AND", "OR", "WITH"}:
+            raise ValueError
+        token = tokens[pos]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", token):
+            raise ValueError
+        pos += 1
+        return token
+
     def parse_atom() -> bool:
         nonlocal pos
-        if pos >= len(tokens):
-            return False
-        tok = tokens[pos]
-        if tok == "(":
+        if pos < len(tokens) and tokens[pos] == "(":
             pos += 1
             val = parse_or()
-            if pos < len(tokens) and tokens[pos] == ")":
-                pos += 1
+            if pos == len(tokens) or tokens[pos] != ")":
+                raise ValueError
+            pos += 1
             return val
-        pos += 1
-        while pos + 1 < len(tokens) and tokens[pos] == "WITH":
-            pos += 2
-        return COPYLEFT_TOKEN.search(tok) is None
+        license_id = identifier()
+        if pos < len(tokens) and tokens[pos] == "WITH":
+            pos += 1
+            identifier()
+            # No license/exception pairs are on the allowlist.
+            return False
+        return license_id in PERMISSIVE_LICENSES
 
-    return parse_or()
+    try:
+        return parse_or() and pos == len(tokens)
+    except (ValueError, RecursionError):
+        return False
+
+
+def forbids_unsafe_code(source: str) -> bool:
+    """Match crate attributes outside comments, literals and nested modules."""
+    # Mask strings before scanning further so comment markers in docs are inert.
+    token = re.compile(r'//[^\n]*|/\*|r(?P<hash>#+)".*?"(?P=hash)|"(?:\\.|[^"\\])*"', re.S)
+    block = re.compile(r"/\*|\*/")
+    parts = []
+    pos = 0
+    while match := token.search(source, pos):
+        parts.append(source[pos:match.start()])
+        pos = match.end()
+        if match[0] == "/*":
+            depth = 1
+            while depth:
+                marker = block.search(source, pos)
+                if not marker:
+                    return False
+                depth += 1 if marker[0] == "/*" else -1
+                pos = marker.end()
+        parts.append(" " if match[0].startswith("/") else '""')
+    parts.append(source[pos:])
+    code = "".join(parts)
+    pos = 0
+    for attr in re.finditer(r"#\s*!\s*\[([^\]]*)\]", code):
+        if code[pos:attr.start()].strip():
+            break
+        if re.fullmatch(r"\s*forbid\s*\(\s*unsafe_code\s*,?\s*\)\s*", attr[1]):
+            return True
+        pos = attr.end()
+    return False
 
 
 def run_tree(args: list[str]) -> list[tuple[str, str]]:
@@ -124,7 +174,7 @@ def run_tree(args: list[str]) -> list[tuple[str, str]]:
 def main() -> int:
     for name in sorted({cfg[1] for cfg in HEADLESS_CONFIGS}):
         root = Path("crates") / name / "src" / "lib.rs"
-        if not re.search(r"^#!\[forbid\(unsafe_code\)\]$", root.read_text(encoding="utf-8"), re.M):
+        if not forbids_unsafe_code(root.read_text(encoding="utf-8-sig")):
             print(f"FAIL {root}: missing #![forbid(unsafe_code)]", file=sys.stderr)
             return 1
 
@@ -134,7 +184,7 @@ def main() -> int:
             if FORBIDDEN_HEADLESS_CRATES.search(pkg):
                 print(f"FAIL [{cfg}]: forbidden dependency: {pkg}", file=sys.stderr)
                 return 1
-            if cfg[1] == "jellyflow-mindmap" and pkg.split()[0] in {
+            if cfg[1] == "jellyflow-mindmap" and "shoal" not in cfg and pkg.split()[0] in {
                 "merman-layout-shoal", "dugong", "manatee"
             }:
                 print(f"FAIL [{cfg}]: optional backend: {pkg}", file=sys.stderr)
@@ -143,7 +193,7 @@ def main() -> int:
                 print(f"FAIL [{cfg}]: missing SPDX license on {pkg}", file=sys.stderr)
                 return 1
             if not has_permissive_choice(lic):
-                print(f"FAIL [{cfg}]: copyleft-only license on {pkg}: {lic}", file=sys.stderr)
+                print(f"FAIL [{cfg}]: invalid or unapproved SPDX license on {pkg}: {lic}", file=sys.stderr)
                 return 1
         print(f"OK headless {cfg}")
 
