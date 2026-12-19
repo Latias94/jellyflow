@@ -348,3 +348,84 @@ fn kit_native_frame_callbacks_settle_a_layout_animation(cx: &mut TestAppContext)
     });
     assert_eq!(measured_events.get(), measured_before_drain + 1);
 }
+
+#[gpui_kit::test]
+fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContext) {
+    use jellyflow::{EdgeMarkerKind, ViewInsets, ViewPoint, ViewRect, ViewSize};
+    use jellyflow_gpui_kit::{
+        BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle, CanvasTheme,
+        EdgeStyle, MiniMapNodeStyle, MiniMapPlacement, MiniMapStyle, StrokeCap,
+        edge_style_resolver, minimap_style_resolver,
+    };
+    let mut graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(100.0, 160.0), ())
+            .with_sizing(NodeSizing::fixed(160.0, 80.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(540.0, 260.0), ())
+            .with_sizing(NodeSizing::fixed(160.0, 80.0)),
+    );
+    graph.add_edge(Edge::between_nodes(a, b));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let insets = ViewInsets::new(48.0, 24.0, 80.0, 16.0);
+    let theme = CanvasTheme::dark();
+    let panel = ViewRect::new(ViewPoint::new(16.0, 48.0), ViewSize::new(180.0, 90.0));
+    let appearance = CanvasAppearance::default()
+        .with_theme(theme)
+        .with_minimap(MiniMapPlacement::TopLeft)
+        .with_minimap_style(
+            MiniMapStyle::floating_dark()
+                .with_insets(insets)
+                .with_size(panel.size)
+                .with_show_edges(false)
+                .with_inner_padding_px(12.0),
+        )
+        .with_background(
+            CanvasBackground::cross(24.0, 3.0, 1.0)
+                .with_major_every(5)
+                .with_vignette(BackgroundVignette::subtle_dark()),
+        )
+        .with_chrome(CanvasChromeStyle::default().with_connect_handle_show_plus(true));
+    let (_, mut vcx, canvas) = mount(cx, false, move |cx| {
+        FlowCanvas::new(
+            "wave2",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_spatial_preset()
+        .with_appearance(appearance)
+        .with_minimap_style_resolver(minimap_style_resolver(move |_, _, _| {
+            MiniMapNodeStyle::default().with_accent_bar(theme.edge_hover)
+        }))
+        .with_edge_style_resolver(edge_style_resolver(move |_, _, _| {
+            EdgeStyle::default()
+                .with_taper(5.0, 1.5)
+                .with_gradient(theme.edge_flow, theme.edge_reference)
+                .with_halo(theme.grid, 4.0)
+                .with_line_cap(StrokeCap::Round)
+                .with_target_marker(EdgeMarkerKind::Arrow)
+                .with_endpoint_backoff(6.0, 8.0)
+        }))
+    });
+    vcx.update(|w, cx| {
+        canvas.update(cx, |c, cx| {
+            assert_eq!(c.minimap_bounds(), Some(panel));
+            c.set_safe_insets(insets, cx);
+            assert!(c.fit_nodes_with_insets(&[a, b], insets, None, w, cx));
+            assert_eq!(c.safe_insets(), insets);
+            assert!(!c.engine().needs_tick());
+        })
+    });
+    vcx.refresh().unwrap();
+    let before = vcx.read(|cx| canvas.read(cx).viewport());
+    begin_press(&mut vcx, point(px(40.0), px(70.0)));
+    assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    finish_drag(&mut vcx, point(px(124.0), px(90.0)));
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        assert_ne!(c.viewport(), before);
+        assert!(!c.is_viewport_moving() && !c.engine().needs_tick());
+    });
+}

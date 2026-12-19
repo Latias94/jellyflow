@@ -1,9 +1,11 @@
 use jellyflow::{
-    CanvasEngine, CanvasEvent, ChangeOrigin, GraphCommandTarget, NodeId, ViewPoint, ViewSize,
-    ViewportBookmark, ViewportTransform, ViewportTransition, zoom_viewport,
+    CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphCommandTarget, NodeId,
+    ViewInsets, ViewRect, ViewSize, ViewportBookmark, ViewportTransform, ViewportTransition,
+    zoom_viewport,
 };
 
 use crate::backend::*;
+use crate::shared::paint::view_to_window;
 
 use super::{FlowCanvas, FlowCanvasEvent};
 
@@ -126,6 +128,149 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         true
     }
 
+    /// Canvas-local logical pixels occupied by the last painted minimap.
+    #[must_use]
+    pub fn minimap_bounds(&self) -> Option<ViewRect> {
+        self.minimap_rect.get()
+    }
+
+    #[must_use]
+    pub fn minimap_window_bounds(&self) -> Option<Bounds<Pixels>> {
+        let rect = self.minimap_bounds()?;
+        Some(Bounds::new(
+            view_to_window(self.viewport_bounds.get().origin, rect.origin),
+            size(px(rect.size.width), px(rect.size.height)),
+        ))
+    }
+
+    #[must_use]
+    pub fn safe_insets(&self) -> ViewInsets {
+        self.engine.borrow().profile().camera.safe_insets
+    }
+
+    /// Updates the camera profile, cancelling any active gesture or camera animation.
+    pub fn set_safe_insets(&mut self, insets: ViewInsets, cx: &mut Context<Self>) {
+        let mut profile = self.profile();
+        let insets = insets.sanitized();
+        if profile.camera.safe_insets != insets {
+            profile.camera.safe_insets = insets;
+            self.set_profile(profile, cx);
+        }
+    }
+
+    #[must_use]
+    pub fn occluders(&self) -> Vec<ViewRect> {
+        self.engine.borrow().occluders().to_vec()
+    }
+
+    /// Replaces the host HUD hit regions in canvas-local logical pixels.
+    pub fn set_occluders(&mut self, rects: Vec<ViewRect>, cx: &mut Context<Self>) {
+        if self.engine.borrow().occluders() != rects {
+            self.engine.borrow_mut().set_occluders(rects);
+            self.reconcile_viewport_settle(false, false, cx);
+            cx.notify();
+        }
+    }
+
+    /// Fits a canvas rectangle with padding in addition to the safe insets.
+    pub fn fit_bounds(
+        &mut self,
+        bounds: CanvasRect,
+        padding_px: f32,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.move_camera(window, cx, |engine, _, size| {
+            engine.fit_bounds(bounds, size, padding_px, transition)
+        })
+    }
+
+    /// Fits a canvas rectangle using explicit insets in place of the profile insets.
+    pub fn fit_bounds_with_insets(
+        &mut self,
+        bounds: CanvasRect,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.move_camera(window, cx, |engine, _, size| {
+            engine.fit_bounds_with_insets(bounds, size, insets, transition)
+        })
+    }
+
+    /// Frames all content using explicit insets.
+    pub fn fit_view_with_insets(
+        &mut self,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.move_camera(window, cx, |engine, source, size| {
+            engine.fit_view_with_insets(source, size, insets, transition)
+        })
+    }
+
+    /// Fits the visible subset of the requested nodes using explicit insets.
+    pub fn fit_nodes_with_insets(
+        &mut self,
+        nodes: &[NodeId],
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.move_camera(window, cx, |engine, source, size| {
+            engine.fit_nodes_with_insets(source, nodes, size, insets, transition)
+        })
+    }
+
+    /// Places a world point at the center of the explicitly inset viewport.
+    pub fn center_on_with_insets(
+        &mut self,
+        world: CanvasPoint,
+        zoom: f32,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.move_camera(window, cx, |engine, _, size| {
+            engine.center_on_with_insets(size, world, zoom, insets, transition)
+        })
+    }
+
+    /// Returns to visible content within the explicitly inset viewport.
+    pub fn back_to_content_with_insets(
+        &mut self,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.move_camera(window, cx, |engine, source, size| {
+            engine.back_to_content_with_insets(source, size, insets, transition)
+        })
+    }
+
+    /// Frames selected nodes, falling back to the full view when no nodes are selected.
+    pub fn fit_selection_with_insets(
+        &mut self,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let selected: Vec<_> = self.selection().nodes.into_iter().collect();
+        if selected.is_empty() {
+            self.fit_view_with_insets(insets, transition, window, cx)
+        } else {
+            self.fit_nodes_with_insets(&selected, insets, transition, window, cx)
+        }
+    }
+
     pub fn fit_view(
         &mut self,
         padding_px: f32,
@@ -173,8 +318,18 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Give the animator the same screen anchor as the zoom calculation, so a spring
+        // keeps the world point under an asymmetric safe area's center pinned throughout.
+        if transition.is_some() && self.safe_insets() != ViewInsets::ZERO {
+            self.move_camera(window, cx, |engine, _, size| {
+                engine.zoom_by(size, zoom / engine.viewport().zoom, transition)
+            });
+            return;
+        }
         let viewport = self.viewport_size();
-        let center = ViewPoint::new(viewport.width * 0.5, viewport.height * 0.5);
+        let Some(center) = self.engine.borrow().safe_viewport_rect(viewport).center() else {
+            return;
+        };
         let effects = {
             let mut engine = self.engine.borrow_mut();
             let camera = engine.profile().camera;

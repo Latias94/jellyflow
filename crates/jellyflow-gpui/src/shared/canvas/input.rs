@@ -46,6 +46,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         debounce_viewport_settle: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.engine.borrow().captured_button() != Some(PointerButton::Left) {
+            self.minimap_drag = None;
+        }
         let cursor_changed = self.cursor != effects.cursor;
         self.cursor = effects.cursor;
         let mut viewport_changed = false;
@@ -193,7 +196,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             button,
             convert_modifiers(modifiers, cx),
             self.viewport_size(),
-            self.input_started_at.elapsed().as_secs_f64(),
+            cx.background_executor()
+                .now()
+                .saturating_duration_since(self.input_started_at)
+                .as_secs_f64(),
             click_count.min(u8::MAX.into()) as u8,
         )
     }
@@ -226,6 +232,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         let focus_before_press = self.focus_before_press.take();
+        if self.over_hud(event.position) {
+            return;
+        }
         let Some(button) = convert_mouse_button(event.button) else {
             return;
         };
@@ -247,10 +256,52 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 BackendTextSelection::is_selectable_at(event.position, window, cx);
             context.has_text_selection = BackendTextSelection::has_selection(window, cx);
         }
-        self.forward(CanvasInput::PointerDown(sample), context, window, cx);
+        // Hit-test the unmodified press, including any host occluders. The engine freezes
+        // its own projection with 8px padding. Reproject only after capture so even a
+        // press in the outer padding is routed to the correct panel.
+        let before = self.viewport();
+        let mut effects = self.dispatch_input(CanvasInput::PointerDown(sample), context, cx);
+        if effects.capture == PointerCaptureEffect::Capture(PointerButton::Left)
+            && let Some(panel) = self
+                .minimap_projection
+                .get()
+                .filter(|p| p.panel_rect.contains_point(sample.view_pos))
+        {
+            self.minimap_drag = Some(panel);
+            let corrected = self.minimap_sample(sample);
+            if corrected.view_pos != sample.view_pos {
+                let motion = self.dispatch_input(CanvasInput::PointerMove(corrected), context, cx);
+                // Publish only the resulting camera position for this single native event.
+                if motion
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, CanvasEvent::ViewportChanged { .. }))
+                {
+                    effects
+                        .events
+                        .retain(|e| !matches!(e, CanvasEvent::ViewportChanged { .. }));
+                    if self.viewport() != before {
+                        effects.events.extend(motion.events);
+                    }
+                }
+                effects.redraw |= motion.redraw;
+            }
+        }
+        self.apply_effects(effects, window, cx);
         if context.over_interactive_child || self.tool_mode() == jellyflow::ToolMode::Passthrough {
             window.prevent_default();
         }
+    }
+
+    fn minimap_sample(&self, mut sample: PointerSample) -> PointerSample {
+        if let Some(panel) = self.minimap_drag
+            && let Some(core) =
+                jellyflow::MiniMapProjection::build(panel.world, panel.panel_rect, 8.0)
+            && core.scale != panel.scale
+        {
+            sample.view_pos = core.canvas_to_minimap(panel.minimap_to_canvas(sample.view_pos));
+        }
+        sample
     }
 
     pub(super) fn handle_mouse_move(
@@ -268,7 +319,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .unwrap_or(PointerButton::Left);
         let sample = self.pointer_sample(event.position, button, event.modifiers, 0, cx);
         self.forward(
-            CanvasInput::PointerMove(sample),
+            CanvasInput::PointerMove(self.minimap_sample(sample)),
             self.pointer_context(),
             window,
             cx,
@@ -336,7 +387,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             cx,
         );
         self.forward(
-            CanvasInput::PointerUp(sample),
+            CanvasInput::PointerUp(self.minimap_sample(sample)),
             self.pointer_context(),
             window,
             cx,
@@ -409,12 +460,24 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
     }
 
+    fn over_hud(&self, position: Point<Pixels>) -> bool {
+        let point = self.local_point(position);
+        self.engine
+            .borrow()
+            .occluders()
+            .iter()
+            .any(|r| r.contains_point(point))
+    }
+
     pub(super) fn handle_scroll(
         &mut self,
         event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.over_hud(event.position) {
+            return;
+        }
         let delta = event.delta.pixel_delta(window.line_height());
         let input = CanvasInput::Wheel(WheelSample::new(
             self.local_point(event.position),
@@ -433,6 +496,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.over_hud(event.position) {
+            return;
+        }
         let input = CanvasInput::Pinch(PinchSample::new(
             self.local_point(event.position),
             1.0 + event.delta,
@@ -525,7 +591,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         };
         self.forward(
             CanvasInput::ExternalDrag(input),
-            InputContext::default(),
+            self.pointer_context(),
             window,
             cx,
         );
@@ -629,14 +695,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                     payload_id: payload.id.clone(),
                     sample,
                 }),
-                InputContext::default(),
+                self.pointer_context(),
                 window,
                 cx,
             );
         }
         let effects = self.dispatch_input(
             CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
-            InputContext::default(),
+            self.pointer_context(),
             cx,
         );
         let accepted = if !matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(_)))

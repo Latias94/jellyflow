@@ -87,6 +87,10 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             viewport_bounds: self.viewport_bounds.clone(),
             last_viewport_size: self.last_viewport_size.clone(),
             minimap_rect: self.minimap_rect.clone(),
+            minimap_projection: self.minimap_projection.clone(),
+            minimap_drag: self.minimap_drag.filter(|_| {
+                self.engine.borrow().captured_button() == Some(jellyflow::PointerButton::Left)
+            }),
             mounted_nodes: self.mounted_nodes.clone(),
             edge_anim_scheduled: self.edge_anim_scheduled.clone(),
             edge_anim_phase: self.edge_anim_phase.clone(),
@@ -144,6 +148,8 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     last_viewport_size: Rc<Cell<ViewSize>>,
     minimap_rect: Rc<Cell<Option<ViewRect>>>,
+    minimap_projection: Rc<Cell<Option<MiniMapProjection>>>,
+    minimap_drag: Option<MiniMapProjection>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
@@ -203,6 +209,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         if !size.is_positive_finite() {
             self.mounted_nodes.borrow_mut().clear();
             self.minimap_rect.set(None);
+            self.minimap_projection.set(None);
             return ViewportPrepaintState::default();
         }
         let previous_size = self.last_viewport_size.replace(size);
@@ -247,6 +254,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     .filter(|drop| drop.target_node == Some(item.id))
                     .map(|drop| drop.intent),
                 presentation.connection_preview.clone(),
+                match presentation.hovered_target {
+                    jellyflow::HitTarget::Connect(node, side) if node == item.id => Some(side),
+                    _ => None,
+                },
                 port_compat.clone(),
                 recorder.clone(),
                 Hsla {
@@ -349,11 +360,24 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 .any(|(node, before)| before != measured_geometry(engine.view(), source, node));
             (frame, changed)
         };
-        frame.minimap_projection = place_minimap(
-            frame.minimap_projection,
-            self.appearance.minimap,
-            self.engine.borrow().profile().scene.minimap_margin_px,
-        );
+        frame.minimap_projection = self.minimap_drag.or_else(|| {
+            let engine = self.engine.borrow();
+            let style = self.appearance.minimap_style;
+            let panel =
+                resolve_minimap_rect(size, self.appearance.minimap, engine.profile().scene, style)?;
+            // Reuse the core world bounds, including live geometry. A style can also enable
+            // the panel below the scene's normal minimum viewport size.
+            let world = frame.minimap_projection.map(|p| p.world).or_else(|| {
+                MiniMapProjection::world_bounds(
+                    self.source.read(cx),
+                    engine.view(),
+                    &frame.presentation,
+                    size,
+                )
+            })?;
+            MiniMapProjection::build(world, panel, style.inner_padding_px)
+        });
+        self.minimap_projection.set(frame.minimap_projection);
         self.minimap_rect.set(
             frame
                 .minimap_projection
@@ -479,6 +503,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                     &self.source,
                     &EdgeLabelRenderContext {
                         item: *item,
+                        tangent: item.tangent,
+                        kind: item.kind,
                         label,
                         zoom,
                     },
@@ -570,6 +596,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             return elements;
         }
         let zoom = frame.viewport.zoom;
+        let safe = self.engine.borrow().safe_viewport_rect(frame.viewport_size);
         if let Some(render) = &self.node_hover_chrome_renderer
             && let Some((node, rect)) = frame.hovered_node_rect
             && let Some(item) = frame
@@ -582,6 +609,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             let (element, bounds) = prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
+                safe,
                 false,
                 |size| {
                     point(
@@ -610,6 +638,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             let (element, bounds) = prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
+                safe,
                 true,
                 |size| {
                     point(
@@ -645,6 +674,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             let (element, bounds) = prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
+                safe,
                 false,
                 |size| {
                     point(
@@ -815,36 +845,55 @@ fn measured_geometry(
     (view.node_size(node), ports)
 }
 
-fn place_minimap(
-    projection: Option<MiniMapProjection>,
+fn resolve_minimap_rect(
+    viewport: ViewSize,
     placement: MiniMapPlacement,
-    margin: f32,
-) -> Option<MiniMapProjection> {
-    let mut projection = projection?;
-    if placement == MiniMapPlacement::Hidden {
+    scene: jellyflow::SceneSettings,
+    style: crate::MiniMapStyle,
+) -> Option<ViewRect> {
+    let minimum = style.min_viewport.unwrap_or(scene.minimap_min_viewport);
+    let requested = style.size.unwrap_or(scene.minimap_size);
+    if placement == MiniMapPlacement::Hidden
+        || !viewport.is_positive_finite()
+        || !requested.is_positive_finite()
+        || !minimum.width.is_finite()
+        || !minimum.height.is_finite()
+        || viewport.width < minimum.width
+        || viewport.height < minimum.height
+    {
         return None;
     }
-    let origin = &mut projection.panel_rect.origin;
+    let insets = style.insets.or(scene.minimap_insets).or_else(|| {
+        scene
+            .minimap_margin_px
+            .is_finite()
+            .then(|| jellyflow::ViewInsets::all(scene.minimap_margin_px))
+    })?;
+    let safe = insets.inset_rect(viewport)?;
+    let size = ViewSize::new(
+        requested.width.min(safe.size.width),
+        requested.height.min(safe.size.height),
+    );
+    let mut origin = safe.origin;
     if matches!(
         placement,
-        MiniMapPlacement::TopLeft | MiniMapPlacement::BottomLeft
+        MiniMapPlacement::TopRight | MiniMapPlacement::BottomRight
     ) {
-        projection.offset_x += margin.max(0.0) - origin.x;
-        origin.x = margin.max(0.0);
+        origin.x += safe.size.width - size.width;
     }
     if matches!(
         placement,
-        MiniMapPlacement::TopLeft | MiniMapPlacement::TopRight
+        MiniMapPlacement::BottomLeft | MiniMapPlacement::BottomRight
     ) {
-        projection.offset_y += margin.max(0.0) - origin.y;
-        origin.y = margin.max(0.0);
+        origin.y += safe.size.height - size.height;
     }
-    Some(projection)
+    Some(ViewRect::new(origin, size))
 }
 
 fn prepaint_chrome(
     content: AnyElement,
     mask: ContentMask<Pixels>,
+    safe: ViewRect,
     preserve_edge_hover: bool,
     placement: impl FnOnce(Size<Pixels>) -> Point<Pixels>,
     window: &mut Window,
@@ -852,8 +901,9 @@ fn prepaint_chrome(
 ) -> (AnyElement, ViewRect) {
     let bounds = mask.bounds;
     let mut element = div()
-        .max_w(bounds.size.width)
-        .max_h(bounds.size.height)
+        .max_w(px(safe.size.width))
+        .max_h(px(safe.size.height))
+        .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
             BackendTextSelection::suppress(window, cx);
@@ -870,14 +920,14 @@ fn prepaint_chrome(
     );
     let desired = placement(measured);
     let offset = point(
-        desired
-            .x
-            .min(bounds.size.width - measured.width)
-            .max(px(0.0)),
-        desired
-            .y
-            .min(bounds.size.height - measured.height)
-            .max(px(0.0)),
+        px(safe.origin.x)
+            + (desired.x - px(safe.origin.x))
+                .min(px(safe.size.width) - measured.width)
+                .max(px(0.0)),
+        px(safe.origin.y)
+            + (desired.y - px(safe.origin.y))
+                .min(px(safe.size.height) - measured.height)
+                .max(px(0.0)),
     );
     window.with_content_mask(Some(mask), |window| {
         element.prepaint_at(bounds.origin + offset, window, cx)
@@ -905,20 +955,20 @@ fn render_default_edge_label(
     } else {
         theme.edge_label_border
     };
-    let font_px = (10.5 * zoom.clamp(0.65, 1.35)).max(8.0);
+    let font_px = (appearance.chrome.edge_label_font_size * zoom.clamp(0.65, 1.35)).max(8.0);
     let pad_x = (6.5 * zoom.clamp(0.65, 1.35)).max(4.0);
     let pad_y = (2.0 * zoom.clamp(0.65, 1.35)).max(1.5);
 
     div()
         .px(px(pad_x))
         .py(px(pad_y))
-        .rounded(px(99.0))
+        .rounded(px(appearance.chrome.edge_label_corner_radius))
         .bg(theme.edge_label_bg)
         .border_1()
         .border_color(border)
         .opacity(
             if item.emphasis == NodeEmphasis::Dimmed && !item.selected && !item.hovered {
-                0.28
+                appearance.chrome.dimmed_label_opacity
             } else {
                 1.0
             },

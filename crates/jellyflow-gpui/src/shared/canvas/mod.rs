@@ -93,6 +93,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     last_viewport_size: Rc<Cell<ViewSize>>,
     minimap_rect: Rc<Cell<Option<ViewRect>>>,
+    minimap_projection: Rc<Cell<Option<jellyflow::MiniMapProjection>>>,
+    minimap_drag: Option<jellyflow::MiniMapProjection>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
     tick_scheduled: Rc<Cell<bool>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
@@ -152,12 +154,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             last_viewport_size: Rc::new(Cell::new(ViewSize::default())),
             minimap_rect: Rc::new(Cell::new(None)),
+            minimap_projection: Rc::new(Cell::new(None)),
+            minimap_drag: None,
             mounted_nodes: Rc::new(RefCell::new(Vec::new())),
             tick_scheduled: Rc::new(Cell::new(false)),
             edge_anim_scheduled: Rc::new(Cell::new(false)),
             edge_anim_phase: Rc::new(Cell::new(0.0)),
             last_edge_anim_at: Rc::new(Cell::new(None)),
-            input_started_at: Instant::now(),
+            input_started_at: cx.background_executor().now(),
             viewport_settle_delay: DEFAULT_VIEWPORT_SETTLE_DELAY,
             viewport_settle_task: None,
             viewport_dirty: false,
@@ -491,16 +495,18 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Clamps the top-left of a screen-space overlay inside the viewport.
     #[must_use]
     pub fn clamp_overlay_pos(&self, pos: ViewPoint, size: ViewSize, margin_px: f32) -> ViewPoint {
-        let vp = self.viewport_size();
+        let safe = self
+            .engine
+            .borrow()
+            .safe_viewport_rect(self.viewport_size());
+        let clamp = |v: f32, start: f32, extent: f32, item: f32| {
+            let space = (extent - item).max(0.0);
+            let margin = margin_px.max(0.0).min(space * 0.5);
+            start + (v - start).clamp(margin, (space - margin).max(margin))
+        };
         ViewPoint::new(
-            pos.x.clamp(
-                margin_px,
-                (vp.width - size.width - margin_px).max(margin_px),
-            ),
-            pos.y.clamp(
-                margin_px,
-                (vp.height - size.height - margin_px).max(margin_px),
-            ),
+            clamp(pos.x, safe.origin.x, safe.size.width, size.width),
+            clamp(pos.y, safe.origin.y, safe.size.height, size.height),
         )
     }
 
@@ -510,6 +516,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_external_drag_document(document);
         let doc_changed = self.engine.borrow().document() != Some(document);
         if doc_changed {
+            self.minimap_drag = None;
             self.bookmarks.clear();
             self.reset_viewport_settle_state();
         }

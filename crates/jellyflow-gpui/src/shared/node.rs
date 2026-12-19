@@ -12,8 +12,8 @@ use crate::backend::{
 };
 use jellyflow::{
     CanvasPoint, CanvasRect, ConnectionPreview, DropIntent, DropPreview, DropSideBadge, EdgeId,
-    EdgeKind, EdgeLabelItem, HandlePosition, NodeEmphasis, NodeId, NodeLayoutItem, PortId,
-    ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, NodeEmphasis, NodeId, NodeLayoutItem,
+    PortId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -58,6 +58,10 @@ pub struct NodeRenderContext {
     pub drop_intent: Option<DropIntent>,
     /// Populated while the user is dragging or arming a connection wire anywhere on the canvas.
     pub active_connection: Option<ConnectionPreview>,
+    /// Side of the native connect handle currently under the pointer on this node.
+    pub hovered_connect_side: Option<HandlePosition>,
+    /// Whether the live wire is targeting this node, including rejected targets.
+    pub is_connection_target: bool,
     port_compat: Rc<FxHashMap<PortId, bool>>,
     port_recorder: PortRecorder,
     selection_highlight: Hsla,
@@ -66,6 +70,16 @@ pub struct NodeRenderContext {
 }
 
 impl NodeRenderContext {
+    #[must_use]
+    pub const fn hovered_connect_side(&self) -> Option<HandlePosition> {
+        self.hovered_connect_side
+    }
+
+    #[must_use]
+    pub const fn is_connection_target(&self) -> bool {
+        self.is_connection_target
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         item: NodeLayoutItem,
@@ -76,6 +90,7 @@ impl NodeRenderContext {
         is_viewport_moving: bool,
         drop_intent: Option<DropIntent>,
         active_connection: Option<ConnectionPreview>,
+        hovered_connect_side: Option<HandlePosition>,
         port_compat: Rc<FxHashMap<PortId, bool>>,
         port_recorder: PortRecorder,
         selection_highlight: Hsla,
@@ -91,6 +106,11 @@ impl NodeRenderContext {
             is_drag_root,
             is_viewport_moving,
             drop_intent,
+            hovered_connect_side,
+            is_connection_target: active_connection
+                .as_ref()
+                .and_then(|c| c.target.as_ref())
+                .is_some_and(|(endpoint, _)| endpoint.node == item.id),
             active_connection,
             port_compat,
             port_recorder,
@@ -243,6 +263,8 @@ where
 #[non_exhaustive]
 pub struct EdgeLabelRenderContext {
     pub item: EdgeLabelItem,
+    pub tangent: CanvasPoint,
+    pub kind: EdgeKind,
     pub label: Option<String>,
     pub zoom: f32,
 }
@@ -438,6 +460,43 @@ where
     Rc::new(render)
 }
 
+/// End treatment for strokes, dashes and open arrows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StrokeCap {
+    #[default]
+    Round,
+    Butt,
+    Square,
+}
+
+/// Additional stroke behind an edge. Width is added to the full stroke width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeHalo {
+    pub color: Hsla,
+    pub width_px: f32,
+}
+
+impl EdgeHalo {
+    #[must_use]
+    pub const fn new(color: Hsla, width_px: f32) -> Self {
+        Self { color, width_px }
+    }
+
+    #[must_use]
+    pub const fn with_color(mut self, color: Hsla) -> Self {
+        self.color = color;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_width(mut self, width_px: f32) -> Self {
+        self.width_px = width_px;
+        self
+    }
+}
+
 /// Custom per-edge or live-wire visual override returned by [`EdgeStyleResolver`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -448,6 +507,19 @@ pub struct EdgeStyle {
     pub target_color: Option<Hsla>,
     /// Overrides the base stroke width in screen pixels at zoom 1.0.
     pub stroke_width: Option<f32>,
+    /// A positive target width enables a tapered ribbon.
+    pub end_width: Option<f32>,
+    /// Inherit state highlighting, suppress it, or supply a custom halo.
+    pub halo: Option<Option<EdgeHalo>>,
+    pub line_cap: Option<StrokeCap>,
+    pub source_marker: Option<EdgeMarkerKind>,
+    pub target_marker: Option<EdgeMarkerKind>,
+    pub marker_scale: Option<f32>,
+    pub marker_color: Option<Hsla>,
+    /// Distance to trim along the path from its source, in logical pixels.
+    pub source_backoff_px: f32,
+    /// Distance to trim along the path from its target, in logical pixels.
+    pub target_backoff_px: f32,
     /// `Some(Some((dash_px, gap_px)))` forces dashed, `Some(None)` forces solid, `None` keeps default.
     pub dash: Option<Option<(f32, f32)>>,
     /// Enables smooth marching-dash flow animation along the wire.
@@ -462,6 +534,15 @@ impl Default for EdgeStyle {
             stroke_color: None,
             target_color: None,
             stroke_width: None,
+            end_width: None,
+            halo: None,
+            line_cap: None,
+            source_marker: None,
+            target_marker: None,
+            marker_scale: None,
+            marker_color: None,
+            source_backoff_px: 0.0,
+            target_backoff_px: 0.0,
             dash: None,
             animated: false,
             animation_speed_px_per_sec: 36.0,
@@ -470,6 +551,62 @@ impl Default for EdgeStyle {
 }
 
 impl EdgeStyle {
+    #[must_use]
+    pub const fn with_taper(mut self, start_width_px: f32, end_width_px: f32) -> Self {
+        self.stroke_width = Some(start_width_px);
+        self.end_width = Some(end_width_px);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_halo(mut self, color: Hsla, width_px: f32) -> Self {
+        self.halo = Some(Some(EdgeHalo::new(color, width_px)));
+        self
+    }
+
+    #[must_use]
+    pub const fn without_halo(mut self) -> Self {
+        self.halo = Some(None);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_endpoint_backoff(mut self, source_px: f32, target_px: f32) -> Self {
+        self.source_backoff_px = source_px;
+        self.target_backoff_px = target_px;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_line_cap(mut self, value: StrokeCap) -> Self {
+        self.line_cap = Some(value);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_source_marker(mut self, value: EdgeMarkerKind) -> Self {
+        self.source_marker = Some(value);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_target_marker(mut self, value: EdgeMarkerKind) -> Self {
+        self.target_marker = Some(value);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_marker_scale(mut self, value: f32) -> Self {
+        self.marker_scale = Some(value);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_marker_color(mut self, value: Hsla) -> Self {
+        self.marker_color = Some(value);
+        self
+    }
+
     #[must_use]
     pub const fn with_color(mut self, color: Hsla) -> Self {
         self.stroke_color = Some(color);
@@ -548,11 +685,18 @@ where
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct MiniMapNodeStyle {
+    pub accent_bar: Option<Hsla>,
     pub fill: Option<Hsla>,
     pub border: Option<Hsla>,
 }
 
 impl MiniMapNodeStyle {
+    #[must_use]
+    pub const fn with_accent_bar(mut self, color: Hsla) -> Self {
+        self.accent_bar = Some(color);
+        self
+    }
+
     #[must_use]
     pub const fn with_fill(mut self, color: Hsla) -> Self {
         self.fill = Some(color);

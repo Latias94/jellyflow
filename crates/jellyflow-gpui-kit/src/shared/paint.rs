@@ -2,19 +2,23 @@
 //! interactive minimaps.
 
 use crate::backend::{
-    BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Size, Window,
-    fill, point, px, size,
+    Background, BorderStyle, Bounds, BoxShadow, Corners, Edges, Hsla, LineCap, LineJoin, PaintQuad,
+    PathBuilder, PathStyle, Pixels, Point, Size, StrokeOptions, Window, fill, linear_color_stop,
+    linear_gradient, point, px, size,
 };
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, BranchSide, CanvasPoint, CanvasRect, CanvasView, DropIntent,
     DropPreview, EdgeFlattenOptions, EdgeId, EdgeKind, EdgeMarkerKind, EdgePaintItem,
-    EdgePaintPlan, EdgePath, EdgePathAnchor, FramePlan, GraphSource, InteractionPresentation,
-    MiniMapOptions, MiniMapProjection, NodeEmphasis, NodeId, PathCommand, ViewPoint, ViewRect,
-    ViewSize, ViewportTransform, build_minimap_scene, flatten_edge_path,
+    EdgePaintPlan, EdgePath, EdgePathAnchor, FramePlan, GraphSource, HitTarget,
+    InteractionPresentation, MiniMapOptions, MiniMapProjection, NodeEmphasis, NodeId, PathCommand,
+    ViewPoint, ViewSize, ViewportTransform, build_minimap_scene, flatten_edge_path,
 };
 use rustc_hash::FxHashMap;
 
-use crate::{CanvasAppearance, CanvasTheme, EdgeStyle, GridStyle, MiniMapNodeStyle};
+use crate::{
+    BackgroundPattern, CanvasAppearance, CanvasBackground, EdgeHalo, EdgeStyle, GridStyle,
+    MiniMapNodeStyle, StrokeCap,
+};
 
 /// Converts a canvas-space point into window-space pixels using `viewport` and `origin`.
 #[inline]
@@ -42,114 +46,189 @@ pub(crate) fn paint_background_and_grid(
 ) {
     window.paint_quad(fill(bounds, appearance.theme.background));
 
-    if appearance.grid == GridStyle::None || !viewport.is_valid() {
-        return;
-    }
-    let raw_spacing = appearance.grid_spacing;
-    if !raw_spacing.is_finite() || raw_spacing <= 0.0 {
-        return;
-    }
-    let base_step = raw_spacing.max(8.0);
-    let mut screen_step = base_step * viewport.zoom;
-    if !screen_step.is_finite() || screen_step <= 0.0 {
-        return;
-    }
-    let mut guard = 0_u32;
-    while screen_step < 14.0 && guard < 64 {
-        screen_step *= 2.0;
-        guard += 1;
-    }
-    guard = 0;
-    while screen_step > 96.0 && guard < 64 {
-        screen_step *= 0.5;
-        guard += 1;
-    }
-    if !screen_step.is_finite() || screen_step < 6.0 {
-        return;
-    }
-
-    let width = bounds.size.width.as_f32();
-    let height = bounds.size.height.as_f32();
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-
-    let ox = (viewport.pan.x * viewport.zoom).rem_euclid(screen_step);
-    let oy = (viewport.pan.y * viewport.zoom).rem_euclid(screen_step);
-    let origin = bounds.origin;
-    let color = appearance.theme.grid;
-
-    match appearance.grid {
-        GridStyle::None => {}
-        GridStyle::Dots => {
-            let dot = (viewport.zoom * 1.6).clamp(1.2, 2.6);
-            let half = dot * 0.5;
-            let mut y = oy;
-            while y < height {
-                let mut x = ox;
-                while x < width {
-                    window.paint_quad(
-                        fill(
-                            Bounds::new(
-                                point(origin.x + px(x - half), origin.y + px(y - half)),
-                                size(px(dot), px(dot)),
-                            ),
-                            color,
-                        )
-                        .corner_radii(px(half)),
-                    );
-                    x += screen_step;
-                }
-                y += screen_step;
+    let background = appearance.background.unwrap_or_else(|| {
+        let spacing = appearance.grid_spacing;
+        match appearance.grid {
+            GridStyle::None => CanvasBackground::none(),
+            GridStyle::Dots => {
+                CanvasBackground::dots(spacing, (viewport.zoom * 0.8).clamp(0.6, 1.3))
             }
+            GridStyle::Lines => CanvasBackground::lines(spacing, 1.0),
+            GridStyle::Cross => CanvasBackground::cross(spacing, 3.5, 1.0),
         }
-        GridStyle::Lines => {
-            let mut x = ox;
-            while x < width {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(origin.x + px(x), origin.y),
-                        size(px(1.0), bounds.size.height),
-                    ),
-                    color,
-                ));
-                x += screen_step;
-            }
-            let mut y = oy;
-            while y < height {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(origin.x, origin.y + px(y)),
-                        size(bounds.size.width, px(1.0)),
-                    ),
-                    color,
-                ));
-                y += screen_step;
-            }
+        .with_fade_at_low_zoom(false)
+    });
+    if viewport.is_valid() {
+        paint_grid(bounds, viewport, background, appearance, window);
+    }
+    if let Some(v) = background.vignette {
+        let ratio = v.extent_ratio.clamp(0.0, 0.5);
+        let color = Hsla {
+            a: v.color.a * v.strength.clamp(0.0, 1.0),
+            ..v.color
+        };
+        if !(ratio > 0.0 && color.a > 0.0) {
+            return;
         }
-        GridStyle::Cross => {
-            let arm = 3.5_f32;
-            let mut y = oy;
-            while y < height {
-                let mut x = ox;
-                while x < width {
-                    window.paint_quad(fill(
+        let from = linear_color_stop(color, 0.0);
+        let to = linear_color_stop(Hsla { a: 0.0, ..color }, 1.0);
+        let w = bounds.size.width;
+        let h = bounds.size.height;
+        for (x, y, width, height, angle) in [
+            (px(0.0), px(0.0), w, h * ratio, 180.0),
+            (px(0.0), h - h * ratio, w, h * ratio, 0.0),
+            (px(0.0), px(0.0), w * ratio, h, 90.0),
+            (w - w * ratio, px(0.0), w * ratio, h, 270.0),
+        ] {
+            window.paint_quad(fill(
+                Bounds::new(bounds.origin + point(x, y), size(width, height)),
+                linear_gradient(angle, from, to),
+            ));
+        }
+    }
+}
+
+fn paint_grid(
+    bounds: Bounds<Pixels>,
+    viewport: ViewportTransform,
+    background: CanvasBackground,
+    appearance: &CanvasAppearance,
+    window: &mut Window,
+) {
+    let (spacing, major_every) = match background.pattern {
+        BackgroundPattern::None => return,
+        BackgroundPattern::Dots {
+            spacing,
+            major_every,
+            ..
+        }
+        | BackgroundPattern::Lines {
+            spacing,
+            major_every,
+            ..
+        }
+        | BackgroundPattern::Cross {
+            spacing,
+            major_every,
+            ..
+        } => (spacing, major_every),
+    };
+    if !spacing.is_finite() || spacing <= 0.0 {
+        return;
+    }
+    let legacy = appearance.background.is_none();
+    let mut step = if legacy { spacing.max(8.0) } else { spacing } * viewport.zoom;
+    if !step.is_finite() || step <= 0.0 {
+        return;
+    }
+    while step < 14.0 {
+        step *= 2.0;
+    }
+    if legacy {
+        while step > 96.0 {
+            step *= 0.5;
+        }
+    }
+    // The coarser octave at one threshold becomes the fine octave at the next.
+    // Fade both continuously, including their independently indexed major marks.
+    let blend = if background.fade_at_low_zoom {
+        let t = ((28.0 - step) / 14.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        0.0
+    };
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    for (step, alpha) in [(step, 1.0 - blend), (step * 2.0, blend)] {
+        if alpha <= 0.0 || !step.is_finite() {
+            continue;
+        }
+        let axis = |pan: f32, extent: f32| {
+            let offset = f64::from(pan) * f64::from(viewport.zoom);
+            let step = f64::from(step);
+            let first = -(offset / step).floor();
+            let start = offset.rem_euclid(step);
+            (0..((f64::from(extent) - start) / step).ceil() as usize).map(move |i| {
+                let major = major_every
+                    .is_some_and(|n| n > 0 && (first + i as f64).rem_euclid(f64::from(n)) == 0.0);
+                ((start + step * i as f64) as f32, major)
+            })
+        };
+        let color = |major: bool| {
+            let mut c = if major {
+                appearance.theme.grid_major
+            } else {
+                appearance.theme.grid
+            };
+            c.a *= alpha;
+            c
+        };
+        let mut mark = |x: f32, y: f32, width: f32, height: f32, radius: f32, major: bool| {
+            if width > 0.0 && width.is_finite() && height > 0.0 && height.is_finite() {
+                window.paint_quad(
+                    fill(
                         Bounds::new(
-                            point(origin.x + px(x - arm), origin.y + px(y - 0.5)),
-                            size(px(arm * 2.0), px(1.0)),
+                            bounds.origin + point(px(x), px(y)),
+                            size(px(width), px(height)),
                         ),
-                        color,
-                    ));
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(origin.x + px(x - 0.5), origin.y + px(y - arm)),
-                            size(px(1.0), px(arm * 2.0)),
-                        ),
-                        color,
-                    ));
-                    x += screen_step;
+                        color(major),
+                    )
+                    .corner_radii(px(radius)),
+                );
+            }
+        };
+        let xs = axis(viewport.pan.x, w);
+        let ys = axis(viewport.pan.y, h);
+        if let BackgroundPattern::Lines {
+            width, major_width, ..
+        } = background.pattern
+        {
+            for (x, major) in xs {
+                let width = if major { major_width } else { width };
+                mark(
+                    if legacy { x } else { x - width * 0.5 },
+                    0.0,
+                    width,
+                    h,
+                    0.0,
+                    major,
+                );
+            }
+            for (y, major) in ys {
+                let width = if major { major_width } else { width };
+                mark(
+                    0.0,
+                    if legacy { y } else { y - width * 0.5 },
+                    w,
+                    width,
+                    0.0,
+                    major,
+                );
+            }
+        } else {
+            for (y, my) in ys {
+                for (x, mx) in xs.clone() {
+                    let major = mx && my;
+                    match background.pattern {
+                        BackgroundPattern::Dots {
+                            radius,
+                            major_radius,
+                            ..
+                        } => {
+                            let r = if major { major_radius } else { radius };
+                            mark(x - r, y - r, r * 2.0, r * 2.0, r, major);
+                        }
+                        BackgroundPattern::Cross {
+                            arm_length: r,
+                            width,
+                            ..
+                        } => {
+                            mark(x - r, y - width * 0.5, r * 2.0, width, 0.0, major);
+                            mark(x - width * 0.5, y - r, width, r * 2.0, 0.0, major);
+                        }
+                        _ => unreachable!(),
+                    }
                 }
-                y += screen_step;
             }
         }
     }
@@ -192,7 +271,7 @@ pub(crate) fn paint_edges(
             item,
             path,
             base_width,
-            &appearance.theme,
+            appearance,
             custom_style,
             marked_for_cut,
             splice_target,
@@ -212,14 +291,14 @@ fn paint_single_edge(
     item: &EdgePaintItem,
     path: &EdgePath,
     base_width: f32,
-    theme: &CanvasTheme,
-    custom_style: EdgeStyle,
+    appearance: &CanvasAppearance,
+    mut custom_style: EdgeStyle,
     marked_for_cut: bool,
     splice_target: bool,
     edge_anim_phase: f32,
     window: &mut Window,
 ) -> bool {
-    let origin = bounds.origin;
+    let theme = &appearance.theme;
     let default_color = if item.selected {
         theme.edge_selected
     } else if item.hovered {
@@ -253,16 +332,30 @@ fn paint_single_edge(
         custom_style.target_color
     };
     if dimmed {
-        color.a *= 0.20;
+        let opacity = appearance.chrome.dimmed_edge_opacity.clamp(0.0, 1.0);
+        color.a *= opacity;
+        if let Some(c) = &mut custom_style.marker_color {
+            c.a *= opacity;
+        }
+        if let Some(Some(h)) = &mut custom_style.halo {
+            h.color.a *= opacity;
+        }
         if let Some(dst) = &mut target_color {
-            dst.a *= 0.20;
+            dst.a *= opacity;
         }
     }
 
+    let taper = positive(custom_style.end_width);
     let edge_base_width = custom_style
         .stroke_width
         .filter(|w| w.is_finite() && *w > 0.0)
-        .map_or(base_width, |w| (w * viewport.zoom.sqrt()).clamp(1.25, 6.0));
+        .map_or(base_width, |w| {
+            if taper.is_some() {
+                w * viewport.zoom.sqrt()
+            } else {
+                (w * viewport.zoom.sqrt()).clamp(1.25, 6.0)
+            }
+        });
     let stroke_width = if marked_for_cut || splice_target {
         edge_base_width * 1.55
     } else if item.selected {
@@ -277,31 +370,22 @@ fn paint_single_edge(
         edge_base_width
     };
 
-    // Subtle selection/hover/cut/splice/emphasis halo for crisp readability over busy graphs.
-    if item.selected || item.hovered || marked_for_cut || splice_target || highlighted {
-        let halo_alpha = if marked_for_cut || splice_target {
-            0.28
-        } else if item.selected || item.hovered {
-            0.22
-        } else {
-            0.14
-        };
-        let halo_color = Hsla {
+    let halo_alpha = if marked_for_cut || splice_target {
+        0.28
+    } else if item.selected || item.hovered {
+        0.22
+    } else if highlighted {
+        0.14
+    } else {
+        0.0
+    };
+    let halo = (halo_alpha > 0.0).then_some(EdgeHalo::new(
+        Hsla {
             a: color.a * halo_alpha,
             ..color
-        };
-        paint_edge_stroke(
-            bounds,
-            viewport,
-            path,
-            stroke_width + 5.5,
-            halo_color,
-            None,
-            0.0,
-            window,
-        );
-    }
-
+        },
+        5.5,
+    ));
     let default_dash = if item.proxied {
         Some((4.0_f32, 4.0_f32))
     } else if item.kind == EdgeKind::Reference {
@@ -327,72 +411,21 @@ fn paint_single_edge(
     } else {
         0.0
     };
-    let visible_animated = animated && edge_intersects_bounds(bounds, viewport, path, stroke_width);
-
-    if let Some(dst_color) = target_color {
-        paint_gradient_edge_stroke(
-            bounds,
-            viewport,
-            path,
-            stroke_width,
-            color,
-            dst_color,
-            dash,
-            dash_phase,
-            window,
-        );
-    } else {
-        paint_edge_stroke(
-            bounds,
-            viewport,
-            path,
-            stroke_width,
-            color,
-            dash,
-            dash_phase,
-            window,
-        );
+    Wire {
+        style: custom_style,
+        color,
+        target: target_color,
+        width: stroke_width,
+        end_width: taper.map(|w| w * viewport.zoom.sqrt() * (stroke_width / edge_base_width)),
+        halo,
+        dash,
+        phase: dash_phase,
+        source_marker: item.source_marker,
+        target_marker: item.target_marker,
+        target_marker_backoff: item.target_marker_backoff_px,
     }
-
-    let marker_scale = (viewport.zoom.sqrt() * 1.0).clamp(0.75, 1.35);
-    if item.source_marker != EdgeMarkerKind::None
-        && let Ok(sample) = path.sample(EdgePathAnchor::Source)
-        && let Some(pt) = canvas_to_window(origin, viewport, sample.point)
-    {
-        // Source marker points backwards from the source-to-target tangent.
-        let dir = (-sample.tangent.x, -sample.tangent.y);
-        paint_marker(
-            pt,
-            dir,
-            item.source_marker,
-            color,
-            stroke_width,
-            marker_scale,
-            window,
-        );
-    }
-
-    if item.target_marker != EdgeMarkerKind::None
-        && let Ok(sample) = path.sample(EdgePathAnchor::Target)
-        && let Some(mut pt) = canvas_to_window(origin, viewport, sample.point)
-    {
-        let dir = (sample.tangent.x, sample.tangent.y);
-        if item.target_marker_backoff_px > 0.0 {
-            pt.x -= px(dir.0 * item.target_marker_backoff_px);
-            pt.y -= px(dir.1 * item.target_marker_backoff_px);
-        }
-        paint_marker(
-            pt,
-            dir,
-            item.target_marker,
-            target_color.unwrap_or(color),
-            stroke_width,
-            marker_scale,
-            window,
-        );
-    }
-
-    visible_animated
+    .paint(bounds, viewport, path, window)
+        && animated
 }
 
 fn edge_intersects_bounds(
@@ -417,336 +450,404 @@ fn edge_intersects_bounds(
     screen_bounds.intersects(&bounds)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_edge_stroke(
-    bounds: Bounds<Pixels>,
-    viewport: ViewportTransform,
-    path: &EdgePath,
-    stroke_width: f32,
+fn stroke_builder(width: f32, cap: StrokeCap) -> PathBuilder {
+    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: match cap {
+            StrokeCap::Round => LineCap::Round,
+            StrokeCap::Butt => LineCap::Butt,
+            StrokeCap::Square => LineCap::Square,
+        },
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }))
+}
+
+struct Wire {
+    style: EdgeStyle,
     color: Hsla,
+    target: Option<Hsla>,
+    width: f32,
+    end_width: Option<f32>,
+    halo: Option<EdgeHalo>,
     dash: Option<(f32, f32)>,
-    dash_phase: f64,
-    window: &mut Window,
-) {
-    let origin = bounds.origin;
-    if let Some((dash_len, gap_len)) = dash {
-        let dash_len = dash_len.max(1.0);
-        let gap_len = gap_len.max(1.0);
-        // Fast path: when static (zero phase) and every command point stays within a generous
-        // finite margin of the viewport, use GPUI's native `PathBuilder::dash_array` directly on
-        // Bezier curves.
-        let safe_bounds = bounds.dilate(px(4096.0));
-        let all_within_safe = dash_phase == 0.0
-            && path.commands.iter().all(|cmd| match *cmd {
-                PathCommand::MoveTo(p) | PathCommand::LineTo(p) => {
-                    canvas_to_window(origin, viewport, p)
-                        .is_some_and(|pt| safe_bounds.contains(&pt))
-                }
-                PathCommand::CubicTo {
-                    control1,
-                    control2,
-                    to,
-                } => [control1, control2, to].into_iter().all(|p| {
-                    canvas_to_window(origin, viewport, p)
-                        .is_some_and(|pt| safe_bounds.contains(&pt))
-                }),
-            });
-        if all_within_safe {
-            let mut builder =
-                PathBuilder::stroke(px(stroke_width)).dash_array(&[px(dash_len), px(gap_len)]);
-            let mut started = false;
-            for cmd in &path.commands {
-                match *cmd {
-                    PathCommand::MoveTo(p) => {
-                        if let Some(pt) = canvas_to_window(origin, viewport, p) {
-                            builder.move_to(pt);
-                            started = true;
-                        }
-                    }
-                    PathCommand::LineTo(p) => {
-                        if started && let Some(pt) = canvas_to_window(origin, viewport, p) {
-                            builder.line_to(pt);
-                        }
-                    }
-                    PathCommand::CubicTo {
-                        control1,
-                        control2,
-                        to,
-                    } => {
-                        if started
-                            && let (Some(c1), Some(c2), Some(dst)) = (
-                                canvas_to_window(origin, viewport, control1),
-                                canvas_to_window(origin, viewport, control2),
-                                canvas_to_window(origin, viewport, to),
-                            )
-                        {
-                            builder.cubic_bezier_to(dst, c1, c2);
-                        }
-                    }
-                }
-            }
-            if started && let Ok(built) = builder.build() {
-                window.paint_path(built, color);
-            }
-            return;
-        }
-
-        // Animated or far-extending path fallback: flatten, Liang-Barsky clip to viewport + margin
-        // while preserving exact f64 path phase, and dash only visible segments safely.
-        let Ok(flat) = flatten_edge_path(path, EdgeFlattenOptions::default()) else {
-            return;
-        };
-        let screen_segments: Vec<(Point<Pixels>, Point<Pixels>)> = flat
-            .segments
-            .iter()
-            .filter_map(|seg| {
-                Some((
-                    canvas_to_window(origin, viewport, seg.from)?,
-                    canvas_to_window(origin, viewport, seg.to)?,
-                ))
-            })
-            .collect();
-        paint_clipped_dashed_segments(
-            bounds.dilate(px(64.0)),
-            &screen_segments,
-            stroke_width,
-            color,
-            dash_len,
-            gap_len,
-            dash_phase,
-            window,
-        );
-        return;
-    }
-
-    let mut builder = PathBuilder::stroke(px(stroke_width));
-    let mut started = false;
-    for cmd in &path.commands {
-        match *cmd {
-            PathCommand::MoveTo(p) => {
-                if let Some(pt) = canvas_to_window(origin, viewport, p) {
-                    builder.move_to(pt);
-                    started = true;
-                }
-            }
-            PathCommand::LineTo(p) => {
-                if started && let Some(pt) = canvas_to_window(origin, viewport, p) {
-                    builder.line_to(pt);
-                }
-            }
-            PathCommand::CubicTo {
-                control1,
-                control2,
-                to,
-            } => {
-                if started
-                    && let (Some(c1), Some(c2), Some(dst)) = (
-                        canvas_to_window(origin, viewport, control1),
-                        canvas_to_window(origin, viewport, control2),
-                        canvas_to_window(origin, viewport, to),
-                    )
-                {
-                    builder.cubic_bezier_to(dst, c1, c2);
-                }
-            }
-        }
-    }
-    if started && let Ok(built) = builder.build() {
-        window.paint_path(built, color);
-    }
+    phase: f64,
+    source_marker: EdgeMarkerKind,
+    target_marker: EdgeMarkerKind,
+    target_marker_backoff: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_gradient_edge_stroke(
-    bounds: Bounds<Pixels>,
-    viewport: ViewportTransform,
-    path: &EdgePath,
-    stroke_width: f32,
-    source_color: Hsla,
-    target_color: Hsla,
-    dash: Option<(f32, f32)>,
-    dash_phase: f64,
-    window: &mut Window,
-) {
-    type DistSegment = (Point<Pixels>, Point<Pixels>, f64);
-    const BANDS: usize = 14;
-    let origin = bounds.origin;
-    let Ok(flat) = flatten_edge_path(path, EdgeFlattenOptions::default()) else {
-        paint_edge_stroke(
-            bounds,
-            viewport,
-            path,
-            stroke_width,
-            source_color,
-            dash,
-            dash_phase,
-            window,
-        );
-        return;
-    };
+type ScreenPoint = Point<Pixels>;
 
-    let mut screen_segs: Vec<DistSegment> = Vec::with_capacity(flat.segments.len());
-    let mut total_len = 0.0_f64;
-    for seg in &flat.segments {
-        let (Some(a), Some(b)) = (
-            canvas_to_window(origin, viewport, seg.from),
-            canvas_to_window(origin, viewport, seg.to),
-        ) else {
-            continue;
-        };
-        let dx = f64::from((b.x - a.x).as_f32());
-        let dy = f64::from((b.y - a.y).as_f32());
-        let len = dx.hypot(dy);
-        if len.is_finite() && len > 1e-4 {
-            screen_segs.push((a, b, len));
-            total_len += len;
-        }
-    }
-    if total_len <= 1e-3 || screen_segs.is_empty() {
-        paint_edge_stroke(
-            bounds,
-            viewport,
-            path,
-            stroke_width,
-            source_color,
-            dash,
-            dash_phase,
-            window,
-        );
-        return;
-    }
-
-    let clip = bounds.dilate(px(64.0));
-    let mut band_chunks: Vec<Vec<DistSegment>> = vec![Vec::new(); BANDS];
-    let band_len = total_len / BANDS as f64;
-    let mut dist = 0.0_f64;
-    let mut band = 0_usize;
-
-    for (a, b, seg_len) in screen_segs {
-        let dx = f64::from((b.x - a.x).as_f32());
-        let dy = f64::from((b.y - a.y).as_f32());
-        let mut local_start = 0.0_f64;
-        while local_start < seg_len - 1e-6 && band < BANDS {
-            let global_d = dist + local_start;
-            let band_end_global = if band + 1 >= BANDS {
-                total_len + 1.0
-            } else {
-                (band + 1) as f64 * band_len
+impl Wire {
+    fn paint(
+        &self,
+        bounds: Bounds<Pixels>,
+        viewport: ViewportTransform,
+        path: &EdgePath,
+        window: &mut Window,
+    ) -> bool {
+        let cap = self.style.line_cap.unwrap_or_default();
+        let trimmed;
+        let path = if self.style.source_backoff_px > 0.0 || self.style.target_backoff_px > 0.0 {
+            let Some(shortened) = trim_path(
+                path,
+                viewport.zoom,
+                self.style.source_backoff_px,
+                self.style.target_backoff_px,
+            ) else {
+                return false;
             };
-            if band_end_global <= global_d + 1e-7 && band + 1 < BANDS {
-                band += 1;
-                continue;
-            }
-            let local_end = (band_end_global - dist).min(seg_len);
-            if local_end <= local_start + 1e-7 {
-                if band + 1 < BANDS {
-                    band += 1;
-                    continue;
+            trimmed = shortened;
+            &trimmed
+        } else {
+            path
+        };
+        let max_width = self.width.max(self.end_width.unwrap_or_default());
+        let visible = edge_intersects_bounds(bounds, viewport, path, max_width);
+        let source = self.style.source_marker.unwrap_or(self.source_marker);
+        let target = self.style.target_marker.unwrap_or(self.target_marker);
+        let endpoint = |anchor| {
+            let sample = path.sample(anchor).ok()?;
+            Some((
+                canvas_to_window(bounds.origin, viewport, sample.point)?,
+                sample.tangent,
+            ))
+        };
+        let start = (source != EdgeMarkerKind::None || self.target.is_some())
+            .then(|| endpoint(EdgePathAnchor::Source))
+            .flatten();
+        let end = (target != EdgeMarkerKind::None || self.target.is_some())
+            .then(|| endpoint(EdgePathAnchor::Target))
+            .flatten();
+        // One paint across the entire path avoids antialiasing cracks at band boundaries.
+        let paint = if let (Some(dst), Some((a, _)), Some((b, _))) = (self.target, start, end) {
+            let angle = (b.x - a.x)
+                .as_f32()
+                .atan2((a.y - b.y).as_f32())
+                .to_degrees()
+                .rem_euclid(360.0);
+            linear_gradient(
+                angle,
+                linear_color_stop(self.color, 0.0),
+                linear_color_stop(dst, 1.0),
+            )
+        } else {
+            self.color.into()
+        };
+        let stroke = |extra: f32,
+                      paint: Background,
+                      dash: Option<(f32, f32)>,
+                      phase: f64,
+                      window: &mut Window| {
+            let width = self.width + extra;
+            let dash = dash
+                .filter(|(d, g)| d.is_finite() && g.is_finite())
+                .map(|(d, g)| (d.max(1.0), g.max(1.0)));
+            let safe = bounds.dilate(px(4096.0));
+            let inside = |p| {
+                canvas_to_window(bounds.origin, viewport, p).is_some_and(|pt| safe.contains(&pt))
+            };
+            let native = self.end_width.is_none()
+                && (dash.is_none()
+                    || (phase == 0.0
+                        && path.commands.iter().all(|cmd| match *cmd {
+                            PathCommand::MoveTo(p) | PathCommand::LineTo(p) => inside(p),
+                            PathCommand::CubicTo {
+                                control1,
+                                control2,
+                                to,
+                            } => inside(control1) && inside(control2) && inside(to),
+                        })));
+            let mut builder = if self.end_width.is_some() {
+                PathBuilder::fill()
+            } else {
+                stroke_builder(width, cap)
+            };
+            if native {
+                if let Some((d, g)) = dash {
+                    builder = builder.dash_array(&[px(d), px(g)]);
                 }
-                break;
-            }
-            let t0 = local_start / seg_len;
-            let t1 = local_end / seg_len;
-            let p0 = point(a.x + px((dx * t0) as f32), a.y + px((dy * t0) as f32));
-            let p1 = point(a.x + px((dx * t1) as f32), a.y + px((dy * t1) as f32));
-            band_chunks[band].push((p0, p1, global_d));
-            local_start = local_end;
-            if local_end < seg_len - 1e-6 && band + 1 < BANDS {
-                band += 1;
-            }
-        }
-        dist += seg_len;
-    }
-
-    for (band_idx, chunks) in band_chunks.into_iter().enumerate() {
-        if chunks.is_empty() {
-            continue;
-        }
-        let t = (band_idx as f32 + 0.5) / BANDS as f32;
-        let band_color = lerp_hsla(source_color, target_color, t);
-        if let Some((dash_len, gap_len)) = dash {
-            let d_len = f64::from(dash_len.max(1.0));
-            let pattern = d_len + f64::from(gap_len.max(1.0));
-            let mut builder = PathBuilder::stroke(px(stroke_width));
-            let mut any = false;
-            for (a, b, start_dist) in chunks {
-                let dx = f64::from((b.x - a.x).as_f32());
-                let dy = f64::from((b.y - a.y).as_f32());
-                let seg_len = dx.hypot(dy);
-                if !seg_len.is_finite() || seg_len <= 1e-4 {
-                    continue;
-                }
-                if let Some((t0, t1)) = clip_segment_to_bounds(a, b, clip) {
-                    let ux = dx / seg_len;
-                    let uy = dy / seg_len;
-                    let start = t0 * seg_len;
-                    let end = t1 * seg_len;
-                    let mut cursor = start;
-                    let mut steps = 0_u32;
-                    while cursor < end && steps < 1024 {
-                        steps += 1;
-                        let phase = (start_dist + cursor + dash_phase).rem_euclid(pattern);
-                        if phase < d_len {
-                            let run = (d_len - phase).min(end - cursor);
-                            let next = cursor + run;
-                            if !next.is_finite() || next <= cursor {
-                                break;
+                let project = |p| canvas_to_window(bounds.origin, viewport, p);
+                for cmd in &path.commands {
+                    match *cmd {
+                        PathCommand::MoveTo(p) => {
+                            if let Some(p) = project(p) {
+                                builder.move_to(p)
                             }
-                            let p0 = point(
-                                a.x + px((ux * cursor) as f32),
-                                a.y + px((uy * cursor) as f32),
-                            );
-                            let p1 =
-                                point(a.x + px((ux * next) as f32), a.y + px((uy * next) as f32));
-                            builder.move_to(p0);
-                            builder.line_to(p1);
-                            any = true;
-                            cursor = next;
-                        } else {
-                            let skip = (pattern - phase).min(end - cursor);
-                            let next = cursor + skip;
-                            if !next.is_finite() || next <= cursor {
-                                break;
+                        }
+                        PathCommand::LineTo(p) => {
+                            if let Some(p) = project(p) {
+                                builder.line_to(p)
                             }
-                            cursor = next;
+                        }
+                        PathCommand::CubicTo {
+                            control1,
+                            control2,
+                            to,
+                        } => {
+                            if let (Some(a), Some(b), Some(c)) =
+                                (project(control1), project(control2), project(to))
+                            {
+                                builder.cubic_bezier_to(c, a, b)
+                            }
                         }
                     }
                 }
+            } else {
+                let Ok(flat) =
+                    flatten_edge_path(path, EdgeFlattenOptions::new(0.25 / viewport.zoom))
+                else {
+                    return;
+                };
+                let segments: Vec<_> = flat
+                    .segments
+                    .iter()
+                    .filter_map(|s| {
+                        let a = canvas_to_window(bounds.origin, viewport, s.from)?;
+                        let b = canvas_to_window(bounds.origin, viewport, s.to)?;
+                        let len =
+                            f64::from((b.x - a.x).as_f32()).hypot(f64::from((b.y - a.y).as_f32()));
+                        (len.is_finite() && len > 1e-5).then_some((a, b, len))
+                    })
+                    .collect();
+                let clip = bounds.dilate(px(64.0_f32.max(max_width + extra)));
+                let total: f64 = segments.iter().map(|s| s.2).sum();
+                visible_runs(&segments, clip, dash, phase, |run| {
+                    if let Some(end) = self.end_width {
+                        ribbon(&mut builder, run, cap, |d| {
+                            (width + (end + extra - width) * (d / total) as f32) * 0.5
+                        });
+                    } else {
+                        builder.move_to(run[0].0);
+                        for &(p, _) in &run[1..] {
+                            builder.line_to(p);
+                        }
+                    }
+                });
             }
-            if any && let Ok(built) = builder.build() {
-                window.paint_path(built, band_color);
+            if let Ok(built) = builder.build() {
+                window.paint_path(built, paint);
             }
-        } else {
-            let mut builder = PathBuilder::stroke(px(stroke_width));
-            let mut any = false;
-            for (a, b, _) in chunks {
-                if clip_segment_to_bounds(a, b, clip).is_some() {
-                    builder.move_to(a);
-                    builder.line_to(b);
-                    any = true;
-                }
-            }
-            if any && let Ok(built) = builder.build() {
-                window.paint_path(built, band_color);
-            }
+        };
+        if let Some(halo) = self
+            .style
+            .halo
+            .unwrap_or(self.halo)
+            .filter(|h| h.width_px.is_finite() && h.width_px > 0.0)
+        {
+            stroke(halo.width_px, halo.color.into(), None, 0.0, window);
         }
+        stroke(0.0, paint, self.dash, self.phase, window);
+        let scale = viewport.zoom.sqrt().clamp(0.75, 1.35)
+            * positive(self.style.marker_scale).unwrap_or(1.0);
+        if source != EdgeMarkerKind::None
+            && let Some((tip, dir)) = start
+        {
+            paint_marker(
+                tip,
+                (-dir.x, -dir.y),
+                source,
+                self.style.marker_color.unwrap_or(self.color),
+                self.width,
+                scale,
+                cap,
+                window,
+            );
+        }
+        if target != EdgeMarkerKind::None
+            && let Some((mut tip, dir)) = end
+        {
+            let backoff = self.target_marker_backoff.max(0.0);
+            tip.x -= px(dir.x * backoff);
+            tip.y -= px(dir.y * backoff);
+            paint_marker(
+                tip,
+                (dir.x, dir.y),
+                target,
+                self.style
+                    .marker_color
+                    .or(self.target)
+                    .unwrap_or(self.color),
+                self.end_width.unwrap_or(self.width),
+                scale,
+                cap,
+                window,
+            );
+        }
+        visible
     }
 }
 
-fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
-    let mut dh = b.h - a.h;
-    if dh > 0.5 {
-        dh -= 1.0;
-    } else if dh < -0.5 {
-        dh += 1.0;
+fn positive(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+// Trim in arc length so a backoff can cross a short endpoint stub or a bend. Markers
+// sample the resulting path, sharing the tangent and endpoint of the visible stroke.
+fn trim_path(path: &EdgePath, zoom: f32, source: f32, target: f32) -> Option<EdgePath> {
+    let flat = flatten_edge_path(path, EdgeFlattenOptions::new(0.2 / zoom)).ok()?;
+    let length = |seg: &jellyflow::EdgePathSegment| {
+        f64::from(seg.to.x - seg.from.x).hypot(f64::from(seg.to.y - seg.from.y))
+    };
+    let start = f64::from(source.max(0.0) / zoom);
+    let end = flat.segments.iter().map(length).sum::<f64>() - f64::from(target.max(0.0) / zoom);
+    if start >= end {
+        return None;
     }
-    Hsla {
-        h: (a.h + dh * t).rem_euclid(1.0),
-        s: a.s + (b.s - a.s) * t,
-        l: a.l + (b.l - a.l) * t,
-        a: a.a + (b.a - a.a) * t,
+    let mut commands = Vec::new();
+    let mut offset = 0.0;
+    let mut previous = None;
+    for seg in &flat.segments {
+        let len = length(seg);
+        let a = start.max(offset);
+        let b = end.min(offset + len);
+        if b > a {
+            let at = |d: f64| {
+                if d == offset {
+                    return seg.from;
+                }
+                if d == offset + len {
+                    return seg.to;
+                }
+                let t = ((d - offset) / len) as f32;
+                CanvasPoint::new(
+                    seg.from.x + (seg.to.x - seg.from.x) * t,
+                    seg.from.y + (seg.to.y - seg.from.y) * t,
+                )
+            };
+            if previous != Some(at(a)) {
+                commands.push(PathCommand::MoveTo(at(a)));
+            }
+            commands.push(PathCommand::LineTo(at(b)));
+            previous = Some(at(b));
+        }
+        offset += len;
     }
+    (!commands.is_empty()).then_some(EdgePath {
+        commands,
+        label: path.label,
+    })
+}
+
+// Keep contiguous segments in one run so corners join and only real dash ends get caps.
+// Phase uses full f64 arc length, while iteration is bounded to the clipped interval.
+fn visible_runs(
+    segments: &[(ScreenPoint, ScreenPoint, f64)],
+    clip: Bounds<Pixels>,
+    dash: Option<(f32, f32)>,
+    phase: f64,
+    mut emit: impl FnMut(&[(ScreenPoint, f64)]),
+) {
+    let mut run = Vec::new();
+    let mut dist = 0.0;
+    for &(a, b, len) in segments {
+        if let Some((t0, t1)) = clip_segment_to_bounds(a, b, clip) {
+            let mut cursor = t0 * len;
+            let end = t1 * len;
+            let at = |d: f64| {
+                if d == 0.0 {
+                    return a;
+                }
+                if d == len {
+                    return b;
+                }
+                let t = d / len;
+                point(
+                    px((f64::from(a.x.as_f32()) + f64::from((b.x - a.x).as_f32()) * t) as f32),
+                    px((f64::from(a.y.as_f32()) + f64::from((b.y - a.y).as_f32()) * t) as f32),
+                )
+            };
+            while cursor < end {
+                let (draw, next) = if let Some((d, g)) = dash {
+                    let d = f64::from(d);
+                    let pattern = d + f64::from(g);
+                    let pos = (dist + cursor + phase).rem_euclid(pattern);
+                    let boundary = if pos < d { d } else { pattern };
+                    (pos < d, (cursor + (boundary - pos).max(1e-5)).min(end))
+                } else {
+                    (true, end)
+                };
+                if next <= cursor {
+                    break;
+                }
+                if draw && at(cursor) != at(next) {
+                    let start = (at(cursor), dist + cursor);
+                    if run.last() != Some(&start) {
+                        if !run.is_empty() {
+                            emit(&run);
+                            run.clear();
+                        }
+                        run.push(start);
+                    }
+                    run.push((at(next), dist + next));
+                }
+                cursor = next;
+            }
+        }
+        dist += len;
+    }
+    if !run.is_empty() {
+        emit(&run);
+    }
+}
+
+fn ribbon(
+    builder: &mut PathBuilder,
+    run: &[(ScreenPoint, f64)],
+    cap: StrokeCap,
+    radius: impl Fn(f64) -> f32,
+) {
+    // A shared bisector on each side gives consecutive segments identical join vertices.
+    let normal = |i: usize| {
+        let (a, b) = (run[i].0, run[i + 1].0);
+        let dx = (b.x - a.x).as_f32();
+        let dy = (b.y - a.y).as_f32();
+        let length = dx.hypot(dy);
+        (-dy / length, dx / length)
+    };
+    let last = run.len() - 1;
+    let vertex = |i: usize, side: f32| {
+        let (p, d) = run[i];
+        let r = radius(d);
+        let (ax, ay) = normal(i.saturating_sub(1));
+        let (bx, by) = normal(i.min(last - 1));
+        let k = side * r / (1.0 + ax * bx + ay * by).max(0.5);
+        let extension = if cap != StrokeCap::Square {
+            0.0
+        } else if i == 0 {
+            -r
+        } else if i == last {
+            r
+        } else {
+            0.0
+        };
+        point(
+            p.x + px((ax + bx) * k + ay * extension),
+            p.y + px((ay + by) * k - ax * extension),
+        )
+    };
+    let mut outline = Vec::with_capacity(run.len() * 2 + 16);
+    let tip = |i: usize, side: f32, outline: &mut Vec<ScreenPoint>| {
+        if cap != StrokeCap::Round {
+            return;
+        }
+        let (p, d) = run[i];
+        let r = radius(d) * side;
+        let (nx, ny) = normal(i.min(last - 1));
+        for j in 1..8 {
+            let (sin, cos) = (std::f32::consts::PI * j as f32 / 8.0).sin_cos();
+            outline.push(point(
+                p.x + px((nx * cos + ny * sin) * r),
+                p.y + px((ny * cos - nx * sin) * r),
+            ));
+        }
+    };
+    outline.extend((0..=last).map(|i| vertex(i, 1.0)));
+    tip(last, 1.0, &mut outline);
+    outline.extend((0..=last).rev().map(|i| vertex(i, -1.0)));
+    tip(0, -1.0, &mut outline);
+    builder.add_polygon(&outline, true);
 }
 
 fn clip_segment_to_bounds(
@@ -801,78 +902,6 @@ fn clip_segment_to_bounds(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_clipped_dashed_segments(
-    clip: Bounds<Pixels>,
-    segments: &[(Point<Pixels>, Point<Pixels>)],
-    stroke_width: f32,
-    color: Hsla,
-    dash_len: f32,
-    gap_len: f32,
-    dash_phase: f64,
-    window: &mut Window,
-) {
-    if segments.is_empty() || !dash_len.is_finite() || dash_len <= 0.0 {
-        return;
-    }
-    let dash = f64::from(dash_len);
-    let pattern = dash + f64::from(gap_len.max(1.0));
-    if !pattern.is_finite() || pattern <= 0.0 {
-        return;
-    }
-    let mut builder = PathBuilder::stroke(px(stroke_width));
-    let mut dist = 0.0_f64;
-    let mut has_segments = false;
-
-    for &(a, b) in segments {
-        let dx = f64::from((b.x - a.x).as_f32());
-        let dy = f64::from((b.y - a.y).as_f32());
-        let seg_len = dx.hypot(dy);
-        if !seg_len.is_finite() || seg_len <= 1e-4 {
-            continue;
-        }
-        if let Some((t0, t1)) = clip_segment_to_bounds(a, b, clip) {
-            let ux = dx / seg_len;
-            let uy = dy / seg_len;
-            let start = t0 * seg_len;
-            let end = t1 * seg_len;
-            let mut cursor = start;
-            let mut steps = 0_u32;
-            while cursor < end && steps < 4096 {
-                steps += 1;
-                let phase = (dist + cursor + dash_phase).rem_euclid(pattern);
-                if phase < dash {
-                    let run = (dash - phase).min(end - cursor);
-                    let next = cursor + run;
-                    if !next.is_finite() || next <= cursor {
-                        break;
-                    }
-                    let p0 = point(
-                        a.x + px((ux * cursor) as f32),
-                        a.y + px((uy * cursor) as f32),
-                    );
-                    let p1 = point(a.x + px((ux * next) as f32), a.y + px((uy * next) as f32));
-                    builder.move_to(p0);
-                    builder.line_to(p1);
-                    has_segments = true;
-                    cursor = next;
-                } else {
-                    let skip = (pattern - phase).min(end - cursor);
-                    let next = cursor + skip;
-                    if !next.is_finite() || next <= cursor {
-                        break;
-                    }
-                    cursor = next;
-                }
-            }
-        }
-        dist += seg_len;
-    }
-
-    if has_segments && let Ok(built) = builder.build() {
-        window.paint_path(built, color);
-    }
-}
-
 fn paint_marker(
     tip: Point<Pixels>,
     dir: (f32, f32),
@@ -880,6 +909,7 @@ fn paint_marker(
     color: Hsla,
     stroke_width: f32,
     scale: f32,
+    cap: StrokeCap,
     window: &mut Window,
 ) {
     let len = dir.0.hypot(dir.1);
@@ -935,7 +965,7 @@ fn paint_marker(
                 tip.x - px(ux * length + nx * wing),
                 tip.y - px(uy * length + ny * wing),
             );
-            let mut builder = PathBuilder::stroke(px(stroke_width));
+            let mut builder = stroke_builder(stroke_width, cap);
             builder.move_to(left);
             builder.line_to(tip);
             builder.line_to(right);
@@ -990,6 +1020,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
     }
     let origin = bounds.origin;
     let theme = &appearance.theme;
+    let chrome = &appearance.chrome;
     let mut preview_animated = false;
 
     // 1. Alignment snap guides.
@@ -999,7 +1030,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
 
     // 2. Semantic DropZone preview (InsertSibling / AsChild / MergeInto / SpliceEdge / InsideContainer).
     if show_drop_preview && let Some(preview) = presentation.drop_preview {
-        paint_drop_preview(origin, viewport, preview, theme, window);
+        paint_drop_preview(origin, viewport, preview, appearance, window);
     }
 
     // 3. Active connection wire preview (honoring custom colors, gradients, dashes, and animation).
@@ -1047,47 +1078,27 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         } else {
             0.0
         };
-        if animated && edge_intersects_bounds(bounds, viewport, path, stroke_width) {
-            preview_animated = true;
+        preview_animated = Wire {
+            style: custom_style,
+            color,
+            target: target_color,
+            width: stroke_width,
+            end_width: positive(custom_style.end_width),
+            halo: Some(EdgeHalo::new(
+                Hsla {
+                    a: color.a * 0.24,
+                    ..color
+                },
+                5.0,
+            )),
+            dash,
+            phase: dash_phase,
+            source_marker: EdgeMarkerKind::None,
+            target_marker: EdgeMarkerKind::None,
+            target_marker_backoff: 0.0,
         }
-        let halo_color = Hsla {
-            a: color.a * 0.24,
-            ..color
-        };
-        paint_edge_stroke(
-            bounds,
-            viewport,
-            path,
-            stroke_width + 5.0,
-            halo_color,
-            None,
-            0.0,
-            window,
-        );
-        if let Some(dst_color) = target_color {
-            paint_gradient_edge_stroke(
-                bounds,
-                viewport,
-                path,
-                stroke_width,
-                color,
-                dst_color,
-                dash,
-                dash_phase,
-                window,
-            );
-        } else {
-            paint_edge_stroke(
-                bounds,
-                viewport,
-                path,
-                stroke_width,
-                color,
-                dash,
-                dash_phase,
-                window,
-            );
-        }
+        .paint(bounds, viewport, path, window)
+            && animated;
     }
 
     // 3b. Active knife-cut polyline stroke (Blender Ctrl+RightDrag / ToolMode::Cut).
@@ -1144,8 +1155,8 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
             rect,
             theme.marquee_fill,
             theme.marquee_stroke,
-            1.5,
-            3.0,
+            chrome.marquee_border_width,
+            chrome.marquee_corner_radius,
             BorderStyle::Solid,
             window,
         );
@@ -1182,80 +1193,99 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         }
     }
 
-    // 6. Selected node 8-way resize handles.
-    {
-        for handle in &frame.resize_handles {
-            let center = view_to_window(origin, handle.screen_pos);
-            let r = 4.0_f32;
-            window.paint_quad(PaintQuad {
-                bounds: Bounds::new(
-                    point(center.x - px(r), center.y - px(r)),
-                    size(px(r * 2.0), px(r * 2.0)),
-                ),
-                corner_radii: Corners::all(px(2.0)),
-                background: theme.handle_fill.into(),
-                border_widths: Edges::all(px(1.5)),
-                border_color: theme.handle_stroke,
-                border_style: BorderStyle::Solid,
-            });
+    // Keep hover feedback visual only. The hit plan retains the resting hit radius.
+    let mut handle = |target: HitTarget,
+                      pos: ViewPoint,
+                      base: f32,
+                      corner: Option<f32>,
+                      width: f32,
+                      bg: Hsla,
+                      border: Hsla| {
+        let center = view_to_window(origin, pos);
+        let hovered = presentation.hovered_target == target;
+        let r = base
+            * if hovered {
+                chrome.handle_hover_scale
+            } else {
+                1.0
+            };
+        if !r.is_finite() || r <= 0.0 {
+            return;
         }
-    }
-
-    // 7. Selected edge bend handles and reconnect knobs.
-    {
-        for bend in &frame.bend_handles {
-            let center = view_to_window(origin, bend.screen_pos);
-            let r = 5.0_f32;
-            window.paint_quad(PaintQuad {
-                bounds: Bounds::new(
-                    point(center.x - px(r), center.y - px(r)),
-                    size(px(r * 2.0), px(r * 2.0)),
-                ),
-                corner_radii: Corners::all(px(r)),
-                background: if bend.has_custom_center {
-                    theme.edge_selected.into()
-                } else {
-                    theme.handle_fill.into()
-                },
-                border_widths: Edges::all(px(1.5)),
-                border_color: theme.handle_stroke,
-                border_style: BorderStyle::Solid,
-            });
-        }
-    }
-
-    {
-        for knob in &frame.reconnect_knobs {
-            let center = view_to_window(origin, knob.screen_pos);
-            let r = 4.5_f32;
-            window.paint_quad(PaintQuad {
-                bounds: Bounds::new(
-                    point(center.x - px(r), center.y - px(r)),
-                    size(px(r * 2.0), px(r * 2.0)),
-                ),
-                corner_radii: Corners::all(px(r)),
-                background: theme.handle_fill.into(),
-                border_widths: Edges::all(px(1.75)),
-                border_color: theme.edge_selected,
-                border_style: BorderStyle::Solid,
-            });
-        }
-    }
-
-    for handle in &frame.connect_handles {
-        let center = view_to_window(origin, handle.screen_pos);
-        let radius = px(handle.radius_px);
+        let (bg, border) = if hovered {
+            (theme.handle_stroke, theme.handle_fill)
+        } else {
+            (bg, border)
+        };
         window.paint_quad(PaintQuad {
             bounds: Bounds::new(
-                point(center.x - radius, center.y - radius),
-                size(radius * 2.0, radius * 2.0),
+                point(center.x - px(r), center.y - px(r)),
+                size(px(2.0 * r), px(2.0 * r)),
             ),
-            corner_radii: Corners::all(radius),
-            background: theme.handle_fill.into(),
-            border_widths: Edges::all(px(1.5)),
-            border_color: theme.handle_stroke,
+            corner_radii: Corners::all(px(corner.unwrap_or(r).clamp(0.0, r))),
+            background: bg.into(),
+            border_widths: Edges::all(px(width.max(0.0))),
+            border_color: border,
             border_style: BorderStyle::Solid,
         });
+        if chrome.connect_handle_show_plus && matches!(target, HitTarget::Connect(..)) {
+            let arm = px((r - width).max(0.0) * 0.72);
+            let half = px((r * 0.12).clamp(0.5, 1.0));
+            for (x, y) in [(arm, half), (half, arm)] {
+                window.paint_quad(fill(
+                    Bounds::new(point(center.x - x, center.y - y), size(x * 2.0, y * 2.0)),
+                    border,
+                ));
+            }
+        }
+    };
+    for h in &frame.resize_handles {
+        handle(
+            HitTarget::Resize(h.node, h.handle),
+            h.screen_pos,
+            chrome.resize_handle_radius,
+            Some(chrome.resize_handle_corner_radius),
+            chrome.resize_handle_border_width,
+            theme.handle_fill,
+            theme.handle_stroke,
+        );
+    }
+    for h in &frame.bend_handles {
+        handle(
+            HitTarget::Bend(h.edge),
+            h.screen_pos,
+            chrome.bend_handle_radius,
+            None,
+            1.5,
+            if h.has_custom_center {
+                theme.edge_selected
+            } else {
+                theme.handle_fill
+            },
+            theme.handle_stroke,
+        );
+    }
+    for h in &frame.reconnect_knobs {
+        handle(
+            HitTarget::Reconnect(h.edge, h.endpoint),
+            h.screen_pos,
+            chrome.reconnect_knob_radius,
+            None,
+            1.75,
+            theme.handle_fill,
+            theme.edge_selected,
+        );
+    }
+    for h in &frame.connect_handles {
+        handle(
+            HitTarget::Connect(h.node, h.side),
+            h.screen_pos,
+            h.radius_px,
+            None,
+            chrome.connect_handle_border_width,
+            theme.handle_fill,
+            theme.handle_stroke,
+        );
     }
 
     if let Some(projection) = frame.minimap_projection {
@@ -1265,7 +1295,6 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
             view,
             presentation,
             frame.viewport_size,
-            projection.panel_rect,
             projection,
             appearance,
             minimap_styles,
@@ -1322,9 +1351,11 @@ fn paint_side_badge(
     viewport: ViewportTransform,
     badge: CanvasRect,
     active: bool,
-    theme: &CanvasTheme,
+    appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
+    let theme = &appearance.theme;
+    let chrome = &appearance.chrome;
     let fill_color = if active {
         Hsla {
             a: 0.16,
@@ -1351,7 +1382,7 @@ fn paint_side_badge(
         fill_color,
         border_color,
         if active { 2.0 } else { 1.5 },
-        8.0,
+        chrome.drop_side_badge_corner_radius,
         if active {
             BorderStyle::Solid
         } else {
@@ -1386,9 +1417,11 @@ fn paint_drop_preview(
     origin: Point<Pixels>,
     viewport: ViewportTransform,
     preview: DropPreview,
-    theme: &CanvasTheme,
+    appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
+    let theme = &appearance.theme;
+    let chrome = &appearance.chrome;
     let mut painted_side_badge = false;
     for side_badge in preview.side_badges_iter() {
         paint_side_badge(
@@ -1396,13 +1429,13 @@ fn paint_drop_preview(
             viewport,
             side_badge.rect,
             side_badge.active,
-            theme,
+            appearance,
             window,
         );
         painted_side_badge = true;
     }
     if !painted_side_badge && let Some(badge) = preview.badge_rect {
-        paint_side_badge(origin, viewport, badge, true, theme, window);
+        paint_side_badge(origin, viewport, badge, true, appearance, window);
     }
     match preview.intent {
         DropIntent::InsertSibling {
@@ -1445,8 +1478,8 @@ fn paint_drop_preview(
                         ..theme.drop_attach
                     },
                     theme.drop_attach,
-                    2.0,
-                    8.0,
+                    chrome.drop_ring_border_width,
+                    chrome.drop_ring_corner_radius,
                     BorderStyle::Solid,
                     window,
                 );
@@ -1494,7 +1527,7 @@ fn paint_drop_preview(
                     theme.drop_merge_fill,
                     theme.drop_merge_stroke,
                     2.5,
-                    10.0,
+                    chrome.drop_merge_corner_radius,
                     BorderStyle::Solid,
                     window,
                 );
@@ -1508,8 +1541,8 @@ fn paint_drop_preview(
                     rect,
                     theme.drop_container_fill,
                     theme.drop_container_stroke,
-                    2.0,
-                    12.0,
+                    chrome.drop_ring_border_width,
+                    chrome.drop_container_corner_radius,
                     BorderStyle::Dashed,
                     window,
                 );
@@ -1611,27 +1644,60 @@ fn paint_minimap<S: GraphSource + ?Sized>(
     view: &CanvasView,
     presentation: &InteractionPresentation,
     canvas_viewport_size: ViewSize,
-    panel_rect: ViewRect,
     projection: MiniMapProjection,
     appearance: &CanvasAppearance,
     minimap_styles: &FxHashMap<NodeId, MiniMapNodeStyle>,
     window: &mut Window,
 ) {
     let theme = &appearance.theme;
+    let panel_rect = projection.panel_rect;
+    let panel = appearance.minimap_style;
+    let dim = appearance.chrome.dimmed_minimap_opacity.clamp(0.0, 1.0);
     let panel_bounds = Bounds::new(
         view_to_window(origin, panel_rect.origin),
         size(px(panel_rect.size.width), px(panel_rect.size.height)),
     );
+    let radius = panel
+        .corner_radius
+        .max(0.0)
+        .min(panel_rect.size.width.min(panel_rect.size.height) * 0.5);
+    let corners = Corners::all(px(radius));
+    if let Some(shadow) = panel.shadow {
+        window.paint_drop_shadows(
+            panel_bounds,
+            corners,
+            &[BoxShadow {
+                color: shadow.color,
+                offset: point(px(shadow.offset_x), px(shadow.offset_y)),
+                blur_radius: px(shadow.blur_radius.max(0.0)),
+                spread_radius: px(shadow.spread_radius),
+                inset: false,
+            }],
+        );
+    }
+    let border = panel.border_width.max(0.0);
     window.paint_quad(PaintQuad {
         bounds: panel_bounds,
-        corner_radii: Corners::all(px(10.0)),
+        corner_radii: corners,
         background: theme.minimap_bg.into(),
-        border_widths: Edges::all(px(1.0)),
+        border_widths: Edges::all(px(border)),
         border_color: theme.minimap_border,
         border_style: BorderStyle::Solid,
     });
-
+    if let Some(color) = panel.top_rim {
+        let inset = radius.min(panel_rect.size.width * 0.25).max(border);
+        if panel_rect.size.width > inset * 2.0 && panel_rect.size.height > border * 2.0 + 1.0 {
+            window.paint_quad(fill(
+                Bounds::new(
+                    panel_bounds.origin + point(px(inset), px(border)),
+                    size(panel_bounds.size.width - px(inset * 2.0), px(1.0)),
+                ),
+                color,
+            ));
+        }
+    }
     let mut opts = MiniMapOptions::default();
+    opts.show_edges = panel.show_edges;
     opts.max_edges = appearance.minimap_max_edges;
     let scene = build_minimap_scene(
         source,
@@ -1642,41 +1708,71 @@ fn paint_minimap<S: GraphSource + ?Sized>(
         opts,
     );
 
-    for container in &scene.containers {
+    let paint_node = |node: &jellyflow::MiniMapNodeRect, container: bool, window: &mut Window| {
+        let style = minimap_styles.get(&node.node).copied().unwrap_or_default();
+        let width = node.rect.size.width.max(if container { 2.0 } else { 3.0 });
+        let height = node.rect.size.height.max(if container { 2.0 } else { 2.5 });
         let b = Bounds::new(
-            view_to_window(origin, container.rect.origin),
-            size(
-                px(container.rect.size.width.max(2.0)),
-                px(container.rect.size.height.max(2.0)),
-            ),
+            view_to_window(origin, node.rect.origin),
+            size(px(width), px(height)),
         );
-        let style = minimap_styles
-            .get(&container.node)
-            .copied()
-            .unwrap_or_default();
-        let mut bg = style.fill.unwrap_or(theme.minimap_container);
-        if container.emphasis == NodeEmphasis::Dimmed && !container.selected {
-            bg.a *= 0.28;
-        }
-        if let Some(mut border) = style.border {
-            if container.emphasis == NodeEmphasis::Dimmed && !container.selected {
-                border.a *= 0.30;
+        let tint = |mut c: Hsla| {
+            if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
+                c.a *= dim;
             }
+            c
+        };
+        let bg = style.fill.unwrap_or(if container {
+            theme.minimap_container
+        } else if node.selected {
+            theme.minimap_node_selected
+        } else {
+            theme.minimap_node
+        });
+        let border = style.border.or(if container {
+            None
+        } else if node.selected {
+            Some(theme.minimap_node_selected)
+        } else if node.emphasis == NodeEmphasis::Highlighted {
+            Some(theme.minimap_viewport_stroke)
+        } else {
+            None
+        });
+        let r = panel
+            .node_corner_radius
+            .max(0.0)
+            .min(width.min(height) * 0.5);
+        if let Some(color) = border {
             window.paint_quad(PaintQuad {
                 bounds: b,
-                corner_radii: Corners::all(px(2.0)),
-                background: bg.into(),
+                corner_radii: Corners::all(px(r)),
+                background: tint(bg).into(),
                 border_widths: Edges::all(px(1.0)),
-                border_color: border,
+                border_color: tint(color),
                 border_style: BorderStyle::Solid,
             });
         } else {
-            window.paint_quad(fill(b, bg).corner_radii(px(2.0)));
+            window.paint_quad(fill(b, tint(bg)).corner_radii(px(r)));
         }
+        if let Some(color) = style.accent_bar
+            && height >= 4.0
+        {
+            let inset = r.min(width * 0.25);
+            let top = if border.is_some() { 1.0 } else { 0.0 };
+            window.paint_quad(fill(
+                Bounds::new(
+                    b.origin + point(px(inset), px(top)),
+                    size(px(width - 2.0 * inset), px((height * 0.25).clamp(1.5, 2.0))),
+                ),
+                tint(color),
+            ));
+        }
+    };
+    for node in &scene.containers {
+        paint_node(node, true, window);
     }
-
-    if !scene.edges.is_empty() {
-        let mut builder = PathBuilder::stroke(px(1.0));
+    if !scene.edges.is_empty() && panel.edge_width.is_finite() && panel.edge_width > 0.0 {
+        let mut builder = PathBuilder::stroke(px(panel.edge_width));
         for &(a, b) in &scene.edges {
             builder.move_to(view_to_window(origin, a));
             builder.line_to(view_to_window(origin, b));
@@ -1685,50 +1781,12 @@ fn paint_minimap<S: GraphSource + ?Sized>(
             window.paint_path(path, theme.minimap_edge);
         }
     }
-
     for node in &scene.nodes {
-        let b = Bounds::new(
-            view_to_window(origin, node.rect.origin),
-            size(
-                px(node.rect.size.width.max(3.0)),
-                px(node.rect.size.height.max(2.5)),
-            ),
-        );
-        let style = minimap_styles.get(&node.node).copied().unwrap_or_default();
-        let mut color = if node.selected {
-            style.fill.unwrap_or(theme.minimap_node_selected)
-        } else {
-            style.fill.unwrap_or(theme.minimap_node)
-        };
-        if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
-            color.a *= 0.22;
-        }
-        let border = if node.selected {
-            Some(style.border.unwrap_or(theme.minimap_node_selected))
-        } else if node.emphasis == NodeEmphasis::Highlighted {
-            Some(style.border.unwrap_or(theme.minimap_viewport_stroke))
-        } else {
-            style.border.map(|mut c| {
-                if node.emphasis == NodeEmphasis::Dimmed {
-                    c.a *= 0.25;
-                }
-                c
-            })
-        };
-        if let Some(border_color) = border {
-            window.paint_quad(PaintQuad {
-                bounds: b,
-                corner_radii: Corners::all(px(2.0)),
-                background: color.into(),
-                border_widths: Edges::all(px(1.0)),
-                border_color,
-                border_style: BorderStyle::Solid,
-            });
-        } else {
-            window.paint_quad(fill(b, color).corner_radii(px(2.0)));
-        }
+        paint_node(node, false, window);
     }
-
+    if panel_rect.size.width <= 4.0 || panel_rect.size.height <= 4.0 {
+        return;
+    }
     // Clamp viewport lens strictly inside panel bounds.
     let panel_left = panel_rect.origin.x + 2.0;
     let panel_top = panel_rect.origin.y + 2.0;
@@ -1747,9 +1805,9 @@ fn paint_minimap<S: GraphSource + ?Sized>(
                 view_to_window(origin, ViewPoint::new(vl, vt)),
                 size(px(vr - vl), px(vb - vt)),
             ),
-            corner_radii: Corners::all(px(3.0)),
+            corner_radii: Corners::all(px(panel.viewport_corner_radius.max(0.0))),
             background: theme.minimap_viewport_fill.into(),
-            border_widths: Edges::all(px(1.5)),
+            border_widths: Edges::all(px(panel.viewport_border_width.max(0.0))),
             border_color: theme.minimap_viewport_stroke,
             border_style: BorderStyle::Solid,
         });

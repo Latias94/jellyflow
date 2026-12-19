@@ -2422,3 +2422,613 @@ fn viewport_settled_and_moving_signals_cover_pan_animation_wheel_debounce_and_do
     assert_eq!(settled_events.borrow().len(), 3);
     assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
 }
+
+mod wave2 {
+    use super::*;
+    use jellyflow::{
+        CanvasProfile, CanvasRect, CanvasSize, EdgeMarkerKind, MiniMapProjection, PanInertia,
+        ViewInsets, ViewPoint, ViewRect, ViewSize,
+    };
+    use jellyflow_gpui::{
+        BackgroundVignette, CanvasBackground, CanvasChromeStyle, MiniMapNodeStyle, MiniMapStyle,
+        StrokeCap, edge_label_renderer, minimap_style_resolver,
+    };
+
+    fn graph() -> (Graph, NodeId, NodeId) {
+        let mut graph = Graph::new();
+        let a = graph.add_node(
+            Node::new("a", CanvasPoint::new(120.0, 140.0), ())
+                .with_sizing(NodeSizing::fixed(160.0, 80.0)),
+        );
+        let b = graph.add_node(
+            Node::new("b", CanvasPoint::new(600.0, 260.0), ())
+                .with_sizing(NodeSizing::fixed(160.0, 80.0)),
+        );
+        graph.add_edge(Edge::between_nodes(a, b).with_label("link"));
+        (graph, a, b)
+    }
+    fn close(a: ViewPoint, b: ViewPoint) {
+        assert!(
+            (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01,
+            "{a:?} vs {b:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn minimap_custom_panel_paints_picks_and_freezes_in_window_coordinates(
+        cx: &mut TestAppContext,
+    ) {
+        let store = cx.new(|_| GraphStore::new(graph().0));
+        let size = ViewSize::new(200.0, 128.0);
+        let rim = hsla(0.1, 0.8, 0.7, 1.0);
+        let accent = hsla(0.3, 0.8, 0.7, 1.0);
+        let style = MiniMapStyle::floating_light()
+            .with_insets(ViewInsets::new(23.0, 31.0, 47.0, 59.0))
+            .with_size(size)
+            .with_min_viewport(ViewSize::new(300.0, 200.0))
+            .with_top_rim(rim)
+            .with_show_edges(false)
+            .with_inner_padding_px(21.0);
+        let canvas = cx.new(move |cx| {
+            let mut profile = CanvasProfile::default();
+            profile.scene.minimap_min_viewport = ViewSize::new(1000.0, 900.0);
+            FlowCanvas::new(
+                "panel",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_profile(profile)
+            .with_appearance(CanvasAppearance::default().with_minimap_style(style))
+            .with_minimap_style_resolver(minimap_style_resolver(move |_, _, _| {
+                MiniMapNodeStyle::default().with_accent_bar(accent)
+            }))
+        });
+        let (_, mut vcx, _) = mount_with_side_pane(cx, canvas.clone());
+        for (corner, x, y) in [
+            (MiniMapPlacement::BottomRight, 549.0, 465.0),
+            (MiniMapPlacement::TopRight, 549.0, 23.0),
+            (MiniMapPlacement::BottomLeft, 59.0, 465.0),
+            (MiniMapPlacement::TopLeft, 59.0, 23.0),
+        ] {
+            vcx.update(|_, cx| canvas.update(cx, |c, cx| c.set_minimap_placement(corner, cx)));
+            vcx.refresh().unwrap();
+            vcx.read(|cx| {
+                let c = canvas.read(cx);
+                assert_eq!(
+                    c.minimap_bounds(),
+                    Some(ViewRect::new(ViewPoint::new(x, y), size))
+                );
+                assert_eq!(
+                    c.minimap_window_bounds().unwrap().origin,
+                    point(px(x + 120.0), px(y))
+                );
+            });
+        }
+        vcx.update(|w, _| {
+            let quads = w.painted_quads();
+            for color in [rim, accent] {
+                assert!(
+                    quads
+                        .iter()
+                        .any(|q| q.background == gpui::solid_background(color)
+                            && q.bounds.size.height.as_f32() <= 2.0 * w.scale_factor())
+                );
+            }
+        });
+        let projection = vcx.read(|cx| {
+            let c = canvas.read(cx);
+            let world = MiniMapProjection::world_bounds(
+                c.source().read(cx),
+                c.engine().view(),
+                &c.current_presentation(cx),
+                c.viewport_size(),
+            )
+            .unwrap();
+            MiniMapProjection::build(world, c.minimap_bounds().unwrap(), 21.0).unwrap()
+        });
+        let first = point(px(184.0), px(64.0));
+        vcx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+        let check = |vcx: &VisualTestContext, p: Point<gpui::Pixels>| {
+            vcx.read(|cx| {
+                let c = canvas.read(cx);
+                let expected = projection
+                    .minimap_to_canvas(ViewPoint::new(p.x.as_f32() - 120.0, p.y.as_f32()));
+                close(
+                    c.viewport().screen_point_for_canvas(expected).unwrap(),
+                    ViewPoint::new(390.0, 320.0),
+                );
+            })
+        };
+        check(&vcx, first);
+        vcx.update(|_, cx| {
+            canvas.update(cx, |c, cx| {
+                c.set_minimap_placement(MiniMapPlacement::BottomRight, cx)
+            })
+        });
+        vcx.refresh().unwrap();
+        assert_eq!(
+            vcx.read(|cx| canvas.read(cx).minimap_bounds()),
+            Some(projection.panel_rect)
+        );
+        let last = point(px(325.0), px(98.0));
+        vcx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
+        check(&vcx, last);
+        vcx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+        check(&vcx, last);
+        vcx.update(|_, cx| {
+            canvas.update(cx, |c, cx| {
+                c.update_appearance(|a| a.minimap_style.min_viewport = None, cx)
+            })
+        });
+        vcx.refresh().unwrap();
+        assert!(vcx.read(|cx| canvas.read(cx).minimap_window_bounds().is_none()));
+    }
+
+    #[gpui::test]
+    fn safe_camera_keeps_anchor_and_settles_once_after_spring_and_coast(cx: &mut TestAppContext) {
+        let (graph, a, b) = graph();
+        let store = cx.new(|_| GraphStore::new(graph));
+        let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+            let mut profile = CanvasProfile::default();
+            profile.camera.pan_inertia = Some(PanInertia::crisp());
+            FlowCanvas::new(
+                "camera",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_profile(profile)
+        });
+        let events = Rc::new(Cell::new(0));
+        let safe = ViewInsets::new(80.0, 200.0, 40.0, 20.0);
+        let center = ViewPoint::new(360.0, 340.0);
+        let world = CanvasPoint::new(400.0, 250.0);
+        let rect = CanvasRect::new(
+            CanvasPoint::new(100.0, 100.0),
+            CanvasSize::new(600.0, 300.0),
+        );
+        vcx.update(|w, cx| {
+            cx.set_reduce_motion(false);
+            let count = events.clone();
+            cx.subscribe(&canvas, move |_, ev, _| {
+                if matches!(ev, FlowCanvasEvent::ViewportSettled { .. }) {
+                    count.set(count.get() + 1)
+                }
+            })
+            .detach();
+            canvas.update(cx, |c, cx| {
+                c.set_safe_insets(safe, cx);
+                assert_eq!(c.safe_insets(), safe);
+                assert!(c.fit_bounds_with_insets(
+                    rect,
+                    safe,
+                    Some(ViewportTransition::SPRING),
+                    w,
+                    cx
+                ));
+            });
+        });
+        let settle =
+            |vcx: &mut VisualTestContext, count| {
+                assert_eq!(events.get(), count - 1);
+                assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+                for _ in 0..150 {
+                    if !vcx.read(|cx| canvas.read(cx).engine().needs_tick()) {
+                        break;
+                    }
+                    assert_eq!(events.get(), count - 1);
+                    vcx.executor().advance_clock(Duration::from_millis(16));
+                    assert!(vcx.update(|w, cx| w.simulate_next_frame(cx)) > 0);
+                }
+                assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()
+                    || canvas.read(cx).engine().needs_tick()));
+                assert_eq!(events.get(), count);
+                assert_eq!(vcx.update(|w, cx| w.simulate_next_frame(cx)), 0);
+            };
+        settle(&mut vcx, 1);
+        vcx.update(|w, cx| {
+            canvas.update(cx, |c, cx| {
+                c.set_zoom(1.8, Some(ViewportTransition::SPRING), w, cx)
+            })
+        });
+        vcx.executor().advance_clock(Duration::from_millis(48));
+        vcx.update(|w, cx| w.simulate_next_frame(cx));
+        close(
+            vcx.read(|cx| {
+                canvas
+                    .read(cx)
+                    .viewport()
+                    .screen_point_for_canvas(world)
+                    .unwrap()
+            }),
+            center,
+        );
+        settle(&mut vcx, 2);
+        vcx.update(|w, cx| {
+            canvas.update(cx, |c, cx| {
+                close(c.viewport().screen_point_for_canvas(world).unwrap(), center);
+                c.zoom_by(1.2, None, w, cx);
+                close(c.viewport().screen_point_for_canvas(world).unwrap(), center);
+                assert!(c.fit_bounds(rect, 10.0, None, w, cx));
+                assert!(c.fit_view_with_insets(safe, None, w, cx));
+                assert!(c.fit_nodes_with_insets(&[a, b], safe, None, w, cx));
+                c.select_node(Some(a), cx);
+                assert!(c.fit_selection_with_insets(safe, None, w, cx));
+                close(
+                    c.viewport()
+                        .screen_point_for_canvas(CanvasPoint::new(200.0, 180.0))
+                        .unwrap(),
+                    center,
+                );
+                assert!(c.back_to_content_with_insets(safe, None, w, cx));
+                assert!(c.center_on_with_insets(world, 1.0, safe, None, w, cx));
+                close(c.viewport().screen_point_for_canvas(world).unwrap(), center);
+            })
+        });
+        events.set(0);
+        let pan = |x| point(px(x), px(450.0));
+        vcx.simulate_mouse_down(pan(320.0), MouseButton::Middle, Modifiers::default());
+        for x in [340.0, 360.0, 380.0, 400.0] {
+            vcx.executor().advance_clock(Duration::from_millis(16));
+            vcx.simulate_mouse_move(pan(x), Some(MouseButton::Middle), Modifiers::default());
+        }
+        vcx.simulate_mouse_up(pan(400.0), MouseButton::Middle, Modifiers::default());
+        let released = vcx.read(|cx| canvas.read(cx).viewport());
+        settle(&mut vcx, 1);
+        assert!(vcx.read(|cx| canvas.read(cx).viewport().pan.x) > released.pan.x);
+    }
+    #[gpui::test]
+    fn hud_occlusion_pauses_external_drag_and_safe_area_clamps_chrome(cx: &mut TestAppContext) {
+        let (graph, a, _) = graph();
+        let store = cx.new(|_| GraphStore::new(graph));
+        let toolbar = Rc::new(Cell::new(None));
+        let hover = Rc::new(Cell::new(None));
+        let action = Rc::new(Cell::new(None));
+        let probe = |cell: Rc<Cell<Option<Bounds<gpui::Pixels>>>>| {
+            gpui::canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {})
+                .w(px(100.0))
+                .h(px(28.0))
+        };
+        let (_, mut vcx, canvas) = mount_canvas(cx, {
+            let (toolbar, hover, action) = (toolbar.clone(), hover.clone(), action.clone());
+            move |cx| {
+                FlowCanvas::new(
+                    "hud",
+                    store,
+                    node_renderer(|_, _, _, _| div().size_full()),
+                    cx,
+                )
+                .with_spatial_preset()
+                .with_selection_overlay_renderer(selection_overlay_renderer(move |_, _, _, _| {
+                    probe(toolbar.clone())
+                }))
+                .with_node_hover_chrome_renderer(node_hover_chrome_renderer(move |_, _, _, _| {
+                    probe(hover.clone())
+                }))
+                .with_edge_hover_action_renderer(edge_hover_action_renderer(move |_, _, _, _| {
+                    probe(action.clone())
+                }))
+            }
+        });
+        let hud = ViewRect::new(ViewPoint::new(100.0, 110.0), ViewSize::new(200.0, 120.0));
+        vcx.update(|_, cx| {
+            canvas.update(cx, |c, cx| {
+                c.set_occluders(vec![hud], cx);
+                assert_eq!(c.occluders(), [hud]);
+            })
+        });
+        let card = point(px(200.0), px(195.0));
+        let before = vcx.read(|cx| canvas.read(cx).viewport());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: card,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-100.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::default(),
+        });
+        vcx.simulate_event(gpui::PinchEvent {
+            position: card,
+            delta: 0.5,
+            modifiers: Modifiers::default(),
+            phase: gpui::TouchPhase::Moved,
+        });
+        assert_eq!(vcx.read(|cx| canvas.read(cx).viewport()), before);
+        vcx.simulate_click(card, Modifiers::default());
+        assert!(vcx.read(|cx| canvas.read(cx).selection().nodes.is_empty()));
+        vcx.update(|w, cx| {
+            canvas.update(cx, |c, cx| {
+                let other = point(px(680.0), px(300.0));
+                assert!(
+                    c.update_external_drag("text", other, Modifiers::default(), w, cx)
+                        .is_some()
+                );
+                assert!(
+                    c.update_external_drag("text", card, Modifiers::default(), w, cx)
+                        .is_none()
+                );
+                assert!(c.drop_preview(cx).is_none());
+                assert!(!c.engine().needs_tick());
+                assert!(
+                    c.update_external_drag("text", other, Modifiers::default(), w, cx)
+                        .is_some()
+                );
+                assert!(
+                    c.commit_external_drag(
+                        ExternalDragPayload::new("text", "title", "body"),
+                        card,
+                        Modifiers::default(),
+                        w,
+                        cx
+                    )
+                    .is_none()
+                );
+                c.set_occluders(vec![], cx);
+                c.set_safe_insets(ViewInsets::new(150.0, 0.0, 100.0, 170.0), cx);
+                c.select_node(Some(a), cx);
+            })
+        });
+        vcx.refresh().unwrap();
+        assert_eq!(toolbar.get().unwrap().origin, point(px(170.0), px(150.0)));
+        vcx.simulate_mouse_move(card, None, Modifiers::default());
+        vcx.refresh().unwrap();
+        assert_eq!(hover.get().unwrap().origin, point(px(180.0), px(150.0)));
+        vcx.update(|_, cx| {
+            canvas.update(cx, |c, cx| {
+                c.set_safe_insets(ViewInsets::new(260.0, 0.0, 0.0, 0.0), cx)
+            })
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_mouse_move(point(px(440.0), px(240.0)), None, Modifiers::default());
+        vcx.refresh().unwrap();
+        assert_eq!(action.get().unwrap().origin.y, px(260.0));
+    }
+
+    #[gpui::test]
+    fn tapered_wires_paint_custom_caps_halo_markers_and_label_geometry(cx: &mut TestAppContext) {
+        let store = cx.new(|_| GraphStore::new(graph().0));
+        let marker = hsla(0.03, 0.9, 0.6, 1.0);
+        let label_seen = Rc::new(Cell::new(false));
+        let label = label_seen.clone();
+        let style = EdgeStyle::default()
+            .with_taper(8.0, 1.5)
+            .with_gradient(hsla(0.6, 0.7, 0.5, 1.0), hsla(0.4, 0.7, 0.5, 1.0))
+            .with_halo(hsla(0.5, 0.8, 0.6, 0.25), 4.0)
+            .with_line_cap(StrokeCap::Round)
+            .with_source_marker(EdgeMarkerKind::Circle)
+            .with_target_marker(EdgeMarkerKind::Arrow)
+            .with_marker_scale(1.5)
+            .with_marker_color(marker)
+            .with_endpoint_backoff(12.0, 16.0);
+        let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+            FlowCanvas::new(
+                "wire",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_edge_label_renderer(edge_label_renderer(move |_, ctx, _, _| {
+                assert_eq!(ctx.tangent, ctx.item.tangent);
+                assert_eq!(ctx.kind, ctx.item.kind);
+                assert!(ctx.tangent.is_finite());
+                label.set(true);
+                div()
+            }))
+            .with_edge_style_resolver(edge_style_resolver(move |_, _, _| style))
+        });
+        assert!(label_seen.get());
+        vcx.update(|w, _| {
+            let quads = w.painted_quads();
+            let circle = quads
+                .iter()
+                .find(|q| {
+                    q.background == gpui::solid_background(marker)
+                        && q.corner_radii.top_left.as_f32() > 0.0
+                })
+                .unwrap();
+            // GPUI snaps bounds to device pixels but keeps the exact scaled corner radii.
+            let width = 2.0 * circle.corner_radii.top_left.as_f32() / w.scale_factor();
+            assert!((width - 11.4).abs() < 0.01);
+            assert!(circle.bounds.origin.x.as_f32() / w.scale_factor() > 280.0);
+        });
+        for cap in [StrokeCap::Butt, StrokeCap::Square, StrokeCap::Round] {
+            vcx.update(|_, cx| {
+                canvas.update(cx, |c, cx| {
+                    c.set_edge_style_resolver(
+                        Some(edge_style_resolver(move |_, _, _| {
+                            let mut next = style
+                                .with_line_cap(cap)
+                                .with_dash(10.0, 8.0)
+                                .without_halo()
+                                .with_source_marker(EdgeMarkerKind::None);
+                            next.target_color = None;
+                            next
+                        })),
+                        cx,
+                    )
+                })
+            });
+            vcx.refresh().unwrap();
+            assert!(vcx.update(|w, _| {
+                w.painted_quads()
+                    .iter()
+                    .all(|q| q.background != gpui::solid_background(marker))
+            }));
+        }
+        assert!(!vcx.read(|cx| canvas.read(cx).engine().needs_tick()));
+    }
+
+    #[gpui::test]
+    fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppContext) {
+        let (graph, a, b) = graph();
+        let store = cx.new(|_| GraphStore::new(graph));
+        let major = hsla(0.9, 0.6, 0.6, 1.0);
+        let theme = CanvasTheme::dark().with_grid_major(major);
+        let vignette = BackgroundVignette::subtle_dark();
+        let appearance = CanvasAppearance::default()
+            .with_theme(theme)
+            .with_background(
+                CanvasBackground::dots(32.0, 1.0)
+                    .with_major_every(4)
+                    .with_vignette(vignette),
+            )
+            .with_chrome(
+                CanvasChromeStyle::default()
+                    .with_connect_handle_show_plus(true)
+                    .with_handle_hover_scale(1.5),
+            );
+        let side = Rc::new(Cell::new(None));
+        let target = Rc::new(Cell::new(false));
+        let (_, mut vcx, canvas) = mount_canvas(cx, {
+            let side = side.clone();
+            let target = target.clone();
+            move |cx| {
+                let mut c = FlowCanvas::new(
+                    "handles",
+                    store,
+                    node_renderer(move |_, ctx, _, _| {
+                        if ctx.id() == a {
+                            side.set(ctx.hovered_connect_side());
+                        }
+                        if ctx.id() == b {
+                            target.set(ctx.is_connection_target());
+                        }
+                        div().size_full()
+                    }),
+                    cx,
+                )
+                .with_spatial_preset()
+                .with_appearance(appearance);
+                c.select_node(Some(a), cx);
+                c
+            }
+        });
+        vcx.update(|w, _| {
+            let quads = w.painted_quads();
+            let at = |x: f32, color| {
+                quads.iter().any(|q| {
+                    q.background == gpui::solid_background(color)
+                        && (q.bounds.origin.x.as_f32() + q.bounds.size.width.as_f32() * 0.5
+                            - x * w.scale_factor())
+                        .abs()
+                            < 0.01
+                })
+            };
+            assert!(at(128.0, major) && at(32.0, theme.grid));
+            let from = gpui::linear_color_stop(
+                gpui::Hsla {
+                    a: vignette.strength,
+                    ..vignette.color
+                },
+                0.0,
+            );
+            let to = gpui::linear_color_stop(
+                gpui::Hsla {
+                    a: 0.0,
+                    ..vignette.color
+                },
+                1.0,
+            );
+            for angle in [0.0, 90.0, 180.0, 270.0] {
+                assert!(
+                    quads
+                        .iter()
+                        .any(|q| q.background == gpui::linear_gradient(angle, from, to))
+                );
+            }
+        });
+        let handle = point(px(296.0), px(180.0));
+        vcx.simulate_mouse_move(handle, None, Modifiers::default());
+        vcx.refresh().unwrap();
+        assert_eq!(side.get(), Some(HandlePosition::Right));
+        vcx.update(|w, _| {
+            let quads = w.painted_quads();
+            let centered: Vec<_> = quads
+                .iter()
+                .filter(|q| q.bounds.center() == handle.scale(w.scale_factor()))
+                .collect();
+            // A rounded quad can be split into multiple masked strips. Check both plus arms independently.
+            for horizontal in [true, false] {
+                assert!(centered.iter().any(|q| q.background
+                    == gpui::solid_background(theme.handle_fill)
+                    && if horizontal {
+                        q.bounds.size.width > q.bounds.size.height
+                    } else {
+                        q.bounds.size.width < q.bounds.size.height
+                    }));
+            }
+            assert!(
+                centered
+                    .iter()
+                    .any(|q| q.bounds.size.width.as_f32() == 12.0 * w.scale_factor())
+            );
+        });
+        vcx.simulate_mouse_down(handle, MouseButton::Left, Modifiers::default());
+        let end = point(px(602.0), px(300.0));
+        vcx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        vcx.refresh().unwrap();
+        assert!(target.get());
+        vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        for bg in [
+            CanvasBackground::lines(32.0, 1.0),
+            CanvasBackground::cross(32.0, 3.0, 1.0),
+            CanvasBackground::none(),
+        ] {
+            vcx.update(|w, cx| {
+                canvas.update(cx, |c, cx| {
+                    c.set_appearance(appearance.with_background(bg.with_major_every(3)), cx);
+                    c.set_zoom(0.35, None, w, cx);
+                })
+            });
+            vcx.refresh().unwrap();
+        }
+        assert!(!vcx.read(|cx| canvas.read(cx).engine().needs_tick()));
+    }
+
+    #[gpui::test]
+    fn major_grid_lines_stay_world_aligned_across_octaves(cx: &mut TestAppContext) {
+        let store = cx.new(|_| GraphStore::new(Graph::new()));
+        let major = hsla(0.82, 0.55, 0.5, 1.0);
+        let appearance = CanvasAppearance::default()
+            .with_theme(CanvasTheme::light().with_grid_major(major))
+            .with_minimap(MiniMapPlacement::Hidden)
+            .with_background(CanvasBackground::lines(28.0, 1.0).with_major_every(4));
+        let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+            FlowCanvas::new(
+                "grid",
+                store,
+                node_renderer(|_: &Entity<GraphStore>, _, _, _| div()),
+                cx,
+            )
+            .with_appearance(appearance)
+        });
+        // A translated origin skips the first major mark. At 14 px the coarse octave
+        // must be identical to the fine octave just below the threshold.
+        for (zoom, alpha, spacing) in [
+            (0.49999, 1.0, 28.0),
+            (0.5, 1.0, 28.0),
+            (0.50001, 1.0, 28.0),
+            (0.75, 0.5, 21.0),
+            (0.75, 0.5, 42.0),
+        ] {
+            vcx.update(|_, cx| {
+                canvas.update(cx, |c, cx| {
+                    c.engine_mut().set_viewport(
+                        ViewportTransform::new(CanvasPoint::new(-18.0, 8.0), zoom).unwrap(),
+                    );
+                    cx.notify();
+                })
+            });
+            vcx.refresh().unwrap();
+            vcx.update(|w, _| {
+                let expected = (spacing * 4.0 - 18.0 * zoom) * w.scale_factor();
+                let color = gpui::solid_background(gpui::Hsla { a: alpha, ..major });
+                assert!(
+                    w.painted_quads().iter().any(|q| q.background == color
+                        && (q.bounds.center().x.as_f32() - expected).abs() <= 0.6),
+                    "missing major line at {expected} for zoom {zoom}"
+                );
+            });
+        }
+    }
+}
