@@ -4,7 +4,6 @@ use jellyflow::{BranchLayoutMode, BranchSide, EdgeKind, GraphSource, NodeId};
 
 use crate::projection::{
     Centers, CoordinateFrame, Placements, Point64, PreparedInput, PreparedNode,
-    placements_from_centers,
 };
 use crate::work::WorkBudget;
 use crate::{
@@ -457,6 +456,11 @@ struct Bounds {
 }
 
 impl Bounds {
+    const EMPTY: Self = Self {
+        min: Point64::new(f64::INFINITY, f64::INFINITY),
+        max: Point64::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    };
+
     fn card(node: &PreparedNode) -> Self {
         let half = Point64::new(
             f64::from(node.size.width) * 0.5,
@@ -465,6 +469,14 @@ impl Bounds {
         Self {
             min: Point64::new(-half.x, -half.y),
             max: half,
+        }
+    }
+
+    fn interval(self, pack_x: bool) -> (f64, f64) {
+        if pack_x {
+            (self.min.x, self.max.x)
+        } else {
+            (self.min.y, self.max.y)
         }
     }
 
@@ -496,8 +508,8 @@ struct Slot {
     position: Point64,
 }
 
-fn effective_mode(node: &PreparedNode, inherited: TreeMode) -> TreeMode {
-    match node.branch_layout {
+fn effective_mode(layout: Option<BranchLayoutMode>, inherited: TreeMode) -> TreeMode {
+    match layout {
         Some(BranchLayoutMode::Right) => TreeMode::Right,
         Some(BranchLayoutMode::Left) => TreeMode::Left,
         Some(BranchLayoutMode::Bilateral) => TreeMode::Bilateral,
@@ -556,12 +568,7 @@ impl FlexTreeScratch {
             self.slots[root].bounds = bounds;
         }
         let centers = self.place(input, options, work)?;
-        let edges = input
-            .route_edges()
-            .iter()
-            .filter(|edge| edge.kind != EdgeKind::Reference);
-        let mut placements =
-            placements_from_centers(centers, edges, CoordinateFrame::PreserveCanvasCoordinates)?;
+        let mut placements = Placements::new(centers, CoordinateFrame::PreserveCanvasCoordinates);
         placements.resolved_sides = sides;
         Ok(placements)
     }
@@ -582,31 +589,25 @@ impl FlexTreeScratch {
             position: Point64::default(),
         }));
         let mut inherited = HashMap::new();
-        let mut visited = HashSet::new();
         let mut count = 0;
         for &index in &self.forest.order {
             let node = &input.nodes[index as usize];
             let parent = self.forest.parent(index).map(|p| self.slots[p as usize]);
-            let mut mode = effective_mode(node, parent.map_or(options.mode, |p| p.mode));
+            let mut mode =
+                effective_mode(node.branch_layout, parent.map_or(options.mode, |p| p.mode));
             if let Some(parent) = parent {
                 if node.pinned {
                     return Err(LayoutError::UnsupportedPin(node.id));
                 }
                 self.sections[parent.section].push(index);
-                if mode == parent.mode {
+                // Each explicit bilateral root owns a separate pair of wings.
+                if mode == parent.mode && node.branch_layout != Some(BranchLayoutMode::Bilateral) {
                     self.slots[index as usize].mode = mode;
                     self.slots[index as usize].section = parent.section;
                     continue;
                 }
-            } else if mode == TreeMode::Bilateral
-                && node.branch_parent.is_some()
-                && node.branch_layout.is_none()
-            {
-                mode = if inherited_wing(source, *node, &mut inherited, &mut visited, work)? {
-                    TreeMode::Left
-                } else {
-                    TreeMode::Right
-                };
+            } else if node.branch_parent.is_some() && node.branch_layout.is_none() {
+                mode = inherited_mode(source, node, options.mode, &mut inherited, work)?;
             }
             self.slots[index as usize].mode = mode;
             self.slots[index as usize].section = count;
@@ -628,95 +629,193 @@ impl FlexTreeScratch {
         work: &mut WorkBudget,
     ) -> Result<Centers, LayoutError> {
         work.charge(input.nodes.len())?;
-        let vertical = matches!(options.mode, TreeMode::TopDown | TreeMode::BottomUp);
-        let gap = f64::from(options.node_gap.max(options.component_gap));
+        let pack_x = matches!(options.mode, TreeMode::TopDown | TreeMode::BottomUp);
+        let mut centers = Centers::with_capacity(input.nodes.len());
+        let mut occupied = Vec::new();
+        let mut free = Vec::new();
+        let mut old_bounds = Bounds::EMPTY;
+        let mut packed_bounds = Bounds::EMPTY;
         let mut cursor = 0.0;
-        let mut packed_min = Point64::new(f64::INFINITY, f64::INFINITY);
-        let mut target = if input.scoped {
-            packed_min
+        let gap = f64::from(options.component_gap);
+        let spacing = gap.max(f64::from(options.node_gap));
+        for component in self.forest.components() {
+            let root = component[0] as usize;
+            let fixed =
+                resolve_component(&self.forest, &mut self.slots, component, input, options)?;
+            if let Some(index) = fixed {
+                let origin = self.slots[index].position;
+                let target = input.nodes[index].current_center;
+                let mut bounds = Bounds::EMPTY;
+                for &id in component {
+                    let i = id as usize;
+                    let center = self.slots[i].position.difference(origin).offset(target);
+                    let node = &input.nodes[i];
+                    bounds.include(Bounds::card(node), center);
+                    centers.insert(node.id, center);
+                }
+                let (start, end) = bounds.interval(pack_x);
+                occupied.push((start - gap, end + gap));
+                continue;
+            }
+
+            let mut actual = Bounds::EMPTY;
+            for &id in component {
+                let i = id as usize;
+                let node = &input.nodes[i];
+                let card = Bounds::card(node);
+                actual.include(card, self.slots[i].position);
+                if input.scoped {
+                    old_bounds.include(card, node.current_center);
+                }
+            }
+            // A scoped reflow matches two offset-inclusive origins. Whole-canvas
+            // placement still applies authored offsets relative to the tidy margin.
+            let bounds = if input.scoped {
+                actual
+            } else {
+                self.slots[root].bounds
+            };
+            let (start, end) = bounds.interval(pack_x);
+            let mut shift = axis_shift(pack_x, cursor - start);
+            if options.mode == TreeMode::IndentOutline {
+                shift.x = -bounds.min.x;
+            }
+            cursor += end - start + spacing;
+            packed_bounds.include(bounds, shift);
+            free.push(FreeTree {
+                indices: component,
+                shift,
+                actual,
+            });
+        }
+        if free.is_empty() {
+            return Ok(centers);
+        }
+        let normalize = if input.scoped {
+            work.charge(free.iter().map(|tree| tree.indices.len()).sum())?;
+            scoped_translation(&free, &self.slots, input, old_bounds.min)
         } else {
             Point64::new(
                 f64::from(options.margin.width),
                 f64::from(options.margin.height),
             )
+            .difference(packed_bounds.min)
         };
-        let mut centers = Centers::with_capacity(input.nodes.len());
-        let mut packed = Vec::new();
-        for component in self.forest.components() {
-            let root = component[0] as usize;
-            let mut anchor = None;
-            for &index in component {
-                let node = &input.nodes[index as usize];
-                let mut pos = self.slots[index as usize].position;
-                if let Some(parent) = self.forest.parent(index) {
-                    pos = pos.offset(self.slots[parent as usize].position);
-                }
-                if options.apply_branch_offsets && node.branch_offset.is_finite() {
-                    pos = pos.offset(node.branch_offset.into());
-                }
-                self.slots[index as usize].position = pos;
-                if input.anchor == Some(node.id) {
-                    anchor = Some(index as usize);
-                }
+        work.charge(occupied.len())?;
+        occupied.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut occupied = occupied.into_iter().peekable();
+        let mut next_free = f64::NEG_INFINITY;
+        for tree in free {
+            let shift = tree.shift.offset(normalize);
+            let (lo, hi) = tree.actual.interval(pack_x);
+            let start = lo + if pack_x { shift.x } else { shift.y };
+            let width = hi - lo;
+            let mut slot = start.max(next_free);
+            // Retain the next fixed interval if this component fits before it.
+            while let Some((_, end)) = occupied.next_if(|&(begin, _)| slot + width > begin) {
+                slot = slot.max(end);
             }
-            let pinned = input.nodes[root].pinned;
-            if pinned && anchor.is_some_and(|index| index != root) {
-                return Err(LayoutError::InvalidOptions(
-                    "cannot pin a tree root and anchor a distinct descendant in the same component",
-                ));
+            next_free = slot + width + spacing;
+            let shift = shift.offset(axis_shift(pack_x, slot - start));
+            for &id in tree.indices {
+                let i = id as usize;
+                centers.insert(input.nodes[i].id, self.slots[i].position.offset(shift));
             }
-            let preserve =
-                pinned || options.forest_policy == TreeForestPolicy::PreserveRootPositions;
-            let fixed = anchor.or(preserve.then_some(root));
-            if let Some(index) = fixed {
-                let origin = self.slots[index].position;
-                let target = input.nodes[index].current_center;
-                for &id in component {
-                    let i = id as usize;
-                    let center = self.slots[i].position.difference(origin).offset(target);
-                    centers.insert(input.nodes[i].id, center);
-                }
-            } else {
-                let bounds = self.slots[root].bounds;
-                let shift = if vertical {
-                    let x = cursor - bounds.min.x;
-                    cursor += bounds.size().x + gap;
-                    Point64::new(x, 0.0)
-                } else {
-                    let y = cursor - bounds.min.y;
-                    cursor += bounds.size().y + gap;
-                    let x = if options.mode == TreeMode::IndentOutline {
-                        -bounds.min.x
-                    } else {
-                        0.0
-                    };
-                    Point64::new(x, y)
-                };
-                packed_min.x = packed_min.x.min(bounds.min.x + shift.x);
-                packed_min.y = packed_min.y.min(bounds.min.y + shift.y);
-                for &id in component {
-                    let i = id as usize;
-                    let node = &input.nodes[i];
-                    packed.push((node.id, self.slots[i].position.offset(shift)));
-                    if input.scoped {
-                        let min = node.current_center.offset(Bounds::card(node).min);
-                        target.x = target.x.min(min.x);
-                        target.y = target.y.min(min.y);
-                    }
-                }
-            }
-        }
-        // Only unconstrained trees share a margin or scoped bounds origin. Normalize
-        // the tidy envelopes so manual offsets remain additive in canvas coordinates.
-        if !packed.is_empty() {
-            let shift = target.difference(packed_min);
-            centers.extend(
-                packed
-                    .into_iter()
-                    .map(|(id, center)| (id, center.offset(shift))),
-            );
         }
         Ok(centers)
+    }
+}
+
+struct FreeTree<'a> {
+    indices: &'a [u32],
+    shift: Point64,
+    actual: Bounds,
+}
+
+/// Accumulate parent-relative deltas and return the card fixing this tree to the canvas.
+fn resolve_component(
+    forest: &Forest,
+    slots: &mut [Slot],
+    component: &[u32],
+    input: &PreparedInput,
+    options: &TreeOptions,
+) -> Result<Option<usize>, LayoutError> {
+    let root = component[0] as usize;
+    let mut anchor = None;
+    for &index in component {
+        let node = &input.nodes[index as usize];
+        let mut pos = slots[index as usize].position;
+        if let Some(parent) = forest.parent(index) {
+            pos = pos.offset(slots[parent as usize].position);
+        }
+        if options.apply_branch_offsets && node.branch_offset.is_finite() {
+            pos = pos.offset(node.branch_offset.into());
+        }
+        slots[index as usize].position = pos;
+        if input.anchor == Some(node.id) {
+            anchor = Some(index as usize);
+        }
+    }
+    let pinned = input.nodes[root].pinned;
+    if pinned && anchor.is_some_and(|index| index != root) {
+        return Err(LayoutError::InvalidOptions(
+            "cannot pin a tree root and anchor a distinct descendant in the same component",
+        ));
+    }
+    let preserve = pinned || options.forest_policy == TreeForestPolicy::PreserveRootPositions;
+    Ok(anchor.or(preserve.then_some(root)))
+}
+
+fn scoped_translation(
+    free: &[FreeTree<'_>],
+    slots: &[Slot],
+    input: &PreparedInput,
+    target: Point64,
+) -> Point64 {
+    // Use a translation that survives writing node positions back to f32.
+    // The limiting card on each axis can change during reflow.
+    let mut delta = Point64::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for tree in free {
+        for &index in tree.indices {
+            let i = index as usize;
+            let node = &input.nodes[i];
+            let center = slots[i].position.offset(tree.shift);
+            let min = center.offset(Bounds::card(node).min);
+            delta.x = delta.x.max(scoped_shift(
+                target.x,
+                min.x,
+                node.size.width,
+                node.origin.0,
+            ));
+            delta.y = delta.y.max(scoped_shift(
+                target.y,
+                min.y,
+                node.size.height,
+                node.origin.1,
+            ));
+        }
+    }
+    delta
+}
+
+// Round the minimum allowed authored position up to the next representable
+// coordinate. Taking the largest required shift keeps every card inside the old
+// origin. At least one card attains that limit, so the next solve is identical.
+fn scoped_shift(target: f64, min: f64, size: f32, origin: f32) -> f64 {
+    let inset = f64::from(size) * f64::from(origin);
+    let limit = target + inset;
+    let mut position = limit as f32;
+    if f64::from(position) < limit {
+        position = position.next_up();
+    }
+    f64::from(position) - inset - min
+}
+
+fn axis_shift(pack_x: bool, distance: f64) -> Point64 {
+    if pack_x {
+        Point64::new(distance, 0.0)
+    } else {
+        Point64::new(0.0, distance)
     }
 }
 
@@ -768,7 +867,7 @@ impl LocalSolver {
             } else {
                 (size.y, size.x)
             };
-            let branch = if slots[i].mode == mode {
+            let branch = if slots[i].section == slots[root as usize].section {
                 forest.links[i]
             } else {
                 Branch::LEAF
@@ -900,41 +999,57 @@ impl LocalSolver {
     }
 }
 
-fn inherited_wing<S: GraphSource + ?Sized>(
+/// Resolve the direction of a clipped section. Only cache the path below the
+/// boundary, since other children of a bilateral root can inherit the opposite wing.
+fn inherited_mode<S: GraphSource + ?Sized>(
     source: &S,
-    root: PreparedNode,
-    cache: &mut HashMap<NodeId, bool>,
-    visited: &mut HashSet<NodeId>,
+    root: &PreparedNode,
+    default_mode: TreeMode,
+    cache: &mut HashMap<NodeId, TreeMode>,
     work: &mut WorkBudget,
-) -> Result<bool, LayoutError> {
-    visited.clear();
+) -> Result<TreeMode, LayoutError> {
+    let mut path = HashSet::new();
     let (mut id, mut parent, mut side, mut x) =
         (root.id, root.branch_parent, root.branch_side, root.pos.x);
-    let left = loop {
-        if let Some(&left) = cache.get(&id) {
-            break left;
+    let mode = loop {
+        if let Some(&mode) = cache.get(&id) {
+            break mode;
         }
         work.charge(1)?;
-        if !visited.insert(id) {
+        if !path.insert(id) {
             return Err(LayoutError::AlgorithmFailed(
                 "branch_parent contains a cycle".into(),
             ));
         }
-        let Some(next) = parent.and_then(|parent| source.node(parent)) else {
-            break side == BranchSide::Left;
-        };
-        if next.branch_parent.is_none() {
-            // An Auto branch that has already been laid out records its wing in its position.
-            break match side {
-                BranchSide::Left => true,
-                BranchSide::Right => false,
-                BranchSide::Auto => x < next.pos.x,
-            };
+        let next = parent.and_then(|id| source.node(id));
+        if let Some(ancestor) = &next
+            && ancestor.branch_layout.is_none()
+            && ancestor.branch_parent.is_some()
+        {
+            (id, parent, side, x) = (
+                ancestor.id,
+                ancestor.branch_parent,
+                ancestor.branch_side,
+                ancestor.pos.x,
+            );
+            continue;
         }
-        (id, parent, side, x) = (next.id, next.branch_parent, next.branch_side, next.pos.x);
+        let mode = effective_mode(
+            next.as_ref().and_then(|node| node.branch_layout),
+            default_mode,
+        );
+        if mode != TreeMode::Bilateral {
+            break mode;
+        }
+        // For Auto, the last authored placement records the wing at this boundary.
+        break match side {
+            BranchSide::Left => TreeMode::Left,
+            BranchSide::Auto if next.is_some_and(|node| x < node.pos.x) => TreeMode::Left,
+            _ => TreeMode::Right,
+        };
     };
-    cache.extend(visited.iter().map(|&id| (id, left)));
-    Ok(left)
+    cache.extend(path.into_iter().map(|id| (id, mode)));
+    Ok(mode)
 }
 
 /// Threads cross the end of a shorter contour. The lows stack tracks which sibling

@@ -1,10 +1,13 @@
+use std::collections::BTreeSet;
+
 use jellyflow::{
-    BranchLayoutMode as Mode, BranchSide, CanvasPoint, CanvasSize, Edge, Graph, Node, NodeId,
+    BranchLayoutMode as Mode, BranchSide, CanvasPoint, CanvasSize, Edge, Graph, GraphChange,
+    GraphStore, Node, NodeId,
 };
 use jellyflow_layout::{
-    BilateralBalancePolicy as Balance, LayoutAlgorithm, LayoutBudget, LayoutConstraints,
-    LayoutError, LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope, LayoutScratch,
-    TreeForestPolicy, TreeMode, TreeOptions, layout, layout_with_scratch,
+    BilateralBalancePolicy as Balance, LayoutAlgorithm, LayoutApplyOptions, LayoutBudget,
+    LayoutConstraints, LayoutError, LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope,
+    LayoutScratch, TreeForestPolicy, TreeMode, TreeOptions, layout, layout_with_scratch,
 };
 
 fn card(id: u64) -> Node {
@@ -33,10 +36,17 @@ fn unrelated_tree_is_stationary_even_with_a_descendant_anchor() {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(card(1));
     let child = graph.add_node(card(2).with_branch_parent(a, 0));
+    graph.nodes.get_mut(&child).unwrap().pos = CanvasPoint::new(0.0001, 0.003);
     let b = graph.add_node(card(3));
-    let other = graph.add_node(card(4).with_branch_parent(b, 0));
+    let other = graph.add_node(
+        card(4)
+            .with_branch_parent(b, 0)
+            .with_origin((0.3, 0.45))
+            .with_fixed_size(CanvasSize::new(157.31, 97.89)),
+    );
     let edge = graph.add_edge(Edge::between_nodes(a, child));
-    graph.add_edge(Edge::between_nodes(b, other));
+    let second = graph.add_edge(Edge::between_nodes(b, other));
+    let cross = graph.add_edge(Edge::between_nodes(child, other));
     for mode in [
         TreeMode::Bilateral,
         TreeMode::TopDown,
@@ -64,18 +74,25 @@ fn unrelated_tree_is_stationary_even_with_a_descendant_anchor() {
             for id in [b, other] {
                 assert_eq!(placed(&before, id), placed(result, id));
             }
+            assert_eq!(result.edge_routes.len(), 3);
+            assert_eq!(
+                result
+                    .edge_routes
+                    .iter()
+                    .map(|r| r.edge)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([edge, second, cross])
+            );
             for route in &result.edge_routes {
-                let (from, to) = if route.edge == edge {
-                    (a, child)
-                } else {
-                    (b, other)
-                };
-                for (point, id) in route.points.iter().zip([from, to]) {
-                    let center = placed(result, id).center;
-                    assert!(
-                        (point.x - center.x).abs() < 0.001 && (point.y - center.y).abs() < 0.001
-                    );
-                }
+                let authored = &graph.edges[&route.edge];
+                assert_eq!(route.points.len(), 2);
+                assert_eq!(
+                    route.points,
+                    [
+                        placed(result, authored.source).center,
+                        placed(result, authored.target).center
+                    ]
+                );
             }
         }
     }
@@ -398,4 +415,317 @@ fn shoal_projects_missing_branch_links_without_fabricating_routes() {
         layout(&graph, &req),
         layout(&graph, &LayoutRequest::shoal())
     );
+}
+
+fn square(id: u64, start: f32) -> Node {
+    let mut node = card(id)
+        .with_fixed_size(CanvasSize::new(80.0, 80.0))
+        .with_origin((0.0, 0.0));
+    node.pos = CanvasPoint::new(start, start);
+    node
+}
+
+#[test]
+fn packing_reserves_pinned_roots_in_either_order_on_both_axes() {
+    for mode in [TreeMode::Right, TreeMode::TopDown, TreeMode::IndentOutline] {
+        for (pin, free) in [(1, 2), (2, 1)] {
+            let mut graph: Graph = Graph::new();
+            let pinned = graph.add_node(square(pin, 32.0));
+            let free = graph.add_node(square(free, 32.0));
+            let mut options = TreeOptions::new(mode);
+            options.component_gap = 54.0;
+            let req = LayoutRequest::new(LayoutAlgorithm::Tree(options))
+                .with_constraints(LayoutConstraints::default().with_pinned_nodes([pinned]));
+            let result = layout(&graph, &req).unwrap();
+            assert_eq!(placed(&result, pinned).pos, graph.nodes[&pinned].pos);
+            let pos = placed(&result, free).pos;
+            assert_eq!(
+                if mode == TreeMode::TopDown {
+                    pos.x
+                } else {
+                    pos.y
+                },
+                166.0
+            );
+            assert_disjoint(&result);
+        }
+    }
+}
+
+#[test]
+fn packing_fills_the_first_gap_between_multiple_fixed_components() {
+    let mut graph: Graph = Graph::new();
+    let late = graph.add_node(square(1, 300.0));
+    let free = graph.add_node(square(2, 32.0));
+    let early = graph.add_node(square(3, 32.0));
+    let last = graph.add_node(square(4, 32.0));
+    let req = LayoutRequest::default()
+        .with_constraints(LayoutConstraints::default().with_pinned_nodes([late, early]));
+    let result = layout(&graph, &req).unwrap();
+    assert_eq!(placed(&result, free).pos.y, 136.0);
+    assert_eq!(placed(&result, last).pos.y, 404.0);
+    assert_disjoint(&result);
+}
+
+#[test]
+fn packing_reserves_translated_descendants_with_manual_offsets() {
+    let mut graph: Graph = Graph::new();
+    let free = graph.add_node(square(1, 32.0));
+    let pin = graph.add_node(square(2, 32.0));
+    graph.add_node(
+        square(3, 0.0)
+            .with_branch_parent(pin, 0)
+            .with_branch_offset(CanvasPoint::new(0.0, 100.0)),
+    );
+    let root = graph.add_node(square(4, 0.0));
+    let anchor = graph.add_node(
+        square(5, 272.0)
+            .with_branch_parent(root, 0)
+            .with_branch_offset(CanvasPoint::new(0.0, -90.0)),
+    );
+    let req = LayoutRequest::default().with_constraints(
+        LayoutConstraints::default()
+            .with_pinned_nodes([pin])
+            .with_anchor_node(anchor),
+    );
+    let result = layout(&graph, &req).unwrap();
+    assert_eq!(placed(&result, pin).pos, graph.nodes[&pin].pos);
+    assert_eq!(placed(&result, anchor).pos, graph.nodes[&anchor].pos);
+    assert_eq!(placed(&result, root).pos.y, 362.0);
+    assert_eq!(placed(&result, free).pos.y, 466.0);
+    assert_disjoint(&result);
+}
+
+#[test]
+fn scoped_offset_packing_emits_no_moves_on_second_pass() {
+    for mode in [
+        TreeMode::Right,
+        TreeMode::TopDown,
+        TreeMode::Bilateral,
+        TreeMode::IndentOutline,
+    ] {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(card(1).with_branch_offset(CanvasPoint::new(31.0, -22.0)));
+        graph.add_node(
+            card(2)
+                .with_branch_parent(root, 0)
+                .with_origin((0.17, 0.73))
+                .with_fixed_size(CanvasSize::new(103.4, 72.85))
+                .with_branch_offset(CanvasPoint::new(-311.37, -247.12)),
+        );
+        let second = graph.add_node(card(3).with_branch_offset(CanvasPoint::new(10.0, 45.0)));
+        let mut store = GraphStore::new(graph);
+        let req = LayoutRequest::tree(mode).with_scope(LayoutScope::Branches(vec![root, second]));
+        let changes = |store: &GraphStore| {
+            layout(store, &req)
+                .unwrap()
+                .into_changes(store, &LayoutApplyOptions::moves_only())
+        };
+        let first = changes(&store);
+        assert!(!first.is_empty());
+        store.apply_changes(&first).unwrap();
+        assert_eq!(changes(&store), vec![], "{mode:?}");
+    }
+}
+
+#[test]
+fn explicit_bilateral_inside_bilateral_starts_an_independent_balance() {
+    use BranchSide::{Left, Right};
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1).with_branch_layout(Mode::Bilateral));
+    let b = graph.add_node(
+        card(2)
+            .with_branch_parent(root, 0)
+            .with_branch_layout(Mode::Bilateral)
+            .with_branch_side(Right),
+    );
+    let l = graph.add_node(
+        card(3)
+            .with_branch_parent(b, 0)
+            .with_branch_side(Left)
+            .with_branch_side_locked(true),
+    );
+    let q = graph.add_node(card(4).with_branch_parent(b, 1).with_branch_side(Right));
+    for policy in [
+        Balance::KeepExistingSide,
+        Balance::RebalanceUnlocked,
+        Balance::RebalanceAll,
+    ] {
+        let req = LayoutRequest::new(LayoutAlgorithm::Tree(
+            TreeOptions::new(TreeMode::Bilateral).with_balance_policy(policy),
+        ));
+        let result = layout(&graph, &req).unwrap();
+        assert_eq!(result.resolved_sides.len(), 3);
+        assert_eq!(result.resolved_sides[&b], Right);
+        let (west, east) = if policy == Balance::RebalanceAll {
+            (q, l)
+        } else {
+            (l, q)
+        };
+        assert_eq!(result.resolved_sides[&west], Left);
+        assert_eq!(result.resolved_sides[&east], Right);
+        let x = |id| placed(&result, id).center.x;
+        assert!(x(root) < x(west) && x(west) < x(b) && x(b) < x(east));
+        assert_disjoint(&result);
+    }
+}
+
+#[test]
+fn scoped_subtrees_follow_the_nearest_orientation_and_bilateral_wing() {
+    for mode in [
+        Mode::TopDown,
+        Mode::BottomUp,
+        Mode::IndentOutline,
+        Mode::Bilateral,
+    ] {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(card(1));
+        let boundary = graph.add_node(
+            card(2)
+                .with_branch_parent(root, 0)
+                .with_branch_layout(mode)
+                .with_branch_side(BranchSide::Right),
+        );
+        let wing = graph.add_node(
+            card(3)
+                .with_branch_parent(boundary, 0)
+                .with_branch_side(BranchSide::Left),
+        );
+        let local = graph.add_node(card(4).with_branch_parent(wing, 0));
+        let leaf = graph.add_node(card(5).with_branch_parent(local, 0));
+        for default in [TreeMode::Bilateral, TreeMode::Right] {
+            let request = LayoutRequest::tree(default)
+                .with_constraints(LayoutConstraints::default().with_anchor_node(local));
+            let whole = layout(&graph, &request).unwrap();
+            let part = layout(
+                &graph,
+                &request.with_scope(LayoutScope::Branches(vec![local])),
+            )
+            .unwrap();
+            assert_eq!(
+                placed(&whole, leaf),
+                placed(&part, leaf),
+                "{mode:?} under {default:?}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "shoal")]
+#[test]
+fn shoal_keeps_branch_connected_empty_frames_on_either_endpoint() {
+    use jellyflow::{CanvasRect, EdgeKind};
+    use jellyflow_layout::ShoalOptions;
+    let frame = |id| {
+        Node::container_frame(
+            "empty",
+            CanvasRect::new(CanvasPoint::default(), CanvasSize::new(150.0, 90.0)),
+            (),
+        )
+        .with_id(NodeId::from_u64(id))
+    };
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(frame(1));
+    let middle = graph.add_node(card(2).with_branch_parent(parent, 0));
+    let child = graph.add_node(frame(3).with_branch_parent(middle, 0));
+    graph.add_node(frame(4));
+    let req = LayoutRequest::new(LayoutAlgorithm::Shoal(
+        ShoalOptions::default().with_include_branch_hierarchy(true),
+    ))
+    .with_edge_routes(false);
+    let projected = layout(&graph, &req).unwrap();
+    assert_eq!(projected.solved_containers, BTreeSet::from([parent, child]));
+    assert_eq!(projected.nodes.len(), 3);
+    let mut persisted = graph.clone();
+    for (from, to) in [(parent, middle), (middle, child)] {
+        persisted.add_edge(Edge::between_nodes(from, to).with_kind(EdgeKind::Structural));
+    }
+    assert_eq!(
+        projected,
+        layout(&persisted, &LayoutRequest::shoal().with_edge_routes(false)).unwrap()
+    );
+    graph.nodes.get_mut(&middle).unwrap().hidden = true;
+    assert!(layout(&graph, &req).unwrap().nodes.is_empty());
+}
+
+#[test]
+fn persisting_initial_sides_preserves_order_and_prevents_flips_after_growth() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1));
+    let children =
+        [2, 3, 4, 5].map(|i| graph.add_node(card(i).with_branch_parent(root, i as i64 * 11 - 37)));
+    let mut store = GraphStore::new(graph);
+    let request = LayoutRequest::tree(TreeMode::Bilateral);
+    let initial = layout(&store, &request).unwrap();
+    let sides = initial.resolved_sides.clone();
+    assert_eq!(sides.len(), 4);
+    let moves_only = LayoutApplyOptions::moves_only();
+    assert!(
+        initial
+            .clone()
+            .into_changes(&store, &moves_only)
+            .iter()
+            .all(|c| matches!(c, GraphChange::MoveNodes(_)))
+    );
+    let persist = moves_only.with_persist_resolved_sides(true);
+    let changes = initial.into_changes(&store, &persist);
+    assert_eq!(
+        changes
+            .iter()
+            .filter(|change| matches!(change, GraphChange::ReparentBranch { .. }))
+            .count(),
+        4
+    );
+    store.apply_changes(&changes).unwrap();
+    for (index, child) in children.into_iter().enumerate() {
+        let node = &store.graph().nodes[&child];
+        assert_eq!(node.branch_parent, Some(root));
+        assert_eq!(node.sibling_order, (index as i64 + 2) * 11 - 37);
+        assert_eq!(node.branch_side, sides[&child]);
+    }
+    store
+        .apply_changes(&[GraphChange::ResizeNode {
+            node: children[0],
+            sizing: jellyflow::NodeSizing::fixed_size(CanvasSize::new(101.0, 160.0)),
+        }])
+        .unwrap();
+    let grown = layout(&store, &request).unwrap();
+    assert_eq!(grown.resolved_sides, sides);
+    assert!(
+        grown
+            .into_changes(&store, &persist)
+            .iter()
+            .all(|c| !matches!(c, GraphChange::ReparentBranch { .. }))
+    );
+}
+
+#[test]
+fn scoped_fractional_offsets_stay_stable_across_changed_extrema() {
+    for n in 1..=32 {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(card(1));
+        for id in 2..=8 {
+            let k = (n * id) as f32;
+            graph.add_node(
+                card(id)
+                    .with_branch_parent(root, id as i64)
+                    .with_origin(((k % 17.0) / 17.0, (k % 13.0) / 13.0))
+                    .with_fixed_size(CanvasSize::new(68.1 + k * 0.36, 56.87 + k * 0.16))
+                    .with_branch_offset(CanvasPoint::new(-k * 2.11, -k * 1.37)),
+            );
+        }
+        let mut store = GraphStore::new(graph);
+        let request =
+            LayoutRequest::tree(TreeMode::Bilateral).with_scope(LayoutScope::Branches(vec![root]));
+        let initial = layout(&store, &request).unwrap();
+        store
+            .apply_changes(
+                &initial
+                    .clone()
+                    .into_changes(&store, &LayoutApplyOptions::moves_only()),
+            )
+            .unwrap();
+        let second = layout(&store, &request).unwrap();
+        assert_eq!(second.nodes, initial.nodes, "case {n}");
+    }
 }

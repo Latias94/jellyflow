@@ -148,6 +148,7 @@ impl Placements {
 
 pub(crate) struct PreparedRun {
     pub input: PreparedInput,
+    tree_routes: bool,
 }
 
 impl PreparedRun {
@@ -172,9 +173,12 @@ impl PreparedRun {
                 | LayoutAlgorithm::Freeform(_)
                 | LayoutAlgorithm::Force(_)
         );
-        let swimlanes = match &request.algorithm {
-            LayoutAlgorithm::Shoal(options) => options.swimlane_order.as_slice(),
-            _ => &[],
+        let (swimlanes, include_branches) = match &request.algorithm {
+            LayoutAlgorithm::Shoal(options) => (
+                options.swimlane_order.as_slice(),
+                options.include_branch_hierarchy,
+            ),
+            _ => (&[][..], false),
         };
         let scope = expand_scope(source, &request.scope, work)?;
         let scoped = scope.is_some();
@@ -185,6 +189,16 @@ impl PreparedRun {
             occupied_containers.extend(swimlanes.iter().copied());
             let mut root_frames = HashSet::new();
             visit_nodes(source, None, geometry, work, |node| {
+                // Shoal adds branch edges after pruning. Keep both endpoints of
+                // visible links just as we would for authored structural edges.
+                if include_branches && let Some(parent) = node.branch_parent {
+                    occupied_containers.insert(parent);
+                    if node.is_container
+                        && source.node(parent).is_some_and(|p| geometry.is_visible(&p))
+                    {
+                        occupied_containers.insert(node.id);
+                    }
+                }
                 if let Some(container) = node.container {
                     occupied_containers.insert(container);
                 } else if node.is_container {
@@ -328,6 +342,9 @@ impl PreparedRun {
         }
 
         Ok(Self {
+            tree_routes: matches!(request.algorithm, LayoutAlgorithm::Tree(_))
+                && request.compute_edge_routes
+                && !edges.is_empty(),
             input: PreparedInput {
                 direction,
                 spacing,
@@ -343,7 +360,7 @@ impl PreparedRun {
         })
     }
 
-    pub fn finish(self, placements: Placements) -> Result<LayoutResult, LayoutError> {
+    pub fn finish(self, mut placements: Placements) -> Result<LayoutResult, LayoutError> {
         let mut origin = (f64::INFINITY, f64::INFINITY);
         let mut old_origin = origin;
         let mut anchor = None;
@@ -415,15 +432,15 @@ impl PreparedRun {
                 Some(acc) => acc.union(rect).ok_or(LayoutError::InvalidBounds)?,
                 None => rect,
             });
-            nodes_out.push(LayoutNodePosition {
-                node: node.id,
-                pos,
-                center: rect.center().ok_or_else(geometry_error)?,
-                size,
-            });
+            let center = rect.center().ok_or_else(geometry_error)?;
+            if self.tree_routes {
+                // Reuse the solver's table for the exact rounded endpoints.
+                placements.nodes.insert(node.id, center.into());
+            }
+            nodes_out.push(LayoutNodePosition::new(node.id, pos, center, size));
         }
 
-        let edge_routes = placements
+        let mut edge_routes: Vec<_> = placements
             .edge_routes
             .into_iter()
             .map(|route| {
@@ -441,6 +458,22 @@ impl PreparedRun {
                 })
             })
             .collect::<Result<_, LayoutError>>()?;
+        if self.tree_routes {
+            // A route may join independently translated trees. Use the final canvas
+            // centers after origin conversion and rounding, exactly as returned.
+            let endpoint = |id| {
+                let center = placements.nodes[&id];
+                CanvasPoint::new(center.x as f32, center.y as f32)
+            };
+            for edge in self.input.edges {
+                if edge.kind != EdgeKind::Reference {
+                    edge_routes.push(LayoutEdgeRoute::new(
+                        edge.id,
+                        vec![endpoint(edge.source), endpoint(edge.target)],
+                    ));
+                }
+            }
+        }
         Ok(LayoutResult {
             nodes: nodes_out,
             edge_routes,
@@ -519,7 +552,6 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
     if roots.is_empty() {
         return Ok(Some(Cow::Owned(BTreeSet::new())));
     }
-    work.charge(roots.len())?;
     let indexed = source.index_capabilities().branch_children;
     let mut children = HashMap::<_, Vec<_>>::new();
     if !indexed {
@@ -536,24 +568,37 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
         });
         result?;
     }
-    let mut pending: VecDeque<_> = roots
-        .iter()
-        .copied()
-        .filter(|&id| source.node(id).is_some())
-        .collect();
+    let mut pending = VecDeque::new();
     let mut visited = HashSet::new();
-    while let Some(node) = pending.pop_front() {
-        work.charge(1)?;
-        if !visited.insert(node) {
-            continue;
-        }
-        if indexed {
-            source.for_each_branch_child(Some(node), &mut |child| pending.push_back(child));
-        } else if let Some(ids) = children.remove(&node) {
-            pending.extend(ids);
+    for &id in roots {
+        if visited.insert(id) {
+            work.charge(1)?;
+            if source.node(id).is_some() {
+                pending.push_back(id);
+            }
         }
     }
-    let nodes = visited.into_iter().collect();
+    let mut nodes = BTreeSet::new();
+    while let Some(node) = pending.pop_front() {
+        nodes.insert(node);
+        let mut result = Ok(());
+        let mut enqueue = |child| {
+            // GraphSource visitors cannot break iteration. Stop allocating as soon
+            // as a unique child cannot be charged to this pass.
+            if result.is_ok() && visited.insert(child) {
+                result = work.charge(1);
+                if result.is_ok() {
+                    pending.push_back(child);
+                }
+            }
+        };
+        if indexed {
+            source.for_each_branch_child(Some(node), &mut enqueue);
+        } else if let Some(ids) = children.remove(&node) {
+            ids.into_iter().for_each(enqueue);
+        }
+        result?;
+    }
     Ok(Some(Cow::Owned(nodes)))
 }
 
