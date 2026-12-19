@@ -1,0 +1,335 @@
+//! Set JELLYFLOW_STYLES_PNG to export the four headless Study canvases.
+use super::*;
+use egui::{RawInput, TextureId, epaint::Primitive};
+use jellyflow::{BranchConnectorStyle, BranchSummary, ViewportTransform};
+
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 592;
+const HEADER: f32 = 64.;
+const SCALE: usize = 2;
+
+fn topic(graph: &mut StudyGraph, title: &str, parent: Option<NodeId>, side: BranchSide) -> NodeId {
+    let mut node = StudyCard::excerpt(0);
+    node.data.title = title.into();
+    node.data.citation.clear();
+    node.data.tags.clear();
+    node.branch_parent = parent;
+    node.branch_side = side;
+    node.sibling_order = graph.nodes.len() as i64;
+    graph.add_node(node)
+}
+
+fn diagram(preset: Preset) -> StudyGraph {
+    use BranchSide::{Auto, Left, Right};
+    let mut graph = StudyGraph::new();
+    let (title, branches): (_, &[(BranchSide, &str, &[&str])]) = match preset {
+        Preset::Organic => (
+            "Blue planet",
+            &[
+                (Left, "Coasts", &["Salt marshes", "Tide pools", "Mangroves"]),
+                (Left, "Open sea", &["Sunlit zone", "Twilight zone"]),
+                (Left, "Seafloor", &["Deep trenches", "Thermal vents"]),
+                (Right, "Circulation", &["Surface winds", "Ocean currents"]),
+                (
+                    Right,
+                    "Marine life",
+                    &["Plankton", "Fish schools", "Whales"],
+                ),
+                (Right, "Climate", &["Carbon storage", "Heat exchange"]),
+            ],
+        ),
+        Preset::Balanced => (
+            "Coral",
+            &[
+                (Left, "Habitat", &["Lagoon", "Reef crest", "Fore reef"]),
+                (Left, "Partners", &["Algae", "Polyps"]),
+                (Left, "Growth", &["Light", "Minerals"]),
+                (Right, "Threats", &["Heat", "Pollution"]),
+                (Right, "Survey", &["Cover", "Diversity", "Recovery"]),
+                (Right, "Protection", &["Reserves", "Nurseries"]),
+            ],
+        ),
+        Preset::Radial => (
+            "Tidal patterns",
+            &[
+                (Auto, "Gravity", &[]),
+                (Auto, "Moon", &[]),
+                (Auto, "Sun", &[]),
+                (Auto, "Spring", &[]),
+                (Auto, "Neap", &[]),
+                (Auto, "Range", &[]),
+                (Auto, "Flood", &[]),
+                (Auto, "Ebb", &[]),
+                (Auto, "Slack", &[]),
+                (Auto, "Phase", &[]),
+            ],
+        ),
+        Preset::Midnight => (
+            "Deep sea",
+            &[
+                (Left, "Conditions", &["Cold water", "High pressure"]),
+                (
+                    Left,
+                    "Creatures",
+                    &["Anglerfish", "Giant squid", "Vampire squid"],
+                ),
+                (Left, "Light", &["Signals", "Camouflage"]),
+                (Right, "Food", &["Marine snow", "Whale falls"]),
+                (Right, "Vents", &["Sulfur", "Microbes", "Tube worms"]),
+                (Right, "Exploration", &["Sonar", "Dive robots"]),
+            ],
+        ),
+        _ => unreachable!(),
+    };
+    let root = topic(&mut graph, title, None, Auto);
+    for &(side, label, children) in branches {
+        let parent = topic(&mut graph, label, Some(root), side);
+        let targets: Vec<_> = children
+            .iter()
+            .map(|title| topic(&mut graph, title, Some(parent), side))
+            .collect();
+        if label == "Habitat" {
+            graph.nodes.get_mut(&parent).unwrap().branch_connector =
+                Some(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine()));
+        }
+        if matches!(label, "Threats" | "Food") {
+            let title = if label == "Threats" {
+                "Stress"
+            } else {
+                "Nutrients"
+            };
+            let id = topic(&mut graph, title, None, side);
+            graph.nodes.get_mut(&id).unwrap().branch_summary =
+                Some(BranchSummary::new(parent, targets));
+            if label == "Threats" {
+                topic(&mut graph, "Bleaching", Some(id), side);
+            }
+        }
+    }
+    graph
+}
+
+fn prepare(scene: &mut StudyScene, ui: &Ui) {
+    let store = StudyStore::new(diagram(scene.preset));
+    let mut graph = store.graph().clone();
+    for node in graph.nodes.values_mut() {
+        let style = styles::node_style(&scene.theme, &store, node.id);
+        let galley = ui.painter().layout_no_wrap(
+            node.data.title.clone(),
+            FontId::proportional(style.font_size_px),
+            Color32::WHITE,
+        );
+        let has_children = store
+            .graph()
+            .nodes
+            .values()
+            .any(|child| child.branch_parent == Some(node.id));
+        let badge = if has_children { 20. } else { 0. };
+        let width = (galley.size().x + badge + 2. * style.padding_x_px + 8.).ceil();
+        // Equal sectors on the outer ring keep the ray endpoints clear of the hub's rounded corners.
+        let height = (galley.size().y + 2. * style.padding_y_px).ceil();
+        node.sizing = if scene.preset == Preset::Radial && !has_children {
+            NodeSizing::fixed(width.max(112.), height.max(68.))
+        } else {
+            NodeSizing::fixed(width, height)
+        };
+    }
+    scene.store = StudyStore::new(graph);
+    assert!(apply_mindmap_layout(
+        &mut scene.store,
+        None,
+        scene.layout_mode
+    ));
+    scene.settle_pass = 2;
+    scene.theme_layout_pending = false;
+    scene.canvas.appearance.minimap = MiniMapPlacement::Hidden;
+    scene.canvas.engine.sync(&scene.store);
+    let mut bounds = Rect::NOTHING;
+    let mut rects = Vec::new();
+    for node in scene.store.graph().nodes.values() {
+        let bounds_node = scene
+            .canvas
+            .engine
+            .view()
+            .node_rect(&scene.store, node.id)
+            .unwrap();
+        let rect = Rect::from_min_size(
+            pos2(node.pos.x, node.pos.y),
+            vec2(bounds_node.size.width, bounds_node.size.height),
+        );
+        assert!(
+            rects.iter().all(|&r| !rect.intersects(r)),
+            "overlap at {}",
+            node.data.title
+        );
+        rects.push(rect);
+        bounds = bounds.union(rect);
+    }
+    let available = vec2(WIDTH as f32, HEIGHT as f32 - HEADER);
+    let zoom = ((available - vec2(80., 60.)) / bounds.size()).min_elem();
+    let pan = available * (0.5 / zoom) - bounds.center().to_vec2();
+    scene
+        .canvas
+        .engine
+        .set_viewport(ViewportTransform::new(CanvasPoint::new(pan.x, pan.y), zoom).unwrap());
+}
+
+#[test]
+fn styles_showcase() {
+    let path = std::env::var_os("JELLYFLOW_STYLES_PNG");
+    let mut pixels = path
+        .as_ref()
+        .map(|_| vec![0u8; 4 * WIDTH * HEIGHT * SCALE * SCALE * 3]);
+    for (panel, (preset, heading, detail)) in [
+        (
+            Preset::Organic,
+            "Organic Underline",
+            "Light   /   Tapered branches",
+        ),
+        (
+            Preset::Balanced,
+            "Balanced Rainbow",
+            "Fork spine   /   Summary",
+        ),
+        (Preset::Radial, "Radial Bloom", "Dark   /   360°"),
+        (
+            Preset::Midnight,
+            "Midnight Dark",
+            "Organic underline   /   Summary",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctx = Context::default();
+        let mut scene = StudyScene::new(false);
+        scene.set_preset(preset);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(WIDTH as f32, HEIGHT as f32),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(SCALE as f32);
+        let mut output = ctx.run_ui(input, |ui| {
+            prepare(&mut scene, ui);
+            ui.spacing_mut().item_spacing.y = 0.;
+            let (header, _) = ui.allocate_exact_size(vec2(WIDTH as f32, HEADER), Sense::hover());
+            let palette = &scene.theme.palette;
+            ui.painter()
+                .rect_filled(header, 0, color(palette.surface.background));
+            ui.painter().text(
+                pos2(32., 34.),
+                Align2::LEFT_CENTER,
+                heading,
+                FontId::proportional(24.),
+                color(palette.text_primary),
+            );
+            ui.painter().text(
+                pos2(WIDTH as f32 - 32., 34.),
+                Align2::RIGHT_CENTER,
+                detail,
+                FontId::proportional(15.),
+                color(palette.text_secondary),
+            );
+            ui.painter().hline(
+                32.0..=WIDTH as f32 - 32.,
+                HEADER - 1.,
+                Stroke::new(1., color(palette.card_border)),
+            );
+            scene.render_canvas(&ctx, ui);
+            if panel % 2 == 1 {
+                ui.painter().vline(
+                    0.5,
+                    0.0..=HEIGHT as f32,
+                    Stroke::new(1., color(scene.theme.palette.card_border)),
+                );
+            }
+        });
+        if let Some(pixels) = &mut pixels {
+            rasterize(panel, pixels, &ctx, &mut output);
+        }
+        output.textures_delta.clear();
+    }
+    if let (Some(path), Some(pixels)) = (path, pixels) {
+        let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut encoder = png::Encoder::new(
+            file,
+            (WIDTH * SCALE * 2) as u32,
+            (HEIGHT * SCALE * 2) as u32,
+        );
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+    }
+}
+
+// The first frame uses only egui's font atlas, including its white texel for solid shapes.
+fn rasterize(panel: usize, pixels: &mut [u8], ctx: &Context, output: &mut egui::FullOutput) {
+    let id = TextureId::Managed(0);
+    let [delta] = output.textures_delta.set[&id].as_slice() else {
+        panic!("expected a single atlas")
+    };
+    assert!(delta.pos.is_none());
+    let egui::ImageData::Color(atlas) = &delta.image;
+    let scale = output.pixels_per_point;
+    let width = WIDTH * SCALE;
+    let height = HEIGHT * SCALE;
+    let offset = (panel / 2 * height * 2 + panel % 2) * width;
+    for item in ctx.tessellate(std::mem::take(&mut output.shapes), scale) {
+        let Primitive::Mesh(mesh) = item.primitive else {
+            panic!("unexpected paint callback")
+        };
+        assert_eq!(mesh.texture_id, id);
+        let clip = item.clip_rect.intersect(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(WIDTH as f32, HEIGHT as f32),
+        ));
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[triangle[i] as usize]);
+            let bounds = Rect::from_points(&[a.pos, b.pos, c.pos]).intersect(clip);
+            let cross = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+            let area = cross(b.pos - a.pos, c.pos - a.pos);
+            if area == 0. || !bounds.is_positive() {
+                continue;
+            }
+            for y in (bounds.top() * scale) as usize..(bounds.bottom() * scale).ceil() as usize {
+                for x in (bounds.left() * scale) as usize..(bounds.right() * scale).ceil() as usize
+                {
+                    let p = pos2(x as f32 + 0.5, y as f32 + 0.5) / scale;
+                    let u = cross(b.pos - p, c.pos - p) / area;
+                    let v = cross(c.pos - p, a.pos - p) / area;
+                    let w = cross(a.pos - p, b.pos - p) / area;
+                    if u.min(v).min(w) < 0. {
+                        continue;
+                    }
+                    let uv = a.uv.to_vec2() * u + b.uv.to_vec2() * v + c.uv.to_vec2() * w;
+                    let texel = atlas[(
+                        (uv.x * atlas.width() as f32) as usize,
+                        (uv.y * atlas.height() as f32) as usize,
+                    )];
+                    let channel = |i: usize| {
+                        let value = u * f32::from(a.color[i])
+                            + v * f32::from(b.color[i])
+                            + w * f32::from(c.color[i]);
+                        value * f32::from(texel[i]) / 255.
+                    };
+                    let dst = (offset + y * width * 2 + x) * 3;
+                    let keep = 1. - channel(3) / 255.;
+                    for i in 0..3 {
+                        pixels[dst + i] =
+                            (channel(i) + f32::from(pixels[dst + i]) * keep).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,8 +1,11 @@
 mod drop;
 mod editing;
+mod styles;
 
 #[cfg(test)]
 mod parity;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod showcase;
 
 use std::collections::BTreeSet;
 
@@ -14,8 +17,8 @@ use jellyflow::{
     ApplyOutcome, BranchLayoutMode, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile,
     CanvasSize, CanvasView, ChangeBatch, ContextMenuRequest, DropCommitOutcome, DropIntent,
     DropMergeMode, DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
-    GraphPolicy, GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing,
-    StructuralConnectorMode, ViewSize, ViewportBookmark, ViewportTransition,
+    GraphPolicy, GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, ViewSize,
+    ViewportBookmark, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
@@ -27,10 +30,15 @@ use jellyflow_layout::{
     LayoutGeometry, LayoutRequest, LayoutScope, LayoutScratch, LayoutSpacing, ShoalOptions, layout,
 };
 use jellyflow_mindmap::{
-    CollectorTarget, MindmapCommand, MindmapPolicy, apply_mindmap_command, plan_ghost_slot,
+    CollectorTarget, MindmapCommand, MindmapLayoutStrategy, MindmapPolicy, MindmapTheme, NodeShape,
+    apply_mindmap_command, plan_ghost_slot,
 };
 
 use self::drop::{EXCERPT, commit_drop};
+use self::styles::{Preset, color};
+
+const COMPACT_ZOOM: f32 = 0.45;
+const OVERVIEW_ZOOM: f32 = 0.24;
 
 type StudyGraph = Graph<StudyCard, String, ()>;
 type StudyStore = GraphStore<StudyCard, String, ()>;
@@ -83,8 +91,10 @@ pub struct StudyCard {
     pub is_frame: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StudyLayoutMode {
+    TopDown,
+    Radial(jellyflow_layout::RadialOptions),
     Bilateral,
     Right,
     Outline,
@@ -122,6 +132,11 @@ impl StudyLayoutMode {
         let mut policy = MindmapPolicy::default();
         policy.default_layout = match self {
             Self::Bilateral => BranchLayoutMode::Bilateral,
+            Self::TopDown => BranchLayoutMode::TopDown,
+            Self::Radial(options) => {
+                policy.layout_strategy = MindmapLayoutStrategy::Radial(options);
+                BranchLayoutMode::Bilateral
+            }
             Self::Outline => BranchLayoutMode::IndentOutline,
             Self::Right | Self::Shoal => BranchLayoutMode::Right,
         };
@@ -148,6 +163,9 @@ pub struct StudyScene {
     pub store: StudyStore,
     pub canvas: FlowCanvasState,
     pub dark: bool,
+    preset: Preset,
+    theme: MindmapTheme,
+    theme_layout_pending: bool,
     pub layout_mode: StudyLayoutMode,
     pub search_query: String,
     pub active_tag: Option<String>,
@@ -169,21 +187,22 @@ impl StudyScene {
         let _ = apply_mindmap_layout(&mut store, None, StudyLayoutMode::Bilateral);
         store.clear_history();
 
-        let appearance = CanvasAppearance::default()
-            .with_theme(if dark {
-                CanvasTheme::dark()
-            } else {
-                CanvasTheme::light()
-            })
-            .with_grid(GridStyle::Dots)
+        let preset = Preset::Study;
+        let mut theme = preset.theme();
+        if dark {
+            theme.palette = jellyflow_mindmap::ColorPalette::midnight_dark();
+        }
+        let mut appearance = CanvasAppearance::default()
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_size(vec2(160.0, 102.0));
+        styles::apply_palette(&mut appearance, &theme.palette);
 
         let mut profile = CanvasProfile::mindmap();
-        profile.scene.structural_connectors = StructuralConnectorMode::derived(EdgeRoute::fork_spine());
+        profile.scene.structural_connectors = theme.structural_connector_mode();
+        profile.drop.orientation = theme.skeleton.default_layout;
         profile.drop.merge_mode = DropMergeMode::AltOnly;
-        profile.scene.compact_zoom = Some(0.45);
-        profile.scene.overview_zoom = Some(0.24);
+        profile.scene.compact_zoom = Some(COMPACT_ZOOM);
+        profile.scene.overview_zoom = Some(OVERVIEW_ZOOM);
         profile.scene.include_unmeasured_offscreen = true;
         let canvas = FlowCanvasState::new(profile)
             .with_context_menu(true)
@@ -193,6 +212,9 @@ impl StudyScene {
             store,
             canvas,
             dark,
+            preset,
+            theme,
+            theme_layout_pending: false,
             layout_mode: StudyLayoutMode::Bilateral,
             search_query: String::new(),
             active_tag: None,
@@ -210,12 +232,43 @@ impl StudyScene {
     }
 
     pub fn set_dark(&mut self, dark: bool) {
-        self.dark = dark;
-        self.canvas.appearance.theme = if dark {
-            CanvasTheme::dark()
-        } else {
-            CanvasTheme::light()
+        self.preset = match (self.preset, dark) {
+            (Preset::Organic, true) => Preset::Midnight,
+            (Preset::Midnight, false) => Preset::Organic,
+            _ => self.preset,
         };
+        let palette = self.preset.theme().palette;
+        self.theme.palette = if palette.surface.dark == dark {
+            palette
+        } else if dark {
+            jellyflow_mindmap::ColorPalette::midnight_dark()
+        } else {
+            jellyflow_mindmap::ColorPalette::nordic_light()
+        };
+        self.dark = dark;
+        styles::apply_palette(&mut self.canvas.appearance, &self.theme.palette);
+    }
+
+    fn set_preset(&mut self, preset: Preset) {
+        self.preset = preset;
+        self.theme = preset.theme();
+        self.dark = self.theme.palette.surface.dark;
+        styles::apply_palette(&mut self.canvas.appearance, &self.theme.palette);
+        self.layout_mode = match self.theme.layout_strategy() {
+            MindmapLayoutStrategy::Radial(options) => StudyLayoutMode::Radial(options),
+            _ if self.theme.skeleton.default_layout == BranchLayoutMode::TopDown => {
+                StudyLayoutMode::TopDown
+            }
+            _ => StudyLayoutMode::Bilateral,
+        };
+        let mut profile = *self.canvas.engine.profile();
+        profile.scene.structural_connectors = self.theme.structural_connector_mode();
+        profile.drop.orientation = self.theme.skeleton.default_layout;
+        // Take a full measurement pass even when the previous theme fitted at compact zoom.
+        profile.scene.compact_zoom = None;
+        profile.scene.overview_zoom = None;
+        self.canvas.engine.set_profile(profile);
+        self.theme_layout_pending = true;
     }
 
     fn refresh_emphasis(&mut self) {
@@ -247,19 +300,23 @@ impl StudyScene {
     }
 
     pub(crate) fn apply_layout(&mut self, mode: StudyLayoutMode) {
+        let switching_theme = std::mem::take(&mut self.theme_layout_pending);
         self.layout_mode = mode;
         let mut profile = *self.canvas.engine.profile();
         profile.drop.orientation = mode.policy().default_layout;
+        profile.scene.compact_zoom = Some(COMPACT_ZOOM);
+        profile.scene.overview_zoom = Some(OVERVIEW_ZOOM);
         self.canvas.engine.set_profile(profile);
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         if apply_mindmap_layout(&mut self.store, Some(self.canvas.engine.view()), mode) {
             self.canvas.engine.sync(&self.store);
             self.canvas
                 .animate_layout_from_rect_snapshot(&before, &self.store);
-            let _ = self
-                .canvas
-                .fit_view(&self.store, 48.0, Some(ViewportTransition::millis(220)));
-            self.status = format!("Applied {mode:?} layout.");
+            if !switching_theme {
+                self.canvas
+                    .fit_view(&self.store, 48.0, Some(ViewportTransition::millis(220)));
+                self.status = format!("Applied {mode:?} layout.");
+            }
         }
         self.refresh_fold_layout();
     }
@@ -304,6 +361,15 @@ impl StudyScene {
 
     pub fn ui_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("study-preset")
+                .selected_text(self.preset.label())
+                .show_ui(ui, |ui| {
+                    for preset in Preset::ALL {
+                        if ui.selectable_label(self.preset == preset, preset.label()).clicked() {
+                            self.set_preset(preset);
+                        }
+                    }
+                });
             for (label, mode) in [
                 ("Bilateral", StudyLayoutMode::Bilateral),
                 ("Right", StudyLayoutMode::Right),
@@ -330,6 +396,20 @@ impl StudyScene {
                 ));
             } else if card_resp.clicked() {
                 self.spawn_quick_card();
+            }
+            if ui
+                .button("Add Summary")
+                .on_hover_text("Summarize adjacent siblings (Shift+S)")
+                .clicked()
+            {
+                self.add_summary();
+            }
+            if ui
+                .button("Subtree Connector")
+                .on_hover_text("Cycle fork, underline and inherited connectors (Shift+C)")
+                .clicked()
+            {
+                self.cycle_connector();
             }
             if ui.button("Undo").clicked() && self.store.undo() {
                 self.canvas.engine.sync(&self.store);
@@ -417,6 +497,8 @@ impl StudyScene {
 
     fn render_canvas(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
         let composing = self.handle_keys(ctx, ui.next_auto_id());
+        let note_size = self.note_size();
+        let theme = &self.theme;
         let dark = self.dark;
         let active_tag = self.active_tag.clone();
         let mut clicked_tag: Option<String> = None;
@@ -437,7 +519,6 @@ impl StudyScene {
             } else {
                 format!("{} ({})", card.title, card.citation)
             });
-            let accent = card.accent.color(dark);
             let zoom = nc.zoom;
             let dimmed = nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected;
             let alpha = if nc.is_editing() {
@@ -451,6 +532,7 @@ impl StudyScene {
             };
 
             if card.is_frame || nc.item.is_container {
+                let accent = card.accent.color(dark);
                 let size = vec2(
                     nc.item.screen_size.width.max(60.0),
                     nc.item.screen_size.height.max(40.0),
@@ -478,34 +560,127 @@ impl StudyScene {
                 return;
             }
 
-            let surface = if dark {
-                Color32::from_rgb(33, 37, 48)
+            let style = styles::node_style(theme, store, node.id);
+            let accent = color(style.accent);
+            let surface = color(style.fill).gamma_multiply(alpha);
+            let text_col = color(style.text).gamma_multiply(alpha);
+            let muted_col = if style.fill == theme.palette.root_fill {
+                text_col.gamma_multiply(0.85)
             } else {
-                Color32::from_rgb(255, 255, 255)
-            }
-            .gamma_multiply(alpha);
-            let text_col = if dark {
-                Color32::from_rgb(232, 237, 246)
-            } else {
-                Color32::from_rgb(30, 38, 52)
-            }
-            .gamma_multiply(alpha);
-            let muted_col = if dark {
-                Color32::from_rgb(164, 174, 192)
-            } else {
-                Color32::from_rgb(92, 104, 124)
-            }
-            .gamma_multiply(alpha);
-            let border_col = if nc.item.selected {
-                Color32::from_rgb(66, 152, 252)
-            } else if nc.item.hovered {
+                color(theme.palette.text_secondary).gamma_multiply(alpha)
+            };
+            let border_col = if nc.item.selected || nc.item.hovered {
                 accent
-            } else if dark {
-                Color32::from_rgb(60, 67, 84)
             } else {
-                Color32::from_rgb(214, 220, 232)
+                color(style.border)
             }
             .gamma_multiply(alpha);
+            let title_size = (style.font_size_px * zoom).max(5.0);
+            let mut edit_title = |ui: &mut Ui, nc: &mut NodeRenderContext<'_>, rect: Rect| {
+                let edit = ui.put(
+                    rect,
+                    TextEdit::singleline(&mut rename_draft)
+                        .font(FontId::proportional(title_size.max(10.0)))
+                        .desired_width(rect.width()),
+                );
+                nc.nodrag_response(&edit);
+                if !ui.is_sizing_pass() {
+                    editor_mounted = true;
+                    if rename_needs_focus {
+                        edit.request_focus();
+                        rename_needs_focus = false;
+                    } else if edit.lost_focus() && !composing {
+                        rename_commit = Some(ui.input(|i| i.key_pressed(Key::Enter)));
+                    }
+                }
+            };
+
+            if style.shape != NodeShape::Card {
+                let width = nc.item.screen_size.width;
+                let pad = vec2(style.padding_x_px, style.padding_y_px) * zoom;
+                let fold = nc.has_branch_children() && nc.item.lod == NodeLod::Full;
+                let badge = if fold { 20.0 * zoom } else { 0.0 };
+                let available = (width - 2.0 * pad.x - badge).max(1.0);
+                let title = ui.painter().layout(
+                    card.title.clone(),
+                    FontId::proportional(title_size),
+                    text_col,
+                    available,
+                );
+                let height = if nc.item.accepts_canonical_measurement()
+                    && node.sizing.height.fixed_value().is_none()
+                {
+                    title.size().y + 2.0 * pad.y
+                } else {
+                    nc.item.screen_size.height
+                };
+                let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                if !matches!(style.shape, NodeShape::Underline | NodeShape::Borderless) {
+                    let radius = if style.shape == NodeShape::Pill {
+                        height * 0.5
+                    } else {
+                        style.radius_px * zoom
+                    };
+                    let stroke = if nc.item.selected {
+                        2.0
+                    } else {
+                        style.border_width_px * zoom
+                    };
+                    ui.painter().rect(
+                        rect,
+                        radius.round() as u8,
+                        surface,
+                        Stroke::new(stroke, border_col),
+                        StrokeKind::Inside,
+                    );
+                } else if style.underlined && node.branch_summary.is_some() {
+                    // A summary has a brace in place of the ordinary incoming branch.
+                    let (depth, index) = styles::branch_position(store, node.id);
+                    let summary = theme.resolve_summary_style(depth, index);
+                    ui.painter().line_segment(
+                        [rect.left_bottom(), rect.right_bottom()],
+                        Stroke::new(
+                            summary.stroke_width_px,
+                            color(summary.stroke_color).gamma_multiply(alpha),
+                        ),
+                    );
+                }
+                if nc.item.lod == NodeLod::Overview {
+                    return;
+                }
+                let content = Rect::from_min_size(
+                    rect.min + pad,
+                    vec2(available, (height - 2.0 * pad.y).max(1.0)),
+                );
+                if nc.is_editing() {
+                    edit_title(ui, nc, content);
+                } else {
+                    ui.painter()
+                        .galley(content.center() - title.size() * 0.5, title, text_col);
+                }
+                if fold {
+                    let center = pos2(rect.right() - pad.x - 7.0 * zoom, rect.center().y);
+                    let hit = Rect::from_center_size(center, vec2(18., 18.) * zoom);
+                    let response = ui.interact(hit, ui.scope_id().with("fold"), Sense::click());
+                    nc.nodrag_response(&response);
+                    ui.painter().circle_filled(
+                        center,
+                        7.0 * zoom,
+                        text_col.gamma_multiply(if response.hovered() { 0.25 } else { 0.10 }),
+                    );
+                    ui.painter().text(
+                        center,
+                        Align2::CENTER_CENTER,
+                        if nc.item.collapsed { "+" } else { "−" },
+                        FontId::proportional(12.0 * zoom),
+                        text_col,
+                    );
+                    if response.clicked() {
+                        clicked_fold = Some(nc.id());
+                    }
+                }
+                return;
+            }
 
             match nc.item.lod {
                 NodeLod::Overview => {
@@ -547,18 +722,19 @@ impl StudyScene {
                 }
                 NodeLod::Full => {
                     let w = nc.item.screen_size.width.max(120.0 * zoom);
-                    let pad = (10.0 * zoom).max(3.0);
-                    let radius = (9.0 * zoom).clamp(3.0, 14.0) as u8;
-                    let frame_resp = egui::Frame::new()
+                    let pad_x = (style.padding_x_px * zoom).round().max(3.0);
+                    let pad_y = (style.padding_y_px * zoom).round().max(3.0);
+                    let radius = (style.radius_px * zoom).round() as u8;
+                    egui::Frame::new()
                         .fill(surface)
                         .stroke(Stroke::new(
                             if nc.item.selected { 2.0 } else { 1.0 },
                             border_col,
                         ))
                         .corner_radius(radius)
-                        .inner_margin(pad)
+                        .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
                         .show(ui, |ui| {
-                            ui.set_width((w - pad * 2.0).max(40.0));
+                            ui.set_width((w - (pad_x + 1.0) * 2.0).max(40.0));
                             // Inset rounded accent pill (zero corner bleed).
                             let (bar_rect, _) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), (3.5 * zoom).max(2.0)),
@@ -569,28 +745,17 @@ impl StudyScene {
                             ui.add_space((4.0 * zoom).max(1.5));
 
                             if nc.is_editing() {
-                                let edit = ui.add(
-                                    TextEdit::singleline(&mut rename_draft)
-                                        .font(FontId::proportional((12.5 * zoom).max(10.0)))
-                                        .desired_width(ui.available_width()),
+                                let (rect, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), title_size * 1.5),
+                                    Sense::hover(),
                                 );
-                                nc.nodrag_response(&edit);
-                                if !ui.is_sizing_pass() {
-                                    editor_mounted = true;
-                                    if rename_needs_focus {
-                                        edit.request_focus();
-                                        rename_needs_focus = false;
-                                    } else if edit.lost_focus() && !composing {
-                                        rename_commit =
-                                            Some(ui.input(|i| i.key_pressed(Key::Enter)));
-                                    }
-                                }
+                                edit_title(ui, nc, rect);
                             } else {
                                 ui.horizontal_wrapped(|ui| {
                                     nc.label(
                                         ui,
                                         RichText::new(&card.title)
-                                            .size((12.5 * zoom).max(5.5))
+                                            .size(title_size)
                                             .strong()
                                             .color(text_col),
                                     );
@@ -599,7 +764,7 @@ impl StudyScene {
                                             ui,
                                             RichText::new(&card.citation)
                                                 .size((9.0 * zoom).max(4.5))
-                                                .color(accent.gamma_multiply(alpha)),
+                                                .color(muted_col),
                                         );
                                     }
                                 });
@@ -608,7 +773,7 @@ impl StudyScene {
                             if !card.excerpt.is_empty() {
                                 ui.add_space((3.0 * zoom).max(1.0));
                                 egui::Frame::new()
-                                    .fill(card.accent.tint(dark).gamma_multiply(alpha))
+                                    .fill(accent.gamma_multiply(alpha * 0.10))
                                     .corner_radius((5.0 * zoom).clamp(2.0, 8.0) as u8)
                                     .inner_margin((6.0 * zoom).max(2.0))
                                     .show(ui, |ui| {
@@ -646,7 +811,11 @@ impl StudyScene {
                                     let btn = egui::Button::new(
                                         RichText::new(format!("#{tag}"))
                                             .size((9.0 * zoom).max(5.0))
-                                            .color(if is_on { Color32::WHITE } else { muted_col }),
+                                            .color(if is_on {
+                                                Color32::WHITE
+                                            } else {
+                                                color(theme.palette.text_secondary)
+                                            }),
                                     )
                                     .fill(if is_on {
                                         accent
@@ -672,7 +841,11 @@ impl StudyScene {
                                     };
                                     let fold_btn = egui::Button::new(
                                         RichText::new(label).size((9.0 * zoom).max(5.0)).color(
-                                            if collapsed { Color32::WHITE } else { muted_col },
+                                            if collapsed {
+                                                Color32::WHITE
+                                            } else {
+                                                color(theme.palette.text_secondary)
+                                            },
                                         ),
                                     )
                                     .fill(if collapsed {
@@ -690,44 +863,14 @@ impl StudyScene {
                                 }
                             });
                         });
-                    let _ = frame_resp;
                 }
             }
         };
 
-        let mut edge_style = |store: &StudyStore, target: EdgeStyleTarget| match target {
-            EdgeStyleTarget::Edge {
-                root_branch,
-                branch_depth,
-                ..
-            } if target.is_derived_structural() => {
-                let accent = root_branch
-                    .and_then(|id| store.graph().nodes.get(&id))
-                    .map_or(StudyAccent::Indigo, |node| node.data.accent);
-                EdgeStyle::default()
-                    .with_color(accent.color(dark))
-                    .with_width((3.6 - 0.55 * f32::from(branch_depth)).max(1.2))
-            }
-            EdgeStyleTarget::Edge {
-                kind: EdgeKind::Reference,
-                ..
-            } => EdgeStyle::default()
-                .with_color(StudyAccent::Violet.color(dark))
-                .with_dash(6.0, 5.0)
-                .with_width(1.9),
-            _ => EdgeStyle::default().with_width(2.0),
-        };
-
+        let mut edge_style = |store: &StudyStore, target| styles::edge_style(theme, store, target);
         let mut minimap_style = |store: &StudyStore, target: MiniMapNodeTarget| {
-            let col = store
-                .graph()
-                .nodes
-                .get(&target.node)
-                .map(|n| n.data.accent.color(dark));
-            match col {
-                Some(c) => MiniMapNodeStyle::default().with_fill(c),
-                None => MiniMapNodeStyle::default(),
-            }
+            MiniMapNodeStyle::default()
+                .with_fill(color(styles::node_style(theme, store, target.node).accent))
         };
 
         let mut sel_overlay = |ui: &mut Ui, store: &StudyStore, sc: SelectionOverlayContext| {
@@ -793,7 +936,14 @@ impl StudyScene {
         let mut added = None;
         let mut handler = |store: &mut StudyStore, request: DropRequest| {
             let external = request.external_payload_id.is_some();
-            let outcome = commit_drop(store, &policy, &geometry, request, self.spawn_counter + 1);
+            let outcome = commit_drop(
+                store,
+                &policy,
+                &geometry,
+                request,
+                self.spawn_counter + 1,
+                note_size,
+            );
             if external && let DropCommitOutcome::Committed { receipt, .. } = &outcome {
                 self.spawn_counter += 1;
                 added = receipt.delta.added_nodes.first().copied();
@@ -815,7 +965,13 @@ impl StudyScene {
         self.rename_draft = rename_draft;
         self.rename_needs_focus = rename_needs_focus;
 
-        if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
+        if self.theme_layout_pending {
+            self.settle_pass = 2;
+            self.apply_layout(self.layout_mode);
+            self.status = format!("Applied {}.", self.preset.label());
+            self.canvas.fit_view(&self.store, 46.0, None);
+            ctx.request_repaint();
+        } else if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
             if self.settle_pass == 1 {
                 // Re-run layout once frame-0 canonical card heights have been measured into the view.
                 if !self.store.can_undo()
@@ -1286,10 +1442,31 @@ fn apply_mindmap_layout(
         .map(LayoutGeometry::sizes_from_view)
         .unwrap_or_default()
         .with_default_node_size(policy.default_card_size);
+    let branch_roots = || {
+        let parents: BTreeSet<_> = store
+            .graph()
+            .nodes
+            .values()
+            .filter_map(|n| n.hierarchy_parent())
+            .collect();
+        parents
+            .into_iter()
+            .filter(|id| store.graph().nodes[id].hierarchy_parent().is_none())
+            .collect()
+    };
     if mode != StudyLayoutMode::Shoal {
-        let command = MindmapCommand::TidyAllForest {
-            clear_manual_offsets: true,
-            rebalance_wings: false,
+        let command = if matches!(mode, StudyLayoutMode::Radial(_)) {
+            // Radial packing translates components. Only place trees, leaving loose notes
+            // and spatial frame members in their authored positions.
+            MindmapCommand::ReflowOnSizeChange {
+                changed_nodes: branch_roots(),
+                anchor: None,
+            }
+        } else {
+            MindmapCommand::TidyAllForest {
+                clear_manual_offsets: true,
+                rebalance_wings: false,
+            }
         };
         return matches!(
             apply_mindmap_command(
@@ -1304,16 +1481,6 @@ fn apply_mindmap_layout(
         );
     }
 
-    let parents: BTreeSet<_> = store
-        .graph()
-        .nodes
-        .values()
-        .filter_map(|n| n.branch_parent)
-        .collect();
-    let roots = parents
-        .into_iter()
-        .filter(|id| store.graph().nodes[id].branch_parent.is_none())
-        .collect();
     let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
     options.spacing = LayoutSpacing {
         nodesep: 32.0,
@@ -1323,7 +1490,7 @@ fn apply_mindmap_layout(
     let request = LayoutRequest::new(LayoutAlgorithm::Shoal(options))
         .with_geometry(geometry)
         .with_edge_routes(false)
-        .with_scope(LayoutScope::Branches(roots));
+        .with_scope(LayoutScope::Branches(branch_roots()));
     let Ok(result) = layout(store, &request) else {
         return false;
     };

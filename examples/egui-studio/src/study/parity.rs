@@ -15,12 +15,14 @@ impl StudyScene {
             Some(EXCERPT.into()),
             ChangeBatch::default(),
         );
+        let note_size = self.note_size();
         let outcome = commit_drop(
             &mut self.store,
             &self.layout_mode.policy(),
             &LayoutGeometry::sizes_from_view(self.canvas.engine.view()),
             request,
             1,
+            note_size,
         );
         assert!(
             matches!(outcome, DropCommitOutcome::Committed { .. }),
@@ -495,4 +497,263 @@ fn internal_child_drop_and_stale_external_release_are_atomic() {
             .any(|event| matches!(event, CanvasEvent::MutationRejected(_)))
     );
     assert_eq!(studio.scene.store.graph(), &changed);
+}
+
+#[test]
+fn all_presets_drive_layout_surface_and_branch_styles() {
+    let mut studio = Studio::new();
+    assert_eq!(studio.scene.theme, MindmapTheme::structured_study());
+    for (preset, theme) in [
+        (Preset::Organic, MindmapTheme::organic_underline_light()),
+        (Preset::Balanced, MindmapTheme::balanced_rainbow()),
+        (Preset::OrgChart, MindmapTheme::org_chart_clean()),
+        (Preset::Midnight, MindmapTheme::organic_underline_dark()),
+        (Preset::Radial, MindmapTheme::radial_bloom_dark()),
+        (Preset::Study, MindmapTheme::structured_study()),
+    ] {
+        studio.scene.set_preset(preset);
+        studio.step(vec![]);
+        let scene = &studio.scene;
+        let policy = scene.layout_mode.policy();
+        assert_eq!(policy.default_layout, theme.skeleton.default_layout);
+        assert_eq!(policy.layout_strategy, theme.layout_strategy());
+        assert_eq!(
+            scene.canvas.engine.view().structural_connectors(),
+            theme.structural_connector_mode()
+        );
+        let surface = theme.palette.surface;
+        assert_eq!(scene.dark, surface.dark);
+        assert_eq!(
+            scene.canvas.appearance.theme.background,
+            color(surface.background)
+        );
+        assert_eq!(
+            scene.canvas.appearance.theme.grid,
+            color(surface.grid_color)
+        );
+        assert_eq!(
+            scene.canvas.appearance.grid,
+            if surface.dark || matches!(preset, Preset::Balanced | Preset::Study) {
+                GridStyle::Dots
+            } else {
+                GridStyle::None
+            }
+        );
+        for (id, index) in [(ROOT, None), (LEFT, Some(0)), (RIGHT, Some(1))] {
+            let depth = u16::from(index.is_some());
+            assert_eq!(
+                styles::node_style(&scene.theme, &scene.store, id),
+                theme.resolve_node_style(depth, index)
+            );
+        }
+        let edge = styles::edge_style(
+            &scene.theme,
+            &scene.store,
+            EdgeStyleTarget::Edge {
+                view_edge: jellyflow::ViewEdgeId::Structural(RIGHT),
+                source: ROOT,
+                target: RIGHT,
+                effective_source: ROOT,
+                effective_target: RIGHT,
+                branch_depth: 1,
+                root_branch: Some(RIGHT),
+                kind: EdgeKind::Structural,
+                proxied: false,
+                selected: false,
+                hovered: false,
+                emphasis: NodeEmphasis::Normal,
+            },
+        );
+        let expected = theme.resolve_edge_style(1, 1);
+        assert_eq!(edge.color, Some(color(expected.start_color)));
+        assert_eq!(edge.width, Some(expected.start_width_px));
+        assert_eq!(
+            edge.end_width,
+            expected.is_tapered.then_some(expected.end_width_px)
+        );
+        let route = scene.canvas.engine.view().structural_route(RIGHT).unwrap();
+        if preset == Preset::Organic || preset == Preset::Midnight {
+            let Some(jellyflow::PathCommand::LineTo(end)) = route.path.commands.last() else {
+                panic!("missing underline");
+            };
+            assert_eq!(end.x - route.endpoints.target.point.x, 140.);
+            assert_eq!(end.y, route.endpoints.target.point.y);
+        }
+    }
+}
+
+#[test]
+fn summary_shortcut_creates_a_bracket_and_undo_restores_the_range() {
+    for count in 1..=2 {
+        let mut studio = Studio::new();
+        let point = pos2(810., 290.);
+        studio.press(point);
+        studio.step(vec![button(point, false)]);
+        let second = NodeId::from_u64(5);
+        let mut card = StudyCard::excerpt(5).with_branch_parent(ROOT, 20);
+        card.id = second;
+        card.branch_side = BranchSide::Right;
+        studio.scene.store.add_node(card).unwrap();
+        studio.scene.store.clear_history();
+        let before = studio.scene.store.graph().clone();
+        let targets = [RIGHT, second][..count].to_vec();
+        let mut selection = jellyflow::Selection::default();
+        selection.nodes.extend(targets.iter().copied());
+        studio
+            .scene
+            .canvas
+            .engine
+            .set_selection(&studio.scene.store, selection);
+        studio.step(vec![key(Key::S, Modifiers::SHIFT)]);
+        let scene = &mut studio.scene;
+        let engine = &mut scene.canvas.engine;
+        let id = *engine.view().selection().nodes.first().unwrap();
+        let summary = &scene.store.graph().nodes[&id];
+        assert_eq!(summary.data.title, "Summary", "{}", scene.status);
+        assert_eq!(summary.branch_summary.as_ref().unwrap().targets, targets);
+        let mount = engine.begin_frame(&scene.store, ViewSize::new(1050., 700.));
+        let plan = engine.finish_frame(&scene.store, mount, []);
+        let [bracket]: &[jellyflow::SummaryBracketPaintItem] =
+            plan.edge_plan.summary_brackets.as_slice()
+        else {
+            panic!("expected one summary bracket");
+        };
+        assert_eq!((bracket.parent, bracket.summary_node), (ROOT, id));
+        let theme = MindmapTheme::organic_underline_dark();
+        let stroke = styles::edge_style(
+            &theme,
+            &scene.store,
+            EdgeStyleTarget::SummaryBracket {
+                summary_node: id,
+                parent: ROOT,
+                branch_depth: bracket.branch_depth,
+                root_branch: bracket.root_branch,
+                selected: false,
+                hovered: false,
+                emphasis: NodeEmphasis::Normal,
+            },
+        );
+        let expected = theme.resolve_summary_style(1, Some(1));
+        assert_eq!(stroke.color, Some(color(expected.stroke_color)));
+        assert_eq!(stroke.width, Some(expected.stroke_width_px));
+        assert!(
+            bracket
+                .path
+                .commands
+                .iter()
+                .any(|c| matches!(c, jellyflow::PathCommand::CubicTo { .. }))
+        );
+        studio.undo_exactly_once(&before);
+    }
+}
+
+#[test]
+fn summary_rejects_gaps_and_mixed_parents_without_history() {
+    let mut studio = Studio::new();
+    let scene = &mut studio.scene;
+    for order in [20, 30] {
+        let mut card = StudyCard::excerpt(order).with_branch_parent(ROOT, i64::from(order));
+        card.id = NodeId::from_u64(u64::from(order));
+        card.branch_side = BranchSide::Right;
+        scene.store.add_node(card).unwrap();
+    }
+    scene.store.clear_history();
+    for pair in [[LEFT, RIGHT], [ROOT, RIGHT], [RIGHT, NodeId::from_u64(30)]] {
+        let mut selection = jellyflow::Selection::default();
+        selection.nodes.extend(pair);
+        scene.canvas.engine.set_selection(&scene.store, selection);
+        scene.add_summary();
+        assert!(!scene.store.can_undo(), "{pair:?}");
+    }
+}
+
+#[test]
+fn connector_shortcut_changes_only_the_selected_subtree_and_undoes_once() {
+    let mut studio = Studio::new();
+    let point = pos2(810., 290.);
+    studio.press(point);
+    studio.step(vec![button(point, false)]);
+    let child = studio
+        .scene
+        .store
+        .add_node(StudyCard::excerpt(5).with_branch_parent(RIGHT, 0))
+        .unwrap();
+    studio.scene.set_preset(Preset::Balanced);
+    studio.step(vec![]);
+    for step in 0..3 {
+        studio.scene.store.clear_history();
+        let before = studio.scene.store.graph().clone();
+        let mut release = key(Key::C, Modifiers::SHIFT);
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        studio.step(vec![key(Key::C, Modifiers::SHIFT), release]);
+        let scene = &studio.scene;
+        let nodes = &scene.store.graph().nodes;
+        let style = nodes[&RIGHT].branch_connector;
+        assert_eq!(nodes[&LEFT].branch_connector, None);
+        assert_eq!(nodes[&child].branch_connector, None);
+        let view = scene.canvas.engine.view();
+        assert_eq!(
+            view.structural_route(child)
+                .unwrap()
+                .trunk_segment
+                .is_some(),
+            step == 0
+        );
+        assert!(view.structural_route(LEFT).unwrap().trunk_segment.is_none());
+        match step {
+            0 => assert_eq!(style.unwrap().route, Some(EdgeRoute::fork_spine())),
+            1 => {
+                let style = style.unwrap();
+                assert_eq!(style.route, Some(EdgeRoute::mindmap_branch()));
+                assert_eq!(
+                    style.attachment,
+                    Some(jellyflow::BranchAttachment::bottom_underline(1))
+                );
+            }
+            _ => assert_eq!(style, None),
+        }
+        studio.undo_exactly_once(&before);
+        assert!(studio.scene.store.redo());
+        studio.scene.canvas.engine.sync(&studio.scene.store);
+    }
+}
+
+#[test]
+fn switching_presets_remeasures_the_study_document_without_overlapping_notes() {
+    let mut studio = Studio::new();
+    studio.scene = StudyScene::new(false);
+    studio.scene.canvas.reduce_motion = true;
+    studio.step(vec![]);
+    studio.step(vec![]);
+    for preset in Preset::ALL.into_iter().chain([Preset::Study]) {
+        studio.scene.set_preset(preset);
+        studio.step(vec![]);
+        studio.step(vec![]);
+        let scene = &studio.scene;
+        let mut cards = vec![];
+        for node in scene
+            .store
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| !n.data.is_frame)
+        {
+            let rect = scene
+                .canvas
+                .engine
+                .view()
+                .node_rect(&scene.store, node.id)
+                .unwrap();
+            for &(name, other) in &cards {
+                assert!(
+                    !rect.intersects(other),
+                    "{preset:?}: {name} {other:?} and {} {rect:?}",
+                    node.data.title
+                );
+            }
+            cards.push((&node.data.title, rect));
+        }
+    }
 }

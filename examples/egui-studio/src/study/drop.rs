@@ -1,6 +1,6 @@
 use jellyflow::{
-    CanvasPoint, DropCommitOutcome, DropIntent, DropRequest, GraphSource, GraphTransaction,
-    MergeTopologyOptions, NodeSizing,
+    CanvasPoint, CanvasSize, DropCommitOutcome, DropIntent, DropRequest, GraphSource,
+    GraphTransaction, MergeTopologyOptions, NodeSizing,
 };
 use jellyflow_layout::{LayoutGeometry, LayoutScratch};
 use jellyflow_mindmap::{MindmapError, MindmapPolicy, handle_mindmap_drop};
@@ -15,13 +15,14 @@ pub(super) fn commit_drop(
     geometry: &LayoutGeometry,
     mut request: DropRequest,
     note_number: u32,
+    note_size: CanvasSize,
 ) -> DropCommitOutcome {
     if let Some(payload) = &request.external_payload_id {
         if payload != EXCERPT {
             return DropCommitOutcome::Unhandled;
         }
         if let DropIntent::Canvas { pos } = &mut request.preview.intent {
-            *pos = *pos - CanvasPoint::new(110.0, 48.0);
+            *pos = *pos - CanvasPoint::new(note_size.width * 0.5, note_size.height * 0.5);
         }
     }
     let frame_pos = if request.external_payload_id.is_some()
