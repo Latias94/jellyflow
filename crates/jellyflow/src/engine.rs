@@ -16,7 +16,7 @@ use crate::{
     GraphCommandTarget, GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan,
     InteractionPresentation, LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId, NodeLod,
     PointerButton, PointerSample, PortId, SceneSettings, Selection, SelectionMode, ToolMode,
-    ViewPoint, ViewSize, ViewState, ViewportAnimator, ViewportHistory,
+    ViewRect, ViewSize, ViewState, ViewportAnimator, ViewportHistory,
 };
 
 use self::clicks::ClickTracker;
@@ -25,7 +25,7 @@ use self::frame::OverlayRegistration;
 #[derive(Debug, Clone, Copy)]
 enum HeldPointer {
     Gesture(PointerButton),
-    RightClickOrPan(ViewPoint),
+    RightClickOrPan(PointerSample),
     EdgeClick(EdgeId),
     MiniMap(MiniMapProjection),
 }
@@ -86,6 +86,7 @@ pub struct CanvasEngine {
     edit: Option<EditState>,
     clicks: ClickTracker,
     animator: ViewportAnimator,
+    motion_origin: crate::ChangeOrigin,
     viewport_history: ViewportHistory,
     layout_animator: LayoutAnimator,
     viewport_size: ViewSize,
@@ -93,6 +94,7 @@ pub struct CanvasEngine {
     pending_frame: Option<u64>,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
+    occluders: Vec<ViewRect>,
 }
 
 impl Default for CanvasEngine {
@@ -124,6 +126,7 @@ impl CanvasEngine {
             edit: None,
             clicks: ClickTracker::default(),
             animator: ViewportAnimator::default(),
+            motion_origin: crate::ChangeOrigin::Programmatic,
             viewport_history: ViewportHistory::default(),
             layout_animator: LayoutAnimator::default(),
             viewport_size: ViewSize::default(),
@@ -131,6 +134,7 @@ impl CanvasEngine {
             pending_frame: None,
             hit_plan: None,
             overlays: Vec::new(),
+            occluders: Vec::new(),
         }
     }
 
@@ -380,6 +384,7 @@ impl CanvasEngine {
             if let Some(destination) = self.animator.target() {
                 self.move_viewport(destination, None, crate::ChangeOrigin::Programmatic);
             }
+            self.animator.cancel();
             self.layout_animator.clear();
             self.invalidate_frame();
         }

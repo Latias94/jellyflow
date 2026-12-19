@@ -2,7 +2,7 @@ use crate::interaction::GestureHits;
 use crate::{
     ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeBatch,
     ChangeOrigin, CommitError, ExternalDragInput, GraphCommandTarget, HostShortcut, InputContext,
-    KeyBinding, KeySample, LogicalKey, ModifiersState, PointerCaptureEffect, ToolMode, ViewPoint,
+    KeyBinding, KeySample, LogicalKey, ModifiersState, PointerCaptureEffect, ToolMode,
     ViewportTransition,
 };
 
@@ -51,6 +51,9 @@ impl CanvasEngine {
                 | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
         )
         .then(|| self.view.selection.clone());
+        let hover = matches!(input, CanvasInput::PointerMove(_))
+            && self.pointer.is_none()
+            && self.controller.is_idle();
         let mut effects = match input {
             CanvasInput::PointerDown(sample) => self.pointer_down(target, sample, context, current),
             CanvasInput::PointerMove(sample) => self.pointer_move(target, sample, context),
@@ -68,7 +71,7 @@ impl CanvasEngine {
             CanvasInput::Pinch(sample) if self.tool_mode() != ToolMode::Passthrough => {
                 self.on_pinch(sample)
             }
-            CanvasInput::ExternalDrag(input) => self.external_drag(target, input, current),
+            CanvasInput::ExternalDrag(input) => self.external_drag(target, input, current, context),
             CanvasInput::Tick { dt_secs } => self.tick(target, dt_secs),
             CanvasInput::Wheel(_) | CanvasInput::Pinch(_) => CanvasEffects::default(),
         };
@@ -109,7 +112,10 @@ impl CanvasEngine {
         if self.controller.is_idle() && self.pointer.is_none() {
             self.gesture_stamp = None;
         }
-        self.finish_effects(effects)
+        // Changing handles on the same owner only changes paint. Keep the current hit
+        // geometry available to hosts registering overlays between pointer samples.
+        let paint_only = hover && effects.events.is_empty();
+        self.complete_effects(effects, paint_only)
     }
 
     pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
@@ -124,14 +130,18 @@ impl CanvasEngine {
         effects
     }
 
-    pub(super) fn finish_effects(&mut self, mut effects: CanvasEffects) -> CanvasEffects {
+    pub(super) fn finish_effects(&mut self, effects: CanvasEffects) -> CanvasEffects {
+        self.complete_effects(effects, false)
+    }
+
+    fn complete_effects(&mut self, mut effects: CanvasEffects, paint_only: bool) -> CanvasEffects {
         if std::mem::take(&mut self.release_pending) {
             if effects.capture == PointerCaptureEffect::NoChange {
                 effects.capture = PointerCaptureEffect::Release;
             }
             effects.redraw = true;
         }
-        if effects.redraw {
+        if effects.redraw && !paint_only {
             self.invalidate_frame();
         }
         effects.cursor = self.controller.cursor_hint();
@@ -146,13 +156,15 @@ impl CanvasEngine {
         if !self.needs_tick() || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return CanvasEffects::default();
         }
+        let camera_was_active = self.animator.is_active();
         let constraints = self.profile().camera.constraints;
         let mut effects = self
             .animator
             .advance(dt_secs, self.viewport_size, constraints)
             .map_or_else(CanvasEffects::default, |next| {
-                self.update_viewport(next, ChangeOrigin::Programmatic)
+                self.update_viewport(next, self.motion_origin)
             });
+        effects.redraw |= camera_was_active && !self.animator.is_active();
         let layout_was_active = self.layout_animator.is_active();
         let layout_changed = self.layout_animator.advance(dt_secs);
         if layout_changed {
@@ -197,6 +209,7 @@ impl CanvasEngine {
         target: &T,
         input: ExternalDragInput,
         stamp: DocumentStamp,
+        context: InputContext,
     ) -> CanvasEffects {
         if self.pointer.is_some() || self.tool_mode() == ToolMode::Passthrough {
             return CanvasEffects::default();
@@ -207,20 +220,38 @@ impl CanvasEngine {
             self.report_outcome(&mut effects, ApplyOutcome::Rejected(CommitError::ReadOnly));
             return effects;
         }
-        let layout = if matches!(&input, ExternalDragInput::Enter { .. })
-            || self.controller.is_external_dragging()
-        {
-            self.animated_hit_geometry(target)
-        } else {
-            None
+        let sample = match &input {
+            ExternalDragInput::Enter { sample, .. }
+            | ExternalDragInput::Move(sample)
+            | ExternalDragInput::Drop(sample) => *sample,
+            ExternalDragInput::Cancel => {
+                if self.controller.is_external_dragging() {
+                    self.last_sample = None;
+                }
+                let mut effects = self.controller.on_external_drag_cancel();
+                effects.consumed |= effects.redraw;
+                return effects;
+            }
         };
+        self.set_viewport_size(sample.viewport_size);
+        let panel = context
+            .minimap_rect
+            .filter(|r| r.is_positive_finite())
+            .or_else(|| self.minimap_panel_rect());
+        let blocked = self.occluded(sample.view_pos)
+            || panel.is_some_and(|r| r.contains_point(sample.view_pos));
         let mut effects = match input {
-            ExternalDragInput::Enter { payload_id, sample } => {
-                self.cancel_gesture();
-                self.set_viewport_size(sample.viewport_size);
-                self.last_sample = Some(sample);
+            ExternalDragInput::Enter { payload_id, .. } => {
+                let cancelled = self.cancel_gesture();
                 self.gesture_stamp = Some(stamp);
                 self.animator.cancel();
+                if blocked {
+                    let mut effects = self.controller.pause_external_drag(Some(payload_id));
+                    effects.redraw |= cancelled.redraw;
+                    return effects;
+                }
+                self.last_sample = Some(sample);
+                let layout = self.animated_hit_geometry(target);
                 self.controller.on_external_drag_enter(
                     target,
                     &self.view,
@@ -229,25 +260,25 @@ impl CanvasEngine {
                     layout.as_ref(),
                 )
             }
-            ExternalDragInput::Move(sample) if self.controller.is_external_dragging() => {
-                self.set_viewport_size(sample.viewport_size);
-                self.last_sample = Some(sample);
+            ExternalDragInput::Move(_) if self.controller.is_external_dragging() => {
+                self.last_sample = (!blocked).then_some(sample);
+                if blocked {
+                    return self.controller.pause_external_drag(None);
+                }
+                let layout = self.animated_hit_geometry(target);
                 self.controller
                     .on_external_drag_move(target, &self.view, sample, layout.as_ref())
             }
-            ExternalDragInput::Drop(sample) => {
-                self.set_viewport_size(sample.viewport_size);
+            ExternalDragInput::Drop(_) if self.controller.is_external_dragging() => {
                 self.last_sample = None;
+                if blocked {
+                    return self.controller.on_external_drag_cancel();
+                }
+                let layout = self.animated_hit_geometry(target);
                 self.controller
                     .on_external_drag_drop(target, &self.view, sample, layout.as_ref())
             }
-            ExternalDragInput::Cancel => {
-                if self.controller.is_external_dragging() {
-                    self.last_sample = None;
-                }
-                self.controller.on_external_drag_cancel()
-            }
-            ExternalDragInput::Move(_) => CanvasEffects::default(),
+            _ => CanvasEffects::default(),
         };
         effects.consumed |= effects.redraw;
         effects
@@ -429,16 +460,23 @@ impl CanvasEngine {
             HostShortcut::FitView => {
                 let padding = self.profile().camera.fit_view_padding_px;
                 self.content_bounds(target)
-                    .and_then(|bounds| self.fit_target(bounds, self.viewport_size, padding))
-                    .map_or_else(CanvasEffects::default, |viewport| {
-                        self.navigate(viewport, Some(ViewportTransition::FAST), ChangeOrigin::User)
+                    .and_then(|bounds| {
+                        self.fit_target(bounds, self.viewport_size, self.padded_insets(padding)?)
+                    })
+                    .map_or_else(CanvasEffects::default, |(viewport, anchor)| {
+                        self.navigate_anchored(
+                            viewport,
+                            Some(anchor),
+                            Some(ViewportTransition::FAST),
+                            ChangeOrigin::User,
+                        )
                     })
             }
             HostShortcut::ZoomIn | HostShortcut::ZoomOut | HostShortcut::ResetZoom => {
-                let center = ViewPoint::new(
-                    self.viewport_size.width * 0.5,
-                    self.viewport_size.height * 0.5,
-                );
+                let center = self
+                    .safe_viewport_rect(self.viewport_size)
+                    .center()
+                    .unwrap_or_default();
                 let zoom = match shortcut {
                     HostShortcut::ZoomIn => self.viewport().zoom * 1.2,
                     HostShortcut::ZoomOut => self.viewport().zoom / 1.2,

@@ -3048,7 +3048,9 @@ fn engine_camera_snaps_or_interrupts_without_scheduling_idle_ticks() {
     let mods = ModifiersState::default();
     for duration_secs in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         engine.set_viewport(from);
-        let effects = engine.animate_viewport_to(target, ViewportTransition { duration_secs });
+        let mut transition = ViewportTransition::INSTANT;
+        transition.duration_secs = duration_secs;
+        let effects = engine.animate_viewport_to(target, transition);
         assert_eq!(engine.viewport(), target);
         assert!(!effects.needs_tick);
     }

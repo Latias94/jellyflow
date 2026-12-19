@@ -117,6 +117,7 @@ enum InteractionMode {
     BendingEdge(BendState),
     Panning {
         last_view: ViewPoint,
+        samples: [Option<(f64, ViewPoint)>; 4],
     },
     PendingMarquee {
         start_view: ViewPoint,
@@ -160,7 +161,7 @@ enum InteractionMode {
     },
     ExternalDragging {
         payload_id: String,
-        drop_preview: DropPreview,
+        drop_preview: Option<DropPreview>,
     },
 }
 
@@ -187,6 +188,7 @@ pub(crate) struct CanvasController {
     pub tool_mode: ToolMode,
     mode: InteractionMode,
     last_sample: Option<(PointerSample, ViewportTransform, u64)>,
+    hovered_target: HitTarget,
     hovered_node: Option<NodeId>,
     hovered_backdrop_interior: bool,
     hovered_chrome_cursor: Option<CursorHint>,
@@ -213,6 +215,7 @@ impl CanvasController {
             tool_mode: ToolMode::Select,
             mode: InteractionMode::Idle,
             last_sample: None,
+            hovered_target: HitTarget::Background,
             hovered_node: None,
             hovered_backdrop_interior: false,
             hovered_chrome_cursor: None,
@@ -273,7 +276,10 @@ impl CanvasController {
             | InteractionMode::Lassoing { .. }
             | InteractionMode::CuttingEdges { .. }
             | InteractionMode::Connecting { .. } => CursorHint::Crosshair,
-            InteractionMode::ExternalDragging { drop_preview, .. } => match drop_preview.intent {
+            InteractionMode::ExternalDragging {
+                drop_preview: Some(drop_preview),
+                ..
+            } => match drop_preview.intent {
                 DropIntent::Canvas { .. } => CursorHint::Crosshair,
                 _ => CursorHint::Pointer,
             },
@@ -337,12 +343,14 @@ impl CanvasController {
                             .hits_container_drag_handle(rect, pos, view.viewport)
                     })
             });
-        let cursor_changed = self.hovered_backdrop_interior != interior
+        let chrome_changed = self.hovered_target != target
+            || self.hovered_backdrop_interior != interior
             || self.hovered_chrome_cursor != chrome_cursor;
         let changed = self.set_hover(node, edge, port);
+        self.hovered_target = target;
         self.hovered_backdrop_interior = interior;
         self.hovered_chrome_cursor = chrome_cursor;
-        self.hover_effect(changed, cursor_changed)
+        self.hover_effect(changed, chrome_changed)
     }
 
     fn set_hover(
@@ -353,6 +361,7 @@ impl CanvasController {
     ) -> bool {
         let changed =
             self.hovered_node != node || self.hovered_edge != edge || self.hovered_port != port;
+        self.hovered_target = HitTarget::Background;
         self.hovered_node = node;
         self.hovered_backdrop_interior = false;
         self.hovered_chrome_cursor = None;
@@ -389,7 +398,7 @@ impl CanvasController {
         (node, edge, port)
     }
 
-    fn hover_effect(&self, changed: bool, cursor_changed: bool) -> CanvasEffects {
+    fn hover_effect(&self, changed: bool, chrome_changed: bool) -> CanvasEffects {
         let mut effects = self.idle_output();
         if changed {
             effects.events.push(CanvasEvent::HoverChanged {
@@ -398,13 +407,14 @@ impl CanvasController {
                 port: self.hovered_port,
             });
         }
-        effects.redraw = changed || cursor_changed;
+        effects.redraw = changed || chrome_changed;
         effects
     }
 
     pub fn on_pointer_leave(&mut self) -> CanvasEffects {
+        let target_changed = self.hovered_target != HitTarget::Background;
         let changed = self.set_hover(None, None, None);
-        self.hover_effect(changed, false)
+        self.hover_effect(changed, target_changed)
     }
 
     pub fn cancel(&mut self) -> CanvasEffects {
@@ -466,7 +476,12 @@ impl CanvasController {
         ) {
             return None;
         }
-        let v = auto_pan_velocity(sample.view_pos, sample.viewport_size, self.profile.gestures);
+        let v = auto_pan_velocity(
+            sample.view_pos,
+            sample.viewport_size,
+            self.profile.gestures,
+            self.profile.camera.safe_insets,
+        );
         (!v.is_zero()).then_some(ViewDelta::new(v.x * dt_secs, v.y * dt_secs))
     }
 
@@ -583,7 +598,15 @@ impl CanvasController {
     ) -> InteractionPresentation {
         let (hovered_node, hovered_edge, hovered_port) = self.visible_hover(source, view);
         let mut out = InteractionPresentation {
-            gesture_active: !self.is_idle(),
+            gesture_active: !self.is_idle()
+                && !matches!(
+                    self.mode,
+                    InteractionMode::ExternalDragging {
+                        drop_preview: None,
+                        ..
+                    }
+                ),
+            hovered_target: self.hovered_target,
             hovered_node,
             hovered_edge,
             hovered_port,
@@ -655,8 +678,8 @@ impl CanvasController {
                 payload_id,
                 drop_preview,
             } => {
-                out.drop_preview = Some(*drop_preview);
-                out.external_payload_id = Some(payload_id.clone());
+                out.drop_preview = *drop_preview;
+                out.external_payload_id = drop_preview.map(|_| payload_id.clone());
             }
             _ => {}
         }

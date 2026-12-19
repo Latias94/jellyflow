@@ -24,6 +24,7 @@ impl CanvasEngine {
         {
             return CanvasEffects::default();
         }
+        self.animator.cancel();
         self.set_viewport_size(sample.viewport_size);
         let (hit, hover_owner) = self.input_hit(target, sample.view_pos, ctx);
         let primary = sample.button == PointerButton::Left;
@@ -83,7 +84,7 @@ impl CanvasEngine {
         } else if sample.button == PointerButton::Right && profile.bindings.context_menu {
             self.cancel_gesture();
             if is_pan {
-                self.pointer = Some(HeldPointer::RightClickOrPan(sample.view_pos));
+                self.pointer = Some(HeldPointer::RightClickOrPan(sample));
                 CanvasEffects {
                     redraw: true,
                     consumed: true,
@@ -118,7 +119,6 @@ impl CanvasEngine {
             self.pointer = Some(HeldPointer::Gesture(sample.button));
         }
         if self.pointer.is_some() {
-            self.animator.cancel();
             self.last_sample = Some(sample);
             if self.gesture_stamp.is_none() {
                 self.gesture_stamp = Some(stamp);
@@ -340,6 +340,9 @@ impl CanvasEngine {
             }
             _ => {}
         }
+        if self.controller.is_panning() {
+            self.animator.cancel();
+        }
         if self.controller.is_idle() {
             let (hit, bridge) = self.input_hit(target, sample.view_pos, ctx);
             return self
@@ -394,8 +397,8 @@ impl CanvasEngine {
                 if self.promote_right_pan(target, start, sample) {
                     self.release_machine(target, sample)
                 } else {
-                    let hit = self.input_hit(target, start, ctx).0;
-                    (self.context_menu(hit, start), false)
+                    let hit = self.input_hit(target, start.view_pos, ctx).0;
+                    (self.context_menu(hit, start.view_pos), false)
                 }
             }
             HeldPointer::EdgeClick(_) => (CanvasEffects::default(), true),
@@ -430,7 +433,8 @@ impl CanvasEngine {
         }
         let layout = self.gesture_layout_geometry(target);
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
-        self.controller.on_pointer_up(
+        let velocity = self.controller.pan_release_velocity(sample);
+        let result = self.controller.on_pointer_up(
             target,
             &mut self.view,
             sample,
@@ -440,7 +444,16 @@ impl CanvasEngine {
                 plan: self.hit_plan.as_ref(),
                 layout: layout.as_ref(),
             },
-        )
+        );
+        let camera = self.profile().camera;
+        if !self.reduce_motion()
+            && let (Some(velocity), Some(inertia)) = (velocity, camera.pan_inertia)
+        {
+            self.motion_origin = ChangeOrigin::User;
+            self.animator
+                .start_coast(self.view.viewport, velocity, inertia, camera.constraints);
+        }
+        result
     }
 
     fn select_edge<S: GraphSource + ?Sized>(
@@ -530,17 +543,14 @@ impl CanvasEngine {
     fn promote_right_pan<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        start: ViewPoint,
+        start: PointerSample,
         sample: PointerSample,
     ) -> bool {
-        let distance = start.distance_to(sample.view_pos);
+        let distance = start.view_pos.distance_to(sample.view_pos);
         if distance == 0.0 || distance < self.profile().gestures.canvas_drag_threshold_px {
             return false;
         }
-        let start = PointerSample {
-            view_pos: start,
-            ..sample
-        };
+
         self.controller.on_canvas_pointer_down(
             source,
             &mut self.view,

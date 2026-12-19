@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{CanvasPoint, CanvasRect, ViewDelta, ViewPoint, ViewSize};
+use crate::geometry::{CanvasPoint, CanvasRect, ViewDelta, ViewInsets, ViewPoint, ViewSize};
 use crate::ids::NodeId;
 
 const VIEWPORT_HISTORY_CAPACITY: usize = 32;
@@ -247,35 +247,272 @@ impl ViewportConstraints {
     }
 }
 
-/// Duration for an opt-in camera transition.
+/// Time response of a camera move. A damping ratio of one is critically damped.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub enum CameraCurve {
+    #[default]
+    EaseOutCubic,
+    Spring {
+        response_secs: f32,
+        damping_ratio: f32,
+    },
+}
+
+/// Duration and curve for an opt-in camera transition. Springs settle by tolerance.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ViewportTransition {
     pub duration_secs: f32,
+    pub curve: CameraCurve,
 }
 
 impl ViewportTransition {
     pub const INSTANT: Self = Self::millis(0);
     pub const FAST: Self = Self {
         duration_secs: 0.18,
+        ..Self::INSTANT
     };
     pub const SMOOTH: Self = Self {
         duration_secs: 0.28,
+        ..Self::INSTANT
     };
+    pub const SPRING: Self = Self::spring(0.24, 1.0);
 
     #[must_use]
     pub const fn millis(ms: u32) -> Self {
         Self {
             duration_secs: ms as f32 * 0.001,
+            curve: CameraCurve::EaseOutCubic,
+        }
+    }
+
+    #[must_use]
+    pub const fn spring(response_secs: f32, damping_ratio: f32) -> Self {
+        Self {
+            duration_secs: response_secs,
+            curve: CameraCurve::Spring {
+                response_secs,
+                damping_ratio,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn with_curve(self, curve: CameraCurve) -> Self {
+        Self { curve, ..self }
+    }
+
+    #[must_use]
+    pub const fn curve(self) -> CameraCurve {
+        self.curve
+    }
+}
+
+/// Exponential decay of the screen velocity after a pan release.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct PanInertia {
+    pub decay_rate: f32,
+    pub stop_speed_px_per_sec: f32,
+    pub max_speed_px_per_sec: f32,
+}
+
+impl Default for PanInertia {
+    fn default() -> Self {
+        Self {
+            decay_rate: 8.5,
+            stop_speed_px_per_sec: 12.0,
+            max_speed_px_per_sec: 3200.0,
         }
     }
 }
 
+impl PanInertia {
+    #[must_use]
+    pub fn crisp() -> Self {
+        Self {
+            decay_rate: 11.0,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn smooth() -> Self {
+        Self {
+            decay_rate: 6.5,
+            ..Self::default()
+        }
+    }
+}
+
+// Derivatives of pan and ln(zoom) are independent of the screen anchor. This lets
+// successive moves hand off velocity even when they use different anchors.
+#[derive(Debug, Clone, Copy, Default)]
+struct Velocity {
+    x: f64,
+    y: f64,
+    log_zoom: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
-struct ViewportMotion {
+struct Flight {
     from: ViewportTransform,
     target: ViewportTransform,
-    elapsed_secs: f64,
-    duration_secs: f64,
+    anchor_screen: Option<ViewPoint>,
+    elapsed: f64,
+    incoming: Option<Velocity>,
+    velocity: Velocity,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ViewportMotion {
+    EaseOut {
+        flight: Flight,
+        duration: f64,
+    },
+    Spring {
+        flight: Flight,
+        omega: f64,
+        damping: f64,
+    },
+    Coast {
+        current: ViewportTransform,
+        velocity: ViewDelta,
+        inertia: PanInertia,
+    },
+}
+
+impl ViewportMotion {
+    fn velocity(self) -> Option<Velocity> {
+        match self {
+            Self::EaseOut { flight, .. } | Self::Spring { flight, .. } => {
+                if flight.elapsed == 0.0 {
+                    flight.incoming
+                } else {
+                    Some(flight.velocity)
+                }
+            }
+            Self::Coast {
+                current, velocity, ..
+            } => Some(Velocity {
+                x: f64::from(velocity.x) / f64::from(current.zoom),
+                y: f64::from(velocity.y) / f64::from(current.zoom),
+                log_zoom: 0.0,
+            }),
+        }
+    }
+}
+
+// Maps initial position error and velocity to their values at elapsed time t.
+// Evaluating from the original endpoints avoids accumulated f32 rounding at high zoom.
+struct Response {
+    position: f64,
+    momentum: f64,
+    d_position: f64,
+    d_momentum: f64,
+}
+
+impl Response {
+    fn cubic(t: f64, duration: f64, retarget: bool) -> Self {
+        let u = t / duration;
+        let r = 1.0 - u;
+        if retarget {
+            // Cubic Hermite with the incoming slope and zero terminal slope.
+            Self {
+                position: r * r * (1.0 + 2.0 * u),
+                momentum: t * r * r,
+                d_position: -6.0 * u * r / duration,
+                d_momentum: r * (1.0 - 3.0 * u),
+            }
+        } else {
+            Self {
+                position: r.powi(3),
+                momentum: 0.0,
+                d_position: -3.0 * r * r / duration,
+                d_momentum: 0.0,
+            }
+        }
+    }
+
+    fn spring(t: f64, omega: f64, damping: f64) -> Self {
+        // Exact solution of x'' + 2*a*x' + omega²*x = 0, including over-damping
+        // without multiplying a growing hyperbolic function by a vanishing exponential.
+        let a = omega * damping;
+        let b = omega * (1.0 - damping * damping).abs().sqrt();
+        let (c, s) = if damping > 1.0 {
+            let slow = (-omega * omega * t / (a + b)).exp();
+            let fast = (-(a + b) * t).exp();
+            ((slow + fast) * 0.5, (slow - fast) / (2.0 * b))
+        } else {
+            let decay = (-a * t).exp();
+            if damping == 1.0 {
+                (decay, t * decay)
+            } else {
+                (decay * (b * t).cos(), decay * (b * t).sin() / b)
+            }
+        };
+        Self {
+            position: c + a * s,
+            momentum: s,
+            d_position: -omega * omega * s,
+            d_momentum: c - a * s,
+        }
+    }
+
+    fn sample(&self, error: f64, velocity: f64) -> (f64, f64) {
+        (
+            self.position * error + self.momentum * velocity,
+            self.d_position * error + self.d_momentum * velocity,
+        )
+    }
+}
+
+impl Flight {
+    fn sample(
+        &mut self,
+        response: Response,
+        size: ViewSize,
+        spring: bool,
+    ) -> Option<ViewportTransform> {
+        let anchor = self
+            .anchor_screen
+            .unwrap_or(ViewPoint::new(size.width * 0.5, size.height * 0.5));
+        let incoming = self.incoming.unwrap_or_default();
+        let z0 = f64::from(self.from.zoom);
+        let z1 = f64::from(self.target.zoom);
+        let (dz, vz) = response.sample((z0 / z1).ln(), incoming.log_zoom);
+        let zoom = z1 * dz.exp();
+        let axis = |screen: f32, from: f32, to: f32, pan_speed: f64| {
+            let a = f64::from(screen);
+            let start = a / z0 - f64::from(from);
+            let end = a / z1 - f64::from(to);
+            let (offset, speed) =
+                response.sample(start - end, -pan_speed - a / z0 * incoming.log_zoom);
+            (
+                (a / zoom - (end + offset)) as f32,
+                offset,
+                speed,
+                -speed - a / zoom * vz,
+            )
+        };
+        let (x, dx, vx, px) = axis(anchor.x, self.from.pan.x, self.target.pan.x, incoming.x);
+        let (y, dy, vy, py) = axis(anchor.y, self.from.pan.y, self.target.pan.y, incoming.y);
+        self.velocity = Velocity {
+            x: px,
+            y: py,
+            log_zoom: vz,
+        };
+        if spring
+            && dx.hypot(dy) * zoom < 0.25
+            && vx.hypot(vy) * zoom < 4.0
+            && dz.abs() < 0.0005
+            && vz.abs() < 0.01
+        {
+            return None;
+        }
+        ViewportTransform::new(CanvasPoint::new(x, y), zoom as f32)
+    }
 }
 
 /// Synchronous camera animation driven by the host's frame clock. An idle animator has no work.
@@ -290,10 +527,15 @@ impl ViewportAnimator {
         self.motion.is_some()
     }
 
-    /// Returns the constrained destination of the current transition, if any.
+    /// Returns the constrained destination. Coasting has no fixed destination.
     #[must_use]
     pub fn target(&self) -> Option<ViewportTransform> {
-        self.motion.map(|motion| motion.target)
+        match self.motion? {
+            ViewportMotion::EaseOut { flight, .. } | ViewportMotion::Spring { flight, .. } => {
+                Some(flight.target)
+            }
+            ViewportMotion::Coast { .. } => None,
+        }
     }
 
     /// Returns the initial viewport, or the exact constrained target on an instant transition.
@@ -304,22 +546,91 @@ impl ViewportAnimator {
         transition: ViewportTransition,
         constraints: ViewportConstraints,
     ) -> Option<ViewportTransform> {
+        self.start_anchored(from, target, None, transition, constraints)
+    }
+
+    /// Interpolates the world point under the supplied anchor, defaulting to the viewport center.
+    pub fn start_anchored(
+        &mut self,
+        from: ViewportTransform,
+        target: ViewportTransform,
+        anchor_screen: impl Into<Option<ViewPoint>>,
+        transition: ViewportTransition,
+        constraints: ViewportConstraints,
+    ) -> Option<ViewportTransform> {
         let target = constrain_viewport(target, constraints)?;
-        self.motion = None;
-        if let Some(from) = constrain_viewport(from, constraints)
-            && from != target
-            && transition.duration_secs.is_finite()
-            && transition.duration_secs > 0.0
+        let incoming = self.motion.take().and_then(ViewportMotion::velocity);
+        let Some(from) = constrain_viewport(from, constraints).filter(|v| *v != target) else {
+            return Some(target);
+        };
+        let flight = Flight {
+            from,
+            target,
+            anchor_screen: anchor_screen.into().filter(|p| p.is_finite()),
+            elapsed: 0.0,
+            incoming,
+            velocity: Velocity::default(),
+        };
+        self.motion = Some(match transition.curve {
+            CameraCurve::EaseOutCubic
+                if transition.duration_secs.is_finite() && transition.duration_secs > 0.0 =>
+            {
+                ViewportMotion::EaseOut {
+                    flight,
+                    duration: transition.duration_secs.into(),
+                }
+            }
+            CameraCurve::Spring {
+                response_secs,
+                damping_ratio,
+            } if response_secs.is_finite()
+                && response_secs > 0.0
+                && damping_ratio.is_finite()
+                && damping_ratio > 0.0 =>
+            {
+                ViewportMotion::Spring {
+                    flight,
+                    omega: std::f64::consts::TAU / f64::from(response_secs),
+                    damping: damping_ratio.into(),
+                }
+            }
+            _ => return Some(target),
+        });
+        Some(from)
+    }
+
+    /// Starts a flick with a screen-space velocity in logical pixels per second.
+    pub fn start_coast(
+        &mut self,
+        from: ViewportTransform,
+        velocity_px_per_sec: ViewDelta,
+        inertia: PanInertia,
+        constraints: ViewportConstraints,
+    ) -> Option<ViewportTransform> {
+        self.cancel();
+        let current = constrain_viewport(from, constraints)?;
+        let mut velocity = velocity_px_per_sec;
+        let speed = velocity.x.hypot(velocity.y);
+        if [
+            speed,
+            inertia.decay_rate,
+            inertia.stop_speed_px_per_sec,
+            inertia.max_speed_px_per_sec,
+        ]
+        .into_iter()
+        .all(|v| v.is_finite() && v > 0.0)
+            && speed.min(inertia.max_speed_px_per_sec) >= inertia.stop_speed_px_per_sec
         {
-            self.motion = Some(ViewportMotion {
-                from,
-                target,
-                elapsed_secs: 0.0,
-                duration_secs: f64::from(transition.duration_secs),
+            let scale = (inertia.max_speed_px_per_sec / speed).min(1.0);
+            velocity.x *= scale;
+            velocity.y *= scale;
+            self.motion = Some(ViewportMotion::Coast {
+                current,
+                velocity,
+                inertia,
             });
-            return Some(from);
         }
-        Some(target)
+        Some(current)
     }
 
     /// Advances the motion using the current viewport dimensions and translate constraints.
@@ -332,35 +643,59 @@ impl ViewportAnimator {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return None;
         }
-        let motion = self.motion.as_mut()?;
-        motion.elapsed_secs += f64::from(dt_secs);
-        let target = motion.target;
-        if motion.elapsed_secs < motion.duration_secs && viewport_size.is_positive_finite() {
-            let t = motion.elapsed_secs / motion.duration_secs;
-            let eased = 1.0 - (1.0 - t).powi(3);
-            let from_zoom = f64::from(motion.from.zoom);
-            let to_zoom = f64::from(target.zoom);
-            let zoom = from_zoom * (to_zoom / from_zoom).powf(eased);
-            let pan = |extent: f32, from_pan: f32, to_pan: f32| {
-                let half = f64::from(extent) * 0.5;
-                let from_center = half / from_zoom - f64::from(from_pan);
-                let to_center = half / to_zoom - f64::from(to_pan);
-                let center = from_center + (to_center - from_center) * eased;
-                (half / zoom - center) as f32
-            };
-            let candidate = ViewportTransform {
-                pan: CanvasPoint::new(
-                    pan(viewport_size.width, motion.from.pan.x, target.pan.x),
-                    pan(viewport_size.height, motion.from.pan.y, target.pan.y),
-                ),
-                zoom: zoom as f32,
-            };
-            if let Some(next) = constrain_viewport(candidate, constraints) {
+        let mut motion = self.motion.take()?;
+        let dt = f64::from(dt_secs);
+        let (flight, response, spring) = match &mut motion {
+            ViewportMotion::EaseOut { flight, duration } => {
+                flight.elapsed += dt;
+                if flight.elapsed >= *duration {
+                    return constrain_viewport(flight.target, constraints);
+                }
+                let response =
+                    Response::cubic(flight.elapsed, *duration, flight.incoming.is_some());
+                (flight, response, false)
+            }
+            ViewportMotion::Spring {
+                flight,
+                omega,
+                damping,
+            } => {
+                flight.elapsed += dt;
+                let response = Response::spring(flight.elapsed, *omega, *damping);
+                (flight, response, true)
+            }
+            ViewportMotion::Coast {
+                current,
+                velocity,
+                inertia,
+            } => {
+                let rate = f64::from(inertia.decay_rate);
+                let factor = (-rate * dt).exp() as f32;
+                let travel = (-(-rate * dt).exp_m1() / rate) as f32;
+                let delta = ViewDelta::new(velocity.x * travel, velocity.y * travel);
+                let candidate =
+                    pan_viewport(*current, delta, ViewportConstraints::unconstrained())?;
+                let next = constrain_viewport(candidate, constraints)?;
+                velocity.x *= factor;
+                velocity.y *= factor;
+                if next == candidate
+                    && next != *current
+                    && velocity.x.hypot(velocity.y) >= inertia.stop_speed_px_per_sec
+                {
+                    *current = next;
+                    self.motion = Some(motion);
+                }
                 return Some(next);
             }
+        };
+        if viewport_size.is_positive_finite()
+            && let Some(candidate) = flight.sample(response, viewport_size, spring)
+            && let Some(next) = constrain_viewport(candidate, constraints)
+        {
+            self.motion = Some(motion);
+            return Some(next);
         }
-        self.motion = None;
-        constrain_viewport(target, constraints)
+        constrain_viewport(flight.target, constraints)
     }
 
     pub fn cancel(&mut self) -> bool {
@@ -455,26 +790,37 @@ pub fn fit_viewport(
     min_zoom: f32,
     max_zoom: f32,
 ) -> Option<ViewportTransform> {
-    if !bounds.is_positive_finite()
-        || !viewport.is_positive_finite()
-        || !padding_in_view.is_finite()
-        || padding_in_view < 0.0
-    {
+    if !padding_in_view.is_finite() || padding_in_view < 0.0 {
         return None;
     }
-    let available_width = viewport.width - padding_in_view * 2.0;
-    let available_height = viewport.height - padding_in_view * 2.0;
-    if available_width <= 0.0 || available_height <= 0.0 {
+    fit_viewport_with_insets(
+        bounds,
+        viewport,
+        ViewInsets::all(padding_in_view),
+        min_zoom,
+        max_zoom,
+    )
+}
+
+/// Fits the content into the remaining viewport and aligns the two centers.
+#[must_use]
+pub fn fit_viewport_with_insets(
+    bounds: CanvasRect,
+    viewport: ViewSize,
+    insets: ViewInsets,
+    min_zoom: f32,
+    max_zoom: f32,
+) -> Option<ViewportTransform> {
+    if !bounds.is_positive_finite() {
         return None;
     }
+    let safe = insets.inset_rect(viewport)?;
+    let anchor = safe.center()?;
     let zoom = ZoomRange::new(min_zoom, max_zoom)
-        .clamp((available_width / bounds.size.width).min(available_height / bounds.size.height));
+        .clamp((safe.size.width / bounds.size.width).min(safe.size.height / bounds.size.height));
     let center = bounds.center()?;
     ViewportTransform::new(
-        CanvasPoint {
-            x: viewport.width * 0.5 / zoom - center.x,
-            y: viewport.height * 0.5 / zoom - center.y,
-        },
+        CanvasPoint::new(anchor.x / zoom - center.x, anchor.y / zoom - center.y),
         zoom,
     )
 }

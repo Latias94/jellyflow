@@ -1,9 +1,9 @@
 //! Shared canvas presets and behavior settings.
 
 use crate::{
-    CanvasRect, CanvasSize, ChildDropZoneMode, DropMergeMode, DropPolicy, EdgeKind, InputBindings,
-    InputPreset, RenderLayoutOptions, ViewPoint, ViewSize, ViewportConstraints, ViewportTransform,
-    ZoomRange, constrain_viewport,
+    CanvasRect, CanvasSize, ChildDropZoneMode, DropMergeMode, DropPolicy, EdgeKind, HandlePosition,
+    InputBindings, InputPreset, PanInertia, RenderLayoutOptions, ViewInsets, ViewPoint, ViewSize,
+    ViewportConstraints, ViewportTransform, ZoomRange, constrain_viewport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,6 +89,9 @@ pub struct CameraSettings {
     pub zoom_range: ZoomRange,
     pub constraints: ViewportConstraints,
     pub fit_view_padding_px: f32,
+    pub safe_insets: ViewInsets,
+    pub pan_inertia: Option<PanInertia>,
+    pub wheel_zoom_smoothing_secs: f32,
 }
 
 impl Default for CameraSettings {
@@ -97,11 +100,32 @@ impl Default for CameraSettings {
             zoom_range: ZoomRange::default(),
             constraints: ViewportConstraints::unconstrained(),
             fit_view_padding_px: 48.0,
+            safe_insets: ViewInsets::ZERO,
+            pan_inertia: None,
+            wheel_zoom_smoothing_secs: 0.0,
         }
     }
 }
 
 impl CameraSettings {
+    #[must_use]
+    pub fn with_safe_insets(mut self, insets: ViewInsets) -> Self {
+        self.safe_insets = insets.sanitized();
+        self
+    }
+
+    #[must_use]
+    pub fn with_pan_inertia(mut self, inertia: impl Into<Option<PanInertia>>) -> Self {
+        self.pan_inertia = inertia.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_wheel_zoom_smoothing(mut self, seconds: f32) -> Self {
+        self.wheel_zoom_smoothing_secs = seconds;
+        self
+    }
+
     pub(crate) fn constrain(self, target: ViewportTransform) -> Option<ViewportTransform> {
         if !target.is_valid() {
             return None;
@@ -143,9 +167,44 @@ pub struct ConnectionPolicy {
     pub node_handle_trigger: ConnectTriggerMode,
     pub empty_wire_drop: EmptyWireDropPolicy,
     pub show_node_connect_handles: bool,
+    pub node_connect_handle_sides: SideMask,
     pub node_connect_handle_offset_px: f32,
     pub node_connect_handle_radius_px: f32,
     pub node_connect_handle_hit_radius_px: f32,
+}
+
+/// Card sides that expose connection handles. Horizontal means left and right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideMask(u8);
+
+impl SideMask {
+    pub const NONE: Self = Self(0);
+    pub const HORIZONTAL: Self = Self::NONE
+        .with(HandlePosition::Left, true)
+        .with(HandlePosition::Right, true);
+    pub const VERTICAL: Self = Self::NONE
+        .with(HandlePosition::Top, true)
+        .with(HandlePosition::Bottom, true);
+    pub const ALL: Self = Self(Self::HORIZONTAL.0 | Self::VERTICAL.0);
+
+    #[must_use]
+    pub fn from_sides(sides: impl AsRef<[HandlePosition]>) -> Self {
+        sides
+            .as_ref()
+            .iter()
+            .fold(Self::NONE, |mask, &side| mask.with(side, true))
+    }
+
+    #[must_use]
+    pub const fn contains(self, side: HandlePosition) -> bool {
+        self.0 & (1 << side as u8) != 0
+    }
+
+    #[must_use]
+    pub const fn with(self, side: HandlePosition, enabled: bool) -> Self {
+        let bit = 1 << side as u8;
+        Self(if enabled { self.0 | bit } else { self.0 & !bit })
+    }
 }
 
 impl Default for ConnectionPolicy {
@@ -159,6 +218,7 @@ impl Default for ConnectionPolicy {
             node_handle_trigger: ConnectTriggerMode::DragOnly,
             empty_wire_drop: EmptyWireDropPolicy::EmitWireDrop,
             show_node_connect_handles: false,
+            node_connect_handle_sides: SideMask::ALL,
             node_connect_handle_offset_px: 16.0,
             node_connect_handle_radius_px: 4.0,
             node_connect_handle_hit_radius_px: 8.0,
@@ -187,6 +247,7 @@ pub struct SceneSettings {
     pub edge_pick_radius_px: f32,
     pub minimap_min_viewport: ViewSize,
     pub minimap_size: ViewSize,
+    pub minimap_insets: Option<ViewInsets>,
     pub minimap_margin_px: f32,
     pub include_unmeasured_offscreen: bool,
     pub include_unlabeled_edge_labels: bool,
@@ -207,6 +268,7 @@ impl Default for SceneSettings {
             edge_pick_radius_px: 12.0,
             minimap_min_viewport: ViewSize::new(420.0, 260.0),
             minimap_size: ViewSize::new(196.0, 126.0),
+            minimap_insets: None,
             minimap_margin_px: 8.0,
             include_unmeasured_offscreen: false,
             include_unlabeled_edge_labels: false,

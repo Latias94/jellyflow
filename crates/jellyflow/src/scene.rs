@@ -201,6 +201,8 @@ pub struct ResizeHandleItem {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeLabelItem {
+    pub tangent: CanvasPoint,
+    pub kind: EdgeKind,
     pub edge: EdgeId,
     pub screen_pos: ViewPoint,
     pub selected: bool,
@@ -533,13 +535,18 @@ impl CanvasView {
                 && !route.proxied
                 && effective_route.supports_bend_handle();
             if let Some(screen_pos) = viewport.screen_point_for_canvas(route.path.label.point)
-                && hit::rect_contains(view_rect, screen_pos)
+                && view_rect.contains_point(screen_pos)
             {
                 if show_chrome && hovered && !route.proxied {
                     plan.hovered_edge_midpoint = Some((edge, screen_pos));
                 }
                 if has_label {
                     plan.edge_labels.push(EdgeLabelItem {
+                        tangent: crate::routing::label_tangent(
+                            &route.flattened,
+                            route.path.label.point,
+                        ),
+                        kind: facts.kind,
                         edge,
                         screen_pos,
                         selected,

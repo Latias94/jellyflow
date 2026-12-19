@@ -195,7 +195,11 @@ impl CanvasController {
                     })
                     .map_or(snapped, |route| route.path.label.point);
             }
-            InteractionMode::Panning { last_view } => {
+            InteractionMode::Panning { last_view, samples } => {
+                if !releasing && pos != *last_view {
+                    samples.rotate_left(1);
+                    samples[3] = Some((sample.timestamp_secs, pos));
+                }
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
                 let Some(next) = self.panned_viewport(view, delta) else {

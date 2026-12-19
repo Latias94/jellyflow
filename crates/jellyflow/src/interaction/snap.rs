@@ -33,7 +33,13 @@ pub(super) fn auto_pan_velocity(
     pointer: ViewPoint,
     viewport: ViewSize,
     config: GestureSettings,
+    safe_insets: crate::ViewInsets,
 ) -> ViewDelta {
+    let Some(safe) = safe_insets.inset_rect(viewport) else {
+        return ViewDelta::default();
+    };
+    let viewport = safe.size;
+    let pointer = ViewPoint::new(pointer.x - safe.origin.x, pointer.y - safe.origin.y);
     if !pointer.is_finite()
         || !viewport.is_positive_finite()
         || !config.auto_pan_band_px.is_finite()

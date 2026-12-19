@@ -339,6 +339,7 @@ pub struct InteractionPresentation {
     pub drop_preview: Option<DropPreview>,
     /// Identifier of the active external drag payload while hovering over the canvas.
     pub external_payload_id: Option<String>,
+    pub hovered_target: crate::HitTarget,
     pub hovered_node: Option<NodeId>,
     pub hovered_edge: Option<EdgeId>,
     pub hovered_port: Option<PortId>,

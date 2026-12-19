@@ -1,9 +1,9 @@
 use crate::geometry::include_canvas_rect;
 use crate::{
     CanvasEffects, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphSource, NodeId,
-    PinchSample, ViewDelta, ViewPoint, ViewRect, ViewSize, ViewportBookmark, ViewportConstraints,
-    ViewportTransform, ViewportTransition, WheelMode, WheelSample, fit_viewport, pan_viewport,
-    zoom_viewport,
+    PinchSample, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
+    ViewportConstraints, ViewportTransform, ViewportTransition, WheelMode, WheelSample,
+    fit_viewport_with_insets, pan_viewport, zoom_viewport,
 };
 
 use super::CanvasEngine;
@@ -39,6 +39,16 @@ impl CanvasEngine {
         transition: Option<ViewportTransition>,
         origin: ChangeOrigin,
     ) -> CanvasEffects {
+        self.move_anchored(target, None, transition, origin)
+    }
+
+    fn move_anchored(
+        &mut self,
+        target: ViewportTransform,
+        anchor: Option<ViewPoint>,
+        transition: Option<ViewportTransition>,
+        origin: ChangeOrigin,
+    ) -> CanvasEffects {
         let camera = self.profile().camera;
         let Some(target) = camera.constrain(target) else {
             return CanvasEffects::default();
@@ -46,9 +56,10 @@ impl CanvasEngine {
         let before = self.view.viewport;
         let target = match transition.filter(|_| !self.reduce_motion()) {
             Some(transition) => {
+                self.motion_origin = origin;
                 let from = camera.constrain(before).unwrap_or(target);
                 self.animator
-                    .start(from, target, transition, camera.constraints)
+                    .start_anchored(from, target, anchor, transition, camera.constraints)
                     .unwrap_or(target)
             }
             None => {
@@ -109,8 +120,18 @@ impl CanvasEngine {
         transition: Option<ViewportTransition>,
         origin: ChangeOrigin,
     ) -> CanvasEffects {
+        self.navigate_anchored(target, None, transition, origin)
+    }
+
+    pub(super) fn navigate_anchored(
+        &mut self,
+        target: ViewportTransform,
+        anchor: Option<ViewPoint>,
+        transition: Option<ViewportTransition>,
+        origin: ChangeOrigin,
+    ) -> CanvasEffects {
         let previous = self.viewport_destination();
-        let effects = self.move_viewport(target, transition, origin);
+        let effects = self.move_anchored(target, anchor, transition, origin);
         if !previous.nearly_equals(self.viewport_destination()) {
             self.viewport_history.push(previous);
         }
@@ -159,6 +180,49 @@ impl CanvasEngine {
         self.navigate_to(bookmark.viewport, transition)
     }
 
+    /// Returns the visible safe area, falling back to the full viewport if exhausted.
+    #[must_use]
+    pub fn safe_viewport_rect(&self, viewport_size: ViewSize) -> ViewRect {
+        self.profile()
+            .camera
+            .safe_insets
+            .inset_rect(viewport_size)
+            .unwrap_or(ViewRect::new(ViewPoint::default(), viewport_size))
+    }
+
+    pub(super) fn padded_insets(&self, padding_px: f32) -> Option<ViewInsets> {
+        (padding_px.is_finite() && padding_px >= 0.0)
+            .then(|| self.profile().camera.safe_insets.expanded(padding_px))
+    }
+
+    pub fn fit_bounds(
+        &mut self,
+        bounds: CanvasRect,
+        viewport_size: ViewSize,
+        padding_px: f32,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.padded_insets(padding_px).is_some_and(|insets| {
+            self.fit_bounds_with_insets(bounds, viewport_size, insets, transition)
+        })
+    }
+
+    /// Explicit insets include any desired padding and override the profile for this move.
+    pub fn fit_bounds_with_insets(
+        &mut self,
+        bounds: CanvasRect,
+        viewport_size: ViewSize,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.set_viewport_size(viewport_size);
+        let Some((target, anchor)) = self.fit_target(bounds, viewport_size, insets) else {
+            return false;
+        };
+        self.navigate_anchored(target, Some(anchor), transition, ChangeOrigin::Programmatic);
+        true
+    }
+
     pub fn fit_view<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -166,16 +230,23 @@ impl CanvasEngine {
         padding_px: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
+        self.padded_insets(padding_px).is_some_and(|insets| {
+            self.fit_view_with_insets(source, viewport_size, insets, transition)
+        })
+    }
+
+    pub fn fit_view_with_insets<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
         self.sync(source);
         self.set_viewport_size(viewport_size);
-        let Some(target) = self
-            .content_bounds(source)
-            .and_then(|bounds| self.fit_target(bounds, viewport_size, padding_px))
-        else {
-            return false;
-        };
-        self.navigate(target, transition, ChangeOrigin::Programmatic);
-        true
+        self.content_bounds(source).is_some_and(|bounds| {
+            self.fit_bounds_with_insets(bounds, viewport_size, insets, transition)
+        })
     }
 
     pub fn fit_nodes<S: GraphSource + ?Sized>(
@@ -186,6 +257,19 @@ impl CanvasEngine {
         padding_px: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
+        self.padded_insets(padding_px).is_some_and(|insets| {
+            self.fit_nodes_with_insets(source, nodes, viewport_size, insets, transition)
+        })
+    }
+
+    pub fn fit_nodes_with_insets<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        nodes: &[NodeId],
+        viewport_size: ViewSize,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
         self.sync(source);
         self.set_viewport_size(viewport_size);
         let mut bounds = None;
@@ -194,13 +278,9 @@ impl CanvasEngine {
                 include_canvas_rect(&mut bounds, rect);
             }
         }
-        let Some(target) =
-            bounds.and_then(|bounds| self.fit_target(bounds, viewport_size, padding_px))
-        else {
-            return false;
-        };
-        self.navigate(target, transition, ChangeOrigin::Programmatic);
-        true
+        bounds.is_some_and(|bounds| {
+            self.fit_bounds_with_insets(bounds, viewport_size, insets, transition)
+        })
     }
 
     pub fn center_on(
@@ -210,25 +290,38 @@ impl CanvasEngine {
         zoom: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        if !viewport_size.is_positive_finite()
-            || !world.is_finite()
-            || !zoom.is_finite()
-            || zoom <= 0.0
-        {
+        self.center_on_with_insets(
+            viewport_size,
+            world,
+            zoom,
+            self.profile().camera.safe_insets,
+            transition,
+        )
+    }
+
+    pub fn center_on_with_insets(
+        &mut self,
+        viewport_size: ViewSize,
+        world: CanvasPoint,
+        zoom: f32,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(center) = insets.inset_rect(viewport_size).and_then(ViewRect::center) else {
+            return false;
+        };
+        if !world.is_finite() || !zoom.is_finite() || zoom <= 0.0 {
             return false;
         }
         let zoom = self.profile().camera.zoom_range.clamp(zoom);
-        let pan = CanvasPoint::new(
-            viewport_size.width * 0.5 / zoom - world.x,
-            viewport_size.height * 0.5 / zoom - world.y,
-        );
+        let pan = CanvasPoint::new(center.x / zoom - world.x, center.y / zoom - world.y);
         let Some(target) = ViewportTransform::new(pan, zoom)
             .and_then(|target| self.profile().camera.constrain(target))
         else {
             return false;
         };
         self.set_viewport_size(viewport_size);
-        self.navigate(target, transition, ChangeOrigin::Programmatic);
+        self.navigate_anchored(target, Some(center), transition, ChangeOrigin::Programmatic);
         true
     }
 
@@ -242,7 +335,9 @@ impl CanvasEngine {
             return false;
         }
         self.set_viewport_size(viewport_size);
-        let center = ViewPoint::new(viewport_size.width * 0.5, viewport_size.height * 0.5);
+        let Some(center) = self.safe_viewport_rect(viewport_size).center() else {
+            return false;
+        };
         let zoom = (f64::from(self.view.viewport.zoom) * f64::from(factor)).clamp(
             f64::from(self.profile().camera.zoom_range.min()),
             f64::from(self.profile().camera.zoom_range.max()),
@@ -250,7 +345,7 @@ impl CanvasEngine {
         let Some(target) = self.anchored_zoom(center, zoom) else {
             return false;
         };
-        self.move_viewport(target, transition, ChangeOrigin::Programmatic);
+        self.move_anchored(target, Some(center), transition, ChangeOrigin::Programmatic);
         true
     }
 
@@ -258,16 +353,17 @@ impl CanvasEngine {
         &self,
         bounds: CanvasRect,
         size: ViewSize,
-        padding_px: f32,
-    ) -> Option<ViewportTransform> {
+        insets: ViewInsets,
+    ) -> Option<(ViewportTransform, ViewPoint)> {
         let camera = self.profile().camera;
-        camera.constrain(fit_viewport(
+        let target = camera.constrain(fit_viewport_with_insets(
             bounds,
             size,
-            padding_px,
+            insets,
             camera.zoom_range.min(),
             camera.zoom_range.max(),
-        )?)
+        )?)?;
+        Some((target, insets.inset_rect(size)?.center()?))
     }
 
     pub(super) fn anchored_zoom(&self, anchor: ViewPoint, zoom: f32) -> Option<ViewportTransform> {
@@ -299,7 +395,14 @@ impl CanvasEngine {
             }
             let exponent =
                 f64::from(sample.delta_px.y) * f64::from(bindings.wheel_zoom_sensitivity);
-            return self.zoom_from_input(sample.view_pos, exponent.clamp(-4.0, 4.0).exp());
+            let smoothing = self.profile().camera.wheel_zoom_smoothing_secs;
+            let transition = (smoothing.is_finite() && smoothing > 0.0 && !self.reduce_motion())
+                .then(|| ViewportTransition::millis((smoothing * 1000.0).round() as u32));
+            return self.zoom_from_input(
+                sample.view_pos,
+                exponent.clamp(-4.0, 4.0).exp(),
+                transition,
+            );
         }
         let delta = if sample.modifiers.shift && sample.delta_px.x.abs() < 0.01 {
             ViewDelta::new(sample.delta_px.y, 0.0)
@@ -324,20 +427,31 @@ impl CanvasEngine {
         self.zoom_from_input(
             sample.view_pos,
             f64::from(sample.scale_factor.clamp(0.25, 4.0)),
+            None,
         )
     }
 
-    fn zoom_from_input(&mut self, anchor: ViewPoint, factor: f64) -> CanvasEffects {
+    fn zoom_from_input(
+        &mut self,
+        anchor: ViewPoint,
+        factor: f64,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
         if factor == 1.0 {
             return CanvasEffects::default();
         }
         let range = self.profile().camera.zoom_range;
-        let zoom = (f64::from(self.view.viewport.zoom) * factor)
+        let base = if transition.is_some() {
+            self.viewport_destination()
+        } else {
+            self.viewport()
+        };
+        let zoom = (f64::from(base.zoom) * factor)
             .clamp(f64::from(range.min()), f64::from(range.max())) as f32;
         let Some(target) = self.anchored_zoom(anchor, zoom) else {
             return CanvasEffects::default();
         };
-        let mut effects = self.move_viewport(target, None, ChangeOrigin::User);
+        let mut effects = self.move_anchored(target, Some(anchor), transition, ChangeOrigin::User);
         effects.consumed = true;
         effects
     }
@@ -380,11 +494,10 @@ impl CanvasEngine {
 
     #[must_use]
     pub fn has_visible_nodes(&self, viewport_size: ViewSize) -> bool {
-        self.has_visible_at(self.view.viewport, viewport_size)
+        self.has_visible_at(self.view.viewport, self.safe_viewport_rect(viewport_size))
     }
 
-    fn has_visible_at(&self, viewport: ViewportTransform, viewport_size: ViewSize) -> bool {
-        let screen = ViewRect::new(ViewPoint::default(), viewport_size);
+    fn has_visible_at(&self, viewport: ViewportTransform, screen: ViewRect) -> bool {
         self.view.has_visible_nodes_where(screen, viewport, |node| {
             !self.controller.has_visual_override(node)
                 && !self.layout_animator.has_node_override(node)
@@ -416,16 +529,47 @@ impl CanvasEngine {
         padding_px: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
+        let Some(insets) = self.padded_insets(padding_px) else {
+            return false;
+        };
+        self.back_to_area(
+            source,
+            viewport_size,
+            insets,
+            self.safe_viewport_rect(viewport_size),
+            transition,
+        )
+    }
+
+    pub fn back_to_content_with_insets<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(area) = insets.inset_rect(viewport_size) else {
+            return false;
+        };
+        self.back_to_area(source, viewport_size, insets, area, transition)
+    }
+
+    fn back_to_area<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        insets: ViewInsets,
+        area: ViewRect,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
         self.sync(source);
-        let Some(mut target) = self
+        let Some((mut target, screen_center)) = self
             .content_bounds(source)
-            .and_then(|bounds| self.fit_target(bounds, viewport_size, padding_px))
+            .and_then(|bounds| self.fit_target(bounds, viewport_size, insets))
         else {
             return false;
         };
-        if !self.has_visible_at(target, viewport_size) {
-            let screen_center =
-                ViewPoint::new(viewport_size.width * 0.5, viewport_size.height * 0.5);
+        if !self.has_visible_at(target, area) {
             let Some(center) = screen_center.to_canvas_point(self.view.viewport) else {
                 return false;
             };
@@ -442,13 +586,18 @@ impl CanvasEngine {
             let Some((_, _, rect)) = nearest else {
                 return false;
             };
-            let Some(fallback) = self.fit_target(rect, viewport_size, padding_px) else {
+            let Some((fallback, _)) = self.fit_target(rect, viewport_size, insets) else {
                 return false;
             };
             target = fallback;
         }
         self.set_viewport_size(viewport_size);
-        self.navigate(target, transition, ChangeOrigin::Programmatic);
+        self.navigate_anchored(
+            target,
+            Some(screen_center),
+            transition,
+            ChangeOrigin::Programmatic,
+        );
         true
     }
 }

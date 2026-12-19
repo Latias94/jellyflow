@@ -109,6 +109,21 @@ impl CanvasController {
         matches!(self.mode, InteractionMode::ExternalDragging { .. })
     }
 
+    /// Keep the payload for re-entry, with no visible preview or auto-pan sample.
+    pub fn pause_external_drag(&mut self, entering: Option<String>) -> CanvasEffects {
+        let mut effects = self.on_pointer_leave();
+        if let Some(payload_id) = entering {
+            self.mode = InteractionMode::ExternalDragging {
+                payload_id,
+                drop_preview: None,
+            };
+        } else if let InteractionMode::ExternalDragging { drop_preview, .. } = &mut self.mode {
+            effects.redraw |= drop_preview.take().is_some();
+        }
+        self.last_sample = None;
+        effects
+    }
+
     pub fn on_external_drag_enter<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -127,7 +142,7 @@ impl CanvasController {
         };
         self.mode = InteractionMode::ExternalDragging {
             payload_id,
-            drop_preview,
+            drop_preview: Some(drop_preview),
         };
         self.track_pointer(sample, view);
         CanvasEffects {
@@ -159,8 +174,7 @@ impl CanvasController {
         else {
             return self.idle_output();
         };
-        let redraw = *drop_preview != preview;
-        *drop_preview = preview;
+        let redraw = drop_preview.replace(preview) != Some(preview);
         self.track_pointer(sample, view);
         CanvasEffects {
             redraw,

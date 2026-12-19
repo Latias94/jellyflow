@@ -319,25 +319,23 @@ pub(crate) fn minimap_panel(viewport: ViewSize, settings: SceneSettings) -> Opti
         || viewport.height < settings.minimap_min_viewport.height
         || !settings.minimap_min_viewport.width.is_finite()
         || !settings.minimap_min_viewport.height.is_finite()
-        || !settings.minimap_margin_px.is_finite()
+        || (settings.minimap_insets.is_none() && !settings.minimap_margin_px.is_finite())
     {
         return None;
     }
-    let margin = settings.minimap_margin_px.max(0.0);
+    let insets = settings
+        .minimap_insets
+        .unwrap_or(crate::ViewInsets::all(settings.minimap_margin_px))
+        .sanitized();
+    let safe = insets.inset_rect(viewport)?;
     let size = ViewSize::new(
-        settings
-            .minimap_size
-            .width
-            .min(viewport.width - 2.0 * margin),
-        settings
-            .minimap_size
-            .height
-            .min(viewport.height - 2.0 * margin),
+        settings.minimap_size.width.min(safe.size.width),
+        settings.minimap_size.height.min(safe.size.height),
     );
     let rect = ViewRect::new(
         ViewPoint::new(
-            viewport.width - size.width - margin,
-            viewport.height - size.height - margin,
+            viewport.width - size.width - insets.right,
+            viewport.height - size.height - insets.bottom,
         ),
         size,
     );

@@ -27,7 +27,9 @@ pub mod viewport;
 
 pub use animation::{LayoutAnimator, LayoutSnapshot};
 pub use engine::CanvasEngine;
-pub use geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint, ViewRect, ViewSize};
+pub use geometry::{
+    CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
+};
 pub use ids::{EdgeId, GraphId, NodeId, PortId};
 pub use input::{
     CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput, FocusEffect, HostShortcut,
@@ -52,7 +54,7 @@ pub use policy::{
 };
 pub use profile::{
     CameraSettings, CanvasProfile, ConnectTriggerMode, ConnectionPolicy, EmptyWireDropPolicy,
-    GestureSettings, SceneSettings, TextDragPolicy,
+    GestureSettings, SceneSettings, SideMask, TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
@@ -81,7 +83,7 @@ pub use view::{
     OutlineRow, PortGeometry, Selection, SelectionMode, SubgraphReach, ViewState,
 };
 pub use viewport::{
-    TranslateExtent, ViewportAnimator, ViewportBookmark, ViewportConstraints, ViewportHistory,
-    ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport, fit_viewport,
-    pan_viewport, zoom_viewport,
+    CameraCurve, PanInertia, TranslateExtent, ViewportAnimator, ViewportBookmark,
+    ViewportConstraints, ViewportHistory, ViewportTransform, ViewportTransition, ZoomRange,
+    constrain_viewport, fit_viewport, fit_viewport_with_insets, pan_viewport, zoom_viewport,
 };

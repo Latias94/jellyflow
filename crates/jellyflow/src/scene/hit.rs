@@ -21,6 +21,9 @@ use super::{
 pub struct OverlayId(u64);
 
 impl OverlayId {
+    /// Reserved for persistent host UI that owns all hits in its bounds.
+    pub const OCCLUDER: Self = Self(u64::MAX);
+
     #[must_use]
     pub const fn new(id: u64) -> Self {
         Self(id)
@@ -39,7 +42,7 @@ pub struct NodeConnectHandleItem {
 }
 
 /// The interactive target at a screen point, including canvas chrome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum HitTarget {
     MiniMap,
@@ -52,6 +55,7 @@ pub enum HitTarget {
     Port(PortId),
     Node(NodeId),
     Edge(EdgeId),
+    #[default]
     Background,
 }
 
@@ -102,6 +106,7 @@ pub struct HitPlan {
     geometry: Arc<HitGeometry>,
     deferred: Option<Arc<DeferredChrome>>,
     overlays: Vec<OverlayHit>,
+    pub(crate) occluders: Vec<ViewRect>,
 }
 
 impl HitPlan {
@@ -161,6 +166,7 @@ impl HitPlan {
             }),
             deferred: None,
             overlays: Vec::new(),
+            occluders: Vec::new(),
         }
     }
 
@@ -176,6 +182,10 @@ impl HitPlan {
             presentation: presentation.clone(),
         }));
         self
+    }
+
+    pub(crate) fn minimap_panel_rect(&self) -> Option<ViewRect> {
+        self.geometry.minimap
     }
 
     pub(crate) fn live_node_overrides(&self, document: GraphId) -> Option<&LiveNodeRects> {
@@ -285,10 +295,13 @@ impl HitPlan {
         include_minimap: bool,
     ) -> Option<HitTarget> {
         let geometry = &self.geometry;
+        if self.occluders.iter().any(|rect| rect.contains_point(point)) {
+            return Some(HitTarget::Overlay(OverlayId::OCCLUDER));
+        }
         if include_minimap
             && geometry
                 .minimap
-                .is_some_and(|rect| rect_contains(rect, point))
+                .is_some_and(|rect| rect.contains_point(point))
         {
             return Some(HitTarget::MiniMap);
         }
@@ -296,7 +309,7 @@ impl HitPlan {
             .overlays
             .iter()
             .rev()
-            .find(|overlay| rect_contains(overlay.bounds, point))
+            .find(|overlay| overlay.bounds.contains_point(point))
         {
             return Some(HitTarget::Overlay(overlay.id));
         }
@@ -335,7 +348,7 @@ impl HitPlan {
             return Some(HitTarget::Connect(handle.node, handle.side));
         }
         if let Some((node, side, rect)) = geometry.drop_badge
-            && rect_contains(rect, point)
+            && rect.contains_point(point)
         {
             return Some(HitTarget::DropBadge(node, side));
         }
@@ -429,18 +442,18 @@ impl HitPlan {
                 .find_map(|overlay| {
                     overlay
                         .bridge
-                        .filter(|&bridge| rect_contains(bridge, point))
+                        .filter(|&bridge| bridge.contains_point(point))
                         .and(overlay.owner)
                 })
                 .or_else(|| {
                     self.geometry
                         .connect_bridges
                         .iter()
-                        .find_map(|&(node, rect)| rect_contains(rect, point).then_some(node))
+                        .find_map(|&(node, rect)| rect.contains_point(point).then_some(node))
                 })
         };
         match hit {
-            HitTarget::MiniMap => None,
+            HitTarget::MiniMap | HitTarget::Overlay(OverlayId::OCCLUDER) => None,
             HitTarget::Overlay(id) => self
                 .overlays
                 .iter()
@@ -517,7 +530,9 @@ pub(super) fn connect_handles<S: GraphSource + ?Sized>(
         (HandlePosition::Left, ViewPoint::new(x - offset, my)),
     ]
     .into_iter()
-    .filter(|(_, screen_pos)| screen_pos.is_finite())
+    .filter(|(side, screen_pos)| {
+        connection.node_connect_handle_sides.contains(*side) && screen_pos.is_finite()
+    })
     .map(|(side, screen_pos)| NodeConnectHandleItem {
         node,
         side,
@@ -563,15 +578,6 @@ pub(super) fn project_rect(viewport: ViewportTransform, rect: CanvasRect) -> Opt
         ),
     );
     rect.is_positive_finite().then_some(rect)
-}
-
-pub(super) fn rect_contains(rect: ViewRect, point: ViewPoint) -> bool {
-    rect.is_positive_finite()
-        && point.is_finite()
-        && rect.origin.x <= point.x
-        && point.x <= rect.origin.x + rect.size.width
-        && rect.origin.y <= point.y
-        && point.y <= rect.origin.y + rect.size.height
 }
 
 fn circle_bounds(point: ViewPoint, radius: f32) -> ViewRect {

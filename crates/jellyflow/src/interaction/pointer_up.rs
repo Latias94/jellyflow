@@ -18,6 +18,25 @@ use super::{
 };
 
 impl CanvasController {
+    /// Read before resolving the final point so a delayed release cannot masquerade as a move.
+    pub(crate) fn pan_release_velocity(&self, sample: PointerSample) -> Option<crate::ViewDelta> {
+        let InteractionMode::Panning { samples, .. } = &self.mode else {
+            return None;
+        };
+        let now = sample.timestamp_secs;
+        let (last, _) = samples[3]?;
+        if !(0.0..=0.08).contains(&(now - last)) {
+            return None;
+        }
+        let &(time, pos) = samples.iter().flatten().find(|(t, _)| {
+            let dt = now - t;
+            dt > 0.0 && dt <= 0.12 && *t <= last
+        })?;
+        let delta = crate::ViewDelta::between(pos, sample.view_pos);
+        let dt = (now - time) as f32;
+        Some(crate::ViewDelta::new(delta.x / dt, delta.y / dt))
+    }
+
     /// Resolves the final sample and returns whether a pending press completed as a click.
     pub fn on_pointer_up<S: GraphSource + ?Sized>(
         &mut self,

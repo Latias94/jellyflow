@@ -1166,6 +1166,19 @@ pub enum EdgePathSampleError {
 // Internal geometry math helpers
 // ---------------------------------------------------------------------------
 
+/// Direction at the label's actual location, which can differ from the arc-length midpoint.
+pub(crate) fn label_tangent(path: &FlattenedEdgePath, point: CanvasPoint) -> CanvasPoint {
+    path.segments
+        .iter()
+        .filter_map(|segment| {
+            let distance = distance_to_segment(point, segment.from, segment.to).ok()?;
+            Some((distance, segment))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .and_then(|(_, segment)| unit_tangent(segment.from, segment.to))
+        .unwrap_or(DEFAULT_TANGENT)
+}
+
 const DEFAULT_TANGENT: CanvasPoint = CanvasPoint { x: 1.0, y: 0.0 };
 
 fn edge_center_label(source: CanvasPoint, target: CanvasPoint) -> Option<EdgePathLabel> {

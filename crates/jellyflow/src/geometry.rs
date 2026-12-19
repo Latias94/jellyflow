@@ -434,6 +434,92 @@ impl ViewSize {
     }
 }
 
+/// Space reserved along each viewport edge, in logical pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ViewInsets {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl ViewInsets {
+    pub const ZERO: Self = Self::all(0.0);
+
+    #[must_use]
+    pub const fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        Self {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+
+    #[must_use]
+    pub const fn all(value: f32) -> Self {
+        Self::symmetric(value, value)
+    }
+
+    #[must_use]
+    pub const fn symmetric(horizontal: f32, vertical: f32) -> Self {
+        Self::new(vertical, horizontal, vertical, horizontal)
+    }
+
+    #[must_use]
+    pub fn is_finite(self) -> bool {
+        self.top.is_finite()
+            && self.right.is_finite()
+            && self.bottom.is_finite()
+            && self.left.is_finite()
+    }
+
+    fn clean(v: f32) -> f32 {
+        if v.is_finite() { v.max(0.0) } else { 0.0 }
+    }
+
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self::new(
+            Self::clean(self.top),
+            Self::clean(self.right),
+            Self::clean(self.bottom),
+            Self::clean(self.left),
+        )
+    }
+
+    #[must_use]
+    pub fn horizontal(self) -> f32 {
+        self.left + self.right
+    }
+
+    #[must_use]
+    pub fn vertical(self) -> f32 {
+        self.top + self.bottom
+    }
+
+    #[must_use]
+    pub fn expanded(self, padding_px: f32) -> Self {
+        let p = Self::clean(padding_px);
+        let s = self.sanitized();
+        Self::new(s.top + p, s.right + p, s.bottom + p, s.left + p)
+    }
+
+    /// Invalid sides reserve no space. An exhausted viewport has no safe area.
+    #[must_use]
+    pub fn inset_rect(self, viewport: ViewSize) -> Option<ViewRect> {
+        let s = self.sanitized();
+        let rect = ViewRect::new(
+            ViewPoint::new(s.left, s.top),
+            ViewSize::new(
+                viewport.width - s.horizontal(),
+                viewport.height - s.vertical(),
+            ),
+        );
+        rect.is_positive_finite().then_some(rect)
+    }
+}
+
 /// A rectangle in framework view-space logical pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewRect {
@@ -453,6 +539,26 @@ impl ViewRect {
             && self.size.is_positive_finite()
             && (self.origin.x + self.size.width).is_finite()
             && (self.origin.y + self.size.height).is_finite()
+    }
+
+    #[must_use]
+    pub fn contains_point(self, point: ViewPoint) -> bool {
+        self.is_positive_finite()
+            && point.is_finite()
+            && self.origin.x <= point.x
+            && point.x <= self.origin.x + self.size.width
+            && self.origin.y <= point.y
+            && point.y <= self.origin.y + self.size.height
+    }
+
+    #[must_use]
+    pub fn center(self) -> Option<ViewPoint> {
+        self.is_positive_finite().then(|| {
+            ViewPoint::new(
+                self.origin.x + self.size.width * 0.5,
+                self.origin.y + self.size.height * 0.5,
+            )
+        })
     }
 
     #[must_use]

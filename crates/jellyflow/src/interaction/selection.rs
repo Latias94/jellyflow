@@ -46,7 +46,10 @@ impl CanvasController {
         let replaced = !self.is_idle();
         let had_hover = self.set_hover(None, None, None);
         self.mode = match action {
-            CanvasPressAction::Pan => InteractionMode::Panning { last_view: pos },
+            CanvasPressAction::Pan => InteractionMode::Panning {
+                last_view: pos,
+                samples: [None, None, None, Some((sample.timestamp_secs, pos))],
+            },
             CanvasPressAction::Lasso => InteractionMode::PendingLasso {
                 start_view: pos,
                 start_canvas,
