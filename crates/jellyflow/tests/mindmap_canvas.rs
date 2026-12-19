@@ -314,7 +314,15 @@ fn derived_projection_is_typed_and_fork_trunks_are_paint_only() {
     );
     let plan = frame(&mut engine, &store, VIEWPORT);
     let paint = &plan.edge_plan;
-    assert_eq!(paint.fork_trunks.len(), 1);
+    assert_eq!(paint.fork_trunks.len(), 2); // horizontal stem and vertical spine
+    assert_eq!(
+        paint
+            .fork_trunks
+            .iter()
+            .filter(|t| t.start.y == t.end.y)
+            .count(),
+        1
+    );
     assert_eq!(paint.fork_trunks[0].parent, parent);
     assert_eq!(paint.resting_edges.len(), 3);
     assert!(
@@ -587,7 +595,7 @@ fn external_drop_is_validated_and_consumed_exactly_once() {
 
 #[test]
 fn receipt_discontinuity_rescans_even_when_the_reported_delta_omits_a_move() {
-    for case in 0..5 {
+    for case in 0..6 {
         let mut graph: Graph = Graph::new();
         let node = graph.add_node(card(1, 200., 200.));
         let mut store = GraphStore::new(graph);
@@ -610,6 +618,7 @@ fn receipt_discontinuity_rescans_even_when_the_reported_delta_omits_a_move() {
                     1 => receipt.base_revisions.as_mut().unwrap().geometry += 1,
                     2 => receipt.document = GraphId::from_u64(8),
                     3 => receipt.revisions.content += 1,
+                    4 => receipt.base_revisions.as_mut().unwrap().content += 1,
                     _ => receipt.full_resync = true,
                 }
                 DropCommitOutcome::Committed {
@@ -942,5 +951,625 @@ fn history_tears_down_ghost_and_layout_even_during_external_drag() {
         assert!(engine.view().drag_preview_overrides().is_empty());
         assert!(engine.presentation(&store).drop_preview.is_none());
         assert!(!engine.needs_tick());
+    }
+}
+
+#[test]
+fn deleting_hoisted_root_with_resting_overrides_repairs_direct_view_before_routing() {
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(card(1, 100., 150.));
+    let focus = graph.add_node(card(2, 300., 150.).with_branch_parent(parent, 0));
+    let child = graph.add_node(card(3, 500., 150.).with_branch_parent(focus, 0));
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(CanvasProfile::mindmap_derived().scene.structural_connectors);
+    view.sync_graph(&store);
+    view.set_focus_root(&store, Some(focus));
+    view.set_view_layout_overrides(
+        focus,
+        [
+            (focus, CanvasPoint::new(350., 200.)),
+            (parent, CanvasPoint::new(150., 200.)),
+            (child, CanvasPoint::new(550., 200.)),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let receipt = applied(
+        store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Delete {
+            nodes: vec![focus],
+            edges: vec![],
+        }])),
+    );
+    view.sync_delta(&store, &receipt.delta);
+    assert!(view.view_layout_overrides().is_empty());
+    assert_eq!(view.focus_root(), None);
+    assert_eq!(view.view_resting_pos(parent), view.doc_pos(parent));
+    assert_eq!(view.view_resting_pos(child), view.doc_pos(child));
+    assert!(view.structural_route(focus).is_none());
+    assert_eq!(
+        view.structural_route(child).map(|r| r.parent),
+        store.node(child).unwrap().branch_parent
+    );
+}
+
+#[test]
+fn resize_commits_only_anchor_displacement_under_resting_overrides() {
+    for (origin, handle, dx, expected) in [
+        (0., ResizeHandle::Right, 40., 0.),
+        (0., ResizeHandle::Left, -40., -40.),
+        (0.5, ResizeHandle::Right, 40., 20.),
+        (0.25, ResizeHandle::Left, -40., -30.),
+    ] {
+        let mut graph: Graph = Graph::new();
+        let id = graph.add_node(
+            card(1, 100., 150.)
+                .with_origin((origin, 0.5))
+                .with_resizable(true),
+        );
+        let mut store = GraphStore::new(graph.clone());
+        let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+        engine.select_node(&store, Some(id));
+        engine.set_view_layout_overrides(
+            id,
+            [(id, CanvasPoint::new(500., 300.))].into_iter().collect(),
+            false,
+        );
+        let start = frame(&mut engine, &store, VIEWPORT)
+            .resize_handles
+            .into_iter()
+            .find(|h| h.handle == handle)
+            .unwrap()
+            .screen_pos;
+        let end = ViewPoint::new(start.x + dx, start.y);
+        start_drag(&mut engine, &mut store, start);
+        drag_move(&mut engine, &mut store, end);
+        applied(release(&mut engine, &mut store, end).apply_outcome.unwrap());
+        assert_eq!(
+            store.node(id).unwrap().pos,
+            CanvasPoint::new(100. + expected, 150.)
+        );
+        assert_eq!(
+            store
+                .node(id)
+                .unwrap()
+                .sizing
+                .explicit_size()
+                .unwrap()
+                .width,
+            120.
+        );
+        assert!(store.undo());
+        assert_eq!(store.graph(), &graph);
+    }
+}
+
+#[test]
+fn expanded_container_uses_resting_anchor_delta_at_nonzero_origin() {
+    let mut graph: Graph = Graph::new();
+    let owner = graph.add_node(
+        Node::container_frame(
+            "frame",
+            CanvasRect::new(CanvasPoint::new(100., 100.), CanvasSize::new(200., 160.)),
+            (),
+        )
+        .with_origin((0.5, 0.5)),
+    );
+    let member = graph.add_node(
+        card(1, 130., 140.)
+            .with_container(owner)
+            .with_expand_container(true),
+    );
+    let mut store = GraphStore::new(graph.clone());
+    let mut profile = CanvasProfile::spatial_hypertext();
+    profile.gestures.alignment_snap_px = None;
+    let mut engine = CanvasEngine::new(profile);
+    engine.sync(&store);
+    engine.set_view_layout_overrides(
+        owner,
+        [
+            (owner, CanvasPoint::new(600., 180.)),
+            (member, CanvasPoint::new(530., 140.)),
+        ]
+        .into_iter()
+        .collect(),
+        false,
+    );
+    start_drag(&mut engine, &mut store, ViewPoint::new(570., 160.));
+    let end = ViewPoint::new(690., 160.);
+    drag_move(&mut engine, &mut store, end);
+    applied(release(&mut engine, &mut store, end).apply_outcome.unwrap());
+    assert_eq!(
+        store
+            .node(owner)
+            .unwrap()
+            .sizing
+            .explicit_size()
+            .unwrap()
+            .width,
+        246.
+    );
+    assert_eq!(
+        store.node(owner).unwrap().pos,
+        graph.nodes[&owner].pos + CanvasPoint::new(23., 0.)
+    );
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+}
+
+#[test]
+fn detach_zone_honors_locked_and_multi_selection_reparent_guards() {
+    for locked in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let parent = graph.add_node(card(1, 100., 100.));
+        let a = graph.add_node(card(2, 300., 100.).with_branch_parent(parent, 0));
+        let mut second = card(3, 300., 200.).with_branch_parent(parent, 1);
+        second.draggable = Some(!locked);
+        let b = graph.add_node(second);
+        let mut store = GraphStore::new(graph);
+        let mut profile = CanvasProfile::mindmap();
+        profile.drop.enable_detach_zone = true;
+        profile.drop.single_node_reparent_only = !locked;
+        let mut engine = CanvasEngine::new(profile);
+        let mut selection = Selection::default();
+        selection.nodes.extend([a, b]);
+        engine.set_selection(&store, selection);
+        start_drag(&mut engine, &mut store, ViewPoint::new(340., 120.));
+        let end = ViewPoint::new(600., 400.);
+        drag_move(&mut engine, &mut store, end);
+        assert!(matches!(
+            engine.presentation(&store).drop_preview.unwrap().intent,
+            DropIntent::Canvas { .. }
+        ));
+        let effects = release(&mut engine, &mut store, end);
+        assert!(
+            !effects
+                .events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::BranchesDetached { .. }))
+        );
+        assert_eq!(engine.view().branch_children(Some(parent)), [a, b]);
+    }
+}
+
+#[test]
+fn authored_branch_reconnect_and_disconnect_are_atomic_and_cycle_safe() {
+    for case in 0..4 {
+        let mut graph: Graph = Graph::new();
+        let parent = graph.add_node(card(1, 100., 150.));
+        let other = graph.add_node(card(2, 100., 400.));
+        let child = graph.add_node(
+            card(3, 400., 150.).with_branch_parent(if case == 3 { other } else { parent }, 1),
+        );
+        graph.add_node(card(4, 700., 150.).with_branch_parent(child, 0));
+        let edge =
+            graph.add_edge(Edge::between_nodes(parent, child).with_kind(EdgeKind::Structural));
+        let mut store = GraphStore::new(graph.clone());
+        let mut profile = CanvasProfile::mindmap();
+        profile.connection.empty_wire_drop = EmptyWireDropPolicy::Disconnect;
+        let mut engine = CanvasEngine::new(profile);
+        let mut selection = Selection::default();
+        selection.edges.insert(edge);
+        engine.set_selection(&store, selection);
+        let plan = frame(&mut engine, &store, VIEWPORT);
+        assert_eq!(plan.reconnect_knobs.len(), if case == 3 { 2 } else { 1 });
+        let knob = plan
+            .reconnect_knobs
+            .iter()
+            .find(|k| k.endpoint == EdgeEndpoint::Source)
+            .unwrap();
+        start_drag(&mut engine, &mut store, knob.screen_pos);
+        let end = match case {
+            0 => ViewPoint::new(140., 420.),
+            1 => ViewPoint::new(740., 170.),
+            _ => ViewPoint::new(300., 350.),
+        };
+        drag_move(&mut engine, &mut store, end);
+        if case == 1 {
+            assert!(matches!(
+                engine
+                    .presentation(&store)
+                    .connection_preview
+                    .unwrap()
+                    .target,
+                Some((
+                    _,
+                    ConnectionDecision::Rejected(ConnectionRejection::CycleDetected)
+                ))
+            ));
+        }
+        let effects = release(&mut engine, &mut store, end);
+        if case == 1 {
+            assert!(matches!(
+                effects.apply_outcome,
+                Some(ApplyOutcome::Rejected(_))
+            ));
+            assert_eq!(store.graph(), &graph);
+            assert!(!store.can_undo());
+            continue;
+        }
+        applied(effects.apply_outcome.unwrap());
+        assert_eq!(
+            effects
+                .events
+                .iter()
+                .any(|e| matches!(e,CanvasEvent::BranchesDetached{nodes} if nodes==&[child])),
+            case == 2
+        );
+        assert_eq!(
+            store.node(child).unwrap().branch_parent,
+            (case != 2).then_some(other)
+        );
+        assert_eq!(
+            store.edge(edge).map(|e| (e.source, e.target)),
+            (case == 0).then_some((other, child))
+        );
+        let after = store.graph().clone();
+        assert!(store.undo());
+        assert_eq!(store.graph(), &graph);
+        assert!(store.redo());
+        assert_eq!(store.graph(), &after);
+    }
+}
+
+#[test]
+fn fork_spine_cut_ignores_shared_runs_and_only_hits_one_exclusive_leg() {
+    for mode in [
+        BranchLayoutMode::Right,
+        BranchLayoutMode::Left,
+        BranchLayoutMode::TopDown,
+        BranchLayoutMode::BottomUp,
+    ] {
+        let vertical = matches!(mode, BranchLayoutMode::TopDown | BranchLayoutMode::BottomUp);
+        let sign = if matches!(mode, BranchLayoutMode::Left | BranchLayoutMode::BottomUp) {
+            -1.
+        } else {
+            1.
+        };
+        let at = |growth: f32, lateral: f32| {
+            if vertical {
+                ViewPoint::new(400. + lateral, 350. + sign * growth)
+            } else {
+                ViewPoint::new(400. + sign * growth, 350. + lateral)
+            }
+        };
+        for offsets in [[100., 200.], [-100., 100.], [-200., -100.]] {
+            let mut graph: Graph = Graph::new();
+            let root = graph.add_node(card(1, 360., 330.).with_branch_layout(mode));
+            let mut children = Vec::new();
+            for (i, &offset) in offsets.iter().enumerate() {
+                let p = at(220., offset);
+                children.push(graph.add_node(
+                    card(2 + i as u64, p.x - 40., p.y - 20.).with_branch_parent(root, i as i64),
+                ));
+            }
+            let mut store = GraphStore::new(graph);
+            let mut engine = CanvasEngine::new(
+                CanvasProfile::mindmap()
+                    .with_derived_structural_connectors(EdgeRoute::fork_spine()),
+            );
+            let plan = frame(&mut engine, &store, VIEWPORT);
+            assert_eq!(
+                plan.edge_plan.fork_trunks.len(),
+                if offsets[0] * offsets[1] > 0. { 2 } else { 3 }
+            );
+            let axis = if vertical { 48. } else { 68. };
+            let cross = offsets[0].signum() * 50.;
+            assert_eq!(
+                plan.hit_plan.pick(engine.view(), &store, at(axis, cross)),
+                HitTarget::Background
+            );
+            engine.set_tool_mode(ToolMode::Cut);
+            start_drag(&mut engine, &mut store, at(axis - 18., cross));
+            let effect = release(&mut engine, &mut store, at(axis + 18., cross));
+            assert!(
+                !effect
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, CanvasEvent::BranchesDetached { .. }))
+            );
+            assert!(!store.can_undo());
+            start_drag(&mut engine, &mut store, at(130., offsets[0] - 20.));
+            let effect = release(&mut engine, &mut store, at(130., offsets[0] + 20.));
+            assert!(effect.events.iter().any(
+                |e| matches!(e,CanvasEvent::BranchesDetached{nodes} if nodes==&children[..1])
+            ));
+            assert_eq!(engine.view().branch_children(Some(root)), &children[1..]);
+        }
+    }
+}
+
+#[test]
+fn explicit_fork_offsets_have_distinct_paint_bounds_but_exclusive_hits() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1, 100., 100.));
+    for (i, offset) in [50., 90., 90.].into_iter().enumerate() {
+        let child = graph.add_node(card(i as u64 + 2, 600., 200. + i as f32 * 80.));
+        graph.add_edge(
+            Edge::with_anchors(
+                root,
+                EdgeAnchor::NodeSide {
+                    side: HandlePosition::Right,
+                    ratio: 0.5,
+                },
+                child,
+                EdgeAnchor::NodeSide {
+                    side: HandlePosition::Left,
+                    ratio: 0.5,
+                },
+                (),
+            )
+            .with_route(EdgeRoute::ForkSpine {
+                spine_offset: offset,
+                border_radius: 0.,
+            }),
+        );
+    }
+    let store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    let plan = frame(&mut engine, &store, VIEWPORT);
+    assert_eq!(
+        plan.edge_plan
+            .fork_trunks
+            .iter()
+            .filter(|s| s.start.y == s.end.y)
+            .count(),
+        2
+    );
+    for item in plan.edge_plan.resting_edges {
+        let route = engine.view().edge_route(item.edge).unwrap();
+        assert!(route.bounds.contains_point(route.endpoints.source.point));
+        assert!(route.flattened.segments.iter().all(|s| s.from.y == s.to.y));
+    }
+    assert_eq!(
+        plan.hit_plan
+            .pick(engine.view(), &store, ViewPoint::new(230., 170.)),
+        HitTarget::Background
+    );
+}
+
+#[test]
+fn hysteresis_retains_child_and_sibling_symmetrically_at_two_zooms() {
+    let mut graph: Graph = Graph::new();
+    graph.add_node(card(1, 200., 200.));
+    let mut store = GraphStore::new(graph);
+    for zoom in [1., 2.] {
+        let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+        engine.set_viewport(ViewportTransform::new(CanvasPoint::default(), zoom).unwrap());
+        for sign in [1., -1.] {
+            let point = |offset: f32| ViewPoint::new(260. * zoom, 209.6 * zoom + offset * sign);
+            engine.dispatch(&mut store, external(point(2.)), input_context());
+            for (offset, held) in [(-2., true), (-5., true), (-7., false)] {
+                engine.dispatch(
+                    &mut store,
+                    CanvasInput::ExternalDrag(ExternalDragInput::Move(pointer(point(offset)))),
+                    input_context(),
+                );
+                let intent = engine.presentation(&store).drop_preview.unwrap().intent;
+                assert!(matches!(
+                    intent,
+                    DropIntent::AsChild { .. } | DropIntent::InsertSibling { .. }
+                ));
+                assert_eq!(
+                    matches!(intent, DropIntent::AsChild { .. }),
+                    held == (sign > 0.),
+                    "zoom {zoom} offset {offset}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn programmatic_probe_changes_invalidate_stationary_slots_before_mount() {
+    for case in 0..4 {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(card(1, 100., 100.));
+        let id = graph.add_node(card(2, 400., 300.).with_branch_parent(root, 0));
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+        let point = ViewPoint::new(465., 320.);
+        engine.dispatch_with_handlers(
+            &mut store,
+            external(point),
+            input_context(),
+            |_, _, _, _| Some([(id, CanvasPoint::new(610., 500.))].into_iter().collect()),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(
+            engine
+                .presentation(&store)
+                .drop_preview
+                .unwrap()
+                .target_node,
+            Some(id)
+        );
+        assert!(engine.needs_tick());
+        match case {
+            0 => {
+                engine
+                    .set_viewport(ViewportTransform::new(CanvasPoint::new(0., 120.), 1.).unwrap());
+            }
+            1 => {
+                engine.set_view_collapsed(&store, root, Some(true));
+            }
+            _ => {
+                engine.set_view_layout_overrides(
+                    root,
+                    [(
+                        id,
+                        if case == 2 {
+                            CanvasPoint::new(550., 500.)
+                        } else {
+                            CanvasPoint::new(405., 300.)
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    false,
+                );
+            }
+        }
+        let plan = frame(&mut engine, &store, VIEWPORT);
+        let preview = plan.presentation.drop_preview.unwrap();
+        if case == 3 {
+            // Even when the slot identity survives, the previous ghost used stale geometry.
+            assert_eq!(preview.target_node, Some(id));
+        } else {
+            assert!(matches!(preview.intent, DropIntent::Canvas { .. }));
+        }
+        assert!(engine.view().drag_preview_overrides().is_empty());
+        assert!(!engine.needs_tick());
+    }
+}
+
+#[test]
+fn native_and_registered_overlays_block_internal_and_external_drops() {
+    for internal in [false, true] {
+        for registered in [false, true] {
+            let mut graph: Graph = Graph::new();
+            let id = graph.add_node(card(1, 100., 100.));
+            graph.add_node(card(2, 400., 300.));
+            let mut store = GraphStore::new(graph);
+            let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+            let point = ViewPoint::new(465., 320.);
+            let input = if internal {
+                start_drag(&mut engine, &mut store, ViewPoint::new(140., 120.));
+                CanvasInput::PointerMove(pointer(point))
+            } else {
+                engine.dispatch(&mut store, external(point), input_context());
+                CanvasInput::ExternalDrag(ExternalDragInput::Move(pointer(point)))
+            };
+            let mut ctx = input_context();
+            let overlay = OverlayId::new(1);
+            if registered {
+                engine.register_overlay(
+                    overlay,
+                    ViewRect::new(ViewPoint::new(420., 300.), ViewSize::new(80., 50.)),
+                    None,
+                );
+            } else {
+                ctx.over_overlay = Some(overlay);
+            }
+            engine.dispatch(&mut store, input, ctx);
+            assert!(engine.presentation(&store).drop_preview.is_none());
+            tick(&mut engine, &mut store, 0.1);
+            assert!(engine.presentation(&store).drop_preview.is_none());
+            let up = if internal {
+                CanvasInput::PointerUp(pointer(point))
+            } else {
+                CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(point)))
+            };
+            let effects = engine.dispatch_with_drop_handler(&mut store, up, ctx, |_, _| {
+                panic!("occluded drop reached handler")
+            });
+            assert!(
+                !effects
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, CanvasEvent::DropRequested { .. }))
+            );
+            assert_eq!(store.node(id).unwrap().branch_parent, None);
+        }
+    }
+}
+
+#[test]
+fn custom_emphasis_select_all_and_minimap_use_visible_projected_branches() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1, 100., 150.));
+    let child = graph.add_node(
+        card(2, 400., 150.)
+            .with_branch_parent(root, 1)
+            .with_collapsed(true),
+    );
+    graph.add_node(card(3, 700., 150.).with_branch_parent(child, 1));
+    let other = graph.add_node(card(4, 100., 400.));
+    let authored = graph.add_edge(Edge::reference(child, other));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap_derived());
+    for explicit in [true, false] {
+        engine.set_emphasis_mode(EmphasisMode::custom(
+            [root, child],
+            explicit.then_some(authored),
+        ));
+        let plan = frame(&mut engine, &store, VIEWPORT);
+        let item = plan
+            .edge_plan
+            .resting_edges
+            .iter()
+            .chain(&plan.edge_plan.elevated_edges)
+            .find(|i| i.is_derived_structural())
+            .unwrap();
+        assert_eq!(
+            item.emphasis,
+            if explicit {
+                NodeEmphasis::Dimmed
+            } else {
+                NodeEmphasis::Highlighted
+            }
+        );
+    }
+    key(
+        &mut engine,
+        &mut store,
+        LogicalKey::Char('a'),
+        ModifiersState::new(false, false, false, false, true),
+    );
+    assert_eq!(
+        engine.view().selection().structural_branches,
+        [child].into_iter().collect()
+    );
+    let plan = frame(&mut engine, &store, VIEWPORT);
+    let knob = plan.branch_reconnect_knobs[0].1;
+    start_drag(&mut engine, &mut store, knob);
+    drag_move(&mut engine, &mut store, ViewPoint::new(300., 380.));
+    let live = frame(&mut engine, &store, VIEWPORT);
+    assert!(live.presentation.branch_reconnect.is_some());
+    for (frame, count) in [(&plan, 2), (&live, 1)] {
+        let mini = build_minimap_scene(
+            &store,
+            engine.view(),
+            &frame.presentation,
+            VIEWPORT,
+            frame.minimap_projection.unwrap(),
+            MiniMapOptions::with_edges(true),
+        );
+        assert_eq!(mini.edges.len(), count);
+    }
+}
+
+#[test]
+fn synthetic_cycle_root_context_does_not_drift_when_rebuilding() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(1, 100., 150.));
+    let b = graph.add_node(
+        card(2, 400., 150.)
+            .with_branch_parent(a, 0)
+            .with_branch_layout(BranchLayoutMode::TopDown),
+    );
+    graph.nodes.get_mut(&a).unwrap().branch_parent = Some(b);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap_derived());
+    for _ in 0..4 {
+        let plan = frame(&mut engine, &graph, VIEWPORT);
+        let edge = plan
+            .edge_plan
+            .resting_edges
+            .iter()
+            .find(|e| e.target == b)
+            .unwrap();
+        assert_eq!((edge.branch_depth, edge.root_branch), (1, Some(b)));
+        assert_eq!(
+            engine
+                .view()
+                .structural_route(b)
+                .unwrap()
+                .endpoints
+                .source
+                .position,
+            HandlePosition::Right
+        );
+        engine.set_view_collapsed(&graph, b, Some(true));
+        engine.set_view_collapsed(&graph, b, Some(false));
     }
 }

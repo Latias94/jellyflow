@@ -601,6 +601,7 @@ impl CanvasView {
             if options.show_reconnect_knobs && selected && !route.proxied {
                 push_reconnect_knobs(
                     &mut plan.reconnect_knobs,
+                    self.explicit_branch(&facts).is_some(),
                     policy,
                     &facts,
                     &route,
@@ -649,19 +650,50 @@ impl CanvasView {
         self.refresh_dirty_routes(source);
         let emphasis_reach = self.resolve_emphasis(source);
         let mut plan = EdgePaintPlan::default();
-        let mut trunks = FxHashSet::default();
-        let mut trunk = |parent, side, segment| {
-            if let Some((start, end)) = segment
-                && trunks.insert((parent, side))
-            {
-                plan.fork_trunks.push(ForkTrunkPaintItem {
-                    parent,
-                    side,
-                    start,
-                    end,
-                });
-            }
+        let mut stems = FxHashSet::default();
+        let mut spines = rustc_hash::FxHashMap::default();
+        // Quantize subpixel noise without conflating distinct ports or offsets on a wing.
+        let key = |p: CanvasPoint| {
+            (
+                (f64::from(p.x) * 1024.).round() as i64,
+                (f64::from(p.y) * 1024.).round() as i64,
+            )
         };
+        let mut trunk =
+            |parent, side, segment: Option<(CanvasPoint, CanvasPoint)>, path: &EdgePath| {
+                let Some((start, end)) = segment else {
+                    return;
+                };
+                if start != end && stems.insert((key(start), key(end))) {
+                    plan.fork_trunks.push(ForkTrunkPaintItem {
+                        parent,
+                        side,
+                        start,
+                        end,
+                    });
+                }
+                let Some(&crate::PathCommand::MoveTo(leg)) = path.commands.first() else {
+                    return;
+                };
+                if leg == end {
+                    return;
+                }
+                // Collinear runs on the same ray overlap. Paint their union only once.
+                let ray = (key(end), leg.x.total_cmp(&end.x), leg.y.total_cmp(&end.y));
+                let index = *spines.entry(ray).or_insert_with(|| {
+                    plan.fork_trunks.push(ForkTrunkPaintItem {
+                        parent,
+                        side,
+                        start: end,
+                        end: leg,
+                    });
+                    plan.fork_trunks.len() - 1
+                });
+                let spine = &mut plan.fork_trunks[index];
+                if end.distance_to(leg) > end.distance_to(spine.end) {
+                    spine.end = leg;
+                }
+            };
         for &edge in edges {
             let Some(facts) = source.edge(edge) else {
                 continue;
@@ -676,6 +708,7 @@ impl CanvasView {
                 effective_source,
                 route.endpoints.source.position,
                 route.trunk_segment,
+                &route.path,
             );
             let (branch_depth, root_branch) = self.branch_metadata(facts.target);
             let path = match route {
@@ -739,12 +772,17 @@ impl CanvasView {
                     continue;
                 };
                 let parent = route.parent;
-                trunk(parent, route.endpoints.source.position, route.trunk_segment);
+                trunk(
+                    parent,
+                    route.endpoints.source.position,
+                    route.trunk_segment,
+                    &route.path,
+                );
                 let (branch_depth, root_branch) = self.branch_metadata(child);
                 let selected = self.selection.structural_branches.contains(&child);
                 let hovered = presentation.hovered_target == HitTarget::StructuralBranch(child);
                 let emphasis = emphasis_reach.as_ref().map_or(NodeEmphasis::Normal, |r| {
-                    if r.nodes.contains(&parent) && r.nodes.contains(&child) {
+                    if !matches!(self.emphasis_mode(),crate::EmphasisMode::Custom{edges,..} if !edges.is_empty()) && r.nodes.contains(&parent) && r.nodes.contains(&child) {
                         NodeEmphasis::Highlighted
                     } else {
                         NodeEmphasis::Dimmed
@@ -943,14 +981,19 @@ fn push_resize_handles(out: &mut Vec<ResizeHandleItem>, node: NodeId, rect: View
 
 fn push_reconnect_knobs(
     out: &mut Vec<ReconnectKnobItem>,
+    parent_only: bool,
     policy: &GraphPolicy,
     edge: &EdgeFacts<'_>,
     route: &CachedEdgeRoute,
     viewport: ViewportTransform,
     options: RenderLayoutOptions,
 ) {
+    // The reconnect handle belongs to the exclusive leg, never the shared stem.
+    let Some(&crate::PathCommand::MoveTo(first)) = route.path.commands.first() else {
+        return;
+    };
     let (Some(start), Some(end)) = (
-        viewport.screen_point_for_canvas(route.endpoints.source.point),
+        viewport.screen_point_for_canvas(first),
         viewport.screen_point_for_canvas(route.endpoints.target.point),
     ) else {
         return;
@@ -966,7 +1009,8 @@ fn push_reconnect_knobs(
         (EdgeEndpoint::Source, EdgePathAnchor::Source, start, inset),
         (EdgeEndpoint::Target, EdgePathAnchor::Target, end, -inset),
     ] {
-        if policy.edge_reconnectable(edge, endpoint)
+        if (!parent_only || endpoint == EdgeEndpoint::Source)
+            && policy.edge_reconnectable(edge, endpoint)
             && let Ok(sample) = route.path.sample(anchor)
         {
             out.push(ReconnectKnobItem {
@@ -1227,6 +1271,12 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
             for &id in view.draw_order() {
                 if scene.edges.len() >= max_edges {
                     break;
+                }
+                if presentation
+                    .branch_reconnect
+                    .is_some_and(|(child, _)| child == id)
+                {
+                    continue;
                 }
                 if let Some(route) = view.structural_route(id)
                     && let Some(a) = view

@@ -119,13 +119,15 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
 
 pub(super) fn expanded_container_changes<S: GraphSource + ?Sized>(
     source: &S,
+    view: &CanvasView,
     fitted: &BTreeMap<NodeId, CanvasRect>,
 ) -> impl Iterator<Item = GraphChange> {
     fitted
         .iter()
         .filter_map(move |(&node, &rect)| {
             let facts = source.node(node)?;
-            let pos = position_in_rect(rect, normalized_origin(facts.origin));
+            let anchor = position_in_rect(rect, normalized_origin(facts.origin));
+            let pos = facts.pos + (anchor - view.view_resting_pos(node)?);
             let mut changes = [None, None];
             if pos != facts.pos {
                 changes[0] = Some(GraphChange::MoveNodes(vec![(node, pos)]));

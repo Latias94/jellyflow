@@ -479,8 +479,8 @@ impl CanvasView {
             stack.push((r, None));
         }
 
-        self.walk_branch_visibility(&mut stack, &mut visited);
         self.outline_cycle_roots.clear();
+        self.walk_branch_visibility(&mut stack, &mut visited);
         if self.focus_root.is_none() && visited.len() < self.nodes.len() {
             self.outline_cycle_roots = self.find_branch_cycle_roots(&visited);
             stack.extend(self.outline_cycle_roots.iter().rev().map(|&id| (id, None)));

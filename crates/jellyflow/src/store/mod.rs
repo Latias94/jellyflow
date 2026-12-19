@@ -87,7 +87,7 @@ pub struct NodeFacts<'a> {
 }
 
 /// Read-only projection of one optional port.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct PortFacts<'a> {
     pub id: PortId,

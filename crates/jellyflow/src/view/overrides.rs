@@ -57,6 +57,15 @@ impl CanvasView {
                 ids.extend(old.into_keys());
             }
         }
+        let changed = self.reposition_resting(ids);
+        self.refresh_structural_nodes(changed.iter().map(|&(id, _, _)| id));
+        changed
+    }
+
+    fn reposition_resting(
+        &mut self,
+        ids: FxHashSet<NodeId>,
+    ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let mut changed = Vec::new();
         for id in ids {
             let pos = self.resting_override(id);
@@ -86,16 +95,37 @@ impl CanvasView {
         if !changed.is_empty() {
             self.cached_content_bounds = None;
             self.touch_scene();
-            self.refresh_structural_nodes(changed.iter().map(|&(id, _, _)| id));
         }
         changed
     }
 
-    pub(super) fn forget_overrides(&mut self, id: NodeId) {
-        self.drag_preview_overrides.remove(&id);
-        for map in self.view_layout_overrides.values_mut() {
-            map.remove(&id);
+    /// Deletions temporarily leave stale hierarchy links. Only update positions here.
+    /// The sync pass projects connectors after it has repaired the hierarchy.
+    pub(super) fn forget_overrides(
+        &mut self,
+        removed: &[NodeId],
+        clear_all: bool,
+        moved: &mut FxHashSet<NodeId>,
+    ) {
+        let mut affected = FxHashSet::default();
+        if clear_all {
+            for map in std::mem::take(&mut self.view_layout_overrides).into_values() {
+                affected.extend(map.into_keys());
+            }
         }
-        self.replace_resting(Some(id), FxHashMap::default());
+        for &id in removed {
+            self.drag_preview_overrides.remove(&id);
+            if let Some(map) = self.view_layout_overrides.remove(&id) {
+                affected.extend(map.into_keys());
+            }
+            for map in self.view_layout_overrides.values_mut() {
+                map.remove(&id);
+            }
+        }
+        moved.extend(
+            self.reposition_resting(affected)
+                .into_iter()
+                .map(|(id, _, _)| id),
+        );
     }
 }

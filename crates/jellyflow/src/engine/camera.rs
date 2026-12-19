@@ -91,6 +91,7 @@ impl CanvasEngine {
             return CanvasEffects::default();
         }
         self.view.viewport = target;
+        self.drop_probe_dirty = true;
         self.invalidate_frame();
         CanvasEffects {
             events: vec![CanvasEvent::ViewportChanged {

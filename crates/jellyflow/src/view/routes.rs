@@ -183,7 +183,8 @@ impl CanvasView {
         } = route
             && waypoints.is_empty()
         {
-            let split = crate::fork_spine_segments(src_ep, dst_ep, spine_offset, border_radius)?;
+            let split =
+                crate::routing::interactive_fork(src_ep, dst_ep, spine_offset, border_radius)?;
             (split.branch_path, split.trunk_segment)
         } else {
             (
@@ -192,9 +193,15 @@ impl CanvasView {
             )
         };
         let flattened = flatten_edge_path(&path, EdgeFlattenOptions::default()).unwrap_or_default();
-        let bounds = flattened
+        let mut bounds = flattened
             .conservative_bounds
             .or_else(|| path.conservative_bounds())?;
+
+        if let Some((a, b)) = trunk_segment
+            && let Some(stem) = CanvasRect::from_points(a, b)
+        {
+            bounds = bounds.union(stem).unwrap_or(bounds);
+        }
 
         Some(CachedEdgeRoute {
             trunk_segment,
@@ -351,12 +358,12 @@ impl CanvasView {
             self.node_document_edges
                 .entry(edge.source)
                 .or_default()
-                .push(edge.id);
+                .insert(edge.id);
             if edge.target != edge.source {
                 self.node_document_edges
                     .entry(edge.target)
                     .or_default()
-                    .push(edge.id);
+                    .insert(edge.id);
             }
         }
         let pair = endpoints.map(|(src, dst)| {
@@ -427,7 +434,7 @@ impl CanvasView {
         };
         for node in [old.source, old.target] {
             if let Some(edges) = self.node_document_edges.get_mut(&node) {
-                edges.retain(|&edge| edge != id);
+                edges.remove(&id);
                 if edges.is_empty() {
                     self.node_document_edges.remove(&node);
                 }

@@ -355,6 +355,7 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
                 rect = badge;
             } else {
                 let mode = view.orientation_for(id, config.orientation);
+                let card = rect;
                 let rotate = mode.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
                 let zone = if matches!(subject, DragSubject::External(_)) {
                     config.external_child_zone.unwrap_or(config.child_zone)
@@ -376,6 +377,26 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
                 }
                 rect.size.width = w;
                 rect = oriented_rect(rect, rotate);
+                // Sibling insertion wins the outer bands, even where a child zone
+                // would otherwise extend all the way to the card boundary.
+                let parent = source.node(id).and_then(|n| n.branch_parent);
+                if config.enable_sibling_reorder
+                    && parent
+                        .is_none_or(|p| !branches.contains(&p) && !subject.nodes().contains(&p))
+                {
+                    let axis = view
+                        .orientation_for(parent.unwrap_or(id), config.orientation)
+                        .resolve_axes(None)
+                        .sibling_axis;
+                    let horizontal = axis == BranchAxis::Horizontal;
+                    let card = oriented_rect(card, horizontal);
+                    let inset = card.size.height * config.sibling_band_ratio.clamp(0., 0.45);
+                    let mut zone = oriented_rect(rect, horizontal);
+                    let bottom = zone.bottom().min(card.bottom() - inset);
+                    zone.origin.y = zone.top().max(card.top() + inset);
+                    zone.size.height = bottom - zone.top();
+                    rect = oriented_rect(zone, horizontal);
+                }
             }
         }
         DropIntent::InsideContainer { .. } | DropIntent::MergeInto { .. } => {}

@@ -129,10 +129,10 @@ impl CanvasController {
                     .node(state.node)
                     .is_some_and(|node| policy.node_resizable(&node))
                 {
-                    if state.current_pos != state.initial_pos {
+                    if state.current_pos != state.initial_view_anchor {
                         changes.push(GraphChange::MoveNodes(vec![(
                             state.node,
-                            state.current_pos,
+                            state.initial_doc_pos + (state.current_pos - state.initial_view_anchor),
                         )]));
                     }
                     if state.current_sizing != state.initial_sizing {
@@ -141,7 +141,11 @@ impl CanvasController {
                             sizing: state.current_sizing,
                         });
                     }
-                    changes.extend(expanded_container_changes(source, &state.fitted_containers));
+                    changes.extend(expanded_container_changes(
+                        source,
+                        view,
+                        &state.fitted_containers,
+                    ));
                 }
                 effects.batch = ChangeBatch::new(changes);
                 effects.redraw = true;
@@ -286,6 +290,7 @@ impl CanvasController {
                     return (
                         finish_connection(
                             source,
+                            view,
                             policy,
                             validator,
                             from,
@@ -316,6 +321,21 @@ impl CanvasController {
                             {
                                 effects.batch =
                                     ChangeBatch::new(vec![GraphChange::Disconnect(edge)]);
+                                if let Some(child) =
+                                    source.edge(edge).and_then(|e| view.explicit_branch(&e))
+                                {
+                                    effects.batch.changes.extend(branch_drop_changes(
+                                        source,
+                                        view,
+                                        &mut vec![child],
+                                        None,
+                                        [None, None],
+                                        Some(crate::BranchSide::Auto),
+                                    ));
+                                    effects
+                                        .events
+                                        .push(CanvasEvent::BranchesDetached { nodes: vec![child] });
+                                }
                             }
                         }
                         EmptyWireDropPolicy::EmitWireDrop => {}
@@ -386,7 +406,7 @@ fn finish_drag<S: GraphSource + ?Sized>(
             .iter()
             .map(|(&node, &container)| GraphChange::SetContainer { node, container }),
     );
-    changes.extend(expanded_container_changes(source, &fitted_containers));
+    changes.extend(expanded_container_changes(source, view, &fitted_containers));
     if let Some(preview) = drop_preview {
         let requested = match preview.intent {
             DropIntent::AsChild { parent, side } => {

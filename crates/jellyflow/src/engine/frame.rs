@@ -77,6 +77,7 @@ impl CanvasEngine {
     }
 
     pub(super) fn refresh_drop_preview<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        let probe_dirty = std::mem::take(&mut self.drop_probe_dirty);
         // Measuring or advancing layout can change the slot with a stationary pointer.
         // Probe the layout animation only, even when a preview spring is in flight.
         if let Some((sample, panel)) = self
@@ -86,6 +87,10 @@ impl CanvasEngine {
             let layout = self.animated_hit_geometry(source);
             let pointer_occluded =
                 self.pointer_occluded(sample.view_pos, sample.viewport_size, panel);
+            if pointer_occluded && self.controller.is_external_dragging() {
+                self.refresh_occlusion();
+                return;
+            }
             self.controller.on_pointer_move(
                 source,
                 &mut self.view,
@@ -99,10 +104,10 @@ impl CanvasEngine {
                 },
             );
             if let Some(slot) = self.preview_slot
-                && self
-                    .controller
-                    .active_drop()
-                    .is_none_or(|(preview, _)| !slot.same_slot(preview))
+                && self.controller.active_drop().is_none_or(|(preview, _)| {
+                    !slot.same_slot(preview)
+                        || (probe_dirty && slot.target_rect != preview.target_rect)
+                })
             {
                 self.preview_slot = None;
                 self.clear_drag_preview_overrides(false);
@@ -122,7 +127,7 @@ impl CanvasEngine {
         self.refresh_occlusion();
     }
 
-    fn refresh_occlusion(&mut self) {
+    pub(super) fn refresh_occlusion(&mut self) {
         if self.last_sample.is_some_and(|(sample, panel)| {
             self.pointer_occluded(sample.view_pos, sample.viewport_size, panel)
         }) {
@@ -197,6 +202,11 @@ impl CanvasEngine {
         panel: Option<ViewRect>,
     ) -> bool {
         self.occluded(pos)
+            || self.over_overlay
+            || self
+                .overlays
+                .iter()
+                .any(|overlay| overlay.bounds.contains_point(pos))
             || self
                 .resolve_minimap_panel(size, panel)
                 .is_some_and(|r| r.contains_point(pos))
@@ -217,6 +227,9 @@ impl CanvasEngine {
         }
         if let Some(plan) = &mut self.hit_plan {
             plan.register_overlay(id, bounds, owner);
+        }
+        if self.controller.has_drop_preview() {
+            self.refresh_occlusion();
         }
     }
 

@@ -1663,6 +1663,7 @@ fn assert_delta_parity<S: GraphSource>(
             view.branch_children(Some(id)),
             fresh.branch_children(Some(id))
         );
+        assert_eq!(view.container_children(id), fresh.container_children(id));
     });
     assert_eq!(view.save_state(), fresh.save_state());
     assert_eq!(
@@ -3747,8 +3748,10 @@ fn incremental_cycle_fallback_and_raw_incidence_follow_hidden_reconnected_edges(
     let mut view = CanvasView::new();
     view.set_structural_connectors(CanvasProfile::mindmap_derived().scene.structural_connectors);
     view.sync_graph(&graph);
+    view.refresh_routes(&graph);
     for parent in [Some(b), None] {
         let before = view.save_state();
+        graph.nodes.get_mut(&a).unwrap().pos.y += 70.;
         graph.nodes.get_mut(&a).unwrap().branch_parent = parent;
         let mut delta = GraphDelta::default();
         delta.hierarchy_changed = true;
@@ -3776,4 +3779,44 @@ fn incremental_cycle_fallback_and_raw_incidence_follow_hidden_reconnected_edges(
     let observed = ObservedSource::new(&graph);
     view.toggle_view_collapsed(&observed, c);
     assert_eq!(observed.edge_reads.get(), 0);
+}
+
+#[test]
+fn bulk_reorder_and_container_changes_match_a_full_projection() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(1, 100., 100.).with_is_container(true));
+    let b = graph.add_node(card(2, 600., 100.).with_is_container(true));
+    for i in 0..1024 {
+        graph.add_node(
+            card(3 + i, 300., 50. * i as f32)
+                .with_branch_parent(a, i as i64)
+                .with_container(a),
+        );
+    }
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(CanvasProfile::mindmap_derived().scene.structural_connectors);
+    view.sync_graph(&graph);
+    let mut indexed_view = view.clone();
+    let mut delta = GraphDelta::default();
+    delta.hierarchy_changed = true;
+    for i in 0..1024 {
+        if i % 5 == 0 {
+            continue;
+        }
+        let id = NodeId::from_u64(3 + i);
+        let node = graph.nodes.get_mut(&id).unwrap();
+        node.sibling_order = 1024 - i as i64;
+        if i % 2 == 0 {
+            node.branch_parent = Some(b);
+        }
+        if i % 3 == 0 {
+            node.container = Some(b);
+        }
+        delta.dirty_nodes.push(id);
+    }
+    let before = view.save_state();
+    assert_delta_parity(&mut view, &graph, before, &delta);
+    let store = GraphStore::new(graph);
+    let before = indexed_view.save_state();
+    assert_delta_parity(&mut indexed_view, &store, before, &delta);
 }

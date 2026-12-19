@@ -118,8 +118,11 @@ impl Motion {
                     }
                     // A retarget can inherit enough speed to cross even a critically damped goal.
                     self.current[i] = if size {
-                        next.clamp(previous.min(target), previous.max(target))
-                            .max(1.0)
+                        let floor = f64::from(f32::MIN_POSITIVE);
+                        next.clamp(
+                            previous.min(target).max(floor),
+                            previous.max(target).max(floor),
+                        )
                     } else {
                         next
                     };
@@ -409,8 +412,8 @@ impl LayoutAnimator {
         }
         self.retarget(
             node,
-            [from.width.max(1.0), from.height.max(1.0)],
-            [to.width.max(1.0), to.height.max(1.0)],
+            [from.width, from.height],
+            [to.width, to.height],
             source,
             true,
         )

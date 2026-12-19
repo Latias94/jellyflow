@@ -880,7 +880,8 @@ impl CanvasView {
             .filter(|&id| {
                 self.routes.get(&id).is_some_and(|route| {
                     route.bounds.intersects(rect)
-                        && (rect.contains_point(route.endpoints.source.point)
+                        && ((route.trunk_segment.is_none()
+                            && rect.contains_point(route.endpoints.source.point))
                             || rect.contains_point(route.endpoints.target.point)
                             || flattened_touches_rect(&route.flattened, rect))
                 })
