@@ -1,7 +1,8 @@
 use crate::{BranchDeleteMode, SiblingDirection, SiblingPosition};
 use jellyflow::{
-    BranchLayoutMode, BranchSide, CanvasPoint, CanvasSize, ChangeBatch, CommitError, DropPreview,
-    DropRequest, GraphChange, GraphId, GraphRevisions, NodeId, NodeSizing, StoreError,
+    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, CanvasPoint, CanvasSize,
+    ChangeBatch, CommitError, DropPreview, DropRequest, GraphChange, GraphId, GraphRevisions,
+    NodeId, NodeSizing, StoreError,
 };
 use jellyflow_layout::LayoutError;
 use rustc_hash::FxHashMap;
@@ -19,7 +20,7 @@ pub enum MindmapError {
     #[error("{0}")]
     Invalid(&'static str),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PendingNodeSpec {
     pub id: NodeId,
@@ -27,6 +28,10 @@ pub struct PendingNodeSpec {
     pub size_hint: CanvasSize,
     pub origin: (f32, f32),
     pub container: Option<NodeId>,
+    #[serde(default)]
+    pub branch_connector: Option<BranchConnectorStyle>,
+    #[serde(default)]
+    pub branch_summary: Option<BranchSummary>,
 }
 impl PendingNodeSpec {
     pub fn new(id: NodeId, size_hint: CanvasSize) -> Self {
@@ -36,7 +41,22 @@ impl PendingNodeSpec {
             size_hint,
             origin: (0., 0.),
             container: None,
+            branch_connector: None,
+            branch_summary: None,
         }
+    }
+    #[must_use]
+    pub fn with_branch_connector(
+        mut self,
+        connector: impl Into<Option<BranchConnectorStyle>>,
+    ) -> Self {
+        self.branch_connector = connector.into();
+        self
+    }
+    #[must_use]
+    pub fn with_branch_summary(mut self, summary: impl Into<Option<BranchSummary>>) -> Self {
+        self.branch_summary = summary.into();
+        self
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,6 +68,10 @@ pub struct PendingNodePlacement {
     pub sibling_order: i64,
     pub branch_side: BranchSide,
     pub branch_side_locked: bool,
+    #[serde(default)]
+    pub branch_connector: Option<BranchConnectorStyle>,
+    #[serde(default)]
+    pub branch_summary: Option<BranchSummary>,
 }
 
 // Reconstruct the non-exhaustive core request through its public constructor.
@@ -136,6 +160,22 @@ pub enum MindmapCommand {
     ReflowOnSizeChange {
         changed_nodes: Vec<NodeId>,
         anchor: Option<NodeId>,
+    },
+    AddSummary {
+        parent: NodeId,
+        targets: Vec<NodeId>,
+        node: PendingNodeSpec,
+    },
+    UpdateSummary {
+        summary: NodeId,
+        targets: Vec<NodeId>,
+    },
+    DetachSummary {
+        summary: NodeId,
+    },
+    SetBranchConnector {
+        node: NodeId,
+        connector: Option<BranchConnectorStyle>,
     },
 }
 

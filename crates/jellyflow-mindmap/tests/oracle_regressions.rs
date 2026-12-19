@@ -9,6 +9,10 @@ use std::cell::Cell;
 
 #[path = "oracle_regressions/audit.rs"]
 mod audit;
+#[path = "oracle_regressions/summaries.rs"]
+mod summaries;
+#[path = "oracle_regressions/theme.rs"]
+mod theme;
 
 fn id(i: u64) -> NodeId {
     NodeId::from_u64(i)
@@ -88,14 +92,18 @@ fn check(s: &mut GraphStore, c: Cmd) -> MindmapPlan {
                 p.branch_parent,
                 p.sibling_order,
                 p.branch_side,
-                p.branch_side_locked
+                p.branch_side_locked,
+                p.branch_connector,
+                p.branch_summary.as_ref(),
             ),
             (
                 n.pos,
                 n.branch_parent,
                 n.sibling_order,
                 n.branch_side,
-                n.branch_side_locked
+                n.branch_side_locked,
+                n.branch_connector,
+                n.branch_summary,
             )
         );
     }
@@ -680,6 +688,14 @@ impl GraphSource for Meter<'_> {
     fn for_each_branch_child(&self, id: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
         assert!(self.scans.is_none(), "unexpected unindexed child lookup");
         self.store.for_each_branch_child(id, f);
+    }
+    fn for_each_branch_summary_child(&self, id: NodeId, f: &mut dyn FnMut(NodeId)) {
+        assert!(self.scans.is_none(), "unexpected unindexed summary lookup");
+        self.store.for_each_branch_summary_child(id, f);
+    }
+    fn for_each_summary_for_target(&self, id: NodeId, f: &mut dyn FnMut(NodeId)) {
+        assert!(self.scans.is_none(), "unexpected unindexed target lookup");
+        self.store.for_each_summary_for_target(id, f);
     }
     fn for_each_container_child(&self, id: NodeId, f: &mut dyn FnMut(NodeId)) {
         assert!(

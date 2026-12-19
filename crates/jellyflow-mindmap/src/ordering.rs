@@ -25,7 +25,7 @@ pub(crate) fn ancestry(source: &dyn GraphSource, id: NodeId) -> Result<Vec<NodeI
             return Err(MindmapError::Invalid("cyclic branch hierarchy"));
         }
         path.push(node);
-        next = facts(source, node)?.branch_parent;
+        next = facts(source, node)?.hierarchy_parent();
     }
     Ok(path)
 }
@@ -95,7 +95,7 @@ impl<'a> BranchIndex<'a> {
         if n.branch_side != Side::Auto {
             return Some(n.branch_side);
         }
-        let parent = self.source.node(n.branch_parent?)?;
+        let parent = self.source.node(n.hierarchy_parent()?)?;
         Some(if self.center_x(&n)? < self.center_x(&parent)? {
             Side::Left
         } else {
@@ -116,7 +116,7 @@ impl<'a> BranchIndex<'a> {
             }
             let n = facts(self.source, node)?;
             path.push((node, n.branch_layout));
-            next = n.branch_parent;
+            next = n.hierarchy_parent();
         }
         let mut branch = next.map(|p| self.branches[&p]);
         for (node, layout) in path.into_iter().rev() {
@@ -190,7 +190,7 @@ pub(crate) fn selected_roots(
     let mut covered = FxHashMap::default();
     for &id in &set {
         let n = facts(source, id)?;
-        let mut next = n.branch_parent;
+        let mut next = n.hierarchy_parent();
         let mut path = Vec::new();
         let mut seen = FxHashSet::default();
         let mut selected = false;
@@ -203,7 +203,7 @@ pub(crate) fn selected_roots(
                 break;
             }
             path.push(parent);
-            next = facts(source, parent)?.branch_parent;
+            next = facts(source, parent)?.hierarchy_parent();
         }
         for parent in path.into_iter().rev() {
             selected |= set.contains(&parent);
@@ -217,12 +217,27 @@ pub(crate) fn selected_roots(
     Ok(ordered.into_iter().map(|(_, _, id)| id).collect())
 }
 pub(crate) fn descendants(source: &dyn GraphSource, roots: &[NodeId]) -> Vec<NodeId> {
+    walk_descendants(source, roots, true)
+}
+
+/// A summary owns a separate subtree that survives deletion of its range's parent.
+pub(crate) fn branch_subtree(source: &dyn GraphSource, roots: &[NodeId]) -> Vec<NodeId> {
+    walk_descendants(source, roots, false)
+}
+
+fn walk_descendants(source: &dyn GraphSource, roots: &[NodeId], summaries: bool) -> Vec<NodeId> {
     // The default GraphSource child visitor scans every node on each call.
-    let indexed = source.index_capabilities().branch_children;
+    let caps = source.index_capabilities();
+    let indexed = caps.branch_children && (!summaries || caps.branch_summaries);
     let mut by_parent = FxHashMap::<_, Vec<_>>::default();
     if !indexed {
         source.for_each_node(&mut |n| {
-            if let Some(parent) = n.branch_parent {
+            let parent = if summaries {
+                n.hierarchy_parent()
+            } else {
+                n.branch_parent
+            };
+            if let Some(parent) = parent {
                 by_parent.entry(parent).or_default().push(n.id);
             }
         });
@@ -235,6 +250,9 @@ pub(crate) fn descendants(source: &dyn GraphSource, roots: &[NodeId]) -> Vec<Nod
             ids.push(id);
             if indexed {
                 source.for_each_branch_child(Some(id), &mut |child| stack.push(child));
+                if summaries {
+                    source.for_each_branch_summary_child(id, &mut |child| stack.push(child));
+                }
             } else if let Some(children) = by_parent.remove(&id) {
                 stack.extend(children);
             }

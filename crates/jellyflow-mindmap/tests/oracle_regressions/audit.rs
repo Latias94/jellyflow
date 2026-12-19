@@ -226,7 +226,7 @@ fn reused_template_cannot_override_pending_layout_or_visibility() {
     new_node.sizing = NodeSizing::fixed_width(100.);
     let cmd = Cmd::InsertChild {
         parent: id(1),
-        new_node,
+        new_node: new_node.clone(),
         side: Some(Left),
     };
     let policy = MindmapPolicy::default();
@@ -240,6 +240,8 @@ fn reused_template_cannot_override_pending_layout_or_visibility() {
         &cmd,
         |_| {
             let mut template = frame(99, 98).with_branch_layout(Mode::TopDown);
+            template.branch_summary = Some(BranchSummary::new(id(98), [id(97)]));
+            template.branch_connector = Some(BranchConnectorStyle::new());
             template.hidden = true;
             template.branch_offset = CanvasPoint::new(78., 23.);
             template
@@ -252,6 +254,8 @@ fn reused_template_cannot_override_pending_layout_or_visibility() {
     assert_eq!(n.sizing, new_node.sizing);
     assert_eq!(n.origin, new_node.origin);
     assert_eq!(n.container, new_node.container);
+    assert_eq!(n.branch_connector, new_node.branch_connector);
+    assert_eq!(n.branch_summary, new_node.branch_summary.as_ref());
     assert_eq!(n.branch_parent, expected.branch_parent);
     assert_eq!(n.sibling_order, expected.sibling_order);
     assert_eq!(n.branch_side, expected.branch_side);

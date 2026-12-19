@@ -11,6 +11,7 @@ mod ordering;
 mod planner;
 mod policy;
 mod queries;
+mod theme;
 
 pub use collector::*;
 pub use command::*;
@@ -21,3 +22,4 @@ pub use ordering::document_slot;
 pub use planner::plan_mindmap_command;
 pub use policy::*;
 pub use queries::*;
+pub use theme::*;

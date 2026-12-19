@@ -39,8 +39,11 @@ impl CollectorTarget {
         let parent = if source.node(self.parent).is_some() {
             self.parent
         } else {
-            self.fallback_root
-                .filter(|&id| source.node(id).is_some_and(|n| n.branch_parent.is_none()))?
+            self.fallback_root.filter(|&id| {
+                source
+                    .node(id)
+                    .is_some_and(|n| n.hierarchy_parent().is_none())
+            })?
         };
         let mut index = BranchIndex::new(source, policy, Measurements::Authored);
         let split = index.splits(Some(parent));

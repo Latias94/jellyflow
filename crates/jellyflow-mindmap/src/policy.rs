@@ -1,12 +1,22 @@
 use jellyflow::{BranchLayoutMode, CanvasSize};
-use jellyflow_layout::{ContainerFitOptions, LayoutSpacing};
+use jellyflow_layout::{ContainerFitOptions, LayoutSpacing, RadialOptions};
 use serde::{Deserialize, Serialize};
+
+/// Placement algorithm shared by document edits and view-local compaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum MindmapLayoutStrategy {
+    #[default]
+    Tree,
+    Radial(RadialOptions),
+}
 
 /// Stateless editor defaults. Authored choices belong to the graph's nodes.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct MindmapPolicy {
     pub default_layout: BranchLayoutMode,
+    pub layout_strategy: MindmapLayoutStrategy,
     pub spacing: LayoutSpacing,
     pub default_card_size: CanvasSize,
     pub blank_drag: BlankDragBehavior,
@@ -18,6 +28,7 @@ impl Default for MindmapPolicy {
     fn default() -> Self {
         Self {
             default_layout: BranchLayoutMode::Bilateral,
+            layout_strategy: MindmapLayoutStrategy::Tree,
             spacing: LayoutSpacing {
                 nodesep: 34.,
                 ranksep: 86.,
@@ -29,6 +40,13 @@ impl Default for MindmapPolicy {
             compute_edge_routes: false,
             balance_on_first_attach: true,
         }
+    }
+}
+impl MindmapPolicy {
+    #[must_use]
+    pub fn with_layout_strategy(mut self, strategy: MindmapLayoutStrategy) -> Self {
+        self.layout_strategy = strategy;
+        self
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,673 @@
+//! Serializable mindmap styles. Colors use straight alpha and sRGB byte channels.
+use crate::MindmapLayoutStrategy;
+use jellyflow::{
+    BranchAttachment, BranchLayoutMode, EdgeRoute, FloatingStrategy, GraphSource, NodeId,
+    StructuralConnectorMode,
+};
+use jellyflow_layout::RadialOptions;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ThemeColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl ThemeColor {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self::rgba(r, g, b, 255)
+    }
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+    /// An opaque color from 0xRRGGBB.
+    pub const fn from_hex(hex: u32) -> Self {
+        let [_, r, g, b] = hex.to_be_bytes();
+        Self::rgb(r, g, b)
+    }
+    /// RGB channels packed as 0xRRGGBB, omitting alpha.
+    pub const fn to_hex(self) -> u32 {
+        u32::from_be_bytes([0, self.r, self.g, self.b])
+    }
+    #[must_use]
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self { a, ..self }
+    }
+    #[must_use]
+    pub fn mix(self, other: Self, t: f32) -> Self {
+        let t = bounded(t, 0., 1., 0.);
+        let blend = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Self::rgba(
+            blend(self.r, other.r),
+            blend(self.g, other.g),
+            blend(self.b, other.b),
+            blend(self.a, other.a),
+        )
+    }
+    #[must_use]
+    pub fn lighten(self, t: f32) -> Self {
+        self.mix(Self::rgba(255, 255, 255, self.a), t)
+    }
+    #[must_use]
+    pub fn darken(self, t: f32) -> Self {
+        self.mix(Self::rgba(0, 0, 0, self.a), t)
+    }
+    pub fn to_f32_rgba(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a].map(|v| f32::from(v) / 255.)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum NodeShape {
+    RoundedRect { radius_px: f32 },
+    Pill,
+    Underline,
+    Borderless,
+    Card,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ThemeGridKind {
+    None,
+    Dots,
+    Lines,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CanvasSurfaceStyle {
+    pub background: ThemeColor,
+    pub grid_kind: ThemeGridKind,
+    pub grid_color: ThemeColor,
+    pub dark: bool,
+}
+
+impl CanvasSurfaceStyle {
+    pub const fn new(background: ThemeColor, dark: bool) -> Self {
+        Self {
+            background,
+            grid_kind: ThemeGridKind::None,
+            grid_color: background,
+            dark,
+        }
+    }
+    #[must_use]
+    pub const fn with_grid(mut self, kind: ThemeGridKind, color: ThemeColor) -> Self {
+        self.grid_kind = kind;
+        self.grid_color = color;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum BranchColorMode {
+    RainbowByRootBranch,
+    Monochrome,
+    ByDepth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BranchStrokeStyle {
+    pub route: EdgeRoute,
+    pub attachment: BranchAttachment,
+    pub root_width_px: f32,
+    pub min_width_px: f32,
+    /// Multiplier per level after the first.
+    pub depth_decay: f32,
+    /// End width as a fraction of start width, subject to the minimum.
+    pub taper_ratio: f32,
+    pub color_mode: BranchColorMode,
+}
+
+impl BranchStrokeStyle {
+    pub const fn new(route: EdgeRoute, attachment: BranchAttachment) -> Self {
+        Self {
+            route,
+            attachment,
+            root_width_px: 3.,
+            min_width_px: 1.5,
+            depth_decay: 0.8,
+            taper_ratio: 1.,
+            color_mode: BranchColorMode::RainbowByRootBranch,
+        }
+    }
+    #[must_use]
+    pub const fn with_widths(mut self, root: f32, min: f32, decay: f32, taper: f32) -> Self {
+        self.root_width_px = root;
+        self.min_width_px = min;
+        self.depth_decay = decay;
+        self.taper_ratio = taper;
+        self
+    }
+    #[must_use]
+    pub const fn with_color_mode(mut self, mode: BranchColorMode) -> Self {
+        self.color_mode = mode;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LevelNodeStyle {
+    pub shape: NodeShape,
+    pub font_size_px: f32,
+    pub font_weight: u16,
+    pub padding_x_px: f32,
+    pub padding_y_px: f32,
+    pub border_width_px: f32,
+    pub fill: Option<ThemeColor>,
+    pub border: Option<ThemeColor>,
+    pub text: Option<ThemeColor>,
+    /// Amount of branch color mixed into the card surface.
+    pub fill_tint_alpha: u8,
+}
+
+impl LevelNodeStyle {
+    pub const fn new(shape: NodeShape, font_size_px: f32, font_weight: u16) -> Self {
+        Self {
+            shape,
+            font_size_px,
+            font_weight,
+            padding_x_px: 12.,
+            padding_y_px: 7.,
+            border_width_px: 1.,
+            fill: None,
+            border: None,
+            text: None,
+            fill_tint_alpha: 0,
+        }
+    }
+    #[must_use]
+    pub const fn with_padding(mut self, x: f32, y: f32) -> Self {
+        self.padding_x_px = x;
+        self.padding_y_px = y;
+        self
+    }
+    #[must_use]
+    pub const fn with_tint(mut self, alpha: u8) -> Self {
+        self.fill_tint_alpha = alpha;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MindmapSkeleton {
+    pub name: String,
+    pub default_layout: BranchLayoutMode,
+    pub layout_strategy: MindmapLayoutStrategy,
+    pub branch: BranchStrokeStyle,
+    /// Root first. The last entry also styles all deeper descendants.
+    pub levels: Vec<LevelNodeStyle>,
+    pub reference_route: EdgeRoute,
+    pub reference_dashed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ColorPalette {
+    pub name: String,
+    pub surface: CanvasSurfaceStyle,
+    pub root_fill: ThemeColor,
+    pub root_text: ThemeColor,
+    pub root_border: ThemeColor,
+    pub branch_colors: Vec<ThemeColor>,
+    pub neutral_trunk: ThemeColor,
+    pub text_primary: ThemeColor,
+    pub text_secondary: ThemeColor,
+    pub card_surface: ThemeColor,
+    pub card_border: ThemeColor,
+    pub reference_edge: ThemeColor,
+    pub accent: ThemeColor,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MindmapTheme {
+    pub skeleton: MindmapSkeleton,
+    pub palette: ColorPalette,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ResolvedEdgeTheme {
+    pub start_color: ThemeColor,
+    pub end_color: ThemeColor,
+    pub start_width_px: f32,
+    pub end_width_px: f32,
+    pub is_tapered: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ResolvedNodeTheme {
+    pub shape: NodeShape,
+    pub fill: ThemeColor,
+    pub border: ThemeColor,
+    pub text: ThemeColor,
+    pub accent: ThemeColor,
+    pub font_size_px: f32,
+    pub font_weight: u16,
+    pub padding_x_px: f32,
+    pub padding_y_px: f32,
+    pub border_width_px: f32,
+    pub radius_px: f32,
+    pub underlined: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ResolvedSummaryTheme {
+    pub stroke_color: ThemeColor,
+    pub stroke_width_px: f32,
+    pub node: ResolvedNodeTheme,
+}
+
+/// Position among all ordinary children of the document root, across both wings.
+/// A first-level summary shares the color of its first target in document order.
+pub fn document_root_branch_index<S: GraphSource + ?Sized>(
+    source: &S,
+    root_branch: NodeId,
+) -> Option<usize> {
+    let branch = source.node(root_branch)?;
+    let root = branch.hierarchy_parent()?;
+    if source.node(root)?.hierarchy_parent().is_some() {
+        return None;
+    }
+    let first = match branch.branch_summary {
+        Some(range) => {
+            range
+                .targets
+                .iter()
+                .filter_map(|&id| source.node(id).map(|n| (n.sibling_order, id)))
+                .min()?
+                .1
+        }
+        None => root_branch,
+    };
+    let mut result = None;
+    let mut index = 0;
+    source.for_each_branch_child(Some(root), &mut |id| {
+        if id == first {
+            result = Some(index);
+        }
+        index += 1;
+    });
+    result
+}
+
+fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+impl MindmapTheme {
+    pub fn compose(skeleton: MindmapSkeleton, palette: ColorPalette) -> Self {
+        Self { skeleton, palette }
+    }
+    pub fn structural_connector_mode(&self) -> StructuralConnectorMode {
+        let branch = self.skeleton.branch;
+        StructuralConnectorMode::derived_with_attachment(branch.route, branch.attachment)
+    }
+    pub fn layout_strategy(&self) -> MindmapLayoutStrategy {
+        self.skeleton.layout_strategy
+    }
+    pub fn resolve_branch_color(&self, index: usize) -> ThemeColor {
+        let colors = &self.palette.branch_colors;
+        if colors.is_empty() || self.skeleton.branch.color_mode == BranchColorMode::Monochrome {
+            self.palette.neutral_trunk
+        } else {
+            colors[index % colors.len()]
+        }
+    }
+    fn accent(&self, depth: u16, index: Option<usize>) -> ThemeColor {
+        if depth == 0 {
+            return self.palette.accent;
+        }
+        match self.skeleton.branch.color_mode {
+            BranchColorMode::ByDepth => self.resolve_branch_color(usize::from(depth - 1)),
+            _ => index.map_or(self.palette.neutral_trunk, |i| self.resolve_branch_color(i)),
+        }
+    }
+    pub fn resolve_edge_style(
+        &self,
+        branch_depth: u16,
+        root_branch_index: usize,
+    ) -> ResolvedEdgeTheme {
+        let style = self.skeleton.branch;
+        let min = bounded(style.min_width_px, 0.1, 128., 1.);
+        let root = bounded(style.root_width_px, min, 128., min);
+        let decay = bounded(style.depth_decay, 0., 1., 1.);
+        let taper = bounded(style.taper_ratio, 0., 1., 1.);
+        let depth = branch_depth.max(1);
+        let start = (root * decay.powi(i32::from(depth - 1))).max(min);
+        let end = (start * taper).max(min);
+        let color = self.accent(depth, Some(root_branch_index));
+        ResolvedEdgeTheme {
+            start_color: color,
+            end_color: color,
+            start_width_px: start,
+            end_width_px: end,
+            is_tapered: end < start,
+        }
+    }
+    pub fn resolve_node_style(
+        &self,
+        branch_depth: u16,
+        root_branch_index: Option<usize>,
+    ) -> ResolvedNodeTheme {
+        let levels = &self.skeleton.levels;
+        let style = levels
+            .get(usize::from(branch_depth))
+            .or_else(|| levels.last())
+            .copied()
+            .unwrap_or(LevelNodeStyle::new(NodeShape::Card, 15., 500));
+        let p = &self.palette;
+        let accent = self.accent(branch_depth, root_branch_index);
+        let font_size_px = bounded(style.font_size_px, 1., 512., 15.);
+        let padding_y_px = bounded(style.padding_y_px, 0., 512., 0.);
+        let radius_px = match style.shape {
+            NodeShape::RoundedRect { radius_px } => bounded(radius_px, 0., 1024., 0.),
+            NodeShape::Pill => font_size_px * 0.5 + padding_y_px,
+            NodeShape::Card => 8.,
+            _ => 0.,
+        };
+        let shape = match style.shape {
+            NodeShape::RoundedRect { .. } => NodeShape::RoundedRect { radius_px },
+            shape => shape,
+        };
+        let transparent = matches!(shape, NodeShape::Underline | NodeShape::Borderless);
+        let (fill, border, text) = if branch_depth == 0 {
+            (p.root_fill, p.root_border, p.root_text)
+        } else {
+            let fill = p
+                .card_surface
+                .mix(accent, f32::from(style.fill_tint_alpha) / 255.);
+            let border = if shape == NodeShape::Card {
+                p.card_border
+            } else {
+                accent
+            };
+            (fill, border, p.text_primary)
+        };
+        let clear = ThemeColor::rgba(0, 0, 0, 0);
+        ResolvedNodeTheme {
+            shape,
+            fill: if transparent {
+                clear
+            } else {
+                style.fill.unwrap_or(fill)
+            },
+            border: if transparent {
+                clear
+            } else {
+                style.border.unwrap_or(border)
+            },
+            text: style.text.unwrap_or(text),
+            accent,
+            font_size_px,
+            font_weight: style.font_weight.clamp(1, 1000),
+            padding_x_px: bounded(style.padding_x_px, 0., 512., 0.),
+            padding_y_px,
+            border_width_px: if transparent {
+                0.
+            } else {
+                bounded(style.border_width_px, 0., 128., 0.)
+            },
+            radius_px,
+            underlined: shape == NodeShape::Underline,
+        }
+    }
+    pub fn resolve_summary_style(
+        &self,
+        branch_depth: u16,
+        root_branch_index: Option<usize>,
+    ) -> ResolvedSummaryTheme {
+        let node = self.resolve_node_style(branch_depth, root_branch_index);
+        let edge = self.resolve_edge_style(branch_depth, root_branch_index.unwrap_or_default());
+        ResolvedSummaryTheme {
+            stroke_color: node.accent,
+            stroke_width_px: edge.end_width_px,
+            node,
+        }
+    }
+    pub fn organic_underline_light() -> Self {
+        Self::compose(
+            MindmapSkeleton::organic_underline(),
+            ColorPalette::botanical_light(),
+        )
+    }
+    pub fn organic_underline_dark() -> Self {
+        Self::compose(
+            MindmapSkeleton::organic_underline(),
+            ColorPalette::midnight_dark(),
+        )
+    }
+    pub fn balanced_rainbow() -> Self {
+        Self::compose(
+            MindmapSkeleton::balanced_pills(),
+            ColorPalette::nordic_light(),
+        )
+    }
+    pub fn structured_study() -> Self {
+        Self::compose(
+            MindmapSkeleton::structured_fork(),
+            ColorPalette::nordic_light(),
+        )
+    }
+    pub fn org_chart_clean() -> Self {
+        Self::compose(MindmapSkeleton::org_chart(), ColorPalette::monochrome_ink())
+    }
+    pub fn radial_bloom_dark() -> Self {
+        Self::compose(
+            MindmapSkeleton::radial_bloom(),
+            ColorPalette::midnight_dark(),
+        )
+    }
+}
+
+fn curve(curvature: f32) -> EdgeRoute {
+    EdgeRoute::MindmapBranch {
+        curvature,
+        underline: false,
+    }
+}
+
+fn root_style(shape: NodeShape) -> LevelNodeStyle {
+    LevelNodeStyle::new(shape, 24., 700).with_padding(24., 13.)
+}
+
+impl MindmapSkeleton {
+    pub fn new(
+        name: impl Into<String>,
+        default_layout: BranchLayoutMode,
+        branch: BranchStrokeStyle,
+        levels: Vec<LevelNodeStyle>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            default_layout,
+            layout_strategy: MindmapLayoutStrategy::Tree,
+            branch,
+            levels,
+            reference_route: EdgeRoute::bezier(),
+            reference_dashed: true,
+        }
+    }
+    #[must_use]
+    pub fn with_layout_strategy(mut self, strategy: MindmapLayoutStrategy) -> Self {
+        self.layout_strategy = strategy;
+        self
+    }
+    pub fn organic_underline() -> Self {
+        Self::new(
+            "Organic Underline",
+            BranchLayoutMode::Bilateral,
+            BranchStrokeStyle::new(curve(0.52), BranchAttachment::bottom_underline(1))
+                .with_widths(5.5, 1.8, 0.74, 0.68),
+            vec![
+                root_style(NodeShape::Pill),
+                LevelNodeStyle::new(NodeShape::Underline, 19., 650).with_padding(10., 7.),
+                LevelNodeStyle::new(NodeShape::Underline, 15., 500).with_padding(8., 5.),
+            ],
+        )
+    }
+    pub fn balanced_pills() -> Self {
+        Self::new(
+            "Balanced Pills",
+            BranchLayoutMode::Bilateral,
+            BranchStrokeStyle::new(curve(0.45), BranchAttachment::bottom_underline(2))
+                .with_widths(4., 1.6, 0.78, 0.85),
+            vec![
+                root_style(NodeShape::Pill),
+                LevelNodeStyle::new(NodeShape::RoundedRect { radius_px: 12. }, 18., 600)
+                    .with_padding(16., 9.)
+                    .with_tint(36),
+                LevelNodeStyle::new(NodeShape::Underline, 15., 500).with_padding(8., 5.),
+            ],
+        )
+    }
+    pub fn structured_fork() -> Self {
+        Self::new(
+            "Structured Fork",
+            BranchLayoutMode::Bilateral,
+            BranchStrokeStyle::new(EdgeRoute::fork_spine(), BranchAttachment::SideCenter)
+                .with_widths(2.5, 1.5, 0.85, 1.)
+                .with_color_mode(BranchColorMode::ByDepth),
+            vec![
+                root_style(NodeShape::Card),
+                LevelNodeStyle::new(NodeShape::Card, 17., 600)
+                    .with_padding(16., 10.)
+                    .with_tint(20),
+                LevelNodeStyle::new(NodeShape::Card, 15., 450),
+            ],
+        )
+    }
+    pub fn org_chart() -> Self {
+        let shape = NodeShape::RoundedRect { radius_px: 8. };
+        Self::new(
+            "Org Chart",
+            BranchLayoutMode::TopDown,
+            BranchStrokeStyle::new(EdgeRoute::fork_spine(), BranchAttachment::SideCenter)
+                .with_widths(2., 1.5, 0.9, 1.)
+                .with_color_mode(BranchColorMode::Monochrome),
+            vec![
+                root_style(shape),
+                LevelNodeStyle::new(shape, 17., 600).with_padding(18., 10.),
+                LevelNodeStyle::new(shape, 15., 500),
+            ],
+        )
+    }
+    pub fn radial_bloom() -> Self {
+        Self::new(
+            "Radial Bloom",
+            BranchLayoutMode::Bilateral,
+            BranchStrokeStyle::new(
+                curve(0.35),
+                BranchAttachment::Floating(FloatingStrategy::RectIntersection),
+            )
+            .with_widths(5., 1.6, 0.75, 0.65),
+            vec![
+                root_style(NodeShape::Pill),
+                LevelNodeStyle::new(NodeShape::RoundedRect { radius_px: 14. }, 18., 650)
+                    .with_padding(16., 9.)
+                    .with_tint(32),
+                LevelNodeStyle::new(NodeShape::Borderless, 15., 500).with_padding(6., 4.),
+            ],
+        )
+        .with_layout_strategy(MindmapLayoutStrategy::Radial(RadialOptions::default()))
+    }
+}
+
+impl ColorPalette {
+    pub fn nordic_light() -> Self {
+        let rgb = ThemeColor::from_hex;
+        Self {
+            name: "Nordic Light".into(),
+            surface: CanvasSurfaceStyle::new(rgb(0xf6f8fc), false)
+                .with_grid(ThemeGridKind::Dots, rgb(0xdce3ef)),
+            root_fill: rgb(0x253957),
+            root_text: rgb(0xffffff),
+            root_border: rgb(0x192e4c),
+            branch_colors: [0x3975cb, 0x078d86, 0xd57538, 0x8b61bc, 0xc75477, 0x619435]
+                .map(rgb)
+                .into(),
+            neutral_trunk: rgb(0x73849e),
+            text_primary: rgb(0x182a43),
+            text_secondary: rgb(0x50617b),
+            card_surface: rgb(0xffffff),
+            card_border: rgb(0xcdd7e7),
+            reference_edge: rgb(0x8274a9),
+            accent: rgb(0x3269c5),
+        }
+    }
+    pub fn botanical_light() -> Self {
+        let rgb = ThemeColor::from_hex;
+        Self {
+            name: "Botanical Light".into(),
+            surface: CanvasSurfaceStyle::new(rgb(0xfafbf4), false),
+            root_fill: rgb(0x204d40),
+            root_text: rgb(0xf9fff5),
+            root_border: rgb(0x173f35),
+            branch_colors: [0x328264, 0xc5663e, 0x648736, 0x367fa0, 0xb24d69, 0x8971b0]
+                .map(rgb)
+                .into(),
+            neutral_trunk: rgb(0x718c79),
+            text_primary: rgb(0x1f382b),
+            text_secondary: rgb(0x536b5b),
+            card_surface: rgb(0xfffffa),
+            card_border: rgb(0xd3dfcd),
+            reference_edge: rgb(0x977256),
+            accent: rgb(0x187553),
+        }
+    }
+    pub fn midnight_dark() -> Self {
+        let rgb = ThemeColor::from_hex;
+        Self {
+            name: "Midnight Dark".into(),
+            surface: CanvasSurfaceStyle::new(rgb(0x101623), true)
+                .with_grid(ThemeGridKind::Dots, rgb(0x273347)),
+            root_fill: rgb(0xb8ceff),
+            root_text: rgb(0x101831),
+            root_border: rgb(0xd4e4ff),
+            branch_colors: [0x87b5ff, 0x67d4b3, 0xffb272, 0xc69efa, 0xff92b2, 0xcbdf7c]
+                .map(rgb)
+                .into(),
+            neutral_trunk: rgb(0x899dbb),
+            text_primary: rgb(0xf1f5ff),
+            text_secondary: rgb(0xbdcbe3),
+            card_surface: rgb(0x1b2538),
+            card_border: rgb(0x42526c),
+            reference_edge: rgb(0xc4aadf),
+            accent: rgb(0x96caff),
+        }
+    }
+    pub fn monochrome_ink() -> Self {
+        let rgb = ThemeColor::from_hex;
+        Self {
+            name: "Monochrome Ink".into(),
+            surface: CanvasSurfaceStyle::new(rgb(0xf9f9f9), false),
+            root_fill: rgb(0x232323),
+            root_text: rgb(0xffffff),
+            root_border: rgb(0x151515),
+            branch_colors: vec![rgb(0x545454)],
+            neutral_trunk: rgb(0x545454),
+            text_primary: rgb(0x232323),
+            text_secondary: rgb(0x616161),
+            card_surface: rgb(0xffffff),
+            card_border: rgb(0xc9c9c9),
+            reference_edge: rgb(0x808080),
+            accent: rgb(0x333333),
+        }
+    }
+}

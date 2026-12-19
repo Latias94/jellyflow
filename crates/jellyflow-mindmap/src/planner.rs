@@ -4,8 +4,8 @@ use crate::{
     SiblingPosition, draft::Draft, ordering::*, queries::solve,
 };
 use jellyflow::{
-    BranchSide as Side, CanvasPoint, ChangeBatch, DropIntent, DropRequest, GraphChange as Change,
-    GraphSource, NodeId, StoreError,
+    BranchSide as Side, BranchSummary, CanvasPoint, ChangeBatch, DropIntent, DropRequest,
+    GraphChange as Change, GraphSource, NodeId, StoreError,
 };
 use jellyflow_layout::{LayoutApplyOptions, LayoutGeometry, LayoutScratch};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -44,6 +44,8 @@ enum Slot {
     First,
     Append,
     Between(Option<NodeId>, Option<NodeId>),
+    // Keep the exact document slot and let the summary group determine the wing.
+    AutoSibling(NodeId, SiblingPosition),
 }
 
 pub(crate) fn prepare<'a>(
@@ -79,7 +81,7 @@ pub(crate) fn prepare<'a>(
             parent,
             new_node,
             side,
-        } => e.insert(*new_node, *parent, *side, Slot::Append)?,
+        } => e.insert(new_node, *parent, *side, Slot::Append)?,
         Command::InsertSibling {
             anchor,
             position,
@@ -87,17 +89,68 @@ pub(crate) fn prepare<'a>(
             side,
         } => {
             let n = facts(source, *anchor)?;
+            if n.branch_summary.is_some() {
+                return Err(Error::Invalid("an attached summary has no sibling slot"));
+            }
             if let Some(parent) = n.branch_parent {
-                let (before, after) = match position {
-                    SiblingPosition::Before => (None, Some(*anchor)),
-                    SiblingPosition::After => (Some(*anchor), None),
+                let mut grouped = false;
+                if n.branch_side == Side::Auto && side.is_none_or(|s| s == Side::Auto) {
+                    e.draft
+                        .for_each_summary_for_target(*anchor, &mut |_| grouped = true);
+                }
+                let slot = match position {
+                    _ if grouped => Slot::AutoSibling(*anchor, *position),
+                    SiblingPosition::Before => Slot::Between(None, Some(*anchor)),
+                    SiblingPosition::After => Slot::Between(Some(*anchor), None),
                 };
-                e.insert(*new_node, parent, *side, Slot::Between(before, after))?;
+                e.insert(new_node, parent, *side, slot)?;
+                e.enroll_sibling(parent, new_node.id)?;
             } else {
                 // Enter on the document root always opens the first document slot,
                 // including when the previous first child is hidden or on another wing.
-                e.insert(*new_node, *anchor, *side, Slot::First)?;
+                e.insert(new_node, *anchor, *side, Slot::First)?;
             }
+        }
+        Command::AddSummary {
+            parent,
+            targets,
+            node,
+        } => {
+            e.touch(*parent)?;
+            let spec = node
+                .clone()
+                .with_branch_summary(BranchSummary::new(*parent, targets.iter().copied()));
+            e.draft.add(&spec, facts(source, *parent)?.pos)?;
+            e.record_creation(spec)?;
+        }
+        Command::UpdateSummary { summary, targets } => {
+            if targets.is_empty() {
+                return Err(Error::Invalid("a summary requires at least one target"));
+            }
+            let range = attached_summary(source, *summary)?;
+            e.touch(range.parent)?;
+            e.set_summary(
+                *summary,
+                Some(BranchSummary::new(range.parent, targets.iter().copied())),
+            )?;
+        }
+        Command::DetachSummary { summary } => {
+            let range = attached_summary(source, *summary)?;
+            e.touch(range.parent)?;
+            e.set_summary(*summary, None)?;
+            e.plan
+                .preview_positions
+                .insert(*summary, facts(source, *summary)?.pos);
+        }
+        Command::SetBranchConnector { node, connector } => {
+            e.draft.set_connector(*node, *connector)?;
+            e.plan.changes.push(Change::SetBranchConnector {
+                node: *node,
+                connector: *connector,
+            });
+            e.plan
+                .preview_positions
+                .insert(*node, facts(source, *node)?.pos);
         }
         Command::Drop(r) => e.drop_nodes(r, scratch)?,
         Command::Indent { nodes } | Command::Outdent { nodes } => {
@@ -154,12 +207,20 @@ pub(crate) fn prepare<'a>(
             }
         }
     }
-    e.plan
-        .affected_roots
-        .retain(|&id| e.draft.node(id).is_some_and(|n| n.branch_parent.is_none()));
+    e.plan.affected_roots.retain(|&id| {
+        e.draft
+            .node(id)
+            .is_some_and(|n| n.hierarchy_parent().is_none())
+    });
     e.plan.affected_roots.sort_unstable();
     e.plan.affected_roots.dedup();
     Ok((e.draft, e.plan))
+}
+
+fn attached_summary(source: &dyn GraphSource, id: NodeId) -> Result<&BranchSummary> {
+    facts(source, id)?
+        .branch_summary
+        .ok_or(Error::Invalid("expected an attached summary"))
 }
 
 impl Editor<'_, '_> {
@@ -168,16 +229,18 @@ impl Editor<'_, '_> {
         Ok(())
     }
     fn set_side(&mut self, node: NodeId, side: Side, locked: bool) -> Result<()> {
-        let n = self.draft.edit(node)?;
+        let n = facts(&self.draft, node)?;
         if n.branch_side != side {
-            n.branch_side = side;
+            let (parent, sibling_order) = (n.branch_parent, n.sibling_order);
+            self.draft.reparent(node, parent, sibling_order, side)?;
             self.plan.changes.push(Change::ReparentBranch {
                 node,
-                parent: n.branch_parent,
-                sibling_order: n.sibling_order,
+                parent,
+                sibling_order,
                 side: Some(side),
             });
         }
+        let n = self.draft.edit(node)?;
         if n.branch_side_locked != locked {
             n.branch_side_locked = locked;
             self.plan
@@ -218,7 +281,7 @@ impl Editor<'_, '_> {
         let mut changed = false;
         for (i, &id) in ids.iter().enumerate() {
             if facts(&self.draft, id)?.sibling_order != i as i64 * 10 {
-                self.draft.place(id, parent, i as i64 * 10)?;
+                self.draft.edit(id)?.sibling_order = i as i64 * 10;
                 changed = true;
             }
         }
@@ -233,7 +296,7 @@ impl Editor<'_, '_> {
     }
     fn insert(
         &mut self,
-        spec: PendingNodeSpec,
+        spec: &PendingNodeSpec,
         parent: NodeId,
         side: Option<Side>,
         at: Slot,
@@ -249,17 +312,73 @@ impl Editor<'_, '_> {
         }
         self.draft.add(spec, pos)?;
         self.attach(&[spec.id], Some(parent), side, at)?;
-        let n = facts(&self.draft, spec.id)?;
+        self.record_creation(spec.clone())
+    }
+    fn record_creation(&mut self, spec: PendingNodeSpec) -> Result<()> {
+        let id = spec.id;
+        let n = facts(&self.draft, id)?;
         self.plan.create_nodes.push(PendingNodePlacement {
             spec,
-            pos,
+            pos: n.pos,
             branch_parent: n.branch_parent,
             sibling_order: n.sibling_order,
             branch_side: n.branch_side,
             branch_side_locked: n.branch_side_locked,
+            branch_connector: n.branch_connector,
+            branch_summary: n.branch_summary.cloned(),
         });
-        self.plan.next_selection = Some(vec![spec.id]);
-        self.plan.edit_target = Some(spec.id);
+        self.plan.next_selection = Some(vec![id]);
+        self.plan.edit_target = Some(id);
+        Ok(())
+    }
+    fn set_summary(&mut self, node: NodeId, summary: Option<BranchSummary>) -> Result<()> {
+        self.draft.set_summary(node, summary.clone())?;
+        self.plan
+            .changes
+            .push(Change::SetBranchSummary { node, summary });
+        Ok(())
+    }
+    fn enroll_sibling(&mut self, parent: NodeId, node: NodeId) -> Result<()> {
+        let mut owners = Vec::new();
+        self.draft
+            .for_each_branch_summary_child(parent, &mut |id| owners.push(id));
+        if owners.is_empty() {
+            return Ok(());
+        }
+        // Insertion normalizes orders across both wings, including hidden siblings.
+        let inserted = facts(&self.draft, node)?;
+        let (order, side) = (inserted.sibling_order, inserted.branch_side);
+        for owner in owners {
+            let range = attached_summary(&self.draft, owner)?;
+            let mut targets = Vec::with_capacity(range.targets.len() + 1);
+            let mut wing = Side::Auto;
+            for &id in &range.targets {
+                let n = facts(&self.draft, id)?;
+                if n.branch_side != Side::Auto {
+                    wing = n.branch_side;
+                }
+                targets.push((n.sibling_order, id));
+            }
+            // Unpersisted ranges still occupy a visible wing. A sibling on
+            // the opposite wing can share their document interval.
+            if wing == Side::Auto
+                && self.branches.splits(Some(parent))
+                && let Some(&target) = range.targets.first()
+            {
+                wing = self.branches.side_of(target).unwrap_or(Side::Auto);
+            }
+            if wing != Side::Auto && side != Side::Auto && wing != side {
+                continue;
+            }
+            if targets.iter().any(|&(key, _)| key < order)
+                && targets.iter().any(|&(key, _)| key > order)
+            {
+                targets.push((order, node));
+                targets.sort_unstable();
+                let range = BranchSummary::new(parent, targets.into_iter().map(|(_, id)| id));
+                self.set_summary(owner, Some(range))?;
+            }
+        }
         Ok(())
     }
     fn reparent(
@@ -270,8 +389,7 @@ impl Editor<'_, '_> {
         side: Side,
         locked: bool,
     ) -> Result<()> {
-        self.draft.place(node, parent, sibling_order)?;
-        self.draft.edit(node)?.branch_side = side;
+        self.draft.reparent(node, parent, sibling_order, side)?;
         self.plan.changes.push(Change::ReparentBranch {
             node,
             parent,
@@ -314,6 +432,12 @@ impl Editor<'_, '_> {
         list.retain(|id| !moving.contains(id));
         let index = match at {
             Slot::First => 0,
+            Slot::AutoSibling(anchor, position) => {
+                list.iter()
+                    .position(|&id| id == anchor)
+                    .ok_or(Error::Invalid("missing sibling slot"))?
+                    + usize::from(position == SiblingPosition::After)
+            }
             _ => slot(&self.branches, &list, wing, before, after),
         };
         for (i, &node) in ids.iter().enumerate() {
@@ -628,7 +752,7 @@ impl Editor<'_, '_> {
             self.touch(id)?;
         }
         let candidates = match mode {
-            BranchDeleteMode::DeleteSubtree => descendants(&self.draft, nodes),
+            BranchDeleteMode::DeleteSubtree => branch_subtree(&self.draft, nodes),
             BranchDeleteMode::PromoteChildren => nodes.to_vec(),
         };
         for id in candidates {

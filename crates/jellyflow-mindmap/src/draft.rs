@@ -1,10 +1,24 @@
 //! Sparse node overlay for speculative edits. No payload or edge copies.
-use crate::{MindmapError, PendingNodeSpec};
+use crate::{MindmapError, PendingNodeSpec, ordering::ancestry};
 use jellyflow::{
-    CanvasPoint, EdgeFacts, EdgeId, GraphId, GraphIndexCapabilities, GraphRevisions, GraphSource,
-    NodeFacts, NodeId, StoreError,
+    BranchConnectorStyle, BranchSide, BranchSummary, CanvasPoint, EdgeFacts, EdgeId, GraphId,
+    GraphIndexCapabilities, GraphRevisions, GraphSource, GraphValidationError, NodeFacts, NodeId,
+    StoreError,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
+
+type SummaryIndex = FxHashMap<NodeId, BTreeSet<NodeId>>;
+
+fn summary_owners(indexed: bool, visit: impl FnOnce(&mut dyn FnMut(NodeId))) -> BTreeSet<NodeId> {
+    let mut ids = BTreeSet::new();
+    if indexed {
+        visit(&mut |owner| {
+            ids.insert(owner);
+        });
+    }
+    ids
+}
 
 pub(crate) struct Draft<'a> {
     base: &'a dyn GraphSource,
@@ -13,18 +27,36 @@ pub(crate) struct Draft<'a> {
     // Indexed sources need only the lists rewritten by this command.
     lists: FxHashMap<Option<NodeId>, Vec<NodeId>>,
     added: Vec<NodeId>,
+    // NodeFacts borrows summaries. Own replacements separately and lend them on reads.
+    summaries: FxHashMap<NodeId, Option<BranchSummary>>,
+    summaries_by_parent: SummaryIndex,
+    summaries_by_target: SummaryIndex,
+    detached: BTreeSet<NodeId>,
 }
 impl<'a> Draft<'a> {
     pub fn new(base: &'a dyn GraphSource) -> Self {
         let mut lists = FxHashMap::default();
-        if !base.index_capabilities().branch_children {
+        let caps = base.index_capabilities();
+        let mut summaries_by_parent = SummaryIndex::default();
+        let mut summaries_by_target = SummaryIndex::default();
+        if !caps.branch_children || !caps.branch_summaries {
             // The default visitor scans the full graph on every child lookup.
             let mut groups = FxHashMap::<_, Vec<_>>::default();
             base.for_each_node(&mut |n| {
-                groups
-                    .entry(n.branch_parent)
-                    .or_default()
-                    .push((n.sibling_order, n.id));
+                if let Some(summary) = n.branch_summary {
+                    summaries_by_parent
+                        .entry(summary.parent)
+                        .or_default()
+                        .insert(n.id);
+                    for &target in &summary.targets {
+                        summaries_by_target.entry(target).or_default().insert(n.id);
+                    }
+                } else if !caps.branch_children {
+                    groups
+                        .entry(n.branch_parent)
+                        .or_default()
+                        .push((n.sibling_order, n.id));
+                }
             });
             for (parent, mut children) in groups {
                 children.sort_unstable();
@@ -37,9 +69,18 @@ impl<'a> Draft<'a> {
             deleted: Default::default(),
             lists,
             added: vec![],
+            summaries: Default::default(),
+            summaries_by_parent,
+            summaries_by_target,
+            detached: Default::default(),
         }
     }
     pub fn set_children(&mut self, parent: Option<NodeId>, ids: Vec<NodeId>) {
+        if parent.is_none() {
+            for id in &ids {
+                self.detached.remove(id);
+            }
+        }
         self.lists.insert(parent, ids);
     }
     pub fn edit(&mut self, id: NodeId) -> Result<&mut NodeFacts<'a>, MindmapError> {
@@ -53,18 +94,160 @@ impl<'a> Draft<'a> {
             }
         })
     }
-    pub fn place(
+    pub fn reparent(
         &mut self,
         id: NodeId,
         parent: Option<NodeId>,
         order: i64,
+        side: BranchSide,
     ) -> Result<(), MindmapError> {
+        let old = self.node(id).ok_or(StoreError::MissingNode(id))?;
+        if parent.is_some() && old.branch_summary.is_some() {
+            return Err(invalid_summary(id));
+        }
+        if old.branch_parent != parent
+            || (old.branch_side != BranchSide::Auto
+                && side != BranchSide::Auto
+                && old.branch_side != side)
+        {
+            self.prune(&FxHashSet::from_iter([id]), false);
+        }
         let n = self.edit(id)?;
         n.branch_parent = parent;
         n.sibling_order = order;
+        n.branch_side = side;
         Ok(())
     }
-    pub fn add(&mut self, spec: PendingNodeSpec, pos: CanvasPoint) -> Result<(), MindmapError> {
+    pub fn set_connector(
+        &mut self,
+        id: NodeId,
+        connector: Option<BranchConnectorStyle>,
+    ) -> Result<(), MindmapError> {
+        if connector.is_some_and(|style| !style.is_valid()) {
+            return Err(StoreError::InvalidGeometry.into());
+        }
+        self.edit(id)?.branch_connector = connector;
+        Ok(())
+    }
+
+    pub fn set_summary(
+        &mut self,
+        id: NodeId,
+        summary: Option<BranchSummary>,
+    ) -> Result<(), MindmapError> {
+        let node = self.node(id).ok_or(StoreError::MissingNode(id))?;
+        if let Some(range) = &summary {
+            if node.branch_parent.is_some() || !self.valid_range(id, range) {
+                return Err(invalid_summary(id));
+            }
+            if ancestry(self, range.parent)?.contains(&id) {
+                return Err(StoreError::BranchCycle {
+                    node: id,
+                    parent: range.parent,
+                }
+                .into());
+            }
+        }
+        self.replace_summary(id, summary);
+        Ok(())
+    }
+
+    // Match BranchSummary::valid_range, including Auto siblings in the range.
+    fn valid_range(&self, owner: NodeId, range: &BranchSummary) -> bool {
+        if range.parent == owner || range.targets.is_empty() || self.node(range.parent).is_none() {
+            return false;
+        }
+        let mut targets = FxHashSet::default();
+        let mut wing = BranchSide::Auto;
+        for &id in &range.targets {
+            let Some(n) = self.node(id) else { return false };
+            if id == owner || n.branch_parent != Some(range.parent) || !targets.insert(id) {
+                return false;
+            }
+            if n.branch_side != BranchSide::Auto {
+                if wing != BranchSide::Auto && wing != n.branch_side {
+                    return false;
+                }
+                wing = n.branch_side;
+            }
+        }
+        if targets.len() == 1 {
+            return true;
+        }
+        let mut remaining = targets.len();
+        let mut gap = false;
+        self.for_each_branch_child(Some(range.parent), &mut |id| {
+            if targets.contains(&id) {
+                remaining = remaining.saturating_sub(1);
+            } else if remaining > 0 && remaining < targets.len() {
+                gap |= self
+                    .node(id)
+                    .is_some_and(|n| n.branch_side == wing || n.branch_side == BranchSide::Auto);
+            }
+        });
+        remaining == 0 && !gap
+    }
+
+    fn replace_summary(&mut self, id: NodeId, next: Option<BranchSummary>) {
+        let old = self.node(id).and_then(|n| n.branch_summary.cloned());
+        if old.is_some() && next.is_none() {
+            self.detached.insert(id);
+        } else {
+            self.detached.remove(&id);
+        }
+        // Copy only affected buckets from indexed sources, once per command.
+        let base = self.base;
+        let indexed = base.index_capabilities().branch_summaries;
+        for (range, insert) in [(old.as_ref(), false), (next.as_ref(), true)] {
+            let Some(range) = range else { continue };
+            let update = |ids: &mut BTreeSet<NodeId>| {
+                if insert {
+                    ids.insert(id);
+                } else {
+                    ids.remove(&id);
+                }
+            };
+            let owners = self
+                .summaries_by_parent
+                .entry(range.parent)
+                .or_insert_with(|| {
+                    summary_owners(indexed, |f| {
+                        base.for_each_branch_summary_child(range.parent, f)
+                    })
+                });
+            update(owners);
+            for &target in &range.targets {
+                let owners = self.summaries_by_target.entry(target).or_insert_with(|| {
+                    summary_owners(indexed, |f| base.for_each_summary_for_target(target, f))
+                });
+                update(owners);
+            }
+        }
+        self.summaries.insert(id, next);
+    }
+
+    fn prune(&mut self, removed: &FxHashSet<NodeId>, deleting: bool) {
+        let mut affected = FxHashSet::default();
+        for &id in removed {
+            self.for_each_summary_for_target(id, &mut |owner| {
+                affected.insert(owner);
+            });
+            if deleting {
+                self.for_each_branch_summary_child(id, &mut |owner| {
+                    affected.insert(owner);
+                });
+            }
+        }
+        for &owner in affected.difference(removed) {
+            if let Some(mut summary) = self.node(owner).and_then(|n| n.branch_summary.cloned()) {
+                summary.targets.retain(|target| !removed.contains(target));
+                let detach =
+                    summary.targets.is_empty() || (deleting && removed.contains(&summary.parent));
+                self.replace_summary(owner, (!detach).then_some(summary));
+            }
+        }
+    }
+    pub fn add(&mut self, spec: &PendingNodeSpec, pos: CanvasPoint) -> Result<(), MindmapError> {
         let id = spec.id;
         if self.node(id).is_some() {
             return Err(StoreError::DuplicateNode(id).into());
@@ -89,9 +272,14 @@ impl<'a> Draft<'a> {
         n.container = spec.container;
         self.added.push(id);
         self.edits.insert(id, n);
+        self.set_connector(id, spec.branch_connector)?;
+        if spec.branch_summary.is_some() {
+            self.set_summary(id, spec.branch_summary.clone())?;
+        }
         Ok(())
     }
     pub fn remove(&mut self, removed: FxHashSet<NodeId>) -> Result<(), MindmapError> {
+        self.prune(&removed, true);
         // Deletion is the only edit in this command. Read membership from the
         // original index and resolve each deleted container chain once.
         let mut members = Vec::new();
@@ -135,7 +323,19 @@ impl<'a> Draft<'a> {
         self.deleted = removed;
         Ok(())
     }
+
+    fn overlay<'b>(&'b self, mut n: NodeFacts<'b>) -> NodeFacts<'b> {
+        if let Some(summary) = self.summaries.get(&n.id) {
+            n.branch_summary = summary.as_ref();
+        }
+        n
+    }
 }
+
+fn invalid_summary(id: NodeId) -> MindmapError {
+    StoreError::Validation(1, vec![GraphValidationError::InvalidBranchSummary(id)]).into()
+}
+
 impl GraphSource for Draft<'_> {
     fn source_id(&self) -> GraphId {
         self.base.source_id()
@@ -146,6 +346,7 @@ impl GraphSource for Draft<'_> {
     fn index_capabilities(&self) -> GraphIndexCapabilities {
         let mut indexes = self.base.index_capabilities();
         indexes.branch_children = true;
+        indexes.branch_summaries = true;
         indexes.container_children = false;
         indexes
     }
@@ -153,12 +354,19 @@ impl GraphSource for Draft<'_> {
         if self.deleted.contains(&id) {
             return None;
         }
-        self.edits.get(&id).cloned().or_else(|| self.base.node(id))
+        Some(
+            self.overlay(
+                self.edits
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| self.base.node(id))?,
+            ),
+        )
     }
     fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
         self.base.for_each_node(&mut |n| {
             if !self.deleted.contains(&n.id) {
-                f(self.edits.get(&n.id).cloned().unwrap_or(n));
+                f(self.overlay(self.edits.get(&n.id).cloned().unwrap_or(n)));
             }
         });
         for &id in &self.added {
@@ -167,12 +375,45 @@ impl GraphSource for Draft<'_> {
             }
         }
     }
+    fn for_each_branch_summary_child(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        let mut visit = |id| {
+            if !self.deleted.contains(&id) {
+                f(id)
+            }
+        };
+        if let Some(ids) = self.summaries_by_parent.get(&key) {
+            ids.iter().copied().for_each(visit);
+        } else if self.base.index_capabilities().branch_summaries {
+            self.base.for_each_branch_summary_child(key, &mut visit);
+        }
+    }
+    fn for_each_summary_for_target(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        let mut visit = |id| {
+            if !self.deleted.contains(&id) {
+                f(id)
+            }
+        };
+        if let Some(ids) = self.summaries_by_target.get(&key) {
+            ids.iter().copied().for_each(visit);
+        } else if self.base.index_capabilities().branch_summaries {
+            self.base.for_each_summary_for_target(key, &mut visit);
+        }
+    }
     fn for_each_branch_child(&self, p: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
+        let merge_roots = p.is_none() && !self.detached.is_empty();
+        let mut roots = Vec::new();
         let mut visit = |id| {
             if !self.deleted.contains(&id)
                 && self.edits.get(&id).is_none_or(|n| n.branch_parent == p)
+                && !self.summaries.get(&id).is_some_and(Option::is_some)
             {
-                f(id);
+                if merge_roots {
+                    if let Some(n) = self.node(id) {
+                        roots.push((n.sibling_order, id));
+                    }
+                } else {
+                    f(id);
+                }
             }
         };
         if let Some(list) = self.lists.get(&p) {
@@ -181,6 +422,13 @@ impl GraphSource for Draft<'_> {
             }
         } else if self.base.index_capabilities().branch_children {
             self.base.for_each_branch_child(p, &mut visit);
+        }
+        if merge_roots {
+            self.detached.iter().copied().for_each(visit);
+            roots.sort_unstable();
+            for (_, id) in roots {
+                f(id);
+            }
         }
     }
     fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
