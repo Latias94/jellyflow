@@ -7,12 +7,40 @@ use std::collections::BTreeMap;
 
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
-    BranchSide, CanvasPoint, CanvasSize, Edge, EdgeAnchor, EdgeKind, EdgeMarkerKind, EdgeRoute,
-    FloatingStrategy, Graph, Node, NodeId, NodeSizing,
+    BranchSide, CanvasPoint, CanvasProfile, CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeKind,
+    EdgeMarkerKind, EdgeRoute, Graph, Node, NodeId, NodeSizing,
 };
 
 pub use layout::{ActiveLayout, StudyLayout, apply_geometry_changes};
-pub use store::{StudyStore, study_card, sync_structural_edges};
+pub use store::StudyStore;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasMode {
+    SpatialHypertext,
+    Mindmap,
+}
+
+impl CanvasMode {
+    pub fn profile(self) -> CanvasProfile {
+        let mut profile = match self {
+            Self::SpatialHypertext => {
+                let mut profile = CanvasProfile::spatial_hypertext();
+                profile.scene = CanvasProfile::mindmap().scene;
+                profile
+            }
+            Self::Mindmap => {
+                let mut profile = CanvasProfile::mindmap();
+                // The explicit Alt gesture authorizes merging a selection of cards.
+                profile.drop.merge_mode = DropMergeMode::AltOnly;
+                profile.drop.single_node_merge_only = false;
+                profile
+            }
+        };
+        profile.bindings.context_menu = true;
+        profile.connection.default_port_edge_kind = EdgeKind::Reference;
+        profile.with_derived_structural_connectors(EdgeRoute::fork_spine())
+    }
+}
 
 /// Semantic color category for study cards and reader highlight stripes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,6 +230,25 @@ pub struct ReaderPassage {
     pub accent: AccentColor,
 }
 
+impl ReaderPassage {
+    pub fn excerpt_node(&self, pos: CanvasPoint) -> Node<StudyCard> {
+        Node::new(
+            "study.card",
+            pos,
+            StudyCard::excerpt_card(
+                &self.title,
+                &self.quote,
+                "",
+                &self.page_ref,
+                &self.id,
+                self.accent,
+                &["Excerpt"],
+            ),
+        )
+        .with_sizing(NodeSizing::fixed_width(256.0))
+    }
+}
+
 /// Initial IDs kept by the showcase for demo shortcuts (fold, focus, root).
 pub struct StudyWorkspaceSeed {
     pub store: StudyStore,
@@ -209,31 +256,6 @@ pub struct StudyWorkspaceSeed {
     pub root_id: NodeId,
     pub foldable_branch_id: NodeId,
     pub focus_demo_id: NodeId,
-}
-
-/// Builds a styled structural mindmap edge connecting parent `src` to child `dst`.
-#[must_use]
-pub fn make_structural_edge(src: NodeId, dst: NodeId) -> Edge<()> {
-    let mut edge = Edge::between_nodes(src, dst);
-    edge.kind = EdgeKind::Structural;
-    edge.route = EdgeRoute::MindmapBranch {
-        underline: false,
-        curvature: 0.48,
-    };
-    edge.source_anchor = EdgeAnchor::Floating(FloatingStrategy::HorizontalAuto);
-    edge.target_anchor = EdgeAnchor::Floating(FloatingStrategy::HorizontalAuto);
-    edge.target_marker = EdgeMarkerKind::None;
-    edge
-}
-
-pub fn next_child_sibling_order(graph: &Graph<StudyCard>, parent: Option<NodeId>) -> i64 {
-    graph
-        .nodes
-        .values()
-        .filter(|n| n.branch_parent == parent)
-        .map(|n| n.sibling_order)
-        .max()
-        .map_or(10, |max_order| max_order.saturating_add(10))
 }
 
 /// Builds the study paper passages and pre-laid-out bilateral mindmap + synthesis frame.
@@ -360,7 +382,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         BranchSide::Left,
     );
 
-    let left_c1 = add_card(
+    add_card(
         &mut graph,
         &mut initial_sizes,
         StudyCard::excerpt_card(
@@ -379,7 +401,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         BranchSide::Left,
     );
 
-    let left_c2 = add_card(
+    add_card(
         &mut graph,
         &mut initial_sizes,
         StudyCard::excerpt_card(
@@ -433,7 +455,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         BranchSide::Right,
     );
 
-    let right_l1 = add_card(
+    add_card(
         &mut graph,
         &mut initial_sizes,
         StudyCard::excerpt_card(
@@ -477,7 +499,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         &mut initial_sizes,
         StudyCard::topic(
             "Fold, Hoist & Cross-Links",
-            "Double-click to fold (+2 badge) or click Focus to hoist subtree",
+            "Use Fold or press F to collapse this branch. Double-click to edit.",
             AccentColor::Rose,
         ),
         236.0,
@@ -506,7 +528,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         BranchSide::Right,
     );
 
-    let fold_c2 = add_card(
+    add_card(
         &mut graph,
         &mut initial_sizes,
         StudyCard::topic(
@@ -520,22 +542,6 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         10,
         BranchSide::Right,
     );
-
-    // Structural mindmap edges matching branch_parent hierarchy.
-    for (src, dst) in [
-        (root_id, left_hub),
-        (left_hub, left_c1),
-        (left_hub, left_c2),
-        (left_hub, left_c3),
-        (root_id, right_layout_hub),
-        (right_layout_hub, right_l1),
-        (right_layout_hub, right_l2),
-        (root_id, foldable_branch_id),
-        (foldable_branch_id, fold_c1),
-        (foldable_branch_id, fold_c2),
-    ] {
-        graph.add_edge(make_structural_edge(src, dst));
-    }
 
     // Run initial Bilateral FlexTree layout on the mindmap nodes before placing synthesis frame.
     let mut initial_layout = StudyLayout::new(root_id);

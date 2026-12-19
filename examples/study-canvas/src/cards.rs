@@ -157,6 +157,7 @@ pub fn build_study_card_renderer(
     dark_mode: ThemeModeCell,
     interactions: CardInteractions,
     title_input: Entity<InputState>,
+    note_input: Entity<InputState>,
 ) -> NodeRenderer<StudyStore> {
     node_renderer(
         move |store: &Entity<StudyStore>, ctx: &NodeRenderContext, _window, cx| {
@@ -184,7 +185,7 @@ pub fn build_study_card_renderer(
                     zoom,
                     active_tag.as_deref(),
                     &interactions,
-                    editor,
+                    editor.map(|title| (title, &note_input)),
                 ),
                 NodeLod::Compact => render_compact_card(card, ctx, dark, active_tag.as_deref()),
                 NodeLod::Overview => render_overview_block(card, ctx, dark),
@@ -324,7 +325,7 @@ fn render_full_card(
     zoom: f32,
     active_tag: Option<&str>,
     interactions: &CardInteractions,
-    editor: Option<&Entity<InputState>>,
+    editors: Option<(&Entity<InputState>, &Entity<InputState>)>,
 ) -> AnyElement {
     let item = ctx.item;
     let node_id = item.id;
@@ -415,12 +416,12 @@ fn render_full_card(
                         .child(card_title(
                             card,
                             ctx,
-                            editor,
+                            editors.map(|(title, _)| title),
                             title_color,
                             (13.0 * zoom).max(4.0),
                             (17.0 * zoom).max(5.5),
                         ))
-                        .when_some(citation.filter(|_| editor.is_none()), |row, cit| {
+                        .when_some(citation.filter(|_| editors.is_none()), |row, cit| {
                             row.child(
                                 ctx.nodrag(
                                     div()
@@ -475,7 +476,19 @@ fn render_full_card(
                     )
                 })
                 // Selectable study comment / note line
-                .when(!card.note.is_empty(), |col| {
+                .when_some(editors, |col, (_, note)| {
+                    col.child(
+                        ctx.nodrag(
+                            div()
+                                .w_full()
+                                .min_h(px(20.0))
+                                .text_color(body_color)
+                                .text_size(px((11.0 * zoom).max(10.0)))
+                                .child(Input::new(note)),
+                        ),
+                    )
+                })
+                .when(editors.is_none() && !card.note.is_empty(), |col| {
                     col.child(
                         div()
                             .cursor_text()

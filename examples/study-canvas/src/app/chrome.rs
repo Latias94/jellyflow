@@ -1,12 +1,10 @@
 use gpui_kit::base::input::Input;
-use gpui_kit::{
-    AnyElement, Div, Focusable as _, Hsla, Keystroke, MouseButton, Stateful, WeakEntity,
-};
+use gpui_kit::{Div, Focusable as _, Hsla, Stateful, WeakEntity};
 use jellyflow::{
-    ConnectionEndpoint, EdgeAnchor, FloatingStrategy, GraphTransaction, HitTarget, StoreError,
-    ViewPoint, ViewSize,
+    EdgeAnchor, FloatingStrategy, GraphTransaction, HitTarget, StoreError, ViewEdgeId, ViewPoint,
+    ViewSize,
 };
-use jellyflow_gpui_kit::EdgeHoverActionContext;
+use jellyflow_mindmap::MindmapError;
 
 use super::*;
 
@@ -30,8 +28,8 @@ pub(super) enum StudyAction {
     Mute(bool),
     Lock(bool),
     Delete,
-    InsertLink(EdgeId, ViewPoint),
-    DeleteLink(EdgeId),
+    InsertLink(ViewEdgeId, ViewPoint),
+    DeleteLink(ViewEdgeId),
     AddTopic(CanvasPoint),
     Fit,
     Reset,
@@ -39,27 +37,6 @@ pub(super) enum StudyAction {
 }
 
 impl StudyCanvasWorkspace {
-    pub(super) fn on_shortcut(
-        &mut self,
-        key: &Keystroke,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mods = key.modifiers;
-        if key.key == "f" && (mods.control || mods.platform) && !mods.alt && !mods.shift {
-            self.toggle_search(window, cx);
-        } else if key.key == "escape" && self.context_menu.take().is_some() {
-            cx.notify();
-        } else if key.key == "escape" && self.canvas.read(cx).editing_node().is_some() {
-            self.finish_title_edit(false, window, cx);
-        } else if key.key == "escape" && self.search.is_some() {
-            self.toggle_search(window, cx);
-        } else {
-            return;
-        }
-        cx.stop_propagation();
-    }
-
     pub(super) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         if self.search.take().is_some() {
@@ -131,6 +108,7 @@ impl StudyCanvasWorkspace {
             return;
         };
         let title = card.data.title.clone();
+        let note = card.data.note.clone();
         let started = self.canvas.update(cx, |canvas, cx| {
             let _ = canvas.select_node(Some(node), cx);
             if canvas.render_options().resolve_lod(canvas.viewport().zoom) != NodeLod::Full
@@ -142,6 +120,8 @@ impl StudyCanvasWorkspace {
             canvas.editing_node() == Some(node)
         });
         if started {
+            self.note_input
+                .update(cx, |input, cx| input.set_value(note, window, cx));
             self.title_input.update(cx, |input, cx| {
                 input.set_value(title, window, cx);
                 input.select_all(window, cx);
@@ -162,17 +142,20 @@ impl StudyCanvasWorkspace {
         };
         if commit {
             let draft = self.title_input.read(cx).value();
+            let note = self.note_input.read(cx).value();
             let result = self.store.update(cx, |store, cx| {
-                let result = rename_card(store, node, &draft);
+                let result = edit_card(store, node, &draft, &note, &self.layout.borrow(), |n| {
+                    self.card_measurer.measure(n)
+                });
                 if matches!(result, Ok(true)) {
                     cx.notify();
                 }
                 result
             });
             self.status_banner = match result {
-                Ok(true) => format!("Renamed card to “{}”.", draft.trim()),
-                Ok(false) => "Kept the original card title.".into(),
-                Err(err) => format!("Could not rename card: {err}"),
+                Ok(true) => "Saved card.".into(),
+                Ok(false) => "Kept the original card.".into(),
+                Err(err) => format!("Could not save card. {err}"),
             };
         }
         self.canvas
@@ -193,7 +176,7 @@ impl StudyCanvasWorkspace {
         match action {
             StudyAction::AddChild => {
                 if let Some(parent) = node {
-                    self.add_topic(Some(parent), CanvasPoint::default(), window, cx);
+                    self.add_branch(parent, None, window, cx);
                 }
             }
             StudyAction::Rename => {
@@ -235,8 +218,17 @@ impl StudyCanvasWorkspace {
                     self.splice_topic(edge, pos, window, cx);
                 }
             }
-            StudyAction::DeleteLink(edge) => self.delete_link(edge, cx),
-            StudyAction::AddTopic(pos) => self.add_topic(None, pos, window, cx),
+            StudyAction::DeleteLink(ViewEdgeId::Authored(edge)) => self.delete_link(edge, cx),
+            StudyAction::DeleteLink(ViewEdgeId::Structural(child)) => {
+                self.run_command(
+                    MindmapCommand::DetachToRoot { nodes: vec![child] },
+                    None,
+                    cx,
+                );
+            }
+            StudyAction::AddTopic(pos) => self.insert_topic(window, cx, |tx| {
+                Ok((tx.add_node_with_ports(new_topic(pos), [])?, None))
+            }),
             StudyAction::Fit => self.canvas.update(cx, |canvas, cx| {
                 canvas.fit_view(42.0, transition, window, cx);
             }),
@@ -282,42 +274,9 @@ impl StudyCanvasWorkspace {
         cx.notify();
     }
 
-    fn add_topic(
-        &mut self,
-        parent: Option<NodeId>,
-        pos: CanvasPoint,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.insert_topic(window, cx, |tx| {
-            let mut node = new_topic(pos);
-            if let Some(parent) = parent {
-                let parent_node = tx
-                    .graph()
-                    .nodes
-                    .get(&parent)
-                    .ok_or(StoreError::MissingNode(parent))?;
-                node.pos = CanvasPoint::new(parent_node.pos.x + 280.0, parent_node.pos.y);
-                node.branch_parent = Some(parent);
-                node.sibling_order = next_child_sibling_order(tx.graph(), Some(parent));
-            }
-            let node_id = tx.add_node_with_ports(node, [])?;
-            if let Some(parent) = parent {
-                let link = make_structural_edge(parent, node_id);
-                let (edge, _) = tx.connect(
-                    ConnectionEndpoint::new(parent, link.source_anchor),
-                    ConnectionEndpoint::new(node_id, link.target_anchor),
-                    EdgeKind::Structural,
-                )?;
-                tx.set_edge_route(edge, link.route, None)?;
-            }
-            Ok((node_id, parent))
-        });
-    }
-
     fn splice_topic(
         &mut self,
-        edge: EdgeId,
+        edge: ViewEdgeId,
         pos: CanvasPoint,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -333,44 +292,26 @@ impl StudyCanvasWorkspace {
             &mut GraphTransaction<'_, StudyCard, (), ()>,
         ) -> Result<(NodeId, Option<NodeId>), StoreError>,
     ) {
-        let (before, sizes) = {
-            let canvas = self.canvas.read(cx);
-            let engine = canvas.engine();
-            (
-                engine.capture_layout_snapshot(self.store.read(cx)),
-                engine.view().measured_node_sizes(),
-            )
-        };
-        let layout = StudyLayout {
-            root: self.root_id,
-            mode: self.layout.borrow().study.mode,
-            sizes,
-        };
+        let before = self
+            .canvas
+            .read(cx)
+            .engine()
+            .capture_layout_snapshot(self.store.read(cx));
         let result = self.store.update(cx, |store, cx| {
-            let result = store.document_mut().transaction(|tx| {
-                let (node, anchor) = insert(tx)?;
-                if let Some(anchor) = anchor {
-                    let size = tx
-                        .graph()
-                        .nodes
-                        .get(&node)
-                        .map(|topic| (node, self.card_measurer.measure(topic)));
-                    if let Ok(changes) = layout.layout_changes(tx.graph(), Some(anchor), size) {
-                        for change in changes {
-                            match change {
-                                GraphChange::MoveNodes(moves) => {
-                                    tx.move_nodes(moves)?;
-                                }
-                                GraphChange::ResizeNode { node, sizing } => {
-                                    tx.resize_node(node, sizing)?;
-                                }
-                                _ => {}
-                            }
-                        }
+            let result = store
+                .document_mut()
+                .try_transaction::<_, MindmapError>(|tx| {
+                    let (node, anchor) = insert(tx)?;
+                    if anchor.is_some() {
+                        let layout = self.layout.borrow();
+                        let mut geometry = layout.geometry();
+                        geometry
+                            .node_sizes
+                            .insert(node, self.card_measurer.measure(&tx.graph().nodes[&node]));
+                        reflow_card(tx, node, &layout, &geometry)?;
                     }
-                }
-                Ok((node, anchor))
-            });
+                    Ok((node, anchor))
+                });
             if result.is_ok() {
                 cx.notify();
             }
@@ -403,20 +344,9 @@ impl StudyCanvasWorkspace {
 
     fn delete_link(&mut self, edge_id: EdgeId, cx: &mut Context<Self>) {
         let result = self.store.update(cx, |store, cx| {
-            let result = store.document_mut().transaction(|tx| {
-                let edge = tx.disconnect(edge_id)?;
-                if edge.kind == EdgeKind::Structural
-                    && tx
-                        .graph()
-                        .nodes
-                        .get(&edge.target)
-                        .is_some_and(|node| node.branch_parent == Some(edge.source))
-                {
-                    let order = next_child_sibling_order(tx.graph(), None);
-                    tx.reparent_branch(edge.target, None, order, Some(BranchSide::Auto))?;
-                }
-                Ok(())
-            });
+            let result = store
+                .document_mut()
+                .transaction(|tx| tx.disconnect(edge_id).map(|_| ()));
             if result.is_ok() {
                 cx.notify();
             }
@@ -602,15 +532,34 @@ impl StudyCanvasWorkspace {
                     ],
                 )
             }
+            HitTarget::StructuralBranch(child) => (
+                "Branch".into(),
+                vec![
+                    (
+                        "Insert Card on Branch",
+                        StudyAction::InsertLink(ViewEdgeId::Structural(child), req.view_pos),
+                        true,
+                    ),
+                    (
+                        "Detach Branch",
+                        StudyAction::DeleteLink(ViewEdgeId::Structural(child)),
+                        true,
+                    ),
+                ],
+            ),
             HitTarget::Edge(edge) => (
                 "Link".into(),
                 vec![
                     (
                         "Insert Card on Link",
-                        StudyAction::InsertLink(edge, req.view_pos),
+                        StudyAction::InsertLink(ViewEdgeId::Authored(edge), req.view_pos),
                         true,
                     ),
-                    ("Delete Link", StudyAction::DeleteLink(edge), true),
+                    (
+                        "Delete Link",
+                        StudyAction::DeleteLink(ViewEdgeId::Authored(edge)),
+                        true,
+                    ),
                 ],
             ),
             _ => (
@@ -710,29 +659,64 @@ pub(super) fn search_cards(graph: &Graph<StudyCard, (), ()>, query: &str) -> Vec
         .collect()
 }
 
-pub(super) fn rename_card(
+pub(super) fn edit_card(
     store: &mut StudyStore,
     node: NodeId,
     draft: &str,
-) -> Result<bool, StoreError> {
+    note: &str,
+    layout: &StudyLayout,
+    measure: impl FnOnce(&Node<StudyCard>) -> jellyflow::CanvasSize,
+) -> Result<bool, MindmapError> {
     let title = draft.trim();
-    let current = &store
+    let current = store
         .graph()
         .nodes
         .get(&node)
-        .ok_or(StoreError::MissingNode(node))?
-        .data
-        .title;
-    if title.is_empty() || current == title {
+        .ok_or(StoreError::MissingNode(node))?;
+    if (title.is_empty() || current.data.title == title) && current.data.note == note {
         return Ok(false);
     }
     store
         .document_mut()
-        .update_node_data(node, |card| title.clone_into(&mut card.title))?;
+        .try_transaction::<_, MindmapError>(|tx| {
+            tx.update_node_data(node, |card| {
+                if !title.is_empty() {
+                    title.clone_into(&mut card.title);
+                }
+                note.clone_into(&mut card.note);
+            })?;
+            let card = &tx.graph().nodes[&node];
+            if !card.is_container {
+                let mut geometry = layout.geometry();
+                geometry.node_sizes.insert(node, measure(card));
+                reflow_card(tx, node, layout, &geometry)?;
+            }
+            Ok(())
+        })?;
     Ok(true)
 }
 
-fn new_topic(pos: CanvasPoint) -> Node<StudyCard> {
+fn reflow_card(
+    tx: &mut GraphTransaction<'_, StudyCard, (), ()>,
+    node: NodeId,
+    layout: &StudyLayout,
+    geometry: &LayoutGeometry,
+) -> Result<(), MindmapError> {
+    let plan = plan_mindmap_command(
+        &tx.as_source(),
+        &layout.mode.policy(),
+        geometry,
+        &mut LayoutScratch::default(),
+        &MindmapCommand::ReflowOnSizeChange {
+            changed_nodes: vec![node],
+            anchor: None,
+        },
+    )?;
+    tx.apply_changes(&plan.changes)?;
+    Ok(())
+}
+
+pub(super) fn new_topic(pos: CanvasPoint) -> Node<StudyCard> {
     Node::new(
         "study.card",
         pos,
@@ -743,36 +727,33 @@ fn new_topic(pos: CanvasPoint) -> Node<StudyCard> {
 
 pub(super) fn insert_topic_on_link(
     tx: &mut GraphTransaction<'_, StudyCard, (), ()>,
-    edge_id: EdgeId,
+    link: ViewEdgeId,
     pos: CanvasPoint,
 ) -> Result<(NodeId, Option<NodeId>), StoreError> {
-    let edge = tx
-        .graph()
-        .edges
-        .get(&edge_id)
-        .ok_or(StoreError::MissingEdge(edge_id))?;
-    let target = edge.target;
     let mut node = new_topic(CanvasPoint::new(pos.x - TOPIC_WIDTH * 0.5, pos.y - 24.0));
-    let parent = if edge.kind == EdgeKind::Structural {
-        let child = tx
-            .graph()
-            .nodes
-            .get(&target)
-            .ok_or(StoreError::MissingNode(target))?;
-        node.branch_parent = Some(edge.source);
-        node.sibling_order = child.sibling_order;
-        node.branch_side = child.branch_side;
-        node.container = child.container;
-        Some(edge.source)
-    } else {
-        None
-    };
-    let floating = EdgeAnchor::Floating(FloatingStrategy::HorizontalAuto);
-    let (middle, _, _) = tx.insert_node_onto_edge(edge_id, node, [], floating, floating)?;
-    if parent.is_some() {
-        tx.reparent_branch(target, Some(middle), 10, None)?;
+    match link {
+        ViewEdgeId::Structural(target) => {
+            let child = tx
+                .graph()
+                .nodes
+                .get(&target)
+                .ok_or(StoreError::MissingNode(target))?;
+            let parent = child.branch_parent.ok_or(StoreError::MissingNode(target))?;
+            node.branch_parent = Some(parent);
+            node.sibling_order = child.sibling_order;
+            node.branch_side = child.branch_side;
+            node.branch_side_locked = child.branch_side_locked;
+            node.container = child.container;
+            let middle = tx.add_node_with_ports(node, [])?;
+            tx.reparent_branch(target, Some(middle), 10, None)?;
+            Ok((middle, Some(parent)))
+        }
+        ViewEdgeId::Authored(edge) => {
+            let floating = EdgeAnchor::Floating(FloatingStrategy::HorizontalAuto);
+            let (middle, _, _) = tx.insert_node_onto_edge(edge, node, [], floating, floating)?;
+            Ok((middle, None))
+        }
     }
-    Ok((middle, parent))
 }
 
 #[derive(Clone, Copy)]
@@ -883,42 +864,4 @@ pub(super) fn selection_bar(
                 }),
             ),
     )
-}
-
-pub(super) fn edge_plus(
-    graph: &Graph<StudyCard, (), ()>,
-    action: EdgeHoverActionContext,
-    dark: bool,
-    host: &WeakEntity<StudyCanvasWorkspace>,
-) -> AnyElement {
-    if !graph
-        .edges
-        .get(&action.edge)
-        .is_some_and(|edge| edge.kind == EdgeKind::Structural)
-    {
-        return div().into_any_element();
-    }
-    let palette = ChromePalette::new(dark);
-    let host = host.clone();
-    chrome_button("branch-insert", "+", palette)
-        .size(px(22.0))
-        .p_0()
-        .rounded_full()
-        .text_size(px(14.0))
-        .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
-        .shadow_md()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            let _ = host.update(cx, |this, cx| {
-                this.run_study_action(
-                    StudyAction::InsertLink(action.edge, action.screen_pos),
-                    &[],
-                    window,
-                    cx,
-                )
-            });
-        })
-        .into_any_element()
 }

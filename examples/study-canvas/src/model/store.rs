@@ -1,28 +1,20 @@
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasSize, ChangeBatch, ChangeReceipt, CommitError,
-    ConnectionEndpoint, DropIntent, EdgeFacts, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, Graph,
-    GraphCommandTarget, GraphDelta, GraphId, GraphPolicy, GraphRevisions, GraphSource, GraphStore,
-    Node, NodeFacts, NodeId, PasteOutcome, PortFacts, PortId,
+    ApplyOutcome, CanvasPoint, CanvasSize, ChangeBatch, CommitError, ConnectionEndpoint,
+    DropCommitOutcome, DropIntent, DropRequest, EdgeFacts, EdgeId, EdgeKind, EdgeMarkerKind,
+    EdgeRoute, Graph, GraphChange, GraphCommandTarget, GraphId, GraphIndexCapabilities,
+    GraphPolicy, GraphRevisions, GraphSource, GraphStore, MergeSelfLoopPolicy,
+    MergeTopologyOptions, Node, NodeFacts, NodeId, PasteOutcome, PortFacts, PortId,
 };
-use rustc_hash::FxHashMap;
+use jellyflow_layout::LayoutScratch;
+use jellyflow_mindmap::{MindmapCommand, handle_mindmap_drop, plan_mindmap_command};
 
-use super::{StudyCard, StudyLayout, make_structural_edge, next_child_sibling_order};
+use super::{ReaderPassage, StudyCard, StudyLayout};
 
 /// The typed Study document, participating in the same command and undo path as the canvas.
 pub struct StudyStore {
     document: GraphStore<StudyCard>,
-    // The hook borrows the source immutably. Transfer its validated replacement to the
-    // immediately following apply, bound to that exact batch and the full document revision.
-    prepared_drop: RefCell<Option<PreparedDrop>>,
-}
-
-struct PreparedDrop {
-    batch: ChangeBatch,
-    revisions: GraphRevisions,
-    graph: Graph<StudyCard>,
 }
 
 impl StudyStore {
@@ -30,7 +22,6 @@ impl StudyStore {
         Self {
             document: GraphStore::new(graph)
                 .with_edge_defaults(EdgeRoute::reference_link(), EdgeMarkerKind::ArrowClosed),
-            prepared_drop: RefCell::new(None),
         }
     }
 
@@ -50,139 +41,173 @@ impl StudyStore {
         study_card(self.graph(), id)
     }
 
-    pub fn edit_graph<R>(
+    pub fn handle_drop(
         &mut self,
-        edit: impl FnOnce(&mut Graph<StudyCard>) -> Result<R, CommitError>,
-    ) -> Result<R, CommitError> {
-        if self.policy().is_read_only() {
-            return Err(CommitError::ReadOnly);
-        }
-        let mut graph = self.graph().clone();
-        let result = edit(&mut graph)?;
-        self.document_mut().mutate(|current| *current = graph)?;
-        Ok(result)
-    }
-
-    pub fn prepare_drop(
-        &self,
-        event: &CanvasEvent,
-        batch: &mut ChangeBatch,
+        request: DropRequest,
         layout: &StudyLayout,
+        passages: &[ReaderPassage],
         measure: impl FnOnce(&Node<StudyCard>) -> CanvasSize,
-    ) -> Result<Option<FxHashMap<NodeId, CanvasPoint>>, CommitError> {
-        self.prepared_drop.borrow_mut().take();
-        let CanvasEvent::DropRequested {
-            preview,
-            drag_roots,
-            external_payload_id: None,
-            ..
-        } = event
-        else {
-            return Ok(None);
-        };
-        batch.validate(self)?;
-
-        let merge_target = if let DropIntent::MergeInto { target } = preview.intent {
-            validate_merge(self, target, drag_roots)?;
-            Some(target)
+    ) -> DropCommitOutcome {
+        if let Err(error) = request.default_batch.validate(self) {
+            return DropCommitOutcome::Rejected(error);
+        }
+        let mut external = if let Some(id) = &request.external_payload_id {
+            let Some(passage) = passages.iter().find(|p| p.id == *id) else {
+                return DropCommitOutcome::Unhandled;
+            };
+            let mut node = passage.excerpt_node(CanvasPoint::default());
+            match request.preview.intent {
+                DropIntent::InsideContainer { container } => {
+                    let Some(frame) = self
+                        .graph()
+                        .nodes
+                        .get(&container)
+                        .filter(|n| n.is_container && !n.hidden)
+                    else {
+                        return DropCommitOutcome::Rejected(CommitError::Validation(
+                            "Unavailable frame".into(),
+                        ));
+                    };
+                    // Frame intents carry a frame ID. Append below its current members.
+                    let mut y = frame.pos.y + 60.0;
+                    self.for_each_container_child(container, &mut |id| {
+                        let member = &self.graph().nodes[&id];
+                        let size = member
+                            .sizing
+                            .resolve(layout.sizes.get(&id).copied(), CanvasSize::new(256., 120.));
+                        y = y.max(member.pos.y + size.height + 16.);
+                    });
+                    node.pos = CanvasPoint::new(frame.pos.x + 24., y);
+                    node.expand_container = true;
+                }
+                DropIntent::InsertSibling {
+                    parent: None,
+                    indicator_start,
+                    ..
+                } => node.pos = indicator_start,
+                _ => {}
+            }
+            Some(node)
         } else {
             None
         };
-        if batch.is_empty() && merge_target.is_none() {
-            return Ok(None);
-        }
 
-        // Reuse the core's command validation and extent handling on a private copy. The live
-        // graph receives the resulting geometry, topology, and typed payload in one undo entry.
-        let mut graph = if batch.is_empty() {
-            self.graph().clone()
+        let mut geometry = layout.geometry();
+        let merged = if let DropIntent::MergeInto { target } = request.preview.intent {
+            let mut card = match self.card(target) {
+                Ok(card) => card.clone(),
+                Err(error) => return DropCommitOutcome::Rejected(error),
+            };
+            if let Some(excerpt) = external.take() {
+                card.data.merge_source_card(&excerpt.data);
+            } else {
+                if let Err(error) = validate_merge(self, target, &request.drag_roots) {
+                    return DropCommitOutcome::Rejected(error);
+                }
+                for source in &request.drag_roots {
+                    card.data
+                        .merge_source_card(&self.graph().nodes[source].data);
+                }
+            }
+            geometry.node_sizes.insert(target, measure(&card));
+            Some((target, card.data))
         } else {
-            let mut staged = GraphStore::new(self.graph().clone())
-                .with_policy(self.policy())
-                .with_max_history(0);
-            staged.apply_changes(&batch.changes)?;
-            staged.graph().clone()
+            if let Some(node) = &mut external {
+                node.data.note = "Excerpted via cross-pane drag".into();
+                geometry.node_sizes.insert(node.id, measure(node));
+            }
+            None
         };
-        let new_size = merge_target
-            .map(|target| {
-                merge_cards(&mut graph, target, drag_roots)?;
-                Ok::<_, CommitError>((target, measure(study_card(&graph, target)?)))
-            })
-            .transpose()?;
-        let reflow = match preview.intent {
-            DropIntent::AsChild { parent, .. } => Some(Some(parent)),
-            DropIntent::InsertSibling { parent, .. } => Some(parent.or(preview.target_node)),
-            DropIntent::MergeInto { target } => Some(Some(target)),
-            _ => None,
-        };
-        let before = if let Some(anchor) = reflow {
-            sync_structural_edges(&mut graph);
-            let before = graph
-                .nodes
+
+        // A branch drop can also change frame membership. The mindmap planner
+        // owns branch placement, while the canvas owns the frame hit test.
+        if merged.is_none() && external.is_none() {
+            if request
+                .drag_roots
                 .iter()
-                .map(|(&id, node)| (id, node.pos))
+                .any(|id| self.graph().nodes.get(id).is_some_and(|n| n.is_container))
+            {
+                return DropCommitOutcome::Unhandled;
+            }
+            let memberships: Vec<_> = request
+                .default_batch
+                .changes
+                .iter()
+                .filter(|change| matches!(change, GraphChange::SetContainer { .. }))
+                .cloned()
                 .collect();
-            layout
-                .reflow_and_fit(&mut graph, anchor, new_size)
-                .map_err(|error| CommitError::Validation(error.to_string()))?;
-            Some(before)
-        } else {
-            let fits = layout.fit_changes(&graph, None);
-            super::apply_geometry_changes(&mut graph, fits);
-            None
-        };
-
-        if merge_target.is_some() {
-            // Give the engine a non-empty batch for the typed merge. If the preparation is lost,
-            // this empty deletion is harmless even when the batch is applied by itself.
-            batch.changes.push(jellyflow::GraphChange::Delete {
-                nodes: Vec::new(),
-                edges: Vec::new(),
-            });
+            if !memberships.is_empty() {
+                return self.drop_across_frame(request, layout, &memberships);
+            }
         }
-        self.prepared_drop.replace(Some(PreparedDrop {
-            batch: batch.clone(),
-            revisions: self.document.revisions(),
-            graph,
-        }));
-        Ok(before)
+
+        handle_mindmap_drop(
+            &mut self.document,
+            &layout.mode.policy(),
+            &geometry,
+            &mut LayoutScratch::default(),
+            request,
+            |tx, request| {
+                let (target, data) = merged.expect("merge callback requires a merge intent");
+                tx.update_node_data(target, |card| *card = data)?;
+                for &source in &request.drag_roots {
+                    tx.merge_node_topology(
+                        source,
+                        target,
+                        MergeTopologyOptions {
+                            preserve_source_ports: true,
+                            self_loop_policy: MergeSelfLoopPolicy::Keep,
+                        },
+                    )?;
+                }
+                Ok(())
+            },
+            |_| external,
+        )
     }
 
-    fn apply_prepared_drop(&mut self, graph: Graph<StudyCard>) -> ApplyOutcome {
-        let before = self.graph();
-        if *before == graph {
-            return ApplyOutcome::Noop;
+    fn drop_across_frame(
+        &mut self,
+        request: DropRequest,
+        layout: &StudyLayout,
+        memberships: &[GraphChange],
+    ) -> DropCommitOutcome {
+        let mut policy = layout.mode.policy();
+        policy.container_fit = None;
+        let plan = match plan_mindmap_command(
+            self,
+            &policy,
+            &layout.geometry(),
+            &mut LayoutScratch::default(),
+            &MindmapCommand::Drop(request),
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return DropCommitOutcome::Rejected(CommitError::Validation(error.to_string()));
+            }
+        };
+        let result = self.document.try_transaction_receipt::<CommitError>(|tx| {
+            tx.apply_changes(memberships)?;
+            tx.apply_changes(&plan.changes)?;
+            tx.apply_changes(&layout.fit_changes(tx.graph(), None))?;
+            Ok(())
+        });
+        match result {
+            Ok(ApplyOutcome::Applied(receipt)) => DropCommitOutcome::Committed {
+                receipt,
+                semantic_completed: true,
+            },
+            Err(error) | Ok(ApplyOutcome::Rejected(error)) => DropCommitOutcome::Rejected(error),
+            _ => DropCommitOutcome::Noop,
         }
-        let mut delta = GraphDelta::default();
-        delta.added_edges = graph
-            .edges
-            .keys()
-            .filter(|id| !before.edges.contains_key(id))
-            .copied()
-            .collect();
-        delta.removed_edges = before
-            .edges
-            .keys()
-            .filter(|id| !graph.edges.contains_key(id))
-            .copied()
-            .collect();
-        delta.removed_nodes = before
-            .nodes
-            .keys()
-            .filter(|id| !graph.nodes.contains_key(id))
-            .copied()
-            .collect();
-        if let Err(error) = self.document.mutate(|current| *current = graph) {
-            return ApplyOutcome::Rejected(error.into());
-        }
-        ApplyOutcome::Applied(
-            ChangeReceipt::new(self.source_id(), self.document.revisions(), delta)
-                .with_full_resync(true),
-        )
     }
 }
 
 impl GraphSource for StudyStore {
+    fn index_capabilities(&self) -> GraphIndexCapabilities {
+        self.document.index_capabilities()
+    }
+
     fn source_id(&self) -> GraphId {
         self.document.source_id()
     }
@@ -248,18 +273,6 @@ impl GraphCommandTarget for StudyStore {
     }
 
     fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
-        let prepared = self.prepared_drop.get_mut().take();
-        if let Err(error) = batch.validate(self) {
-            return ApplyOutcome::Rejected(error);
-        }
-        if let Some(prepared) = prepared {
-            if prepared.batch != *batch || prepared.revisions != self.document.revisions() {
-                return ApplyOutcome::Rejected(CommitError::Validation(
-                    "The Study drop no longer matches its prepared document".into(),
-                ));
-            }
-            return self.apply_prepared_drop(prepared.graph);
-        }
         self.document.apply_change_batch(batch)
     }
 
@@ -334,76 +347,4 @@ fn validate_merge(
             .and_then(|node| node.branch_parent);
     }
     Ok(())
-}
-
-fn merge_cards(
-    graph: &mut Graph<StudyCard>,
-    target: NodeId,
-    sources: &[NodeId],
-) -> Result<(), CommitError> {
-    let mut merged = study_card(graph, target)?.data.clone();
-    for &source in sources {
-        merged.merge_source_card(&study_card(graph, source)?.data);
-    }
-    let sources: BTreeSet<_> = sources.iter().copied().collect();
-    let mut children: Vec<_> = graph
-        .nodes
-        .values()
-        .filter(|node| {
-            !sources.contains(&node.id)
-                && node.branch_parent.is_some_and(|id| sources.contains(&id))
-        })
-        .map(|node| (node.branch_parent, node.sibling_order, node.id))
-        .collect();
-    children.sort_unstable();
-    let mut order = next_child_sibling_order(graph, Some(target));
-    for (_, _, child) in children {
-        if let Some(node) = graph.nodes.get_mut(&child) {
-            node.branch_parent = Some(target);
-            node.sibling_order = order;
-            order = order.saturating_add(10);
-        }
-    }
-    // Keep the target's frame membership. Transfer source ports and retarget links in place,
-    // including references between consumed cards, which become references within the target.
-    for port in graph
-        .ports
-        .values_mut()
-        .filter(|port| sources.contains(&port.node))
-    {
-        port.node = target;
-    }
-    for edge in graph
-        .edges
-        .values_mut()
-        .filter(|edge| edge.kind != EdgeKind::Structural)
-    {
-        if sources.contains(&edge.source) {
-            edge.source = target;
-        }
-        if sources.contains(&edge.target) {
-            edge.target = target;
-        }
-    }
-    for source in sources {
-        graph.remove_node(source);
-    }
-    if let Some(node) = graph.nodes.get_mut(&target) {
-        node.data = merged;
-    }
-    Ok(())
-}
-
-pub fn sync_structural_edges(graph: &mut Graph<StudyCard>) {
-    let mut missing: BTreeSet<_> = graph
-        .nodes
-        .values()
-        .filter_map(|node| node.branch_parent.map(|parent| (parent, node.id)))
-        .collect();
-    graph.edges.retain(|_, edge| {
-        edge.kind != EdgeKind::Structural || missing.remove(&(edge.source, edge.target))
-    });
-    for (parent, child) in missing {
-        graph.add_edge(make_structural_edge(parent, child));
-    }
 }
