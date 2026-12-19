@@ -68,12 +68,27 @@ pub struct FlowCanvasResponse {
     pub response: Response,
     pub events: Vec<CanvasEvent>,
     pub changed: bool,
+    /// Includes rejected and no-op drops. Neither should be retried by the host.
+    pub drop_handled: bool,
     pub animated: bool,
     viewport_settled: Option<ViewportSettled>,
     external_release: Option<(ExternalDragPayload, CanvasPoint)>,
 }
 
 impl FlowCanvasResponse {
+    #[must_use]
+    pub const fn drop_handled(&self) -> bool {
+        self.drop_handled
+    }
+
+    /// Whether the engine reported semantic completion of a drop this frame.
+    #[must_use]
+    pub fn drop_committed(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::DropCommitted { .. }))
+    }
+
     /// Returns `Some` on the frame where the camera finishes settling after interactive panning,
     /// camera animations, wheel/pinch bursts, programmatic navigation, or viewport resizes.
     #[must_use]
@@ -96,6 +111,7 @@ impl FlowCanvasResponse {
         })
     }
 
+    /// Host fallback for an unhandled external request on its release frame only.
     #[must_use]
     pub fn external_drop(&self) -> Option<ExternalDrop> {
         let (payload, release_pos) = self.external_release.as_ref()?;
@@ -109,7 +125,7 @@ impl FlowCanvasResponse {
                 preview: *preview,
                 intent: preview.intent,
                 canvas_pos: match preview.intent {
-                    DropIntent::Canvas { pos } => pos,
+                    DropIntent::Canvas { pos } | DropIntent::DetachBranch { pos } => pos,
                     _ => *release_pos,
                 },
             }),
@@ -276,8 +292,8 @@ impl FlowCanvasState {
         self.engine.set_editing_node(node);
     }
 
-    /// Starts a palette drag. On release, [`FlowCanvasResponse::external_drop`] reads the engine's
-    /// drop request and adds the original host payload.
+    /// Starts a palette drag. Only an unhandled release returns the original payload
+    /// through [`FlowCanvasResponse::external_drop`].
     pub fn begin_external_drag(&mut self, payload: ExternalDragPayload) {
         self.set_editing_node(None);
         self.input.begin_external_drag(payload);
@@ -821,6 +837,29 @@ impl FlowCanvasState {
                 ),
             )
         });
+        if ui.ctx().has_accesskit_node(response.id) {
+            let plan = &frame.edge_plan;
+            for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
+                if item.is_derived_structural()
+                    && let Some(path) = item.path.path(self.engine.view())
+                    && let Some(center) = projection.canvas(path.label.point)
+                {
+                    let bounds = Rect::from_center_size(center, Vec2::splat(12.0));
+                    let branch =
+                        ui.interact(bounds, response.id.with(item.view_edge), Sense::hover());
+                    branch.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Group,
+                            true,
+                            format!("Branch from {} to {}", item.source, item.target),
+                        )
+                    });
+                    // egui's WidgetInfo::selected sets toggled, not AccessKit's selection state.
+                    ui.ctx()
+                        .accesskit_node_builder(branch.id, |node| node.set_selected(item.selected));
+                }
+            }
+        }
         let cursor = if matches!(hovered, HitTarget::Connect(..))
             && !frame.presentation.has_active_gesture()
         {
@@ -849,6 +888,7 @@ impl FlowCanvasState {
             response,
             events: input.events,
             changed: input.changed,
+            drop_handled: input.drop_handled,
             animated,
             viewport_settled,
             external_release: input.external_release,
@@ -1365,7 +1405,7 @@ fn format_node_accessible_label(base: &str, item: &NodeLayoutItem) -> String {
     }
 }
 
-fn clamp_overlay(desired: Rect, canvas_rect: Rect, margin: f32) -> Rect {
+pub(crate) fn clamp_overlay(desired: Rect, canvas_rect: Rect, margin: f32) -> Rect {
     let size = desired.size().min(canvas_rect.size());
     let margin = margin.min((canvas_rect.size() - size).min_elem() * 0.5);
     let min_x = canvas_rect.left() + margin;

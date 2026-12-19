@@ -6,10 +6,10 @@ use egui::{
 };
 use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
-    DropIntent, ExternalDragInput, FocusEffect, GraphChange, GraphCommandTarget, GraphId,
-    HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample,
-    PointerButton, PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewportTransform,
-    WheelSample, pan_viewport,
+    DropCommitOutcome, DropIntent, ExternalDragInput, FocusEffect, GraphChange, GraphCommandTarget,
+    GraphId, HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState,
+    PinchSample, PointerButton, PointerCaptureEffect, PointerSample, ToolMode, ViewDelta,
+    ViewportTransform, WheelSample, pan_viewport,
 };
 
 use crate::{ExternalDragPayload, FlowCanvasCallbacks, paint::Projection};
@@ -56,15 +56,16 @@ pub(crate) fn cursor_icon(hint: CursorHint) -> CursorIcon {
 
 fn key_sample(event: &Event) -> Option<KeySample> {
     let command = ModifiersState::new(false, false, false, false, true);
-    let (key, pressed, mods) = match *event {
+    let (key, pressed, repeat, mods) = match *event {
         Event::Key {
             key,
             pressed,
+            repeat,
             modifiers: mods,
             ..
-        } => (key, pressed, modifiers(mods)),
-        Event::Copy => (Key::C, true, command),
-        Event::Paste(_) | Event::PasteImage(_) => (Key::V, true, command),
+        } => (key, pressed, repeat, modifiers(mods)),
+        Event::Copy => (Key::C, true, false, command),
+        Event::Paste(_) | Event::PasteImage(_) => (Key::V, true, false, command),
         _ => return None,
     };
     let key = match key {
@@ -91,7 +92,37 @@ fn key_sample(event: &Event) -> Option<KeySample> {
         Key::Num0 => LogicalKey::Zero,
         _ => return None,
     };
-    Some(KeySample::new(key, mods).with_pressed(pressed))
+    Some(
+        KeySample::new(key, mods)
+            .with_pressed(pressed)
+            .with_repeat(repeat),
+    )
+}
+
+// A commit or dismissal can share a pass with the key that triggered it, in either order.
+#[allow(
+    deprecated,
+    reason = "also accept legacy IME enabled/disabled notifications"
+)]
+fn ime_for_pass(active: &mut bool, events: &[Event]) -> bool {
+    use egui::ImeEvent;
+    let mut composing = *active;
+    for event in events {
+        if let Event::Ime(ime) = event {
+            match ime {
+                ImeEvent::Preedit { text, .. } => *active = !text.is_empty(),
+                ImeEvent::Commit(_) => {
+                    composing = true;
+                    *active = false;
+                }
+                ImeEvent::Enabled => *active = true,
+                ImeEvent::Disabled => *active = false,
+                ImeEvent::DeleteSurrounding { .. } => composing = true,
+            }
+            composing |= *active;
+        }
+    }
+    composing
 }
 
 fn consume(ctx: &Context, event: &Event) {
@@ -192,6 +223,7 @@ pub(crate) struct NativeInput {
     last_modifiers: Option<ModifiersState>,
     time: Option<f64>,
     had_focus: bool,
+    ime_active: bool,
     copy_key: bool,
     suppress_text: bool,
 }
@@ -202,6 +234,7 @@ pub(crate) struct FrameInputEffects {
     pub focused: bool,
     pub events: Vec<CanvasEvent>,
     pub changed: bool,
+    pub drop_handled: bool,
     pub viewport_debounced: bool,
     pub cursor: Option<CursorHint>,
     pub external_release: Option<(ExternalDragPayload, CanvasPoint)>,
@@ -259,6 +292,7 @@ impl NativeInput {
     ) -> FrameInputEffects {
         let ctx = &response.ctx;
         let mut frame = Dispatch {
+            composing: ctx.input(|i| ime_for_pass(&mut self.ime_active, &i.raw.events)),
             engine,
             target,
             callbacks,
@@ -309,6 +343,7 @@ impl NativeInput {
             frame.send(CanvasInput::FocusLost, InputContext::default());
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             self.reset_document(response);
+            self.ime_active = false;
             self.time = None;
             self.had_focus = false;
             response.surrender_focus();
@@ -335,16 +370,17 @@ impl NativeInput {
             let native_release = released
                 && ctx.dragged_id().is_none()
                 && ctx.drag_stopped_id() == Some(response.id);
-            let escape = events.iter().any(|event| {
-                matches!(
-                    event,
-                    Event::Key {
-                        key: Key::Escape,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
+            let escape = !frame.composing
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            key: Key::Escape,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
             if touch_canceled || !(still_held || native_release || (escape && response.has_focus()))
             {
                 frame.send(CanvasInput::PointerCancel, InputContext::default());
@@ -481,6 +517,7 @@ impl NativeInput {
         for (index, event) in events.iter().enumerate() {
             if paste.peek().is_some_and(|(next, _)| *next == index) {
                 if let Some((_, action)) = paste.next()
+                    && !frame.composing
                     && frame.response.has_focus()
                 {
                     let context = self.context_at_focus(frame);
@@ -587,13 +624,18 @@ impl NativeInput {
         event: &Event,
         clipboard_echo: bool,
     ) {
-        let Some(sample) = key_sample(event) else {
+        let Some(sample) = key_sample(event).map(|sample| sample.with_composing(frame.composing))
+        else {
             return;
         };
         let bindings = frame.engine.profile().bindings;
         let copy = Some(KeyBinding::Shortcut(HostShortcut::Copy));
         if !sample.pressed && sample.key == LogicalKey::Char('c') {
             self.copy_key = false;
+        }
+        // Let a held space-pan end, but leave composition keys for the native editor.
+        if sample.composing && (sample.pressed || sample.key != LogicalKey::Space) {
+            return;
         }
         let binding = bindings.resolve(sample);
         let context = self.context_at_focus(frame);
@@ -672,6 +714,9 @@ impl NativeInput {
                     release = Some((pos, modifiers(mods)));
                     break;
                 }
+                Event::Key {
+                    key: Key::Escape, ..
+                } if frame.composing => continue,
                 Event::PointerGone
                 | Event::Key {
                     key: Key::Escape,
@@ -717,7 +762,7 @@ impl NativeInput {
                     CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
                     context,
                 );
-                if !frame.rejected() {
+                if !frame.effects.drop_handled {
                     frame.effects.external_release = Some((drag.payload, canvas_pos));
                 }
                 return;
@@ -763,6 +808,7 @@ impl NativeInput {
 }
 
 struct Dispatch<'a, 'b, T: ?Sized> {
+    composing: bool,
     engine: &'a mut CanvasEngine,
     target: &'a mut T,
     callbacks: &'a mut FlowCanvasCallbacks<'b, T>,
@@ -813,7 +859,15 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
 
     fn send(&mut self, input: CanvasInput, context: InputContext) -> bool {
         let debounce = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
-        let effects =
+        // Only release can invoke a legacy hook. All preview samples still go through
+        // dispatch_with_handlers, including ticks and stationary modifier changes.
+        let legacy_release = self.callbacks.on_drop_handler.is_none()
+            && (self.callbacks.before_drop.is_some() || self.callbacks.edge_splice.is_some())
+            && matches!(
+                input,
+                CanvasInput::PointerUp(_) | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
+            );
+        let effects = if legacy_release {
             self.engine
                 .dispatch_with_hook(self.target, input, context, |source, event, batch| {
                     if let CanvasEvent::DropRequested {
@@ -842,7 +896,26 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                         hook(source, event, batch)?;
                     }
                     Ok(())
-                });
+                })
+        } else {
+            self.engine.dispatch_with_handlers(
+                self.target,
+                input,
+                context,
+                |source, view, preview, roots| {
+                    let handler = self.callbacks.on_drag_preview.as_mut()?;
+                    handler(source, view, preview, roots)
+                },
+                |target, request| {
+                    self.callbacks
+                        .on_drop_handler
+                        .as_mut()
+                        .map_or(DropCommitOutcome::Unhandled, |handler| {
+                            handler(target, request)
+                        })
+                },
+            )
+        };
         let consumed = effects.consumed;
         self.collect_with_debounce(effects, debounce);
         consumed
@@ -874,13 +947,25 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
         self.effects.suppress_text |= effects.suppress_text_selection;
         self.effects.cursor = Some(effects.cursor);
         self.effects.changed |= matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+        self.effects.drop_handled |= effects.drop_handled;
         self.effects.events.extend(effects.events);
     }
+}
 
-    fn rejected(&self) -> bool {
-        self.effects
-            .events
-            .iter()
-            .any(|event| matches!(event, CanvasEvent::MutationRejected(_)))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_repeat_is_preserved_only_for_native_key_events() {
+        let event = Event::Key {
+            key: Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(key_sample(&event).unwrap().repeat);
+        assert!(!key_sample(&Event::Copy).unwrap().repeat);
     }
 }
