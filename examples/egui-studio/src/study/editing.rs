@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use egui::{Context, Event, Id, ImeEvent, Key};
 use jellyflow::{
-    ApplyOutcome, CanvasSize, KeySample, LogicalKey, ModifiersState, NodeId, NodeSizing,
+    ApplyOutcome, BranchAttachment, BranchConnectorStyle, CanvasSize, EdgeRoute, KeySample,
+    LogicalKey, ModifiersState, NodeId, NodeSizing,
 };
 use jellyflow_layout::LayoutGeometry;
 use jellyflow_mindmap::{
@@ -12,13 +13,23 @@ use jellyflow_mindmap::{
 
 use super::{StudyCard, StudyScene};
 
-fn pending_card() -> PendingNodeSpec {
-    let mut spec = PendingNodeSpec::new(NodeId::new(), CanvasSize::new(220.0, 96.0));
-    spec.sizing = NodeSizing::fixed_width(spec.size_hint.width);
-    spec
-}
-
 impl StudyScene {
+    pub(super) fn note_size(&self) -> CanvasSize {
+        let style = self.theme.resolve_node_style(0, None);
+        let height = if style.shape == jellyflow_mindmap::NodeShape::Card {
+            96.0
+        } else {
+            style.font_size_px * 1.25 + 2.0 * style.padding_y_px
+        };
+        CanvasSize::new(220.0, height)
+    }
+
+    fn pending_card(&self) -> PendingNodeSpec {
+        let mut spec = PendingNodeSpec::new(NodeId::new(), self.note_size());
+        spec.sizing = NodeSizing::fixed_width(spec.size_hint.width);
+        spec
+    }
+
     pub(super) fn toggle_fold(&mut self, node: NodeId) {
         if self.canvas.toggle_view_collapsed(&self.store, node) {
             self.refresh_fold_layout();
@@ -105,23 +116,94 @@ impl StudyScene {
             .filter(|c| c.after_sibling == selected || c.parent == parent)
             .unwrap_or_else(|| CollectorTarget::new(parent));
         collector.fallback_root = fallback;
-        let spec = pending_card();
+        let spec = self.pending_card();
+        let id = spec.id;
         let Some(command) = collector.next_command(&self.store, &self.layout_mode.policy(), spec)
         else {
             return;
         };
         if self.apply_edit(command) {
-            collector.parent = self.store.graph().nodes[&spec.id]
+            collector.parent = self.store.graph().nodes[&id]
                 .branch_parent
                 .unwrap_or(parent);
-            collector.after_sibling = Some(spec.id);
+            collector.after_sibling = Some(id);
             self.collector = Some(collector);
+        }
+    }
+
+    pub(super) fn add_summary(&mut self) {
+        let nodes = &self.store.graph().nodes;
+        let mut targets: Vec<_> = self
+            .canvas
+            .engine
+            .view()
+            .selection()
+            .nodes
+            .iter()
+            .copied()
+            .collect();
+        let parent = targets.first().and_then(|id| nodes.get(id)?.branch_parent);
+        let Some(parent) = parent.filter(|&parent| {
+            targets.iter().all(|id| {
+                nodes
+                    .get(id)
+                    .is_some_and(|n| !n.is_container && n.branch_parent == Some(parent))
+            })
+        }) else {
+            self.status = "Select one branch or adjacent siblings under the same parent.".into();
+            return;
+        };
+        // The command validates contiguity and wing membership in document order.
+        targets.sort_by_key(|id| (nodes[id].sibling_order, *id));
+        if self.apply_edit(MindmapCommand::AddSummary {
+            parent,
+            targets,
+            node: self.pending_card(),
+        }) {
+            self.status = "Added summary. Press F2 to rename it.".into();
+        }
+    }
+
+    pub(super) fn cycle_connector(&mut self) {
+        let selection = &self.canvas.engine.view().selection().nodes;
+        let Some(&node) = selection
+            .first()
+            .filter(|id| selection.len() == 1 && !self.store.graph().nodes[id].is_container)
+        else {
+            self.status = "Select one branch to change its connectors.".into();
+            return;
+        };
+        let current = self.store.graph().nodes[&node].branch_connector;
+        let (connector, label) = match current.and_then(|style| style.route) {
+            None => {
+                let mut fork = BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine());
+                if matches!(
+                    self.theme.skeleton.branch.attachment,
+                    BranchAttachment::Floating(_)
+                ) {
+                    fork = fork.with_attachment(BranchAttachment::SideCenter);
+                }
+                (Some(fork), "Fork spine")
+            }
+            Some(EdgeRoute::ForkSpine { .. }) => (
+                Some(
+                    BranchConnectorStyle::new()
+                        .with_route(EdgeRoute::mindmap_branch())
+                        .with_attachment(BranchAttachment::bottom_underline(1)),
+                ),
+                "Curved underline",
+            ),
+            _ => (None, "Inherited connectors"),
+        };
+        if self.apply_edit(MindmapCommand::SetBranchConnector { node, connector }) {
+            self.status = label.into();
         }
     }
 
     fn apply_edit(&mut self, command: MindmapCommand) -> bool {
         let new_id = match &command {
-            MindmapCommand::InsertChild { new_node, .. }
+            MindmapCommand::AddSummary { node: new_node, .. }
+            | MindmapCommand::InsertChild { new_node, .. }
             | MindmapCommand::InsertSibling { new_node, .. } => Some(new_node.id),
             _ => None,
         };
@@ -133,7 +215,15 @@ impl StudyScene {
             &geometry,
             &mut self.layout_scratch,
             &command,
-            |_| StudyCard::excerpt(self.spawn_counter + 1),
+            |spec| {
+                let mut node = StudyCard::excerpt(self.spawn_counter + 1);
+                if spec.branch_summary.is_some() {
+                    node.data.title = "Summary".into();
+                    node.data.citation.clear();
+                    node.data.tags.clear();
+                }
+                node
+            },
         );
         match result {
             Ok(ApplyOutcome::Applied(_)) => {
@@ -196,6 +286,11 @@ impl StudyScene {
         {
             return composing;
         }
+        enum Action {
+            Summary,
+            Connector,
+            Mindmap(MindmapKeyIntent),
+        }
         let mut intents = Vec::new();
         ctx.input_mut(|input| {
             input.events.retain(|event| {
@@ -209,6 +304,18 @@ impl StudyScene {
                 else {
                     return true;
                 };
+                if !composing
+                    && !repeat
+                    && *m == egui::Modifiers::SHIFT
+                    && matches!(key, Key::S | Key::C)
+                {
+                    intents.push(if *key == Key::S {
+                        Action::Summary
+                    } else {
+                        Action::Connector
+                    });
+                    return false;
+                }
                 let logical = match key {
                     Key::Enter => LogicalKey::Enter,
                     Key::Tab => LogicalKey::Tab,
@@ -223,14 +330,18 @@ impl StudyScene {
                     .with_composing(composing)
                     .with_repeat(*repeat);
                 if let Some(intent) = resolve_mindmap_key(FocusScope::CanvasNode, sample) {
-                    intents.push(intent);
+                    intents.push(Action::Mindmap(intent));
                     return false;
                 }
                 true
             });
         });
         for intent in intents {
-            self.apply_key(intent);
+            match intent {
+                Action::Summary => self.add_summary(),
+                Action::Connector => self.cycle_connector(),
+                Action::Mindmap(intent) => self.apply_key(intent),
+            }
             ctx.request_repaint();
         }
         composing
@@ -260,12 +371,12 @@ impl StudyScene {
             MindmapKeyIntent::InsertSibling(position) => MindmapCommand::InsertSibling {
                 anchor: node,
                 position,
-                new_node: pending_card(),
+                new_node: self.pending_card(),
                 side: None,
             },
             MindmapKeyIntent::InsertChild => MindmapCommand::InsertChild {
                 parent: node,
-                new_node: pending_card(),
+                new_node: self.pending_card(),
                 side: None,
             },
             MindmapKeyIntent::Outdent => MindmapCommand::Outdent {

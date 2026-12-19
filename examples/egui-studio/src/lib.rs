@@ -117,6 +117,7 @@ impl eframe::App for StudioApp {
             StudioTab::Study => self.study.dark,
             StudioTab::Shader | StudioTab::Stress => true,
         };
+        self.dark_mode = want_dark;
         if ctx.global_style().visuals.dark_mode != want_dark {
             apply_visuals(&ctx, want_dark);
         }
