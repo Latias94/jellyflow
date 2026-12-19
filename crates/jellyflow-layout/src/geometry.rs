@@ -31,6 +31,12 @@ impl<N, E, P> LayoutPortSource for GraphStore<N, E, P> {
     }
 }
 
+impl<N, E, P> LayoutPortSource for jellyflow::TransactionSource<'_, N, E, P> {
+    fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
+        self.for_each_port(visit);
+    }
+}
+
 /// View measurements and visibility used for placement, fitting, and obstacle routing.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -58,6 +64,16 @@ impl Default for LayoutGeometry {
 }
 
 impl LayoutGeometry {
+    /// Capture canonical sizes for document edits without importing view-local visibility.
+    #[must_use]
+    pub fn sizes_from_view(view: &CanvasView) -> Self {
+        Self {
+            default_node_size: view.default_node_size(),
+            node_sizes: view.measured_node_sizes(),
+            ..Self::default()
+        }
+    }
+
     /// Captures canonical measurements, measured port contacts, and effective fold and focus
     /// visibility. Synchronize `view` with `source` before calling this method.
     #[must_use]
@@ -104,10 +120,8 @@ impl LayoutGeometry {
             }
         });
         Self {
-            default_node_size: view.default_node_size(),
-            node_sizes: view.measured_node_sizes(),
             visible_nodes: Some(visible.into_iter().collect()),
-            ..Self::default()
+            ..Self::sizes_from_view(view)
         }
     }
 

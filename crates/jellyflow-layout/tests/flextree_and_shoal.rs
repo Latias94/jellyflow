@@ -622,6 +622,13 @@ struct EnumeratedGraph<'a> {
 }
 
 impl jellyflow::GraphSource for EnumeratedGraph<'_> {
+    fn index_capabilities(&self) -> jellyflow::GraphIndexCapabilities {
+        jellyflow::GraphIndexCapabilities {
+            container_children: false,
+            ..self.store.index_capabilities()
+        }
+    }
+
     fn source_id(&self) -> jellyflow::GraphId {
         self.store.source_id()
     }
