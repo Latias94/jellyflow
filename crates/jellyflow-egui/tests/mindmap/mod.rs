@@ -254,19 +254,25 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
             _ => None,
         })
         .unwrap();
+    let has_core = |mesh: &egui::Mesh, color: Color32, p: Pos2| {
+        mesh.vertices
+            .iter()
+            .any(|v| v.color == color && v.pos.distance(p) < 0.01)
+    };
     let stem = |s: &Shape| {
-        matches!(s, Shape::LineSegment { points, stroke }
-            if points == &[pos2(180., 200.), pos2(208., 200.)]
-                && stroke.color == Color32::GOLD)
+        matches!(s, Shape::Mesh(mesh) if {
+            let radius = canvas.appearance.edge_width * 0.5;
+            has_core(mesh, Color32::GOLD, pos2(180., 200.))
+                && has_core(mesh, Color32::GOLD, pos2(208., 200.))
+                && has_core(mesh, Color32::GOLD, pos2(180., 200. - radius))
+                && has_core(mesh, Color32::GOLD, pos2(208., 200. + radius))
+        })
     };
     assert!(stem(&shapes[0]));
     assert_eq!(shapes.iter().filter(|s| stem(s)).count(), 1);
-    assert!(
-        shapes
-            .iter()
-            .skip(1)
-            .any(|s| matches!(s, Shape::LineSegment {stroke, ..} if stroke.color == Color32::GOLD))
-    );
+    assert!(shapes.iter().skip(1).any(|s| {
+        matches!(s, Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == Color32::GOLD))
+    }));
     assert_eq!(
         hit(&canvas, &store, mid),
         HitTarget::StructuralBranch(child)
@@ -524,19 +530,44 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
         let junction = pos2(x + 28., y);
         let mut arms = [false; 3];
         for shape in shapes {
-            if let Shape::LineSegment {
-                points: [a, b],
-                stroke,
-            } = shape
-            {
-                if *a == pos2(x, y) && *b == junction {
-                    arms[0] = true;
-                } else if *a == junction && b.x == junction.x && b.y != y {
-                    arms[if b.y < y { 1 } else { 2 }] = true;
-                } else {
+            if let Shape::Mesh(mesh) = shape {
+                let mut rect = Rect::NOTHING;
+                let mut matched_color = true;
+                for vertex in &mesh.vertices {
+                    if vertex.color != Color32::TRANSPARENT {
+                        if vertex.color != color {
+                            matched_color = false;
+                            break;
+                        }
+                        rect.extend_with(vertex.pos);
+                    }
+                }
+                if !matched_color || !rect.is_positive() {
                     continue;
                 }
-                assert_eq!(*stroke, egui::Stroke::new(width, color));
+                let radius = width * 0.5;
+                let has_point = |p: Pos2| {
+                    mesh.vertices
+                        .iter()
+                        .any(|v| v.color == color && v.pos.distance(p) < 0.01)
+                };
+                let is_horizontal_stem = has_point(pos2(x, y))
+                    && has_point(junction)
+                    && has_point(pos2(x, y - radius))
+                    && has_point(pos2(x, y + radius))
+                    && (rect.height() - width).abs() < 0.01;
+                let is_vertical_spine = has_point(junction)
+                    && has_point(pos2(junction.x - radius, y))
+                    && has_point(pos2(junction.x + radius, y))
+                    && (rect.width() - width).abs() < 0.01
+                    && rect.height() > width;
+                if is_horizontal_stem {
+                    arms[0] = true;
+                } else if is_vertical_spine && rect.top() < y - width {
+                    arms[1] = true;
+                } else if is_vertical_spine && rect.bottom() > y + width {
+                    arms[2] = true;
+                }
             }
         }
         assert_eq!(arms, [true; 3]);

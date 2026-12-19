@@ -3609,19 +3609,25 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
     let [Shape::Mesh(mesh)] = solid.as_slice() else {
         panic!("expected one solid ribbon");
     };
-    assert_eq!(
-        mesh.calc_bounds().x_range(),
-        egui::Rangef::new(144.0, 322.0)
-    );
+    let core_bounds = |mesh: &egui::Mesh| {
+        let mut rect = Rect::NOTHING;
+        for vertex in &mesh.vertices {
+            if vertex.color != Color32::TRANSPARENT {
+                rect.extend_with(vertex.pos);
+            }
+        }
+        rect
+    };
+    assert_eq!(core_bounds(mesh).x_range(), egui::Rangef::new(144.0, 322.0));
     let unmarked = EdgeStyle::default().with_target_marker(EdgeMarkerKind::None);
     for invalid in [f32::NAN, f32::INFINITY, -2.0, 0.0] {
         let uniform = draw(0.15, unmarked.with_taper(8.0, invalid));
         assert!(
-            matches!(uniform.as_slice(), [Shape::LineSegment { stroke, .. }] if stroke.width == 8.0)
+            matches!(uniform.as_slice(), [Shape::Mesh(mesh)] if (core_bounds(mesh).height() - 8.0).abs() < 0.01)
         );
         let fallback = draw(0.16, unmarked.with_taper(invalid, invalid));
         assert!(
-            matches!(fallback.as_slice(), [Shape::LineSegment { stroke, .. }] if stroke.width == 2.0)
+            matches!(fallback.as_slice(), [Shape::Mesh(mesh)] if (core_bounds(mesh).height() - 2.0).abs() < 0.01)
         );
     }
     let dashed = draw(
@@ -3924,8 +3930,14 @@ fn wire_preview_advances_and_schedules_repaint_unless_motion_is_reduced() {
         out.shapes
             .iter()
             .find_map(|s| match &s.shape {
-                Shape::LineSegment { points, stroke } if stroke.color == Color32::MAGENTA => {
-                    Some(*points)
+                Shape::Mesh(mesh) => {
+                    let core: Vec<Pos2> = mesh
+                        .vertices
+                        .iter()
+                        .filter(|v| v.color == Color32::MAGENTA)
+                        .map(|v| v.pos)
+                        .collect();
+                    (!core.is_empty()).then_some(core)
                 }
                 _ => None,
             })
@@ -3991,15 +4003,31 @@ fn inset_target_port_and_explicit_backoff_trim_shaft_and_marker_across_bend() {
             _ => None,
         })
         .unwrap();
-    let [.., Shape::LineSegment { points, .. }, Shape::Path(marker)] = shapes.as_slice() else {
+    let [.., Shape::Mesh(shaft), Shape::Path(marker)] = shapes.as_slice() else {
         panic!("missing shaft or arrow")
     };
     // 20 px inset + 1.5 px clearance + 4 px style trim crosses the final 10 px segment.
-    assert_point(points[1], pos2(350.0, 134.5));
-    assert_point(marker.points[0], points[1]);
+    let tip = pos2(350.0, 134.5);
+    let has_core = |p: Pos2| {
+        shaft
+            .vertices
+            .iter()
+            .any(|v| v.color != Color32::TRANSPARENT && v.pos.distance(p) < 0.01)
+    };
+    assert!(has_core(tip));
+    assert!(has_core(tip - vec2(1.0, 0.0)));
+    assert!(has_core(tip + vec2(1.0, 0.0)));
+    let shaft_end = shaft
+        .vertices
+        .iter()
+        .filter(|v| v.color != Color32::TRANSPARENT && (v.pos.x - 350.0).abs() <= 1.5)
+        .map(|v| v.pos.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(shaft_end >= tip.y && shaft_end <= tip.y + 1.01);
+    assert_point(marker.points[0], tip);
     assert_point(
         (marker.points[1] + marker.points[2].to_vec2()) * 0.5,
-        points[1] - vec2(0.0, 9.0),
+        tip - vec2(0.0, 9.0),
     );
 }
 
@@ -4058,7 +4086,10 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
         );
         let expected = Color32::GREEN.gamma_multiply(defaults.dimmed_edge_opacity);
         assert!(out.shapes.iter().any(|s| match &s.shape {
-            Shape::Vec(v) => matches!(v.first(), Some(Shape::LineSegment {stroke, ..}) if stroke.color == expected),
+            Shape::Vec(v) => matches!(
+                v.first(),
+                Some(Shape::Mesh(mesh)) if mesh.vertices.iter().any(|v| v.color == expected)
+            ),
             _ => false,
         }));
         let rect = |color| {
