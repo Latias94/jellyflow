@@ -385,9 +385,10 @@ impl EdgePainter {
             if let (Some(a), Some(b)) = (
                 self.projection.canvas(trunk.start),
                 self.projection.canvas(trunk.end),
-            ) && let Some((start, end)) = clip_segment(a, b, self.clip.expand(stroke.width))
+            ) && let Some((start, end)) = clip_segment(a, b, self.clip.expand(stroke.width + 1.))
+                && end > start
             {
-                *slot = Shape::line_segment([a.lerp(b, start), a.lerp(b, end)], stroke);
+                *slot = ribbon::trunk(a.lerp(b, start), a.lerp(b, end), stroke);
             }
         }
         (shapes, animated)
@@ -462,7 +463,7 @@ impl EdgePainter {
         {
             return false;
         }
-        let Some(options) = EdgeFlattenOptions::new(0.65).for_zoom(self.projection.viewport.zoom)
+        let Some(options) = EdgeFlattenOptions::new(0.1).for_zoom(self.projection.viewport.zoom)
         else {
             return false;
         };
@@ -1157,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn foldback_uses_independent_caps_at_the_same_gradient_and_taper_stop() {
+    fn foldback_rounds_the_tip_at_the_same_gradient_and_taper_stop() {
         let ink = Ink {
             style: EdgeStyle::default().with_line_cap(StrokeCap::Butt),
             halo: None,
@@ -1185,17 +1186,13 @@ mod tests {
         let [Shape::Mesh(mesh)] = shapes.as_slice() else {
             panic!("missing ribbon")
         };
-        assert_eq!(mesh.vertices.len(), 16);
-        assert_eq!(mesh.indices.len(), 36);
-        for i in [5, 6, 9, 10] {
-            let v = mesh.vertices[i];
-            assert_eq!(v.pos.distance(b), 3.0);
-            assert_eq!(v.color, blend(ink.start, ink.end, 0.5));
+        let joint = blend(ink.start, ink.end, 0.5);
+        let tip: Vec<_> = mesh.vertices.iter().filter(|v| v.color == joint && v.pos.x >= b.x).collect();
+        assert!(tip.len() > 4);
+        for vertex in tip {
+            let radius = vertex.pos.distance(b);
+            assert!(radius == 0. || (radius - 3.).abs() < 0.001);
         }
-        for tri in mesh.indices.as_chunks::<3>().0 {
-            assert!(tri.iter().all(|i| *i < 8) || tri.iter().all(|i| *i >= 8));
-            let [p, q, r] = tri.map(|i| mesh.vertices[i as usize].pos);
-            assert!((q - p).x * (r - p).y - (q - p).y * (r - p).x > 0.0);
-        }
+        assert!((63.5..=63.651).contains(&mesh.calc_bounds().right()));
     }
 }

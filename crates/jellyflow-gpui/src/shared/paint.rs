@@ -1022,50 +1022,84 @@ fn ribbon_runs(
     mut emit: impl FnMut(&[Section]),
 ) {
     let normal = |i: usize| {
-        let (a, b) = (run[i].0, run[i + 1].0);
-        let dx = (b.x - a.x).as_f32();
-        let dy = (b.y - a.y).as_f32();
+        let delta = run[i + 1].0 - run[i].0;
+        let dx = delta.x.as_f32();
+        let dy = delta.y.as_f32();
         let length = dx.hypot(dy);
-        (-dy / length, dx / length)
+        ((-dy / length, dx / length), length)
     };
     let last = run.len() - 1;
     let mut sections = Vec::with_capacity(run.len());
+    let ((mut ax, mut ay), mut length) = normal(0);
     for (i, &(center, distance)) in run.iter().enumerate() {
-        let (ax, ay) = normal(i.saturating_sub(1));
-        let (bx, by) = normal(i.min(last - 1));
-        let dot = ax * bx + ay * by;
         let r = radius(distance);
-        let section = |nx: f32, ny: f32, end: Option<f32>| {
+        if i == 0 || i == last {
             let extension = if cap == StrokeCap::Square {
-                end.unwrap_or_default() * r
+                if i == 0 { -r } else { r }
             } else {
-                0.0
+                0.
             };
-            let offset = point(px(nx * r), px(ny * r));
-            let p = center + point(px(ny * extension), px(-nx * extension));
-            Section {
+            let p = center + point(px(ay * extension), px(-ax * extension));
+            let offset = point(px(ax * r), px(ay * r));
+            sections.push(Section {
                 center,
                 distance,
                 left: p + offset,
                 right: p - offset,
-                round: end.is_some() && cap == StrokeCap::Round,
-            }
-        };
-        if i == 0 {
-            sections.push(section(bx, by, Some(-1.0)));
-        } else if i == last {
-            sections.push(section(ax, ay, Some(1.0)));
-        } else if dot < -0.95 {
-            // A foldback has no stable bisector. Both caps use the original arc distance.
-            sections.push(section(ax, ay, Some(1.0)));
-            emit(&sections);
-            sections.clear();
-            sections.push(section(bx, by, Some(-1.0)));
-        } else {
-            // Limit the miter to two radii without shrinking acute joins below one radius.
-            let k = (1.0 + dot).max(((1.0 + dot) * 0.5).sqrt()).recip();
-            sections.push(section((ax + bx) * k, (ay + by) * k, None));
+                round: cap == StrokeCap::Round,
+            });
+            continue;
         }
+
+        let ((bx, by), next_length) = normal(i);
+        let turn = ax * by - ay * bx;
+        let dot = ax * bx + ay * by;
+        let sign = if turn < 0. { -1. } else { 1. };
+        let previous = sections.last().unwrap();
+        let prev_inner = if turn < 0. {
+            previous.right
+        } else {
+            previous.left
+        };
+        let delta = center - prev_inner;
+        let remaining = delta.x.as_f32() * ay - delta.y.as_f32() * ax;
+        let available = remaining.min(length).min(next_length);
+        let inner = if dot > -0.2 && r * turn.abs() < 0.98 * available * (1. + dot) {
+            let scale = sign * r / (1. + dot);
+            center + point(px((ax + bx) * scale), px((ay + by) * scale))
+        } else {
+            center
+        };
+
+        // A fan has a single inner vertex and one arc-length color, including
+        // at a reversal. Only actual dash and path ends receive line caps.
+        let angle = turn.atan2(dot);
+        let steps = (angle.abs() * r.sqrt() * 1.6).ceil().min(32.) as usize;
+        for j in 0..=steps {
+            let (nx, ny) = if j == 0 {
+                (ax, ay)
+            } else if j == steps {
+                (bx, by)
+            } else {
+                let (sin, cos) = (angle * j as f32 / steps as f32).sin_cos();
+                (ax * cos - ay * sin, ax * sin + ay * cos)
+            };
+            let outer = center - point(px(nx * r * sign), px(ny * r * sign));
+            let (left, right) = if turn < 0. {
+                (outer, inner)
+            } else {
+                (inner, outer)
+            };
+            sections.push(Section {
+                center,
+                distance,
+                left,
+                right,
+                round: false,
+            });
+        }
+        (ax, ay) = (bx, by);
+        length = next_length;
     }
     emit(&sections);
 }
@@ -1093,6 +1127,7 @@ fn ribbon_outline(sections: &[Section]) -> Vec<ScreenPoint> {
     tip(last, last.left, &mut outline);
     outline.extend(sections.iter().rev().map(|s| s.right));
     tip(first, first.right, &mut outline);
+    outline.dedup();
     outline
 }
 
@@ -1129,7 +1164,7 @@ fn paint_gradient(
     );
 }
 
-// Follow the outline on both sides of the miter so the backing stays inside the ribbon.
+// Follow both sides of the seam, including a fan's stationary inner vertex.
 fn joint_backing([prev, joint, next]: &[Section; 3], pixel: f32) -> [ScreenPoint; 6] {
     let toward = |p: ScreenPoint, q: ScreenPoint| {
         let d = q - p;
@@ -1167,16 +1202,31 @@ fn gradient_bands(
     };
     // The same section terminates one band and starts the next. Only true run ends
     // carry caps, and clipping/dashing never reset the distance along the original path.
-    for (i, pair) in sections.windows(2).enumerate() {
-        let outline = ribbon_outline(pair);
-        let (angle, from, to) = band_gradient(&pair[0], &pair[1], &outline);
+    let mut i = 0;
+    while i + 1 < sections.len() {
+        let mut end = i + 1;
+        let fan = sections[i].distance == sections[end].distance;
+        if fan {
+            // Paint the entire arc in one polygon. A zero-length centerline
+            // has no gradient direction and per-triangle AA would show seams.
+            while end + 1 < sections.len() && sections[end + 1].distance == sections[i].distance {
+                end += 1;
+            }
+        }
+        let outline = ribbon_outline(&sections[i..=end]);
+        let (angle, from, to) = if fan {
+            (0., 0., 1.)
+        } else {
+            band_gradient(&sections[i], &sections[end], &outline)
+        };
         emit(
             &outline,
             angle,
-            linear_color_stop(color_at(pair[0].distance), from),
-            linear_color_stop(color_at(pair[1].distance), to),
-            sections[i..].first_chunk::<3>(),
+            linear_color_stop(color_at(sections[i].distance), from),
+            linear_color_stop(color_at(sections[end].distance), to),
+            sections[end - 1..].first_chunk::<3>(),
         );
+        i = end;
     }
 }
 

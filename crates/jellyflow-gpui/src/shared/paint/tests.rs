@@ -16,35 +16,52 @@ fn signed_area(points: &[ScreenPoint]) -> f32 {
 }
 
 #[test]
-fn foldbacks_split_without_resetting_taper_or_gradient() {
-    let run = [(pt(0., 0.), 0.), (pt(100., 0.), 100.), (pt(0., 0.), 200.)];
-    let mut ends = Vec::new();
-    ribbon_runs(
-        &run,
-        StrokeCap::Round,
-        |d| 6.0 - d as f32 / 50.0,
-        |sections| {
-            assert_eq!(sections.len(), 2);
-            let outline = ribbon_outline(sections);
-            assert_eq!(outline.len(), 18);
-            assert!(signed_area(&outline) < -500.0);
-            for s in sections {
-                ends.push((s.distance, (s.left.y - s.right.y).as_f32().abs()));
+fn foldbacks_and_short_bends_keep_round_outer_edges_at_the_joint_color() {
+    let gray = |l| hsla(0., 0., l, 0.5);
+    for end in [pt(0., 0.), pt(10., 35.), pt(10., -35.), pt(100., 1.)] {
+        let joint = pt(100., 0.);
+        let delta = end - joint;
+        let total = 100. + f64::from(delta.x.as_f32().hypot(delta.y.as_f32()));
+        let run = [(pt(0., 0.), 0.), (joint, 100.), (end, total)];
+        let radius = |d: f64| 6.0 - d as f32 / 50.0;
+        let mut bands = Vec::new();
+        ribbon_runs(&run, StrokeCap::Butt, radius, |sections| {
+            let arc = &sections[1..sections.len() - 1];
+            assert!(arc.len() > 2);
+            for section in arc {
+                assert_eq!(section.distance, 100.);
+                let outer = if section.left == joint {
+                    section.right
+                } else {
+                    section.left
+                };
+                assert!(section.left == joint || section.right == joint);
+                let offset = outer - joint;
+                assert!((offset.x.as_f32().hypot(offset.y.as_f32()) - 4.).abs() < 0.001);
             }
-        },
-    );
-    assert_eq!(ends, [(0., 12.), (100., 8.), (100., 8.), (200., 4.)]);
-    let acute = [run[0], run[1], (pt(10., 35.), 196.57)];
-    ribbon_runs(
-        &acute,
-        StrokeCap::Butt,
-        |_| 5.,
-        |sections| {
-            assert_eq!(sections.len(), 3);
-            let miter = sections[1].left - sections[1].center;
-            assert!((5.0..=10.001).contains(&miter.x.as_f32().hypot(miter.y.as_f32())));
-        },
-    );
+            assert!(signed_area(&ribbon_outline(sections)) < 0.);
+            gradient_bands(
+                sections,
+                total,
+                gray(0.),
+                gray(1.),
+                |points, angle, from, to, _| {
+                    assert!(angle.is_finite());
+                    assert!(signed_area(points) < 0.);
+                    bands.push((from.color, to.color));
+                },
+            );
+        });
+        let at_joint = gray((100. / total) as f32);
+        assert_eq!(
+            bands,
+            [
+                (gray(0.), at_joint),
+                (at_joint, at_joint),
+                (at_joint, gray(1.))
+            ]
+        );
+    }
 }
 
 #[test]
@@ -108,19 +125,20 @@ fn u_turn_gradient_uses_arc_distance_and_identical_join_vertices() {
                     gray(0.),
                     gray(1.),
                     |points, angle, from, to, join| {
-                        assert_eq!(join.is_some(), bands.len() < 2);
+                        assert_eq!(join.is_some(), bands.len() < 4);
                         if let Some(join) = join {
                             let backing = joint_backing(join, 0.5);
-                            assert_eq!(backing[1], points[1]);
-                            assert_eq!(backing[4], points[2]);
+                            assert!(points.contains(&backing[1]));
+                            assert!(points.contains(&backing[4]));
                             assert!(signed_area(&backing) < 0.);
                         }
+                        assert!(signed_area(points) < 0.);
                         bands.push((points.to_vec(), angle, from, to));
                     },
                 );
-                assert_eq!(bands.len(), 3);
+                assert_eq!(bands.len(), 5);
                 for (i, angle) in [90., 180., 270.].into_iter().enumerate() {
-                    let (p, actual_angle, from, to) = &bands[i];
+                    let (p, actual_angle, from, to) = &bands[2 * i];
                     assert_eq!(*actual_angle, angle);
                     assert_eq!(from.color, gray(i as f32 / 3.));
                     assert_eq!(to.color, gray((i + 1) as f32 / 3.));
@@ -128,9 +146,14 @@ fn u_turn_gradient_uses_arc_distance_and_identical_join_vertices() {
                     assert!(from.percentage > 0. && to.percentage < 1.);
                     assert_eq!(p.len(), if i == 1 { 4 } else { 11 });
                     if i > 0 {
-                        let prev = &bands[i - 1].0;
+                        let prev = &bands[2 * i - 2].0;
+                        let (fan, _, start, end) = &bands[2 * i - 1];
+                        assert_eq!(start.color, from.color);
+                        assert_eq!(end.color, from.color);
                         assert_eq!(prev[1], p[0]);
-                        assert_eq!(prev[2], *p.last().unwrap());
+                        for vertex in [prev[1], prev[2], *p.last().unwrap()] {
+                            assert!(fan.contains(&vertex));
+                        }
                     }
                 }
             },
@@ -416,7 +439,9 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
                         for vertex in [section.left, section.right] {
                             let delta = vertex - section.center;
                             let offset = delta.x.as_f32().hypot(delta.y.as_f32());
-                            assert!((r - 0.001..=2. * r + 0.001).contains(&offset));
+                            assert!(
+                                offset == 0. || (r - 0.001..=1.59 * r + 0.001).contains(&offset)
+                            );
                         }
                     }
                     let outline = ribbon_outline(sections);

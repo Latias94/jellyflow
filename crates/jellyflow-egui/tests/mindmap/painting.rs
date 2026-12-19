@@ -40,15 +40,30 @@ fn draw(
             _ => None,
         })
         .expect("missing edge layer");
+    if let Ok(dir) = std::env::var("WAVE6D_GRID") {
+        use std::io::Write;
+        let name = std::thread::current().name().unwrap().split("::").last().unwrap().to_string();
+        let mut file = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).create(true).open(format!("{dir}/{name}-{zoom}.dat")).unwrap());
+        writeln!(file, "scene").unwrap();
+        for shape in &shapes {
+            if let Shape::Mesh(mesh) = shape {
+                writeln!(file, "mesh").unwrap();
+                for v in &mesh.vertices {
+                    writeln!(file,"v {} {} {} {} {} {}",v.pos.x,v.pos.y,v.color[0],v.color[1],v.color[2],v.color[3]).unwrap();
+                }
+                for t in mesh.indices.chunks_exact(3) {
+                    writeln!(file,"t {} {} {}",t[0],t[1],t[2]).unwrap();
+                }
+            }
+        }
+    }
     for shape in &shapes {
         match shape {
             Shape::Mesh(mesh) => {
                 assert!(mesh.is_valid() && !mesh.is_empty());
                 assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
             }
-            Shape::LineSegment { points, stroke } => {
-                assert!(points.iter().all(|p| p.is_finite()) && stroke.width.is_finite());
-            }
+
             _ => panic!("unexpected edge shape: {shape:?}"),
         }
     }
@@ -61,36 +76,33 @@ fn tapered() -> EdgeStyle {
         .with_line_cap(StrokeCap::Butt)
 }
 
-// Butt caps leave one four-vertex cross-section at each stop, including both fringes.
-fn ribbon_centers(mesh: &egui::Mesh, max_width: f32) -> Vec<Pos2> {
-    let (sections, remainder) = mesh.vertices.as_chunks::<4>();
-    assert!(remainder.is_empty() && sections.len() >= 2);
-    sections
-        .iter()
-        .map(|section| {
-            let center = section[1].pos.lerp(section[2].pos, 0.5);
-            // The miter limit bounds even the outer fringe to twice its radius.
-            assert!(
-                section
-                    .iter()
-                    .all(|v| v.pos.distance(center) <= max_width + 2.0 * 0.65 + 0.001)
-            );
-            center
-        })
-        .collect()
+fn core(mesh: &egui::Mesh) -> impl Iterator<Item = &egui::epaint::Vertex> {
+    mesh.vertices.iter().filter(|v| v.color != Color32::TRANSPARENT)
 }
 
-fn tapered_centers(mesh: &egui::Mesh) -> Vec<Pos2> {
-    let centers = ribbon_centers(mesh, 6.0);
-    assert_eq!(mesh.indices.len(), (centers.len() - 1) * 18);
-    let width = |i: usize| {
-        mesh.vertices[4 * i + 1]
-            .pos
-            .distance(mesh.vertices[4 * i + 2].pos)
-    };
-    assert!((width(0) - 6.0).abs() < 0.001);
-    assert!((width(centers.len() - 1) - 1.8).abs() < 0.001);
-    centers
+fn has_section(mesh: &egui::Mesh, center: Pos2, width: f32) -> bool {
+    core(mesh).any(|a| {
+        (a.pos.distance(center) - width * 0.5).abs() < 0.001
+            && core(mesh).any(|b| a.pos.lerp(b.pos, 0.5).distance(center) < 0.001)
+    })
+}
+
+fn components(mesh: &egui::Mesh) -> usize {
+    let mut links: Vec<_> = (0..mesh.vertices.len()).collect();
+    fn root(links: &[usize], mut i: usize) -> usize {
+        while links[i] != i {
+            i = links[i];
+        }
+        i
+    }
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|i| i as usize);
+        for other in [b, c] {
+            let i = root(&links, other);
+            links[i] = root(&links, a);
+        }
+    }
+    links.iter().enumerate().filter(|&(i, &j)| i == j).count()
 }
 
 #[test]
@@ -124,24 +136,23 @@ fn bottom_underline_shares_the_cubic_join_and_tapers_to_the_far_corner() {
         let [Shape::Mesh(mesh)] = shapes.as_slice() else {
             panic!("expected one ribbon")
         };
-        let centers = tapered_centers(mesh);
-        let join = centers.len() - 2;
-        assert_point(centers[0], pos2(100., 60.) * zoom);
-        assert_point(centers[join], pos2(240., 180.) * zoom);
-        assert_point(centers[join + 1], pos2(320., 180.) * zoom);
-        // Both the final cubic strip and the underline use the same opaque vertices.
-        let strips = mesh.indices.as_chunks::<18>().0;
-        for vertex in [4 * join + 1, 4 * join + 2] {
-            assert!(strips[join - 1].contains(&(vertex as u32)));
-            assert!(strips[join].contains(&(vertex as u32)));
-        }
-        let total: f32 = centers
-            .windows(2)
-            .map(|pair| pair[0].distance(pair[1]))
-            .sum();
-        let fraction = centers[join].distance(centers[join + 1]) / total;
-        let radius = centers[join].y - mesh.vertices[4 * join + 2].pos.y;
-        assert!((radius.abs() - (0.9 + 2.1 * fraction)).abs() < 0.001);
+        let start = pos2(100., 60.) * zoom;
+        let join = pos2(240., 180.) * zoom;
+        let end = pos2(320., 180.) * zoom;
+        assert!(has_section(mesh, start, 6.));
+        assert!(has_section(mesh, end, 1.8));
+        assert_eq!(components(mesh), 1);
+        let options = jellyflow::EdgeFlattenOptions::new(0.1).for_zoom(zoom).unwrap();
+        let path = jellyflow::flatten_edge_path(&route.path, options).unwrap();
+        let length: f32 = path.segments.iter().map(|s| s.from.distance_to(s.to) * zoom).sum();
+        let radius = 0.9 + 2.1 * join.distance(end) / length;
+        // The underline shares its outer boundary with the final cubic's round join.
+        assert!(mesh.vertices.iter().enumerate().any(|(i, v)| {
+            v.color != Color32::TRANSPARENT
+                && (v.pos.x - join.x).abs() < 0.001
+                && (v.pos.distance(join) - radius).abs() < 0.001
+                && mesh.indices.iter().filter(|&&j| j as usize == i).count() >= 3
+        }));
     }
 }
 
@@ -162,21 +173,13 @@ fn floating_radial_ribbons_meet_both_rectangles_in_each_quadrant() {
     for zoom in ZOOMS {
         let shapes = draw(&mut canvas(), &mut store, zoom, vec![], |_| tapered());
         assert_eq!(shapes.len(), directions.len());
-        let mut endpoints = Vec::new();
-        for shape in shapes {
-            let Shape::Mesh(mesh) = shape else {
-                panic!("unexpected fork trunk")
-            };
-            let centers = tapered_centers(&mesh);
-            endpoints.push((centers[0], *centers.last().unwrap()));
-        }
         for dir in directions {
             let start = (pos2(240., 180.) + vec2(25., 20.) * dir) * zoom;
             let end = (pos2(240., 180.) + vec2(125., 100.) * dir) * zoom;
             assert!(
-                endpoints
-                    .iter()
-                    .any(|(a, b)| a.distance(start) < 0.01 && b.distance(end) < 0.01)
+                shapes.iter().any(|s| matches!(s, Shape::Mesh(mesh)
+                    if has_section(mesh, start, 6.) && has_section(mesh, end, 1.8)
+                        && components(mesh) == 1))
             );
         }
     }
@@ -220,19 +223,15 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
             EdgeStyle::default().with_color(color).with_width(width)
         });
         let joint = pos2(128., 160.) * zoom;
-        let mut trunks = 0;
-        for shape in shapes {
-            if let Shape::LineSegment {
-                points: [a, b],
-                stroke,
-            } = shape
-                && ((a == pos2(100., 160.) * zoom && b == joint) || (a == joint && b.x == a.x))
-            {
-                assert_eq!(stroke, egui::Stroke::new(4., Color32::GOLD));
-                trunks += 1;
-            }
+        for shape in &shapes[..3] {
+            let Shape::Mesh(mesh) = shape else { panic!("missing fork trunk") };
+            assert!(has_section(mesh, joint, 4.));
+            assert!(core(mesh).all(|v| v.color == Color32::GOLD));
+            assert!(core(mesh).any(|v| v.pos == joint));
         }
-        assert_eq!(trunks, 3);
+        let Shape::Mesh(stem) = &shapes[0] else { unreachable!() };
+        assert!(has_section(stem, pos2(100., 160.) * zoom, 4.));
+        assert!(shapes[3..].iter().all(|s| matches!(s, Shape::Mesh(m) if components(m) == 1)));
     }
 }
 
@@ -298,28 +297,24 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                     emphasis,
                 }]
             );
-            let meshes: Vec<_> = shapes
-                .iter()
-                .filter_map(|shape| match shape {
-                    Shape::Mesh(mesh) => Some(mesh),
-                    _ => None,
-                })
-                .collect();
-            let [halo, stroke] = meshes.as_slice() else {
+            let [Shape::Mesh(halo), Shape::Mesh(stroke), ..] = &shapes[3..] else {
                 panic!("missing bracket or halo")
             };
-            let centers = ribbon_centers(stroke, width);
-            assert_point(centers[0], pos2(276., 40.) * zoom);
-            assert!(
-                (stroke.vertices[1].pos.distance(stroke.vertices[2].pos) - width).abs() < 0.001
-            );
+            let start = pos2(276., 40.) * zoom;
+            assert!(has_section(stroke, start, width));
+            assert!(has_section(halo, start, width));
             if selected || hovered {
                 let accent = canvas.appearance.theme.accent;
-                assert_eq!(halo.vertices[1].color, accent.gamma_multiply(0.32));
-                assert_ne!(stroke.vertices[1].color, Color32::GOLD);
+                assert_eq!(halo.vertices[0].color, accent.gamma_multiply(0.32));
+                assert_ne!(stroke.vertices[0].color, Color32::GOLD);
                 let apex = pos2(340., 140.) * zoom;
-                assert!(centers.iter().any(|p| p.distance(apex) < 0.01));
-                assert_point(*centers.last().unwrap(), pos2(276., 240.) * zoom);
+                for (mesh, fringe) in [(stroke, 0.65), (halo, 4.)] {
+                    let right = mesh.calc_bounds().right();
+                    let expected = apex.x + width * 0.5 + fringe;
+                    assert!((expected - 0.1..=expected + 0.001).contains(&right));
+                    assert_eq!(components(mesh), 1);
+                }
+                assert!(has_section(stroke, pos2(276., 240.) * zoom, width));
             } else {
                 let opacity = if emphasis == NodeEmphasis::Dimmed {
                     canvas.appearance.chrome.dimmed_edge_opacity
@@ -327,15 +322,16 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                     1.0
                 };
                 assert_eq!(
-                    halo.vertices[1].color,
+                    halo.vertices[0].color,
                     Color32::GREEN.gamma_multiply(opacity)
                 );
                 assert_eq!(
-                    stroke.vertices[1].color,
+                    stroke.vertices[0].color,
                     Color32::GOLD.gamma_multiply(opacity)
                 );
-                // Each gap adds another disconnected start section to the strip.
-                assert!(stroke.vertices.len() / 4 > stroke.indices.len() / 18 + 1);
+                let dashes = components(stroke);
+                assert!(dashes > 1);
+                assert_eq!(dashes, components(halo));
             }
         }
     }
