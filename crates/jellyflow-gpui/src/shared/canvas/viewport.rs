@@ -66,10 +66,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let effects = self
-            .engine
-            .borrow_mut()
-            .navigate_back(transition.filter(|_| !cx.reduce_motion()));
+        self.sync_reduce_motion(cx);
+        let effects = self.engine.borrow_mut().navigate_back(transition);
         self.apply_effects(effects, window, cx);
     }
 
@@ -79,10 +77,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let effects = self
-            .engine
-            .borrow_mut()
-            .navigate_forward(transition.filter(|_| !cx.reduce_motion()));
+        self.sync_reduce_motion(cx);
+        let effects = self.engine.borrow_mut().navigate_forward(transition);
         self.apply_effects(effects, window, cx);
     }
 
@@ -113,6 +109,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.sync_reduce_motion(cx);
         let Some(bookmark) = self.bookmark(name).cloned() else {
             return false;
         };
@@ -120,18 +117,18 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .focus_root
             .filter(|&node| self.source.read(cx).node(node).is_some());
         self.set_focus_root(root, false, window, cx);
-        let effects = self.engine.borrow_mut().navigate_to(
-            bookmark.viewport,
-            transition.filter(|_| !cx.reduce_motion()),
-        );
+        let effects = self
+            .engine
+            .borrow_mut()
+            .navigate_to(bookmark.viewport, transition);
         self.apply_effects(effects, window, cx);
         true
     }
 
-    /// Canvas-local logical pixels occupied by the last painted minimap.
+    /// Canvas-local logical pixels occupied by the current minimap.
     #[must_use]
     pub fn minimap_bounds(&self) -> Option<ViewRect> {
-        self.minimap_rect.get()
+        self.engine.borrow().minimap_panel_rect()
     }
 
     #[must_use]
@@ -326,6 +323,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             });
             return;
         }
+        self.sync_reduce_motion(cx);
         let viewport = self.viewport_size();
         let Some(center) = self.engine.borrow().safe_viewport_rect(viewport).center() else {
             return;
@@ -344,10 +342,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 return;
             };
             match transition {
-                Some(transition) if !cx.reduce_motion() => {
-                    engine.animate_viewport_to(target, transition)
-                }
-                _ => engine.set_viewport(target),
+                Some(transition) => engine.animate_viewport_to(target, transition),
+                None => engine.set_viewport(target),
             }
         };
         self.apply_effects(effects, window, cx);
@@ -385,6 +381,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_reduce_motion(cx);
         let mut unfolded = Vec::new();
         let center = {
             let source = self.source.read(cx);
@@ -392,7 +389,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 return;
             };
             let mut engine = self.engine.borrow_mut();
-            engine.set_reduce_motion(cx.reduce_motion());
             let mut ancestor = facts.branch_parent;
             for _ in 0..512 {
                 let Some(id) = ancestor else {
@@ -434,9 +430,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn toggle_collapse(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_reduce_motion(cx);
         let collapsed = {
             let mut engine = self.engine.borrow_mut();
-            engine.set_reduce_motion(cx.reduce_motion());
             if !engine.toggle_view_collapsed(self.source.read(cx), node) {
                 return;
             }
@@ -458,6 +454,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_reduce_motion(cx);
         let source = self.source.read(cx);
         if root.is_some_and(|node| source.node(node).is_none()) {
             return;
@@ -481,17 +478,26 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
     }
 
+    pub(super) fn sync_reduce_motion(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = cx.reduce_motion();
+        if self.engine.borrow().reduce_motion() != reduce_motion {
+            let effects = self
+                .engine
+                .borrow_mut()
+                .set_reduce_motion_with_effects(reduce_motion);
+            self.publish_effects(effects, cx);
+        }
+    }
+
     fn move_camera(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut CanvasEngine, &S, ViewSize) -> bool,
     ) -> bool {
+        self.sync_reduce_motion(cx);
         let (changed, before, viewport) = {
             let mut engine = self.engine.borrow_mut();
-            if engine.reduce_motion() != cx.reduce_motion() {
-                engine.set_reduce_motion(cx.reduce_motion());
-            }
             let before = engine.viewport();
             let changed = update(&mut engine, self.source.read(cx), self.viewport_size());
             (changed, before, engine.viewport())

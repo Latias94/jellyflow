@@ -14,7 +14,7 @@ use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ChangeBatch, ChangeOrigin,
     CommitError, ContextMenuRequest, CursorHint, DropIntent, DropPreview, EmphasisMode,
     GraphCommandTarget, GraphId, InputBindings, InputPreset, InteractionPresentation, NodeId,
-    NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
+    NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewSize, ViewportBookmark,
     ViewportTransform, WireDrop,
 };
 
@@ -92,9 +92,6 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     press_over_child: Rc<Cell<bool>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     last_viewport_size: Rc<Cell<ViewSize>>,
-    minimap_rect: Rc<Cell<Option<ViewRect>>>,
-    minimap_projection: Rc<Cell<Option<jellyflow::MiniMapProjection>>>,
-    minimap_drag: Option<jellyflow::MiniMapProjection>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
     tick_scheduled: Rc<Cell<bool>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
@@ -153,9 +150,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             press_over_child: Rc::new(Cell::new(false)),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             last_viewport_size: Rc::new(Cell::new(ViewSize::default())),
-            minimap_rect: Rc::new(Cell::new(None)),
-            minimap_projection: Rc::new(Cell::new(None)),
-            minimap_drag: None,
             mounted_nodes: Rc::new(RefCell::new(Vec::new())),
             tick_scheduled: Rc::new(Cell::new(false)),
             edge_anim_scheduled: Rc::new(Cell::new(false)),
@@ -187,7 +181,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_profile(&mut self, profile: CanvasProfile, cx: &mut Context<Self>) {
+        self.sync_reduce_motion(cx);
         let effects = self.engine.borrow_mut().set_profile(profile);
+        self.sync_minimap();
         self.suppress_external_drag();
         self.publish_effects(effects, cx);
     }
@@ -412,8 +408,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_appearance(&mut self, appearance: CanvasAppearance, cx: &mut Context<Self>) {
-        self.appearance = appearance;
-        cx.notify();
+        self.update_appearance(|current| *current = appearance, cx);
     }
 
     pub fn update_appearance(
@@ -422,6 +417,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         f(&mut self.appearance);
+        self.sync_minimap();
+        self.reconcile_viewport_settle(false, false, cx);
         cx.notify();
     }
 
@@ -516,7 +513,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_external_drag_document(document);
         let doc_changed = self.engine.borrow().document() != Some(document);
         if doc_changed {
-            self.minimap_drag = None;
             self.bookmarks.clear();
             self.reset_viewport_settle_state();
         }

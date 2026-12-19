@@ -2499,6 +2499,18 @@ mod wave2 {
                     c.minimap_bounds(),
                     Some(ViewRect::new(ViewPoint::new(x, y), size))
                 );
+                let engine = c.engine();
+                let hits = engine.hit_plan().unwrap();
+                assert_eq!(engine.minimap_panel_rect(), c.minimap_bounds());
+                assert_eq!(hits.minimap_panel_rect(), c.minimap_bounds());
+                assert_eq!(
+                    hits.pick(
+                        engine.view(),
+                        c.source().read(cx),
+                        ViewPoint::new(x + 1.0, y + 1.0)
+                    ),
+                    jellyflow::HitTarget::MiniMap
+                );
                 assert_eq!(
                     c.minimap_window_bounds().unwrap().origin,
                     point(px(x + 120.0), px(y))
@@ -2525,7 +2537,14 @@ mod wave2 {
                 c.viewport_size(),
             )
             .unwrap();
-            MiniMapProjection::build(world, c.minimap_bounds().unwrap(), 21.0).unwrap()
+            let expected =
+                MiniMapProjection::build(world, c.minimap_bounds().unwrap(), 21.0).unwrap();
+            let source = c.source().read(cx);
+            let mut engine = c.engine_mut();
+            let mount = engine.begin_frame(source, c.viewport_size());
+            let frame = engine.finish_frame(source, mount, []);
+            assert_eq!(frame.minimap_projection, Some(expected));
+            expected
         });
         let first = point(px(184.0), px(64.0));
         vcx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
@@ -2563,6 +2582,179 @@ mod wave2 {
         });
         vcx.refresh().unwrap();
         assert!(vcx.read(|cx| canvas.read(cx).minimap_window_bounds().is_none()));
+    }
+
+    #[gpui::test]
+    fn minimap_masks_interior_and_hidden_removes_native_and_public_hits(cx: &mut TestAppContext) {
+        let store = cx.new(|_| GraphStore::new(graph().0));
+        let accent = hsla(0.27, 0.84, 0.51, 1.0);
+        let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+            let mut profile = CanvasProfile::default();
+            profile.scene.minimap_margin_px = 17.0;
+            profile.scene.minimap_insets = None;
+            let style = MiniMapStyle::default()
+                .with_inner_padding_px(0.0)
+                .with_top_rim(hsla(0.12, 0.52, 0.4, 1.0));
+            FlowCanvas::new(
+                "mask",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_profile(profile)
+            .with_appearance(CanvasAppearance::default().with_minimap_style(style))
+            .with_minimap_style_resolver(minimap_style_resolver(move |_, _, _| {
+                MiniMapNodeStyle::default().with_accent_bar(accent)
+            }))
+        });
+        let panel = vcx.read(|cx| canvas.read(cx).minimap_bounds().unwrap());
+        assert_eq!(panel.origin.x + panel.size.width, 883.0);
+        assert_eq!(panel.origin.y + panel.size.height, 623.0);
+        vcx.update(|w, cx| {
+            let c = canvas.read(cx);
+            let theme = c.appearance().theme;
+            let quads = w.painted_quads();
+            let mask = c.minimap_window_bounds().unwrap().scale(w.scale_factor());
+            for color in [accent, theme.minimap_node, theme.minimap_viewport_fill] {
+                let mut matching = quads
+                    .iter()
+                    .filter(|q| q.background == gpui::solid_background(color))
+                    .peekable();
+                assert!(matching.peek().is_some());
+                // GPUI can tighten the content mask further for rounded border strips.
+                for q in matching {
+                    assert_eq!(
+                        q.content_mask.bounds.intersect(&mask),
+                        q.content_mask.bounds
+                    );
+                    if color == accent {
+                        assert_eq!(q.content_mask.bounds, mask);
+                    }
+                }
+            }
+            let rim = c.appearance().minimap_style.top_rim.unwrap();
+            assert!(
+                quads
+                    .iter()
+                    .any(|q| q.background == gpui::solid_background(rim)
+                        && q.content_mask.bounds != mask)
+            );
+        });
+        let old = panel.center().unwrap();
+        for placement in [MiniMapPlacement::TopLeft, MiniMapPlacement::Hidden] {
+            vcx.update(|_, cx| {
+                canvas.update(cx, |c, cx| {
+                    let mut profile = c.profile();
+                    profile.scene.minimap_insets = Some(ViewInsets::new(19.0, 35.0, 24.0, 71.0));
+                    c.set_profile(profile, cx);
+                    c.set_minimap_placement(placement, cx);
+                    assert_eq!(
+                        c.minimap_bounds().map(|r| r.origin),
+                        (placement == MiniMapPlacement::TopLeft)
+                            .then_some(ViewPoint::new(71.0, 19.0))
+                    );
+                })
+            });
+            vcx.refresh().unwrap();
+            vcx.read(|cx| {
+                let c = canvas.read(cx);
+                let engine = c.engine();
+                let hits = engine.hit_plan().unwrap();
+                assert_eq!(hits.minimap_panel_rect(), c.minimap_bounds());
+                assert_eq!(engine.minimap_panel_rect(), c.minimap_bounds());
+                for pos in [old, ViewPoint::new(80.0, 30.0)] {
+                    assert_eq!(
+                        hits.pick(engine.view(), c.source().read(cx), pos)
+                            == jellyflow::HitTarget::MiniMap,
+                        c.minimap_bounds().is_some_and(|r| r.contains_point(pos))
+                    );
+                }
+            });
+        }
+        let before = vcx.read(|cx| canvas.read(cx).viewport());
+        let p = point(px(old.x), px(old.y));
+        vcx.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+        assert_eq!(before, vcx.read(|cx| canvas.read(cx).viewport()));
+    }
+
+    #[gpui::test]
+    fn reduce_motion_before_first_tick_reports_snap_then_settle_once(cx: &mut TestAppContext) {
+        let store = cx.new(|_| GraphStore::new(graph().0));
+        let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+            let mut profile = CanvasProfile::default();
+            profile.bindings.wheel_mode = jellyflow::WheelMode::Zoom;
+            profile.camera.wheel_zoom_smoothing_secs = 0.3;
+            FlowCanvas::new(
+                "motion",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_profile(profile)
+        });
+        let events = Rc::new(RefCell::new(Vec::new()));
+        vcx.update(|_, cx| {
+            let events = events.clone();
+            cx.subscribe(&canvas, move |_, ev, _| match *ev {
+                FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { viewport, origin }) => {
+                    events.borrow_mut().push((viewport, Some(origin)))
+                }
+                FlowCanvasEvent::ViewportSettled { viewport, .. } => {
+                    events.borrow_mut().push((viewport, None))
+                }
+                _ => {}
+            })
+            .detach();
+        });
+        for entry in ["render", "input", "navigate", "zoom"] {
+            events.borrow_mut().clear();
+            vcx.update(|_, cx| cx.set_reduce_motion(false));
+            let origin = if entry == "input" {
+                vcx.simulate_event(gpui::ScrollEvent {
+                    position: point(px(450.0), px(320.0)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+                    modifiers: Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::default(),
+                });
+                jellyflow::ChangeOrigin::User
+            } else {
+                vcx.update(|w, cx| {
+                    canvas.update(cx, |c, cx| {
+                        c.zoom_by(1.2, Some(ViewportTransition::SPRING), w, cx)
+                    })
+                });
+                jellyflow::ChangeOrigin::Programmatic
+            };
+            let dest = vcx.read(|cx| {
+                let c = canvas.read(cx);
+                assert!(c.engine().needs_tick(), "{entry}");
+                assert_ne!(c.viewport(), c.engine().viewport_destination());
+                c.engine().viewport_destination()
+            });
+            assert!(events.borrow().is_empty());
+            vcx.update(|w, cx| {
+                cx.set_reduce_motion(true);
+                match entry {
+                    "input" => {
+                        w.simulate_next_frame(cx);
+                    }
+                    "navigate" => canvas.update(cx, |c, cx| c.navigate_forward(None, w, cx)),
+                    "zoom" => canvas.update(cx, |c, cx| c.set_zoom(dest.zoom, None, w, cx)),
+                    _ => {}
+                }
+            });
+            vcx.refresh().unwrap();
+            vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            assert_eq!(
+                *events.borrow(),
+                [(dest, Some(origin)), (dest, None)],
+                "{entry}"
+            );
+            assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+        }
     }
 
     #[gpui::test]
@@ -2931,9 +3123,10 @@ mod wave2 {
             );
             for angle in [0.0, 90.0, 180.0, 270.0] {
                 assert!(
-                    quads
+                    !quads
                         .iter()
-                        .any(|q| q.background == gpui::linear_gradient(angle, from, to))
+                        .any(|q| q.background == gpui::linear_gradient(angle, from, to)),
+                    "vignette quads double-blend the corners"
                 );
             }
         });

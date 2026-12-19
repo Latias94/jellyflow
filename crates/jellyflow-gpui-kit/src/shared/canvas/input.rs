@@ -2,7 +2,7 @@ use jellyflow::{
     ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CursorHint, DropIntent, DropPreview,
     ExternalDragInput, FocusEffect, GraphCommandTarget, GraphId, InputContext, ModifiersState,
     PinchSample, PointerButton, PointerCaptureEffect, PointerSample, ViewDelta, ViewPoint,
-    ViewRect, ViewSize, WheelSample,
+    WheelSample,
 };
 
 use crate::ExternalDragPayload;
@@ -17,10 +17,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         context: InputContext,
         cx: &mut Context<Self>,
     ) -> CanvasEffects {
+        self.sync_reduce_motion(cx);
+        self.sync_minimap();
         let mut engine = self.engine.borrow_mut();
-        if engine.reduce_motion() != cx.reduce_motion() {
-            engine.set_reduce_motion(cx.reduce_motion());
-        }
         self.source.update(cx, |source, cx| {
             let effects = if let Some(hook) = &self.drop_hook {
                 engine.dispatch_with_hook(source, input, context, |source, event, changes| {
@@ -46,9 +45,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         debounce_viewport_settle: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.engine.borrow().captured_button() != Some(PointerButton::Left) {
-            self.minimap_drag = None;
-        }
         let cursor_changed = self.cursor != effects.cursor;
         self.cursor = effects.cursor;
         let mut viewport_changed = false;
@@ -204,17 +200,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         )
     }
 
-    fn pointer_context(&self) -> InputContext {
-        let mut context = InputContext::default();
-        // An explicit offscreen rect overrides the engine's default bottom-right hit target
-        // on frames where the native minimap is hidden.
-        context.minimap_rect = Some(self.minimap_rect.get().unwrap_or(ViewRect::new(
-            ViewPoint::new(-2.0, -2.0),
-            ViewSize::new(1.0, 1.0),
-        )));
-        context
-    }
-
     pub(super) fn capture_mouse_down(
         &mut self,
         _: &MouseDownEvent,
@@ -245,7 +230,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             event.click_count,
             cx,
         );
-        let mut context = self.pointer_context();
+        let mut context = InputContext::default();
         context.has_keyboard_focus = self.focus_handle.is_focused(window);
         context.over_interactive_child = self.press_over_child.get() || window.default_prevented();
         if button == PointerButton::Left {
@@ -256,52 +241,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 BackendTextSelection::is_selectable_at(event.position, window, cx);
             context.has_text_selection = BackendTextSelection::has_selection(window, cx);
         }
-        // Hit-test the unmodified press, including any host occluders. The engine freezes
-        // its own projection with 8px padding. Reproject only after capture so even a
-        // press in the outer padding is routed to the correct panel.
-        let before = self.viewport();
-        let mut effects = self.dispatch_input(CanvasInput::PointerDown(sample), context, cx);
-        if effects.capture == PointerCaptureEffect::Capture(PointerButton::Left)
-            && let Some(panel) = self
-                .minimap_projection
-                .get()
-                .filter(|p| p.panel_rect.contains_point(sample.view_pos))
-        {
-            self.minimap_drag = Some(panel);
-            let corrected = self.minimap_sample(sample);
-            if corrected.view_pos != sample.view_pos {
-                let motion = self.dispatch_input(CanvasInput::PointerMove(corrected), context, cx);
-                // Publish only the resulting camera position for this single native event.
-                if motion
-                    .events
-                    .iter()
-                    .any(|e| matches!(e, CanvasEvent::ViewportChanged { .. }))
-                {
-                    effects
-                        .events
-                        .retain(|e| !matches!(e, CanvasEvent::ViewportChanged { .. }));
-                    if self.viewport() != before {
-                        effects.events.extend(motion.events);
-                    }
-                }
-                effects.redraw |= motion.redraw;
-            }
-        }
-        self.apply_effects(effects, window, cx);
+        self.forward(CanvasInput::PointerDown(sample), context, window, cx);
         if context.over_interactive_child || self.tool_mode() == jellyflow::ToolMode::Passthrough {
             window.prevent_default();
         }
-    }
-
-    fn minimap_sample(&self, mut sample: PointerSample) -> PointerSample {
-        if let Some(panel) = self.minimap_drag
-            && let Some(core) =
-                jellyflow::MiniMapProjection::build(panel.world, panel.panel_rect, 8.0)
-            && core.scale != panel.scale
-        {
-            sample.view_pos = core.canvas_to_minimap(panel.minimap_to_canvas(sample.view_pos));
-        }
-        sample
     }
 
     pub(super) fn handle_mouse_move(
@@ -319,8 +262,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .unwrap_or(PointerButton::Left);
         let sample = self.pointer_sample(event.position, button, event.modifiers, 0, cx);
         self.forward(
-            CanvasInput::PointerMove(self.minimap_sample(sample)),
-            self.pointer_context(),
+            CanvasInput::PointerMove(sample),
+            InputContext::default(),
             window,
             cx,
         );
@@ -387,8 +330,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             cx,
         );
         self.forward(
-            CanvasInput::PointerUp(self.minimap_sample(sample)),
-            self.pointer_context(),
+            CanvasInput::PointerUp(sample),
+            InputContext::default(),
             window,
             cx,
         );
@@ -591,7 +534,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         };
         self.forward(
             CanvasInput::ExternalDrag(input),
-            self.pointer_context(),
+            InputContext::default(),
             window,
             cx,
         );
@@ -695,14 +638,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                     payload_id: payload.id.clone(),
                     sample,
                 }),
-                self.pointer_context(),
+                InputContext::default(),
                 window,
                 cx,
             );
         }
         let effects = self.dispatch_input(
             CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
-            self.pointer_context(),
+            InputContext::default(),
             cx,
         );
         let accepted = if !matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(_)))
