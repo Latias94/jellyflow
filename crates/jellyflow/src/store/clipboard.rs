@@ -109,6 +109,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         for src_node in &clipboard.nodes {
             if node_map.contains_key(&src_node.id)
                 || !src_node.pos.is_finite()
+                || !src_node.branch_offset.is_finite()
                 || !valid_origin(src_node.origin)
                 || !src_node.sizing.is_valid()
                 || !src_node.extent.is_valid()

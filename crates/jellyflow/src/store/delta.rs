@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ids::{EdgeId, NodeId};
+use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::Graph;
 
-use super::history::UndoOp;
+use super::history::{RevisionChanges, UndoOp};
 use super::source::{edge_to_facts, node_to_facts};
 use super::{EdgeFacts, GraphDelta, GraphSource, NodeFacts};
 
@@ -14,18 +14,18 @@ impl GraphDelta {
     pub(super) fn from_undo_ops<N, E, P>(
         graph: &Graph<N, E, P>,
         ops: &[UndoOp<N, E, P>],
-    ) -> Option<Self> {
+    ) -> (Self, RevisionChanges) {
         let mut before = BeforeChanges {
             graph,
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
+            ports: BTreeMap::new(),
+            payloads: BTreeSet::new(),
         };
         for op in ops.iter().rev() {
-            if !before.rewind(op) {
-                return None;
-            }
+            before.rewind(op);
         }
-        Some(before.into_delta())
+        before.into_delta()
     }
 }
 
@@ -33,6 +33,9 @@ struct BeforeChanges<'a, N, E, P> {
     graph: &'a Graph<N, E, P>,
     nodes: BTreeMap<NodeId, Option<NodeFacts<'a>>>,
     edges: BTreeMap<EdgeId, Option<EdgeFacts<'a>>>,
+    // Original membership. Replacing an existing port may also change its opaque payload.
+    ports: BTreeMap<PortId, bool>,
+    payloads: BTreeSet<NodeId>,
 }
 
 impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
@@ -52,7 +55,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             .as_mut()
     }
 
-    fn rewind(&mut self, op: &'a UndoOp<N, E, P>) -> bool {
+    fn rewind(&mut self, op: &'a UndoOp<N, E, P>) {
         match op {
             UndoOp::MoveNodes(records) => {
                 for &(node, pos, _) in records {
@@ -91,6 +94,21 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     node.container = *before;
                 }
             }
+            UndoOp::SetBranchOffset { node, before, .. } => {
+                if let Some(node) = self.node(*node) {
+                    node.branch_offset = *before;
+                }
+            }
+            UndoOp::SetBranchLayout { node, before, .. } => {
+                if let Some(node) = self.node(*node) {
+                    node.branch_layout = *before;
+                }
+            }
+            UndoOp::SetBranchSideLocked { node, before, .. } => {
+                if let Some(node) = self.node(*node) {
+                    node.branch_side_locked = *before;
+                }
+            }
             UndoOp::SetCollapsed { node, before, .. } => {
                 if let Some(node) = self.node(*node) {
                     node.collapsed = *before;
@@ -111,7 +129,12 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     }
                 }
             }
-            UndoOp::AddSubgraph { nodes, edges, .. } => {
+            UndoOp::AddSubgraph {
+                nodes,
+                edges,
+                ports,
+            } => {
+                self.ports.extend(ports.iter().map(|p| (p.id, false)));
                 self.nodes.extend(nodes.iter().map(|node| (node.id, None)));
                 self.edges.extend(edges.iter().map(|edge| (edge.id, None)));
             }
@@ -163,8 +186,16 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 edges,
                 reparented_branches,
                 reparented_containers,
-                ..
+                ports,
             } => {
+                self.ports.extend(ports.iter().map(|p| (p.id, true)));
+                // Delete followed by insertion with the same ID can replace the payload.
+                self.payloads.extend(
+                    nodes
+                        .iter()
+                        .filter(|node| self.nodes.contains_key(&node.id))
+                        .map(|node| node.id),
+                );
                 self.nodes.extend(
                     nodes
                         .iter()
@@ -186,30 +217,69 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     }
                 }
             }
-            // These operations are available to trusted host transactions, outside ChangeBatch.
-            UndoOp::AddPort(_)
-            | UndoOp::RemovePort { .. }
-            | UndoOp::UpdateNodeData { .. }
-            | UndoOp::Snapshot { .. }
-            | UndoOp::Batch(_) => return false,
+            UndoOp::AddPort(port) => {
+                self.ports.insert(port.id, false);
+            }
+            UndoOp::RemovePort { port, edges } => {
+                self.ports.insert(port.id, true);
+                self.edges.extend(
+                    edges
+                        .iter()
+                        .map(|edge| (edge.id, Some(edge_to_facts(edge)))),
+                );
+            }
+            UndoOp::TransferPort { port, .. } => {
+                self.ports.insert(*port, true);
+            }
+            UndoOp::UpdateNodeData { node, .. } => {
+                self.payloads.insert(*node);
+            }
+            UndoOp::Batch { ops, .. } => {
+                for op in ops.iter().rev() {
+                    self.rewind(op);
+                }
+            }
+            UndoOp::Snapshot { .. } => unreachable!("snapshot mutations are outside transactions"),
         }
-        true
     }
 
-    fn into_delta(self) -> GraphDelta {
-        let mut delta = GraphDelta::default();
+    fn into_delta(self) -> (GraphDelta, RevisionChanges) {
+        let mut delta = GraphDelta {
+            ports_changed: self
+                .ports
+                .into_iter()
+                .any(|(id, existed)| existed || self.graph.ports.contains_key(&id)),
+            ..GraphDelta::default()
+        };
+        let mut revisions = RevisionChanges {
+            content: self
+                .payloads
+                .iter()
+                .any(|id| self.graph.nodes.contains_key(id)),
+            ..RevisionChanges::default()
+        };
         for (id, before) in self.nodes {
             match (before, self.graph.node(id)) {
                 (None, Some(_)) => delta.added_nodes.push(id),
                 (Some(_), None) => delta.removed_nodes.push(id),
-                (Some(before), Some(after)) if before != after => {
+                (Some(mut before), Some(after)) if before != after => {
                     delta.dirty_nodes.push(id);
                     delta.hierarchy_changed |= before.branch_parent != after.branch_parent
                         || before.sibling_order != after.sibling_order
                         || before.branch_side != after.branch_side
+                        || before.branch_layout != after.branch_layout
+                        || before.branch_side_locked != after.branch_side_locked
                         || before.container != after.container
                         || before.collapsed != after.collapsed
                         || before.hidden != after.hidden;
+                    // Compare the remaining facts independently of canceled geometry edits.
+                    revisions.geometry |= before.pos != after.pos
+                        || before.sizing != after.sizing
+                        || before.branch_offset != after.branch_offset;
+                    before.pos = after.pos;
+                    before.sizing = after.sizing;
+                    before.branch_offset = after.branch_offset;
+                    revisions.topology |= before != after;
                 }
                 _ => {}
             }
@@ -219,10 +289,21 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             match (before, self.graph.edge(id)) {
                 (None, Some(_)) => delta.added_edges.push(id),
                 (Some(_), None) => delta.removed_edges.push(id),
-                (Some(before), Some(after)) if before != after => delta.dirty_edges.push(id),
+                (Some(mut before), Some(after)) if before != after => {
+                    delta.dirty_edges.push(id);
+                    revisions.geometry |=
+                        before.route != after.route || before.waypoints != after.waypoints;
+                    before.route = after.route;
+                    before.waypoints = after.waypoints.clone();
+                    revisions.topology |= before != after;
+                }
                 _ => {}
             }
         }
-        delta
+        revisions.topology |= delta.hierarchy_changed
+            || delta.ports_changed
+            || !delta.added_edges.is_empty()
+            || !delta.removed_edges.is_empty();
+        (delta, revisions)
     }
 }

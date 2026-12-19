@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{
-    BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind, EdgeReconnectable,
-    EdgeRoute, Graph, GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port,
-    PortCapacity, PortDirection,
+    BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,
+    EdgeReconnectable, EdgeRoute, Graph, GraphValidationError, HandlePosition, Node, NodeExtent,
+    NodeSizing, Port, PortCapacity, PortDirection,
 };
 use crate::policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionRejection, ConnectionValidator, GraphPolicy,
@@ -53,6 +53,8 @@ pub struct GraphDelta {
     pub removed_edges: Vec<EdgeId>,
     /// Whether node membership, branch order, fold state, or container ownership changed.
     pub hierarchy_changed: bool,
+    /// Port membership, ownership or definitions changed.
+    pub ports_changed: bool,
 }
 
 /// Read-only projection of one node for renderer-neutral view, layout, and interaction queries.
@@ -67,6 +69,9 @@ pub struct NodeFacts<'a> {
     pub branch_parent: Option<NodeId>,
     pub sibling_order: i64,
     pub branch_side: BranchSide,
+    pub branch_offset: CanvasPoint,
+    pub branch_layout: Option<BranchLayoutMode>,
+    pub branch_side_locked: bool,
     pub collapsed: bool,
     pub container: Option<NodeId>,
     pub extent: NodeExtent,
@@ -116,11 +121,41 @@ pub struct EdgeFacts<'a> {
     pub z_index: Option<i32>,
 }
 
+/// Which traversal methods can avoid scanning the full graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphIndexCapabilities {
+    pub node_edges: bool,
+    pub branch_children: bool,
+    pub container_children: bool,
+}
+
+impl GraphIndexCapabilities {
+    pub const NONE: Self = Self {
+        node_edges: false,
+        branch_children: false,
+        container_children: false,
+    };
+    pub const ALL: Self = Self {
+        node_edges: true,
+        branch_children: true,
+        container_children: true,
+    };
+}
+
+/// Indexed view of the tentative graph. Its revisions are deliberately unavailable.
+pub struct TransactionSource<'a, N, E, P> {
+    store: &'a GraphStore<N, E, P>,
+}
+
 /// Dyn-compatible read-only graph source implemented by [`GraphStore`], [`Graph`], or any external
 /// controlled application domain (SQLite, CRDT, application entity).
 ///
 /// Port methods default to empty so mindmap/whiteboard hosts without ports need zero boilerplate.
 pub trait GraphSource {
+    fn index_capabilities(&self) -> GraphIndexCapabilities {
+        GraphIndexCapabilities::NONE
+    }
+
     /// Stable document identifier preventing stale view caches when swapping documents with
     /// matching revision counters.
     fn source_id(&self) -> GraphId;
@@ -219,6 +254,18 @@ pub enum GraphChange {
     SetContainer {
         node: NodeId,
         container: Option<NodeId>,
+    },
+    SetBranchOffset {
+        node: NodeId,
+        offset: CanvasPoint,
+    },
+    SetBranchLayout {
+        node: NodeId,
+        layout: Option<BranchLayoutMode>,
+    },
+    SetBranchSideLocked {
+        node: NodeId,
+        locked: bool,
     },
     SetCollapsed {
         node: NodeId,
@@ -328,6 +375,7 @@ pub enum CommitError {
 #[non_exhaustive]
 pub struct ChangeReceipt {
     pub document: GraphId,
+    pub base_revisions: Option<GraphRevisions>,
     pub revisions: GraphRevisions,
     pub delta: GraphDelta,
     pub summary: ChangeSummary,
@@ -478,6 +526,39 @@ pub struct GraphStore<N = (), E = (), P = ()> {
     redo_stack: Vec<UndoEntry<N, E, P>>,
     clipboard: Option<GraphClipboard<N, E, P>>,
     max_history: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MergeSelfLoopPolicy {
+    #[default]
+    Keep,
+    Remove,
+}
+
+/// By default, keep all non-structural edges and transfer their original ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeTopologyOptions {
+    pub self_loop_policy: MergeSelfLoopPolicy,
+    /// When false, source ports are deleted and their edges use floating node anchors.
+    pub preserve_source_ports: bool,
+}
+
+impl Default for MergeTopologyOptions {
+    fn default() -> Self {
+        Self {
+            self_loop_policy: MergeSelfLoopPolicy::Keep,
+            preserve_source_ports: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MergeTopologyReport {
+    pub transferred_ports: Vec<PortId>,
+    pub promoted_children: Vec<NodeId>,
+    pub retargeted_edges: Vec<EdgeId>,
+    pub removed_edges: Vec<EdgeId>,
 }
 
 /// Scoped atomic transaction handle created by [`GraphStore::transaction`].

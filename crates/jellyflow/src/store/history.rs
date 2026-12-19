@@ -1,6 +1,8 @@
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{BranchSide, Edge, EdgeAnchor, EdgeRoute, Graph, Node, NodeSizing, Port};
+use crate::model::{
+    BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeRoute, Graph, Node, NodeSizing, Port,
+};
 
 use super::GraphStore;
 use super::source::GraphIndex;
@@ -10,6 +12,23 @@ pub(super) enum RevisionBump {
     Topology,
     Geometry,
     Content,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct RevisionChanges {
+    pub(super) topology: bool,
+    pub(super) geometry: bool,
+    pub(super) content: bool,
+}
+
+impl RevisionChanges {
+    fn includes(self, bump: RevisionBump) -> bool {
+        match bump {
+            RevisionBump::Topology => self.topology,
+            RevisionBump::Geometry => self.geometry,
+            RevisionBump::Content => self.content,
+        }
+    }
 }
 
 impl RevisionBump {
@@ -54,6 +73,21 @@ pub(super) enum UndoOp<N, E, P> {
         before: Option<NodeId>,
         after: Option<NodeId>,
     },
+    SetBranchOffset {
+        node: NodeId,
+        before: CanvasPoint,
+        after: CanvasPoint,
+    },
+    SetBranchLayout {
+        node: NodeId,
+        before: Option<BranchLayoutMode>,
+        after: Option<BranchLayoutMode>,
+    },
+    SetBranchSideLocked {
+        node: NodeId,
+        before: bool,
+        after: bool,
+    },
     SetCollapsed {
         node: NodeId,
         before: bool,
@@ -71,6 +105,13 @@ pub(super) enum UndoOp<N, E, P> {
         nodes: Vec<Node<N>>,
         ports: Vec<Port<P>>,
         edges: Vec<Edge<E>>,
+    },
+    TransferPort {
+        port: PortId,
+        source: NodeId,
+        target: NodeId,
+        old_key: String,
+        new_key: String,
     },
     AddPort(Port<P>),
     RemovePort {
@@ -108,7 +149,10 @@ pub(super) enum UndoOp<N, E, P> {
         reparented_branches: Vec<(NodeId, Option<NodeId>, Option<NodeId>)>,
         reparented_containers: Vec<(NodeId, Option<NodeId>, Option<NodeId>)>,
     },
-    Batch(Vec<UndoOp<N, E, P>>),
+    Batch {
+        ops: Vec<UndoOp<N, E, P>>,
+        revisions: RevisionChanges,
+    },
     Snapshot {
         before: Box<Graph<N, E, P>>,
         after: Box<Graph<N, E, P>>,
@@ -119,10 +163,11 @@ impl<N, E, P> UndoOp<N, E, P> {
     fn affects_revision(&self, bump: RevisionBump) -> bool {
         match self {
             Self::UpdateNodeData { .. } => bump == RevisionBump::Content,
-            Self::MoveNodes(_) | Self::ResizeNode { .. } | Self::SetEdgeRoute { .. } => {
-                bump == RevisionBump::Geometry
-            }
-            Self::Batch(ops) => ops.iter().any(|op| op.affects_revision(bump)),
+            Self::SetBranchOffset { .. }
+            | Self::MoveNodes(_)
+            | Self::ResizeNode { .. }
+            | Self::SetEdgeRoute { .. } => bump == RevisionBump::Geometry,
+            Self::Batch { revisions, .. } => revisions.includes(bump),
             // Trusted snapshot edits can change topology, geometry, and payloads together.
             Self::Snapshot { .. } => true,
             _ => bump == RevisionBump::Topology,
@@ -269,6 +314,16 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         }
     }
 
+    fn transfer_port_raw(&mut self, id: PortId, owner: NodeId, key: &str) {
+        if let Some(port) = self.graph.ports.get_mut(&id) {
+            // Moving the owner must leave the port's incident edges intact.
+            self.index.detach_port(port.node, id);
+            port.node = owner;
+            key.clone_into(&mut port.key);
+            self.index.insert_port(owner, id);
+        }
+    }
+
     fn insert_port_raw(&mut self, port: Port<P>) {
         self.index.insert_port(port.node, port.id);
         self.graph.ports.insert(port.id, port);
@@ -355,6 +410,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetContainer { node, after, .. } => {
                 self.set_node_container_raw(*node, *after);
             }
+            UndoOp::SetBranchOffset { node, after, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(node) {
+                    n.branch_offset = *after;
+                }
+            }
+            UndoOp::SetBranchLayout { node, after, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(node) {
+                    n.branch_layout = *after;
+                }
+            }
+            UndoOp::SetBranchSideLocked { node, after, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(node) {
+                    n.branch_side_locked = *after;
+                }
+            }
             UndoOp::SetCollapsed { node, after, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(node) {
                     n.collapsed = *after;
@@ -390,6 +460,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     self.insert_edge_raw(e.clone());
                 }
             }
+            UndoOp::TransferPort {
+                port,
+                target,
+                new_key,
+                ..
+            } => self.transfer_port_raw(*port, *target, new_key),
             UndoOp::AddPort(port) => self.insert_port_raw(port.clone()),
             UndoOp::RemovePort { port, edges } => {
                 for e in edges {
@@ -481,7 +557,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     self.remove_node_raw(n.id);
                 }
             }
-            UndoOp::Batch(ops) => {
+            UndoOp::Batch { ops, .. } => {
                 for sub in ops {
                     self.apply_redo_op(sub);
                 }
@@ -534,6 +610,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetContainer { node, before, .. } => {
                 self.set_node_container_raw(*node, *before);
             }
+            UndoOp::SetBranchOffset { node, before, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(node) {
+                    n.branch_offset = *before;
+                }
+            }
+            UndoOp::SetBranchLayout { node, before, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(node) {
+                    n.branch_layout = *before;
+                }
+            }
+            UndoOp::SetBranchSideLocked { node, before, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(node) {
+                    n.branch_side_locked = *before;
+                }
+            }
             UndoOp::SetCollapsed { node, before, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(node) {
                     n.collapsed = *before;
@@ -569,6 +660,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     self.remove_node_raw(n.id);
                 }
             }
+            UndoOp::TransferPort {
+                port,
+                source,
+                old_key,
+                ..
+            } => self.transfer_port_raw(*port, *source, old_key),
             UndoOp::AddPort(port) => self.remove_port_raw(port.id),
             UndoOp::RemovePort { port, edges } => {
                 self.insert_port_raw(port.clone());
@@ -660,7 +757,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     self.insert_edge_raw(e.clone());
                 }
             }
-            UndoOp::Batch(ops) => {
+            UndoOp::Batch { ops, .. } => {
                 for sub in ops.iter().rev() {
                     self.apply_undo_op(sub);
                 }

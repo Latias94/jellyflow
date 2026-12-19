@@ -25,12 +25,12 @@ pub mod store;
 pub mod view;
 pub mod viewport;
 
-pub use animation::{LayoutAnimator, LayoutSnapshot};
+pub use animation::{AnimationSource, LayoutAnimator, LayoutMotionCurve, LayoutSnapshot};
 pub use engine::CanvasEngine;
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
-pub use ids::{EdgeId, GraphId, NodeId, PortId};
+pub use ids::{EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
 pub use input::{
     CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput, FocusEffect, HostShortcut,
     InputBindings, InputContext, InputPreset, KeyBinding, KeySample, LogicalKey, ModifiersState,
@@ -44,9 +44,10 @@ pub use interaction::{
     ToolMode, WireDrop, evaluate_drop_zone, fit_container_rect,
 };
 pub use model::{
-    AxisSize, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,
-    EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph, GraphValidationError, HandlePosition,
-    Node, NodeExtent, NodeSizing, Port, PortCapacity, PortDirection,
+    AxisSize, BranchAxes, BranchAxis, BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeEndpoint,
+    EdgeKind, EdgeMarkerKind, EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph,
+    GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
+    PortDirection, StructuralConnectorMode,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
@@ -59,11 +60,12 @@ pub use profile::{
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
     EdgeFlattenOptions, EdgeHitTestOptions, EdgePath, EdgePathAnchor, EdgePathLabel,
-    EdgePathSample, EdgePathSegment, EdgePosition, FlattenedEdgePath, HandleBounds, PathCommand,
-    bezier_edge_path, edge_path_contains_point, edge_path_distance, flatten_edge_path,
-    flattened_edge_distance, handle_anchor_position, mindmap_branch_edge_path,
-    orthogonal_edge_path, polyline_edge_path, resolve_anchor_position, resolve_edge_path,
-    resolve_edge_path_ex, resolve_floating_anchor, smoothstep_edge_path, straight_edge_path,
+    EdgePathSample, EdgePathSegment, EdgePosition, FlattenedEdgePath, ForkSpineSegments,
+    HandleBounds, PathCommand, bezier_edge_path, edge_path_contains_point, edge_path_distance,
+    flatten_edge_path, flattened_edge_distance, fork_spine_edge_path, fork_spine_segments,
+    handle_anchor_position, mindmap_branch_edge_path, orthogonal_edge_path, polyline_edge_path,
+    resolve_anchor_position, resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor,
+    smoothstep_edge_path, straight_edge_path,
 };
 pub use scene::{
     BendHandleItem, CanvasHitTarget, EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef,
@@ -75,8 +77,9 @@ pub use scene::{
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
     ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, EdgeFacts, GraphChange,
-    GraphClipboard, GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource, GraphStore,
-    GraphTransaction, NodeFacts, PasteOutcome, PortFacts, StoreError,
+    GraphClipboard, GraphCommandTarget, GraphDelta, GraphIndexCapabilities, GraphRevisions,
+    GraphSource, GraphStore, GraphTransaction, MergeSelfLoopPolicy, MergeTopologyOptions,
+    MergeTopologyReport, NodeFacts, PasteOutcome, PortFacts, StoreError, TransactionSource,
 };
 pub use view::{
     CachedEdgeRoute, CanvasView, EmphasisMode, MeasuredPort, MeasurementKind, NodeEmphasis,

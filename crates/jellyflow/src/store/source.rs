@@ -11,7 +11,10 @@ use crate::model::{
 };
 use crate::policy::GraphPolicy;
 
-use super::{EdgeFacts, GraphDelta, GraphRevisions, GraphSource, GraphStore, NodeFacts, PortFacts};
+use super::{
+    EdgeFacts, GraphDelta, GraphIndexCapabilities, GraphRevisions, GraphSource, GraphStore,
+    NodeFacts, PortFacts, TransactionSource,
+};
 
 impl GraphRevisions {
     #[must_use]
@@ -29,6 +32,7 @@ impl GraphDelta {
             && self.added_edges.is_empty()
             && self.dirty_edges.is_empty()
             && self.removed_edges.is_empty()
+            && !self.ports_changed
             && !self.hierarchy_changed
     }
 }
@@ -45,6 +49,9 @@ impl<'a> NodeFacts<'a> {
             branch_parent: None,
             sibling_order: 0,
             branch_side: BranchSide::Auto,
+            branch_offset: CanvasPoint::default(),
+            branch_layout: None,
+            branch_side_locked: false,
             collapsed: false,
             container: None,
             extent: NodeExtent::Unbounded,
@@ -121,6 +128,9 @@ pub(super) fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
         branch_parent: node.branch_parent,
         sibling_order: node.sibling_order,
         branch_side: node.branch_side,
+        branch_offset: node.branch_offset,
+        branch_layout: node.branch_layout,
+        branch_side_locked: node.branch_side_locked,
         collapsed: node.collapsed,
         container: node.container,
         extent: node.extent,
@@ -210,6 +220,9 @@ impl<N, E, P> GraphSource for Graph<N, E, P> {
 }
 
 impl<N, E, P> GraphSource for GraphStore<N, E, P> {
+    fn index_capabilities(&self) -> GraphIndexCapabilities {
+        GraphIndexCapabilities::ALL
+    }
     fn source_id(&self) -> GraphId {
         self.graph.id
     }
@@ -289,7 +302,65 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+impl<N, E, P> GraphSource for TransactionSource<'_, N, E, P> {
+    fn index_capabilities(&self) -> GraphIndexCapabilities {
+        self.store.index_capabilities()
+    }
+
+    fn source_id(&self) -> GraphId {
+        self.store.source_id()
+    }
+
+    fn revisions(&self) -> Option<GraphRevisions> {
+        None
+    }
+
+    fn policy(&self) -> GraphPolicy {
+        self.store.policy()
+    }
+
+    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+        self.store.node(id)
+    }
+
+    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+        self.store.for_each_node(f)
+    }
+
+    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
+        self.store.port(id)
+    }
+
+    fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
+        self.store.for_each_node_port(node, f)
+    }
+
+    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
+        self.store.edge(id)
+    }
+
+    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
+        self.store.for_each_edge(f)
+    }
+
+    fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {
+        self.store.for_each_port_edge(port, f)
+    }
+
+    fn for_each_node_edge(&self, node: NodeId, f: &mut dyn FnMut(EdgeId)) {
+        self.store.for_each_node_edge(node, f)
+    }
+
+    fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
+        self.store.for_each_branch_child(parent, f)
+    }
+
+    fn for_each_container_child(&self, container: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.store.for_each_container_child(container, f)
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct GraphIndex {
     pub(super) node_ports: FxHashMap<NodeId, BTreeSet<PortId>>,
     pub(super) port_edges: FxHashMap<PortId, BTreeSet<EdgeId>>,
@@ -368,13 +439,17 @@ impl GraphIndex {
     }
 
     pub(super) fn remove_port(&mut self, node: NodeId, port: PortId) {
+        self.detach_port(node, port);
+        self.port_edges.remove(&port);
+    }
+
+    pub(super) fn detach_port(&mut self, node: NodeId, port: PortId) {
         if let Some(ports) = self.node_ports.get_mut(&node) {
             ports.remove(&port);
             if ports.is_empty() {
                 self.node_ports.remove(&node);
             }
         }
-        self.port_edges.remove(&port);
     }
 
     pub(super) fn insert_edge(

@@ -330,13 +330,18 @@ pub fn resolve_edge_path_ex(
     } else {
         0.0
     };
+    if matches!(route, EdgeRoute::ForkSpine { .. }) && !route.is_valid() {
+        return None;
+    }
     let path = if waypoints.iter().any(|point| point.is_finite()) {
         let mut points =
             polyline_points(endpoints.source.point, endpoints.target.point, waypoints)?;
         if offset != 0.0 {
             points = offset_polyline(points, offset, route.supports_bend_handle(), None)?;
         }
-        if let EdgeRoute::SmoothStep { border_radius, .. } = route {
+        if let EdgeRoute::SmoothStep { border_radius, .. }
+        | EdgeRoute::ForkSpine { border_radius, .. } = route
+        {
             rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)?
         } else {
             polyline_path(&points)?
@@ -379,6 +384,15 @@ pub fn resolve_edge_path_ex(
                     center,
                     offset,
                 )?,
+                border_radius,
+            )?,
+            EdgeRoute::ForkSpine {
+                spine_offset,
+                border_radius,
+            } => fork_spine_edge_path(
+                endpoints.source,
+                endpoints.target,
+                spine_offset,
                 border_radius,
             )?,
             EdgeRoute::MindmapBranch {
@@ -774,6 +788,68 @@ fn polyline_points(
         points.push(target);
     }
     Some(points)
+}
+
+/// The shared parent stem and the independently interactive child path.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ForkSpineSegments {
+    pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
+    pub branch_path: EdgePath,
+}
+
+/// Splits at a target-independent junction so every child on a wing shares the same stem.
+#[must_use]
+pub fn fork_spine_segments(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    spine_offset: f32,
+    border_radius: f32,
+) -> Option<ForkSpineSegments> {
+    if !source.point.is_finite()
+        || !target.point.is_finite()
+        || !(EdgeRoute::ForkSpine {
+            spine_offset,
+            border_radius,
+        })
+        .is_valid()
+    {
+        return None;
+    }
+    let junction = translate_checked(source.point, handle_dir(source.position), spine_offset)?;
+    let elbow = match source.position {
+        HandlePosition::Left | HandlePosition::Right => {
+            CanvasPoint::new(junction.x, target.point.y)
+        }
+        HandlePosition::Top | HandlePosition::Bottom => {
+            CanvasPoint::new(target.point.x, junction.y)
+        }
+    };
+    let points = [junction, elbow, target.point];
+    let branch_path = rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)?;
+    branch_path.is_finite().then_some(ForkSpineSegments {
+        trunk_segment: (source.point != junction).then_some((source.point, junction)),
+        branch_path,
+    })
+}
+
+/// Returns the complete path for a standalone fork connector.
+#[must_use]
+pub fn fork_spine_edge_path(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    spine_offset: f32,
+    border_radius: f32,
+) -> Option<EdgePath> {
+    let ForkSpineSegments {
+        trunk_segment,
+        mut branch_path,
+    } = fork_spine_segments(source, target, spine_offset, border_radius)?;
+    if let Some((start, junction)) = trunk_segment {
+        branch_path.commands[0] = PathCommand::LineTo(junction);
+        branch_path.commands.insert(0, PathCommand::MoveTo(start));
+    }
+    Some(branch_path)
 }
 
 fn polyline_path(points: &[CanvasPoint]) -> Option<EdgePath> {

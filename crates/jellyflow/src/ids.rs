@@ -93,3 +93,27 @@ define_uuid_id!(
     /// Stable identifier for an edge connecting two nodes.
     EdgeId
 );
+
+/// A persisted edge or the connector identified by its branch child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum ViewEdgeId {
+    Authored(EdgeId),
+    Structural(NodeId),
+}
+impl ViewEdgeId {
+    #[must_use]
+    pub const fn authored_edge(self) -> Option<EdgeId> {
+        match self {
+            Self::Authored(id) => Some(id),
+            Self::Structural(_) => None,
+        }
+    }
+    #[must_use]
+    pub const fn structural_child(self) -> Option<NodeId> {
+        match self {
+            Self::Structural(id) => Some(id),
+            Self::Authored(_) => None,
+        }
+    }
+}

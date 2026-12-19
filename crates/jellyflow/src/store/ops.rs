@@ -5,8 +5,8 @@ use rustc_hash::FxHashSet;
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{
-    BranchSide, Edge, EdgeEndpoint, EdgeKind, EdgeRoute, GraphValidationError, Node, NodeSizing,
-    Port, valid_origin,
+    BranchLayoutMode, BranchSide, Edge, EdgeEndpoint, EdgeKind, EdgeRoute, GraphValidationError,
+    Node, NodeSizing, Port, valid_origin,
 };
 use crate::policy::{ConnectionDecision, ConnectionEndpoint};
 
@@ -135,6 +135,30 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok(true)
     }
 
+    pub fn set_branch_offset(
+        &mut self,
+        node: NodeId,
+        offset: CanvasPoint,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_branch_offset(node, offset))
+    }
+
+    pub fn set_branch_layout(
+        &mut self,
+        node: NodeId,
+        layout: Option<BranchLayoutMode>,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_branch_layout(node, layout))
+    }
+
+    pub fn set_branch_side_locked(
+        &mut self,
+        node: NodeId,
+        locked: bool,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_branch_side_locked(node, locked))
+    }
+
     pub fn set_collapsed(&mut self, node: NodeId, collapsed: bool) -> Result<bool, StoreError> {
         let Some(op) = self.exec_set_collapsed(node, collapsed)? else {
             return Ok(false);
@@ -229,6 +253,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         ports: impl IntoIterator<Item = Port<P>>,
     ) -> ExecResult<NodeId, N, E, P> {
         if !node.pos.is_finite()
+            || !node.branch_offset.is_finite()
             || !valid_origin(node.origin)
             || !node.sizing.is_valid()
             || !node.extent.is_valid()
@@ -549,6 +574,75 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok(Some(op))
     }
 
+    pub(super) fn exec_set_branch_offset(
+        &mut self,
+        node: NodeId,
+        after: CanvasPoint,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        if !after.is_finite() {
+            return Err(StoreError::InvalidGeometry);
+        }
+        let record = self
+            .graph
+            .nodes
+            .get_mut(&node)
+            .ok_or(StoreError::MissingNode(node))?;
+        let before = record.branch_offset;
+        if before == after {
+            return Ok(None);
+        }
+        record.branch_offset = after;
+        Ok(Some(UndoOp::SetBranchOffset {
+            node,
+            before,
+            after,
+        }))
+    }
+
+    pub(super) fn exec_set_branch_layout(
+        &mut self,
+        node: NodeId,
+        after: Option<BranchLayoutMode>,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        let record = self
+            .graph
+            .nodes
+            .get_mut(&node)
+            .ok_or(StoreError::MissingNode(node))?;
+        let before = record.branch_layout;
+        if before == after {
+            return Ok(None);
+        }
+        record.branch_layout = after;
+        Ok(Some(UndoOp::SetBranchLayout {
+            node,
+            before,
+            after,
+        }))
+    }
+
+    pub(super) fn exec_set_branch_side_locked(
+        &mut self,
+        node: NodeId,
+        after: bool,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        let record = self
+            .graph
+            .nodes
+            .get_mut(&node)
+            .ok_or(StoreError::MissingNode(node))?;
+        let before = record.branch_side_locked;
+        if before == after {
+            return Ok(None);
+        }
+        record.branch_side_locked = after;
+        Ok(Some(UndoOp::SetBranchSideLocked {
+            node,
+            before,
+            after,
+        }))
+    }
+
     pub(super) fn exec_set_collapsed(
         &mut self,
         node_id: NodeId,
@@ -829,7 +923,17 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
 
         let mut reparented_branches = Vec::new();
         let mut reparented_containers = Vec::new();
-        for (&nid, node) in &self.graph.nodes {
+        let mut children = BTreeSet::new();
+        for &parent in &removable_nodes {
+            self.for_each_branch_child(Some(parent), &mut |id| {
+                children.insert(id);
+            });
+            self.for_each_container_child(parent, &mut |id| {
+                children.insert(id);
+            });
+        }
+        for nid in children {
+            let node = &self.graph.nodes[&nid];
             if removable_nodes.contains(&nid) {
                 continue;
             }
@@ -908,7 +1012,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
 }
 
 impl<N, E, P> GraphStore<N, E, P> {
-    fn branch_has_ancestor(&self, node: NodeId, ancestor: NodeId) -> bool {
+    pub(super) fn branch_has_ancestor(&self, node: NodeId, ancestor: NodeId) -> bool {
         let mut cur = Some(node);
         let mut seen = FxHashSet::default();
         while let Some(id) = cur {

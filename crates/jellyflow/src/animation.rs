@@ -13,7 +13,8 @@ use crate::store::GraphSource;
 use crate::view::CanvasView;
 
 const DEFAULT_LAYOUT_DURATION_SECS: f32 = 0.22;
-const MIN_ANIMATE_DISTANCE_CANVAS: f32 = 0.5;
+const MIN_ANIMATE_DISTANCE_CANVAS: f64 = 0.5;
+const MAX_SPRING_DURATION_SECS: f64 = 2.0;
 
 /// Snapshot of visual node positions and explicit/measured sizes captured before a layout reflow.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -22,51 +23,152 @@ pub struct LayoutSnapshot {
     pub sizes: FxHashMap<NodeId, CanvasSize>,
 }
 
+/// Timing model for node positions and sizes.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct NodeMotion {
-    from: CanvasPoint,
-    to: CanvasPoint,
-    elapsed: f32,
-    duration: f32,
+#[non_exhaustive]
+pub enum LayoutMotionCurve {
+    Spring {
+        response_secs: f32,
+        damping_ratio: f32,
+    },
+    EaseOutCubic,
 }
 
-impl NodeMotion {
-    fn progress(&self) -> f32 {
-        if self.duration <= 0.0 {
-            1.0
+impl Default for LayoutMotionCurve {
+    fn default() -> Self {
+        Self::Spring {
+            response_secs: 0.20,
+            damping_ratio: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnimationSource {
+    #[default]
+    Layout,
+    DragPreview,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Motion {
+    source: AnimationSource,
+    curve: LayoutMotionCurve,
+    start: [f64; 2],
+    target: [f64; 2],
+    current: [f64; 2],
+    velocity: [f64; 2],
+    elapsed: f64,
+    duration: f64,
+}
+
+impl Motion {
+    fn position(&self) -> CanvasPoint {
+        CanvasPoint::new(self.current[0] as f32, self.current[1] as f32)
+    }
+
+    fn size(&self) -> CanvasSize {
+        CanvasSize::new(self.current[0] as f32, self.current[1] as f32)
+    }
+
+    fn settled(&self, size: bool) -> bool {
+        let dx = self.current[0] - self.target[0];
+        let dy = self.current[1] - self.target[1];
+        let close = if size {
+            dx.abs() < 0.25 && dy.abs() < 0.25
         } else {
-            (self.elapsed / self.duration).clamp(0.0, 1.0)
+            dx.hypot(dy) < 0.25
+        };
+        close && self.velocity[0].hypot(self.velocity[1]) < 4.0
+    }
+
+    fn advance(&mut self, dt: f64, size: bool) -> bool {
+        self.elapsed += dt;
+        match self.curve {
+            LayoutMotionCurve::EaseOutCubic => {
+                if self.elapsed >= self.duration {
+                    return false;
+                }
+                let remaining = 1.0 - self.elapsed / self.duration;
+                for i in 0..2 {
+                    let delta = self.start[i] - self.target[i];
+                    self.current[i] = self.target[i] + delta * remaining.powi(3);
+                    self.velocity[i] = -3.0 * delta * remaining.powi(2) / self.duration;
+                }
+                true
+            }
+            LayoutMotionCurve::Spring {
+                response_secs,
+                damping_ratio,
+            } => {
+                if self.elapsed >= MAX_SPRING_DURATION_SECS {
+                    return false;
+                }
+                let omega = std::f64::consts::TAU / f64::from(response_secs.max(0.02));
+                let damping = f64::from(damping_ratio.max(if size { 1.0 } else { 0.25 }));
+                let response = SpringResponse::new(dt, omega, damping);
+                for i in 0..2 {
+                    let previous = self.current[i];
+                    let target = self.target[i];
+                    let (error, speed) = response.sample(previous - target, self.velocity[i]);
+                    let next = target + error;
+                    if !next.is_finite() || !speed.is_finite() || next.abs() > f64::from(f32::MAX) {
+                        return false;
+                    }
+                    // A retarget can inherit enough speed to cross even a critically damped goal.
+                    self.current[i] = if size {
+                        next.clamp(previous.min(target), previous.max(target))
+                            .max(1.0)
+                    } else {
+                        next
+                    };
+                    self.velocity[i] = if self.current[i] == next { speed } else { 0.0 };
+                }
+                !self.settled(size)
+            }
+        }
+    }
+}
+
+/// State transition matrix for a damped oscillator, evaluated once per two-axis step.
+struct SpringResponse {
+    position: f64,
+    momentum: f64,
+    d_position: f64,
+    d_momentum: f64,
+}
+
+impl SpringResponse {
+    fn new(t: f64, omega: f64, damping: f64) -> Self {
+        // Exact solution of x'' + 2*a*x' + omega²*x = 0, including over-damping
+        // without multiplying a growing hyperbolic function by a vanishing exponential.
+        let a = omega * damping;
+        let b = omega * (1.0 - damping * damping).abs().sqrt();
+        let (c, s) = if damping > 1.0 {
+            let slow = (-omega * omega * t / (a + b)).exp();
+            let fast = (-(a + b) * t).exp();
+            ((slow + fast) * 0.5, (slow - fast) / (2.0 * b))
+        } else {
+            let decay = (-a * t).exp();
+            if damping == 1.0 {
+                (decay, t * decay)
+            } else {
+                (decay * (b * t).cos(), decay * (b * t).sin() / b)
+            }
+        };
+        Self {
+            position: c + a * s,
+            momentum: s,
+            d_position: -omega * omega * s,
+            d_momentum: c - a * s,
         }
     }
 
-    fn current(&self) -> CanvasPoint {
-        let t = ease_out_cubic(self.progress());
-        self.from.lerp(self.to, t)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SizeMotion {
-    from: CanvasSize,
-    to: CanvasSize,
-    elapsed: f32,
-    duration: f32,
-}
-
-impl SizeMotion {
-    fn progress(&self) -> f32 {
-        if self.duration <= 0.0 {
-            1.0
-        } else {
-            (self.elapsed / self.duration).clamp(0.0, 1.0)
-        }
-    }
-
-    fn current(&self) -> CanvasSize {
-        let t = ease_out_cubic(self.progress());
-        CanvasSize::new(
-            self.from.width + (self.to.width - self.from.width) * t,
-            self.from.height + (self.to.height - self.from.height) * t,
+    fn sample(&self, error: f64, velocity: f64) -> (f64, f64) {
+        (
+            self.position * error + self.momentum * velocity,
+            self.d_position * error + self.d_momentum * velocity,
         )
     }
 }
@@ -79,13 +181,14 @@ impl SizeMotion {
 pub struct LayoutAnimator {
     pub duration_secs: f32,
     pub reduce_motion: bool,
-    active: FxHashMap<NodeId, NodeMotion>,
-    active_sizes: FxHashMap<NodeId, SizeMotion>,
+    pub curve: LayoutMotionCurve,
+    active: FxHashMap<NodeId, Motion>,
+    active_sizes: FxHashMap<NodeId, Motion>,
 }
 
 impl Default for LayoutAnimator {
     fn default() -> Self {
-        Self::new(DEFAULT_LAYOUT_DURATION_SECS)
+        Self::new(DEFAULT_LAYOUT_DURATION_SECS).with_curve(LayoutMotionCurve::default())
     }
 }
 
@@ -99,9 +202,34 @@ impl LayoutAnimator {
                 DEFAULT_LAYOUT_DURATION_SECS
             },
             reduce_motion: false,
+            curve: LayoutMotionCurve::EaseOutCubic,
             active: FxHashMap::default(),
             active_sizes: FxHashMap::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_curve(mut self, curve: LayoutMotionCurve) -> Self {
+        self.curve = curve;
+        self
+    }
+
+    pub fn cancel_source(&mut self, source: AnimationSource) {
+        self.active.retain(|_, m| m.source != source);
+        self.active_sizes.retain(|_, m| m.source != source);
+    }
+
+    #[must_use]
+    pub fn has_active_source(&self, source: AnimationSource) -> bool {
+        self.active
+            .values()
+            .chain(self.active_sizes.values())
+            .any(|m| m.source == source)
+    }
+
+    pub fn prune_missing<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.active.retain(|id, _| source.node(*id).is_some());
+        self.active_sizes.retain(|id, _| source.node(*id).is_some());
     }
 
     #[must_use]
@@ -201,8 +329,7 @@ impl LayoutAnimator {
                 started |= self.animate_node(node.id, prev, node.pos);
             }
         });
-        // Prune motions for deleted nodes.
-        self.active.retain(|id, _| source.node(*id).is_some());
+        self.prune_missing(source);
         started
     }
 
@@ -225,7 +352,6 @@ impl LayoutAnimator {
                 started |= self.animate_size(node.id, prev_size, target_size);
             }
         });
-        self.active_sizes.retain(|id, _| source.node(*id).is_some());
         started
     }
 
@@ -247,64 +373,100 @@ impl LayoutAnimator {
         started
     }
 
-    /// Starts or retargets an animation for a single node from `from` to `to`.
+    /// Starts or retargets a layout motion, retaining the in-flight state.
     pub fn animate_node(&mut self, node: NodeId, from: CanvasPoint, to: CanvasPoint) -> bool {
-        if self.reduce_motion
-            || !from.is_finite()
-            || !to.is_finite()
-            || !self.duration_secs.is_finite()
-            || self.duration_secs <= 0.0
-        {
-            self.active.remove(&node);
-            return false;
-        }
-        let start = self.active.get(&node).map_or(from, NodeMotion::current);
-        if start.distance_to(to) < MIN_ANIMATE_DISTANCE_CANVAS {
-            self.active.remove(&node);
-            return false;
-        }
-        self.active.insert(
-            node,
-            NodeMotion {
-                from: start,
-                to,
-                elapsed: 0.0,
-                duration: self.duration_secs,
-            },
-        );
-        true
+        self.animate_node_with_source(node, from, to, AnimationSource::Layout)
     }
 
-    /// Starts or retargets a visual size transition for a single node/frame from `from` to `to`.
+    pub fn animate_node_with_source(
+        &mut self,
+        node: NodeId,
+        from: CanvasPoint,
+        to: CanvasPoint,
+        source: AnimationSource,
+    ) -> bool {
+        if !from.is_finite() || !to.is_finite() {
+            self.active.remove(&node);
+            return false;
+        }
+        self.retarget(node, [from.x, from.y], [to.x, to.y], source, false)
+    }
+
     pub fn animate_size(&mut self, node: NodeId, from: CanvasSize, to: CanvasSize) -> bool {
-        if self.reduce_motion
-            || !from.is_positive_finite()
-            || !to.is_positive_finite()
-            || !self.duration_secs.is_finite()
-            || self.duration_secs <= 0.0
-        {
+        self.animate_size_with_source(node, from, to, AnimationSource::Layout)
+    }
+
+    pub fn animate_size_with_source(
+        &mut self,
+        node: NodeId,
+        from: CanvasSize,
+        to: CanvasSize,
+        source: AnimationSource,
+    ) -> bool {
+        if !from.is_positive_finite() || !to.is_positive_finite() {
             self.active_sizes.remove(&node);
             return false;
         }
-        let start = self
-            .active_sizes
-            .get(&node)
-            .map_or(from, SizeMotion::current);
-        if (start.width - to.width).abs() < MIN_ANIMATE_DISTANCE_CANVAS
-            && (start.height - to.height).abs() < MIN_ANIMATE_DISTANCE_CANVAS
-        {
-            self.active_sizes.remove(&node);
-            return false;
-        }
-        self.active_sizes.insert(
+        self.retarget(
             node,
-            SizeMotion {
-                from: start,
-                to,
-                elapsed: 0.0,
-                duration: self.duration_secs,
-            },
-        );
+            [from.width.max(1.0), from.height.max(1.0)],
+            [to.width.max(1.0), to.height.max(1.0)],
+            source,
+            true,
+        )
+    }
+
+    fn retarget(
+        &mut self,
+        node: NodeId,
+        from: [f32; 2],
+        to: [f32; 2],
+        source: AnimationSource,
+        size: bool,
+    ) -> bool {
+        let motions = if size {
+            &mut self.active_sizes
+        } else {
+            &mut self.active
+        };
+        if self.reduce_motion || !self.duration_secs.is_finite() || self.duration_secs <= 0.0 {
+            motions.remove(&node);
+            return false;
+        }
+        let target = to.map(f64::from);
+        let previous = motions.get(&node);
+        // Repeated layout passes can submit the same goal on every frame.
+        if matches!(self.curve, LayoutMotionCurve::Spring { .. })
+            && previous
+                .is_some_and(|m| m.source == source && m.curve == self.curve && m.target == target)
+        {
+            return true;
+        }
+        let start = previous.map_or(from.map(f64::from), |m| m.current);
+        let motion = Motion {
+            source,
+            curve: self.curve,
+            start,
+            target,
+            current: start,
+            velocity: previous.map_or([0.0; 2], |m| m.velocity),
+            elapsed: 0.0,
+            duration: f64::from(self.duration_secs),
+        };
+        let skip = match self.curve {
+            LayoutMotionCurve::Spring { .. } => motion.settled(size),
+            LayoutMotionCurve::EaseOutCubic => {
+                let dx = (start[0] - target[0]).abs();
+                let dy = (start[1] - target[1]).abs();
+                let distance = if size { dx.max(dy) } else { dx.hypot(dy) };
+                distance < MIN_ANIMATE_DISTANCE_CANVAS
+            }
+        };
+        if skip {
+            motions.remove(&node);
+            return false;
+        }
+        motions.insert(node, motion);
         true
     }
 
@@ -317,14 +479,10 @@ impl LayoutAnimator {
             self.clear();
             return true;
         }
-        self.active.retain(|_, motion| {
-            motion.elapsed += dt_secs;
-            motion.elapsed < motion.duration
-        });
-        self.active_sizes.retain(|_, motion| {
-            motion.elapsed += dt_secs;
-            motion.elapsed < motion.duration
-        });
+        self.active
+            .retain(|_, motion| motion.advance(f64::from(dt_secs), false));
+        self.active_sizes
+            .retain(|_, motion| motion.advance(f64::from(dt_secs), true));
         true
     }
 
@@ -333,7 +491,7 @@ impl LayoutAnimator {
     pub fn visual_pos(&self, node: NodeId, canonical_pos: CanvasPoint) -> CanvasPoint {
         self.active
             .get(&node)
-            .map_or(canonical_pos, NodeMotion::current)
+            .map_or(canonical_pos, Motion::position)
     }
 
     /// Returns the animated visual size for `node`, falling back to `canonical_size`.
@@ -341,7 +499,7 @@ impl LayoutAnimator {
     pub fn visual_size(&self, node: NodeId, canonical_size: CanvasSize) -> CanvasSize {
         self.active_sizes
             .get(&node)
-            .map_or(canonical_size, SizeMotion::current)
+            .map_or(canonical_size, Motion::size)
     }
 
     /// Projects active interpolated visual positions into a deterministic map for scene planning.
@@ -349,9 +507,22 @@ impl LayoutAnimator {
     pub fn visual_overrides(&self) -> BTreeMap<NodeId, CanvasPoint> {
         let mut out = BTreeMap::new();
         for (&id, motion) in &self.active {
-            out.insert(id, motion.current());
+            out.insert(id, motion.position());
         }
         out
+    }
+
+    /// Current positions for drop probes that must ignore speculative movement.
+    #[must_use]
+    pub fn visual_overrides_excluding(
+        &self,
+        excluded: AnimationSource,
+    ) -> BTreeMap<NodeId, CanvasPoint> {
+        self.active
+            .iter()
+            .filter(|(_, m)| m.source != excluded)
+            .map(|(&id, m)| (id, m.position()))
+            .collect()
     }
 
     /// Projects active interpolated visual sizes into a deterministic map for scene planning.
@@ -359,13 +530,43 @@ impl LayoutAnimator {
     pub fn size_overrides(&self) -> BTreeMap<NodeId, CanvasSize> {
         let mut out = BTreeMap::new();
         for (&id, motion) in &self.active_sizes {
-            out.insert(id, motion.current());
+            out.insert(id, motion.size());
         }
         out
     }
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let inv = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - inv * inv * inv
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_retarget_retains_both_state_components_and_settles_only_at_low_speed() {
+        let mut animator = LayoutAnimator::default();
+        let id = NodeId::from_u64(1);
+        let start = CanvasPoint::default();
+        let end = CanvasPoint::new(80.0, 130.0);
+        animator.animate_node(id, start, end);
+        animator.animate_size(
+            id,
+            CanvasSize::new(120.0, 60.0),
+            CanvasSize::new(20.0, 150.0),
+        );
+        animator.advance(0.05);
+        let position = animator.active[&id];
+        let size = animator.active_sizes[&id];
+        // Even an exact match on position still has momentum.
+        assert!(animator.animate_node(id, start, position.position()));
+        assert!(animator.animate_size(id, size.size(), CanvasSize::new(10.0, 180.0)));
+        for (before, after) in [
+            (position, animator.active[&id]),
+            (size, animator.active_sizes[&id]),
+        ] {
+            assert_eq!(before.current, after.current);
+            assert_eq!(before.velocity, after.velocity);
+            assert!(after.velocity[0].abs() > 4.0 && after.velocity[1].abs() > 4.0);
+        }
+        animator.advance(2.0);
+        assert!(!animator.is_active());
+    }
 }

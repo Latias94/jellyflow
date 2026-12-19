@@ -179,6 +179,57 @@ pub enum BranchSide {
     Right,
 }
 
+/// Orientation of a branch and its descendants.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum BranchLayoutMode {
+    #[default]
+    Right,
+    Left,
+    Bilateral,
+    TopDown,
+    BottomUp,
+    IndentOutline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BranchAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct BranchAxes {
+    pub sibling_axis: BranchAxis,
+    pub growth_handle: HandlePosition,
+    pub incoming_handle: HandlePosition,
+}
+
+impl BranchLayoutMode {
+    /// Unresolved bilateral wings grow to the right until a layout assigns a side.
+    #[must_use]
+    pub const fn resolve_axes(self, effective_wing: Option<BranchSide>) -> BranchAxes {
+        use HandlePosition::{Bottom, Left, Right, Top};
+        let growth_handle = match self {
+            Self::Bilateral if matches!(effective_wing, Some(BranchSide::Left)) => Left,
+            Self::Left => Left,
+            Self::Right | Self::Bilateral | Self::IndentOutline => Right,
+            Self::TopDown => Bottom,
+            Self::BottomUp => Top,
+        };
+        BranchAxes {
+            sibling_axis: match growth_handle {
+                Left | Right => BranchAxis::Vertical,
+                Top | Bottom => BranchAxis::Horizontal,
+            },
+            growth_handle,
+            incoming_handle: growth_handle.opposite(),
+        }
+    }
+}
+
 /// Movement boundary constraint for a node on the canvas.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -423,6 +474,13 @@ pub enum EdgeRoute {
         #[serde(default)]
         center: Option<CanvasPoint>,
     },
+    /// A shared parent stem followed by an orthogonal branch.
+    ForkSpine {
+        #[serde(default = "default_fork_spine_offset")]
+        spine_offset: f32,
+        #[serde(default = "default_smooth_step_radius")]
+        border_radius: f32,
+    },
     /// Organic mindmap S-curve branch with optional rounded spine junction.
     MindmapBranch {
         #[serde(default = "default_mindmap_curvature")]
@@ -432,6 +490,21 @@ pub enum EdgeRoute {
     },
     /// Piecewise polyline connecting source, optional waypoints, and target.
     Polyline,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StructuralConnectorMode {
+    #[default]
+    ExplicitEdges,
+    DerivedFromBranchHierarchy {
+        route: EdgeRoute,
+    },
+}
+
+const fn default_fork_spine_offset() -> f32 {
+    EdgeRoute::DEFAULT_FORK_SPINE_OFFSET
 }
 
 const fn default_bezier_curvature() -> f32 {
@@ -455,6 +528,7 @@ const fn default_smooth_step_radius() -> f32 {
 }
 
 impl EdgeRoute {
+    pub const DEFAULT_FORK_SPINE_OFFSET: f32 = 28.0;
     pub const DEFAULT_BEZIER_CURVATURE: f32 = 0.48;
     pub const DEFAULT_MINDMAP_CURVATURE: f32 = 0.45;
     pub const DEFAULT_ORTHOGONAL_OFFSET: f32 = 20.0;
@@ -523,6 +597,14 @@ impl EdgeRoute {
     }
 
     #[must_use]
+    pub const fn fork_spine() -> Self {
+        Self::ForkSpine {
+            spine_offset: Self::DEFAULT_FORK_SPINE_OFFSET,
+            border_radius: Self::DEFAULT_SMOOTH_STEP_RADIUS,
+        }
+    }
+
+    #[must_use]
     pub const fn mindmap_branch() -> Self {
         Self::MindmapBranch {
             curvature: Self::DEFAULT_MINDMAP_CURVATURE,
@@ -539,9 +621,11 @@ impl EdgeRoute {
     pub const fn center(self) -> Option<CanvasPoint> {
         match self {
             Self::Orthogonal { center, .. } | Self::SmoothStep { center, .. } => center,
-            Self::Straight | Self::Bezier { .. } | Self::MindmapBranch { .. } | Self::Polyline => {
-                None
-            }
+            Self::Straight
+            | Self::Bezier { .. }
+            | Self::MindmapBranch { .. }
+            | Self::ForkSpine { .. }
+            | Self::Polyline => None,
         }
     }
 
@@ -549,6 +633,15 @@ impl EdgeRoute {
     pub fn is_valid(self) -> bool {
         match self {
             Self::Straight | Self::Polyline => true,
+            Self::ForkSpine {
+                spine_offset,
+                border_radius,
+            } => {
+                spine_offset.is_finite()
+                    && spine_offset >= 0.0
+                    && border_radius.is_finite()
+                    && border_radius >= 0.0
+            }
             Self::Bezier { curvature } => curvature.is_finite() && curvature >= 0.0,
             Self::MindmapBranch { curvature, .. } => {
                 curvature.is_finite() && (0.0..=1.0).contains(&curvature)
@@ -704,6 +797,13 @@ pub struct Node<N = ()> {
     /// Axis 1: Preferred horizontal wing in bilateral mindmap layouts.
     #[serde(default)]
     pub branch_side: BranchSide,
+    /// Manual displacement relative to the computed branch layout.
+    #[serde(default)]
+    pub branch_offset: CanvasPoint,
+    #[serde(default)]
+    pub branch_layout: Option<BranchLayoutMode>,
+    #[serde(default)]
+    pub branch_side_locked: bool,
     /// Axis 1: Document-persisted default fold state for descendants under `branch_parent`.
     #[serde(default)]
     pub collapsed: bool,
@@ -750,6 +850,9 @@ impl<N> Node<N> {
             branch_parent: None,
             sibling_order: 0,
             branch_side: BranchSide::Auto,
+            branch_offset: CanvasPoint::default(),
+            branch_layout: None,
+            branch_side_locked: false,
             collapsed: false,
             container: None,
             extent: NodeExtent::Unbounded,
@@ -816,6 +919,24 @@ impl<N> Node<N> {
     #[must_use]
     pub const fn with_sibling_order(mut self, sibling_order: i64) -> Self {
         self.sibling_order = sibling_order;
+        self
+    }
+
+    #[must_use]
+    pub fn with_branch_offset(mut self, offset: CanvasPoint) -> Self {
+        self.branch_offset = offset;
+        self
+    }
+
+    #[must_use]
+    pub fn with_branch_layout(mut self, layout: impl Into<Option<BranchLayoutMode>>) -> Self {
+        self.branch_layout = layout.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_branch_side_locked(mut self, side_locked: bool) -> Self {
+        self.branch_side_locked = side_locked;
         self
     }
 
@@ -1177,7 +1298,7 @@ impl<N, E, P> Graph<N, E, P> {
                     embedded: node.id,
                 });
             }
-            if !node.pos.is_finite() {
+            if !node.pos.is_finite() || !node.branch_offset.is_finite() {
                 errors.push(GraphValidationError::NonFiniteNodePosition(id));
             }
             if !node.sizing.is_valid() {

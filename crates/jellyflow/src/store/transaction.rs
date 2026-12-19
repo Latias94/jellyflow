@@ -1,8 +1,8 @@
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{
-    BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeRoute, Graph, Node, NodeSizing, Port,
-    PortCapacity,
+    BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeRoute, Graph, Node,
+    NodeSizing, Port, PortCapacity,
 };
 use crate::policy::{ConnectionEndpoint, ConnectionRejection};
 
@@ -11,8 +11,17 @@ use super::source::GraphIndex;
 use super::{
     ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, GraphChange,
     GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource, GraphStore, GraphTransaction,
-    PasteOutcome, StoreError,
+    MergeSelfLoopPolicy, MergeTopologyOptions, MergeTopologyReport, PasteOutcome, StoreError,
+    TransactionSource,
 };
+
+impl<N, E, P> TransactionSource<'_, N, E, P> {
+    pub fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
+        for port in self.store.graph.ports.values() {
+            visit(port.node, port.id);
+        }
+    }
+}
 
 impl ChangeBatch {
     #[must_use]
@@ -93,11 +102,18 @@ impl ChangeReceipt {
         };
         Self {
             document,
+            base_revisions: None,
             revisions,
             delta,
             summary,
             full_resync: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_base_revisions(mut self, base: GraphRevisions) -> Self {
+        self.base_revisions = Some(base);
+        self
     }
 
     /// Marks a receipt for full view synchronization. A target can pass an empty delta if its
@@ -164,32 +180,60 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
+        self.try_transaction(f)
+    }
+
+    /// Rolls back staged operations on either a store error or a host error.
+    pub fn try_transaction<R, Err: From<StoreError>>(
+        &mut self,
+        f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, Err>,
+    ) -> Result<R, Err> {
+        self.commit_transaction(f).map(|(value, _)| value)
+    }
+
+    /// Commits an indexed transaction and reports its net changes since the base revisions.
+    pub fn try_transaction_receipt<Err: From<StoreError>>(
+        &mut self,
+        f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<(), Err>,
+    ) -> Result<ApplyOutcome, Err> {
+        let base = self.revisions;
+        let ((), delta) = self.commit_transaction(f)?;
+        Ok(match delta {
+            None => ApplyOutcome::Noop,
+            Some(delta) => ApplyOutcome::Applied(
+                ChangeReceipt::new(self.source_id(), self.revisions, delta)
+                    .with_base_revisions(base),
+            ),
+        })
+    }
+
+    fn commit_transaction<R, Err: From<StoreError>>(
+        &mut self,
+        f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, Err>,
+    ) -> Result<(R, Option<GraphDelta>), Err> {
         let mut tx = GraphTransaction {
             store: self,
             ops: Vec::new(),
         };
-        match f(&mut tx) {
-            Ok(val) => {
-                let mut ops = tx.ops;
-                let op = match ops.len() {
-                    0 => None,
-                    1 => ops.pop(),
-                    _ => Some(UndoOp::Batch(ops)),
-                };
-                if let Some(op) = op {
-                    self.bump_revisions_for(&op);
-                    self.push_undo_op(op, None);
-                }
-                Ok(val)
+        let value = match f(&mut tx) {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback_to(0);
+                return Err(error);
             }
-            Err(err) => {
-                let ops = tx.ops;
-                for op in ops.iter().rev() {
-                    self.apply_undo_op(op);
-                }
-                Err(err)
-            }
+        };
+        let (delta, revisions) = GraphDelta::from_undo_ops(tx.graph(), &tx.ops);
+        if delta.is_empty() && !revisions.content {
+            return Ok((value, None));
         }
+        // Record the net axes so undo and redo also ignore canceled intermediate edits.
+        let op = UndoOp::Batch {
+            ops: tx.ops,
+            revisions,
+        };
+        self.bump_revisions_for(&op);
+        self.push_undo_op(op, None);
+        Ok((value, Some(delta)))
     }
 
     /// Atomically splices an existing node `node_id` onto `edge_id` (`A -> B` becomes
@@ -233,6 +277,17 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     #[must_use]
     pub fn graph(&self) -> &Graph<N, E, P> {
         &self.store.graph
+    }
+
+    #[must_use]
+    pub fn as_source(&self) -> TransactionSource<'_, N, E, P> {
+        TransactionSource {
+            store: &*self.store,
+        }
+    }
+
+    pub fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
+        self.as_source().for_each_port(visit);
     }
 
     pub fn add_node_with_ports(
@@ -327,6 +382,42 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(false)
     }
 
+    pub fn set_branch_offset(
+        &mut self,
+        node: NodeId,
+        offset: CanvasPoint,
+    ) -> Result<bool, StoreError> {
+        if let Some(op) = self.store.exec_set_branch_offset(node, offset)? {
+            self.ops.push(op);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn set_branch_layout(
+        &mut self,
+        node: NodeId,
+        layout: Option<BranchLayoutMode>,
+    ) -> Result<bool, StoreError> {
+        if let Some(op) = self.store.exec_set_branch_layout(node, layout)? {
+            self.ops.push(op);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn set_branch_side_locked(
+        &mut self,
+        node: NodeId,
+        locked: bool,
+    ) -> Result<bool, StoreError> {
+        if let Some(op) = self.store.exec_set_branch_side_locked(node, locked)? {
+            self.ops.push(op);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn set_collapsed(&mut self, node: NodeId, collapsed: bool) -> Result<bool, StoreError> {
         if let Some(op) = self.store.exec_set_collapsed(node, collapsed)? {
             self.ops.push(op);
@@ -415,6 +506,155 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             self.ops.push(op);
         }
         summary
+    }
+
+    /// Consumes a node while keeping the target payload and surviving edge identities.
+    /// The explicit loop policy also applies to normally restricted interactive connections.
+    pub fn merge_node_topology(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        options: MergeTopologyOptions,
+    ) -> Result<MergeTopologyReport, StoreError> {
+        if self.store.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        let node = self
+            .store
+            .node(source)
+            .ok_or(StoreError::MissingNode(source))?;
+        if !self.store.graph.nodes.contains_key(&target) {
+            return Err(StoreError::MissingNode(target));
+        }
+        if !self.store.policy.node_deletable(&node) {
+            return Err(StoreError::NotDeletable(source));
+        }
+        if self.store.branch_has_ancestor(target, source) {
+            return Err(StoreError::BranchCycle {
+                node: source,
+                parent: target,
+            });
+        }
+        let mut report = MergeTopologyReport::default();
+        self.store
+            .for_each_branch_child(Some(source), &mut |id| report.promoted_children.push(id));
+        let checkpoint = self.ops.len();
+        if let Err(error) = self.append_children(source, target, &report.promoted_children) {
+            self.rollback_to(checkpoint);
+            return Err(error);
+        }
+        if options.preserve_source_ports {
+            self.transfer_ports(source, target, &mut report);
+        }
+        let mut incident = Vec::new();
+        self.store
+            .for_each_node_edge(source, &mut |id| incident.push(id));
+        let endpoint = |owner, anchor: EdgeAnchor| {
+            if owner != source {
+                (owner, anchor)
+            } else if !options.preserve_source_ports && anchor.port_id().is_some() {
+                (target, EdgeAnchor::default())
+            } else {
+                (target, anchor)
+            }
+        };
+        for id in incident {
+            let edge = &self.store.graph.edges[&id];
+            let (new_source, new_source_anchor) = endpoint(edge.source, edge.source_anchor);
+            let (new_target, new_target_anchor) = endpoint(edge.target, edge.target_anchor);
+            if edge.kind == EdgeKind::Structural
+                || (new_source == new_target
+                    && options.self_loop_policy == MergeSelfLoopPolicy::Remove)
+            {
+                // Leave these incident to the source for the final deletion.
+                continue;
+            }
+            let op = UndoOp::Reconnect {
+                edge: id,
+                old_source: edge.source,
+                old_source_anchor: edge.source_anchor,
+                old_target: edge.target,
+                old_target_anchor: edge.target_anchor,
+                new_source,
+                new_source_anchor,
+                new_target,
+                new_target_anchor,
+                removed: Vec::new(),
+            };
+            self.store.apply_redo_op(&op);
+            self.ops.push(op);
+            report.retargeted_edges.push(id);
+        }
+        report.removed_edges = self.delete([source], []).removed_edges;
+        Ok(report)
+    }
+
+    fn append_children(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        children: &[NodeId],
+    ) -> Result<(), StoreError> {
+        if children.is_empty() {
+            return Ok(());
+        }
+        let mut existing = Vec::new();
+        self.store.for_each_branch_child(Some(target), &mut |id| {
+            if id != source {
+                existing.push(id);
+            }
+        });
+        let mut last = existing
+            .last()
+            .map_or(-1, |id| self.store.graph.nodes[id].sibling_order);
+        if last.checked_add(children.len() as i64).is_none() {
+            // Only renumber existing siblings if the order space is exhausted.
+            last = (existing.len() as i64 - 1) * 10;
+            self.reorder_siblings(Some(target), existing)?;
+        }
+        for &child in children {
+            last += 1;
+            self.reparent_branch(child, Some(target), last, None)?;
+        }
+        Ok(())
+    }
+
+    fn transfer_ports(&mut self, source: NodeId, target: NodeId, report: &mut MergeTopologyReport) {
+        let mut keys = std::collections::BTreeSet::new();
+        self.store.for_each_node_port(target, &mut |p| {
+            keys.insert(p.key.into_owned());
+        });
+        // Reserve every original name before generating suffixes for collisions.
+        let mut collisions = std::collections::BTreeSet::new();
+        self.store.for_each_node_port(source, &mut |p| {
+            if !keys.insert(p.key.into_owned()) {
+                collisions.insert(p.id);
+            }
+            report.transferred_ports.push(p.id);
+        });
+        for &port in &report.transferred_ports {
+            let old_key = self.store.graph.ports[&port].key.clone();
+            let mut new_key = old_key.clone();
+            if collisions.contains(&port) {
+                let mut suffix = 2;
+                loop {
+                    new_key = format!("{old_key}_{suffix}");
+                    if keys.insert(new_key.clone()) {
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            let op = UndoOp::TransferPort {
+                port,
+                source,
+                target,
+                old_key,
+                new_key,
+            };
+            self.store.apply_redo_op(&op);
+            self.ops.push(op);
+        }
     }
 
     fn rollback_to(&mut self, checkpoint: usize) {
@@ -660,6 +900,27 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
         self.connect_with_data(a, b, kind, E::default())
     }
 
+    /// Applies a policy-checked batch and returns the delta relative to this call's entry.
+    pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<GraphDelta, StoreError> {
+        let checkpoint = self.ops.len();
+        self.stage_changes(changes)?;
+        Ok(GraphDelta::from_undo_ops(self.graph(), &self.ops[checkpoint..]).0)
+    }
+
+    fn stage_changes(&mut self, changes: &[GraphChange]) -> Result<(), StoreError> {
+        if self.store.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        let checkpoint = self.ops.len();
+        for change in changes {
+            if let Err(error) = self.apply_change(change) {
+                self.rollback_to(checkpoint);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn apply_change(&mut self, change: &GraphChange) -> Result<(), StoreError> {
         match change {
             GraphChange::MoveNodes(moves) => {
@@ -684,6 +945,15 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
             }
             GraphChange::SetContainer { node, container } => {
                 self.set_container(*node, *container)?;
+            }
+            GraphChange::SetBranchOffset { node, offset } => {
+                self.set_branch_offset(*node, *offset)?;
+            }
+            GraphChange::SetBranchLayout { node, layout } => {
+                self.set_branch_layout(*node, *layout)?;
+            }
+            GraphChange::SetBranchSideLocked { node, locked } => {
+                self.set_branch_side_locked(*node, *locked)?;
             }
             GraphChange::SetCollapsed { node, collapsed } => {
                 self.set_collapsed(*node, *collapsed)?;
@@ -761,11 +1031,10 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
     /// Applies unstamped commands atomically. Queued user commands should use a stamped
     /// [`ChangeBatch`] and [`Self::apply_change_batch`].
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<ChangeSummary, StoreError> {
-        if self.policy.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        self.apply_recorded_changes(changes)
-            .map(|receipt| receipt.map_or_else(ChangeSummary::default, |receipt| receipt.summary))
+        let (_, delta) = self.commit_transaction(|tx| tx.stage_changes(changes))?;
+        Ok(delta.map_or_else(ChangeSummary::default, |delta| {
+            ChangeReceipt::new(self.source_id(), self.revisions, delta).summary
+        }))
     }
 
     /// Validates and atomically applies a command batch as a single undo entry.
@@ -773,36 +1042,8 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
         if let Err(error) = batch.validate(self) {
             return ApplyOutcome::Rejected(error);
         }
-        match self.apply_recorded_changes(&batch.changes) {
-            Ok(Some(receipt)) => ApplyOutcome::Applied(receipt),
-            Ok(None) => ApplyOutcome::Noop,
-            Err(error) => ApplyOutcome::Rejected(error.into()),
-        }
-    }
-
-    fn apply_recorded_changes(
-        &mut self,
-        changes: &[GraphChange],
-    ) -> Result<Option<ChangeReceipt>, StoreError> {
-        let delta = self.transaction(|tx| {
-            for change in changes {
-                tx.apply_change(change)?;
-            }
-            let delta = GraphDelta::from_undo_ops(tx.graph(), &tx.ops);
-            if delta.as_ref().is_some_and(GraphDelta::is_empty) {
-                // Edits inside this batch may cancel each other out.
-                tx.ops.clear();
-            }
-            Ok(delta)
-        })?;
-        if delta.as_ref().is_some_and(GraphDelta::is_empty) {
-            return Ok(None);
-        }
-        let full_resync = delta.is_none();
-        Ok(Some(
-            ChangeReceipt::new(self.source_id(), self.revisions, delta.unwrap_or_default())
-                .with_full_resync(full_resync),
-        ))
+        self.try_transaction_receipt(|tx| tx.stage_changes(&batch.changes))
+            .unwrap_or_else(|error| ApplyOutcome::Rejected(error.into()))
     }
 }
 
@@ -894,4 +1135,65 @@ fn point_to_segment_dist_sq(p: CanvasPoint, a: CanvasPoint, b: CanvasPoint) -> f
     let dx = px - (ax + abx * t);
     let dy = py - (ay + aby * t);
     dx * dx + dy * dy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PortDirection;
+
+    #[derive(Debug)]
+    enum HostError {
+        Store,
+        Layout,
+    }
+    impl From<StoreError> for HostError {
+        fn from(_: StoreError) -> Self {
+            Self::Store
+        }
+    }
+
+    #[test]
+    fn host_failure_rolls_back_every_index_and_both_history_stacks() {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(Node::new("a", CanvasPoint::default(), ()));
+        let b = graph.add_node(Node::new("b", CanvasPoint::default(), ()));
+        let c = graph.add_node(
+            Node::new("c", CanvasPoint::default(), ())
+                .with_branch_parent(a, 1)
+                .with_container(a),
+        );
+        let p = graph.add_port(Port::new(a, "out", PortDirection::Out));
+        let q = graph.add_port(Port::new(c, "in", PortDirection::In));
+        graph.add_edge(Edge::between_ports(a, p, c, q));
+        let mut store = GraphStore::new(graph);
+        store.set_collapsed(a, true).unwrap();
+        store.set_collapsed(b, true).unwrap();
+        assert!(store.undo());
+        let before = store.graph.clone();
+        let base = store.revisions();
+        let index = store.index.clone();
+        let result = store.try_transaction::<(), HostError>(|tx| {
+            tx.merge_node_topology(a, b, Default::default())?;
+            assert_eq!(tx.store.index, GraphIndex::rebuild(tx.graph()));
+            tx.remove_port(p)?;
+            tx.set_branch_layout(b, Some(BranchLayoutMode::Bilateral))?;
+            Err(HostError::Layout)
+        });
+        assert!(matches!(result, Err(HostError::Layout)));
+        assert_eq!(store.index, index);
+        assert_eq!(store.graph, before);
+        assert_eq!(store.revisions(), base);
+        assert!(store.redo() && store.graph.nodes[&b].collapsed);
+        assert!(store.undo() && store.undo() && !store.can_undo());
+        store
+            .transaction(|tx| tx.merge_node_topology(a, b, Default::default()))
+            .unwrap();
+        let merged = store.index.clone();
+        assert_eq!(merged, GraphIndex::rebuild(&store.graph));
+        assert!(store.undo());
+        assert_eq!(store.index, index);
+        assert!(store.redo());
+        assert_eq!(store.index, merged);
+    }
 }

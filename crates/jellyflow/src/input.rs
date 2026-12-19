@@ -197,6 +197,8 @@ pub struct KeySample {
     pub key: LogicalKey,
     pub modifiers: ModifiersState,
     pub pressed: bool,
+    pub composing: bool,
+    pub repeat: bool,
 }
 
 impl KeySample {
@@ -206,9 +208,21 @@ impl KeySample {
             key,
             modifiers,
             pressed: true,
+            composing: false,
+            repeat: false,
         }
     }
 
+    #[must_use]
+    pub const fn with_composing(mut self, composing: bool) -> Self {
+        self.composing = composing;
+        self
+    }
+    #[must_use]
+    pub const fn with_repeat(mut self, repeat: bool) -> Self {
+        self.repeat = repeat;
+        self
+    }
     #[must_use]
     pub const fn with_pressed(mut self, pressed: bool) -> Self {
         self.pressed = pressed;
