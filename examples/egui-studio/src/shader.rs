@@ -5,17 +5,17 @@ use egui::{
     Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ConnectionEndpoint,
-    ContextMenuRequest, DropIntent, Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute,
-    EmphasisMode, Graph, GraphChange, GraphPolicy, GraphSource, GraphStore, HandlePosition,
-    HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port, PortCapacity, PortDirection,
-    PortId, ToolMode, ViewSize, ViewportTransition,
+    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CommitError,
+    ConnectionEndpoint, ContextMenuRequest, DropCommitOutcome, DropIntent, DropRequest, Edge,
+    EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphChange,
+    GraphPolicy, GraphSource, GraphStore, HandlePosition, HitTarget, Node, NodeEmphasis, NodeId,
+    NodeLod, NodeSizing, Port, PortCapacity, PortDirection, PortId, ToolMode, ViewSize,
+    ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget,
-    ExternalDragPayload, ExternalDrop, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
-    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext, ScreenOverlay,
-    SelectionOverlayContext,
+    ExternalDragPayload, FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapNodeStyle,
+    MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry,
@@ -451,63 +451,69 @@ impl ShaderScene {
         }
     }
 
-    fn handle_external_drop(&mut self, drop: ExternalDrop) {
-        let (kind, title) = match drop.payload.id.as_str() {
-            "inv" => (ShaderKind::Invert, "One Minus"),
-            _ => (ShaderKind::Multiply, "Multiply"),
-        };
-        let pos = CanvasPoint::new(drop.canvas_pos.x - 75.0, drop.canvas_pos.y - 36.0);
-        if let DropIntent::SpliceEdge { edge, .. } = drop.intent {
-            let can_splice = self.store.graph().edges.get(&edge).is_some_and(|e| {
-                let g = self.store.graph();
-                let src_ok = match e.source_anchor {
-                    EdgeAnchor::Port(p) => g
-                        .ports
-                        .get(&p)
-                        .is_some_and(|pt| PortType::can_connect(pt.data.ty, PortType::Float)),
-                    _ => false,
-                };
-                let dst_ok = match e.target_anchor {
-                    EdgeAnchor::Port(p) => g
-                        .ports
-                        .get(&p)
-                        .is_some_and(|pt| PortType::can_connect(PortType::Float, pt.data.ty)),
-                    _ => false,
-                };
-                src_ok && dst_ok
-            });
-            if !can_splice {
-                self.status =
-                    format!("{title} needs a wire compatible with float input and output.");
-                return;
-            }
-            let (node, ports) = Self::make_math_node(kind, title, pos, None);
-            let [input, output] = ports.each_ref().map(|port| EdgeAnchor::Port(port.id));
-            match self
-                .store
-                .insert_node_onto_edge(edge, node, ports, input, output)
-            {
-                Ok((node, _, _)) => {
-                    self.canvas.select_node(&self.store, Some(node));
-                    self.status = format!("Spliced {title} onto the wire.");
-                }
-                Err(error) => self.status = format!("Splice rejected: {error}"),
-            }
-            return;
-        }
-        let container = match drop.intent {
-            DropIntent::InsideContainer { container } => Some(container),
-            _ => None,
-        };
-        let (node, ports) = Self::make_math_node(kind, title, pos, container);
-        let nid = node.id;
-        if self.store.add_node_with_ports(node, ports).is_ok() {
-            self.canvas.select_node(&self.store, Some(nid));
-            self.status = if container.is_some() {
-                format!("Dropped {title} inside comment frame.")
-            } else {
-                format!("Dropped {title} onto canvas.")
+    fn handle_drop(
+        store: &mut ShaderStore,
+        request: DropRequest,
+        pointer: Option<CanvasPoint>,
+    ) -> DropCommitOutcome {
+        let intent = request.preview.intent;
+        let mut batch = request.default_batch;
+        let result = if let Some(payload) = request.external_payload_id {
+            let (kind, title) = match payload.as_str() {
+                "inv" => (ShaderKind::Invert, "One Minus"),
+                "mul" => (ShaderKind::Multiply, "Multiply"),
+                _ => return DropCommitOutcome::Unhandled,
             };
+            let (at, container) = match intent {
+                DropIntent::Canvas { pos } => (pos, None),
+                DropIntent::SpliceEdge { canvas_pos, .. } => (canvas_pos, None),
+                DropIntent::InsideContainer { container } => {
+                    let Some(pos) = pointer else {
+                        return DropCommitOutcome::Noop;
+                    };
+                    (pos, Some(container))
+                }
+                _ => return DropCommitOutcome::Unhandled,
+            };
+            let pos = at - CanvasPoint::new(75.0, 36.0);
+            let (node, ports) = Self::make_math_node(kind, title, pos, container);
+            store.try_transaction_receipt::<CommitError>(|tx| {
+                if let DropIntent::SpliceEdge { edge, .. } = intent {
+                    let [input, output] = ports.each_ref().map(|port| EdgeAnchor::Port(port.id));
+                    tx.insert_node_onto_edge(edge, node, ports, input, output)?;
+                } else {
+                    tx.add_node_with_ports(node, ports)?;
+                }
+                Ok(())
+            })
+        } else {
+            let DropIntent::SpliceEdge { edge, .. } = intent else {
+                return DropCommitOutcome::Unhandled;
+            };
+            let [node] = request.drag_roots.as_slice() else {
+                return DropCommitOutcome::Unhandled;
+            };
+            let Some((in_anchor, out_anchor)) = resolve_shader_splice(store, edge, *node) else {
+                return DropCommitOutcome::Rejected(CommitError::Validation(
+                    "No compatible ports available for this splice.".into(),
+                ));
+            };
+            batch.changes.push(GraphChange::SpliceNodeOntoEdge {
+                edge,
+                node: *node,
+                in_anchor,
+                out_anchor,
+                allow_replace_existing: false,
+            });
+            Ok(store.apply_change_batch(&batch))
+        };
+        match result {
+            Ok(ApplyOutcome::Applied(receipt)) => DropCommitOutcome::Committed {
+                receipt,
+                semantic_completed: true,
+            },
+            Err(error) | Ok(ApplyOutcome::Rejected(error)) => DropCommitOutcome::Rejected(error),
+            _ => DropCommitOutcome::Noop,
         }
     }
 
@@ -1124,7 +1130,21 @@ impl ShaderScene {
                 .unwrap_or_default()
         };
 
-        let mut edge_splice = resolve_shader_splice;
+        let pointer = ctx.input(|i| i.pointer.latest_pos()).and_then(|pos| {
+            let local = pos - ui.next_widget_position();
+            self.canvas
+                .engine
+                .viewport()
+                .canvas_point_at_screen(jellyflow::ViewPoint::new(local.x, local.y))
+        });
+        let mut added = None;
+        let mut handle_drop = |store: &mut ShaderStore, request: DropRequest| {
+            let outcome = Self::handle_drop(store, request, pointer);
+            if let DropCommitOutcome::Committed { receipt, .. } = &outcome {
+                added = receipt.delta.added_nodes.first().copied();
+            }
+            outcome
+        };
 
         let mut sel_overlay = |ui: &mut Ui, store: &ShaderStore, sc: SelectionOverlayContext| {
             let nodes = sc.selected_nodes;
@@ -1187,7 +1207,7 @@ impl ShaderScene {
         let mut callbacks = FlowCanvasCallbacks::new(&mut draw_node);
         callbacks.edge_style = Some(&mut edge_style);
         callbacks.minimap_style = Some(&mut minimap_style);
-        callbacks.edge_splice = Some(&mut edge_splice);
+        callbacks.on_drop_handler(&mut handle_drop);
         callbacks.selection_overlay = Some(ScreenOverlay::new(vec2(250.0, 30.0), &mut sel_overlay));
         callbacks.edge_hover_action = Some(ScreenOverlay::new(vec2(24.0, 24.0), &mut edge_hover));
 
@@ -1199,7 +1219,8 @@ impl ShaderScene {
             if self.settle_pass == 1 {
                 // Start cleanly aligned with Shoal DAG using real measured node heights & ports
                 // so clicking Auto Layout later is 100% idempotent with zero surprise frame jumps.
-                if self.run_shoal_layout(false) {
+                if !self.store.can_undo() && !self.store.can_redo() && self.run_shoal_layout(false)
+                {
                     self.store.clear_history();
                 }
                 let _ = self.canvas.fit_view(&self.store, 42.0, None);
@@ -1208,8 +1229,9 @@ impl ShaderScene {
             ctx.request_repaint();
         }
 
-        if let Some(ext_drop) = resp.external_drop() {
-            self.handle_external_drop(ext_drop);
+        if let Some(id) = added {
+            self.canvas.select_node(&self.store, Some(id));
+            self.status = format!("Added {}.", self.store.graph().nodes[&id].data.title);
         }
         if let Some(commit) = rename_commit {
             self.commit_rename(commit);
@@ -1906,13 +1928,84 @@ mod tests {
             resolve_shader_splice(&store, original, insert),
             Some((EdgeAnchor::Port(free), EdgeAnchor::Port(output)))
         );
-        let committed = canvas.engine.command(&mut store, vec![splice(free)]);
+        let request = |roots, payload| {
+            DropRequest::new(
+                jellyflow::DropPreview::new(
+                    DropIntent::SpliceEdge {
+                        edge: original,
+                        canvas_pos: CanvasPoint::new(240., 120.),
+                    },
+                    None,
+                    None,
+                ),
+                roots,
+                Vec::new(),
+                CanvasPoint::default(),
+                CanvasPoint::default(),
+                payload,
+                jellyflow::ChangeBatch::default(),
+            )
+        };
+        let committed = ShaderScene::handle_drop(&mut store, request(vec![insert], None), None);
         assert!(
-            matches!(committed, ApplyOutcome::Applied(receipt) if receipt.delta.removed_edges == [original])
+            matches!(committed, DropCommitOutcome::Committed { receipt, semantic_completed: true }
+            if receipt.delta.removed_edges == [original])
         );
         assert_eq!(store.graph().edges[&existing], before[&existing]);
         assert_eq!(store.graph().edges.len(), 3);
         assert!(store.undo());
         assert_eq!(store.graph().edges, before);
+        let graph = store.graph().clone();
+        let external =
+            ShaderScene::handle_drop(&mut store, request(vec![], Some("inv".into())), None);
+        assert!(
+            matches!(external, DropCommitOutcome::Committed { receipt, semantic_completed: true }
+            if receipt.delta.added_nodes.len() == 1 && receipt.delta.removed_edges == [original])
+        );
+        assert!(store.undo());
+        assert_eq!(store.graph().edges, graph.edges);
+        assert_eq!(store.graph().nodes.len(), graph.nodes.len());
+        assert_eq!(store.graph().ports.len(), graph.ports.len());
+        assert!(!store.can_undo());
+    }
+
+    #[test]
+    fn external_splice_rolls_back_on_incompatible_wire() {
+        let (mut store, _) = build_seed_shader_store();
+        let edge = store
+            .graph()
+            .edges
+            .values()
+            .find(|edge| {
+                let port = edge.source_anchor.port_id().unwrap();
+                store.graph().ports[&port].data.ty == PortType::Texture2D
+            })
+            .unwrap()
+            .id;
+        let before = store.revisions();
+        let request = DropRequest::new(
+            jellyflow::DropPreview::new(
+                DropIntent::SpliceEdge {
+                    edge,
+                    canvas_pos: CanvasPoint::new(200., 140.),
+                },
+                None,
+                None,
+            ),
+            vec![],
+            vec![],
+            CanvasPoint::default(),
+            CanvasPoint::default(),
+            Some("mul".into()),
+            jellyflow::ChangeBatch::default(),
+        );
+        let outcome = ShaderScene::handle_drop(&mut store, request, None);
+        assert!(
+            matches!(outcome, DropCommitOutcome::Rejected(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(store.revisions(), before);
+        assert!(store.graph().edges.contains_key(&edge));
+        assert!(!store.can_undo());
     }
 }

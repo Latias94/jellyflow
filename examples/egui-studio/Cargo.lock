@@ -469,6 +469,7 @@ dependencies = [
  "jellyflow",
  "jellyflow-egui",
  "jellyflow-layout",
+ "jellyflow-mindmap",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -979,6 +980,17 @@ version = "0.12.0"
 dependencies = [
  "jellyflow",
  "merman-layout-shoal",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "jellyflow-mindmap"
+version = "0.12.0"
+dependencies = [
+ "jellyflow",
+ "jellyflow-layout",
+ "rustc-hash 2.1.5",
  "serde",
  "thiserror 2.0.21",
 ]

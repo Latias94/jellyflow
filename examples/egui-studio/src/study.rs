@@ -1,4 +1,8 @@
 mod drop;
+mod editing;
+
+#[cfg(test)]
+mod parity;
 
 use std::collections::BTreeSet;
 
@@ -7,25 +11,26 @@ use egui::{
     TextEdit, Ui, pos2, vec2,
 };
 use jellyflow::{
-    ApplyOutcome, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView,
-    ChangeBatch, ContextMenuRequest, DropIntent, DropMergeMode, Edge, EdgeAnchor, EdgeKind,
-    EdgeRoute, EmphasisMode, Graph, GraphChange, GraphPolicy, GraphStore, HitTarget, Node,
-    NodeEmphasis, NodeId, NodeLod, NodeSizing, ViewSize, ViewportBookmark, ViewportTransition,
+    ApplyOutcome, BranchLayoutMode, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile,
+    CanvasSize, CanvasView, ChangeBatch, ContextMenuRequest, DropCommitOutcome, DropIntent,
+    DropMergeMode, DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
+    GraphPolicy, GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing,
+    StructuralConnectorMode, ViewSize, ViewportBookmark, ViewportTransition,
 };
 use jellyflow_egui::{
-    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload, ExternalDrop,
-    FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
+    FlowCanvasCallbacks, FlowCanvasResponse, FlowCanvasState, GridStyle, MiniMapNodeStyle,
+    MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
-    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutAlgorithm,
-    LayoutApplyOptions, LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, ShoalOptions,
-    TreeMode, TreeOptions, fit_containers, layout,
+    ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutAlgorithm, LayoutApplyOptions,
+    LayoutGeometry, LayoutRequest, LayoutScope, LayoutScratch, LayoutSpacing, ShoalOptions, layout,
+};
+use jellyflow_mindmap::{
+    CollectorTarget, MindmapCommand, MindmapPolicy, apply_mindmap_command, plan_ghost_slot,
 };
 
-use self::drop::{
-    StudyCanvasTarget, apply_layout_and_branch_changes, prepare_drop, sync_structural_edges,
-};
+use self::drop::{EXCERPT, commit_drop};
 
 type StudyGraph = Graph<StudyCard, String, ()>;
 type StudyStore = GraphStore<StudyCard, String, ()>;
@@ -68,7 +73,7 @@ impl StudyAccent {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StudyCard {
     pub title: String,
     pub citation: String,
@@ -86,6 +91,59 @@ pub enum StudyLayoutMode {
     Shoal,
 }
 
+impl StudyCard {
+    fn excerpt(number: u32) -> Node<Self> {
+        const ACCENTS: [StudyAccent; 6] = [
+            StudyAccent::Cyan,
+            StudyAccent::Emerald,
+            StudyAccent::Amber,
+            StudyAccent::Violet,
+            StudyAccent::Rose,
+            StudyAccent::Indigo,
+        ];
+        Node::new(
+            "card",
+            CanvasPoint::default(),
+            Self {
+                title: format!("Study Note #{number}"),
+                citation: "Reading".into(),
+                excerpt: String::new(),
+                tags: vec!["Note".into()],
+                accent: ACCENTS[number as usize % ACCENTS.len()],
+                is_frame: false,
+            },
+        )
+        .with_sizing(NodeSizing::fixed_width(220.0))
+    }
+}
+
+impl StudyLayoutMode {
+    fn policy(self) -> MindmapPolicy {
+        let mut policy = MindmapPolicy::default();
+        policy.default_layout = match self {
+            Self::Bilateral => BranchLayoutMode::Bilateral,
+            Self::Outline => BranchLayoutMode::IndentOutline,
+            Self::Right | Self::Shoal => BranchLayoutMode::Right,
+        };
+        policy.default_card_size = CanvasSize::new(240.0, 136.0);
+        let (nodesep, ranksep) = if self == Self::Outline {
+            (22.0, 52.0)
+        } else {
+            (28.0, 68.0)
+        };
+        policy.spacing = LayoutSpacing {
+            nodesep,
+            ranksep,
+            edgesep: 22.0,
+        };
+        policy.container_fit = Some(ContainerFitOptions::new(
+            ContainerFitMode::ExpandOnly,
+            GroupPadding::default(),
+        ));
+        policy
+    }
+}
+
 pub struct StudyScene {
     pub store: StudyStore,
     pub canvas: FlowCanvasState,
@@ -100,6 +158,9 @@ pub struct StudyScene {
     context_menu: Option<(ContextMenuRequest, Pos2)>,
     settle_pass: u8,
     spawn_counter: u32,
+    collector: Option<CollectorTarget>,
+    ime_active: bool,
+    layout_scratch: LayoutScratch,
 }
 
 impl StudyScene {
@@ -118,10 +179,11 @@ impl StudyScene {
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_size(vec2(160.0, 102.0));
 
-        let mut profile = CanvasProfile::spatial_hypertext();
+        let mut profile = CanvasProfile::mindmap();
+        profile.scene.structural_connectors = StructuralConnectorMode::DerivedFromBranchHierarchy {
+            route: EdgeRoute::fork_spine(),
+        };
         profile.drop.merge_mode = DropMergeMode::AltOnly;
-        profile.drop.enable_sibling_reorder = true;
-        profile.drop.external_child_zone = Some(jellyflow::ChildDropZoneMode::BodyEdgeRatio(0.36));
         profile.scene.compact_zoom = Some(0.45);
         profile.scene.overview_zoom = Some(0.24);
         profile.scene.include_unmeasured_offscreen = true;
@@ -137,12 +199,15 @@ impl StudyScene {
             search_query: String::new(),
             active_tag: None,
             bookmarks: Vec::new(),
-            status: "Drag cards to arrange them. Drop beside a card to attach it, or Alt-drop onto its center to merge. F2 renames a card.".to_owned(),
+            status: "Enter adds a sibling, Tab adds a child, Shift+Tab outdents. F2 renames a card. Alt-drop to merge.".to_owned(),
             rename_draft: String::new(),
             rename_needs_focus: false,
             context_menu: None,
             settle_pass: 0,
             spawn_counter: 0,
+            collector: None,
+            ime_active: false,
+            layout_scratch: LayoutScratch::default(),
         }
     }
 
@@ -185,6 +250,9 @@ impl StudyScene {
 
     pub(crate) fn apply_layout(&mut self, mode: StudyLayoutMode) {
         self.layout_mode = mode;
+        let mut profile = *self.canvas.engine.profile();
+        profile.drop.orientation = mode.policy().default_layout;
+        self.canvas.engine.set_profile(profile);
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         if apply_mindmap_layout(&mut self.store, Some(self.canvas.engine.view()), mode) {
             self.canvas.engine.sync(&self.store);
@@ -193,8 +261,9 @@ impl StudyScene {
             let _ = self
                 .canvas
                 .fit_view(&self.store, 48.0, Some(ViewportTransition::millis(220)));
-            self.status = format!("Applied {mode:?} layout with smooth LayoutAnimator transition.");
+            self.status = format!("Applied {mode:?} layout.");
         }
+        self.refresh_fold_layout();
     }
 
     fn start_rename(&mut self, node: NodeId) {
@@ -226,246 +295,6 @@ impl StudyScene {
         }
     }
 
-    fn next_card_data(&mut self, subtitle: &str, excerpt: &str, tag: &str) -> StudyCard {
-        self.spawn_counter += 1;
-        const ACCENTS: [StudyAccent; 6] = [
-            StudyAccent::Cyan,
-            StudyAccent::Emerald,
-            StudyAccent::Amber,
-            StudyAccent::Violet,
-            StudyAccent::Rose,
-            StudyAccent::Indigo,
-        ];
-        let accent = ACCENTS[(self.spawn_counter as usize) % ACCENTS.len()];
-        StudyCard {
-            title: format!("Study Note #{}", self.spawn_counter),
-            citation: subtitle.to_owned(),
-            excerpt: excerpt.to_owned(),
-            tags: vec![tag.to_owned()],
-            accent,
-            is_frame: false,
-        }
-    }
-
-    fn spawn_quick_card(&mut self) {
-        let parent = self
-            .canvas
-            .engine
-            .view()
-            .selection()
-            .nodes
-            .iter()
-            .copied()
-            .find(|id| {
-                self.store
-                    .graph()
-                    .nodes
-                    .get(id)
-                    .is_some_and(|n| !n.data.is_frame && n.container.is_none())
-            })
-            .or_else(|| {
-                self.store
-                    .graph()
-                    .nodes
-                    .values()
-                    .find(|n| {
-                        !n.data.is_frame && n.branch_parent.is_none() && n.container.is_none()
-                    })
-                    .map(|n| n.id)
-            });
-        if let Some(parent_id) = parent {
-            let side = self
-                .store
-                .graph()
-                .nodes
-                .get(&parent_id)
-                .map_or(BranchSide::Right, |n| n.branch_side);
-            let pos = self
-                .store
-                .graph()
-                .nodes
-                .get(&parent_id)
-                .map_or(CanvasPoint::default(), |n| n.pos);
-            self.commit_external_drop(
-                DropIntent::AsChild {
-                    parent: parent_id,
-                    side,
-                },
-                pos,
-            );
-        }
-    }
-
-    pub(crate) fn handle_external_drop(&mut self, drop: ExternalDrop) {
-        self.commit_external_drop(drop.intent, drop.canvas_pos);
-    }
-
-    pub(crate) fn commit_external_drop(&mut self, intent: DropIntent, canvas_pos: CanvasPoint) {
-        if let DropIntent::MergeInto { target } = intent {
-            self.spawn_counter += 1;
-            let note_num = self.spawn_counter;
-            if self
-                .store
-                .update_node_data(target, |card| {
-                    if !card.excerpt.is_empty() {
-                        card.excerpt.push('\n');
-                    }
-                    card.excerpt
-                        .push_str(&format!("• Merged drop note #{note_num} into this card."));
-                })
-                .is_ok()
-            {
-                self.canvas.select_node(&self.store, Some(target));
-                self.status = "Merged the dropped note into the card.".to_owned();
-            }
-            return;
-        }
-        if let DropIntent::SpliceEdge { edge, canvas_pos } = intent {
-            let card = self.next_card_data("Spliced", "Inserted into an existing link.", "Splice");
-            let pos = CanvasPoint::new(canvas_pos.x - 110.0, canvas_pos.y - 48.0);
-            let node = Node::new("card", pos, card).with_sizing(NodeSizing::fixed_width(220.0));
-            match self.store.insert_node_onto_edge(
-                edge,
-                node,
-                [],
-                EdgeAnchor::default(),
-                EdgeAnchor::default(),
-            ) {
-                Ok((node, _, _)) => {
-                    self.canvas.select_node(&self.store, Some(node));
-                    self.status = "Spliced the study card onto the link.".to_owned();
-                }
-                Err(error) => self.status = error.to_string(),
-            }
-            return;
-        }
-
-        let mut parent = None;
-        let mut side = BranchSide::Auto;
-        let mut order = 0;
-        let mut container = None;
-        let mut pos = CanvasPoint::new(canvas_pos.x - 110.0, canvas_pos.y - 48.0);
-        let graph = self.store.graph();
-        let reflow = match intent {
-            DropIntent::AsChild {
-                parent: id,
-                side: branch_side,
-            } => {
-                parent = Some(id);
-                side = branch_side;
-                order = graph
-                    .nodes
-                    .values()
-                    .filter(|node| node.branch_parent == parent && node.branch_side == side)
-                    .map(|node| node.sibling_order)
-                    .max()
-                    .map_or(0, |order| order.saturating_add(1));
-                true
-            }
-            DropIntent::InsertSibling {
-                parent: id,
-                before_node,
-                after_node,
-                ..
-            } => {
-                parent = id;
-                side = before_node
-                    .or(after_node)
-                    .and_then(|id| graph.nodes.get(&id))
-                    .map_or(BranchSide::Auto, |node| node.branch_side);
-                true
-            }
-            DropIntent::InsideContainer { container: id } => {
-                container = Some(id);
-                let view = self.canvas.engine.view();
-                if let Some(last) = graph
-                    .nodes
-                    .values()
-                    .filter(|node| node.container == Some(id))
-                    .filter_map(|node| view.node_rect(&self.store, node.id))
-                    .max_by(|left, right| left.right().total_cmp(&right.right()))
-                {
-                    pos = CanvasPoint::new(last.right() + 24.0, last.top());
-                }
-                false
-            }
-            DropIntent::Canvas { pos: drop_pos } => {
-                pos = CanvasPoint::new(drop_pos.x - 110.0, drop_pos.y - 48.0);
-                false
-            }
-            _ => false,
-        };
-        let (citation, tag, width) = if container.is_some() {
-            ("Framed", "Frame", 215.0)
-        } else if reflow {
-            ("Branch", "Branch", 225.0)
-        } else {
-            ("Draft", "Note", 220.0)
-        };
-        let card = self.next_card_data(citation, "", tag);
-        let mut node = Node::new("card", pos, card).with_sizing(NodeSizing::fixed_width(width));
-        node.branch_parent = parent;
-        node.branch_side = side;
-        node.sibling_order = order;
-        node.container = container;
-        let id = node.id;
-        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
-        let mut geometry = study_geometry(self.store.graph(), Some(self.canvas.engine.view()));
-        if let Some(visible) = &mut geometry.visible_nodes {
-            visible.insert(id);
-        }
-        let mode = self.layout_mode;
-        match self.store.transaction(|tx| {
-            tx.add_node_with_ports(node, [])?;
-            if let DropIntent::InsertSibling {
-                before_node,
-                after_node,
-                ..
-            } = intent
-            {
-                let mut siblings: Vec<_> = tx
-                    .graph()
-                    .nodes
-                    .values()
-                    .filter(|node| node.id != id && node.branch_parent == parent)
-                    .map(|node| (node.sibling_order, node.id))
-                    .collect();
-                siblings.sort_unstable();
-                let mut ordered: Vec<_> = siblings.into_iter().map(|(_, id)| id).collect();
-                let slot = before_node
-                    .and_then(|before| ordered.iter().position(|&node| node == before))
-                    .map(|index| index + 1)
-                    .or_else(|| {
-                        after_node.and_then(|after| ordered.iter().position(|&node| node == after))
-                    })
-                    .unwrap_or(ordered.len());
-                ordered.insert(slot, id);
-                tx.reorder_siblings(parent, ordered)?;
-            }
-            if reflow {
-                sync_structural_edges(tx)?;
-                let changes = branch_layout_changes(tx.graph(), geometry, mode);
-                apply_layout_and_branch_changes(tx, &changes)?;
-            } else if container.is_some() {
-                let fit = ContainerFitGeometry::from_sizes(tx.graph(), &geometry.node_sizes)
-                    .with_default_node_size(geometry.default_node_size);
-                let options =
-                    ContainerFitOptions::new(ContainerFitMode::ExpandOnly, GroupPadding::default());
-                let changes = fit_containers(tx.graph(), &fit, &options);
-                apply_layout_and_branch_changes(tx, &changes)?;
-            }
-            Ok(())
-        }) {
-            Ok(()) => {
-                self.canvas.select_node(&self.store, Some(id));
-                self.canvas
-                    .animate_layout_from_rect_snapshot(&before, &self.store);
-                self.status = "Added a study card.".to_owned();
-            }
-            Err(error) => self.status = error.to_string(),
-        }
-    }
-
     fn lod(&self) -> NodeLod {
         self.canvas
             .engine
@@ -494,22 +323,24 @@ impl StudyScene {
             let card_resp = ui
                 .add(egui::Button::new("+ Card").sense(Sense::click_and_drag()))
                 .on_hover_text(
-                    "Click to add a child card, or drag onto any card/frame for live drop-zone previews",
+                    "Click to collect reading notes under the selected topic, or drag to place a note",
                 );
             if card_resp.drag_started() {
                 self.canvas.begin_external_drag(ExternalDragPayload::new(
-                    "study-card",
-                    "New Study Card",
+                    EXCERPT,
+                    "Reading note",
                 ));
             } else if card_resp.clicked() {
                 self.spawn_quick_card();
             }
             if ui.button("Undo").clicked() && self.store.undo() {
                 self.canvas.engine.sync(&self.store);
+                self.refresh_fold_layout();
                 self.status = "Undo".to_owned();
             }
             if ui.button("Redo").clicked() && self.store.redo() {
                 self.canvas.engine.sync(&self.store);
+                self.refresh_fold_layout();
                 self.status = "Redo".to_owned();
             }
             if ui.button("Fit").clicked() {
@@ -519,7 +350,7 @@ impl StudyScene {
             }
             ui.add_enabled_ui(self.canvas.can_navigate_back(), |ui| {
                 if ui
-                    .button("←")
+                    .button("Back")
                     .on_hover_text("Camera Back (Alt+Left)")
                     .clicked()
                 {
@@ -529,7 +360,7 @@ impl StudyScene {
             });
             ui.add_enabled_ui(self.canvas.can_navigate_forward(), |ui| {
                 if ui
-                    .button("→")
+                    .button("Forward")
                     .on_hover_text("Camera Forward (Alt+Right)")
                     .clicked()
                 {
@@ -583,6 +414,11 @@ impl StudyScene {
     }
 
     pub fn ui_canvas(&mut self, ctx: &Context, ui: &mut Ui) {
+        self.render_canvas(ctx, ui);
+    }
+
+    fn render_canvas(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
+        let composing = self.handle_keys(ctx, ui.next_auto_id());
         let dark = self.dark;
         let active_tag = self.active_tag.clone();
         let mut clicked_tag: Option<String> = None;
@@ -593,9 +429,7 @@ impl StudyScene {
         let mut rename_draft = self.rename_draft.clone();
         let mut rename_needs_focus = self.rename_needs_focus;
 
-        let mut draw_node = |ui: &mut Ui,
-                             store: &StudyCanvasTarget<'_>,
-                             nc: &mut NodeRenderContext<'_>| {
+        let mut draw_node = |ui: &mut Ui, store: &StudyStore, nc: &mut NodeRenderContext<'_>| {
             let Some(node) = store.graph().nodes.get(&nc.item.id) else {
                 return;
             };
@@ -748,7 +582,7 @@ impl StudyScene {
                                     if rename_needs_focus {
                                         edit.request_focus();
                                         rename_needs_focus = false;
-                                    } else if edit.lost_focus() {
+                                    } else if edit.lost_focus() && !composing {
                                         rename_commit =
                                             Some(ui.input(|i| i.key_pressed(Key::Enter)));
                                     }
@@ -863,7 +697,19 @@ impl StudyScene {
             }
         };
 
-        let mut edge_style = |_: &StudyCanvasTarget<'_>, target: EdgeStyleTarget| match target {
+        let mut edge_style = |store: &StudyStore, target: EdgeStyleTarget| match target {
+            EdgeStyleTarget::Edge {
+                root_branch,
+                branch_depth,
+                ..
+            } if target.is_derived_structural() => {
+                let accent = root_branch
+                    .and_then(|id| store.graph().nodes.get(&id))
+                    .map_or(StudyAccent::Indigo, |node| node.data.accent);
+                EdgeStyle::default()
+                    .with_color(accent.color(dark))
+                    .with_width((3.6 - 0.55 * f32::from(branch_depth)).max(1.2))
+            }
             EdgeStyleTarget::Edge {
                 kind: EdgeKind::Reference,
                 ..
@@ -874,7 +720,7 @@ impl StudyScene {
             _ => EdgeStyle::default().with_width(2.0),
         };
 
-        let mut minimap_style = |store: &StudyCanvasTarget<'_>, target: MiniMapNodeTarget| {
+        let mut minimap_style = |store: &StudyStore, target: MiniMapNodeTarget| {
             let col = store
                 .graph()
                 .nodes
@@ -886,53 +732,52 @@ impl StudyScene {
             }
         };
 
-        let mut sel_overlay =
-            |ui: &mut Ui, store: &StudyCanvasTarget<'_>, sc: SelectionOverlayContext| {
-                let nodes = sc.selected_nodes;
-                let any_muted = nodes
-                    .iter()
-                    .any(|id| store.graph().nodes.get(id).is_some_and(|n| n.muted));
-                let any_locked = nodes.iter().any(|id| {
-                    store
-                        .graph()
-                        .nodes
-                        .get(id)
-                        .is_some_and(|n| n.draggable == Some(false))
-                });
-                egui::Frame::new()
-                    .fill(if dark {
-                        Color32::from_rgb(26, 30, 40)
-                    } else {
-                        Color32::from_rgb(255, 255, 255)
-                    })
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(90, 110, 150)))
-                    .corner_radius(7)
-                    .inner_margin(4.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .small_button(if any_muted { "Unmute" } else { "Mute" })
-                                .clicked()
-                            {
-                                overlay_action =
-                                    Some(StudyOverlayAction::Mute(nodes.clone(), !any_muted));
-                            }
-                            if ui
-                                .small_button(if any_locked { "Unlock" } else { "Lock" })
-                                .clicked()
-                            {
-                                overlay_action =
-                                    Some(StudyOverlayAction::Lock(nodes.clone(), !any_locked));
-                            }
-                            if nodes.len() == 1 && ui.small_button("Rename").clicked() {
-                                overlay_action = Some(StudyOverlayAction::Rename(nodes[0]));
-                            }
-                            if nodes.len() == 1 && ui.small_button("Fold").clicked() {
-                                overlay_action = Some(StudyOverlayAction::Fold(nodes[0]));
-                            }
-                        });
+        let mut sel_overlay = |ui: &mut Ui, store: &StudyStore, sc: SelectionOverlayContext| {
+            let nodes = sc.selected_nodes;
+            let any_muted = nodes
+                .iter()
+                .any(|id| store.graph().nodes.get(id).is_some_and(|n| n.muted));
+            let any_locked = nodes.iter().any(|id| {
+                store
+                    .graph()
+                    .nodes
+                    .get(id)
+                    .is_some_and(|n| n.draggable == Some(false))
+            });
+            egui::Frame::new()
+                .fill(if dark {
+                    Color32::from_rgb(26, 30, 40)
+                } else {
+                    Color32::from_rgb(255, 255, 255)
+                })
+                .stroke(Stroke::new(1.0, Color32::from_rgb(90, 110, 150)))
+                .corner_radius(7)
+                .inner_margin(4.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button(if any_muted { "Unmute" } else { "Mute" })
+                            .clicked()
+                        {
+                            overlay_action =
+                                Some(StudyOverlayAction::Mute(nodes.clone(), !any_muted));
+                        }
+                        if ui
+                            .small_button(if any_locked { "Unlock" } else { "Lock" })
+                            .clicked()
+                        {
+                            overlay_action =
+                                Some(StudyOverlayAction::Lock(nodes.clone(), !any_locked));
+                        }
+                        if nodes.len() == 1 && ui.small_button("Rename").clicked() {
+                            overlay_action = Some(StudyOverlayAction::Rename(nodes[0]));
+                        }
+                        if nodes.len() == 1 && ui.small_button("Fold").clicked() {
+                            overlay_action = Some(StudyOverlayAction::Fold(nodes[0]));
+                        }
                     });
-            };
+                });
+        };
 
         let mut callbacks = FlowCanvasCallbacks::new(&mut draw_node);
         callbacks.edge_style = Some(&mut edge_style);
@@ -941,12 +786,34 @@ impl StudyScene {
 
         let release = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let before = release.then(|| self.canvas.capture_layout_rect_snapshot(&self.store));
-        let reflow =
-            release.then(|| study_geometry(self.store.graph(), Some(self.canvas.engine.view())));
-        let mut target = StudyCanvasTarget::new(&mut self.store, self.layout_mode, reflow);
-        let mut drop_hook = prepare_drop;
-        callbacks.before_drop = Some(&mut drop_hook);
-        let resp = self.canvas.show(ui, &mut target, &mut callbacks);
+        let geometry = if release {
+            LayoutGeometry::sizes_from_view(self.canvas.engine.view())
+        } else {
+            LayoutGeometry::default()
+        };
+        let policy = self.layout_mode.policy();
+        let mut added = None;
+        let mut handler = |store: &mut StudyStore, request: DropRequest| {
+            let external = request.external_payload_id.is_some();
+            let outcome = commit_drop(store, &policy, &geometry, request, self.spawn_counter + 1);
+            if external && let DropCommitOutcome::Committed { receipt, .. } = &outcome {
+                self.spawn_counter += 1;
+                added = receipt.delta.added_nodes.first().copied();
+            }
+            outcome
+        };
+        let mut preview =
+            |store: &StudyStore, view: &CanvasView, drop: &DropPreview, roots: &[NodeId]| {
+                plan_ghost_slot(store, view, &policy, drop, roots, &mut self.layout_scratch)
+            };
+        callbacks
+            .on_drop_handler(&mut handler)
+            .on_drag_preview(&mut preview);
+        let resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        if let Some(id) = added {
+            self.canvas.select_node(&self.store, Some(id));
+            self.status = "Added a reading note.".into();
+        }
         self.rename_draft = rename_draft;
         self.rename_needs_focus = rename_needs_focus;
 
@@ -987,10 +854,8 @@ impl StudyScene {
             };
             self.refresh_emphasis();
         }
-        if let Some(nid) = clicked_fold
-            && self.canvas.toggle_view_collapsed(&self.store, nid)
-        {
-            self.status = "Toggled branch fold with smooth unfold spawn animation.".to_owned();
+        if let Some(nid) = clicked_fold {
+            self.toggle_fold(nid);
         }
         if let Some(action) = overlay_action {
             match action {
@@ -1006,7 +871,7 @@ impl StudyScene {
                 }
                 StudyOverlayAction::Rename(node) => self.start_rename(node),
                 StudyOverlayAction::Fold(node) => {
-                    let _ = self.canvas.toggle_view_collapsed(&self.store, node);
+                    self.toggle_fold(node);
                 }
             }
         }
@@ -1016,11 +881,7 @@ impl StudyScene {
                     self.start_rename(*node);
                     ctx.request_repaint();
                 }
-                CanvasEvent::DropCommitted {
-                    preview,
-                    external_payload_id: None,
-                    ..
-                } => {
+                CanvasEvent::DropCommitted { preview, .. } => {
                     if matches!(
                         preview.intent,
                         DropIntent::AsChild { .. }
@@ -1040,8 +901,15 @@ impl StudyScene {
                 _ => {}
             }
         }
-        if let Some(ext_drop) = resp.external_drop() {
-            self.handle_external_drop(ext_drop);
+        if resp.changed
+            || resp.events.iter().any(|event| {
+                matches!(
+                    event,
+                    CanvasEvent::NodeFoldToggled { .. } | CanvasEvent::FocusRootChanged { .. }
+                )
+            })
+        {
+            self.refresh_fold_layout();
         }
         if self.canvas.is_content_offscreen(&self.store) {
             let center = pos2(
@@ -1089,11 +957,12 @@ impl StudyScene {
                                     close = true;
                                 }
                                 if ui.button("Toggle Fold (F)").clicked() {
-                                    let _ = self.canvas.toggle_view_collapsed(&self.store, nid);
+                                    self.toggle_fold(nid);
                                     close = true;
                                 }
                                 if ui.button("Focus Subtree").clicked() {
-                                    let _ = self.canvas.set_focus_root(&self.store, Some(nid));
+                                    self.canvas.set_focus_root(&self.store, Some(nid));
+                                    self.refresh_fold_layout();
                                     let _ = self.canvas.fit_view(
                                         &self.store,
                                         48.0,
@@ -1102,7 +971,8 @@ impl StudyScene {
                                     close = true;
                                 }
                                 if ui.button("Exit Focus").clicked() {
-                                    let _ = self.canvas.set_focus_root(&self.store, None);
+                                    self.canvas.set_focus_root(&self.store, None);
+                                    self.refresh_fold_layout();
                                     close = true;
                                 }
                             }
@@ -1146,6 +1016,7 @@ impl StudyScene {
                 self.context_menu = None;
             }
         }
+        resp
     }
 }
 
@@ -1172,14 +1043,7 @@ fn build_seed_study_store() -> StudyStore {
         n.branch_parent = parent;
         n.branch_side = side;
         n.sibling_order = order;
-        let id = g.add_node(n);
-        if let Some(p) = parent {
-            let mut e = Edge::between_nodes(p, id);
-            e.kind = EdgeKind::Structural;
-            e.route = EdgeRoute::mindmap_branch();
-            g.add_edge(e);
-        }
-        id
+        g.add_node(n)
     };
 
     let root = add_card(
@@ -1259,7 +1123,7 @@ fn build_seed_study_store() -> StudyStore {
         &mut graph,
         Some(root),
         BranchSide::Right,
-        0,
+        1,
         235.0,
         106.0,
         StudyCard {
@@ -1312,7 +1176,7 @@ fn build_seed_study_store() -> StudyStore {
         &mut graph,
         Some(root),
         BranchSide::Right,
-        1,
+        2,
         235.0,
         106.0,
         StudyCard {
@@ -1343,10 +1207,11 @@ fn build_seed_study_store() -> StudyStore {
         },
     );
 
-    // Authored spatial group above the branch area.
+    // Keep the frame above the root and clear of the first right-facing rank.
+    let frame_pos = CanvasPoint::new(-216.0, -280.0);
     let mut frame = Node::new(
         "frame",
-        CanvasPoint::new(0.0, -233.0),
+        frame_pos,
         StudyCard {
             title: "Synthesis Frame".to_owned(),
             citation: String::new(),
@@ -1363,7 +1228,7 @@ fn build_seed_study_store() -> StudyStore {
 
     let mut s1 = Node::new(
         "card",
-        CanvasPoint::new(24.0, -191.0),
+        frame_pos + CanvasPoint::new(24.0, 42.0),
         StudyCard {
             title: "Core Synthesis".to_owned(),
             citation: String::new(),
@@ -1380,7 +1245,7 @@ fn build_seed_study_store() -> StudyStore {
 
     let mut s2 = Node::new(
         "card",
-        CanvasPoint::new(262.0, -191.0),
+        frame_pos + CanvasPoint::new(262.0, 42.0),
         StudyCard {
             title: "Cross-Link Graph".to_owned(),
             citation: String::new(),
@@ -1413,65 +1278,58 @@ fn build_seed_study_store() -> StudyStore {
         .with_edge_defaults(EdgeRoute::reference_link(), jellyflow::EdgeMarkerKind::None)
 }
 
-fn study_geometry(graph: &StudyGraph, view: Option<&CanvasView>) -> LayoutGeometry {
-    view.map_or_else(LayoutGeometry::default, |view| {
-        LayoutGeometry::from_view(graph, view)
-    })
-    .with_default_node_size(CanvasSize::new(240.0, 136.0))
-}
-
-fn branch_layout_changes(
-    graph: &StudyGraph,
-    geometry: LayoutGeometry,
-    mode: StudyLayoutMode,
-) -> Vec<GraphChange> {
-    let parents: BTreeSet<_> = graph
-        .nodes
-        .values()
-        .filter_map(|node| node.branch_parent)
-        .collect();
-    let roots = graph
-        .nodes
-        .values()
-        .filter(|node| node.branch_parent.is_none() && parents.contains(&node.id))
-        .map(|node| node.id)
-        .collect();
-    let tree = |mode, node_gap, rank_gap| {
-        LayoutAlgorithm::Tree(TreeOptions::new(mode).with_gaps(node_gap, rank_gap))
-    };
-    let algorithm = match mode {
-        StudyLayoutMode::Bilateral => tree(TreeMode::Bilateral, 28.0, 68.0),
-        StudyLayoutMode::Right => tree(TreeMode::Right, 28.0, 68.0),
-        StudyLayoutMode::Outline => tree(TreeMode::IndentOutline, 22.0, 52.0),
-        StudyLayoutMode::Shoal => {
-            let mut options = ShoalOptions::default();
-            options.spacing = LayoutSpacing {
-                nodesep: 32.0,
-                ranksep: 72.0,
-                edgesep: 22.0,
-            };
-            LayoutAlgorithm::Shoal(options)
-        }
-    };
-    let request = LayoutRequest::new(algorithm)
-        .with_geometry(geometry)
-        .with_scope(LayoutScope::Branches(roots));
-    layout(graph, &request).map_or_else(
-        |_| Vec::new(),
-        |result| {
-            let fit =
-                ContainerFitOptions::new(ContainerFitMode::ExpandOnly, GroupPadding::default());
-            result.into_changes(graph, &LayoutApplyOptions::fitted(&request.geometry, fit))
-        },
-    )
-}
-
 fn apply_mindmap_layout(
     store: &mut StudyStore,
     view: Option<&CanvasView>,
     mode: StudyLayoutMode,
 ) -> bool {
-    let changes = branch_layout_changes(store.graph(), study_geometry(store.graph(), view), mode);
+    let policy = mode.policy();
+    let geometry = view
+        .map(LayoutGeometry::sizes_from_view)
+        .unwrap_or_default()
+        .with_default_node_size(policy.default_card_size);
+    if mode != StudyLayoutMode::Shoal {
+        let command = MindmapCommand::TidyAllForest {
+            clear_manual_offsets: true,
+            rebalance_wings: false,
+        };
+        return matches!(
+            apply_mindmap_command(
+                store,
+                &policy,
+                &geometry,
+                &mut LayoutScratch::default(),
+                &command,
+                |_| unreachable!(),
+            ),
+            Ok(ApplyOutcome::Applied(_))
+        );
+    }
+
+    let parents: BTreeSet<_> = store
+        .graph()
+        .nodes
+        .values()
+        .filter_map(|n| n.branch_parent)
+        .collect();
+    let roots = parents
+        .into_iter()
+        .filter(|id| store.graph().nodes[id].branch_parent.is_none())
+        .collect();
+    let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
+    options.spacing = LayoutSpacing {
+        nodesep: 32.0,
+        ranksep: 72.0,
+        edgesep: 22.0,
+    };
+    let request = LayoutRequest::new(LayoutAlgorithm::Shoal(options))
+        .with_geometry(geometry)
+        .with_edge_routes(false)
+        .with_scope(LayoutScope::Branches(roots));
+    let Ok(result) = layout(store, &request) else {
+        return false;
+    };
+    let changes = result.into_changes(store, &LayoutApplyOptions::geometry());
     matches!(
         store.apply_change_batch(&ChangeBatch::new(changes)),
         ApplyOutcome::Applied(_)

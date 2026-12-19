@@ -526,42 +526,34 @@ mod tests {
             .expect("Synthesis Frame")
             .id;
 
-        // 1. Drop AsChild -> adds child card + structural edge + reflows in 1 atomic Undo step.
-        scene.commit_external_drop(
-            jellyflow::DropIntent::AsChild {
-                parent: root_id,
-                side: jellyflow::BranchSide::Right,
-            },
-            jellyflow::CanvasPoint::new(120.0, 40.0),
-        );
+        // 1. Drop AsChild -> adds a child and reflows in 1 atomic Undo step.
+        scene.apply_test_excerpt(jellyflow::DropIntent::AsChild {
+            parent: root_id,
+            side: jellyflow::BranchSide::Right,
+        });
         assert_eq!(scene.store.graph().nodes.len(), base_nodes + 1);
-        assert_eq!(scene.store.graph().edges.len(), base_edges + 1);
+        assert_eq!(scene.store.graph().edges.len(), base_edges);
         assert!(scene.store.undo());
         assert_eq!(scene.store.graph().nodes.len(), base_nodes);
         assert_eq!(scene.store.graph().edges.len(), base_edges);
 
         // 2. Drop InsertSibling -> inserts sibling card cleanly and reverts in 1 atomic Undo.
-        scene.commit_external_drop(
-            jellyflow::DropIntent::InsertSibling {
-                parent: Some(root_id),
-                before_node: None,
-                after_node: None,
-                sibling_order: 50,
-                indicator_start: jellyflow::CanvasPoint::default(),
-                indicator_end: jellyflow::CanvasPoint::default(),
-            },
-            jellyflow::CanvasPoint::new(140.0, 90.0),
-        );
+        scene.apply_test_excerpt(jellyflow::DropIntent::InsertSibling {
+            side: None,
+            parent: Some(root_id),
+            before_node: None,
+            after_node: None,
+            sibling_order: 50,
+            indicator_start: jellyflow::CanvasPoint::default(),
+            indicator_end: jellyflow::CanvasPoint::default(),
+        });
         assert_eq!(scene.store.graph().nodes.len(), base_nodes + 1);
         assert!(scene.store.undo());
         assert_eq!(scene.store.graph().nodes.len(), base_nodes);
 
         // 3. Drop MergeInto -> appends note text into target card and reverts in 1 Undo.
         let orig_excerpt = scene.store.graph().nodes[&root_id].data.excerpt.clone();
-        scene.commit_external_drop(
-            jellyflow::DropIntent::MergeInto { target: root_id },
-            jellyflow::CanvasPoint::default(),
-        );
+        scene.apply_test_excerpt(jellyflow::DropIntent::MergeInto { target: root_id });
         assert!(
             scene.store.graph().nodes[&root_id].data.excerpt.len() > orig_excerpt.len(),
             "MergeInto must append note into target excerpt"
@@ -578,12 +570,9 @@ mod tests {
             .width
             .fixed_value()
             .unwrap_or(0.0);
-        scene.commit_external_drop(
-            jellyflow::DropIntent::InsideContainer {
-                container: frame_id,
-            },
-            jellyflow::CanvasPoint::new(0.0, 360.0),
-        );
+        scene.apply_test_excerpt(jellyflow::DropIntent::InsideContainer {
+            container: frame_id,
+        });
         assert_eq!(scene.store.graph().nodes.len(), base_nodes + 1);
         let frame_w_after = scene.store.graph().nodes[&frame_id]
             .sizing
@@ -627,17 +616,15 @@ mod tests {
         let (before, after) = (*before, *after);
         let edges = graph.edges.len();
         let at = jellyflow::CanvasPoint::default();
-        scene.commit_external_drop(
-            jellyflow::DropIntent::InsertSibling {
-                parent: Some(parent),
-                before_node: Some(before),
-                after_node: Some(after),
-                sibling_order: 0,
-                indicator_start: at,
-                indicator_end: at,
-            },
-            at,
-        );
+        scene.apply_test_excerpt(jellyflow::DropIntent::InsertSibling {
+            side: None,
+            parent: Some(parent),
+            before_node: Some(before),
+            after_node: Some(after),
+            sibling_order: 0,
+            indicator_start: at,
+            indicator_end: at,
+        });
         let graph = scene.store.graph();
         let inserted = graph
             .nodes
@@ -651,11 +638,14 @@ mod tests {
             [before, inserted, after].map(|id| graph.nodes[&id].sibling_order),
             [0, 10, 20]
         );
-        assert!(graph.edges.values().any(|edge| {
-            (edge.source, edge.target, edge.kind)
-                == (parent, inserted, jellyflow::EdgeKind::Structural)
-        }));
-        assert_eq!(graph.edges.len(), edges + 1);
+        assert_eq!(graph.nodes[&inserted].branch_parent, Some(parent));
+        assert!(
+            graph
+                .edges
+                .values()
+                .all(|edge| edge.kind == jellyflow::EdgeKind::Reference)
+        );
+        assert_eq!(graph.edges.len(), edges);
         assert!(scene.store.undo());
         assert!(!scene.store.can_undo());
         assert!(!scene.store.graph().nodes.contains_key(&inserted));
