@@ -293,8 +293,8 @@ pub struct EdgePaintItem {
     pub effective_target: NodeId,
     pub branch_depth: u16,
     pub root_branch: Option<NodeId>,
-    /// Legacy authored ID. Derived items use a placeholder that must never be used as an identity.
-    pub edge: EdgeId,
+    /// Source side of the resolved route, including live geometry overrides.
+    pub source_side: HandlePosition,
     pub kind: EdgeKind,
     pub proxied: bool,
     pub selected: bool,
@@ -307,6 +307,14 @@ pub struct EdgePaintItem {
 }
 
 impl EdgePaintItem {
+    #[must_use]
+    pub const fn authored_edge(&self) -> Option<EdgeId> {
+        match self.view_edge {
+            crate::ViewEdgeId::Authored(id) => Some(id),
+            crate::ViewEdgeId::Structural(_) => None,
+        }
+    }
+
     /// Derived items have no graph edge row. Use view_edge for identity and source/target for styling.
     #[must_use]
     pub const fn is_derived_structural(&self) -> bool {
@@ -704,9 +712,10 @@ impl CanvasView {
             let proxied = route.proxied;
             let effective_source = route.effective_source;
             let effective_target = route.effective_target;
+            let source_side = route.endpoints.source.position;
             trunk(
                 effective_source,
-                route.endpoints.source.position,
+                source_side,
                 route.trunk_segment,
                 &route.path,
             );
@@ -737,7 +746,7 @@ impl CanvasView {
                 effective_target,
                 branch_depth,
                 root_branch,
-                edge,
+                source_side,
                 kind: facts.kind,
                 proxied,
                 selected,
@@ -780,7 +789,7 @@ impl CanvasView {
                 );
                 let (branch_depth, root_branch) = self.branch_metadata(child);
                 let selected = self.selection.structural_branches.contains(&child);
-                let hovered = presentation.hovered_target == HitTarget::StructuralBranch(child);
+                let hovered = presentation.hovered_structural_branch == Some(child);
                 let emphasis = emphasis_reach.as_ref().map_or(NodeEmphasis::Normal, |r| {
                     if !matches!(self.emphasis_mode(),crate::EmphasisMode::Custom{edges,..} if !edges.is_empty()) && r.nodes.contains(&parent) && r.nodes.contains(&child) {
                         NodeEmphasis::Highlighted
@@ -790,7 +799,7 @@ impl CanvasView {
                 });
                 let item = EdgePaintItem {
                     view_edge: crate::ViewEdgeId::Structural(child),
-                    edge: EdgeId::from_u128(0),
+                    source_side: route.endpoints.source.position,
                     kind: EdgeKind::Structural,
                     source: parent,
                     target: child,

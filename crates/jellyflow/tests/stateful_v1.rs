@@ -5,8 +5,8 @@ use std::cell::Cell;
 use jellyflow::{
     ApplyOutcome, AxisSize, BranchSide, CanvasEffects, CanvasEngine, CanvasEvent, CanvasInput,
     CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, CanvasView, ChangeBatch, ChangeReceipt,
-    ChildDropZoneMode, CommitError, DragSubject, DropIntent, DropMergeMode, DropPolicy,
-    DropPreview, Edge, EdgeAnchor, EdgeEndpoint, EdgeEndpointPosition, EdgeFacts,
+    ChildDropZoneMode, CommitError, DragSubject, DropCommitOutcome, DropIntent, DropMergeMode,
+    DropPolicy, DropPreview, Edge, EdgeAnchor, EdgeEndpoint, EdgeEndpointPosition, EdgeFacts,
     EdgeHitTestOptions, EdgeId, EdgeKind, EdgePathAnchor, EdgePathRef, EdgePosition, EdgeRoute,
     EmptyWireDropPolicy, ExternalDragInput, FloatingStrategy, FramePlan, Graph, GraphChange,
     GraphCommandTarget, GraphDelta, GraphId, GraphPolicy, GraphRevisions, GraphSource, GraphStore,
@@ -768,16 +768,17 @@ fn branch_drop_moves_selected_descendants_without_reparenting_them() {
             ViewPoint::new(371.0, 120.0)
         };
         drag_move(&mut engine, &mut store, destination);
-        let effects = engine.dispatch_with_hook(
+        let effects = engine.dispatch_with_drop_handler(
             &mut store, CanvasInput::PointerUp(pointer(destination)), input_context(),
-            |_, _, batch| {
+            |_, request| {
+                let batch = request.default_batch;
                 assert!(matches!(batch.changes.as_slice(), [
                     GraphChange::MoveNodes(moves),
                     GraphChange::ReparentBranch { node, parent: Some(parent), sibling_order, side },
                 ] if moves.len() == 3 && *node == root && *parent == target
                     && (*sibling_order, *side) == if insert_sibling { (50, Some(BranchSide::Right)) } else { (110, Some(BranchSide::Right)) }
                 ));
-                Ok(())
+                DropCommitOutcome::Unhandled
             },
         );
         assert!(effects.events.iter().any(|event| matches!(event, CanvasEvent::DropCommitted { drag_roots, dragging_nodes, .. } if drag_roots == &[root] && dragging_nodes == &[root, intermediate, leaf])));
@@ -823,13 +824,14 @@ fn sibling_insert_uses_remaining_keys_before_normalizing_at_i64_limits() {
         } else {
             [dragged, neighbor]
         };
-        let effects = engine.dispatch_with_hook(
+        let effects = engine.dispatch_with_drop_handler(
             &mut store, CanvasInput::PointerUp(pointer(destination)), input_context(),
-            |_, _, batch| {
+            |_, request| {
+                let batch = request.default_batch;
                 assert_eq!(batch.changes.iter().any(|change| matches!(change,
                     GraphChange::ReorderSiblings { parent: Some(id), ordered_nodes } if *id == parent && ordered_nodes == &expected
                 )), exhausted);
-                Ok(())
+                DropCommitOutcome::Unhandled
             },
         );
         let receipt = applied(effects.apply_outcome.unwrap());
@@ -1012,7 +1014,7 @@ fn active_proxy_recovers_without_a_valid_resting_path() {
     assert!(engine.animate_layout_from_rect_snapshot(&before, &graph));
     let paint = frame(&mut engine, &graph, VIEWPORT).edge_plan;
     assert!(matches!(paint.resting_edges.as_slice(), [item]
-        if item.edge == edge && item.proxied && matches!(&item.path, EdgePathRef::Dynamic(path) if path.is_finite())));
+        if item.authored_edge() == Some(edge) && item.proxied && matches!(&item.path, EdgePathRef::Dynamic(path) if path.is_finite())));
 }
 
 #[test]
@@ -1051,7 +1053,7 @@ fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
             .edge_plan
             .resting_edges
             .iter()
-            .find(|item| item.edge == edge)
+            .find(|item| item.authored_edge() == Some(edge))
             .unwrap();
         assert!(item.proxied);
         let EdgePathRef::Dynamic(preview) = &item.path else {
@@ -1106,7 +1108,7 @@ fn phase_b_includes_a_live_bend_when_only_the_hidden_document_endpoints_move() {
     let plan = view.build_edge_paint_plan(&graph, VIEWPORT, &presentation);
     assert_eq!(plan.resting_edges.len(), 1);
     let item = &plan.resting_edges[0];
-    assert_eq!(item.edge, edge);
+    assert_eq!(item.authored_edge(), Some(edge));
     assert!(item.proxied);
     let EdgePathRef::Dynamic(path) = &item.path else {
         panic!("The moving document endpoints must update the bend");
@@ -2536,14 +2538,32 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                     let drop = CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(start)));
                     if commit {
                         let muted = store.node(a).unwrap().muted;
-                        let result = engine.dispatch_with_hook(&mut store, drop, input_context(), |_, request, batch| {
-                            assert!(matches!(request, CanvasEvent::DropRequested {
-                                preview, drag_roots, dragging_nodes, external_payload_id: Some(id), ..
-                            } if preview.intent == (DropIntent::MergeInto { target: a }) && drag_roots.is_empty() && dragging_nodes.is_empty() && id == &payload));
-                            assert!(batch.is_empty());
-                            batch.changes.push(GraphChange::SetNodesMuted { nodes: vec![a], muted: !muted });
-                            Ok(())
-                        });
+                        let result = engine.dispatch_with_drop_handler(
+                            &mut store,
+                            drop,
+                            input_context(),
+                            |source, request| {
+                                assert_eq!(
+                                    request.preview.intent,
+                                    DropIntent::MergeInto { target: a }
+                                );
+                                assert!(
+                                    request.drag_roots.is_empty()
+                                        && request.dragging_nodes.is_empty()
+                                );
+                                assert_eq!(request.external_payload_id.as_ref(), Some(&payload));
+                                let mut batch = request.default_batch;
+                                assert!(batch.is_empty());
+                                batch.changes.push(GraphChange::SetNodesMuted {
+                                    nodes: vec![a],
+                                    muted: !muted,
+                                });
+                                DropCommitOutcome::from_apply(
+                                    source.apply_change_batch(&batch),
+                                    true,
+                                )
+                            },
+                        );
                         assert!(
                             matches!(result.events.as_slice(), [CanvasEvent::DropRequested { .. }, CanvasEvent::DropCommitted { preview, drag_roots, dragging_nodes, external_payload_id: Some(id) }]
                             if preview.intent == (DropIntent::MergeInto { target: a }) && drag_roots.is_empty() && dragging_nodes.is_empty() && id == &payload)
@@ -2807,7 +2827,7 @@ fn assert_painted_proxies(
     for (id, endpoint) in [(1, EdgePathAnchor::Source), (2, EdgePathAnchor::Target)] {
         let item = edges
             .iter()
-            .find(|item| item.edge == EdgeId::from_u64(id))
+            .find(|item| item.authored_edge() == Some(EdgeId::from_u64(id)))
             .unwrap();
         assert!(item.proxied);
         assert_eq!(matches!(item.path, EdgePathRef::Dynamic(_)), dynamic);
@@ -3225,7 +3245,7 @@ fn drag_roots_separates_carried_subtree_and_collapses_selected_descendants() {
         engine.presentation(&store).drop_preview.unwrap().intent,
         DropIntent::MergeInto { target }
     );
-    let up = engine.dispatch_with_hook(
+    let up = engine.dispatch_with_drop_handler(
         &mut store,
         CanvasInput::PointerUp(PointerSample::new(
             ViewPoint::new(140.0, 320.0),
@@ -3236,23 +3256,17 @@ fn drag_roots_separates_carried_subtree_and_collapses_selected_descendants() {
             1,
         )),
         input_context(),
-        |_, request, batch| {
-            assert!(matches!(
-                request,
-                CanvasEvent::DropRequested {
-                    preview,
-                    drag_roots,
-                    dragging_nodes,
-                    external_payload_id: None, ..
-                } if preview.intent == (DropIntent::MergeInto { target })
-                    && drag_roots == &[root]
-                    && dragging_nodes == &[root, child, leaf]
-            ));
+        |source, request| {
+            assert_eq!(request.preview.intent, DropIntent::MergeInto { target });
+            assert_eq!(request.drag_roots, [root]);
+            assert_eq!(request.dragging_nodes, [root, child, leaf]);
+            assert!(request.external_payload_id.is_none());
+            let mut batch = request.default_batch;
             batch.changes.push(GraphChange::SetNodesMuted {
                 nodes: vec![target],
                 muted: true,
             });
-            Ok(())
+            DropCommitOutcome::from_apply(source.apply_change_batch(&batch), true)
         },
     );
     assert!(up.events.iter().any(|event| matches!(

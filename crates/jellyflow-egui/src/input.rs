@@ -859,63 +859,42 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
 
     fn send(&mut self, input: CanvasInput, context: InputContext) -> bool {
         let debounce = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
-        // Only release can invoke a legacy hook. All preview samples still go through
-        // dispatch_with_handlers, including ticks and stationary modifier changes.
-        let legacy_release = self.callbacks.on_drop_handler.is_none()
-            && (self.callbacks.before_drop.is_some() || self.callbacks.edge_splice.is_some())
-            && matches!(
-                input,
-                CanvasInput::PointerUp(_) | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
-            );
-        let effects = if legacy_release {
-            self.engine
-                .dispatch_with_hook(self.target, input, context, |source, event, batch| {
-                    if let CanvasEvent::DropRequested {
-                        preview,
-                        drag_roots,
-                        external_payload_id: None,
-                        ..
-                    } = event
-                        && let DropIntent::SpliceEdge { edge, .. } = preview.intent
-                        && let [node] = drag_roots.as_slice()
-                        && let Some(resolver) = self.callbacks.edge_splice.as_mut()
-                    {
-                        let (in_anchor, out_anchor) =
-                            resolver(source, edge, *node).ok_or_else(|| {
-                                CommitError::Validation("No available ports for this splice".into())
-                            })?;
-                        batch.changes.push(GraphChange::SpliceNodeOntoEdge {
-                            edge,
-                            node: *node,
-                            in_anchor,
-                            out_anchor,
-                            allow_replace_existing: false,
-                        });
-                    }
-                    if let Some(hook) = self.callbacks.before_drop.as_mut() {
-                        hook(source, event, batch)?;
-                    }
-                    Ok(())
-                })
-        } else {
-            self.engine.dispatch_with_handlers(
-                self.target,
-                input,
-                context,
-                |source, view, preview, roots| {
-                    let handler = self.callbacks.on_drag_preview.as_mut()?;
-                    handler(source, view, preview, roots)
-                },
-                |target, request| {
-                    self.callbacks
-                        .on_drop_handler
-                        .as_mut()
-                        .map_or(DropCommitOutcome::Unhandled, |handler| {
-                            handler(target, request)
-                        })
-                },
-            )
-        };
+        let effects = self.engine.dispatch_with_handlers(
+            self.target,
+            input,
+            context,
+            |source, view, preview, roots| {
+                let handler = self.callbacks.on_drag_preview.as_mut()?;
+                handler(source, view, preview, roots)
+            },
+            |target, request| {
+                if let Some(handler) = self.callbacks.on_drop_handler.as_mut() {
+                    return handler(target, request);
+                }
+                let (Some(resolve), DropIntent::SpliceEdge { edge, .. }, [node], None) = (
+                    self.callbacks.edge_splice.as_mut(),
+                    request.preview.intent,
+                    request.drag_roots.as_slice(),
+                    request.external_payload_id,
+                ) else {
+                    return DropCommitOutcome::Unhandled;
+                };
+                let Some((in_anchor, out_anchor)) = resolve(target, edge, *node) else {
+                    return DropCommitOutcome::Rejected(CommitError::Validation(
+                        "No available ports for this splice".into(),
+                    ));
+                };
+                let mut batch = request.default_batch;
+                batch.changes.push(GraphChange::SpliceNodeOntoEdge {
+                    edge,
+                    node: *node,
+                    in_anchor,
+                    out_anchor,
+                    allow_replace_existing: false,
+                });
+                DropCommitOutcome::from_apply(target.apply_change_batch(&batch), true)
+            },
+        );
         let consumed = effects.consumed;
         self.collect_with_debounce(effects, debounce);
         consumed

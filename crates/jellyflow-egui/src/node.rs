@@ -1,9 +1,9 @@
 use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
 use jellyflow::{
-    CanvasEvent, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ChangeBatch, CommitError,
-    DropCommitOutcome, DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem,
-    EdgeMarkerKind, HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId,
-    NodeLayoutItem, PortId, PortMeasurement, ViewEdgeId, ViewportTransform,
+    CanvasPoint, CanvasRect, CanvasSize, CanvasView, DropCommitOutcome, DropPreview, DropRequest,
+    EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, MeasuredPort,
+    MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, PortId, PortMeasurement, ViewEdgeId,
+    ViewportTransform,
 };
 use rustc_hash::FxHashMap;
 
@@ -327,8 +327,6 @@ impl EdgeStyle {
 #[non_exhaustive]
 pub enum EdgeStyleTarget {
     Edge {
-        /// Legacy ID for authored edges only. Use view_edge for identity.
-        id: EdgeId,
         view_edge: ViewEdgeId,
         source: NodeId,
         target: NodeId,
@@ -350,6 +348,17 @@ pub enum EdgeStyleTarget {
 }
 
 impl EdgeStyleTarget {
+    #[must_use]
+    pub const fn authored_edge(&self) -> Option<EdgeId> {
+        match self {
+            Self::Edge {
+                view_edge: ViewEdgeId::Authored(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Branch-derived connectors have no backing graph edge.
     #[must_use]
     pub const fn is_derived_structural(&self) -> bool {
@@ -394,8 +403,6 @@ pub type EdgeStyleResolver<'a, S> = dyn FnMut(&S, EdgeStyleTarget) -> EdgeStyle 
 pub type MiniMapStyleResolver<'a, S> = dyn FnMut(&S, MiniMapNodeTarget) -> MiniMapNodeStyle + 'a;
 pub type EdgeSpliceResolver<'a, S> =
     dyn FnMut(&S, EdgeId, NodeId) -> Option<(EdgeAnchor, EdgeAnchor)> + 'a;
-pub type DropHook<'a, S> =
-    dyn FnMut(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError> + 'a;
 pub type DropHandler<'a, S> = dyn FnMut(&mut S, DropRequest) -> DropCommitOutcome + 'a;
 pub type DragPreviewHandler<'a, S> = dyn FnMut(&S, &CanvasView, &DropPreview, &[NodeId]) -> Option<FxHashMap<NodeId, CanvasPoint>>
     + 'a;
@@ -465,9 +472,7 @@ pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub edge_style: Option<&'a mut EdgeStyleResolver<'a, S>>,
     pub minimap_style: Option<&'a mut MiniMapStyleResolver<'a, S>>,
     pub edge_splice: Option<&'a mut EdgeSpliceResolver<'a, S>>,
-    /// Extends or rejects the engine's semantic drop batch before it reaches the command target.
-    pub before_drop: Option<&'a mut DropHook<'a, S>>,
-    /// Owns the entire commit, taking precedence over before_drop and edge_splice.
+    /// Owns the entire commit, taking precedence over edge_splice.
     pub on_drop_handler: Option<&'a mut DropHandler<'a, S>>,
     /// Returns speculative positions when the engine enters a new drop slot.
     pub on_drag_preview: Option<&'a mut DragPreviewHandler<'a, S>>,
@@ -484,7 +489,6 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             edge_style: None,
             minimap_style: None,
             edge_splice: None,
-            before_drop: None,
             on_drop_handler: None,
             on_drag_preview: None,
             edge_label: None,
@@ -501,12 +505,6 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
 
     pub fn on_drag_preview(&mut self, preview: &'a mut DragPreviewHandler<'a, S>) -> &mut Self {
         self.on_drag_preview = Some(preview);
-        self
-    }
-
-    /// Compatibility hook for hosts that extend the default batch.
-    pub fn on_drop_hook(&mut self, hook: &'a mut DropHook<'a, S>) -> &mut Self {
-        self.before_drop = Some(hook);
         self
     }
 }

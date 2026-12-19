@@ -14,8 +14,8 @@ Use `nodrag` and `nowheel` to give embedded controls ownership of pointer and sc
 Register inline editors with `set_editing_node`. Hosts can display a return-to-canvas action
 when `is_content_offscreen()` is true and call `back_to_content` to frame the document.
 
-Use `with_drop_hook` to append domain changes or reject a semantic drop before it commits.
-For a wire splice, append `GraphChange::SpliceNodeOntoEdge` inside the hook so the move and splice
+Use `with_drop_handler` to commit or reject a semantic drop. For a wire splice, append
+`GraphChange::SpliceNodeOntoEdge` to `request.default_batch` and apply it once so the move and splice
 share one undo entry. Applied commands emit `GraphMutated`, and rejected commands carry a
 `CommitError` in `MutationRejected`.
 

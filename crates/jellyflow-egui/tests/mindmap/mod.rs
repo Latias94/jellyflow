@@ -207,6 +207,7 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
             let mut style = |s: &GraphStore, edge: EdgeStyleTarget| {
                 assert!(s.graph().edges.is_empty());
                 assert!(edge.is_derived_structural());
+                assert_eq!(edge.authored_edge(), None);
                 seen.push(edge);
                 EdgeStyle::default().with_color(Color32::GOLD)
             };
@@ -254,7 +255,7 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     let stem = |s: &Shape| {
         matches!(s, Shape::LineSegment { points, stroke }
             if points == &[pos2(180., 200.), pos2(208., 200.)]
-                && stroke.color == canvas.appearance.theme.structural)
+                && stroke.color == Color32::GOLD)
     };
     assert!(stem(&shapes[0]));
     assert_eq!(shapes.iter().filter(|s| stem(s)).count(), 1);
@@ -430,7 +431,7 @@ fn vertical_layout_and_detach_use_the_projected_preview_geometry() {
 }
 
 #[test]
-fn legacy_hook_can_still_extend_an_external_batch_without_a_second_release() {
+fn external_handler_commits_press_and_release_in_one_frame() {
     let ctx = egui::Context::default();
     let mut graph: Graph = Graph::new();
     let node = graph.add_node(topic(40., 60.));
@@ -444,20 +445,20 @@ fn legacy_hook_can_still_extend_an_external_batch_without_a_second_release() {
         &ctx,
         raw_frame(0.05, vec![button(point, true), button(point, false)]),
         |ui| {
-            let mut hook =
-                |_: &GraphStore, event: &CanvasEvent, batch: &mut jellyflow::ChangeBatch| {
-                    assert!(matches!(event, CanvasEvent::DropRequested { .. }));
-                    calls += 1;
-                    batch.changes.push(GraphChange::MoveNodes(vec![(
-                        node,
-                        CanvasPoint::new(260., 180.),
-                    )]));
-                    Ok(())
-                };
+            let mut handler = |target: &mut GraphStore, request: jellyflow::DropRequest| {
+                assert_eq!(request.external_payload_id.as_deref(), Some("clip"));
+                let mut batch = request.default_batch;
+                calls += 1;
+                batch.changes.push(GraphChange::MoveNodes(vec![(
+                    node,
+                    CanvasPoint::new(260., 180.),
+                )]));
+                DropCommitOutcome::from_apply(target.apply_change_batch(&batch), true)
+            };
             let response = canvas.show(
                 ui,
                 &mut store,
-                FlowCanvasCallbacks::new(&mut card).on_drop_hook(&mut hook),
+                FlowCanvasCallbacks::new(&mut card).on_drop_handler(&mut handler),
             );
             assert!(response.drop_handled() && response.drop_committed());
             assert!(response.external_drop().is_none());
@@ -466,4 +467,132 @@ fn legacy_hook_can_still_extend_an_external_batch_without_a_second_release() {
     assert_eq!(calls, 1);
     assert!(store.undo());
     assert!(!store.undo());
+}
+
+#[test]
+fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
+    let ctx = egui::Context::default();
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(topic(20., 220.));
+    let upper = graph.add_node(topic(220., 120.).with_branch_parent(root, 0));
+    graph.add_node(topic(220., 320.).with_branch_parent(root, 1));
+    graph.add_node(topic(420., 60.).with_branch_parent(upper, 0));
+    graph.add_node(topic(420., 180.).with_branch_parent(upper, 1));
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::new(
+        CanvasProfile::mindmap().with_derived_structural_connectors(EdgeRoute::fork_spine()),
+    );
+    let mut calls = 0;
+    let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
+        let mut render = card;
+        let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+        let mut style = |_: &GraphStore, edge: EdgeStyleTarget| {
+            calls += 1;
+            let EdgeStyleTarget::Edge { root_branch, .. } = edge else {
+                panic!()
+            };
+            let color = if root_branch == Some(upper) {
+                Color32::GREEN
+            } else {
+                Color32::RED
+            };
+            EdgeStyle::default().with_color(color).with_width(3.)
+        };
+        callbacks.edge_style = Some(&mut style);
+        canvas.show(ui, &mut store, &mut callbacks);
+    });
+    assert_eq!(calls, 4);
+    let shapes = out
+        .shapes
+        .iter()
+        .find_map(|entry| match &entry.shape {
+            Shape::Vec(shapes) if !shapes.is_empty() => Some(shapes),
+            _ => None,
+        })
+        .unwrap();
+    for (x, y, color, width) in [
+        (
+            100.,
+            240.,
+            canvas.appearance.theme.structural,
+            canvas.appearance.edge_width,
+        ),
+        (300., 140., Color32::GREEN, 3.),
+    ] {
+        let junction = pos2(x + 28., y);
+        let mut arms = [false; 3];
+        for shape in shapes {
+            if let Shape::LineSegment {
+                points: [a, b],
+                stroke,
+            } = shape
+            {
+                if *a == pos2(x, y) && *b == junction {
+                    arms[0] = true;
+                } else if *a == junction && b.x == junction.x && b.y != y {
+                    arms[if b.y < y { 1 } else { 2 }] = true;
+                } else {
+                    continue;
+                }
+                assert_eq!(*stroke, egui::Stroke::new(width, color));
+            }
+        }
+        assert_eq!(arms, [true; 3]);
+    }
+}
+
+#[test]
+fn edge_splice_composes_with_drag_preview_and_undo() {
+    let ctx = egui::Context::default();
+    let mut graph: Graph = Graph::new();
+    let left = graph.add_node(topic(40., 200.));
+    let right = graph.add_node(topic(480., 200.));
+    let moving = graph.add_node(topic(260., 60.));
+    let edge = graph.add_edge(Edge::between_nodes(left, right));
+    let mut store = GraphStore::new(graph.clone());
+    let mut canvas = FlowCanvasState::new(CanvasProfile::shader_graph());
+    let drop = pos2(300., 220.);
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![button(pos2(300., 80.), true)],
+    );
+    let mut previews = 0;
+    let mut commits = 0;
+    for (time, event) in [
+        (0.1, Event::PointerMoved(drop)),
+        (0.15, button(drop, false)),
+    ] {
+        run_frame(&ctx, raw_frame(time, vec![event]), |ui| {
+            let mut render = card;
+            let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+            let mut preview = |_: &GraphStore,
+                               _: &jellyflow::CanvasView,
+                               slot: &jellyflow::DropPreview,
+                               roots: &[NodeId]| {
+                assert_eq!(roots, [moving]);
+                assert_eq!(slot.target_edge, Some(edge));
+                previews += 1;
+                None
+            };
+            let mut splice = |_: &GraphStore, id, node| {
+                assert_eq!((id, node), (edge, moving));
+                commits += 1;
+                Some((EdgeAnchor::default(), EdgeAnchor::default()))
+            };
+            callbacks.edge_splice = Some(&mut splice);
+            let response = canvas.show(ui, &mut store, callbacks.on_drag_preview(&mut preview));
+            if time == 0.15 {
+                assert!(response.drop_committed());
+            }
+        });
+    }
+    assert_eq!((previews, commits), (1, 1));
+    assert_eq!(store.graph().edges.len(), 2);
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+    assert!(!store.can_undo());
 }

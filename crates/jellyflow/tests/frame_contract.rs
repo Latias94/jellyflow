@@ -3,12 +3,12 @@ use jellyflow::viewport::ZoomRange;
 use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CanvasRect, CanvasSize,
     CanvasView, ChildDropZoneMode, CommitError, ConnectionDecision, ConnectionRejection,
-    DropIntent, DropMergeMode, Edge, EdgeAnchor, EdgeKind, EdgeRoute, ExternalDragInput, Graph,
-    GraphChange, GraphDelta, GraphPolicy, GraphStore, HandlePosition, HierarchicalSpatialIndex,
-    InputContext, LayoutSnapshot, MeasuredPort, MiniMapProjection, ModifiersState, Node, NodeId,
-    NodeLod, PointerButton, PointerCaptureEffect, PointerSample, Port, PortDirection, PortId,
-    ResizeHandle, Selection, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportConstraints,
-    ViewportTransform, ViewportTransition,
+    DropCommitOutcome, DropIntent, DropMergeMode, Edge, EdgeAnchor, EdgeKind, EdgeRoute,
+    ExternalDragInput, Graph, GraphChange, GraphDelta, GraphPolicy, GraphStore, HandlePosition,
+    HierarchicalSpatialIndex, InputContext, LayoutSnapshot, MeasuredPort, MiniMapProjection,
+    ModifiersState, Node, NodeId, NodeLod, PointerButton, PointerCaptureEffect, PointerSample,
+    Port, PortDirection, PortId, ResizeHandle, Selection, ToolMode, ViewPoint, ViewRect, ViewSize,
+    ViewportConstraints, ViewportTransform, ViewportTransition,
 };
 
 const VIEWPORT: ViewSize = ViewSize::new(900.0, 640.0);
@@ -25,7 +25,7 @@ fn pointer(point: ViewPoint, time: f64) -> PointerSample {
 }
 
 #[test]
-fn semantic_merge_rejects_a_moved_target_before_the_hook() {
+fn semantic_merge_rejects_a_moved_target_before_the_handler() {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(Node::new("a", CanvasPoint::new(80.0, 200.0), ()));
     let b = graph.add_node(Node::new("b", CanvasPoint::new(430.0, 200.0), ()));
@@ -66,11 +66,11 @@ fn semantic_merge_rejects_a_moved_target_before_the_hook() {
         )])])
         .unwrap();
     let after_move = store.graph().clone();
-    let effects = engine.dispatch_with_hook(
+    let effects = engine.dispatch_with_drop_handler(
         &mut store,
         CanvasInput::PointerUp(sample(540.0, 1.2)),
         context,
-        |_, _, _| panic!("geometry must be validated before the drop hook"),
+        |_, _| panic!("geometry must be validated before the drop handler"),
     );
     assert!(
         matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(expected), .. })) if expected == revision)
@@ -141,14 +141,20 @@ fn post_measurement_drag_recomputes_badge_at_the_same_pointer_sample() {
     assert_eq!(preview.intent, DropIntent::MergeInto { target: b });
     assert!(preview.badge_rect.is_none());
     let expected_geometry = store.revisions().geometry;
-    let effects = engine.dispatch_with_hook(
-        &mut store, CanvasInput::PointerUp(pointer(end, 1.2)), context,
-        |_, event, batch| {
-            assert!(matches!(event, CanvasEvent::DropRequested { preview, .. } if preview.intent == DropIntent::MergeInto { target: b }));
+    let effects = engine.dispatch_with_drop_handler(
+        &mut store,
+        CanvasInput::PointerUp(pointer(end, 1.2)),
+        context,
+        |source, request| {
+            assert_eq!(request.preview.intent, DropIntent::MergeInto { target: b });
+            let mut batch = request.default_batch;
             assert_eq!(batch.expected_geometry_rev, Some(expected_geometry));
             batch.expected_geometry_rev = Some(expected_geometry + 1);
-            batch.changes.push(GraphChange::Delete { nodes: vec![a], edges: vec![] });
-            Ok(())
+            batch.changes.push(GraphChange::Delete {
+                nodes: vec![a],
+                edges: vec![],
+            });
+            DropCommitOutcome::from_apply(source.apply_change_batch(&batch), true)
         },
     );
     assert!(

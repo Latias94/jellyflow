@@ -92,17 +92,6 @@ impl DropRequest {
             default_batch,
         }
     }
-
-    pub(crate) fn event(&self) -> CanvasEvent {
-        CanvasEvent::DropRequested {
-            preview: self.preview,
-            drag_roots: self.drag_roots.clone(),
-            dragging_nodes: self.dragging_nodes.clone(),
-            drag_delta: self.drag_delta,
-            raw_delta: self.raw_delta,
-            external_payload_id: self.external_payload_id.clone(),
-        }
-    }
 }
 
 /// Only Unhandled permits default processing or external host fallback.
@@ -119,6 +108,21 @@ pub enum DropCommitOutcome {
     Rejected(CommitError),
 }
 
+impl DropCommitOutcome {
+    /// Converts a host batch result, reporting semantic completion only for an applied edit.
+    #[must_use]
+    pub fn from_apply(outcome: crate::ApplyOutcome, semantic_completed: bool) -> Self {
+        match outcome {
+            crate::ApplyOutcome::Applied(receipt) => Self::Committed {
+                receipt,
+                semantic_completed,
+            },
+            crate::ApplyOutcome::Noop => Self::Noop,
+            crate::ApplyOutcome::Rejected(error) => Self::Rejected(error),
+        }
+    }
+}
+
 /// Structured lifecycle and semantic events emitted in [`crate::CanvasEffects`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -133,6 +137,7 @@ pub enum CanvasEvent {
     },
     HoverChanged {
         node: Option<NodeId>,
+        structural_branch: Option<NodeId>,
         edge: Option<EdgeId>,
         port: Option<PortId>,
     },
@@ -411,6 +416,7 @@ pub struct InteractionPresentation {
     pub hovered_target: crate::HitTarget,
     pub hovered_node: Option<NodeId>,
     pub hovered_edge: Option<EdgeId>,
+    pub hovered_structural_branch: Option<NodeId>,
     pub hovered_port: Option<PortId>,
     pub node_visual_overrides: BTreeMap<NodeId, CanvasPoint>,
     /// Active interpolated visual sizes (e.g. smooth container frame reflow transitions).

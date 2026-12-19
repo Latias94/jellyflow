@@ -16,10 +16,10 @@ use jellyflow::{
     ViewportTransition,
 };
 use jellyflow_gpui::{
-    CanvasAppearance, CanvasTheme, DropPreviewOverlay, EdgeStyle, EdgeStyleTarget,
-    ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapPlacement, NodeViewCache,
-    drop_preview_renderer, edge_hover_action_renderer, edge_style_resolver,
-    node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,
+    CanvasAppearance, CanvasTheme, DropPreviewOverlay, EdgeStyle, ExternalDragPayload, FlowCanvas,
+    FlowCanvasEvent, GridStyle, MiniMapPlacement, NodeViewCache, drop_preview_renderer,
+    edge_hover_action_renderer, edge_style_resolver, node_hover_chrome_renderer, node_renderer,
+    selection_overlay_renderer,
 };
 use rustc_hash::FxHashSet;
 
@@ -954,9 +954,7 @@ fn edge_style_resolver_supports_gradients_and_animated_flow_with_zero_idle_ticks
     let observed_clone = observed_edges.clone();
     let resolver = edge_style_resolver(
         move |_src: &Entity<GraphStore<String, (), ()>>, target, _cx| {
-            if let EdgeStyleTarget::Edge { edge, .. } = target
-                && *edge == edge_id
-            {
+            if target.authored_edge() == Some(edge_id) {
                 observed_clone.set(observed_clone.get() + 1);
             }
             EdgeStyle::default()
@@ -1382,7 +1380,7 @@ fn nodrag_child_fires_click_without_dragging_parent_card(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn drop_hook_commits_drag_and_splice_in_single_atomic_undo(cx: &mut TestAppContext) {
+fn drop_handler_commits_drag_and_splice_in_single_atomic_undo(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     let a = graph.add_node(
         Node::new("node", CanvasPoint::new(60.0, 200.0), "A".to_owned())
@@ -1404,24 +1402,21 @@ fn drop_hook_commits_drag_and_splice_in_single_atomic_undo(cx: &mut TestAppConte
     let (window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         FlowCanvas::new("atomic-splice-canvas", store, renderer, cx)
             .with_shader_graph_preset()
-            .with_drop_hook(|_, event, batch| {
-                if let CanvasEvent::DropRequested {
-                    preview,
-                    drag_roots,
-                    ..
-                } = event
-                    && let jellyflow::DropIntent::SpliceEdge { edge, .. } = preview.intent
-                    && let [node] = drag_roots.as_slice()
-                {
-                    batch.changes.push(GraphChange::SpliceNodeOntoEdge {
-                        edge,
-                        node: *node,
-                        in_anchor: EdgeAnchor::default(),
-                        out_anchor: EdgeAnchor::default(),
-                        allow_replace_existing: false,
-                    });
-                }
-                Ok(())
+            .with_drop_handler(|target, request| {
+                let (jellyflow::DropIntent::SpliceEdge { edge, .. }, [node]) =
+                    (request.preview.intent, request.drag_roots.as_slice())
+                else {
+                    return jellyflow::DropCommitOutcome::Unhandled;
+                };
+                let mut batch = request.default_batch;
+                batch.changes.push(GraphChange::SpliceNodeOntoEdge {
+                    edge,
+                    node: *node,
+                    in_anchor: EdgeAnchor::default(),
+                    out_anchor: EdgeAnchor::default(),
+                    allow_replace_existing: false,
+                });
+                jellyflow::DropCommitOutcome::from_apply(target.apply_change_batch(&batch), true)
             })
     });
 
@@ -3431,6 +3426,7 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
         }))
         .with_edge_style_resolver(edge_style_resolver(move |_, target, _| {
             assert!(target.is_derived_structural());
+            assert_eq!(target.authored_edge(), None);
             let EdgeStyleTarget::Edge {
                 view_edge,
                 source,

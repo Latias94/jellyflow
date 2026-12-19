@@ -681,7 +681,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                     effective_target: item.effective_target,
                     branch_depth: item.branch_depth,
                     root_branch: item.root_branch,
-                    edge: item.edge,
                     kind: item.kind,
                     selected: item.selected,
                     hovered: item.hovered,

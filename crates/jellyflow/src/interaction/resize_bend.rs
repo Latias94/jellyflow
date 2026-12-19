@@ -47,7 +47,7 @@ impl CanvasController {
             .map(|route| route.path.label.point)
             .or_else(|| edge.route.center())
             .unwrap_or(start_canvas);
-        self.set_hover(None, None, None);
+        self.clear_hover();
         self.mode = InteractionMode::PendingBend {
             start_view: pos,
             state: BendState {
@@ -102,7 +102,7 @@ impl CanvasController {
             });
         }
         view.bring_to_front(node);
-        self.set_hover(None, None, None);
+        self.clear_hover();
         let initial_view_anchor = view.view_resting_pos(node).unwrap_or(facts.pos);
         self.mode = InteractionMode::PendingResize {
             start_view: pos,

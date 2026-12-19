@@ -16,7 +16,7 @@ cargo fmt --manifest-path examples/gpui-minimal/Cargo.toml --check
 cargo nextest run --workspace --all-features --locked
 cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked
 cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked
-cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked
+cargo nextest run -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked
 cargo test --workspace --doc --all-features --locked
 cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
@@ -24,10 +24,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/C
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
 cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
-cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
+cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
 cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
+cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --locked
+cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
 cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
 cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path examples/study-canvas/Cargo.toml --locked
@@ -49,13 +51,15 @@ python3 tools/publish_workspace.py --dry-run
 
 ## Repository Invariants
 
-- **Renderer-agnostic synchronous core**: `jellyflow` and `jellyflow-layout` enforce `#![forbid(unsafe_code)]`, stay strictly synchronous (`&self` / `&mut self`, zero `Rc<RefCell>`, zero system-clock reads — host supplies `dt_secs`), compile on `wasm32-unknown-unknown`, and keep default normal deps free of UI frameworks, `serde_json`, and copyleft crates (MIT OR Apache-2.0 only).
+- **Renderer-agnostic synchronous core**: `jellyflow`, `jellyflow-layout`, and `jellyflow-mindmap` enforce `#![forbid(unsafe_code)]`, stay strictly synchronous (`&self` / `&mut self`, zero `Rc<RefCell>`, zero system-clock reads — host supplies `dt_secs`), compile on `wasm32-unknown-unknown`, and keep default normal deps free of UI frameworks, `serde_json`, and copyleft crates (MIT OR Apache-2.0 only).
 - **Isolated GPUI adapters & deterministic mirror**: `jellyflow-gpui` depends strictly on official Zed `gpui 0.3` (zero `gpui-kit` deps); `jellyflow-gpui-kit` (standalone `[workspace]` + `Cargo.lock`) depends strictly on `gpui-kit 1.0` (`gpui-pre` default targeting official `gpui 0.3`, `gpui-fast` opt-in targeting `gpui-fast 0.1.23`). Canonical shared adapter code lives under `crates/jellyflow-gpui/src/shared/`; after editing any file there, run `python3 tools/sync_gpui_sources.py` and verify with `--check`.
 - **Document vs. view ownership**: Persistent topology and payloads belong to `Graph<N, E, P>` / `GraphSource` / `GraphCommandTarget`. Ephemeral measurements, spatial indexes, routed paths, selection, hover, animations, and view-local fold/focus overrides belong to `CanvasView` / `CanvasEngine`. Never store `selected`, `dragging`, or `measured` on `Node<N>`.
 - **Canonical measurement protection**: Only `NodeLod::Full` resting passes (`NodeLayoutItem::accepts_canonical_measurement()`) update canonical `measured_sizes`. Live resize previews, animations, and `Compact`/`Overview` LOD passes render from ephemeral presentation without mutating canonical measurements.
 - **Tri-axis topology separation**: Ordered branch hierarchy (`branch_parent`, `sibling_order`, `branch_side`), canvas container membership (`container`, `extent`, `expand_container`), and edges (`source`, `target`, `EdgeAnchor`, `EdgeKind`) are orthogonal. Reference/cross-link edges never participate in tree layout.
 - **Two-phase same-frame pipeline**: Adapters execute Phase A (`CanvasEngine::begin_frame` -> `MountPlan`) -> native layout/port measurement -> Phase B (`CanvasEngine::finish_frame` -> `FramePlan` + `HitPlan`) so edges, chrome, drop badges, and hit testing stay in sync with zero 1-frame lag without requiring GPU `SubtreeTransform`.
-- **Incremental sync & revision safety**: `CanvasView::sync_graph` keys its cache on `(source_id, topology_rev, geometry_rev)` so switching documents with identical revision numbers never reuses stale indexes, and payload-only edits (`content_rev`) never trigger full-graph topology rescans. Spatial drops and cuts carry `expected_geometry_rev` into `ChangeBatch` before pre-commit hooks run.
+- **Incremental sync & revision safety**: `CanvasView::sync_graph` keys its cache on `(source_id, topology_rev, geometry_rev)` so switching documents with identical revision numbers never reuses stale indexes, and payload-only edits (`content_rev`) never trigger full-graph topology rescans. Spatial drops and cuts carry `expected_geometry_rev` in the `ChangeBatch`.
+- **Structural connectors**: In `StructuralConnectorMode::DerivedFromBranchHierarchy`, `branch_parent` is authoritative. Use `ViewEdgeId::Structural(child)` for derived connectors and `ViewEdgeId::Authored(id)` for stored edges. Shared fork trunks are paint-only.
+- **Atomic drops**: A handler receives one validated `DropRequest` and returns a `DropCommitOutcome`. Commit edits together using the stamped default batch or one transaction. Only `Unhandled` allows fallback. Emit `DropCommitted` only on semantic completion.
 - **Seam evolution**: Public cross-seam structs and enums (`NodeFacts`, `EdgeFacts`, `RenderLayoutOptions`, `CanvasEffects`, `CanvasEvent`, `DropIntent`, `ApplyOutcome`, `LayoutRequest`, etc.) carry `#[non_exhaustive]` or private fields with builders and readers.
 - **Zero idle frame ticks**: `CanvasEngine::needs_tick()` is `true` strictly while viewport animation, layout animation, or drag auto-pan is active.
 
@@ -67,3 +71,4 @@ python3 tools/publish_workspace.py --dry-run
   - `docs/adr/0002-per-axis-sizing-semantic-lod-and-two-phase-frame.md`
   - `docs/adr/0003-incremental-view-sync-semantic-dnd-and-events.md`
   - `docs/adr/0004-layout-architecture-flextree-and-shoal.md`
+  - `docs/adr/0005-first-class-mindmap-editing-and-fluid-canvas.md`

@@ -228,7 +228,9 @@ impl CanvasEngine {
         if let Some(plan) = &mut self.hit_plan {
             plan.register_overlay(id, bounds, owner);
         }
-        if self.controller.has_drop_preview() {
+        if self.controller.has_drop_preview()
+            || self.controller.hovered_structural_branch().is_some()
+        {
             self.refresh_occlusion();
         }
     }

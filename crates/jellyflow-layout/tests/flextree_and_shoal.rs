@@ -1287,7 +1287,7 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
     let item = paint
         .resting_edges
         .iter()
-        .find(|item| item.edge == edge)
+        .find(|item| item.authored_edge() == Some(edge))
         .unwrap();
     let path = item.path.path(&view).unwrap();
     let flattened =

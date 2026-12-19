@@ -50,11 +50,12 @@ jobs:
 
           root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           ws_ver = root["workspace"]["package"]["version"]
-          dep_ver = root["workspace"]["dependencies"]["jellyflow"]["version"]
-          if dep_ver != ws_ver:
-              sys.exit(
-                  f"workspace.dependencies.jellyflow.version ({dep_ver}) != workspace.package.version ({ws_ver})"
-              )
+          for name in ("jellyflow", "jellyflow-layout"):
+              dep_ver = root["workspace"]["dependencies"][name]["version"]
+              if dep_ver != ws_ver:
+                  sys.exit(
+                      f"workspace.dependencies.{name}.version ({dep_ver}) != workspace.package.version ({ws_ver})"
+                  )
 
           kit_path = Path("crates/jellyflow-gpui-kit/Cargo.toml")
           kit = tomllib.loads(kit_path.read_text(encoding="utf-8"))
@@ -92,6 +93,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
+          targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@nextest
 
       - name: Install Linux system dependencies and lld
@@ -136,7 +138,13 @@ jobs:
           cargo nextest run --workspace --all-features --locked --cargo-quiet
           cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
           cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
-          cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --cargo-quiet
+          cargo nextest run -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --cargo-quiet
+
+      - name: Check headless crates and mindmap WebAssembly builds
+        run: |
+          cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
+          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --locked
+          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
 
       - name: Verify crate packaging and publish dry-run
         run: python3 tools/publish_workspace.py --dry-run

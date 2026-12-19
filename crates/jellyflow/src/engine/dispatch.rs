@@ -1,9 +1,8 @@
 use crate::interaction::GestureHits;
 use crate::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeBatch,
-    ChangeOrigin, CommitError, ExternalDragInput, GraphCommandTarget, HostShortcut, InputContext,
-    KeyBinding, KeySample, LogicalKey, ModifiersState, PointerCaptureEffect, ToolMode,
-    ViewportTransition,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeOrigin,
+    CommitError, ExternalDragInput, GraphCommandTarget, HostShortcut, InputContext, KeyBinding,
+    KeySample, LogicalKey, ModifiersState, PointerCaptureEffect, ToolMode, ViewportTransition,
 };
 use crate::{CanvasPoint, CanvasView, DropCommitOutcome, DropPreview, DropRequest, NodeId};
 use rustc_hash::FxHashMap;
@@ -19,24 +18,6 @@ impl CanvasEngine {
         context: InputContext,
     ) -> CanvasEffects {
         self.dispatch_with_drop_handler(target, input, context, |_, _| DropCommitOutcome::Unhandled)
-    }
-
-    /// Extends or rejects a semantic drop before any graph changes are applied. The hook receives
-    /// a [`CanvasEvent::DropRequested`] and may append domain changes to the same undoable batch.
-    pub fn dispatch_with_hook<T, F>(
-        &mut self,
-        target: &mut T,
-        input: CanvasInput,
-        context: InputContext,
-        mut hook: F,
-    ) -> CanvasEffects
-    where
-        T: GraphCommandTarget + ?Sized,
-        F: FnMut(&T, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError>,
-    {
-        self.dispatch_with_drop_handler(target, input, context, |target, request| {
-            super::commands::legacy_drop(target, request, &mut hook)
-        })
     }
 
     /// Handles a validated spatial drop once, synchronously, with exclusive access to the target.
@@ -97,7 +78,10 @@ impl CanvasEngine {
         {
             self.over_overlay = context.over_overlay.is_some();
         }
-        if self.over_overlay && self.controller.has_drop_preview() {
+        if self.over_overlay
+            && (self.controller.has_drop_preview()
+                || self.controller.hovered_structural_branch().is_some())
+        {
             self.refresh_occlusion();
         }
         let current = DocumentStamp::from_source(target);
@@ -205,6 +189,7 @@ impl CanvasEngine {
         if self.controller.is_idle() && self.pointer.is_none() {
             self.gesture_stamp = None;
         }
+        self.controller.flush_hover(&mut effects);
         // Changing handles on the same owner only changes paint. Keep the current hit
         // geometry available to hosts registering overlays between pointer samples.
         let paint_only = hover && effects.events.is_empty();
@@ -226,7 +211,8 @@ impl CanvasEngine {
         effects
     }
 
-    pub(super) fn finish_effects(&mut self, effects: CanvasEffects) -> CanvasEffects {
+    pub(super) fn finish_effects(&mut self, mut effects: CanvasEffects) -> CanvasEffects {
+        self.controller.flush_hover(&mut effects);
         self.complete_effects(effects, false)
     }
 

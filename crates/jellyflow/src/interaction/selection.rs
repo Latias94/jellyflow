@@ -44,7 +44,7 @@ impl CanvasController {
             _ => None,
         };
         let replaced = !self.is_idle();
-        let had_hover = self.set_hover(None, None, None);
+        let had_hover = self.clear_hover();
         self.mode = match action {
             CanvasPressAction::Pan => InteractionMode::Panning {
                 last_view: pos,

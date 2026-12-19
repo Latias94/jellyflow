@@ -126,7 +126,7 @@ jobs:
           cargo nextest run --workspace --all-features --locked --no-run --cargo-quiet
           cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --no-run --cargo-quiet
           cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --no-run --cargo-quiet
-          cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --no-run --cargo-quiet
+          cargo nextest run -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --no-run --cargo-quiet
 
       - name: Warm Linux workspace clippy and bench dependencies
         if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native' && matrix.label == 'linux'
@@ -134,7 +134,7 @@ jobs:
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
-          cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
           cargo bench -p jellyflow --no-run --locked
 
       - name: Warm showcase example dependencies (shared CARGO_TARGET_DIR)
@@ -154,6 +154,8 @@ jobs:
           cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --locked
+          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
           cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 

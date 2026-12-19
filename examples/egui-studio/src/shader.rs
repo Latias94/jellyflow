@@ -1072,7 +1072,7 @@ impl ShaderScene {
             let g = store.graph();
             match target {
                 EdgeStyleTarget::Edge {
-                    id,
+                    view_edge: jellyflow::ViewEdgeId::Authored(id),
                     selected,
                     hovered,
                     ..

@@ -5,14 +5,14 @@ use std::collections::BTreeSet;
 use jellyflow::{
     ApplyOutcome, AxisSize, BranchSide, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint,
     CanvasProfile, CanvasRect, CanvasSize, CanvasView, ChangeBatch, ChangeReceipt,
-    ChildDropZoneMode, CommitError, CursorHint, DragSubject, DropIntent, DropMergeMode, Edge,
-    EdgeAnchor, EdgeEndpointPosition, EdgeId, EdgeKind, EdgeMarkerKind, EdgePathRef, EdgePosition,
-    EdgeRoute, ExternalDragInput, FloatingStrategy, FramePlan, Graph, GraphChange, GraphPolicy,
-    GraphSource, GraphStore, HandlePosition, HitTarget, InputBindings, InputContext, InputPreset,
-    KeySample, LogicalKey, ModifiersState, Node, NodeExtent, NodeId, NodeLod, NodeMeasurement,
-    NodeSizing, PathCommand, PointerButton, PointerCaptureEffect, PointerSample, Port,
-    PortCapacity, PortDirection, PortId, PortMeasurement, ResizeHandle, ToolMode, ViewPoint,
-    ViewSize, ViewportTransform, evaluate_drop_zone, resolve_edge_path,
+    ChildDropZoneMode, CommitError, CursorHint, DragSubject, DropCommitOutcome, DropIntent,
+    DropMergeMode, Edge, EdgeAnchor, EdgeEndpointPosition, EdgeId, EdgeKind, EdgeMarkerKind,
+    EdgePathRef, EdgePosition, EdgeRoute, ExternalDragInput, FloatingStrategy, FramePlan, Graph,
+    GraphChange, GraphPolicy, GraphSource, GraphStore, HandlePosition, HitTarget, InputBindings,
+    InputContext, InputPreset, KeySample, LogicalKey, ModifiersState, Node, NodeExtent, NodeId,
+    NodeLod, NodeMeasurement, NodeSizing, PathCommand, PointerButton, PointerCaptureEffect,
+    PointerSample, Port, PortCapacity, PortDirection, PortId, PortMeasurement, ResizeHandle,
+    ToolMode, ViewPoint, ViewSize, ViewportTransform, evaluate_drop_zone, resolve_edge_path,
 };
 
 const VP: ViewSize = ViewSize::new(1200.0, 800.0);
@@ -256,10 +256,7 @@ fn live_resize_edges_and_escape_cancel_preserve_canonical_geometry() {
         .edge_plan
         .resting_edges
         .iter()
-        .find(|item| {
-            let edge = store.edge(item.edge).unwrap();
-            edge.source == root && edge.target == b
-        })
+        .find(|item| item.source == root && item.target == b)
         .expect("root-to-branch edge in the frame");
     assert!(matches!(root_to_b.path, EdgePathRef::Dynamic(_)));
 
@@ -423,15 +420,14 @@ fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
         .unwrap()
         .id;
     let before = store.revisions();
-    let up = engine.dispatch_with_hook(
+    let up = engine.dispatch_with_drop_handler(
         &mut store,
         CanvasInput::PointerUp(pointer(drop_on_b_right, 1.2)),
         context,
-        |source, request, batch| {
-            assert!(
-                matches!(request, CanvasEvent::DropRequested { preview, drag_roots, .. }
-                if preview.intent == reparent && drag_roots.as_slice() == [d])
-            );
+        |source, request| {
+            assert_eq!(request.preview.intent, reparent);
+            assert_eq!(request.drag_roots, [d]);
+            let mut batch = request.default_batch;
             assert_eq!(batch.source_id, Some(source.source_id()));
             assert_eq!(batch.expected_topology_rev, Some(before.topology));
             assert_eq!(batch.expected_geometry_rev, Some(before.geometry));
@@ -441,7 +437,7 @@ fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
                 node: b,
                 anchor: EdgeAnchor::default(),
             });
-            Ok(())
+            DropCommitOutcome::from_apply(source.apply_change_batch(&batch), true)
         },
     );
     let receipt = expect_applied(up.apply_outcome);
@@ -980,16 +976,14 @@ fn drop_on_edge_splice_and_atomic_store_splice_roundtrip_undo_redo() {
     assert_eq!(preview.target_edge, Some(edge_id));
     assert!(matches!(preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id));
 
-    let up = engine.dispatch_with_hook(
+    let up = engine.dispatch_with_drop_handler(
         &mut store,
         CanvasInput::PointerUp(pointer(drop, 1.2)),
         context,
-        |_, request, batch| {
-            assert!(
-                matches!(request, CanvasEvent::DropRequested { preview, drag_roots, .. }
-                if matches!(preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id)
-                    && drag_roots.as_slice() == [mid])
-            );
+        |source, request| {
+            assert!(matches!(request.preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id));
+            assert_eq!(request.drag_roots, [mid]);
+            let mut batch = request.default_batch;
             batch.changes.push(GraphChange::SpliceNodeOntoEdge {
                 edge: edge_id,
                 node: mid,
@@ -997,7 +991,7 @@ fn drop_on_edge_splice_and_atomic_store_splice_roundtrip_undo_redo() {
                 out_anchor: EdgeAnchor::default(),
                 allow_replace_existing: false,
             });
-            Ok(())
+            DropCommitOutcome::from_apply(source.apply_change_batch(&batch), true)
         },
     );
     assert_eq!(up.events.iter().filter(|event| matches!(event,
@@ -1073,7 +1067,7 @@ fn shared_phase_a_visible_edges_and_tiny_reroute_knot_hit_radius() {
     assert_eq!(mount.visible_edges, vec![eid]);
     let scene = engine.finish_frame(&store, mount, []);
     assert_eq!(scene.edge_plan.resting_edges.len(), 1);
-    assert_eq!(scene.edge_plan.resting_edges[0].edge, eid);
+    assert_eq!(scene.edge_plan.resting_edges[0].authored_edge(), Some(eid));
     assert_eq!(
         scene.hit_plan.pick(engine.view(), &store, near_knot),
         HitTarget::Background
@@ -1096,7 +1090,7 @@ fn shared_phase_a_visible_edges_and_tiny_reroute_knot_hit_radius() {
     assert_eq!(scene.viewport_size, VP);
     assert_eq!(scene.frame_rev, wide.frame_rev());
     assert_eq!(scene.edge_plan.resting_edges.len(), 1);
-    assert_eq!(scene.edge_plan.resting_edges[0].edge, eid);
+    assert_eq!(scene.edge_plan.resting_edges[0].authored_edge(), Some(eid));
 
     // The hit radius stays in screen pixels as the card gets smaller.
     engine.set_viewport(ViewportTransform::new(CanvasPoint::default(), 0.5).unwrap());
@@ -1537,20 +1531,19 @@ fn drop_zone_tightened_merge_alt_only_and_dify_right_ctrl_cut() {
     // Holding Alt only on the final sample must still request and commit the host's merge.
     sample.modifiers = alt;
     sample.timestamp_secs = 1.4;
-    let external = engine.dispatch_with_hook(
+    let external = engine.dispatch_with_drop_handler(
         &mut store,
         CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
         context,
-        |_, request, batch| {
-            assert!(matches!(request,
-                CanvasEvent::DropRequested { preview, external_payload_id: Some(id), .. }
-                    if preview.intent == merge && id == "excerpt-1"
-            ));
+        |source, request| {
+            assert_eq!(request.preview.intent, merge);
+            assert_eq!(request.external_payload_id.as_deref(), Some("excerpt-1"));
+            let mut batch = request.default_batch;
             batch.changes.push(GraphChange::SetNodesMuted {
                 nodes: vec![dragged],
                 muted: true,
             });
-            Ok(())
+            DropCommitOutcome::from_apply(source.apply_change_batch(&batch), true)
         },
     );
     assert_eq!(

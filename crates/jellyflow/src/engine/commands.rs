@@ -35,61 +35,14 @@ fn semantic_drop<S: GraphSource + ?Sized>(
     target: &S,
     intent: DropIntent,
     receipt: &ChangeReceipt,
-    extended: bool,
 ) -> bool {
     match intent {
         DropIntent::SpliceEdge { edge, .. } => {
             target.edge(edge).is_none()
                 && (receipt.full_resync || receipt.delta.removed_edges.contains(&edge))
         }
-        DropIntent::MergeInto { .. } => extended,
+        DropIntent::MergeInto { .. } => false,
         _ => true,
-    }
-}
-
-/// Adapt legacy, read-only hooks to the atomic drop protocol until hosts migrate.
-pub(super) fn legacy_drop<T: GraphCommandTarget + ?Sized>(
-    target: &mut T,
-    request: DropRequest,
-    hook: &mut impl FnMut(&T, &CanvasEvent, &mut ChangeBatch) -> Result<(), crate::CommitError>,
-) -> DropCommitOutcome {
-    let event = request.event();
-    let mut batch = request.default_batch;
-    let original = batch.changes.len();
-    let required = (
-        batch.source_id,
-        batch.expected_topology_rev,
-        batch.expected_geometry_rev,
-    );
-    if let Err(error) = hook(target, &event, &mut batch) {
-        return DropCommitOutcome::Rejected(error);
-    }
-    if batch.is_empty() {
-        return if original == 0 {
-            DropCommitOutcome::Unhandled
-        } else {
-            DropCommitOutcome::Noop
-        };
-    }
-    // A legacy hook may replace the batch. Never weaken its spatial precondition.
-    batch.source_id = batch.source_id.or(required.0);
-    batch.expected_topology_rev = batch.expected_topology_rev.or(required.1);
-    batch.expected_geometry_rev = batch.expected_geometry_rev.or(required.2);
-    if let Err(error) = batch.validate(target) {
-        return DropCommitOutcome::Rejected(error);
-    }
-    match target.apply_change_batch(&batch) {
-        ApplyOutcome::Applied(receipt) => DropCommitOutcome::Committed {
-            semantic_completed: semantic_drop(
-                target,
-                request.preview.intent,
-                &receipt,
-                batch.changes.len() > original,
-            ),
-            receipt,
-        },
-        ApplyOutcome::Noop => DropCommitOutcome::Noop,
-        ApplyOutcome::Rejected(error) => DropCommitOutcome::Rejected(error),
     }
 }
 
@@ -207,7 +160,7 @@ impl CanvasEngine {
                     let outcome = self.submit_batch(target, &batch);
                     let done = matches!(
                         &outcome, ApplyOutcome::Applied(receipt)
-                            if semantic_drop(target, preview.intent, receipt, false)
+                            if semantic_drop(target, preview.intent, receipt)
                     );
                     (outcome, done)
                 }

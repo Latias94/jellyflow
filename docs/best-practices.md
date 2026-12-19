@@ -74,10 +74,14 @@ use jellyflow_layout::{
 // - optional `with_drop_preview_renderer` for custom semantic drop pills during card & external drags
 let canvas = FlowCanvas::new("study-canvas", store, renderer, cx)
     .with_spatial_preset()
-    .with_drop_hook(|source, event, batch| {
-        // Inspect `CanvasEvent::DropRequested { preview, drag_roots, dragging_nodes, .. }`:
-        // use `drag_roots` (never `dragging_nodes`) for semantic reparenting or Alt-merge.
-        Ok(())
+    .with_drop_handler(|_target, request| {
+        // Use request.drag_roots for reparenting. Descendants travel in dragging_nodes.
+        if request.drag_roots.len() > 1 {
+            return jellyflow::DropCommitOutcome::Rejected(
+                jellyflow::CommitError::Validation("Move one branch at a time".into()),
+            );
+        }
+        jellyflow::DropCommitOutcome::Unhandled
     });
 
 // For split-pane apps where a sibling pane (e.g. PDF reader) keeps focus during external drags,
@@ -119,14 +123,26 @@ let store = GraphStore::new(Graph::<(), (), ()>::new())
     .with_policy(GraphPolicy::dag())
     .with_edge_defaults(EdgeRoute::shader_noodle(), EdgeMarkerKind::None);
 
-// 1-line GPUI adapter setup with atomic wire splicing in `with_drop_hook`:
+// Commit the move and wire splice in one undo step.
 let canvas = FlowCanvas::new("shader-canvas", store, renderer, cx)
     .with_shader_graph_preset()
     .with_edge_style_resolver(edge_style_resolver(...))
-    .with_drop_hook(|source, event, batch| {
-        // Inspect `CanvasEvent::DropRequested { preview, drag_roots, .. }` for
-        // `DropIntent::SpliceEdge { edge, .. }` and push `GraphChange::SpliceNodeOntoEdge { ... }`.
-        Ok(())
+    .with_drop_handler(|target, request| {
+        use jellyflow::{DropCommitOutcome, DropIntent};
+        let (DropIntent::SpliceEdge { edge, .. }, [node]) =
+            (request.preview.intent, request.drag_roots.as_slice())
+        else {
+            return DropCommitOutcome::Unhandled;
+        };
+        let mut batch = request.default_batch;
+        batch.changes.push(GraphChange::SpliceNodeOntoEdge {
+            edge,
+            node: *node,
+            in_anchor: Default::default(),
+            out_anchor: Default::default(),
+            allow_replace_existing: false,
+        });
+        DropCommitOutcome::from_apply(target.apply_change_batch(&batch), true)
     });
 
 // Port-aware Shoal DAG auto-layout:

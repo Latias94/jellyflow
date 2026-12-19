@@ -175,3 +175,72 @@ fn invalid_end_widths_disable_taper_and_opacities_stay_finite() {
         assert!((0.0..=1.0).contains(&opacity(invalid)));
     }
 }
+
+#[test]
+fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
+    use jellyflow::{CanvasSize, EdgeRoute, Graph, Node, StructuralConnectorMode};
+    let mut graph: Graph = Graph::new();
+    let card = |x, y| {
+        Node::new("topic", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(80., 40.))
+    };
+    let root = graph.add_node(card(20., 220.));
+    let upper = graph.add_node(card(220., 120.).with_branch_parent(root, 0));
+    graph.add_node(card(220., 320.).with_branch_parent(root, 1));
+    graph.add_node(card(420., 60.).with_branch_parent(upper, 0));
+    graph.add_node(card(420., 180.).with_branch_parent(upper, 1));
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(StructuralConnectorMode::DerivedFromBranchHierarchy {
+        route: EdgeRoute::fork_spine(),
+    });
+    view.sync_graph(&graph);
+    let plan = view.build_edge_paint_plan(
+        &graph,
+        ViewSize::new(600., 480.),
+        &InteractionPresentation::default(),
+    );
+    let appearance = CanvasAppearance::default();
+    let green = hsla(0.4, 0.7, 0.5, 1.);
+    let rose = hsla(0.95, 0.7, 0.5, 1.);
+    let mut painted = Vec::new();
+    paint_fork_trunks(
+        &plan,
+        &appearance,
+        1.,
+        2.,
+        |item| {
+            EdgeStyle::default()
+                .with_color(if item.root_branch == Some(upper) {
+                    green
+                } else {
+                    rose
+                })
+                .with_width(3.)
+        },
+        |trunk, color, width| {
+            let expected = if trunk.parent == root {
+                (appearance.theme.edge_structural, 2.)
+            } else {
+                (green, 3.)
+            };
+            assert_eq!((color, width), (expected.0, expected.1 * 1.15));
+            painted.push(*trunk);
+        },
+    );
+    assert_eq!(painted, plan.fork_trunks);
+    for parent in [root, upper] {
+        let wing: Vec<_> = painted.iter().filter(|t| t.parent == parent).collect();
+        assert_eq!(wing.len(), 3);
+        assert!(
+            wing.iter()
+                .any(|t| t.start.y == t.end.y && t.start.x < t.end.x)
+        );
+        assert!(
+            wing.iter()
+                .any(|t| t.start.x == t.end.x && t.start.y < t.end.y)
+        );
+        assert!(
+            wing.iter()
+                .any(|t| t.start.x == t.end.x && t.start.y > t.end.y)
+        );
+    }
+}

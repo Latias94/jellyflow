@@ -298,6 +298,80 @@ fn hysteresis_uses_current_screen_pixels_and_revalidates_target_and_payload() {
 }
 
 #[test]
+fn structural_hover_tracks_child_transitions_leave_occlusion_and_delete() {
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(card(1, 100., 180.));
+    let upper = graph.add_node(card(2, 400., 100.).with_branch_parent(parent, 1));
+    let lower = graph.add_node(card(3, 400., 300.).with_branch_parent(parent, 2));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(
+        CanvasProfile::mindmap().with_derived_structural_connectors(EdgeRoute::fork_spine()),
+    );
+    frame(&mut engine, &store, VIEWPORT);
+    let over = |y| CanvasInput::PointerMove(pointer(ViewPoint::new(300., y)));
+    let check = |engine: &mut CanvasEngine, store: &mut GraphStore, input, expected| {
+        let effects = engine.dispatch(store, input, input_context());
+        assert!(
+            matches!(effects.events.as_slice(),
+                [CanvasEvent::HoverChanged { structural_branch, edge: None, .. }] if *structural_branch == expected
+            ),
+            "{:?}",
+            effects.events
+        );
+        assert_eq!(
+            engine.presentation(store).hovered_structural_branch,
+            expected
+        );
+    };
+    check(&mut engine, &mut store, over(120.), Some(upper));
+    assert!(
+        engine
+            .dispatch(&mut store, over(120.), input_context())
+            .events
+            .is_empty()
+    );
+    check(&mut engine, &mut store, over(320.), Some(lower));
+    check(&mut engine, &mut store, CanvasInput::PointerLeave, None);
+    check(&mut engine, &mut store, over(120.), Some(upper));
+    engine.set_occluders(vec![ViewRect::new(
+        ViewPoint::new(290., 110.),
+        ViewSize::new(20., 20.),
+    )]);
+    check(&mut engine, &mut store, over(120.), None);
+    engine.set_occluders(vec![]);
+    check(&mut engine, &mut store, over(120.), Some(upper));
+    applied(engine.command(
+        &mut store,
+        vec![GraphChange::Delete {
+            nodes: vec![upper],
+            edges: vec![],
+        }],
+    ));
+    check(&mut engine, &mut store, over(120.), None);
+    check(&mut engine, &mut store, over(320.), Some(lower));
+    engine.register_overlay(
+        OverlayId::new(1),
+        ViewRect::new(ViewPoint::new(290., 310.), ViewSize::new(20., 20.)),
+        None,
+    );
+    check(
+        &mut engine,
+        &mut store,
+        CanvasInput::Tick { dt_secs: 0. },
+        None,
+    );
+    frame(&mut engine, &store, VIEWPORT);
+    check(&mut engine, &mut store, over(320.), Some(lower));
+    assert!(engine.set_view_collapsed(&store, parent, Some(true)));
+    check(
+        &mut engine,
+        &mut store,
+        CanvasInput::Tick { dt_secs: 0. },
+        None,
+    );
+}
+
+#[test]
 fn derived_projection_is_typed_and_fork_trunks_are_paint_only() {
     let mut graph: Graph = Graph::new();
     let parent = graph.add_node(card(1, 100., 180.));
@@ -329,7 +403,8 @@ fn derived_projection_is_typed_and_fork_trunks_are_paint_only() {
         paint
             .resting_edges
             .iter()
-            .any(|i| i.view_edge == ViewEdgeId::Authored(authored) && i.edge == authored)
+            .any(|i| i.view_edge == ViewEdgeId::Authored(authored)
+                && i.authored_edge() == Some(authored))
     );
     for id in [child, sibling] {
         let item = paint
@@ -338,6 +413,7 @@ fn derived_projection_is_typed_and_fork_trunks_are_paint_only() {
             .find(|i| i.view_edge == ViewEdgeId::Structural(id))
             .unwrap();
         assert!(item.is_derived_structural());
+        assert_eq!(item.authored_edge(), None);
         assert_eq!(
             (
                 item.source,
@@ -1317,7 +1393,10 @@ fn explicit_fork_offsets_have_distinct_paint_bounds_but_exclusive_hits() {
         2
     );
     for item in plan.edge_plan.resting_edges {
-        let route = engine.view().edge_route(item.edge).unwrap();
+        let route = engine
+            .view()
+            .edge_route(item.authored_edge().unwrap())
+            .unwrap();
         assert!(route.bounds.contains_point(route.endpoints.source.point));
         assert!(route.flattened.segments.iter().all(|s| s.from.y == s.to.y));
     }

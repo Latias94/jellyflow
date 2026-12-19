@@ -1,11 +1,12 @@
 use jellyflow::{
     ApplyOutcome, CanvasEffects, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint,
     CanvasProfile, CanvasSize, ChangeBatch, CommitError, ConnectionDecision, ConnectionRejection,
-    Edge, EdgeAnchor, EdgeKind, EdgeRoute, EmptyWireDropPolicy, ExternalDragInput, FramePlan,
-    Graph, GraphChange, GraphPolicy, GraphStore, InputContext, KeySample, LogicalKey,
-    ModifiersState, Node, NodeSizing, OverlayId, PointerButton, PointerCaptureEffect,
-    PointerSample, Port, PortDirection, ResizeHandle, Selection, SelectionMode, TextDragPolicy,
-    ToolMode, ViewPoint, ViewRect, ViewSize, ViewportTransform, ViewportTransition,
+    DropCommitOutcome, Edge, EdgeAnchor, EdgeKind, EdgeRoute, EmptyWireDropPolicy,
+    ExternalDragInput, FramePlan, Graph, GraphChange, GraphPolicy, GraphStore, InputContext,
+    KeySample, LogicalKey, ModifiersState, Node, NodeSizing, OverlayId, PointerButton,
+    PointerCaptureEffect, PointerSample, Port, PortDirection, ResizeHandle, Selection,
+    SelectionMode, TextDragPolicy, ToolMode, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    ViewportTransition,
 };
 
 const SIZE: ViewSize = ViewSize::new(900.0, 600.0);
@@ -787,7 +788,7 @@ fn switching_documents_clears_editor_external_drag_and_both_animations() {
 }
 
 #[test]
-fn a_domain_drop_hook_commits_with_reparenting_and_undoes_in_one_step() {
+fn a_domain_drop_handler_commits_with_reparenting_and_undoes_in_one_step() {
     let mut graph = Graph::<(), (), ()>::new();
     let child = graph.add_node(card(100.0, 100.0));
     let branch_descendant = graph.add_node(card(120.0, 290.0).with_branch_parent(child, 0));
@@ -806,8 +807,9 @@ fn a_domain_drop_hook_commits_with_reparenting_and_undoes_in_one_step() {
     let preview = engine.presentation(&store);
     assert!(!preview.dragging_nodes.contains(&branch_descendant));
     assert!(preview.drop_preview.unwrap().badge_rect.is_some());
-    let effects = engine.dispatch_with_hook(&mut store, CanvasInput::PointerUp(badge), InputContext::default(), |_, event, batch| {
-        assert!(matches!(event, CanvasEvent::DropRequested { preview, .. } if matches!(preview.intent, jellyflow::DropIntent::AsChild { parent: id, .. } if id == parent)));
+    let effects = engine.dispatch_with_drop_handler(&mut store, CanvasInput::PointerUp(badge), InputContext::default(), |source, request| {
+        assert!(matches!(request.preview.intent, jellyflow::DropIntent::AsChild { parent: id, .. } if id == parent));
+        let mut batch = request.default_batch;
         assert_eq!(batch.source_id, Some(document));
         assert_eq!(batch.expected_topology_rev, Some(start_revision.topology));
         assert_eq!(batch.expected_geometry_rev, Some(start_revision.geometry));
@@ -815,7 +817,7 @@ fn a_domain_drop_hook_commits_with_reparenting_and_undoes_in_one_step() {
             source: parent, source_anchor: EdgeAnchor::default(),
             target: child, target_anchor: EdgeAnchor::default(), kind: EdgeKind::Reference,
         });
-        Ok(())
+        DropCommitOutcome::from_apply(source.apply_change_batch(&batch), true)
     });
     assert_eq!(
         effects
@@ -849,11 +851,11 @@ fn a_domain_drop_hook_commits_with_reparenting_and_undoes_in_one_step() {
         CanvasInput::PointerDown(sample(CARD_POINT, 1.0)),
     );
     dispatch(&mut engine, &mut store, CanvasInput::PointerMove(badge));
-    let rejected = engine.dispatch_with_hook(
+    let rejected = engine.dispatch_with_drop_handler(
         &mut store,
         CanvasInput::PointerUp(badge),
         InputContext::default(),
-        |_, _, _| Err(CommitError::Validation("domain rejected drop".into())),
+        |_, _| DropCommitOutcome::Rejected(CommitError::Validation("domain rejected drop".into())),
     );
     assert!(matches!(
         rejected.apply_outcome,

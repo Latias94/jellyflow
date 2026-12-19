@@ -136,7 +136,7 @@ impl CanvasController {
             );
         }
 
-        self.set_hover(None, None, None);
+        self.clear_hover();
         let cycle_cache = build_cycle_reach_cache(source, node, policy, None);
         self.mode = InteractionMode::Connecting {
             from: ep,
@@ -198,7 +198,7 @@ impl CanvasController {
         let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
             return self.idle_output();
         };
-        self.set_hover(None, None, None);
+        self.clear_hover();
         let reverse_preview = endpoint == EdgeEndpoint::Source;
         let cycle_cache = build_cycle_reach_cache(source, fixed_ep.node, policy, Some(edge_id));
         self.mode = InteractionMode::Connecting {
@@ -335,7 +335,7 @@ impl CanvasController {
             }
         };
 
-        self.set_hover(None, None, None);
+        self.clear_hover();
         let cycle_cache = build_cycle_reach_cache(
             source,
             anchor_ep.node,

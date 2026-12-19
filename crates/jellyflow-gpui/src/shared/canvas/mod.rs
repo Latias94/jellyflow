@@ -11,11 +11,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use jellyflow::{
-    CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, ChangeBatch,
-    ChangeOrigin, CommitError, ContextMenuRequest, CursorHint, DropCommitOutcome, DropIntent,
-    DropPreview, DropRequest, EmphasisMode, GraphCommandTarget, GraphId, InputBindings,
-    InputPreset, InteractionPresentation, NodeId, NodeLod, RenderLayoutOptions, ToolMode,
-    ViewPoint, ViewSize, ViewportBookmark, ViewportTransform, WireDrop,
+    CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, ChangeOrigin,
+    CommitError, ContextMenuRequest, CursorHint, DropCommitOutcome, DropIntent, DropPreview,
+    DropRequest, EmphasisMode, GraphCommandTarget, GraphId, InputBindings, InputPreset,
+    InteractionPresentation, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewSize,
+    ViewportBookmark, ViewportTransform, WireDrop,
 };
 use rustc_hash::FxHashMap;
 
@@ -32,14 +32,6 @@ pub type DropHandler<S> = dyn Fn(&mut S, DropRequest) -> DropCommitOutcome;
 /// Computes a ghost slot from the dispatch's borrowed view, before speculative motion.
 pub type DragPreviewHandler<S> =
     dyn Fn(&S, &CanvasView, &DropPreview, &[NodeId]) -> Option<FxHashMap<NodeId, CanvasPoint>>;
-
-/// Extends or rejects a semantic drop before the engine commits its undoable batch.
-pub type DropHook<S> = dyn Fn(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError>;
-
-enum DropCallback<S> {
-    Handler(Box<DropHandler<S>>),
-    Legacy(Box<DropHook<S>>),
-}
 
 /// Events emitted by [`FlowCanvas`] to its host GPUI application.
 #[derive(Debug, Clone)]
@@ -98,7 +90,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     drop_preview_renderer: Option<DropPreviewRenderer<S>>,
     edge_style_resolver: Option<EdgeStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
-    drop_callback: Option<DropCallback<S>>,
+    drop_handler: Option<Box<DropHandler<S>>>,
     drag_preview: Option<Box<DragPreviewHandler<S>>>,
     focus_handle: FocusHandle,
     capture_focus: Option<FocusHandle>,
@@ -157,7 +149,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             drop_preview_renderer: None,
             edge_style_resolver: None,
             minimap_style_resolver: None,
-            drop_callback: None,
+            drop_handler: None,
             drag_preview: None,
             focus_handle: cx.focus_handle(),
             capture_focus: None,
@@ -338,30 +330,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx.notify();
     }
 
-    /// Installs a domain hook for the engine's [`CanvasEvent::DropRequested`] events.
-    #[must_use]
-    pub fn with_drop_hook(
-        mut self,
-        hook: impl Fn(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError> + 'static,
-    ) -> Self {
-        self.on_drop_hook(hook);
-        self
-    }
-
-    /// Compatibility hook. Installing a hook or handler replaces the previous committer.
-    pub fn on_drop_hook(
-        &mut self,
-        hook: impl Fn(&S, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError> + 'static,
-    ) {
-        self.drop_callback = Some(DropCallback::Legacy(Box::new(hook)));
-    }
-
     /// Installs the sole commit callback for internal and external drops.
     pub fn on_drop_handler(
         &mut self,
         handler: impl Fn(&mut S, DropRequest) -> DropCommitOutcome + 'static,
     ) {
-        self.drop_callback = Some(DropCallback::Handler(Box::new(handler)));
+        self.drop_handler = Some(Box::new(handler));
     }
 
     #[must_use]

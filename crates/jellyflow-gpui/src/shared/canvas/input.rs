@@ -8,7 +8,7 @@ use jellyflow::{
 use crate::ExternalDragPayload;
 use crate::backend::*;
 
-use super::{ActiveExternalDrag, DropCallback, FlowCanvas, FlowCanvasEvent};
+use super::{ActiveExternalDrag, FlowCanvas, FlowCanvasEvent};
 
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn dispatch_input(
@@ -21,31 +21,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_minimap();
         let mut engine = self.engine.borrow_mut();
         self.source.update(cx, |source, cx| {
-            // Only releases can commit. Keep legacy batch translation in core while
-            // allowing a legacy host to use the synchronous preview callback.
-            let effects = if let Some(DropCallback::Legacy(hook)) = &self.drop_callback
-                && matches!(
-                    input,
-                    CanvasInput::PointerUp(_)
-                        | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
-                ) {
-                engine.dispatch_with_hook(source, input, context, hook)
-            } else {
-                engine.dispatch_with_handlers(
-                    source,
-                    input,
-                    context,
-                    |source, view, preview, roots| {
-                        self.drag_preview
-                            .as_ref()
-                            .and_then(|handler| handler(source, view, preview, roots))
-                    },
-                    |source, request| match &self.drop_callback {
-                        Some(DropCallback::Handler(handler)) => handler(source, request),
-                        _ => DropCommitOutcome::Unhandled,
-                    },
-                )
-            };
+            let effects = engine.dispatch_with_handlers(
+                source,
+                input,
+                context,
+                |source, view, preview, roots| {
+                    self.drag_preview
+                        .as_ref()
+                        .and_then(|handler| handler(source, view, preview, roots))
+                },
+                |source, request| match &self.drop_handler {
+                    Some(handler) => handler(source, request),
+                    None => DropCommitOutcome::Unhandled,
+                },
+            );
             if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
                 cx.notify();
             }

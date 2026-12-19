@@ -627,6 +627,7 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
         }))
         .with_edge_style_resolver(edge_style_resolver(move |_, target, _| {
             assert!(target.is_derived_structural());
+            assert_eq!(target.authored_edge(), None);
             let EdgeStyleTarget::Edge {
                 view_edge,
                 source,

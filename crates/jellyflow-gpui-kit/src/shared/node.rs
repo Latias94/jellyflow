@@ -664,8 +664,6 @@ pub enum EdgeStyleTarget {
         effective_target: NodeId,
         branch_depth: u16,
         root_branch: Option<NodeId>,
-        /// Legacy ID for authored edges only. Use view_edge for lookups.
-        edge: EdgeId,
         kind: EdgeKind,
         selected: bool,
         hovered: bool,
@@ -678,6 +676,17 @@ pub enum EdgeStyleTarget {
 }
 
 impl EdgeStyleTarget {
+    #[must_use]
+    pub const fn authored_edge(&self) -> Option<EdgeId> {
+        match self {
+            Self::Edge {
+                view_edge: ViewEdgeId::Authored(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn is_derived_structural(&self) -> bool {
         matches!(

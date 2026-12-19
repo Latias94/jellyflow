@@ -3,7 +3,7 @@ mod node;
 mod paint;
 mod source;
 
-pub use canvas::{DragPreviewHandler, DropHandler, DropHook, FlowCanvas, FlowCanvasEvent};
+pub use canvas::{DragPreviewHandler, DropHandler, FlowCanvas, FlowCanvasEvent};
 pub use node::{
     DropPreviewOverlay, DropPreviewRenderContext, DropPreviewRenderer, EdgeHalo,
     EdgeHoverActionContext, EdgeHoverActionRenderer, EdgeLabelRenderContext, EdgeLabelRenderer,

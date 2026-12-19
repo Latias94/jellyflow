@@ -282,6 +282,80 @@ pub(super) fn edge_flags(id: ViewEdgeId, presentation: &InteractionPresentation)
     }
 }
 
+fn edge_base_width(style: EdgeStyle, zoom: f32, fallback: f32) -> f32 {
+    positive(style.stroke_width).map_or(fallback, |width| {
+        let scaled = width * zoom.sqrt();
+        if positive(style.end_width).is_some() {
+            scaled
+        } else {
+            scaled.clamp(1.25, 6.0)
+        }
+    })
+}
+
+fn resting_width(kind: EdgeKind, width: f32) -> f32 {
+    if kind == EdgeKind::Structural {
+        width * 1.15
+    } else {
+        width
+    }
+}
+
+fn base_color(item: &EdgePaintItem, appearance: &CanvasAppearance) -> Hsla {
+    let theme = &appearance.theme;
+    if item.proxied {
+        return theme.edge_proxied;
+    }
+    match item.kind {
+        EdgeKind::Structural => theme.edge_structural,
+        EdgeKind::Flow => theme.edge_flow,
+        EdgeKind::Reference => theme.edge_reference,
+    }
+}
+
+fn paint_fork_trunks(
+    plan: &EdgePaintPlan,
+    appearance: &CanvasAppearance,
+    zoom: f32,
+    base_width: f32,
+    style: impl Fn(&EdgePaintItem) -> EdgeStyle,
+    mut paint: impl FnMut(&jellyflow::ForkTrunkPaintItem, Hsla, f32),
+) {
+    if plan.fork_trunks.is_empty() {
+        return;
+    }
+    // A wing can span both paint layers. Resolve its base stroke before hover and cut feedback.
+    let mut wings = FxHashMap::default();
+    for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
+        let style = style(item);
+        let color = style
+            .stroke_color
+            .unwrap_or_else(|| base_color(item, appearance));
+        let width = resting_width(item.kind, edge_base_width(style, zoom, base_width));
+        let stroke = wings
+            .entry((item.effective_source, item.source_side))
+            .or_insert(Some((color, width)));
+        if let Some((first, narrowest)) = stroke {
+            if *first == color {
+                *narrowest = narrowest.min(width);
+            } else {
+                *stroke = None;
+            }
+        }
+    }
+    for trunk in &plan.fork_trunks {
+        let (color, width) = wings
+            .get(&(trunk.parent, trunk.side))
+            .copied()
+            .flatten()
+            .unwrap_or((
+                appearance.theme.edge_structural,
+                resting_width(EdgeKind::Structural, base_width),
+            ));
+        paint(trunk, color, width);
+    }
+}
+
 /// Paints Phase B resting and elevated edges from post-flush geometry using pre-resolved styles.
 ///
 /// Returns `true` strictly when at least one edge that actually intersects the painted viewport
@@ -311,69 +385,35 @@ pub(crate) fn paint_edges(
             .copied()
             .unwrap_or_default()
     };
-    if !plan.fork_trunks.is_empty() {
-        // A branch starts at its wing's exact junction, even for live routes. Prefer
-        // the most prominent branch and break ties by ID to avoid frame-to-frame flicker.
-        let junction = |parent, p: CanvasPoint| (parent, p.x.to_bits(), p.y.to_bits());
-        let priority = |item: &EdgePaintItem| {
-            (
-                item.selected,
-                item.hovered,
-                item.emphasis == NodeEmphasis::Highlighted,
-                item.emphasis != NodeEmphasis::Dimmed,
-                item.view_edge,
-            )
-        };
-        let mut branches = FxHashMap::default();
-        for item in items.clone() {
-            if let Some(PathCommand::MoveTo(start)) =
-                item.path.path(view).and_then(|p| p.commands.first())
-            {
-                let best = branches
-                    .entry(junction(item.effective_source, *start))
-                    .or_insert(item);
-                if priority(item) > priority(best) {
-                    *best = item;
-                }
-            }
-        }
-        for trunk in &plan.fork_trunks {
-            let Some(&item) = branches.get(&junction(trunk.parent, trunk.end)) else {
-                continue;
-            };
+    paint_fork_trunks(
+        plan,
+        appearance,
+        viewport.zoom,
+        base_width,
+        style,
+        |trunk, color, width| {
             let endpoint = |point| EdgeEndpointPosition {
                 point,
                 position: trunk.side,
             };
-            let Some(path) = straight_edge_path(endpoint(trunk.start), endpoint(trunk.end)) else {
-                continue;
-            };
-            // The common stem carries the source color and width. Decorations and
-            // cut feedback belong to the interactive child segments only.
-            let stem = EdgeStyle {
-                target_color: None,
-                end_width: None,
-                source_backoff_px: 0.0,
-                target_backoff_px: 0.0,
-                source_marker: Some(EdgeMarkerKind::None),
-                target_marker: Some(EdgeMarkerKind::None),
-                ..style(item)
-            };
-            any_animated |= paint_single_edge(
-                bounds,
-                viewport,
-                item,
-                &path,
-                base_width,
-                appearance,
-                stem,
-                false,
-                false,
-                edge_anim_phase,
-                window,
-            );
-        }
-    }
+            if let Some(path) = straight_edge_path(endpoint(trunk.start), endpoint(trunk.end)) {
+                Wire {
+                    style: EdgeStyle::default(),
+                    color,
+                    width,
+                    target: None,
+                    end_width: None,
+                    halo: None,
+                    dash: None,
+                    phase: 0.0,
+                    source_marker: EdgeMarkerKind::None,
+                    target_marker: EdgeMarkerKind::None,
+                    target_marker_backoff: 0.0,
+                }
+                .paint(bounds, viewport, &path, window);
+            }
+        },
+    );
     for item in items {
         let Some(path) = item.path.path(view) else {
             continue;
@@ -418,14 +458,8 @@ fn paint_single_edge(
         theme.edge_selected
     } else if item.hovered {
         theme.edge_hover
-    } else if item.proxied {
-        theme.edge_proxied
     } else {
-        match item.kind {
-            EdgeKind::Structural => theme.edge_structural,
-            EdgeKind::Flow => theme.edge_flow,
-            EdgeKind::Reference => theme.edge_reference,
-        }
+        base_color(item, appearance)
     };
     let dimmed = item.emphasis == NodeEmphasis::Dimmed
         && !item.selected
@@ -465,16 +499,7 @@ fn paint_single_edge(
     }
 
     let taper = positive(custom_style.end_width);
-    let edge_base_width = custom_style
-        .stroke_width
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .map_or(base_width, |w| {
-            if taper.is_some() {
-                w * viewport.zoom.sqrt()
-            } else {
-                (w * viewport.zoom.sqrt()).clamp(1.25, 6.0)
-            }
-        });
+    let edge_base_width = edge_base_width(custom_style, viewport.zoom, base_width);
     let stroke_width = if marked_for_cut || splice_target {
         edge_base_width * 1.55
     } else if item.selected {
@@ -483,10 +508,10 @@ fn paint_single_edge(
         edge_base_width * 1.25
     } else if dimmed {
         (edge_base_width * 0.85).max(1.0)
-    } else if highlighted || item.kind == EdgeKind::Structural {
+    } else if highlighted {
         edge_base_width * 1.15
     } else {
-        edge_base_width
+        resting_width(item.kind, edge_base_width)
     };
 
     let halo_alpha = if marked_for_cut || splice_target {

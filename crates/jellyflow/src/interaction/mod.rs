@@ -219,6 +219,7 @@ pub(crate) struct CanvasController {
     mode: InteractionMode,
     last_sample: Option<(PointerSample, ViewportTransform, u64)>,
     hovered_target: HitTarget,
+    hover_changed: bool,
     hovered_node: Option<NodeId>,
     hovered_backdrop_interior: bool,
     hovered_chrome_cursor: Option<CursorHint>,
@@ -247,6 +248,7 @@ impl CanvasController {
             mode: InteractionMode::Idle,
             last_sample: None,
             hovered_target: HitTarget::Background,
+            hover_changed: false,
             hovered_node: None,
             hovered_backdrop_interior: false,
             hovered_chrome_cursor: None,
@@ -395,22 +397,40 @@ impl CanvasController {
         let chrome_changed = self.hovered_target != target
             || self.hovered_backdrop_interior != interior
             || self.hovered_chrome_cursor != chrome_cursor;
-        let changed = self.set_hover(node, edge, port);
-        self.hovered_target = target;
+        let changed = self.set_hover(target, node, edge, port);
         self.hovered_backdrop_interior = interior;
         self.hovered_chrome_cursor = chrome_cursor;
-        self.hover_effect(changed, chrome_changed)
+        CanvasEffects {
+            redraw: changed || chrome_changed,
+            ..self.idle_output()
+        }
+    }
+
+    pub(crate) fn hovered_structural_branch(&self) -> Option<NodeId> {
+        match self.hovered_target {
+            HitTarget::StructuralBranch(child) => Some(child),
+            _ => None,
+        }
+    }
+
+    fn clear_hover(&mut self) -> bool {
+        self.set_hover(HitTarget::Background, None, None, None)
     }
 
     fn set_hover(
         &mut self,
+        target: HitTarget,
         node: Option<NodeId>,
         edge: Option<EdgeId>,
         port: Option<PortId>,
     ) -> bool {
-        let changed =
-            self.hovered_node != node || self.hovered_edge != edge || self.hovered_port != port;
-        self.hovered_target = HitTarget::Background;
+        let previous_branch = self.hovered_structural_branch();
+        self.hovered_target = target;
+        let changed = self.hovered_node != node
+            || self.hovered_edge != edge
+            || self.hovered_port != port
+            || previous_branch != self.hovered_structural_branch();
+        self.hover_changed |= changed;
         self.hovered_node = node;
         self.hovered_backdrop_interior = false;
         self.hovered_chrome_cursor = None;
@@ -423,11 +443,11 @@ impl CanvasController {
         if let HitTarget::StructuralBranch(child) = self.hovered_target
             && view.structural_route(child).is_none()
         {
-            self.set_hover(None, None, None);
+            self.clear_hover();
         }
         let visible = self.visible_hover(source, view);
         if visible != (self.hovered_node, self.hovered_edge, self.hovered_port) {
-            self.set_hover(visible.0, visible.1, visible.2);
+            self.set_hover(HitTarget::Background, visible.0, visible.1, visible.2);
         }
     }
 
@@ -452,17 +472,18 @@ impl CanvasController {
         (node, edge, port)
     }
 
-    fn hover_effect(&self, changed: bool, chrome_changed: bool) -> CanvasEffects {
-        let mut effects = self.idle_output();
-        if changed {
+    // Sync and HUD occlusion can clear hover between inputs. Report the final state
+    // once on the next dispatch, including a move directly between two branches.
+    pub(crate) fn flush_hover(&mut self, effects: &mut CanvasEffects) {
+        if std::mem::take(&mut self.hover_changed) {
+            effects.redraw = true;
             effects.events.push(CanvasEvent::HoverChanged {
                 node: self.hovered_node,
                 edge: self.hovered_edge,
+                structural_branch: self.hovered_structural_branch(),
                 port: self.hovered_port,
             });
         }
-        effects.redraw = changed || chrome_changed;
-        effects
     }
 
     pub(crate) fn clear_occluded_targets(&mut self) {
@@ -475,8 +496,11 @@ impl CanvasController {
 
     pub fn on_pointer_leave(&mut self) -> CanvasEffects {
         let target_changed = self.hovered_target != HitTarget::Background;
-        let changed = self.set_hover(None, None, None);
-        self.hover_effect(changed, target_changed)
+        let changed = self.clear_hover();
+        CanvasEffects {
+            redraw: changed || target_changed,
+            ..self.idle_output()
+        }
     }
 
     pub fn cancel(&mut self) -> CanvasEffects {
@@ -671,6 +695,9 @@ impl CanvasController {
             hovered_target: self.hovered_target,
             hovered_node,
             hovered_edge,
+            hovered_structural_branch: self
+                .hovered_structural_branch()
+                .filter(|&id| view.structural_route(id).is_some()),
             hovered_port,
             cursor: self.cursor_hint(),
             ..InteractionPresentation::default()

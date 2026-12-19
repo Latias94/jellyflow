@@ -11,6 +11,8 @@ use jellyflow::{
     flatten_edge_path,
 };
 
+use rustc_hash::FxHashMap;
+
 use crate::theme::finite_opacity;
 use crate::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeHalo, EdgeStyle,
@@ -258,25 +260,14 @@ impl EdgePainter {
         let mut animated = false;
         let theme = self.appearance.theme;
         let default_width = positive(Some(self.appearance.edge_width)).unwrap_or(2.0);
-        // The core emits one non-interactive stem per parent and wing, shared by both layers.
-        for trunk in &plan.fork_trunks {
-            if let (Some(a), Some(b)) = (
-                self.projection.canvas(trunk.start),
-                self.projection.canvas(trunk.end),
-            ) && let Some((start, end)) = clip_segment(a, b, self.clip.expand(default_width))
-            {
-                shapes.push(Shape::line_segment(
-                    [a.lerp(b, start), a.lerp(b, end)],
-                    Stroke::new(default_width, theme.structural),
-                ));
-            }
-        }
+        // Reserve the back layer so even stateful resolvers run only once per branch.
+        shapes.resize(plan.fork_trunks.len(), Shape::Noop);
+        let mut wings = FxHashMap::default();
         for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
             let Some(path) = item.path.path(view) else {
                 continue;
             };
             let target = EdgeStyleTarget::Edge {
-                id: item.edge,
                 view_edge: item.view_edge,
                 source: item.source,
                 target: item.target,
@@ -306,6 +297,18 @@ impl EdgePainter {
             let mut start = style.color.unwrap_or(default);
             let mut end = style.target_color.unwrap_or(start);
             let base_width = positive(style.width).unwrap_or(default_width);
+            if !plan.fork_trunks.is_empty() {
+                let stroke = wings
+                    .entry((item.effective_source, item.source_side))
+                    .or_insert(Some(Stroke::new(base_width, start)));
+                if let Some(shared) = stroke {
+                    if shared.color == start {
+                        shared.width = shared.width.min(base_width);
+                    } else {
+                        *stroke = None;
+                    }
+                }
+            }
             let mut width = base_width;
             let mut opacity = 1.0;
             let cut = match item.view_edge {
@@ -357,6 +360,20 @@ impl EdgePainter {
                 target_backoff: item.target_marker_backoff_px,
             };
             animated |= self.path(&mut shapes, path, ink);
+        }
+        for (slot, trunk) in shapes.iter_mut().zip(&plan.fork_trunks) {
+            let stroke = wings
+                .get(&(trunk.parent, trunk.side))
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| Stroke::new(default_width, theme.structural));
+            if let (Some(a), Some(b)) = (
+                self.projection.canvas(trunk.start),
+                self.projection.canvas(trunk.end),
+            ) && let Some((start, end)) = clip_segment(a, b, self.clip.expand(stroke.width))
+            {
+                *slot = Shape::line_segment([a.lerp(b, start), a.lerp(b, end)], stroke);
+            }
         }
         (shapes, animated)
     }

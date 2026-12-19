@@ -69,6 +69,8 @@ jobs:
           cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --locked
+          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
           cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 
@@ -142,7 +144,7 @@ jobs:
           cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
 
       - name: Headless tests (no-default-features)
-        run: cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked --cargo-quiet
+        run: cargo nextest run -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --cargo-quiet
 
       - name: Workspace doctests, rustdoc, and bench compilation
         if: matrix.label == 'linux'
@@ -159,7 +161,7 @@ jobs:
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
-          cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
 
       - name: Study Canvas showcase clippy & tests
         run: |
