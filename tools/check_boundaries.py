@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 FORBIDDEN_HEADLESS_CRATES = re.compile(
     r"\b(gpui|gpui-kit|gpui-pre|gpui-fast|open-gpui|egui|iced|winit|serde_json|merman-elk-layered)\b"
@@ -17,6 +18,8 @@ HEADLESS_CONFIGS: list[list[str]] = [
     ["-p", "jellyflow", "--no-default-features"],
     ["-p", "jellyflow-layout"],
     ["-p", "jellyflow-layout", "--no-default-features"],
+    ["-p", "jellyflow-mindmap"],
+    ["-p", "jellyflow-mindmap", "--no-default-features"],
 ]
 
 GPUI_ISOLATION_CONFIGS: list[tuple[list[str], list[re.Pattern[str]], re.Pattern[str]]] = [
@@ -76,7 +79,7 @@ def has_permissive_choice(expr: str) -> bool:
     def parse_atom() -> bool:
         nonlocal pos
         if pos >= len(tokens):
-            return True
+            return False
         tok = tokens[pos]
         if tok == "(":
             pos += 1
@@ -114,18 +117,32 @@ def run_tree(args: list[str]) -> list[tuple[str, str]]:
         if not line:
             continue
         pkg, _, lic = line.partition("|||")
-        rows.append((pkg.strip(), lic.strip()))
+        rows.append((pkg.strip(), lic.removesuffix("(*)").strip()))
     return rows
 
 
 def main() -> int:
+    for name in sorted({cfg[1] for cfg in HEADLESS_CONFIGS}):
+        root = Path("crates") / name / "src" / "lib.rs"
+        if not re.search(r"^#!\[forbid\(unsafe_code\)\]$", root.read_text(encoding="utf-8"), re.M):
+            print(f"FAIL {root}: missing #![forbid(unsafe_code)]", file=sys.stderr)
+            return 1
+
     for cfg in HEADLESS_CONFIGS:
         rows = run_tree(cfg)
         for pkg, lic in rows:
             if FORBIDDEN_HEADLESS_CRATES.search(pkg):
                 print(f"FAIL [{cfg}]: forbidden dependency: {pkg}", file=sys.stderr)
                 return 1
-            if lic and not has_permissive_choice(lic):
+            if cfg[1] == "jellyflow-mindmap" and pkg.split()[0] in {
+                "merman-layout-shoal", "dugong", "manatee"
+            }:
+                print(f"FAIL [{cfg}]: optional backend: {pkg}", file=sys.stderr)
+                return 1
+            if not lic:
+                print(f"FAIL [{cfg}]: missing SPDX license on {pkg}", file=sys.stderr)
+                return 1
+            if not has_permissive_choice(lic):
                 print(f"FAIL [{cfg}]: copyleft-only license on {pkg}: {lic}", file=sys.stderr)
                 return 1
         print(f"OK headless {cfg}")

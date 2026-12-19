@@ -1,0 +1,67 @@
+# jellyflow-mindmap
+
+Headless, synchronous editing for ordered forests in [Jellyflow](https://github.com/Latias94/jellyflow).
+The default build enables no optional layout backends. The optional `shoal` feature forwards to
+`jellyflow-layout/shoal`. Both the editor and its view queries work without a window or a clock.
+
+## Preview and commit
+
+Allocate the ID once, before planning. The host supplies the card kind and payload at commit time.
+The pending specification owns its sizing, origin, container and initial measurement hint.
+
+```rust
+use jellyflow::{CanvasPoint, CanvasSize, Graph, GraphStore, Node, NodeId};
+use jellyflow_layout::{LayoutGeometry, LayoutScratch};
+use jellyflow_mindmap::{
+    MindmapCommand, MindmapPolicy, PendingNodeSpec, apply_mindmap_command, plan_mindmap_command,
+};
+
+let mut graph = Graph::<String, (), ()>::new();
+let root = graph.add_node(Node::new("topic", CanvasPoint::default(), "Research".into()));
+let mut store = GraphStore::new(graph);
+let policy = MindmapPolicy::default();
+let sizes = LayoutGeometry::default();
+let mut scratch = LayoutScratch::default();
+let child = NodeId::from_u64(42);
+let command = MindmapCommand::InsertChild {
+    parent: root,
+    new_node: PendingNodeSpec::new(child, CanvasSize::new(180.0, 80.0)),
+    side: None,
+};
+let plan = plan_mindmap_command(&store, &policy, &sizes, &mut scratch, &command)?;
+assert_eq!(plan.edit_target, Some(child));
+apply_mindmap_command(&mut store, &policy, &sizes, &mut scratch, &command, |_| {
+    Node::new("topic", CanvasPoint::default(), "Sources".into())
+})?;
+assert_eq!(store.graph().nodes[&child].pos, plan.preview_positions[&child]);
+assert!(store.undo());
+assert!(!store.graph().nodes.contains_key(&child));
+# Ok::<(), jellyflow_mindmap::MindmapError>(())
+```
+
+Plans describe the source and revisions used for preview. Commit the command against the live store.
+A spatial request retains its original revision checks. Use the same policy and canonical sizes for
+preview and commit. Once a card is measured, pass `LayoutGeometry::sizes_from_view` and issue
+`ReflowOnSizeChange` for the changed cards. The policy supplies fallback dimensions. Layout preserves
+independent root positions and resolves automatic bilateral placements on the document. Manual
+offsets, subtree modes and explicit wing locks participate in the same undo entry as topology.
+
+## Canvas and outline hosts
+
+- Pass `plan_ghost_slot` and `handle_mindmap_drop` through the two callbacks of
+  `CanvasEngine::dispatch_with_handlers`. Use separate reusable scratch values for the callbacks.
+  Ghost positions cover the destination tree. Probing remains under engine control.
+- The merge callback can edit payloads and call `GraphTransaction::merge_node_topology`.
+  The external factory supplies a new node for a recognized payload. Returning `None` hands it
+  back to the host. Both paths share the drop transaction and receipt contract.
+- After a local fold, install `compact_view_for_fold` results with
+  `CanvasView::set_view_layout_overrides` on that window alone. Synchronize the view before queries.
+- Use `resolve_mindmap_key` with the active focus scope. For `CancelDragOrClearSelection`, cancel
+  the gesture if present, otherwise clear selection. Resolve arrows through `navigate_branch`.
+- For continuous collection, keep `CollectorTarget::parent` fixed and advance `after_sibling` only
+  after a successful insert. If `next_command` returns `None`, use the host's free inbox.
+
+The deterministic integration scenarios live in `tests/oracle_regressions.rs`. Run them with
+`cargo test -p jellyflow-mindmap --test oracle_regressions -- --nocapture` to see drop timing.
+
+Licensed under MIT OR Apache-2.0.

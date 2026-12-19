@@ -1,0 +1,154 @@
+use crate::{BranchDeleteMode, SiblingDirection, SiblingPosition};
+use jellyflow::{
+    BranchLayoutMode, BranchSide, CanvasPoint, CanvasSize, ChangeBatch, CommitError, DropPreview,
+    DropRequest, GraphChange, GraphId, GraphRevisions, NodeId, NodeSizing, StoreError,
+};
+use jellyflow_layout::LayoutError;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MindmapError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    #[error(transparent)]
+    Commit(#[from] CommitError),
+    #[error("{0}")]
+    Invalid(&'static str),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PendingNodeSpec {
+    pub id: NodeId,
+    pub sizing: NodeSizing,
+    pub size_hint: CanvasSize,
+    pub origin: (f32, f32),
+    pub container: Option<NodeId>,
+}
+impl PendingNodeSpec {
+    pub fn new(id: NodeId, size_hint: CanvasSize) -> Self {
+        Self {
+            id,
+            sizing: NodeSizing::default(),
+            size_hint,
+            origin: (0., 0.),
+            container: None,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PendingNodePlacement {
+    pub spec: PendingNodeSpec,
+    pub pos: CanvasPoint,
+    pub branch_parent: Option<NodeId>,
+    pub sibling_order: i64,
+    pub branch_side: BranchSide,
+    pub branch_side_locked: bool,
+}
+
+// Reconstruct the non-exhaustive core request through its public constructor.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "DropRequest")]
+struct DropWire {
+    #[serde(getter = "get_preview")]
+    preview: DropPreview,
+    drag_roots: Vec<NodeId>,
+    dragging_nodes: Vec<NodeId>,
+    drag_delta: CanvasPoint,
+    raw_delta: CanvasPoint,
+    external_payload_id: Option<String>,
+    default_batch: ChangeBatch,
+}
+fn get_preview(request: &DropRequest) -> DropPreview {
+    request.preview
+}
+impl From<DropWire> for DropRequest {
+    fn from(w: DropWire) -> Self {
+        Self::new(
+            w.preview,
+            w.drag_roots,
+            w.dragging_nodes,
+            w.drag_delta,
+            w.raw_delta,
+            w.external_payload_id,
+            w.default_batch,
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep the owned core drop request directly replayable"
+)]
+pub enum MindmapCommand {
+    Drop(#[serde(with = "DropWire")] DropRequest),
+    InsertSibling {
+        anchor: NodeId,
+        position: SiblingPosition,
+        new_node: PendingNodeSpec,
+        side: Option<BranchSide>,
+    },
+    InsertChild {
+        parent: NodeId,
+        new_node: PendingNodeSpec,
+        side: Option<BranchSide>,
+    },
+    Indent {
+        nodes: Vec<NodeId>,
+    },
+    Outdent {
+        nodes: Vec<NodeId>,
+    },
+    MoveSibling {
+        node: NodeId,
+        direction: SiblingDirection,
+    },
+    SwitchSide {
+        node: NodeId,
+        side: BranchSide,
+    },
+    DetachToRoot {
+        nodes: Vec<NodeId>,
+    },
+    Delete {
+        nodes: Vec<NodeId>,
+        mode: BranchDeleteMode,
+    },
+    SetSubtreeLayout {
+        node: NodeId,
+        layout: Option<BranchLayoutMode>,
+    },
+    TidySubtree {
+        root: NodeId,
+        clear_manual_offsets: bool,
+        rebalance_wings: bool,
+    },
+    TidyAllForest {
+        clear_manual_offsets: bool,
+        rebalance_wings: bool,
+    },
+    ReflowOnSizeChange {
+        changed_nodes: Vec<NodeId>,
+        anchor: Option<NodeId>,
+    },
+}
+
+/// Snapshot of one proposed edit. Replan against the live source at commit time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MindmapPlan {
+    pub base_source_id: GraphId,
+    pub base_revisions: Option<GraphRevisions>,
+    pub create_nodes: Vec<PendingNodePlacement>,
+    pub changes: Vec<GraphChange>,
+    pub affected_roots: Vec<NodeId>,
+    pub preview_positions: FxHashMap<NodeId, CanvasPoint>,
+    pub next_selection: Option<Vec<NodeId>>,
+    pub edit_target: Option<NodeId>,
+}

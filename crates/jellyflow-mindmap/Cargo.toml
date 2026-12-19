@@ -1,0 +1,27 @@
+[package]
+name = "jellyflow-mindmap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Headless, undoable ordered-forest editing and view queries for Jellyflow."
+keywords = ["graph", "mindmap", "layout", "headless"]
+categories = ["algorithms", "data-structures"]
+
+[features]
+default = []
+shoal = ["jellyflow-layout/shoal"]
+
+[dependencies]
+jellyflow = { workspace = true }
+jellyflow-layout = { version = "0.12.0", path = "../jellyflow-layout", default-features = false }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json.workspace = true
