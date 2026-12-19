@@ -95,6 +95,31 @@ impl ContainerFitGeometry {
         Self::new(LayoutGeometry::default().with_node_sizes(sizes))
     }
 
+    /// Restricts fitting to these nodes and their containing frames at current positions.
+    #[must_use]
+    pub fn with_affected_nodes<S: GraphSource + ?Sized>(
+        mut self,
+        source: &S,
+        nodes: impl IntoIterator<Item = NodeId>,
+    ) -> Self {
+        self.proposed = Some(
+            nodes
+                .into_iter()
+                .filter_map(|id| {
+                    let node = source.node(id)?;
+                    Some((
+                        id,
+                        ProposedNode {
+                            pos: node.pos,
+                            size: None,
+                        },
+                    ))
+                })
+                .collect(),
+        );
+        self
+    }
+
     /// Fits frames affected by the proposed moves. This includes outer frames when an empty
     /// inner frame moves. The input moves can be applied before the returned fitting edits.
     #[must_use]

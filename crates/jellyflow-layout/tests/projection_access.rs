@@ -1,14 +1,14 @@
 use std::cell::Cell;
 
 use jellyflow::{
-    BranchLayoutMode, CanvasPoint, CanvasRect, CanvasSize, CanvasView, Edge, EdgeFacts, EdgeId,
-    Graph, GraphId, GraphIndexCapabilities, GraphRevisions, GraphSource, GraphStore,
-    MeasurementKind, Node, NodeFacts, NodeId, Port, PortDirection, StoreError,
+    BranchLayoutMode, BranchSide, BranchSummary, CanvasPoint, CanvasRect, CanvasSize, CanvasView,
+    Edge, EdgeFacts, EdgeId, Graph, GraphId, GraphIndexCapabilities, GraphRevisions, GraphSource,
+    GraphStore, MeasurementKind, Node, NodeFacts, NodeId, Port, PortDirection, StoreError,
 };
 use jellyflow_layout::{
-    LayoutAlgorithm, LayoutApplyOptions, LayoutBudget, LayoutError, LayoutGeometry,
-    LayoutPortSource, LayoutRequest, LayoutScope, RadialOptions, TreeMode, TreeOptions, TreeSource,
-    layout,
+    BilateralBalancePolicy, LayoutAlgorithm, LayoutApplyOptions, LayoutBudget, LayoutError,
+    LayoutGeometry, LayoutPortSource, LayoutRequest, LayoutScope, RadialOptions, TreeMode,
+    TreeOptions, TreeSource, layout,
 };
 
 struct Counted<'a> {
@@ -412,4 +412,147 @@ fn scoped_roots_share_the_ancestor_walk_and_charge_it_to_the_budget() {
         layout(&source, &req.with_budget(LayoutBudget::steps(90))),
         Err(LayoutError::WorkBudgetExceeded)
     );
+}
+
+#[test]
+fn branch_roots_share_the_ancestor_walk_only_promoting_summary_dependencies() {
+    let mut graph: Graph = Graph::new();
+    let mut parent = graph.add_node(card(1));
+    for i in 2..=100 {
+        parent = graph.add_node(card(i).with_branch_parent(parent, 0));
+    }
+    let leaves: Vec<_> = (101..=200)
+        .map(|i| graph.add_node(card(i).with_branch_parent(parent, i as i64)))
+        .collect();
+    graph.add_node(card(201).with_branch_summary(BranchSummary::new(parent, [leaves[0]])));
+    let store = GraphStore::new(graph);
+    for base in [store.graph() as &dyn GraphSource, &store] {
+        let source = Counted::new(base);
+        let request = LayoutRequest::default()
+            .with_scope(LayoutScope::Branches(leaves[1..].to_vec()))
+            .with_edge_routes(false);
+        let result = layout(&source, &request).unwrap();
+        assert_eq!(result.nodes.len(), 99);
+        assert!(source.lookups.get() < 600);
+        assert_eq!(layout(base, &branch(leaves[0])).unwrap().nodes.len(), 201);
+    }
+}
+
+#[test]
+fn summary_projection_charges_targets_before_reading_more_nodes() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1));
+    let targets: Vec<_> = (3..=102)
+        .map(|i| graph.add_node(card(i).with_branch_parent(root, i as i64)))
+        .collect();
+    let owner =
+        graph.add_node(card(2).with_branch_summary(BranchSummary::new(root, targets.clone())));
+    let source = Counted::new(&graph);
+    let request = LayoutRequest::default()
+        .with_scope(LayoutScope::nodes([owner, targets[0]]))
+        .with_budget(LayoutBudget::steps(10));
+    assert_eq!(
+        layout(&source, &request),
+        Err(LayoutError::WorkBudgetExceeded)
+    );
+    assert_eq!(source.lookups.get(), 1);
+}
+
+fn summary_group() -> (Graph, [NodeId; 5]) {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1));
+    let first = graph.add_node(card(2).with_branch_parent(root, 0));
+    let a = graph.add_node(
+        card(3)
+            .with_branch_parent(root, 1)
+            .with_branch_side(BranchSide::Right),
+    );
+    let b = graph.add_node(
+        card(4)
+            .with_branch_parent(root, 2)
+            .with_branch_side(BranchSide::Right),
+    );
+    let owner = graph.add_node(card(5).with_branch_summary(BranchSummary::new(root, [a, b])));
+    (graph, [root, first, a, b, owner])
+}
+
+#[test]
+fn persisting_rebalanced_wings_moves_the_range_in_one_transaction() {
+    let (graph, [_, _, a, b, owner]) = summary_group();
+    let mut store = GraphStore::new(graph.clone());
+    let request = LayoutRequest::new(LayoutAlgorithm::Tree(
+        TreeOptions::new(TreeMode::Bilateral)
+            .with_balance_policy(BilateralBalancePolicy::RebalanceAll),
+    ));
+    let result = layout(&store, &request).unwrap();
+    for id in [a, b, owner] {
+        assert_eq!(result.resolved_sides[&id], BranchSide::Left);
+    }
+    let changes = result.into_changes(
+        &store,
+        &LayoutApplyOptions::geometry().with_persist_resolved_sides(true),
+    );
+    store.transaction(|tx| tx.apply_changes(&changes)).unwrap();
+    store.graph().validate().unwrap();
+    for id in [a, b] {
+        assert_eq!(store.node(id).unwrap().branch_side, BranchSide::Left);
+    }
+    assert_eq!(
+        store.graph().nodes[&owner].branch_summary,
+        graph.nodes[&owner].branch_summary
+    );
+    assert!(store.undo());
+    store.graph().validate().unwrap();
+    assert_eq!(store.graph(), &graph);
+    assert!(!store.undo());
+}
+
+#[test]
+fn locked_summary_constrains_its_targets_and_rejects_conflicts() {
+    let (mut graph, [_, first, a, b, owner]) = summary_group();
+    let summary = graph.nodes.get_mut(&owner).unwrap();
+    summary.branch_side = BranchSide::Left;
+    summary.branch_side_locked = true;
+    let request = LayoutRequest::new(LayoutAlgorithm::Tree(
+        TreeOptions::new(TreeMode::Bilateral)
+            .with_balance_policy(BilateralBalancePolicy::RebalanceUnlocked),
+    ));
+    let sibling = graph.nodes.get_mut(&first).unwrap();
+    sibling.branch_side = BranchSide::Left;
+    sibling.branch_side_locked = true;
+    let result = layout(&graph, &request).unwrap();
+    for id in [a, b, owner] {
+        assert_eq!(result.resolved_sides[&id], BranchSide::Left);
+    }
+    graph.nodes.get_mut(&a).unwrap().branch_side_locked = true;
+    assert!(matches!(
+        layout(&graph, &request),
+        Err(LayoutError::InvalidOptions(_))
+    ));
+}
+
+#[test]
+fn summaries_share_the_radial_ring_and_leave_outline_rows_indented() {
+    let (mut graph, [root, first, a, b, owner]) = summary_group();
+    let leaf = graph.add_node(card(6).with_branch_parent(a, 0));
+    let radial = layout(&graph, &LayoutRequest::radial()).unwrap();
+    let center = |id| radial.nodes.iter().find(|n| n.node == id).unwrap().center;
+    let radius = |id| {
+        let v = center(id) - center(root);
+        v.x.hypot(v.y)
+    };
+    assert!((radius(owner) - radius(a)).abs() < 0.001);
+    assert!(radius(leaf) > radius(owner));
+    let options = TreeOptions::new(TreeMode::IndentOutline).with_gaps(20., 30.);
+    let outline = layout(&graph, &LayoutRequest::new(LayoutAlgorithm::Tree(options))).unwrap();
+    let p = |id| outline.nodes.iter().find(|n| n.node == id).unwrap().center;
+    for child in [first, a, b] {
+        assert_eq!(p(child).x, p(root).x + 30.);
+    }
+    assert_eq!(p(leaf).x, p(a).x + 30.);
+    for pair in [root, first, a, leaf, b].windows(2) {
+        assert!(p(pair[0]).y < p(pair[1]).y);
+    }
+    assert!(p(owner).x > p(leaf).x);
+    assert_eq!(p(owner).y, (p(a).y + p(b).y) * 0.5);
 }

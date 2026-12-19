@@ -105,19 +105,57 @@ impl<'a> Draft<'a> {
         if parent.is_some() && old.branch_summary.is_some() {
             return Err(invalid_summary(id));
         }
-        if old.branch_parent != parent
-            || (old.branch_side != BranchSide::Auto
-                && side != BranchSide::Auto
-                && old.branch_side != side)
-        {
-            self.prune(&FxHashSet::from_iter([id]), false);
-        }
+        let previous = old.branch_parent;
         let n = self.edit(id)?;
         n.branch_parent = parent;
         n.sibling_order = order;
         n.branch_side = side;
+        if previous != parent {
+            self.check_summaries(previous, Some(id))?;
+        }
+        self.check_summaries(parent, Some(id))
+    }
+
+    pub fn check_summaries(
+        &mut self,
+        parent: Option<NodeId>,
+        moved: Option<NodeId>,
+    ) -> Result<(), MindmapError> {
+        let Some(parent) = parent else { return Ok(()) };
+        let owners = summary_owners(true, |visit| {
+            self.for_each_branch_summary_child(parent, visit)
+        });
+        if owners.is_empty() {
+            return Ok(());
+        }
+        // A newly attached child precedes the planner's final reorder.
+        if let Some(id) = moved.filter(|&id| {
+            self.node(id)
+                .is_some_and(|n| n.branch_parent == Some(parent))
+        }) {
+            let mut children = crate::ordering::children(self, Some(parent));
+            if !children.contains(&id) {
+                children.push(id);
+                self.set_children(Some(parent), children);
+            }
+        }
+        for owner in owners {
+            let range = self.node(owner).unwrap().branch_summary.unwrap();
+            if range.valid_range(owner, self) {
+                continue;
+            }
+            let mut after = range.clone();
+            after.targets.retain(|&id| Some(id) != moved);
+            if after.targets.len() == range.targets.len()
+                || (!after.targets.is_empty() && !after.valid_range(owner, self))
+            {
+                return Err(StoreError::InvalidSummary(owner).into());
+            }
+            self.replace_summary(owner, (!after.targets.is_empty()).then_some(after));
+        }
         Ok(())
     }
+
     pub fn set_connector(
         &mut self,
         id: NodeId,
@@ -137,7 +175,7 @@ impl<'a> Draft<'a> {
     ) -> Result<(), MindmapError> {
         let node = self.node(id).ok_or(StoreError::MissingNode(id))?;
         if let Some(range) = &summary {
-            if node.branch_parent.is_some() || !self.valid_range(id, range) {
+            if node.branch_parent.is_some() || !range.valid_range(id, self) {
                 return Err(invalid_summary(id));
             }
             if ancestry(self, range.parent)?.contains(&id) {
@@ -150,42 +188,6 @@ impl<'a> Draft<'a> {
         }
         self.replace_summary(id, summary);
         Ok(())
-    }
-
-    // Match BranchSummary::valid_range, including Auto siblings in the range.
-    fn valid_range(&self, owner: NodeId, range: &BranchSummary) -> bool {
-        if range.parent == owner || range.targets.is_empty() || self.node(range.parent).is_none() {
-            return false;
-        }
-        let mut targets = FxHashSet::default();
-        let mut wing = BranchSide::Auto;
-        for &id in &range.targets {
-            let Some(n) = self.node(id) else { return false };
-            if id == owner || n.branch_parent != Some(range.parent) || !targets.insert(id) {
-                return false;
-            }
-            if n.branch_side != BranchSide::Auto {
-                if wing != BranchSide::Auto && wing != n.branch_side {
-                    return false;
-                }
-                wing = n.branch_side;
-            }
-        }
-        if targets.len() == 1 {
-            return true;
-        }
-        let mut remaining = targets.len();
-        let mut gap = false;
-        self.for_each_branch_child(Some(range.parent), &mut |id| {
-            if targets.contains(&id) {
-                remaining = remaining.saturating_sub(1);
-            } else if remaining > 0 && remaining < targets.len() {
-                gap |= self
-                    .node(id)
-                    .is_some_and(|n| n.branch_side == wing || n.branch_side == BranchSide::Auto);
-            }
-        });
-        remaining == 0 && !gap
     }
 
     fn replace_summary(&mut self, id: NodeId, next: Option<BranchSummary>) {
@@ -226,23 +228,20 @@ impl<'a> Draft<'a> {
         self.summaries.insert(id, next);
     }
 
-    fn prune(&mut self, removed: &FxHashSet<NodeId>, deleting: bool) {
+    fn prune(&mut self, removed: &FxHashSet<NodeId>) {
         let mut affected = FxHashSet::default();
         for &id in removed {
             self.for_each_summary_for_target(id, &mut |owner| {
                 affected.insert(owner);
             });
-            if deleting {
-                self.for_each_branch_summary_child(id, &mut |owner| {
-                    affected.insert(owner);
-                });
-            }
+            self.for_each_branch_summary_child(id, &mut |owner| {
+                affected.insert(owner);
+            });
         }
         for &owner in affected.difference(removed) {
             if let Some(mut summary) = self.node(owner).and_then(|n| n.branch_summary.cloned()) {
                 summary.targets.retain(|target| !removed.contains(target));
-                let detach =
-                    summary.targets.is_empty() || (deleting && removed.contains(&summary.parent));
+                let detach = summary.targets.is_empty() || removed.contains(&summary.parent);
                 self.replace_summary(owner, (!detach).then_some(summary));
             }
         }
@@ -279,7 +278,7 @@ impl<'a> Draft<'a> {
         Ok(())
     }
     pub fn remove(&mut self, removed: FxHashSet<NodeId>) -> Result<(), MindmapError> {
-        self.prune(&removed, true);
+        self.prune(&removed);
         // Deletion is the only edit in this command. Read membership from the
         // original index and resolve each deleted container chain once.
         let mut members = Vec::new();

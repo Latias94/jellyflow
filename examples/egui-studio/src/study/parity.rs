@@ -559,6 +559,8 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
                 root_branch: Some(RIGHT),
                 kind: EdgeKind::Structural,
                 proxied: false,
+                marked_for_cut: false,
+                splice_target: false,
                 selected: false,
                 hovered: false,
                 emphasis: NodeEmphasis::Normal,

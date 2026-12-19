@@ -336,6 +336,8 @@ pub enum EdgeStyleTarget {
         root_branch: Option<NodeId>,
         kind: EdgeKind,
         proxied: bool,
+        marked_for_cut: bool,
+        splice_target: bool,
         selected: bool,
         hovered: bool,
         emphasis: NodeEmphasis,

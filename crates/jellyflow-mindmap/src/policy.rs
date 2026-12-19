@@ -58,16 +58,19 @@ pub enum BlankDragBehavior {
     DetachZone,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum BranchDeleteMode {
     PromoteChildren,
     DeleteSubtree,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SiblingPosition {
     Before,
     After,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SiblingDirection {
     Prev,
     Next,

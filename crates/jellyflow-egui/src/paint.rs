@@ -243,8 +243,12 @@ pub(crate) struct EdgePainter {
     pub reduce_motion: bool,
 }
 
-fn positive(width: Option<f32>) -> Option<f32> {
-    width.filter(|w| w.is_finite() && *w > 0.0)
+const MAX_STROKE_WIDTH_PX: f32 = 256.0;
+
+fn stroke_width(width: Option<f32>) -> Option<f32> {
+    width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w.min(MAX_STROKE_WIDTH_PX))
 }
 
 impl EdgePainter {
@@ -259,20 +263,20 @@ impl EdgePainter {
         let mut shapes = Vec::new();
         let mut animated = false;
         let theme = self.appearance.theme;
-        let default_width = positive(Some(self.appearance.edge_width)).unwrap_or(2.0);
+        let default_width = stroke_width(Some(self.appearance.edge_width)).unwrap_or(2.0);
         let mut resolve = |target, default_color, dashed: bool| {
             let style = callbacks
                 .edge_style
                 .as_mut()
                 .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
             let start = style.color.unwrap_or(default_color);
-            let width = positive(style.width).unwrap_or(default_width);
+            let width = stroke_width(style.width).unwrap_or(default_width);
             Ink {
                 style,
                 start,
                 end: style.target_color.unwrap_or(start),
                 width,
-                end_width: positive(style.end_width).unwrap_or(width),
+                end_width: stroke_width(style.end_width).unwrap_or(width),
                 dash: style
                     .dash
                     .unwrap_or((dashed || style.animated).then_some((8.0, 5.0))),
@@ -309,6 +313,16 @@ impl EdgePainter {
             let Some(path) = item.path.path(view) else {
                 continue;
             };
+            let cut = match item.view_edge {
+                ViewEdgeId::Authored(id) => presentation.cut_edges.contains(&id),
+                ViewEdgeId::Structural(child) => {
+                    presentation.cut_structural_branches.contains(&child)
+                }
+            };
+            let splice = presentation.drop_preview.is_some_and(|drop| {
+                matches!(drop.intent, DropIntent::SpliceEdge { edge, .. }
+                    if item.view_edge == ViewEdgeId::Authored(edge))
+            });
             let target = EdgeStyleTarget::Edge {
                 view_edge: item.view_edge,
                 source: item.source,
@@ -319,6 +333,8 @@ impl EdgePainter {
                 root_branch: item.root_branch,
                 kind: item.kind,
                 proxied: item.proxied,
+                marked_for_cut: cut,
+                splice_target: splice,
                 selected: item.selected,
                 hovered: item.hovered,
                 emphasis: item.emphasis,
@@ -351,18 +367,9 @@ impl EdgePainter {
                     }
                 }
             }
-            let cut = match item.view_edge {
-                ViewEdgeId::Authored(id) => presentation.cut_edges.contains(&id),
-                ViewEdgeId::Structural(child) => {
-                    presentation.cut_structural_branches.contains(&child)
-                }
-            };
             let preview = if cut {
                 Some(theme.cut)
-            } else if presentation.drop_preview.is_some_and(|drop| {
-                matches!(drop.intent, DropIntent::SpliceEdge { edge, .. }
-                    if item.view_edge == ViewEdgeId::Authored(edge))
-            }) {
+            } else if splice {
                 Some(theme.valid)
             } else {
                 None
@@ -430,7 +437,7 @@ impl EdgePainter {
             None => style.color.unwrap_or(theme.accent),
         };
         let mut shapes = Vec::new();
-        let width = positive(style.width).unwrap_or(2.0);
+        let width = stroke_width(style.width).unwrap_or(2.0);
         let animated = self.path(
             &mut shapes,
             path,
@@ -438,7 +445,7 @@ impl EdgePainter {
                 style,
                 halo: style.halo.flatten(),
                 marker_color: style.marker_color,
-                end_width: positive(style.end_width).unwrap_or(width),
+                end_width: stroke_width(style.end_width).unwrap_or(width),
                 width,
                 start: color,
                 end: if valid.is_some() {
@@ -463,6 +470,8 @@ impl EdgePainter {
         {
             return false;
         }
+        ink.width = ink.width.min(MAX_STROKE_WIDTH_PX);
+        ink.end_width = ink.end_width.min(MAX_STROKE_WIDTH_PX);
         let Some(options) = EdgeFlattenOptions::new(0.1).for_zoom(self.projection.viewport.zoom)
         else {
             return false;
@@ -1155,6 +1164,114 @@ mod tests {
             assert!((b - coarse).abs() < 1e-6 && (a - (1.0 - coarse)).abs() < 1e-6);
         }
         assert_eq!(grid_octaves(7.0, false, false), [(14.0, 1.0), (28.0, 0.0)]);
+    }
+
+    #[test]
+    fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
+        use jellyflow::{CanvasSize, DropPreview, Edge, Graph, Node};
+        let mut graph: Graph = Graph::new();
+        let card = |x| {
+            Node::new("card", CanvasPoint::new(x, 200.), ())
+                .with_fixed_size(CanvasSize::new(80., 40.))
+        };
+        let a = graph.add_node(card(0.));
+        let b = graph.add_node(card(600.));
+        let edge = graph.add_edge(Edge::between_nodes(a, b));
+        let mut view = CanvasView::new();
+        view.sync_graph(&graph);
+        let mut presentation = InteractionPresentation::default();
+        presentation.cut_edges.insert(edge);
+        presentation.drop_preview = Some(DropPreview::new(
+            DropIntent::SpliceEdge {
+                edge,
+                canvas_pos: CanvasPoint::new(300., 220.),
+            },
+            None,
+            None,
+        ));
+        let plan = view.build_edge_paint_plan_for_edges(&graph, &presentation, &[edge]);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 500.));
+        let painter = EdgePainter {
+            projection: Projection {
+                rect,
+                viewport: ViewportTransform::default(),
+            },
+            clip: rect,
+            appearance: CanvasAppearance::default(),
+            time: 0.,
+            reduce_motion: false,
+        };
+        let mut seen = Vec::new();
+        let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
+        let mut resolve = |_: &Graph, target| {
+            seen.push(target);
+            EdgeStyle::default().with_taper(f32::MAX, f32::MAX)
+        };
+        let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+        callbacks.edge_style = Some(&mut resolve);
+        let (shapes, _) = painter.edges(&graph, &view, &plan, &presentation, &mut callbacks);
+        assert!(matches!(
+            seen.as_slice(),
+            [EdgeStyleTarget::Edge {
+                marked_for_cut: true,
+                splice_target: true,
+                ..
+            }]
+        ));
+        let Some(Shape::Mesh(mesh)) = shapes.first() else {
+            panic!("missing edge mesh")
+        };
+        assert!(!mesh.vertices.is_empty());
+        assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
+        assert!(mesh.calc_bounds().height() <= MAX_STROKE_WIDTH_PX + 2.);
+    }
+
+    #[test]
+    fn nearly_collinear_tapered_bends_have_finite_vertices() {
+        let points = [
+            pos2(0., 0.),
+            pos2(50., 0.),
+            pos2(50.01, 0.00001),
+            pos2(90., 0.00002),
+            pos2(140., 0.00002),
+            pos2(160., 20.),
+        ];
+        let segments: Vec<_> = points
+            .windows(2)
+            .map(|p| (p[0], p[1], p[0].distance(p[1])))
+            .collect();
+        let ink = Ink {
+            style: EdgeStyle::default().with_taper(20., 1.),
+            halo: None,
+            marker_color: None,
+            width: 20.,
+            end_width: 1.,
+            start: Color32::RED,
+            end: Color32::BLUE,
+            dash: None,
+            markers: [EdgeMarkerKind::None; 2],
+            target_backoff: 0.,
+        };
+        let mut shapes = Vec::new();
+        let length = segments.iter().map(|s| s.2).sum();
+        assert!(ribbon::paint(
+            &mut shapes,
+            Rect::EVERYTHING,
+            &segments,
+            &ink,
+            0.,
+            length,
+            0.
+        ));
+        let [Shape::Mesh(mesh)] = shapes.as_slice() else {
+            panic!("missing ribbon")
+        };
+        assert!(!mesh.vertices.is_empty());
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.pos.is_finite() && v.pos.x.abs() < 200. && v.pos.y.abs() < 40.)
+        );
     }
 
     #[test]

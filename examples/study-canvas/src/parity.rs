@@ -550,7 +550,19 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         let right = graph.nodes[&id(3)].pos;
         match layout.mode {
             ActiveLayout::TopDown => assert!(left.y > root.y && right.y > root.y),
-            ActiveLayout::Radial(_) => assert!(left.y != root.y && left.x != root.x),
+            ActiveLayout::Radial(_) => {
+                // Adding the summary changes sector angles, including axis-aligned placements.
+                let radius = |n| {
+                    let delta = graph.nodes[&id(n)].pos - root;
+                    delta.x.hypot(delta.y)
+                };
+                let ring = radius(8);
+                assert!(ring > 0.);
+                for child in [3, 4, 5, 7] {
+                    assert!((radius(child) - ring).abs() < 0.001);
+                }
+                assert!(radius(6) > ring);
+            }
             _ => assert!(left.x < root.x && right.x > root.x),
         }
         let active = &layout.preset.theme;

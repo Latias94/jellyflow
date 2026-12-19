@@ -137,6 +137,7 @@ impl From<StoreError> for CommitError {
             }
             StoreError::ConnectionRejected(_)
             | StoreError::InvalidGeometry
+            | StoreError::InvalidSummary(_)
             | StoreError::BranchCycle { .. }
             | StoreError::ContainerCycle { .. }
             | StoreError::ReconnectNotAllowed { .. }

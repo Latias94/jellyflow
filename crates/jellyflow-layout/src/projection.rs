@@ -189,7 +189,7 @@ impl PreparedRun {
             work.charge(swimlanes.len())?;
             occupied_containers.extend(swimlanes.iter().copied());
             let mut root_frames = HashSet::new();
-            visit_nodes(source, None, geometry, work, |node| {
+            visit_nodes(source, None, geometry, work, |node, _| {
                 // Shoal adds branch edges after pruning. Keep both endpoints of
                 // visible links just as we would for authored structural edges.
                 if include_branches && let Some(parent) = node.branch_parent {
@@ -232,7 +232,7 @@ impl PreparedRun {
         let mut visible = HashSet::new();
         let mut prepared = Vec::new();
         let mut summaries = HashMap::new();
-        visit_nodes(source, scope.as_deref(), geometry, work, |node| {
+        visit_nodes(source, scope.as_deref(), geometry, work, |node, work| {
             if !node.is_container
                 || include_containers
                 || scoped
@@ -264,6 +264,7 @@ impl PreparedRun {
                 if matches!(request.algorithm, LayoutAlgorithm::Tree(_))
                     && let Some(summary) = node.branch_summary
                 {
+                    work.charge(summary.targets.len())?;
                     summaries.insert(node.id, summary.clone());
                 }
                 prepared.push(PreparedNode {
@@ -275,7 +276,10 @@ impl PreparedRun {
                     pinned,
                     #[cfg(feature = "force")]
                     fixed_bounds: pinned && node.is_container,
-                    branch_parent: if summaries.contains_key(&node.id) {
+                    branch_parent: if matches!(
+                        request.algorithm,
+                        LayoutAlgorithm::Tree(_) | LayoutAlgorithm::Radial(_)
+                    ) {
                         node.hierarchy_parent()
                     } else {
                         node.branch_parent
@@ -566,7 +570,7 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
     }
     let caps = source.index_capabilities();
     let indexed = caps.branch_children && caps.branch_summaries;
-    let mut summary_parents = HashSet::new();
+    let mut summary_targets = HashSet::new();
     let mut children = HashMap::<_, Vec<_>>::new();
     if !indexed {
         let mut result = Ok(());
@@ -576,8 +580,12 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
                 if result.is_ok()
                     && let Some(parent) = node.hierarchy_parent()
                 {
-                    if node.branch_summary.is_some() {
-                        summary_parents.insert(parent);
+                    if let Some(summary) = node.branch_summary {
+                        result = work.charge(summary.targets.len());
+                        if result.is_err() {
+                            return;
+                        }
+                        summary_targets.extend(summary.targets.iter().copied());
                     }
                     children.entry(parent).or_default().push(node.id);
                 }
@@ -587,37 +595,49 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
     }
     let mut pending = VecDeque::new();
     let mut visited = HashSet::new();
+    // Cache both the component root and whether this path crosses a summary
+    // dependency. Siblings share the ancestor suffix, not their own membership.
+    let mut paths = HashMap::new();
+    let mut chain = Vec::new();
+    let mut walking = HashSet::new();
     for &id in roots {
         if visited.contains(&id) {
             continue;
         }
         let mut cursor = id;
-        let mut requires_component = false;
-        let mut ancestors = HashSet::new();
-        while let Some(node) = source.node(cursor) {
-            if !ancestors.insert(cursor) {
-                break;
+        let (component, mut dependent) = loop {
+            if let Some(&cached) = paths.get(&cursor) {
+                break cached;
+            }
+            let Some(node) = source.node(cursor) else {
+                break (cursor, false);
+            };
+            if !walking.insert(cursor) {
+                break (cursor, false);
             }
             work.charge(1)?;
             let Some(parent) = node.hierarchy_parent() else {
-                break;
+                chain.push((cursor, false));
+                break (cursor, false);
             };
-            if visited.contains(&parent) {
-                break;
-            }
-            if indexed {
+            let target = if indexed {
                 let mut count = 0;
-                source.for_each_branch_summary_child(parent, &mut |_| count += 1);
+                source.for_each_summary_for_target(cursor, &mut |_| count += 1);
                 work.charge(count)?;
-                requires_component |= count != 0;
+                count != 0
             } else {
-                requires_component |= summary_parents.contains(&parent);
-            }
-            requires_component |= node.branch_summary.is_some();
+                summary_targets.contains(&cursor)
+            };
+            chain.push((cursor, target || node.branch_summary.is_some()));
             cursor = parent;
+        };
+        for (node, dependency) in chain.drain(..).rev() {
+            walking.remove(&node);
+            dependent |= dependency;
+            paths.insert(node, (component, dependent));
         }
-        let root = if requires_component { cursor } else { id };
-        if !ancestors.is_empty() && visited.insert(root) {
+        let root = if dependent { component } else { id };
+        if paths.contains_key(&id) && visited.insert(root) {
             pending.push_back(root);
         }
     }
@@ -720,13 +740,13 @@ pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
     scope: Option<&BTreeSet<NodeId>>,
     geometry: &LayoutGeometry,
     work: &mut WorkBudget,
-    mut visit: impl FnMut(NodeFacts<'_>) -> Result<(), LayoutError>,
+    mut visit: impl FnMut(NodeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
 ) -> Result<(), LayoutError> {
     if let Some(scope) = scope {
         work.charge(scope.len())?;
         for &id in scope {
             if let Some(node) = source.node(id).filter(|node| geometry.is_visible(node)) {
-                visit(node)?;
+                visit(node, work)?;
             }
         }
         return Ok(());
@@ -736,7 +756,7 @@ pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
         if result.is_ok() {
             result = work.charge(1).and_then(|()| {
                 if geometry.is_visible(&node) {
-                    visit(node)
+                    visit(node, work)
                 } else {
                     Ok(())
                 }

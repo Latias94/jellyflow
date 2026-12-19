@@ -457,7 +457,7 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
         geometry.visible_nodes.as_ref(),
         geometry,
         &mut work,
-        |node| {
+        |node, _| {
             if !node.is_container {
                 let (rect, _) =
                     resolved_rect(&node, &geometry.node_sizes, geometry.default_node_size)?;

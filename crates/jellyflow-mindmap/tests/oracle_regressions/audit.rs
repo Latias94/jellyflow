@@ -565,3 +565,47 @@ fn deep_reflow_and_tidy_reuse_ancestry_and_wide_indent_visits_peers_once() {
         );
     }
 }
+
+#[test]
+fn external_container_drop_fits_nested_frames_in_preview_and_one_commit() {
+    let mut inner = frame(2, 0);
+    inner.container = Some(id(1));
+    let original = graph([frame(1, 0), inner, frame(4, 0)]);
+    let mut store = GraphStore::new(original.clone());
+    let mut excerpt = card(3, 0, Auto);
+    excerpt.pos = CanvasPoint::new(390., 300.);
+    let mut drop = request(&[], DropIntent::InsideContainer { container: id(2) });
+    drop.external_payload_id = Some("excerpt".into());
+    let mut preview = original.clone();
+    preview.add_node(excerpt.clone());
+    let mut pending = drop.clone();
+    pending.drag_roots = vec![id(3)];
+    let policy = MindmapPolicy::default();
+    let plan = plan(&preview, &policy, &Cmd::Drop(pending));
+    assert!(plan.affected_roots.is_empty());
+    let outcome = handle_mindmap_drop(
+        &mut store,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        drop,
+        |_, _| unreachable!(),
+        |_| Some(excerpt),
+    );
+    assert!(matches!(outcome, DropCommitOutcome::Committed { .. }));
+    assert_eq!(store.node(id(3)).unwrap().container, Some(id(2)));
+    for frame in [id(1), id(2)] {
+        let node = store.node(frame).unwrap();
+        let size = node.sizing.resolve(None, policy.default_card_size);
+        assert!(node.pos.x + size.width >= 490. && node.pos.y + size.height >= 380.);
+        assert!(
+            node.pos.x <= original.nodes[&frame].pos.x
+                && node.pos.y <= original.nodes[&frame].pos.y
+        );
+        assert!(plan.changes.iter().any(|change| matches!(change,GraphChange::ResizeNode {node:target,sizing} if *target == frame && *sizing == node.sizing)));
+    }
+    assert_eq!(store.graph().nodes[&id(4)], original.nodes[&id(4)]);
+    store.graph().validate().unwrap();
+    undo(&mut store, &original);
+    store.graph().validate().unwrap();
+}

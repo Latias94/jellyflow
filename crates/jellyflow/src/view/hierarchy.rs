@@ -33,23 +33,33 @@ impl CanvasView {
             .find(|&ancestor| self.is_node_effectively_visible(ancestor))
     }
 
-    fn outline_children(&self, id: NodeId) -> Vec<NodeId> {
-        let mut result = Vec::new();
-        for &child in self.branch_children(Some(id)) {
+    /// Children in outline order, with each summary after its last visible target.
+    #[must_use]
+    pub fn outline_children(&self, id: NodeId) -> Vec<NodeId> {
+        let children = self.branch_children(Some(id));
+        let Some(owners) = self.summaries_by_parent.get(&id) else {
+            return children.to_vec();
+        };
+        let mut after = FxHashMap::<NodeId, Vec<NodeId>>::default();
+        for &owner in owners {
+            let Some(summary) = &self.nodes[&owner].branch_summary else {
+                continue;
+            };
+            if let Some(last) = summary
+                .targets
+                .iter()
+                .copied()
+                .filter(|&target| self.is_node_effectively_visible(target))
+                .max_by_key(|target| (self.nodes[target].sibling_order, *target))
+            {
+                after.entry(last).or_default().push(owner);
+            }
+        }
+        let mut result = Vec::with_capacity(children.len() + owners.len());
+        for &child in children {
             result.push(child);
-            for &owner in self.summaries_by_target.get(&child).into_iter().flatten() {
-                let Some(summary) = &self.nodes[&owner].branch_summary else {
-                    continue;
-                };
-                let last = summary
-                    .targets
-                    .iter()
-                    .copied()
-                    .filter(|&target| self.is_node_effectively_visible(target))
-                    .max_by_key(|target| (self.nodes[target].sibling_order, *target));
-                if last == Some(child) {
-                    result.push(owner);
-                }
+            if let Some(summaries) = after.remove(&child) {
+                result.extend(summaries);
             }
         }
         result

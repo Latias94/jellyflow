@@ -7,7 +7,10 @@ use jellyflow::{
     BranchSide as Side, BranchSummary, CanvasPoint, ChangeBatch, DropIntent, DropRequest,
     GraphChange as Change, GraphSource, NodeId, StoreError,
 };
-use jellyflow_layout::{LayoutApplyOptions, LayoutGeometry, LayoutScratch};
+use jellyflow_layout::{
+    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, LayoutApplyOptions,
+    LayoutGeometry, LayoutScratch, fit_containers,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -104,7 +107,6 @@ pub(crate) fn prepare<'a>(
                     SiblingPosition::After => Slot::Between(Some(*anchor), None),
                 };
                 e.insert(new_node, parent, *side, slot)?;
-                e.enroll_sibling(parent, new_node.id)?;
             } else {
                 // Enter on the document root always opens the first document slot,
                 // including when the previous first child is hidden or on another wing.
@@ -292,7 +294,7 @@ impl Editor<'_, '_> {
             });
         }
         self.draft.set_children(parent, ids);
-        Ok(())
+        self.draft.check_summaries(parent, None)
     }
     fn insert(
         &mut self,
@@ -302,6 +304,15 @@ impl Editor<'_, '_> {
         at: Slot,
     ) -> Result<()> {
         let pos = facts(&self.draft, parent)?.pos;
+        // Insertion may temporarily split a range until the new sibling is enrolled.
+        let mut owners = Vec::new();
+        self.draft
+            .for_each_branch_summary_child(parent, &mut |id| owners.push(id));
+        let mut ranges = Vec::with_capacity(owners.len());
+        for owner in owners {
+            ranges.push((owner, attached_summary(&self.draft, owner)?.clone()));
+            self.set_summary(owner, None)?;
+        }
         if let Slot::Between(before, after) = at
             && self.branches.splits(Some(parent))
             && let Some(anchor) = before.or(after)
@@ -312,6 +323,7 @@ impl Editor<'_, '_> {
         }
         self.draft.add(spec, pos)?;
         self.attach(&[spec.id], Some(parent), side, at)?;
+        self.enroll_sibling(parent, spec.id, ranges)?;
         self.record_creation(spec.clone())
     }
     fn record_creation(&mut self, spec: PendingNodeSpec) -> Result<()> {
@@ -338,18 +350,16 @@ impl Editor<'_, '_> {
             .push(Change::SetBranchSummary { node, summary });
         Ok(())
     }
-    fn enroll_sibling(&mut self, parent: NodeId, node: NodeId) -> Result<()> {
-        let mut owners = Vec::new();
-        self.draft
-            .for_each_branch_summary_child(parent, &mut |id| owners.push(id));
-        if owners.is_empty() {
-            return Ok(());
-        }
+    fn enroll_sibling(
+        &mut self,
+        parent: NodeId,
+        node: NodeId,
+        ranges: Vec<(NodeId, BranchSummary)>,
+    ) -> Result<()> {
         // Insertion normalizes orders across both wings, including hidden siblings.
         let inserted = facts(&self.draft, node)?;
         let (order, side) = (inserted.sibling_order, inserted.branch_side);
-        for owner in owners {
-            let range = attached_summary(&self.draft, owner)?;
+        for (owner, mut range) in ranges {
             let mut targets = Vec::with_capacity(range.targets.len() + 1);
             let mut wing = Side::Auto;
             for &id in &range.targets {
@@ -367,17 +377,15 @@ impl Editor<'_, '_> {
             {
                 wing = self.branches.side_of(target).unwrap_or(Side::Auto);
             }
-            if wing != Side::Auto && side != Side::Auto && wing != side {
-                continue;
-            }
-            if targets.iter().any(|&(key, _)| key < order)
+            if (wing == Side::Auto || side == Side::Auto || wing == side)
+                && targets.iter().any(|&(key, _)| key < order)
                 && targets.iter().any(|&(key, _)| key > order)
             {
                 targets.push((order, node));
                 targets.sort_unstable();
-                let range = BranchSummary::new(parent, targets.into_iter().map(|(_, id)| id));
-                self.set_summary(owner, Some(range))?;
+                range.targets = targets.into_iter().map(|(_, id)| id).collect();
             }
+            self.set_summary(owner, Some(range))?;
         }
         Ok(())
     }
@@ -665,6 +673,12 @@ impl Editor<'_, '_> {
             {
                 self.detach(&ids, r.drag_delta)
             }
+            DropIntent::InsideContainer { container } if r.external_payload_id.is_some() => {
+                for node in ids {
+                    self.set_container(node, Some(container))?;
+                }
+                Ok(())
+            }
             DropIntent::Canvas { .. } | DropIntent::InsideContainer { .. } => {
                 let mut offsets = vec![];
                 for &node in &ids {
@@ -791,14 +805,42 @@ pub(crate) fn document_sizes(geometry: &LayoutGeometry) -> LayoutGeometry {
 pub(crate) fn finish(
     source: &dyn GraphSource,
     policy: &MindmapPolicy,
+    sizes: LayoutGeometry,
+    scratch: &mut LayoutScratch,
+    command: &Command,
+    plan: &mut MindmapPlan,
+) -> Result<()> {
+    if let Command::Drop(request) = command
+        && request.external_payload_id.is_some()
+        && let DropIntent::InsideContainer { container } = request.preview.intent
+    {
+        let geometry = ContainerFitGeometry::from_sizes(source, &sizes.node_sizes)
+            .with_default_node_size(policy.default_card_size)
+            .with_affected_nodes(source, [container]);
+        let fit = policy.container_fit.clone().unwrap_or_else(|| {
+            ContainerFitOptions::new(ContainerFitMode::ExpandOnly, Default::default())
+        });
+        plan.changes.extend(fit_containers(source, &geometry, &fit));
+        for &id in &request.drag_roots {
+            plan.preview_positions.insert(id, facts(source, id)?.pos);
+        }
+    } else if plan.affected_roots.is_empty() {
+        return Ok(());
+    } else {
+        finish_layout(source, policy, sizes, scratch, command, plan)?;
+    }
+    finalize_placements(plan);
+    Ok(())
+}
+
+fn finish_layout(
+    source: &dyn GraphSource,
+    policy: &MindmapPolicy,
     mut sizes: LayoutGeometry,
     scratch: &mut LayoutScratch,
     command: &Command,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
-    if plan.affected_roots.is_empty() {
-        return Ok(());
-    }
     let anchor = match command {
         Command::ReflowOnSizeChange { anchor, .. } => *anchor,
         _ => None,
@@ -817,22 +859,15 @@ pub(crate) fn finish(
             ..
         }
     );
-    if policy.balance_on_first_attach || rebalance {
+    let persist = policy.balance_on_first_attach || rebalance;
+    if persist {
         for (&node, &side) in &result.resolved_sides {
             let n = facts(source, node)?;
-            if n.branch_side != side {
-                plan.changes.push(Change::ReparentBranch {
+            if n.branch_side != side && n.branch_side_locked {
+                plan.changes.push(Change::SetBranchSideLocked {
                     node,
-                    parent: n.branch_parent,
-                    sibling_order: n.sibling_order,
-                    side: Some(side),
+                    locked: false,
                 });
-                if n.branch_side_locked {
-                    plan.changes.push(Change::SetBranchSideLocked {
-                        node,
-                        locked: false,
-                    });
-                }
             }
         }
     }
@@ -842,16 +877,20 @@ pub(crate) fn finish(
             .iter()
             .filter_map(|p| source.node(p.node).map(|n| (n.id, n.pos))),
     );
-    let options = LayoutApplyOptions::geometry().with_edge_routes(policy.compute_edge_routes);
+    let options = LayoutApplyOptions::geometry()
+        .with_edge_routes(policy.compute_edge_routes)
+        .with_persist_resolved_sides(persist);
     for p in &mut plan.create_nodes {
-        if (policy.balance_on_first_attach || rebalance)
-            && let Some(&side) = result.resolved_sides.get(&p.spec.id)
-        {
+        if persist && let Some(&side) = result.resolved_sides.get(&p.spec.id) {
             p.branch_side = side;
         }
     }
     let changes = result.into_changes(source, &options);
     plan.changes.extend(changes);
+    Ok(())
+}
+
+fn finalize_placements(plan: &mut MindmapPlan) {
     // The last placement wins, including fitted frames outside the branch tree.
     let mut placed = FxHashSet::default();
     for change in plan.changes.iter_mut().rev() {
@@ -871,5 +910,4 @@ pub(crate) fn finish(
             p.pos = pos;
         }
     }
-    Ok(())
 }

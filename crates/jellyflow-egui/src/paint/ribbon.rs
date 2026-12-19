@@ -122,21 +122,24 @@ struct Edge {
     fade: u32,
 }
 
-fn vertex(mesh: &mut Mesh, pos: Pos2, color: Color32) -> u32 {
+fn vertex(mesh: &mut Mesh, pos: Pos2, color: Color32) -> Option<u32> {
+    if !pos.is_finite() {
+        return None;
+    }
     let index = mesh.vertices.len() as u32;
     mesh.colored_vertex(pos, color);
-    index
+    Some(index)
 }
 
 impl Stop {
-    fn edge(self, mesh: &mut Mesh, direction: Vec2, fringe: f32) -> Edge {
-        let core = vertex(mesh, self.pos + direction * self.radius, self.color);
+    fn edge(self, mesh: &mut Mesh, direction: Vec2, fringe: f32) -> Option<Edge> {
+        let core = vertex(mesh, self.pos + direction * self.radius, self.color)?;
         let fade = vertex(
             mesh,
             self.pos + direction * (self.radius + fringe),
             Color32::TRANSPARENT,
-        );
-        Edge { core, fade }
+        )?;
+        Some(Edge { core, fade })
     }
 }
 
@@ -153,7 +156,14 @@ fn segment(mesh: &mut Mesh, [a, b]: [Edge; 2], [c, d]: [Edge; 2]) {
 }
 
 // Include the exact boundary vertices so both the fill and AA share edges with the quads.
-fn arc(mesh: &mut Mesh, stop: Stop, fringe: f32, anchor: u32, ends: [Edge; 2], angle: f32) {
+fn arc(
+    mesh: &mut Mesh,
+    stop: Stop,
+    fringe: f32,
+    anchor: u32,
+    ends: [Edge; 2],
+    angle: f32,
+) -> Option<()> {
     let [start, end] = ends;
     let direction = (mesh.vertices[start.core as usize].pos - stop.pos).normalized();
     let steps = (angle.abs() * (stop.radius + fringe).sqrt() * 1.6)
@@ -165,7 +175,7 @@ fn arc(mesh: &mut Mesh, stop: Stop, fringe: f32, anchor: u32, ends: [Edge; 2], a
             end
         } else {
             let (sin, cos) = (angle * i as f32 / steps as f32).sin_cos();
-            stop.edge(mesh, direction * cos - direction.rot90() * sin, fringe)
+            stop.edge(mesh, direction * cos - direction.rot90() * sin, fringe)?
         };
         let (a, b) = if angle > 0. {
             (prev, next)
@@ -176,6 +186,7 @@ fn arc(mesh: &mut Mesh, stop: Stop, fringe: f32, anchor: u32, ends: [Edge; 2], a
         feather(mesh, a, b);
         prev = next;
     }
+    Some(())
 }
 
 fn endpoint(
@@ -184,27 +195,32 @@ fn endpoint(
     outward: Vec2,
     cap: StrokeCap,
     fringe: f32,
-) -> [Edge; 2] {
+) -> Option<[Edge; 2]> {
     if cap == StrokeCap::Square {
         stop.pos += outward * stop.radius;
     }
-    let sides = [outward.rot90(), -outward.rot90()].map(|dir| stop.edge(mesh, dir, fringe));
+    let sides = [
+        stop.edge(mesh, outward.rot90(), fringe)?,
+        stop.edge(mesh, -outward.rot90(), fringe)?,
+    ];
     if cap == StrokeCap::Round {
-        let center = vertex(mesh, stop.pos, stop.color);
-        arc(mesh, stop, fringe, center, sides, std::f32::consts::PI);
+        let center = vertex(mesh, stop.pos, stop.color)?;
+        arc(mesh, stop, fringe, center, sides, std::f32::consts::PI)?;
     } else {
-        let [a, b] = sides.map(|side| {
+        let mut fringe_edge = |side: Edge| {
             let p = mesh.vertices[side.core as usize].pos + outward * fringe;
-            Edge {
+            Some(Edge {
                 core: side.core,
-                fade: vertex(mesh, p, Color32::TRANSPARENT),
-            }
-        });
+                fade: vertex(mesh, p, Color32::TRANSPARENT)?,
+            })
+        };
+        let a = fringe_edge(sides[0])?;
+        let b = fringe_edge(sides[1])?;
         feather(mesh, a, b);
         mesh.add_triangle(a.core, sides[0].fade, a.fade);
         mesh.add_triangle(b.core, b.fade, sides[1].fade);
     }
-    sides
+    Some(sides)
 }
 
 // When adjacent inner offsets cross, remove the reversed interval from
@@ -238,6 +254,9 @@ fn inner_joins(run: &[Stop], fringe: f32) -> Vec<Join> {
                     return b.pos;
                 }
                 let p = a.pos - prev.rot90() * (sign * (a.radius + extra));
+                if turn.abs() <= 1e-6 {
+                    return p;
+                }
                 if first == i {
                     return p - prev * ((a.radius + extra) * turn.abs() / (1. + dot));
                 }
@@ -281,6 +300,20 @@ fn inner_joins(run: &[Stop], fringe: f32) -> Vec<Join> {
 }
 
 fn strip(mesh: &mut Mesh, run: &[Stop], cap: StrokeCap, halo: Option<crate::EdgeHalo>) {
+    let vertices = mesh.vertices.len();
+    let indices = mesh.indices.len();
+    if try_strip(mesh, run, cap, halo).is_none() {
+        mesh.vertices.truncate(vertices);
+        mesh.indices.truncate(indices);
+    }
+}
+
+fn try_strip(
+    mesh: &mut Mesh,
+    run: &[Stop],
+    cap: StrokeCap,
+    halo: Option<crate::EdgeHalo>,
+) -> Option<()> {
     let fringe = halo.map_or(AA, |h| h.width_px);
     let layer = |mut stop: Stop| {
         if let Some(h) = halo {
@@ -289,12 +322,12 @@ fn strip(mesh: &mut Mesh, run: &[Stop], cap: StrokeCap, halo: Option<crate::Edge
         stop
     };
     let mut tangent = (run[1].pos - run[0].pos).normalized();
-    let [b, a] = endpoint(mesh, layer(run[0]), -tangent, cap, fringe);
+    let [b, a] = endpoint(mesh, layer(run[0]), -tangent, cap, fringe)?;
     let mut start = [a, b];
     for join in inner_joins(run, fringe) {
         let anchor = Edge {
-            core: vertex(mesh, join.core, layer(run[join.first]).color),
-            fade: vertex(mesh, join.fade, Color32::TRANSPARENT),
+            core: vertex(mesh, join.core, layer(run[join.first]).color)?,
+            fade: vertex(mesh, join.fade, Color32::TRANSPARENT)?,
         };
         let outer = usize::from(join.sign < 0.);
         for i in join.first..=join.last {
@@ -305,11 +338,11 @@ fn strip(mesh: &mut Mesh, run: &[Stop], cap: StrokeCap, halo: Option<crate::Edge
             let from = tangent.rot90() * join.sign;
             let to = next.rot90() * join.sign;
             let mut end = [anchor; 2];
-            end[outer] = stop.edge(mesh, from, fringe);
+            end[outer] = stop.edge(mesh, from, fringe)?;
             segment(mesh, start, end);
             start = end;
             if turn != 0. || dot < 0. {
-                start[outer] = stop.edge(mesh, to, fringe);
+                start[outer] = stop.edge(mesh, to, fringe)?;
                 arc(
                     mesh,
                     stop,
@@ -317,13 +350,14 @@ fn strip(mesh: &mut Mesh, run: &[Stop], cap: StrokeCap, halo: Option<crate::Edge
                     anchor.core,
                     [end[outer], start[outer]],
                     turn.atan2(dot),
-                );
+                )?;
             }
             tangent = next;
         }
     }
-    let end = endpoint(mesh, layer(run[run.len() - 1]), tangent, cap, fringe);
+    let end = endpoint(mesh, layer(run[run.len() - 1]), tangent, cap, fringe)?;
     segment(mesh, start, end);
+    Some(())
 }
 
 pub(super) fn trunk(a: Pos2, b: Pos2, stroke: Stroke) -> Shape {

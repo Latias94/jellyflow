@@ -493,6 +493,8 @@ pub trait GraphCommandTarget: GraphSource {
 pub enum StoreError {
     #[error("missing node {0}")]
     MissingNode(NodeId),
+    #[error("edit would break the branch summary on node {0}")]
+    InvalidSummary(NodeId),
     #[error("missing port {0}")]
     MissingPort(PortId),
     #[error("missing edge {0}")]

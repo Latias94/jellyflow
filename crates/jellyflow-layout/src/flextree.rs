@@ -597,7 +597,9 @@ impl SummaryGroups {
             let node = input.nodes[child as usize];
             members.push(child);
             *weight += weights[child as usize];
-            if self.ranges.contains_key(&child) || node.branch_side == BranchSide::Auto {
+            if node.branch_side == BranchSide::Auto
+                || (self.ranges.contains_key(&child) && !node.branch_side_locked)
+            {
                 continue;
             }
             if node.branch_side_locked {
@@ -638,6 +640,48 @@ impl SummaryGroups {
             }
         }
         Ok(())
+    }
+
+    fn pack_outline(
+        &self,
+        parent: u32,
+        children: &[u32],
+        slots: &mut [Slot],
+        options: &TreeOptions,
+        work: &mut WorkBudget,
+    ) -> Result<Bounds, LayoutError> {
+        let mut bounds = slots[parent as usize].bounds;
+        let left = bounds.min.x + f64::from(options.rank_gap);
+        for &child in children {
+            if self.ranges.contains_key(&child) {
+                continue;
+            }
+            let slot = &mut slots[child as usize];
+            slot.position = Point64::new(
+                left - slot.bounds.min.x,
+                bounds.max.y + f64::from(options.node_gap) - slot.bounds.min.y,
+            );
+            bounds.include(slot.bounds, slot.position);
+        }
+        // Place summaries only after the ordinary rows have their final offsets.
+        for &owner in children {
+            let Some(targets) = self.ranges.get(&owner) else {
+                continue;
+            };
+            work.charge(targets.len())?;
+            let mut span = Bounds::EMPTY;
+            for &target in targets {
+                let slot = slots[target as usize];
+                span.include(slot.bounds, slot.position);
+            }
+            let slot = &mut slots[owner as usize];
+            slot.position = Point64::new(
+                bounds.max.x + f64::from(options.summary_gap) - slot.bounds.min.x,
+                (span.min.y + span.max.y) * 0.5,
+            );
+            bounds.include(slot.bounds, slot.position);
+        }
+        Ok(bounds)
     }
 
     fn pack_wing(
@@ -873,6 +917,16 @@ impl FlexTreeScratch {
                         .collect();
                     if children.is_empty() {
                         continue;
+                    }
+                    if mode == TreeMode::IndentOutline {
+                        bounds = groups.pack_outline(
+                            index,
+                            &children,
+                            &mut self.slots,
+                            options,
+                            work,
+                        )?;
+                        break;
                     }
                     groups.pack_wing(&children, mode, &mut self.slots, input, options, work)?;
                     let vertical = matches!(mode, TreeMode::TopDown | TreeMode::BottomUp);

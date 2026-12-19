@@ -7,6 +7,7 @@ use jellyflow::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ArrowDirection {
     Left,
     Right,
@@ -69,9 +70,8 @@ pub fn navigate_branch(
         );
     }
     let mut children = view
-        .branch_children(Some(current))
-        .iter()
-        .copied()
+        .outline_children(current)
+        .into_iter()
         .filter(|&id| view.is_node_effectively_visible(id));
     // A new zone may grow along the incoming or sibling axis. Prefer an
     // actual child on that axis, then fall back to the parent zone.
@@ -95,10 +95,13 @@ pub fn navigate_branch(
     if handle == incoming.growth_handle {
         return None;
     }
+    let siblings = parent.map_or_else(
+        || view.branch_children(None).to_vec(),
+        |id| view.outline_children(id),
+    );
     adjacent(
-        view.branch_children(parent)
-            .iter()
-            .copied()
+        siblings
+            .into_iter()
             .filter(|&id| {
                 view.is_node_effectively_visible(id) && (!split || index.side_of(id) == wing)
             })

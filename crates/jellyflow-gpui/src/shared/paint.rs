@@ -282,9 +282,20 @@ pub(super) fn edge_flags(id: ViewEdgeId, presentation: &InteractionPresentation)
     }
 }
 
+const MAX_STROKE_WIDTH_PX: f32 = 256.0;
+
+fn default_edge_width(appearance: &CanvasAppearance, zoom: f32) -> f32 {
+    let width = positive(Some(appearance.edge_stroke_width)).unwrap_or(2.0);
+    (width * zoom.sqrt()).clamp(1.25, 4.5)
+}
+
+fn scaled_width(width: f32, zoom: f32) -> f32 {
+    (width * zoom.sqrt()).clamp(f32::MIN_POSITIVE, MAX_STROKE_WIDTH_PX)
+}
+
 fn edge_base_width(style: EdgeStyle, zoom: f32, fallback: f32) -> f32 {
     positive(style.stroke_width).map_or(fallback, |width| {
-        let scaled = width * zoom.sqrt();
+        let scaled = scaled_width(width, zoom);
         if positive(style.end_width).is_some() {
             scaled
         } else {
@@ -295,7 +306,7 @@ fn edge_base_width(style: EdgeStyle, zoom: f32, fallback: f32) -> f32 {
 
 fn resting_width(kind: EdgeKind, width: f32) -> f32 {
     if kind == EdgeKind::Structural {
-        width * 1.15
+        (width * 1.15).min(MAX_STROKE_WIDTH_PX)
     } else {
         width
     }
@@ -385,7 +396,7 @@ pub(super) fn paint_edges(
     if !viewport.is_valid() {
         return false;
     }
-    let base_width = (appearance.edge_stroke_width * viewport.zoom.sqrt()).clamp(1.25, 4.5);
+    let base_width = default_edge_width(appearance, viewport.zoom);
     let mut any_animated = false;
 
     let style = |item: &EdgePaintItem| {
@@ -618,8 +629,10 @@ fn styled_wire(
         style: custom_style,
         color,
         target: target_color,
-        width: stroke_width,
-        end_width: positive(taper.map(|w| w * zoom.sqrt() * (stroke_width / edge_base_width))),
+        width: stroke_width.min(MAX_STROKE_WIDTH_PX),
+        end_width: taper.map(|w| {
+            (scaled_width(w, zoom) * (stroke_width / edge_base_width)).min(MAX_STROKE_WIDTH_PX)
+        }),
         halo,
         dash,
         phase: dash_phase,
@@ -1466,10 +1479,9 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         } else {
             custom_style.target_color
         };
-        let stroke_width = custom_style
-            .stroke_width
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .unwrap_or(2.6);
+        let stroke_width = positive(custom_style.stroke_width)
+            .unwrap_or(2.6)
+            .min(MAX_STROKE_WIDTH_PX);
         let default_dash = if valid == Some(true) {
             None
         } else {
@@ -1497,7 +1509,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
             color,
             target: target_color,
             width: stroke_width,
-            end_width: positive(custom_style.end_width),
+            end_width: positive(custom_style.end_width).map(|width| width.min(MAX_STROKE_WIDTH_PX)),
             halo: Some(EdgeHalo::new(
                 Hsla {
                     a: color.a * 0.24,

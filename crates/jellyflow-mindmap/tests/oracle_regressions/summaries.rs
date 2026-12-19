@@ -312,3 +312,56 @@ fn connector_override_and_reset_preserve_positions() {
         },
     );
 }
+
+#[test]
+fn radial_summary_shares_its_targets_ring() {
+    let mut store = GraphStore::new(summarized());
+    let policy = MindmapPolicy::default()
+        .with_layout_strategy(MindmapLayoutStrategy::Radial(Default::default()));
+    let plan = plan_mindmap_command(
+        &store,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        &tidy(),
+    )
+    .unwrap();
+    let distance = |i| {
+        let d = plan.preview_positions[&id(i)] - plan.preview_positions[&id(1)];
+        d.x.hypot(d.y)
+    };
+    assert!((distance(6) - distance(2)).abs() < 0.001);
+    assert!(distance(7) > distance(6));
+    apply_mindmap_command(
+        &mut store,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        &tidy(),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(
+        store.node(id(6)).unwrap().pos,
+        plan.preview_positions[&id(6)]
+    );
+    store.graph().validate().unwrap();
+}
+
+#[test]
+fn navigation_visits_visible_summaries_in_outline_order() {
+    use ArrowDirection::*;
+    let mut graph = summarized();
+    graph.nodes.get_mut(&id(1)).unwrap().branch_layout = Some(Mode::Right);
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    let policy = MindmapPolicy::default();
+    let go = |i, dir| navigate_branch(&graph, &view, &policy, id(i), dir);
+    assert_eq!(go(1, Right), Some(id(2)));
+    assert_eq!(go(4, Down), Some(id(6)));
+    assert_eq!(go(5, Up), Some(id(6)));
+    assert_eq!(go(6, Left), Some(id(1)));
+    assert_eq!(go(6, Right), Some(id(7)));
+    view.set_view_collapsed(&graph, id(1), Some(true));
+    assert_eq!(navigate_branch(&graph, &view, &policy, id(1), Right), None);
+}

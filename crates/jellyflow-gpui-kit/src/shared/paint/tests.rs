@@ -475,3 +475,52 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
         }
     }
 }
+
+#[test]
+fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
+    let (_, plan, _, _) = mixed_branches();
+    let bracket = &plan.summary_brackets[0];
+    let zoom = 4.;
+    for invalid in [f32::NAN, f32::INFINITY, -1., 0.] {
+        let appearance = CanvasAppearance::default().with_edge_stroke_width(invalid);
+        let base = default_edge_width(&appearance, zoom);
+        assert_eq!(base, 4.);
+        for style in [
+            EdgeStyle::default(),
+            EdgeStyle::default().with_taper(f32::MAX, f32::MAX),
+        ] {
+            let (wire, _) = styled_wire(
+                StrokeState::bracket(bracket),
+                style,
+                &appearance,
+                zoom,
+                base,
+                0.,
+            );
+            assert!(wire.width > 0. && wire.width <= MAX_STROKE_WIDTH_PX);
+            if style.end_width.is_some() {
+                assert_eq!(wire.end_width, Some(MAX_STROKE_WIDTH_PX));
+            }
+            let run = [
+                (pt(0., 0.), 0.),
+                (pt(400., 0.), 400.),
+                (pt(400., 400.), 800.),
+            ];
+            let mut points = Vec::new();
+            ribbon_runs(
+                &run,
+                StrokeCap::Round,
+                |d| wire.radius_at(d, 800., 0.),
+                |sections| {
+                    points.extend(ribbon_outline(sections));
+                },
+            );
+            assert!(!points.is_empty());
+            assert!(
+                points
+                    .iter()
+                    .all(|p| p.x.as_f32().is_finite() && p.y.as_f32().is_finite())
+            );
+        }
+    }
+}

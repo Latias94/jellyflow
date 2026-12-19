@@ -570,7 +570,8 @@ impl BranchSummary {
         }
     }
 
-    pub(crate) fn valid_range(&self, owner: NodeId, source: &dyn crate::GraphSource) -> bool {
+    /// Checks target membership, wing compatibility and sibling contiguity.
+    pub fn valid_range(&self, owner: NodeId, source: &dyn crate::GraphSource) -> bool {
         if self.parent == owner || self.targets.is_empty() || source.node(self.parent).is_none() {
             return false;
         }

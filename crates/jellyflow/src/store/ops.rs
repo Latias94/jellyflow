@@ -329,12 +329,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             prepared_ports.push(port);
         }
 
+        let parent = node.branch_parent;
         let op = UndoOp::AddSubgraph {
             nodes: vec![node],
             ports: prepared_ports,
             edges: Vec::new(),
         };
-        self.apply_redo_op(&op);
+        let op = self.apply_branch_edit(op, parent, None)?;
         Ok((id, op))
     }
 
@@ -499,51 +500,48 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok(())
     }
 
-    fn with_summary_cleanup(
-        &self,
+    fn apply_delete_with_summaries(
+        &mut self,
         removed: &BTreeSet<NodeId>,
         op: UndoOp<N, E, P>,
     ) -> UndoOp<N, E, P> {
         let mut affected = BTreeSet::new();
         for &id in removed {
-            self.for_each_summary_for_target(id, &mut |owner| {
+            let mut collect = |owner| {
                 affected.insert(owner);
-            });
-            if matches!(op, UndoOp::Delete { .. }) {
-                self.for_each_branch_summary_child(id, &mut |owner| {
+            };
+            self.for_each_summary_for_target(id, &mut collect);
+            self.for_each_branch_summary_child(id, &mut collect);
+        }
+        if let UndoOp::Delete {
+            reparented_branches,
+            ..
+        } = &op
+        {
+            let parents: BTreeSet<_> = reparented_branches.iter().filter_map(|r| r.2).collect();
+            for parent in parents {
+                self.for_each_branch_summary_child(parent, &mut |owner| {
                     affected.insert(owner);
                 });
             }
         }
-        let mut ops = Vec::new();
+        self.apply_redo_op(&op);
+        let mut repairs = Vec::new();
         for node in affected.difference(removed).copied() {
-            let before = self.graph.nodes[&node].branch_summary.clone();
+            let before = self.graph.nodes[&node].branch_summary.as_ref().unwrap();
             let mut after = before.clone();
-            if let Some(summary) = &mut after {
-                summary.targets.retain(|target| !removed.contains(target));
-                if summary.targets.is_empty()
-                    || (matches!(op, UndoOp::Delete { .. }) && removed.contains(&summary.parent))
-                {
-                    after = None;
-                }
+            after.targets.retain(|target| !removed.contains(target));
+            // Deletion is infallible. Detach a range split by a promoted child.
+            let after = after.valid_range(node, self).then_some(after);
+            if after.as_ref() != Some(before) {
+                repairs.push(UndoOp::SetBranchSummary {
+                    node,
+                    before: Some(before.clone()),
+                    after,
+                });
             }
-            ops.push(UndoOp::SetBranchSummary {
-                node,
-                before,
-                after,
-            });
         }
-        if ops.is_empty() {
-            return op;
-        }
-        ops.push(op);
-        UndoOp::Batch {
-            ops,
-            revisions: super::history::RevisionChanges {
-                topology: true,
-                ..Default::default()
-            },
-        }
+        self.apply_summary_repairs(op, repairs)
     }
 
     pub(super) fn exec_reparent_branch(
@@ -591,17 +589,68 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             new_order,
             new_side,
         };
-        let op = if old_parent != new_parent
-            || (new_side != BranchSide::Auto
-                && old_side != BranchSide::Auto
-                && new_side != old_side)
-        {
-            self.with_summary_cleanup(&BTreeSet::from([node_id]), op)
-        } else {
-            op
-        };
+        let parents = old_parent
+            .into_iter()
+            .chain(new_parent.filter(|_| new_parent != old_parent));
+        self.apply_branch_edit(op, parents, Some(node_id)).map(Some)
+    }
+
+    // Check the updated index before publishing any history or revisions. Defer
+    // all repairs until every affected range has passed, even for overlapping ranges.
+    fn apply_branch_edit(
+        &mut self,
+        op: UndoOp<N, E, P>,
+        parents: impl IntoIterator<Item = NodeId>,
+        moved: Option<NodeId>,
+    ) -> Result<UndoOp<N, E, P>, StoreError> {
         self.apply_redo_op(&op);
-        Ok(Some(op))
+        let mut repairs = Vec::new();
+        for parent in parents {
+            let Some(owners) = self.index.summary_children_by_parent.get(&parent) else {
+                continue;
+            };
+            for &node in owners {
+                let summary = self.graph.nodes[&node].branch_summary.as_ref().unwrap();
+                if summary.valid_range(node, self) {
+                    continue;
+                }
+                let mut after = summary.clone();
+                after.targets.retain(|&id| Some(id) != moved);
+                if after.targets.len() == summary.targets.len()
+                    || (!after.targets.is_empty() && !after.valid_range(node, self))
+                {
+                    self.apply_undo_op(&op);
+                    return Err(StoreError::InvalidSummary(node));
+                }
+                repairs.push(UndoOp::SetBranchSummary {
+                    node,
+                    before: Some(summary.clone()),
+                    after: (!after.targets.is_empty()).then_some(after),
+                });
+            }
+        }
+        Ok(self.apply_summary_repairs(op, repairs))
+    }
+
+    fn apply_summary_repairs(
+        &mut self,
+        op: UndoOp<N, E, P>,
+        mut repairs: Vec<UndoOp<N, E, P>>,
+    ) -> UndoOp<N, E, P> {
+        if repairs.is_empty() {
+            return op;
+        }
+        for repair in &repairs {
+            self.apply_redo_op(repair);
+        }
+        repairs.insert(0, op);
+        UndoOp::Batch {
+            ops: repairs,
+            revisions: super::history::RevisionChanges {
+                topology: true,
+                ..Default::default()
+            },
+        }
     }
 
     pub(super) fn exec_reorder_siblings(
@@ -639,8 +688,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             return Ok(None);
         }
         let op = UndoOp::ReorderSiblings { parent, records };
-        self.apply_redo_op(&op);
-        Ok(Some(op))
+        self.apply_branch_edit(op, parent, None).map(Some)
     }
 
     pub(super) fn exec_set_container(
@@ -1109,8 +1157,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             reparented_branches,
             reparented_containers,
         };
-        let op = self.with_summary_cleanup(&removable_nodes, op);
-        self.apply_redo_op(&op);
+        let op = self.apply_delete_with_summaries(&removable_nodes, op);
         (summary, Some(op))
     }
 }
