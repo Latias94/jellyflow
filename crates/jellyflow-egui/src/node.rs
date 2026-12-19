@@ -1,8 +1,8 @@
 use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
 use jellyflow::{
     CanvasEvent, CanvasPoint, CanvasRect, CanvasSize, ChangeBatch, CommitError, EdgeAnchor, EdgeId,
-    EdgeKind, EdgeLabelItem, HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId,
-    NodeLayoutItem, PortId, PortMeasurement, ViewportTransform,
+    EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, MeasuredPort, MiniMapNodeRect,
+    NodeEmphasis, NodeId, NodeLayoutItem, PortId, PortMeasurement, ViewportTransform,
 };
 
 use crate::input::WidgetRegions;
@@ -14,6 +14,8 @@ pub struct NodeRenderContext<'a> {
     pub zoom: f32,
     pub viewport: ViewportTransform,
     pub rect: Rect,
+    pub(crate) hovered_connect_side: Option<HandlePosition>,
+    pub(crate) is_connection_target: bool,
     pub(crate) editing: bool,
     pub(crate) is_dragged: bool,
     pub(crate) is_drag_root: bool,
@@ -32,6 +34,14 @@ impl NodeRenderContext<'_> {
 
     pub const fn emphasis(&self) -> NodeEmphasis {
         self.item.emphasis
+    }
+
+    pub const fn hovered_connect_side(&self) -> Option<HandlePosition> {
+        self.hovered_connect_side
+    }
+
+    pub const fn is_connection_target(&self) -> bool {
+        self.is_connection_target
     }
 
     pub const fn is_editing(&self) -> bool {
@@ -179,12 +189,53 @@ impl NodeRenderContext<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StrokeCap {
+    #[default]
+    Round,
+    Butt,
+    Square,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeHalo {
+    pub color: Color32,
+    pub width_px: f32,
+}
+
+impl EdgeHalo {
+    pub const fn new(color: Color32, width_px: f32) -> Self {
+        Self { color, width_px }
+    }
+    pub const fn with_color(mut self, value: Color32) -> Self {
+        self.color = value;
+        self
+    }
+
+    pub const fn with_width_px(mut self, value: f32) -> Self {
+        self.width_px = value;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeStyle {
     pub color: Option<Color32>,
     pub target_color: Option<Color32>,
     pub width: Option<f32>,
+    pub end_width: Option<f32>,
+    /// Inherit the selection/hover glow, suppress it, or supply a custom halo.
+    pub halo: Option<Option<EdgeHalo>>,
+    pub line_cap: Option<StrokeCap>,
+    pub source_marker: Option<EdgeMarkerKind>,
+    pub target_marker: Option<EdgeMarkerKind>,
+    pub marker_scale: Option<f32>,
+    pub marker_color: Option<Color32>,
+    pub source_backoff_px: f32,
+    pub target_backoff_px: f32,
     /// `None` inherits the canvas style, `Some(None)` forces a solid stroke.
     pub dash: Option<Option<(f32, f32)>>,
     pub animated: bool,
@@ -192,6 +243,51 @@ pub struct EdgeStyle {
 }
 
 impl EdgeStyle {
+    pub const fn with_taper(mut self, start_width: f32, end_width: f32) -> Self {
+        self.width = Some(start_width);
+        self.end_width = Some(end_width);
+        self
+    }
+
+    pub const fn with_halo(mut self, halo: EdgeHalo) -> Self {
+        self.halo = Some(Some(halo));
+        self
+    }
+    pub const fn without_halo(mut self) -> Self {
+        self.halo = Some(None);
+        self
+    }
+    pub const fn with_endpoint_backoff(mut self, source_px: f32, target_px: f32) -> Self {
+        self.source_backoff_px = source_px;
+        self.target_backoff_px = target_px;
+        self
+    }
+
+    pub const fn with_line_cap(mut self, value: StrokeCap) -> Self {
+        self.line_cap = Some(value);
+        self
+    }
+
+    pub const fn with_source_marker(mut self, value: EdgeMarkerKind) -> Self {
+        self.source_marker = Some(value);
+        self
+    }
+
+    pub const fn with_target_marker(mut self, value: EdgeMarkerKind) -> Self {
+        self.target_marker = Some(value);
+        self
+    }
+
+    pub const fn with_marker_scale(mut self, value: f32) -> Self {
+        self.marker_scale = Some(value);
+        self
+    }
+
+    pub const fn with_marker_color(mut self, value: Color32) -> Self {
+        self.marker_color = Some(value);
+        self
+    }
+
     pub const fn with_color(mut self, color: Color32) -> Self {
         self.color = Some(color);
         self
@@ -248,9 +344,15 @@ pub enum EdgeStyleTarget {
 pub struct MiniMapNodeStyle {
     pub fill: Option<Color32>,
     pub border: Option<Color32>,
+    pub accent_bar: Option<Color32>,
 }
 
 impl MiniMapNodeStyle {
+    pub const fn with_accent_bar(mut self, value: Color32) -> Self {
+        self.accent_bar = Some(value);
+        self
+    }
+
     pub const fn with_fill(mut self, color: Color32) -> Self {
         self.fill = Some(color);
         self
@@ -291,6 +393,15 @@ pub struct EdgeLabelContext {
     pub item: EdgeLabelItem,
     pub rect: Rect,
     pub zoom: f32,
+}
+
+impl EdgeLabelContext {
+    pub const fn tangent(&self) -> CanvasPoint {
+        self.item.tangent
+    }
+    pub const fn kind(&self) -> EdgeKind {
+        self.item.kind
+    }
 }
 
 #[derive(Debug, Clone)]

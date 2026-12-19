@@ -1,3 +1,5 @@
+mod ribbon;
+
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
@@ -9,7 +11,8 @@ use jellyflow::{
 };
 
 use crate::{
-    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, GridStyle,
+    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeHalo, EdgeStyle,
+    EdgeStyleTarget, FlowCanvasCallbacks, GridStyle,
 };
 
 #[derive(Clone, Copy)]
@@ -54,45 +57,169 @@ impl Projection {
 pub(crate) fn background(painter: &Painter, projection: Projection, appearance: CanvasAppearance) {
     let rect = painter.clip_rect();
     painter.rect_filled(rect, 0, appearance.theme.background);
-    let mut step = appearance.grid_spacing * projection.viewport.zoom;
-    let Some(origin) = projection.canvas(CanvasPoint::default()) else {
-        return;
+    let spacing = appearance.grid_spacing;
+    let pattern = appearance.background.map_or_else(
+        || match appearance.grid {
+            GridStyle::None => BackgroundPattern::None,
+            GridStyle::Dots => BackgroundPattern::Dots {
+                spacing,
+                radius: 1.0,
+                major_every: 0,
+                major_radius: 1.0,
+            },
+            GridStyle::Lines => BackgroundPattern::Lines {
+                spacing,
+                width: 1.0,
+                major_every: 0,
+                major_width: 1.0,
+            },
+            GridStyle::Cross => BackgroundPattern::Cross {
+                spacing,
+                arm_length: 2.0,
+                width: 1.0,
+                major_every: 0,
+            },
+        },
+        |bg| bg.pattern,
+    );
+    let spacing = match pattern {
+        BackgroundPattern::None => 0.0,
+        BackgroundPattern::Dots { spacing, .. }
+        | BackgroundPattern::Lines { spacing, .. }
+        | BackgroundPattern::Cross { spacing, .. } => spacing,
     };
-    if appearance.grid == GridStyle::None || !step.is_finite() || step <= 0.0 {
+    let step = spacing * projection.viewport.zoom;
+    if step.is_finite()
+        && step > 0.0
+        && let Some(origin) = projection.canvas(CanvasPoint::default())
+    {
+        let layer =
+            |step, alpha| grid_layer(painter, origin, pattern, appearance.theme, step, alpha);
+        if appearance.background.is_some_and(|bg| bg.fade_at_low_zoom) && step < 16.0 {
+            // Cross-fade adjacent powers of two without changing the world origin.
+            let level = (16.0 / step).log2();
+            let fine = step * level.floor().exp2();
+            let t = level.fract();
+            let weight = t * t * (3.0 - 2.0 * t);
+            layer(fine, 1.0 - weight);
+            layer(2.0 * fine, weight);
+        } else {
+            layer(step * (12.0 / step).ceil().max(1.0), 1.0);
+        }
+    }
+    if let Some(vignette) = appearance.background.and_then(|bg| bg.vignette) {
+        paint_vignette(painter, projection.rect, vignette);
+    }
+}
+
+fn grid_layer(
+    painter: &Painter,
+    origin: Pos2,
+    pattern: BackgroundPattern,
+    theme: CanvasTheme,
+    step: f32,
+    alpha: f32,
+) {
+    if !step.is_finite() || step < 1.0 || !(alpha > 0.0 && alpha <= 1.0) {
         return;
     }
-    if step < 12.0 {
-        step *= (12.0 / step).ceil();
-    }
-    let start = rect.min
-        + vec2(
-            (origin.x - rect.min.x).rem_euclid(step),
-            (origin.y - rect.min.y).rem_euclid(step),
-        );
-    let stroke = Stroke::new(1.0, appearance.theme.grid);
-    let xs = ((rect.right() - start.x) / step).floor() as i32;
-    let ys = ((rect.bottom() - start.y) / step).floor() as i32;
-    if appearance.grid == GridStyle::Lines {
-        for i in 0..=xs {
-            painter.vline(start.x + i as f32 * step, rect.y_range(), stroke);
+    let rect = painter.clip_rect();
+    let (every, minor, major) = match pattern {
+        BackgroundPattern::None => return,
+        BackgroundPattern::Lines {
+            width,
+            major_every,
+            major_width,
+            ..
+        } => (major_every, width, major_width),
+        BackgroundPattern::Dots {
+            radius,
+            major_every,
+            major_radius,
+            ..
+        } => (major_every, radius, major_radius),
+        BackgroundPattern::Cross {
+            width, major_every, ..
+        } => (major_every, width, width),
+    };
+    let ink = |is_major| {
+        let (size, color) = if is_major {
+            (major, theme.grid_major)
+        } else {
+            (minor, theme.grid)
+        };
+        Stroke::new(size, color.gamma_multiply(alpha))
+    };
+    // Use signed world indices so the major tier survives clipping and negative pans.
+    let ticks = |min: f32, max: f32, anchor: f32| {
+        let first = ((min - anchor) / step).ceil();
+        let start = anchor + first * step;
+        let count = ((max - min) / step).ceil() as usize;
+        (0..=count)
+            .map(move |i| {
+                let index = (first as i64).saturating_add(i as i64);
+                (
+                    start + i as f32 * step,
+                    every != 0 && index.rem_euclid(i64::from(every)) == 0,
+                )
+            })
+            .take_while(move |(pos, _)| *pos <= max)
+    };
+    let xs = ticks(rect.left(), rect.right(), origin.x);
+    let ys = ticks(rect.top(), rect.bottom(), origin.y);
+    if matches!(pattern, BackgroundPattern::Lines { .. }) {
+        for (x, major) in xs {
+            painter.vline(x, rect.y_range(), ink(major));
         }
-        for j in 0..=ys {
-            painter.hline(rect.x_range(), start.y + j as f32 * step, stroke);
+        for (y, major) in ys {
+            painter.hline(rect.x_range(), y, ink(major));
         }
         return;
     }
-    for i in 0..=xs {
-        for j in 0..=ys {
-            let point = start + vec2(i as f32 * step, j as f32 * step);
-            if appearance.grid == GridStyle::Cross {
+    for (x, mx) in xs {
+        for (y, my) in ys.clone() {
+            let point = pos2(x, y);
+            let stroke = ink(mx && my);
+            if let BackgroundPattern::Cross { arm_length, .. } = pattern {
                 for axis in [Vec2::X, Vec2::Y] {
-                    painter.line_segment([point - axis * 2.0, point + axis * 2.0], stroke);
+                    painter.line_segment(
+                        [point - axis * arm_length, point + axis * arm_length],
+                        stroke,
+                    );
                 }
             } else {
-                painter.circle_filled(point, 1.0, stroke.color);
+                painter.circle_filled(point, stroke.width, stroke.color);
             }
         }
     }
+}
+
+fn paint_vignette(painter: &Painter, rect: Rect, vignette: BackgroundVignette) {
+    let extent = vignette.extent_ratio.clamp(0.0, 0.5);
+    if !extent.is_finite() || extent == 0.0 {
+        return;
+    }
+    let inner = rect.shrink2(rect.size() * extent);
+    let mut mesh = egui::Mesh::default();
+    let edge = vignette
+        .color
+        .gamma_multiply(vignette.strength.clamp(0.0, 1.0));
+    for (r, color) in [(rect, edge), (inner, Color32::TRANSPARENT)] {
+        for corner in [
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+        ] {
+            mesh.colored_vertex(corner, color);
+        }
+    }
+    for i in 0..4 {
+        let next = (i + 1) % 4;
+        mesh.add_triangle(i, next, i + 4);
+        mesh.add_triangle(i + 4, next, next + 4);
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 pub(crate) struct EdgePainter {
@@ -141,7 +268,9 @@ impl EdgePainter {
             };
             let mut start = style.color.unwrap_or(default);
             let mut end = style.target_color.unwrap_or(start);
-            let mut width = style.width.unwrap_or(self.appearance.edge_width);
+            let base_width = style.width.unwrap_or(self.appearance.edge_width);
+            let mut width = base_width;
+            let mut opacity = 1.0;
             if presentation.cut_edges.contains(&item.edge) {
                 start = theme.cut;
                 end = start;
@@ -155,11 +284,24 @@ impl EdgePainter {
                 end = blend(end, theme.accent, 0.55);
                 width += if item.selected { 1.5 } else { 0.8 };
             } else if item.emphasis == NodeEmphasis::Dimmed {
-                start = start.gamma_multiply(0.27);
-                end = end.gamma_multiply(0.27);
+                opacity = self.appearance.chrome.dimmed_edge_opacity.clamp(0.0, 1.0);
+                start = start.gamma_multiply(opacity);
+                end = end.gamma_multiply(opacity);
             }
             let dashed = item.proxied || item.kind == EdgeKind::Reference || style.animated;
             let ink = Ink {
+                style,
+                halo: style
+                    .halo
+                    .unwrap_or_else(|| {
+                        (item.selected || item.hovered)
+                            .then(|| EdgeHalo::new(theme.accent.gamma_multiply(0.32), 4.0))
+                    })
+                    .map(|halo| halo.with_color(halo.color.gamma_multiply(opacity))),
+                marker_color: style
+                    .marker_color
+                    .map(|color| color.gamma_multiply(opacity)),
+                end_width: style.end_width.unwrap_or(base_width) + (width - base_width),
                 width,
                 start,
                 end,
@@ -217,6 +359,10 @@ impl EdgePainter {
             &mut shapes,
             path,
             Ink {
+                style,
+                halo: style.halo.flatten(),
+                marker_color: style.marker_color,
+                end_width: style.end_width.or(style.width).unwrap_or(2.0),
                 width: style.width.unwrap_or(2.0),
                 start: color,
                 end: if valid.is_some() {
@@ -234,7 +380,10 @@ impl EdgePainter {
     }
 
     fn path(&self, shapes: &mut Vec<Shape>, path: &EdgePath, ink: Ink) -> bool {
-        if !ink.width.is_finite() || ink.width <= 0.0 {
+        if !ink.width.is_finite()
+            || !ink.end_width.is_finite()
+            || ink.width.max(ink.end_width) <= 0.0
+        {
             return false;
         }
         let Some(options) = EdgeFlattenOptions::new(0.65).for_zoom(self.projection.viewport.zoom)
@@ -255,77 +404,63 @@ impl EdgePainter {
             })
             .collect();
         let total: f32 = segments.iter().map(|segment| segment.2).sum();
-        let dash = ink
-            .dash
-            .filter(|(on, off)| on.is_finite() && off.is_finite() && *on >= 1.0 && *off >= 1.0);
-        let phase = dash.map_or(0.0, |(on, off)| {
-            if ink.phase.is_finite() {
-                ink.phase.rem_euclid(f64::from(on + off)) as f32
-            } else {
-                0.0
-            }
-        });
-        let mut distance = 0.0;
-        let mut visible = false;
-        for &(from, to, length) in &segments {
-            let start = distance;
-            distance += length;
-            let Some((lo, hi)) = clip_segment(from, to, self.clip.expand(ink.width)) else {
+        let start = ink.style.source_backoff_px.max(0.0);
+        let end = total - ink.style.target_backoff_px.max(0.0);
+        if !total.is_finite() || start >= end {
+            return false;
+        }
+        let mut visible = ribbon::paint(
+            shapes,
+            self.clip,
+            &segments,
+            &ink,
+            start,
+            end - ink.target_backoff.max(0.0),
+        );
+        let scale = ink.style.marker_scale.unwrap_or(1.0);
+        if !scale.is_finite() || scale <= 0.0 {
+            return visible;
+        }
+        for (index, mut remaining, color, kind) in [
+            (0, start, ink.start, ink.style.source_marker),
+            (1, total - end, ink.end, ink.style.target_marker),
+        ] {
+            let kind = kind.unwrap_or(ink.markers[index]);
+            if kind == EdgeMarkerKind::None {
                 continue;
-            };
-            visible = true;
-            let mut cursor = length * lo;
-            let end = (length * hi).min(total - start - ink.target_backoff.max(0.0));
-            let gradient = ink.start != ink.end;
-            while cursor < end {
-                let (draw, run) = if let Some((on, off)) = dash {
-                    let progress = (start + cursor - phase).rem_euclid(on + off);
-                    if progress < on {
-                        (true, on - progress)
-                    } else {
-                        (false, on + off - progress)
-                    }
+            }
+            // Walk across short flattened segments to find the trimmed endpoint tangent.
+            for i in 0..segments.len() {
+                let (a, b, len) = segments[if index == 0 {
+                    i
                 } else {
-                    (true, end - cursor)
-                };
-                // Bound the color step even on a long straight segment.
-                let run = if gradient && draw {
-                    run.min((total / 48.0).max(3.0))
-                } else {
-                    run
-                };
-                let next = (cursor + run.max(0.01)).min(end);
-                if next <= cursor {
+                    segments.len() - 1 - i
+                }];
+                if remaining <= len {
+                    let (tip, inside) = if index == 0 { (a, b) } else { (b, a) };
+                    visible |= marker(
+                        shapes,
+                        self.clip,
+                        kind,
+                        tip.lerp(inside, remaining / len),
+                        tip - inside,
+                        ink.marker_color.unwrap_or(color),
+                        scale,
+                    );
                     break;
                 }
-                if draw {
-                    let color = blend(ink.start, ink.end, (start + (cursor + next) * 0.5) / total);
-                    shapes.push(Shape::line_segment(
-                        [from.lerp(to, cursor / length), from.lerp(to, next / length)],
-                        Stroke::new(ink.width, color),
-                    ));
-                }
-                cursor = next;
+                remaining -= len;
             }
-        }
-        if let Some(&(start, next, _)) = segments.first() {
-            visible |= marker(
-                shapes,
-                self.clip,
-                ink.markers[0],
-                start,
-                start - next,
-                ink.start,
-            );
-        }
-        if let Some(&(prev, end, _)) = segments.last() {
-            visible |= marker(shapes, self.clip, ink.markers[1], end, end - prev, ink.end);
         }
         visible
     }
 }
 
 struct Ink {
+    style: EdgeStyle,
+    halo: Option<EdgeHalo>,
+    marker_color: Option<Color32>,
+    end_width: f32,
     width: f32,
     start: Color32,
     end: Color32,
@@ -372,21 +507,23 @@ fn marker(
     tip: Pos2,
     direction: Vec2,
     color: Color32,
+    scale: f32,
 ) -> bool {
-    if kind == EdgeMarkerKind::None || !clip.expand(12.0).contains(tip) {
+    if kind == EdgeMarkerKind::None || !clip.expand(17.0 * scale).contains(tip) {
         return false;
     }
-    let unit = direction.normalized();
+    let unit = direction.normalized() * scale;
     let back = tip - unit * 9.0;
     let wing = vec2(-unit.y, unit.x) * 4.0;
     let shape = match kind {
-        EdgeMarkerKind::Arrow => {
-            Shape::line(vec![back + wing, tip, back - wing], Stroke::new(1.6, color))
-        }
+        EdgeMarkerKind::Arrow => Shape::line(
+            vec![back + wing, tip, back - wing],
+            Stroke::new(1.6 * scale, color),
+        ),
         EdgeMarkerKind::ArrowClosed => {
             Shape::convex_polygon(vec![tip, back + wing, back - wing], color, Stroke::NONE)
         }
-        EdgeMarkerKind::Circle => Shape::circle_filled(tip - unit * 3.5, 3.5, color),
+        EdgeMarkerKind::Circle => Shape::circle_filled(tip - unit * 3.5, 3.5 * scale, color),
         EdgeMarkerKind::Diamond => Shape::convex_polygon(
             vec![tip, back + wing, back - unit * 7.0, back - wing],
             color,
@@ -408,6 +545,14 @@ pub(crate) fn interaction(
 ) {
     let presentation = &frame.presentation;
     let theme = appearance.theme;
+    let chrome = appearance.chrome;
+    let scale = |target| {
+        if hovered == target {
+            chrome.handle_hover_scale.max(0.0)
+        } else {
+            1.0
+        }
+    };
     let accent = Stroke::new(1.0, theme.accent);
     for guide in &presentation.alignment_guides {
         let rect = painter.clip_rect();
@@ -429,9 +574,9 @@ pub(crate) fn interaction(
     {
         painter.rect(
             rect,
-            0,
+            chrome.marquee_corner_radius,
             theme.accent.gamma_multiply(0.15),
-            accent,
+            Stroke::new(chrome.marquee_border_width, theme.accent),
             StrokeKind::Inside,
         );
     }
@@ -471,7 +616,7 @@ pub(crate) fn interaction(
                 };
                 painter.rect(
                     rect,
-                    6,
+                    chrome.drop_side_badge_corner_radius,
                     fill_color,
                     Stroke::new(if badge.active { 1.8 } else { 1.2 }, border_color),
                     StrokeKind::Inside,
@@ -511,9 +656,9 @@ pub(crate) fn interaction(
                 {
                     painter.rect(
                         rect.expand(3.0),
-                        5,
+                        chrome.drop_ring_corner_radius,
                         theme.valid.gamma_multiply(0.12),
-                        Stroke::new(2.0, theme.valid),
+                        Stroke::new(chrome.drop_ring_border_width, theme.valid),
                         StrokeKind::Inside,
                     );
                     if drop.badge_rect.is_none() && !painted_side_badge {
@@ -536,7 +681,7 @@ pub(crate) fn interaction(
                 {
                     painter.rect(
                         rect,
-                        6,
+                        chrome.drop_side_badge_corner_radius,
                         theme.surface,
                         Stroke::new(1.5, theme.valid),
                         StrokeKind::Inside,
@@ -558,14 +703,14 @@ pub(crate) fn interaction(
                     let merge_col = theme.invalid;
                     painter.rect(
                         rect.expand(2.0),
-                        6,
+                        chrome.drop_merge_corner_radius,
                         merge_col.gamma_multiply(0.18),
                         Stroke::new(2.2, merge_col),
                         StrokeKind::Inside,
                     );
                     painter.rect_stroke(
                         rect.shrink(4.0),
-                        4,
+                        (chrome.drop_merge_corner_radius - 2.0).max(0.0),
                         Stroke::new(1.4, merge_col.gamma_multiply(0.85)),
                         StrokeKind::Inside,
                     );
@@ -578,7 +723,7 @@ pub(crate) fn interaction(
                 {
                     painter.rect(
                         rect.expand(3.0),
-                        7,
+                        chrome.drop_container_corner_radius,
                         theme.accent.gamma_multiply(0.12),
                         Stroke::new(2.0, theme.accent),
                         StrokeKind::Inside,
@@ -591,10 +736,16 @@ pub(crate) fn interaction(
     if appearance.show_resize_handles {
         for handle in &frame.resize_handles {
             painter.rect(
-                Rect::from_center_size(projection.screen(handle.screen_pos), Vec2::splat(7.0)),
-                1,
+                Rect::from_center_size(
+                    projection.screen(handle.screen_pos),
+                    Vec2::splat(
+                        2.0 * chrome.resize_handle_radius
+                            * scale(HitTarget::Resize(handle.node, handle.handle)),
+                    ),
+                ),
+                chrome.resize_handle_corner_radius,
                 theme.surface,
-                accent,
+                Stroke::new(chrome.resize_handle_border_width, theme.accent),
                 StrokeKind::Inside,
             );
         }
@@ -607,14 +758,20 @@ pub(crate) fn interaction(
             } else {
                 theme.surface
             };
-            painter.circle(center, 4.5, fill, accent);
+            painter.circle(
+                center,
+                chrome.bend_handle_radius * scale(HitTarget::Bend(handle.edge)),
+                fill,
+                accent,
+            );
         }
     }
     if appearance.show_reconnect_knobs {
         for knob in &frame.reconnect_knobs {
             painter.circle(
                 projection.screen(knob.screen_pos),
-                5.0,
+                chrome.reconnect_knob_radius
+                    * scale(HitTarget::Reconnect(knob.edge, knob.endpoint)),
                 theme.surface,
                 accent,
             );
@@ -625,7 +782,7 @@ pub(crate) fn interaction(
             painter,
             projection.screen(handle.screen_pos),
             handle.radius_px,
-            theme,
+            appearance,
             hovered == HitTarget::Connect(handle.node, handle.side),
         );
     }
@@ -648,17 +805,43 @@ pub(crate) fn interaction(
         let offset = connection
             .node_connect_handle_offset_px
             .max(hit_radius + 1.0);
-        connect_handle(painter, anchor + direction * offset, radius, theme, true);
+        connect_handle(
+            painter,
+            anchor + direction * offset,
+            radius,
+            appearance,
+            true,
+        );
     }
 }
 
-fn connect_handle(painter: &Painter, center: Pos2, radius: f32, theme: CanvasTheme, hot: bool) {
+fn connect_handle(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    appearance: CanvasAppearance,
+    hot: bool,
+) {
+    let theme = appearance.theme;
+    let chrome = appearance.chrome;
     let (radius, fill, ink) = if hot {
-        (radius + 2.0, theme.accent, theme.surface)
+        (
+            radius * chrome.handle_hover_scale.max(0.0),
+            theme.accent,
+            theme.surface,
+        )
     } else {
         (radius, theme.surface, theme.accent)
     };
-    painter.circle(center, radius, fill, Stroke::new(1.25, theme.accent));
+    painter.circle(
+        center,
+        radius,
+        fill,
+        Stroke::new(chrome.connect_handle_border_width, theme.accent),
+    );
+    if !chrome.connect_handle_show_plus {
+        return;
+    }
     for axis in [Vec2::X, Vec2::Y] {
         let cross = axis * radius * 0.55;
         painter.line_segment([center - cross, center + cross], Stroke::new(1.0, ink));
@@ -682,19 +865,40 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     callbacks: &mut FlowCanvasCallbacks<'_, S>,
 ) {
     let rect = projection.screen_rect(map.panel_rect);
+    let panel = appearance.minimap_style;
+    if let Some(shadow) = panel.shadow {
+        let shadow = egui::epaint::Shadow {
+            offset: [shadow.offset_x.round() as i8, shadow.offset_y.round() as i8],
+            spread: shadow.spread_radius.round() as u8,
+            blur: shadow.blur_radius.round() as u8,
+            color: shadow.color,
+        };
+        painter.add(shadow.as_shape(rect, panel.corner_radius));
+    }
     let painter = painter.with_clip_rect(rect);
     let theme = appearance.theme;
     painter.rect(
         rect,
-        5,
+        panel.corner_radius,
         theme.surface,
-        Stroke::new(1.0, theme.grid),
+        Stroke::new(panel.border_width, theme.grid),
         StrokeKind::Inside,
     );
+    if let Some(color) = panel.top_rim {
+        let inset = panel
+            .corner_radius
+            .max(panel.border_width)
+            .min(rect.width() * 0.5);
+        painter.hline(
+            rect.left() + inset..=rect.right() - inset,
+            rect.top() + panel.border_width + 0.5,
+            Stroke::new(1.0, color),
+        );
+    }
     for (from, to) in scene.edges {
         painter.line_segment(
             [projection.screen(from), projection.screen(to)],
-            Stroke::new(0.65, theme.flow.gamma_multiply(0.45)),
+            Stroke::new(panel.edge_width, theme.flow.gamma_multiply(0.45)),
         );
     }
     for node in scene.containers.into_iter().chain(scene.nodes) {
@@ -712,26 +916,38 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             theme.flow
         };
         let opacity = if node.emphasis == NodeEmphasis::Dimmed {
-            0.35
+            appearance.chrome.dimmed_minimap_opacity.clamp(0.0, 1.0)
         } else {
             1.0
         };
         let rect = projection.screen_rect(node.rect);
+        let rect = Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(2.0)));
         painter.rect(
-            Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(2.0))),
-            1,
+            rect,
+            panel.node_corner_radius,
             style.fill.unwrap_or(base).gamma_multiply(opacity),
             style.border.map_or(Stroke::NONE, |color| {
                 Stroke::new(0.7, color.gamma_multiply(opacity))
             }),
             StrokeKind::Inside,
         );
+        if let Some(bar) = style.accent_bar {
+            let strip = Rect::from_min_size(
+                rect.min,
+                vec2((rect.width() * 0.2).clamp(1.0, 3.0), rect.height()),
+            );
+            painter.rect_filled(
+                strip,
+                panel.node_corner_radius.min(strip.width() * 0.5),
+                bar.gamma_multiply(opacity),
+            );
+        }
     }
     painter.rect(
         projection.screen_rect(scene.viewport_rect),
-        1,
+        panel.viewport_corner_radius,
         theme.accent.gamma_multiply(0.10),
-        Stroke::new(1.0, theme.accent),
+        Stroke::new(panel.viewport_border_width, theme.accent),
         StrokeKind::Inside,
     );
 }
