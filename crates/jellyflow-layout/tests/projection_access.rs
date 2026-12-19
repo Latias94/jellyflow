@@ -68,6 +68,12 @@ impl GraphSource for Counted<'_> {
         self.scans.set(self.scans.get() + 1);
         self.source.for_each_node(f);
     }
+    fn for_each_branch_summary_child(&self, parent: NodeId, visit: &mut dyn FnMut(NodeId)) {
+        self.source.for_each_branch_summary_child(parent, visit);
+    }
+    fn for_each_summary_for_target(&self, target: NodeId, visit: &mut dyn FnMut(NodeId)) {
+        self.source.for_each_summary_for_target(target, visit);
+    }
     fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
         assert!(self.caps.branch_children);
         self.children.set(self.children.get() + 1);
@@ -177,6 +183,30 @@ fn disabling_routes_keeps_solver_topology_and_placement() {
         assert_eq!(actual.nodes, expected.nodes);
         assert_eq!(counted.edge_visits.get(), 1);
     }
+}
+
+#[test]
+fn indexed_summary_edit_expands_only_the_affected_component() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1));
+    let target = graph.add_node(card(2).with_branch_parent(root, 0));
+    let owner = graph.add_node(card(3));
+    for id in 4..=5000 {
+        graph.add_node(card(id));
+    }
+    let mut store = GraphStore::new(graph);
+    store
+        .try_transaction::<_, StoreError>(|tx| {
+            tx.set_branch_summary(owner, Some(jellyflow::BranchSummary::new(root, [target])))?;
+            let source = tx.as_source();
+            let counted = Counted::new(&source);
+            let result = layout(&counted, &branch(target).with_edge_routes(false)).unwrap();
+            assert_eq!(result.nodes.len(), 3);
+            assert_eq!(counted.scans.get(), 0);
+            assert!(counted.lookups.get() < 12);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

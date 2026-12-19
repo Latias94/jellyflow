@@ -38,6 +38,11 @@ impl GraphDelta {
 }
 
 impl<'a> NodeFacts<'a> {
+    pub fn hierarchy_parent(&self) -> Option<NodeId> {
+        self.branch_parent
+            .or_else(|| self.branch_summary.map(|summary| summary.parent))
+    }
+
     #[must_use]
     pub fn new(id: NodeId, kind: impl Into<Cow<'a, str>>, pos: CanvasPoint) -> Self {
         Self {
@@ -47,6 +52,8 @@ impl<'a> NodeFacts<'a> {
             sizing: NodeSizing::auto(),
             origin: (0.0, 0.0),
             branch_parent: None,
+            branch_connector: None,
+            branch_summary: None,
             sibling_order: 0,
             branch_side: BranchSide::Auto,
             branch_offset: CanvasPoint::default(),
@@ -126,6 +133,8 @@ pub(super) fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
         sizing: node.sizing,
         origin: node.origin,
         branch_parent: node.branch_parent,
+        branch_connector: node.branch_connector,
+        branch_summary: node.branch_summary.as_ref(),
         sibling_order: node.sibling_order,
         branch_side: node.branch_side,
         branch_offset: node.branch_offset,
@@ -285,6 +294,22 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
         }
     }
 
+    fn for_each_branch_summary_child(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        if let Some(ids) = self.index.summary_children_by_parent.get(&key) {
+            for &id in ids {
+                f(id);
+            }
+        }
+    }
+
+    fn for_each_summary_for_target(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        if let Some(ids) = self.index.summaries_by_target.get(&key) {
+            for &id in ids {
+                f(id);
+            }
+        }
+    }
+
     fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
         if let Some(children) = self.index.branch_children.get(&parent) {
             for &(_, node_id) in children {
@@ -351,6 +376,14 @@ impl<N, E, P> GraphSource for TransactionSource<'_, N, E, P> {
         self.store.for_each_node_edge(node, f)
     }
 
+    fn for_each_branch_summary_child(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.store.for_each_branch_summary_child(key, f)
+    }
+
+    fn for_each_summary_for_target(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.store.for_each_summary_for_target(key, f)
+    }
+
     fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
         self.store.for_each_branch_child(parent, f)
     }
@@ -365,6 +398,8 @@ pub(super) struct GraphIndex {
     pub(super) node_ports: FxHashMap<NodeId, BTreeSet<PortId>>,
     pub(super) port_edges: FxHashMap<PortId, BTreeSet<EdgeId>>,
     pub(super) node_edges: FxHashMap<NodeId, BTreeSet<EdgeId>>,
+    pub(super) summary_children_by_parent: FxHashMap<NodeId, Vec<NodeId>>,
+    pub(super) summaries_by_target: FxHashMap<NodeId, Vec<NodeId>>,
     branch_children: FxHashMap<Option<NodeId>, BTreeSet<(i64, NodeId)>>,
     container_children: FxHashMap<NodeId, BTreeSet<NodeId>>,
 }
@@ -373,12 +408,7 @@ impl GraphIndex {
     pub(super) fn rebuild<N, E, P>(graph: &Graph<N, E, P>) -> Self {
         let mut index = Self::default();
         for node in graph.nodes.values() {
-            index.insert_node_hierarchy(
-                node.id,
-                node.branch_parent,
-                node.sibling_order,
-                node.container,
-            );
+            index.insert_node_hierarchy(node);
         }
         for port in graph.ports.values() {
             index.insert_port(port.node, port.id);
@@ -395,36 +425,52 @@ impl GraphIndex {
         index
     }
 
-    pub(super) fn insert_node_hierarchy(
-        &mut self,
-        node: NodeId,
-        branch_parent: Option<NodeId>,
-        sibling_order: i64,
-        container: Option<NodeId>,
-    ) {
-        self.branch_children
-            .entry(branch_parent)
-            .or_default()
-            .insert((sibling_order, node));
-        if let Some(cid) = container {
+    pub(super) fn insert_node_hierarchy<N>(&mut self, record: &crate::Node<N>) {
+        let node = record.id;
+        if let Some(summary) = &record.branch_summary {
+            let insert = |index: &mut FxHashMap<NodeId, Vec<NodeId>>, key| {
+                let ids = index.entry(key).or_default();
+                if let Err(position) = ids.binary_search(&node) {
+                    ids.insert(position, node);
+                }
+            };
+            insert(&mut self.summary_children_by_parent, summary.parent);
+            for &target in &summary.targets {
+                insert(&mut self.summaries_by_target, target);
+            }
+        } else {
+            self.branch_children
+                .entry(record.branch_parent)
+                .or_default()
+                .insert((record.sibling_order, node));
+        }
+        if let Some(cid) = record.container {
             self.container_children.entry(cid).or_default().insert(node);
         }
     }
 
-    pub(super) fn remove_node_hierarchy(
-        &mut self,
-        node: NodeId,
-        branch_parent: Option<NodeId>,
-        sibling_order: i64,
-        container: Option<NodeId>,
-    ) {
-        if let Some(set) = self.branch_children.get_mut(&branch_parent) {
-            set.remove(&(sibling_order, node));
+    pub(super) fn remove_node_hierarchy<N>(&mut self, record: &crate::Node<N>) {
+        let node = record.id;
+        if let Some(summary) = &record.branch_summary {
+            let remove = |index: &mut FxHashMap<NodeId, Vec<NodeId>>, key| {
+                if let Some(ids) = index.get_mut(&key) {
+                    ids.retain(|&id| id != node);
+                    if ids.is_empty() {
+                        index.remove(&key);
+                    }
+                }
+            };
+            remove(&mut self.summary_children_by_parent, summary.parent);
+            for &target in &summary.targets {
+                remove(&mut self.summaries_by_target, target);
+            }
+        } else if let Some(set) = self.branch_children.get_mut(&record.branch_parent) {
+            set.remove(&(record.sibling_order, node));
             if set.is_empty() {
-                self.branch_children.remove(&branch_parent);
+                self.branch_children.remove(&record.branch_parent);
             }
         }
-        if let Some(cid) = container
+        if let Some(cid) = record.container
             && let Some(set) = self.container_children.get_mut(&cid)
         {
             set.remove(&node);

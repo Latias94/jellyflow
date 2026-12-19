@@ -504,7 +504,7 @@ impl NodeDrag {
         stack.extend(primary_nodes.iter().copied());
         while let Some(id) = stack.pop() {
             if branch_excluded.insert(id) {
-                stack.extend_from_slice(view.branch_children(Some(id)));
+                stack.extend(view.hierarchy_children(id).copied());
             }
         }
         Some(Self {

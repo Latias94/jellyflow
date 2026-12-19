@@ -3686,11 +3686,9 @@ fn incremental_branch_projection_matches_full_rebuild_and_folds_only_read_incide
         graph.add_edge(Edge::between_nodes(right, child));
     }
     let mut view = CanvasView::new();
-    view.set_structural_connectors(
-        jellyflow::StructuralConnectorMode::DerivedFromBranchHierarchy {
-            route: EdgeRoute::fork_spine(),
-        },
-    );
+    view.set_structural_connectors(jellyflow::StructuralConnectorMode::derived(
+        EdgeRoute::fork_spine(),
+    ));
     graph.nodes.get_mut(&root).unwrap().branch_layout =
         Some(jellyflow::BranchLayoutMode::Bilateral);
     view.sync_graph(&graph);

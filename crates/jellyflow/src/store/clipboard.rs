@@ -51,7 +51,16 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         let mut copied_ports = Vec::new();
         for &nid in &source_nodes {
             if let Some(node) = self.graph.nodes.get(&nid) {
-                copied_nodes.push(node.clone());
+                let mut cloned = node.clone();
+                if let Some(summary) = &mut cloned.branch_summary {
+                    summary
+                        .targets
+                        .retain(|target| source_nodes.contains(target));
+                    if !source_nodes.contains(&summary.parent) || summary.targets.is_empty() {
+                        cloned.branch_summary = None;
+                    }
+                }
+                copied_nodes.push(cloned);
             }
             if let Some(pids) = self.index.node_ports.get(&nid) {
                 for &pid in pids {
@@ -107,7 +116,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         let mut new_edges = Vec::with_capacity(clipboard.edges.len());
 
         for src_node in &clipboard.nodes {
-            if node_map.contains_key(&src_node.id)
+            if (src_node.branch_parent.is_some() && src_node.branch_summary.is_some())
+                || node_map.contains_key(&src_node.id)
                 || !src_node.pos.is_finite()
                 || !src_node.branch_offset.is_finite()
                 || !valid_origin(src_node.origin)
@@ -131,6 +141,23 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         for node in &mut new_nodes {
             node.branch_parent = node.branch_parent.and_then(|p| node_map.get(&p).copied());
             node.container = node.container.and_then(|c| node_map.get(&c).copied());
+            if let Some(summary) = &mut node.branch_summary {
+                summary.parent = *node_map
+                    .get(&summary.parent)
+                    .ok_or(StoreError::MissingNode(summary.parent))?;
+                for target in &mut summary.targets {
+                    *target = *node_map
+                        .get(target)
+                        .ok_or(StoreError::MissingNode(*target))?;
+                }
+            }
+        }
+        let mut fragment = crate::Graph::<N, (), ()>::new();
+        for node in &new_nodes {
+            fragment.add_node(node.clone());
+        }
+        if let Err(errors) = fragment.validate() {
+            return Err(StoreError::Validation(errors.len(), errors));
         }
 
         let mut seen_port_keys: BTreeSet<(NodeId, String)> = BTreeSet::new();

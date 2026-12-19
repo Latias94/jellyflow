@@ -1,14 +1,16 @@
 use super::{CanvasView, LiveNodeRects, LiveStructuralRoutes, visual_node_ids};
 use crate::{
-    BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, EdgeKind, EdgePath, EdgePosition,
-    EdgeRoute, FlattenedEdgePath, InteractionPresentation, NodeId, StructuralConnectorMode,
-    flatten_edge_path, handle_anchor_position, resolve_edge_path,
+    BranchAttachment, BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, EdgeKind, EdgePath,
+    EdgePosition, EdgeRoute, FlattenedEdgePath, InteractionPresentation, NodeId,
+    StructuralConnectorMode, flatten_edge_path, handle_anchor_position, resolve_edge_path,
 };
 use rustc_hash::FxHashSet;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct BranchContext {
     depth: u16,
+    route: Option<EdgeRoute>,
+    attachment: Option<BranchAttachment>,
     first: Option<NodeId>,
     layout: Option<BranchLayoutMode>,
     wing_anchor: Option<NodeId>,
@@ -19,6 +21,7 @@ pub(super) struct BranchContext {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CachedStructuralRoute {
+    pub(crate) underline_end: Option<CanvasPoint>,
     pub parent: NodeId,
     pub child: NodeId,
     pub endpoints: EdgePosition,
@@ -47,7 +50,7 @@ impl CanvasView {
     pub(crate) fn derived_route(&self) -> Option<EdgeRoute> {
         match self.structural_connectors {
             StructuralConnectorMode::ExplicitEdges => None,
-            StructuralConnectorMode::DerivedFromBranchHierarchy { route } => Some(route),
+            StructuralConnectorMode::DerivedFromBranchHierarchy { route, .. } => Some(route),
         }
     }
 
@@ -86,12 +89,18 @@ impl CanvasView {
         let node = &self.nodes[&id];
         let mut branch = BranchContext::default();
         if self.outline_cycle_roots.binary_search(&id).is_err()
-            && let Some(parent) = node.branch_parent.and_then(|p| self.nodes.get(&p))
+            && let Some(parent) = node.hierarchy_parent().and_then(|p| self.nodes.get(&p))
         {
             branch.depth = parent.branch.depth.saturating_add(1);
             branch.first = parent.branch.first.or(Some(id));
             branch.layout = parent.branch.layout;
+            branch.route = parent.branch.route;
+            branch.attachment = parent.branch.attachment;
             branch.wing_anchor = parent.branch.wing_anchor.or(Some(id));
+        }
+        if let Some(style) = node.branch_connector {
+            branch.route = style.route.or(branch.route);
+            branch.attachment = style.attachment.or(branch.attachment);
         }
         if let Some(layout) = node.branch_layout {
             branch.layout = Some(layout);
@@ -134,7 +143,7 @@ impl CanvasView {
                 .unwrap_or_else(|| self.nodes.get(&id).map(|n| n.rect))?
                 .center()
         };
-        Some(if center(anchor)?.x < center(node.branch_parent?)?.x {
+        Some(if center(anchor)?.x < center(node.hierarchy_parent()?)?.x {
             BranchSide::Left
         } else {
             BranchSide::Right
@@ -238,8 +247,17 @@ impl CanvasView {
         live: Option<&LiveNodeRects>,
         dragging_parent: Option<CanvasPoint>,
     ) -> Option<CachedStructuralRoute> {
-        let route = self.derived_route()?;
-        let parent = self.navigate_parent(child)?;
+        let StructuralConnectorMode::DerivedFromBranchHierarchy { route, attachment } =
+            self.structural_connectors
+        else {
+            return None;
+        };
+        let record = self.nodes.get(&child)?;
+        let parent = record.branch_parent?;
+        if self.navigate_parent(child)? != parent {
+            return None;
+        }
+        let mut route = record.branch.route.unwrap_or(route);
         if !self.is_node_effectively_visible(child) || parent == child || !route.is_valid() {
             return None;
         }
@@ -251,19 +269,44 @@ impl CanvasView {
         let axes = self
             .orientation_for(parent, self.orientation)
             .resolve_axes(self.child_wing(parent, Some(child), live));
-        let mut source = handle_anchor_position(rect(parent)?, None, axes.growth_handle)?;
+        let parent_rect = rect(parent)?;
+        let child_rect = rect(child)?;
+        let parent_context = self.nodes[&parent].branch;
+        let from = parent_context.attachment.unwrap_or(attachment);
+        let to = record.branch.attachment.unwrap_or(attachment);
+        let mut source = crate::routing::branch_endpoint(
+            parent_rect,
+            child_rect,
+            axes.growth_handle,
+            from,
+            parent_context.depth,
+        )?;
+        let target = crate::routing::branch_endpoint(
+            child_rect,
+            parent_rect,
+            axes.incoming_handle,
+            to,
+            record.branch.depth,
+        )?;
+        let underline = matches!(to, BranchAttachment::BottomUnderline { min_depth, .. } if record.branch.depth >= min_depth && axes.sibling_axis == crate::BranchAxis::Vertical);
+        if underline && let EdgeRoute::MindmapBranch { underline, .. } = &mut route {
+            *underline = false;
+        }
         if let Some(pos) = dragging_parent {
             source.point = pos;
         }
-        let target = handle_anchor_position(rect(child)?, None, axes.incoming_handle)?;
         let endpoints = EdgePosition { source, target };
         // A free endpoint has no parent trunk to share.
-        let route = if dragging_parent.is_some() {
+        let route = if dragging_parent.is_some()
+            || (matches!(route, EdgeRoute::ForkSpine { .. })
+                && (matches!(from, BranchAttachment::Floating(_))
+                    || matches!(to, BranchAttachment::Floating(_))))
+        {
             EdgeRoute::mindmap_branch()
         } else {
             route
         };
-        let (path, trunk_segment) = if let EdgeRoute::ForkSpine {
+        let (mut path, trunk_segment) = if let EdgeRoute::ForkSpine {
             spine_offset,
             border_radius,
         } = route
@@ -275,15 +318,21 @@ impl CanvasView {
             (resolve_edge_path(route, endpoints)?, None)
         };
         let flattened = flatten_edge_path(&path, Default::default()).ok()?;
-        let mut bounds = flattened
-            .conservative_bounds
-            .or_else(|| path.conservative_bounds())?;
+        let mut underline_end = None;
+        if underline {
+            let far = handle_anchor_position(child_rect, None, axes.growth_handle)?.point;
+            let end = CanvasPoint::new(far.x, target.point.y);
+            path.commands.push(crate::PathCommand::LineTo(end));
+            underline_end = Some(end);
+        }
+        let mut bounds = path.conservative_bounds()?;
         if let Some((a, b)) = trunk_segment
             && let Some(stem) = CanvasRect::from_points(a, b)
         {
             bounds = bounds.union(stem).unwrap_or(bounds);
         }
         Some(CachedStructuralRoute {
+            underline_end,
             parent,
             child,
             endpoints,
@@ -292,6 +341,60 @@ impl CanvasView {
             bounds,
             trunk_segment,
         })
+    }
+
+    pub(crate) fn summary_brackets(
+        &self,
+        live: &LiveNodeRects,
+    ) -> Vec<crate::SummaryBracketPaintItem> {
+        let rect = |id| {
+            live.get(&id)
+                .copied()
+                .unwrap_or_else(|| self.nodes.get(&id).map(|node| node.rect))
+        };
+        let mut items = Vec::new();
+        for &id in self.summaries_by_parent.values().flatten() {
+            if self.focus_root == Some(id) || !self.is_node_effectively_visible(id) {
+                continue;
+            }
+            let Some(summary) = &self.nodes[&id].branch_summary else {
+                continue;
+            };
+            let parent = summary.parent;
+            let mut targets = summary
+                .targets
+                .iter()
+                .copied()
+                .filter(|&target| self.is_node_effectively_visible(target))
+                .peekable();
+            let Some(&first) = targets.peek() else {
+                continue;
+            };
+            let axes = self
+                .orientation_for(parent, self.orientation)
+                .resolve_axes(self.child_wing(parent, Some(first), Some(live)));
+            let bounds = targets
+                .flat_map(|target| std::iter::once(target).chain(self.descendants(target)))
+                .filter(|&node| self.is_node_effectively_visible(node))
+                .filter_map(rect)
+                .reduce(|left, right| left.union(right).unwrap_or(left));
+            let Some(bounds) = bounds else {
+                continue;
+            };
+            let Some(anchor) =
+                rect(id).and_then(|card| handle_anchor_position(card, None, axes.incoming_handle))
+            else {
+                continue;
+            };
+            let path = crate::routing::summary_brace(bounds, axes.growth_handle, anchor.point);
+            let mut item =
+                crate::SummaryBracketPaintItem::new(id, parent, axes.growth_handle, path);
+            (item.branch_depth, item.root_branch) = self.branch_metadata(id);
+            item.selected = self.selection.nodes.contains(&id);
+            items.push(item);
+        }
+        items.sort_unstable_by_key(|item| item.summary_node);
+        items
     }
 
     pub(crate) fn live_structural(

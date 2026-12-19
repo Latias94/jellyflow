@@ -650,6 +650,10 @@ impl CanvasView {
             if let Some(route) = branches
                 .and_then(|b| b.get(&id))
                 .map_or_else(|| self.structural_route(id), Option::as_ref)
+                && !route.underline_end.is_some_and(|end| {
+                    let near = route.endpoints.target.point;
+                    (point.x - near.x) * (end.x - near.x) > 0.0 && (point.y - near.y).abs() <= pad
+                })
                 && let Ok(Some(distance)) = flattened_edge_distance(&route.flattened, point)
                 && distance <= pad
                 && best.is_none_or(|(_, d)| distance < d)
@@ -1147,4 +1151,37 @@ fn segments_intersect(p1: CanvasPoint, p2: CanvasPoint, q1: CanvasPoint, q2: Can
         || (o2.abs() <= EPS && on_segment(p1, p2, q2))
         || (o3.abs() <= EPS && on_segment(q1, q2, p1))
         || (o4.abs() <= EPS && on_segment(q1, q2, p2))
+}
+#[cfg(test)]
+mod underline_tests {
+    use crate::{
+        BranchAttachment, CanvasPoint, CanvasSize, CanvasView, EdgeRoute, Graph, Node,
+        StructuralConnectorMode,
+    };
+
+    #[test]
+    fn cuts_only_intersect_the_branch_leg() {
+        let mut graph: Graph = Graph::new();
+        let card = |left| {
+            Node::new("card", CanvasPoint::new(left, 0.), ())
+                .with_fixed_size(CanvasSize::new(80., 40.))
+        };
+        let root = graph.add_node(card(0.));
+        let child = graph.add_node(card(180.).with_branch_parent(root, 0));
+        let mut view = CanvasView::new();
+        view.set_structural_connectors(StructuralConnectorMode::derived_with_attachment(
+            EdgeRoute::mindmap_branch(),
+            BranchAttachment::bottom_underline(0),
+        ));
+        view.sync_graph(&graph);
+        let slice = |left| {
+            view.branches_crossing(
+                CanvasPoint::new(left, 20.),
+                CanvasPoint::new(left, 60.),
+                None,
+            )
+        };
+        assert_eq!(slice(130.), [child]);
+        assert!(slice(220.).is_empty());
+    }
 }

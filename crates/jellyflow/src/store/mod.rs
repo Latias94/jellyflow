@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{
-    BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,
-    EdgeReconnectable, EdgeRoute, Graph, GraphValidationError, HandlePosition, Node, NodeExtent,
-    NodeSizing, Port, PortCapacity, PortDirection,
+    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeAnchor,
+    EdgeEndpoint, EdgeKind, EdgeMarkerKind, EdgeReconnectable, EdgeRoute, Graph,
+    GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
+    PortDirection,
 };
 use crate::policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionRejection, ConnectionValidator, GraphPolicy,
@@ -67,6 +68,8 @@ pub struct NodeFacts<'a> {
     pub sizing: NodeSizing,
     pub origin: (f32, f32),
     pub branch_parent: Option<NodeId>,
+    pub branch_connector: Option<BranchConnectorStyle>,
+    pub branch_summary: Option<&'a BranchSummary>,
     pub sibling_order: i64,
     pub branch_side: BranchSide,
     pub branch_offset: CanvasPoint,
@@ -126,6 +129,7 @@ pub struct EdgeFacts<'a> {
 pub struct GraphIndexCapabilities {
     pub node_edges: bool,
     pub branch_children: bool,
+    pub branch_summaries: bool,
     pub container_children: bool,
 }
 
@@ -133,11 +137,13 @@ impl GraphIndexCapabilities {
     pub const NONE: Self = Self {
         node_edges: false,
         branch_children: false,
+        branch_summaries: false,
         container_children: false,
     };
     pub const ALL: Self = Self {
         node_edges: true,
         branch_children: true,
+        branch_summaries: true,
         container_children: true,
     };
 }
@@ -205,7 +211,7 @@ pub trait GraphSource {
     fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
         let mut children = Vec::new();
         self.for_each_node(&mut |node| {
-            if node.branch_parent == parent {
+            if node.branch_parent == parent && node.branch_summary.is_none() {
                 children.push((node.sibling_order, node.id));
             }
         });
@@ -213,6 +219,25 @@ pub trait GraphSource {
         for (_, id) in children {
             f(id);
         }
+    }
+
+    fn for_each_branch_summary_child(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.for_each_node(&mut |node| {
+            if node.branch_summary.is_some_and(|s| s.parent == key) {
+                f(node.id);
+            }
+        });
+    }
+
+    fn for_each_summary_for_target(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.for_each_node(&mut |node| {
+            if node
+                .branch_summary
+                .is_some_and(|s| s.targets.contains(&key))
+            {
+                f(node.id);
+            }
+        });
     }
 
     /// Visits direct container children owned by `container`. Indexed stores override in `O(children)`.
@@ -258,6 +283,14 @@ pub enum GraphChange {
     SetBranchOffset {
         node: NodeId,
         offset: CanvasPoint,
+    },
+    SetBranchSummary {
+        node: NodeId,
+        summary: Option<BranchSummary>,
+    },
+    SetBranchConnector {
+        node: NodeId,
+        connector: Option<BranchConnectorStyle>,
     },
     SetBranchLayout {
         node: NodeId,

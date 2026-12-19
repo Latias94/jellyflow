@@ -56,6 +56,14 @@
   - Standalone pure queries: `plan_ghost_slot`, `compact_view_for_fold`, direction/wing-aware `navigate_branch`, validated `CollectorTarget`, and three-focus (`CanvasNode` / `OutlineRow` / `InlineTextEdit`) key intent resolution honoring IME composition.
   - Both `examples/study-canvas` and `examples/egui-studio` consume `jellyflow-mindmap`, verified by a shared deterministic scenario trace proving topology, order, wing, undo, rejection, and view-state parity.
 
+### 6. Wave 6 branch geometry and summaries
+
+`BranchConnectorStyle` inherits route and `BranchAttachment` independently. A child can reset attachment to `SideCenter`. Floating anchors use independent curves. Bottom underlines extend the painted curve across the measured card while hit testing and cutting use only the incoming leg.
+
+`BranchSummary` owns a nonempty contiguous range of ordinary siblings on one wing. Its parent participates in cycle checks, folding and focus. A node has at most one hierarchy parent. Indexed pruning records reversible edits and releases an empty summary as a root with its descendants intact.
+
+FlexTree groups overlapping ranges for bilateral assignment, solves summary subtrees bottom-up and reserves their full sibling-axis contours before separating neighboring blocks. Overlapping ranges occupy deterministic outward lanes separated by `summary_gap`.
+
 ## Consequences & Trade-offs
 - **Gains**: Eliminates split-brain Undo, dual structural-edge drift, cross-wing snap-back, unrelated-tree drift, `Auto` wing flips, Ghost Slot oscillation, and `O(k * E)` scoped layout scans while keeping generic port-based Shader/Workflow graphs intact and zero-cost.
 - **Costs**: Expands core `NodeFacts`, `Selection`, `HitTarget`, and `EdgeStyleTarget` seams (`#[non_exhaustive]`); adds one workspace crate (`jellyflow-mindmap`) requiring boundary, WASM, lockfile, and release-pipeline coverage.

@@ -1,7 +1,8 @@
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{
-    BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeRoute, Graph, Node, NodeSizing, Port,
+    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeAnchor, EdgeRoute,
+    Graph, Node, NodeSizing, Port,
 };
 
 use super::GraphStore;
@@ -77,6 +78,16 @@ pub(super) enum UndoOp<N, E, P> {
         node: NodeId,
         before: CanvasPoint,
         after: CanvasPoint,
+    },
+    SetBranchSummary {
+        node: NodeId,
+        before: Option<BranchSummary>,
+        after: Option<BranchSummary>,
+    },
+    SetBranchConnector {
+        node: NodeId,
+        before: Option<BranchConnectorStyle>,
+        after: Option<BranchConnectorStyle>,
     },
     SetBranchLayout {
         node: NodeId,
@@ -166,6 +177,7 @@ impl<N, E, P> UndoOp<N, E, P> {
             Self::SetBranchOffset { .. }
             | Self::MoveNodes(_)
             | Self::ResizeNode { .. }
+            | Self::SetBranchConnector { .. }
             | Self::SetEdgeRoute { .. } => bump == RevisionBump::Geometry,
             Self::Batch { revisions, .. } => revisions.includes(bump),
             // Trusted snapshot edits can change topology, geometry, and payloads together.
@@ -269,23 +281,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     }
 
     fn insert_node_raw(&mut self, node: Node<N>) {
-        self.index.insert_node_hierarchy(
-            node.id,
-            node.branch_parent,
-            node.sibling_order,
-            node.container,
-        );
+        self.index.insert_node_hierarchy(&node);
         self.graph.nodes.insert(node.id, node);
     }
 
     fn remove_node_raw(&mut self, node_id: NodeId) {
         if let Some(node) = self.graph.nodes.remove(&node_id) {
-            self.index.remove_node_hierarchy(
-                node.id,
-                node.branch_parent,
-                node.sibling_order,
-                node.container,
-            );
+            self.index.remove_node_hierarchy(&node);
             self.index.node_ports.remove(&node_id);
             self.index.node_edges.remove(&node_id);
         }
@@ -343,29 +345,19 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         new_side: BranchSide,
     ) {
         if let Some(node) = self.graph.nodes.get_mut(&node_id) {
-            let old_parent = node.branch_parent;
-            let old_order = node.sibling_order;
-            let container = node.container;
-            self.index
-                .remove_node_hierarchy(node_id, old_parent, old_order, container);
+            self.index.remove_node_hierarchy(node);
             node.branch_parent = new_parent;
             node.sibling_order = new_order;
             node.branch_side = new_side;
-            self.index
-                .insert_node_hierarchy(node_id, new_parent, new_order, container);
+            self.index.insert_node_hierarchy(node);
         }
     }
 
     fn set_node_container_raw(&mut self, node_id: NodeId, new_container: Option<NodeId>) {
         if let Some(node) = self.graph.nodes.get_mut(&node_id) {
-            let bp = node.branch_parent;
-            let ord = node.sibling_order;
-            let old_container = node.container;
-            self.index
-                .remove_node_hierarchy(node_id, bp, ord, old_container);
+            self.index.remove_node_hierarchy(node);
             node.container = new_container;
-            self.index
-                .insert_node_hierarchy(node_id, bp, ord, new_container);
+            self.index.insert_node_hierarchy(node);
         }
     }
 
@@ -413,6 +405,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetBranchOffset { node, after, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(node) {
                     n.branch_offset = *after;
+                }
+            }
+            UndoOp::SetBranchSummary { node, after, .. } => {
+                if let Some(record) = self.graph.nodes.get_mut(node) {
+                    self.index.remove_node_hierarchy(record);
+                    record.branch_summary.clone_from(after);
+                    self.index.insert_node_hierarchy(record);
+                }
+            }
+            UndoOp::SetBranchConnector { node, after, .. } => {
+                if let Some(record) = self.graph.nodes.get_mut(node) {
+                    record.branch_connector = *after;
                 }
             }
             UndoOp::SetBranchLayout { node, after, .. } => {
@@ -613,6 +617,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetBranchOffset { node, before, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(node) {
                     n.branch_offset = *before;
+                }
+            }
+            UndoOp::SetBranchSummary { node, before, .. } => {
+                if let Some(record) = self.graph.nodes.get_mut(node) {
+                    self.index.remove_node_hierarchy(record);
+                    record.branch_summary.clone_from(before);
+                    self.index.insert_node_hierarchy(record);
+                }
+            }
+            UndoOp::SetBranchConnector { node, before, .. } => {
+                if let Some(record) = self.graph.nodes.get_mut(node) {
+                    record.branch_connector = *before;
                 }
             }
             UndoOp::SetBranchLayout { node, before, .. } => {

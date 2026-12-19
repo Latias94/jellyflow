@@ -1,8 +1,8 @@
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{
-    BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeRoute, Graph, Node,
-    NodeSizing, Port, PortCapacity,
+    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeAnchor,
+    EdgeEndpoint, EdgeKind, EdgeRoute, Graph, Node, NodeSizing, Port, PortCapacity,
 };
 use crate::policy::{ConnectionEndpoint, ConnectionRejection};
 
@@ -372,6 +372,62 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub fn set_branch_summary(
+        &mut self,
+        node: NodeId,
+        summary: Option<BranchSummary>,
+    ) -> Result<bool, StoreError> {
+        let record = self
+            .store
+            .graph
+            .nodes
+            .get(&node)
+            .ok_or(StoreError::MissingNode(node))?;
+        if let Some(range) = &summary {
+            self.store
+                .validate_summary(node, record.branch_parent, range)?;
+        }
+        if record.branch_summary == summary {
+            return Ok(false);
+        }
+        let op = UndoOp::SetBranchSummary {
+            node,
+            before: record.branch_summary.clone(),
+            after: summary,
+        };
+        self.store.apply_redo_op(&op);
+        self.ops.push(op);
+        Ok(true)
+    }
+
+    pub fn set_branch_connector(
+        &mut self,
+        node: NodeId,
+        connector: Option<BranchConnectorStyle>,
+    ) -> Result<bool, StoreError> {
+        if connector.is_some_and(|style| !style.is_valid()) {
+            return Err(StoreError::InvalidGeometry);
+        }
+        let before = self
+            .store
+            .graph
+            .nodes
+            .get(&node)
+            .ok_or(StoreError::MissingNode(node))?
+            .branch_connector;
+        if before == connector {
+            return Ok(false);
+        }
+        let op = UndoOp::SetBranchConnector {
+            node,
+            before,
+            after: connector,
+        };
+        self.store.apply_redo_op(&op);
+        self.ops.push(op);
+        Ok(true)
     }
 
     pub fn reparent_branch(
@@ -1003,6 +1059,12 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
             }
             GraphChange::SetBranchOffset { node, offset } => {
                 self.set_branch_offset(*node, *offset)?;
+            }
+            GraphChange::SetBranchSummary { node, summary } => {
+                self.set_branch_summary(*node, summary.clone())?;
+            }
+            GraphChange::SetBranchConnector { node, connector } => {
+                self.set_branch_connector(*node, *connector)?;
             }
             GraphChange::SetBranchLayout { node, layout } => {
                 self.set_branch_layout(*node, *layout)?;

@@ -189,9 +189,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
     graph.add_node(card(420., 60.).with_branch_parent(upper, 0));
     graph.add_node(card(420., 180.).with_branch_parent(upper, 1));
     let mut view = CanvasView::new();
-    view.set_structural_connectors(StructuralConnectorMode::DerivedFromBranchHierarchy {
-        route: EdgeRoute::fork_spine(),
-    });
+    view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::fork_spine()));
     view.sync_graph(&graph);
     let plan = view.build_edge_paint_plan(
         &graph,

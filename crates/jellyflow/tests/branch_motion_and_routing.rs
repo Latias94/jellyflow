@@ -36,7 +36,7 @@ fn fork_spines_share_only_the_parent_stem_in_each_orientation() {
     );
     assert_eq!(route.center(), None);
     assert!(route.is_valid() && !route.supports_bend_handle());
-    let mode = StructuralConnectorMode::DerivedFromBranchHierarchy { route };
+    let mode = StructuralConnectorMode::derived(route);
     assert_eq!(
         serde_json::from_value::<StructuralConnectorMode>(serde_json::to_value(mode).unwrap())
             .unwrap(),

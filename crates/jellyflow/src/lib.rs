@@ -44,10 +44,10 @@ pub use interaction::{
     NodeResizePreview, ResizeHandle, ToolMode, WireDrop, evaluate_drop_zone, fit_container_rect,
 };
 pub use model::{
-    AxisSize, BranchAxes, BranchAxis, BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeEndpoint,
-    EdgeKind, EdgeMarkerKind, EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph,
-    GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
-    PortDirection, StructuralConnectorMode,
+    AxisSize, BranchAttachment, BranchAxes, BranchAxis, BranchConnectorStyle, BranchLayoutMode,
+    BranchSide, BranchSummary, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,
+    EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph, GraphValidationError, HandlePosition,
+    Node, NodeExtent, NodeSizing, Port, PortCapacity, PortDirection, StructuralConnectorMode,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
@@ -72,7 +72,7 @@ pub use scene::{
     ForkTrunkPaintItem, FramePlan, HitPlan, HitTarget, MiniMapNodeRect, MiniMapOptions,
     MiniMapProjection, MiniMapScene, MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem,
     NodeLod, NodeMeasurement, OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions,
-    RenderLayoutPlan, ResizeHandleItem, build_minimap_scene,
+    RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem, build_minimap_scene,
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{

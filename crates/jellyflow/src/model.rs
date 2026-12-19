@@ -492,6 +492,124 @@ pub enum EdgeRoute {
     Polyline,
 }
 
+/// Endpoint placement for derived branch connectors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum BranchAttachment {
+    #[default]
+    SideCenter,
+    BottomUnderline {
+        min_depth: u16,
+        inset_px: f32,
+    },
+    Floating(FloatingStrategy),
+}
+
+impl BranchAttachment {
+    pub const fn bottom_underline(min_depth: u16) -> Self {
+        Self::BottomUnderline {
+            min_depth,
+            inset_px: 0.0,
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::BottomUnderline { inset_px, .. } => inset_px.is_finite() && inset_px >= 0.0,
+            _ => true,
+        }
+    }
+}
+
+/// Each absent field inherits independently from the enclosing branch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BranchConnectorStyle {
+    pub route: Option<EdgeRoute>,
+    pub attachment: Option<BranchAttachment>,
+}
+
+impl BranchConnectorStyle {
+    pub const fn new() -> Self {
+        Self {
+            route: None,
+            attachment: None,
+        }
+    }
+    #[must_use]
+    pub const fn with_route(mut self, route: EdgeRoute) -> Self {
+        self.route = Some(route);
+        self
+    }
+    #[must_use]
+    pub const fn with_attachment(mut self, attachment: BranchAttachment) -> Self {
+        self.attachment = Some(attachment);
+        self
+    }
+    pub fn is_valid(self) -> bool {
+        self.route.is_none_or(EdgeRoute::is_valid)
+            && self.attachment.is_none_or(BranchAttachment::is_valid)
+    }
+}
+
+/// A sibling range owned by a separate summary subtree.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BranchSummary {
+    pub parent: NodeId,
+    pub targets: Vec<NodeId>,
+}
+
+impl BranchSummary {
+    pub fn new(parent: NodeId, targets: impl IntoIterator<Item = NodeId>) -> Self {
+        let mut seen = BTreeSet::new();
+        Self {
+            parent,
+            targets: targets.into_iter().filter(|id| seen.insert(*id)).collect(),
+        }
+    }
+
+    pub(crate) fn valid_range(&self, owner: NodeId, source: &dyn crate::GraphSource) -> bool {
+        if self.parent == owner || self.targets.is_empty() || source.node(self.parent).is_none() {
+            return false;
+        }
+        let mut ids = BTreeSet::new();
+        let mut orders = BTreeSet::new();
+        let mut wing = BranchSide::Auto;
+        for &id in &self.targets {
+            let Some(target) = source.node(id) else {
+                return false;
+            };
+            if id == owner || target.branch_parent != Some(self.parent) || !ids.insert(id) {
+                return false;
+            }
+            if target.branch_side != BranchSide::Auto {
+                if wing != BranchSide::Auto && wing != target.branch_side {
+                    return false;
+                }
+                wing = target.branch_side;
+            }
+            orders.insert((target.sibling_order, id));
+        }
+        if ids.len() == 1 {
+            return true;
+        }
+        let mut gap = false;
+        source.for_each_branch_child(Some(self.parent), &mut |id| {
+            if !ids.contains(&id)
+                && let Some(sibling) = source.node(id)
+            {
+                let key = (sibling.sibling_order, id);
+                gap |= (sibling.branch_side == wing || sibling.branch_side == BranchSide::Auto)
+                    && orders.first() < Some(&key)
+                    && Some(&key) < orders.last();
+            }
+        });
+        !gap
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -500,7 +618,18 @@ pub enum StructuralConnectorMode {
     ExplicitEdges,
     DerivedFromBranchHierarchy {
         route: EdgeRoute,
+        #[serde(default)]
+        attachment: BranchAttachment,
     },
+}
+
+impl StructuralConnectorMode {
+    pub const fn derived(route: EdgeRoute) -> Self {
+        Self::derived_with_attachment(route, BranchAttachment::SideCenter)
+    }
+    pub const fn derived_with_attachment(route: EdgeRoute, attachment: BranchAttachment) -> Self {
+        Self::DerivedFromBranchHierarchy { route, attachment }
+    }
 }
 
 const fn default_fork_spine_offset() -> f32 {
@@ -791,6 +920,10 @@ pub struct Node<N = ()> {
     /// Axis 1: Optional ordered mindmap/tree parent node.
     #[serde(default)]
     pub branch_parent: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_connector: Option<BranchConnectorStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_summary: Option<BranchSummary>,
     /// Axis 1: Explicit deterministic sibling order under `branch_parent` (or among roots).
     #[serde(default)]
     pub sibling_order: i64,
@@ -839,6 +972,21 @@ pub struct Node<N = ()> {
 }
 
 impl<N> Node<N> {
+    pub fn hierarchy_parent(&self) -> Option<NodeId> {
+        self.branch_parent
+            .or_else(|| self.branch_summary.as_ref().map(|summary| summary.parent))
+    }
+    #[must_use]
+    pub fn with_branch_connector(mut self, style: impl Into<Option<BranchConnectorStyle>>) -> Self {
+        self.branch_connector = style.into();
+        self
+    }
+    #[must_use]
+    pub fn with_branch_summary(mut self, summary: impl Into<Option<BranchSummary>>) -> Self {
+        self.branch_summary = summary.into();
+        self
+    }
+
     #[must_use]
     pub fn new(kind: impl Into<String>, pos: CanvasPoint, data: N) -> Self {
         Self {
@@ -848,6 +996,8 @@ impl<N> Node<N> {
             sizing: NodeSizing::auto(),
             origin: (0.0, 0.0),
             branch_parent: None,
+            branch_connector: None,
+            branch_summary: None,
             sibling_order: 0,
             branch_side: BranchSide::Auto,
             branch_offset: CanvasPoint::default(),
@@ -1231,6 +1381,12 @@ impl<N, E, P> Graph<N, E, P> {
     pub fn remove_node(&mut self, id: NodeId) -> Option<Node<N>> {
         let removed = self.nodes.remove(&id)?;
         for node in self.nodes.values_mut() {
+            if let Some(summary) = &mut node.branch_summary {
+                summary.targets.retain(|&target| target != id);
+                if summary.parent == id || summary.targets.is_empty() {
+                    node.branch_summary = None;
+                }
+            }
             if node.branch_parent == Some(id) {
                 node.branch_parent = removed.branch_parent;
             }
@@ -1310,13 +1466,21 @@ impl<N, E, P> Graph<N, E, P> {
             if !node.extent.is_valid() {
                 errors.push(GraphValidationError::InvalidNodeExtent(id));
             }
-            if let Some(parent) = node.branch_parent {
+            if node.branch_connector.is_some_and(|style| !style.is_valid()) {
+                errors.push(GraphValidationError::InvalidBranchConnector(id));
+            }
+            if let Some(summary) = &node.branch_summary
+                && (node.branch_parent.is_some() || !summary.valid_range(id, self))
+            {
+                errors.push(GraphValidationError::InvalidBranchSummary(id));
+            }
+            if let Some(parent) = node.hierarchy_parent() {
                 if parent == id {
                     errors.push(GraphValidationError::BranchCycle(id));
                 } else if !self.nodes.contains_key(&parent) {
                     errors.push(GraphValidationError::MissingBranchParent { node: id, parent });
                 } else if has_parent_cycle(id, |cur| {
-                    self.nodes.get(&cur).and_then(|n| n.branch_parent)
+                    self.nodes.get(&cur).and_then(Node::hierarchy_parent)
                 }) {
                     errors.push(GraphValidationError::BranchCycle(id));
                 }
@@ -1462,7 +1626,11 @@ pub enum GraphValidationError {
     InvalidNodeExtent(NodeId),
     #[error("node {node} references missing branch parent {parent}")]
     MissingBranchParent { node: NodeId, parent: NodeId },
-    #[error("node {0} participates in a branch_parent cycle")]
+    #[error("invalid summary on node {0}")]
+    InvalidBranchSummary(NodeId),
+    #[error("invalid branch connector on node {0}")]
+    InvalidBranchConnector(NodeId),
+    #[error("node {0} participates in a hierarchy cycle")]
     BranchCycle(NodeId),
     #[error("node {node} references missing container {container}")]
     MissingContainer { node: NodeId, container: NodeId },

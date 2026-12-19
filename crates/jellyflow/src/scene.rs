@@ -286,6 +286,7 @@ impl EdgePathRef {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct EdgePaintItem {
+    pub has_fork_trunk: bool,
     pub view_edge: crate::ViewEdgeId,
     pub source: NodeId,
     pub target: NodeId,
@@ -332,10 +333,41 @@ pub struct ForkTrunkPaintItem {
     pub end: CanvasPoint,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SummaryBracketPaintItem {
+    pub summary_node: NodeId,
+    pub parent: NodeId,
+    pub side: HandlePosition,
+    pub branch_depth: u16,
+    pub root_branch: Option<NodeId>,
+    pub selected: bool,
+    pub hovered: bool,
+    pub emphasis: NodeEmphasis,
+    pub path: EdgePath,
+}
+
+impl SummaryBracketPaintItem {
+    pub fn new(summary_node: NodeId, parent: NodeId, side: HandlePosition, path: EdgePath) -> Self {
+        Self {
+            summary_node,
+            parent,
+            side,
+            path,
+            branch_depth: 0,
+            root_branch: None,
+            selected: false,
+            hovered: false,
+            emphasis: NodeEmphasis::Normal,
+        }
+    }
+}
+
 /// Phase B. Build after flushing measurements and use with the same frame's view cache.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct EdgePaintPlan {
+    pub summary_brackets: Vec<SummaryBracketPaintItem>,
     pub fork_trunks: Vec<ForkTrunkPaintItem>,
     pub resting_edges: Vec<EdgePaintItem>,
     pub elevated_edges: Vec<EdgePaintItem>,
@@ -710,6 +742,7 @@ impl CanvasView {
                 continue;
             };
             let proxied = route.proxied;
+            let has_fork_trunk = route.trunk_segment.is_some();
             let effective_source = route.effective_source;
             let effective_target = route.effective_target;
             let source_side = route.endpoints.source.position;
@@ -739,6 +772,7 @@ impl CanvasView {
                     .map_or(0.0, |pid| self.target_border_backoff_px(pid, presentation))
             };
             let item = EdgePaintItem {
+                has_fork_trunk,
                 view_edge: crate::ViewEdgeId::Authored(edge),
                 source: facts.source,
                 target: facts.target,
@@ -763,8 +797,18 @@ impl CanvasView {
                 plan.resting_edges.push(item);
             }
         }
+        let nodes = self.live_node_overrides(presentation);
+        plan.summary_brackets = self.summary_brackets(&nodes);
+        for item in &mut plan.summary_brackets {
+            item.hovered = presentation.hovered_node == Some(item.summary_node);
+            item.emphasis = emphasis_reach
+                .as_ref()
+                .map_or(NodeEmphasis::Normal, |reach| {
+                    reach.node_emphasis(item.summary_node)
+                });
+        }
         if self.derived_route().is_some() {
-            let live = self.live_structural(presentation, &self.live_node_overrides(presentation));
+            let live = self.live_structural(presentation, &nodes);
             let ids = if let Some(bounds) = bounds {
                 self.structural_candidates(
                     bounds.expand(32.0 / self.viewport.zoom).unwrap_or(bounds),
@@ -798,6 +842,7 @@ impl CanvasView {
                     }
                 });
                 let item = EdgePaintItem {
+                    has_fork_trunk: route.trunk_segment.is_some(),
                     view_edge: crate::ViewEdgeId::Structural(child),
                     source_side: route.endpoints.source.position,
                     kind: EdgeKind::Structural,

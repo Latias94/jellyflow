@@ -180,6 +180,89 @@ pub struct EdgePath {
     pub label: EdgePathLabel,
 }
 
+pub(crate) fn branch_endpoint(
+    rect: CanvasRect,
+    other: CanvasRect,
+    side: HandlePosition,
+    attachment: crate::BranchAttachment,
+    depth: u16,
+) -> Option<EdgeEndpointPosition> {
+    let mut endpoint = handle_anchor_position(rect, None, side)?;
+    match attachment {
+        crate::BranchAttachment::Floating(strategy) => {
+            return resolve_floating_anchor(rect, other, strategy, side);
+        }
+        crate::BranchAttachment::BottomUnderline {
+            min_depth,
+            inset_px,
+        } if depth >= min_depth && matches!(side, HandlePosition::Left | HandlePosition::Right) => {
+            endpoint.point.y = rect.bottom() - inset_px.clamp(0.0, rect.size.height);
+        }
+        _ => {}
+    }
+    Some(endpoint)
+}
+
+pub(crate) fn summary_brace(
+    bounds: CanvasRect,
+    side: HandlePosition,
+    apex: CanvasPoint,
+) -> EdgePath {
+    let horizontal = matches!(side, HandlePosition::Right | HandlePosition::Left);
+    let (start, end, mid, tip) = if horizontal {
+        (bounds.top(), bounds.bottom(), apex.y, apex.x)
+    } else {
+        (bounds.left(), bounds.right(), apex.x, apex.y)
+    };
+    let outer = match side {
+        HandlePosition::Right => bounds.right(),
+        HandlePosition::Left => bounds.left(),
+        HandlePosition::Top => bounds.top(),
+        HandlePosition::Bottom => bounds.bottom(),
+    };
+    let point = |growth, sibling| {
+        if horizontal {
+            CanvasPoint::new(growth, sibling)
+        } else {
+            CanvasPoint::new(sibling, growth)
+        }
+    };
+    let rim = outer + (tip - outer) * 0.2;
+    let spine = outer + (tip - outer) * 0.6;
+    let radius = ((end - start) * 0.2).min(14.0);
+    let commands = vec![
+        PathCommand::MoveTo(point(rim, start)),
+        PathCommand::CubicTo {
+            control1: point(spine, start),
+            control2: point(spine, start),
+            to: point(spine, start + radius),
+        },
+        PathCommand::CubicTo {
+            control1: point(spine, mid - radius),
+            control2: point(spine, mid),
+            to: apex,
+        },
+        PathCommand::CubicTo {
+            control1: point(spine, mid),
+            control2: point(spine, mid + radius),
+            to: point(spine, end - radius),
+        },
+        PathCommand::CubicTo {
+            control1: point(spine, end),
+            control2: point(spine, end),
+            to: point(rim, end),
+        },
+    ];
+    EdgePath {
+        commands,
+        label: EdgePathLabel {
+            point: apex,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        },
+    }
+}
+
 impl EdgePath {
     #[must_use]
     pub fn is_finite(&self) -> bool {

@@ -206,6 +206,8 @@ impl CanvasView {
                 z_index: node.z_index,
                 draw_rank: u64::MAX,
                 branch_parent: node.branch_parent,
+                branch_connector: node.branch_connector,
+                branch_summary: node.branch_summary.cloned(),
                 sibling_order: node.sibling_order,
                 branch_side: node.branch_side,
                 doc_collapsed: node.collapsed,
@@ -254,6 +256,8 @@ impl CanvasView {
         existing.origin = normalized_origin(node.origin);
         existing.z_index = node.z_index;
         existing.branch_parent = node.branch_parent;
+        existing.branch_connector = node.branch_connector;
+        existing.branch_summary = node.branch_summary.cloned();
         existing.sibling_order = node.sibling_order;
         existing.branch_side = node.branch_side;
         existing.doc_collapsed = node.collapsed;
@@ -320,11 +324,20 @@ impl CanvasView {
         let mut changed = FxHashSet::default();
         let mut geometry = FxHashSet::default();
         // Collect both old and new owners, then patch each list exactly once.
+        let mut summaries = FxHashMap::<_, Vec<NodeId>>::default();
+        let mut targets = FxHashMap::<_, Vec<NodeId>>::default();
         let mut branches = FxHashMap::<_, Vec<NodeId>>::default();
         let mut containers = FxHashMap::<_, Vec<NodeId>>::default();
         for id in &hierarchy {
             if let Some(old) = self.nodes.get(id) {
-                branches.entry(old.branch_parent).or_default();
+                if let Some(summary) = &old.branch_summary {
+                    summaries.entry(summary.parent).or_default();
+                    for &target in &summary.targets {
+                        targets.entry(target).or_default();
+                    }
+                } else {
+                    branches.entry(old.branch_parent).or_default();
+                }
                 if let Some(owner) = old.container {
                     containers.entry(owner).or_default();
                 }
@@ -371,16 +384,23 @@ impl CanvasView {
         if !hierarchy.is_empty() {
             for node in dirty_nodes.iter().filter(|n| hierarchy.contains(&n.id)) {
                 if node
-                    .branch_parent
+                    .hierarchy_parent()
                     .is_some_and(|p| !self.nodes.contains_key(&p))
                 {
                     self.rebuild_after_patch(source);
                     return;
                 }
-                branches
-                    .entry(node.branch_parent)
-                    .or_default()
-                    .push(node.id);
+                if let Some(summary) = node.branch_summary {
+                    summaries.entry(summary.parent).or_default().push(node.id);
+                    for &target in &summary.targets {
+                        targets.entry(target).or_default().push(node.id);
+                    }
+                } else {
+                    branches
+                        .entry(node.branch_parent)
+                        .or_default()
+                        .push(node.id);
+                }
                 if let Some(owner) = node
                     .container
                     .filter(|p| *p != node.id && self.nodes.contains_key(p))
@@ -389,6 +409,22 @@ impl CanvasView {
                 }
             }
             let indexed = source.index_capabilities();
+            patch_children(
+                &mut self.summaries_by_parent,
+                summaries,
+                &hierarchy,
+                |id| id,
+                indexed.branch_summaries,
+                |parent, visit| source.for_each_branch_summary_child(parent, visit),
+            );
+            patch_children(
+                &mut self.summaries_by_target,
+                targets,
+                &hierarchy,
+                |id| id,
+                indexed.branch_summaries,
+                |target, visit| source.for_each_summary_for_target(target, visit),
+            );
             patch_children(
                 &mut self.branch_children,
                 branches,
@@ -413,6 +449,11 @@ impl CanvasView {
                     }
                 },
             );
+            for node in &dirty_nodes {
+                if let Some(ids) = self.summaries_by_target.get(&node.id) {
+                    hierarchy.extend(ids);
+                }
+            }
             if !self.update_subtrees(&hierarchy, &mut affected, &mut changed) {
                 self.rebuild_after_patch(source);
                 return;
@@ -515,7 +556,7 @@ impl CanvasView {
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
-            let mut parent = node.branch_parent;
+            let mut parent = node.hierarchy_parent();
             let mut proxy = None;
             // The number of ancestors is bounded even for an untrusted source.
             let mut remaining = self.nodes.len();
@@ -539,7 +580,7 @@ impl CanvasView {
                         (ancestor.effectively_visible && self.is_collapsed(p)).then_some(p)
                     });
                 }
-                parent = ancestor.branch_parent;
+                parent = ancestor.hierarchy_parent();
             }
             if !nested {
                 stack.push((id, scope, proxy));
@@ -555,6 +596,7 @@ impl CanvasView {
                 proxy = None;
             }
             let node = &self.nodes[&id];
+            proxy = proxy.or_else(|| self.summary_proxy(id));
             let old = (node.effectively_visible, node.visible_ancestor_proxy);
             let eligible = in_scope && !node.doc_hidden;
             let visible = eligible && proxy.is_none();
@@ -582,8 +624,7 @@ impl CanvasView {
                 proxy = Some(id);
             }
             stack.extend(
-                self.branch_children(Some(id))
-                    .iter()
+                self.hierarchy_children(id)
                     .map(|&child| (child, in_scope, proxy)),
             );
         }
@@ -602,6 +643,8 @@ impl CanvasView {
         self.node_document_edges.clear();
         self.effectively_visible_nodes = 0;
         self.branch_children.clear();
+        self.summaries_by_parent.clear();
+        self.summaries_by_target.clear();
         self.outline_cycle_roots.clear();
         self.container_children.clear();
         self.fold_overrides.clear();
@@ -628,9 +671,16 @@ impl CanvasView {
 }
 
 impl InternalNode {
+    pub(super) fn hierarchy_parent(&self) -> Option<NodeId> {
+        self.branch_parent
+            .or_else(|| self.branch_summary.as_ref().map(|summary| summary.parent))
+    }
+
     fn hierarchy_differs(&self, node: &NodeFacts<'_>) -> bool {
         self.draw_rank == u64::MAX
             || self.branch_parent != node.branch_parent
+            || self.branch_summary.as_ref() != node.branch_summary
+            || self.branch_connector != node.branch_connector
             || self.sibling_order != node.sibling_order
             || self.branch_side != node.branch_side
             || self.branch_layout != node.branch_layout

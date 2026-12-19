@@ -301,7 +301,7 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
             }
         }
         if config.carry_branch_subtree {
-            for &child in view.branch_children(Some(seed)) {
+            for &child in view.hierarchy_children(seed) {
                 if seen.insert(child)
                     && source
                         .node(child)
@@ -373,6 +373,20 @@ pub(super) fn branch_drop_changes<S: GraphSource + ?Sized>(
     side: Option<BranchSide>,
 ) -> Vec<GraphChange> {
     let selected: FxHashSet<_> = primary_nodes.iter().copied().collect();
+    if parent.is_some_and(|parent| {
+        selected.contains(&parent)
+            || view
+                .ancestors(parent)
+                .iter()
+                .any(|id| selected.contains(id))
+    }) || selected.iter().any(|&id| {
+        source
+            .node(id)
+            .is_some_and(|node| node.branch_summary.is_some())
+    }) {
+        primary_nodes.clear();
+        return Vec::new();
+    }
     let mut dragged: Vec<_> = primary_nodes
         .iter()
         .copied()

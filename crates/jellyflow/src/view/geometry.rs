@@ -76,6 +76,8 @@ impl CanvasView {
                         doc_pos: facts.pos,
                         branch: Default::default(),
                         branch_layout: facts.branch_layout,
+                        branch_connector: facts.branch_connector,
+                        branch_summary: facts.branch_summary.cloned(),
                         pos,
                         rect: canonical_rect,
                         canonical_size: Some(bounds.size),

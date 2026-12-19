@@ -66,6 +66,7 @@ pub(crate) struct PreparedInput {
     #[cfg(any(feature = "shoal", feature = "force"))]
     pub group_padding: GroupPadding,
     pub nodes: Vec<PreparedNode>,
+    pub summaries: HashMap<NodeId, jellyflow::BranchSummary>,
     pub edges: Vec<PreparedEdge>,
     pub compute_edge_routes: bool,
     pub anchor: Option<NodeId>,
@@ -230,6 +231,7 @@ impl PreparedRun {
         let sizes = prepare_sizes(&geometry.node_sizes, scope.as_deref(), work)?;
         let mut visible = HashSet::new();
         let mut prepared = Vec::new();
+        let mut summaries = HashMap::new();
         visit_nodes(source, scope.as_deref(), geometry, work, |node| {
             if !node.is_container
                 || include_containers
@@ -259,6 +261,11 @@ impl PreparedRun {
                 )?;
                 let current_center =
                     Point64::from(node.pos).difference(origin_offset(rect.size, origin));
+                if matches!(request.algorithm, LayoutAlgorithm::Tree(_))
+                    && let Some(summary) = node.branch_summary
+                {
+                    summaries.insert(node.id, summary.clone());
+                }
                 prepared.push(PreparedNode {
                     id: node.id,
                     size: rect.size,
@@ -268,7 +275,11 @@ impl PreparedRun {
                     pinned,
                     #[cfg(feature = "force")]
                     fixed_bounds: pinned && node.is_container,
-                    branch_parent: node.branch_parent,
+                    branch_parent: if summaries.contains_key(&node.id) {
+                        node.hierarchy_parent()
+                    } else {
+                        node.branch_parent
+                    },
                     sibling_order: node.sibling_order,
                     branch_side: node.branch_side,
                     branch_side_locked: node.branch_side_locked,
@@ -352,6 +363,7 @@ impl PreparedRun {
                 #[cfg(any(feature = "shoal", feature = "force"))]
                 group_padding: constraints.group_padding,
                 nodes: prepared,
+                summaries,
                 edges,
                 compute_edge_routes: request.compute_edge_routes,
                 anchor: constraints.anchor_node,
@@ -552,7 +564,9 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
     if roots.is_empty() {
         return Ok(Some(Cow::Owned(BTreeSet::new())));
     }
-    let indexed = source.index_capabilities().branch_children;
+    let caps = source.index_capabilities();
+    let indexed = caps.branch_children && caps.branch_summaries;
+    let mut summary_parents = HashSet::new();
     let mut children = HashMap::<_, Vec<_>>::new();
     if !indexed {
         let mut result = Ok(());
@@ -560,8 +574,11 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
             if result.is_ok() {
                 result = work.charge(1);
                 if result.is_ok()
-                    && let Some(parent) = node.branch_parent
+                    && let Some(parent) = node.hierarchy_parent()
                 {
+                    if node.branch_summary.is_some() {
+                        summary_parents.insert(parent);
+                    }
                     children.entry(parent).or_default().push(node.id);
                 }
             }
@@ -571,11 +588,37 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
     let mut pending = VecDeque::new();
     let mut visited = HashSet::new();
     for &id in roots {
-        if visited.insert(id) {
-            work.charge(1)?;
-            if source.node(id).is_some() {
-                pending.push_back(id);
+        if visited.contains(&id) {
+            continue;
+        }
+        let mut cursor = id;
+        let mut requires_component = false;
+        let mut ancestors = HashSet::new();
+        while let Some(node) = source.node(cursor) {
+            if !ancestors.insert(cursor) {
+                break;
             }
+            work.charge(1)?;
+            let Some(parent) = node.hierarchy_parent() else {
+                break;
+            };
+            if visited.contains(&parent) {
+                break;
+            }
+            if indexed {
+                let mut count = 0;
+                source.for_each_branch_summary_child(parent, &mut |_| count += 1);
+                work.charge(count)?;
+                requires_component |= count != 0;
+            } else {
+                requires_component |= summary_parents.contains(&parent);
+            }
+            requires_component |= node.branch_summary.is_some();
+            cursor = parent;
+        }
+        let root = if requires_component { cursor } else { id };
+        if !ancestors.is_empty() && visited.insert(root) {
+            pending.push_back(root);
         }
     }
     let mut nodes = BTreeSet::new();
@@ -594,6 +637,7 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
         };
         if indexed {
             source.for_each_branch_child(Some(node), &mut enqueue);
+            source.for_each_branch_summary_child(node, &mut enqueue);
         } else if let Some(ids) = children.remove(&node) {
             ids.into_iter().for_each(enqueue);
         }
@@ -740,6 +784,13 @@ fn validate_options(
     spacing: LayoutSpacing,
     margin: CanvasSize,
 ) -> Result<(), LayoutError> {
+    if let LayoutAlgorithm::Tree(options) = &request.algorithm
+        && !non_negative(options.summary_gap)
+    {
+        return Err(LayoutError::InvalidOptions(
+            "summary_gap must be non-negative finite",
+        ));
+    }
     if !request.geometry.default_node_size.is_positive_finite() {
         return Err(LayoutError::InvalidOptions(
             "default_node_size must be positive finite",

@@ -5,8 +5,8 @@ use rustc_hash::FxHashSet;
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{
-    BranchLayoutMode, BranchSide, Edge, EdgeEndpoint, EdgeKind, EdgeRoute, GraphValidationError,
-    Node, NodeSizing, Port, valid_origin,
+    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeEndpoint,
+    EdgeKind, EdgeRoute, GraphValidationError, Node, NodeSizing, Port, valid_origin,
 };
 use crate::policy::{ConnectionDecision, ConnectionEndpoint};
 
@@ -92,6 +92,22 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         self.push_undo_op(op, None);
         self.bump_revision(RevisionBump::Geometry);
         Ok(true)
+    }
+
+    pub fn set_branch_summary(
+        &mut self,
+        node: NodeId,
+        summary: Option<BranchSummary>,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_branch_summary(node, summary))
+    }
+
+    pub fn set_branch_connector(
+        &mut self,
+        node: NodeId,
+        connector: Option<BranchConnectorStyle>,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_branch_connector(node, connector))
     }
 
     pub fn reparent_branch(
@@ -252,7 +268,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         node: Node<N>,
         ports: impl IntoIterator<Item = Port<P>>,
     ) -> ExecResult<NodeId, N, E, P> {
-        if !node.pos.is_finite()
+        if node.branch_connector.is_some_and(|style| !style.is_valid())
+            || !node.pos.is_finite()
             || !node.branch_offset.is_finite()
             || !valid_origin(node.origin)
             || !node.sizing.is_valid()
@@ -264,8 +281,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if self.graph.nodes.contains_key(&id) {
             return Err(StoreError::DuplicateNode(id));
         }
+        if let Some(summary) = &node.branch_summary {
+            self.validate_summary(id, node.branch_parent, summary)?;
+        }
         if let Some(parent) = node.branch_parent {
-            if parent == id {
+            if self.branch_has_ancestor(parent, id) {
                 return Err(StoreError::BranchCycle { node: id, parent });
             }
             if !self.graph.nodes.contains_key(&parent) {
@@ -458,6 +478,74 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         }))
     }
 
+    pub(super) fn validate_summary(
+        &self,
+        node: NodeId,
+        parent: Option<NodeId>,
+        summary: &BranchSummary,
+    ) -> Result<(), StoreError> {
+        if parent.is_some() || !summary.valid_range(node, self) {
+            return Err(StoreError::Validation(
+                1,
+                vec![GraphValidationError::InvalidBranchSummary(node)],
+            ));
+        }
+        if self.branch_has_ancestor(summary.parent, node) {
+            return Err(StoreError::BranchCycle {
+                node,
+                parent: summary.parent,
+            });
+        }
+        Ok(())
+    }
+
+    fn with_summary_cleanup(
+        &self,
+        removed: &BTreeSet<NodeId>,
+        op: UndoOp<N, E, P>,
+    ) -> UndoOp<N, E, P> {
+        let mut affected = BTreeSet::new();
+        for &id in removed {
+            self.for_each_summary_for_target(id, &mut |owner| {
+                affected.insert(owner);
+            });
+            if matches!(op, UndoOp::Delete { .. }) {
+                self.for_each_branch_summary_child(id, &mut |owner| {
+                    affected.insert(owner);
+                });
+            }
+        }
+        let mut ops = Vec::new();
+        for node in affected.difference(removed).copied() {
+            let before = self.graph.nodes[&node].branch_summary.clone();
+            let mut after = before.clone();
+            if let Some(summary) = &mut after {
+                summary.targets.retain(|target| !removed.contains(target));
+                if summary.targets.is_empty()
+                    || (matches!(op, UndoOp::Delete { .. }) && removed.contains(&summary.parent))
+                {
+                    after = None;
+                }
+            }
+            ops.push(UndoOp::SetBranchSummary {
+                node,
+                before,
+                after,
+            });
+        }
+        if ops.is_empty() {
+            return op;
+        }
+        ops.push(op);
+        UndoOp::Batch {
+            ops,
+            revisions: super::history::RevisionChanges {
+                topology: true,
+                ..Default::default()
+            },
+        }
+    }
+
     pub(super) fn exec_reparent_branch(
         &mut self,
         node_id: NodeId,
@@ -470,6 +558,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             .nodes
             .get(&node_id)
             .ok_or(StoreError::MissingNode(node_id))?;
+        if new_parent.is_some() && node.branch_summary.is_some() {
+            return Err(StoreError::Validation(
+                1,
+                vec![GraphValidationError::InvalidBranchSummary(node_id)],
+            ));
+        }
         let old_parent = node.branch_parent;
         let old_order = node.sibling_order;
         let old_side = node.branch_side;
@@ -497,6 +591,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             new_order,
             new_side,
         };
+        let op = if old_parent != new_parent
+            || (new_side != BranchSide::Auto
+                && old_side != BranchSide::Auto
+                && new_side != old_side)
+        {
+            self.with_summary_cleanup(&BTreeSet::from([node_id]), op)
+        } else {
+            op
+        };
         self.apply_redo_op(&op);
         Ok(Some(op))
     }
@@ -523,7 +626,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 .nodes
                 .get(&node_id)
                 .ok_or(StoreError::MissingNode(node_id))?;
-            if node.branch_parent != parent {
+            if node.branch_parent != parent || node.branch_summary.is_some() {
                 continue;
             }
             let next_order = (idx as i64) * 10;
@@ -1006,6 +1109,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             reparented_branches,
             reparented_containers,
         };
+        let op = self.with_summary_cleanup(&removable_nodes, op);
         self.apply_redo_op(&op);
         (summary, Some(op))
     }
@@ -1022,7 +1126,7 @@ impl<N, E, P> GraphStore<N, E, P> {
             if !seen.insert(id) {
                 break;
             }
-            cur = self.graph.nodes.get(&id).and_then(|n| n.branch_parent);
+            cur = self.graph.nodes.get(&id).and_then(Node::hierarchy_parent);
         }
         false
     }

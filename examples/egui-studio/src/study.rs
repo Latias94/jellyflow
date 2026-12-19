@@ -180,9 +180,7 @@ impl StudyScene {
             .with_minimap_size(vec2(160.0, 102.0));
 
         let mut profile = CanvasProfile::mindmap();
-        profile.scene.structural_connectors = StructuralConnectorMode::DerivedFromBranchHierarchy {
-            route: EdgeRoute::fork_spine(),
-        };
+        profile.scene.structural_connectors = StructuralConnectorMode::derived(EdgeRoute::fork_spine());
         profile.drop.merge_mode = DropMergeMode::AltOnly;
         profile.scene.compact_zoom = Some(0.45);
         profile.scene.overview_zoom = Some(0.24);

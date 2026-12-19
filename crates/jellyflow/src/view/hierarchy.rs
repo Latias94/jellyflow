@@ -9,6 +9,52 @@ use crate::store::GraphSource;
 use super::{CanvasView, OutlineRow};
 
 impl CanvasView {
+    pub(crate) fn hierarchy_children(
+        &self,
+        id: NodeId,
+    ) -> impl DoubleEndedIterator<Item = &NodeId> {
+        self.branch_children(Some(id))
+            .iter()
+            .chain(self.summaries_by_parent.get(&id).into_iter().flatten())
+    }
+
+    pub(super) fn summary_proxy(&self, id: NodeId) -> Option<NodeId> {
+        let summary = self.nodes.get(&id)?.branch_summary.as_ref()?;
+        if self.focus_root == Some(id)
+            || summary
+                .targets
+                .iter()
+                .any(|target| self.nodes.get(target).is_some_and(|node| !node.doc_hidden))
+        {
+            return None;
+        }
+        self.ancestors(id)
+            .into_iter()
+            .find(|&ancestor| self.is_node_effectively_visible(ancestor))
+    }
+
+    fn outline_children(&self, id: NodeId) -> Vec<NodeId> {
+        let mut result = Vec::new();
+        for &child in self.branch_children(Some(id)) {
+            result.push(child);
+            for &owner in self.summaries_by_target.get(&child).into_iter().flatten() {
+                let Some(summary) = &self.nodes[&owner].branch_summary else {
+                    continue;
+                };
+                let last = summary
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|&target| self.is_node_effectively_visible(target))
+                    .max_by_key(|target| (self.nodes[target].sibling_order, *target));
+                if last == Some(child) {
+                    result.push(owner);
+                }
+            }
+        }
+        result
+    }
+
     /// Returns whether `node`'s branch children are effectively collapsed in this view.
     #[must_use]
     pub fn is_collapsed(&self, node: NodeId) -> bool {
@@ -182,7 +228,7 @@ impl CanvasView {
             let Some(internal) = self.nodes.get(&node).filter(|node| node.in_focus_scope) else {
                 continue;
             };
-            let children = self.branch_children(Some(node));
+            let children = self.outline_children(node);
             let (child_depth, child_parent) = if internal.effectively_visible {
                 let collapsed = self.is_collapsed(node);
                 rows.push(OutlineRow {
@@ -252,13 +298,19 @@ impl CanvasView {
         let mut out = Vec::new();
         let mut seen = FxHashSet::default();
         seen.insert(node);
-        let mut cursor = self.nodes.get(&node).and_then(|n| n.branch_parent);
+        let mut cursor = self
+            .nodes
+            .get(&node)
+            .and_then(super::InternalNode::hierarchy_parent);
         while let Some(parent) = cursor {
             if !seen.insert(parent) || !self.nodes.contains_key(&parent) {
                 break;
             }
             out.push(parent);
-            cursor = self.nodes.get(&parent).and_then(|n| n.branch_parent);
+            cursor = self
+                .nodes
+                .get(&parent)
+                .and_then(super::InternalNode::hierarchy_parent);
         }
         out
     }
@@ -269,18 +321,13 @@ impl CanvasView {
         let mut out = Vec::new();
         let mut seen = FxHashSet::default();
         seen.insert(root);
-        let mut stack: Vec<NodeId> = self
-            .branch_children(Some(root))
-            .iter()
-            .rev()
-            .copied()
-            .collect();
+        let mut stack: Vec<NodeId> = self.hierarchy_children(root).rev().copied().collect();
         while let Some(cur) = stack.pop() {
             if !seen.insert(cur) {
                 continue;
             }
             out.push(cur);
-            for &child in self.branch_children(Some(cur)).iter().rev() {
+            for &child in self.hierarchy_children(cur).rev() {
                 stack.push(child);
             }
         }
@@ -305,7 +352,7 @@ impl CanvasView {
         if self.focus_root == Some(node) {
             return None;
         }
-        let parent = self.nodes.get(&node)?.branch_parent?;
+        let parent = self.nodes.get(&node)?.hierarchy_parent()?;
         self.is_node_effectively_visible(parent).then_some(parent)
     }
 
@@ -401,6 +448,8 @@ impl CanvasView {
         changed_nodes: &mut FxHashSet<NodeId>,
     ) {
         self.branch_children.clear();
+        self.summaries_by_parent.clear();
+        self.summaries_by_target.clear();
         self.container_children.clear();
 
         let mut branch_map: FxHashMap<Option<NodeId>, Vec<(i64, NodeId)>> = FxHashMap::default();
@@ -408,10 +457,20 @@ impl CanvasView {
             let parent = node
                 .branch_parent
                 .filter(|p| *p != id && self.nodes.contains_key(p));
-            branch_map
-                .entry(parent)
-                .or_default()
-                .push((node.sibling_order, id));
+            if let Some(summary) = &node.branch_summary {
+                self.summaries_by_parent
+                    .entry(summary.parent)
+                    .or_default()
+                    .push(id);
+                for &target in &summary.targets {
+                    self.summaries_by_target.entry(target).or_default().push(id);
+                }
+            } else {
+                branch_map
+                    .entry(parent)
+                    .or_default()
+                    .push((node.sibling_order, id));
+            }
             if let Some(cid) = node
                 .container
                 .filter(|c| *c != id && self.nodes.contains_key(c))
@@ -424,7 +483,12 @@ impl CanvasView {
             self.branch_children
                 .insert(parent, list.into_iter().map(|(_, id)| id).collect());
         }
-        for children in self.container_children.values_mut() {
+        for children in self
+            .container_children
+            .values_mut()
+            .chain(self.summaries_by_parent.values_mut())
+            .chain(self.summaries_by_target.values_mut())
+        {
             children.sort();
         }
 
@@ -443,11 +507,7 @@ impl CanvasView {
                 if !scope.insert(cur) {
                     continue;
                 }
-                if let Some(children) = self.branch_children.get(&Some(cur)) {
-                    for &child in children {
-                        queue.push_back(child);
-                    }
-                }
+                queue.extend(self.hierarchy_children(cur).copied());
             }
             focus_set = Some(scope);
         }
@@ -517,6 +577,7 @@ impl CanvasView {
             let doc_hidden = self.nodes.get(&id).is_none_or(|n| n.doc_hidden);
             let in_scope = self.nodes.get(&id).is_some_and(|n| n.in_focus_scope);
 
+            let collapsed_proxy = collapsed_proxy.or_else(|| self.summary_proxy(id));
             let next_proxy = if doc_hidden || !in_scope {
                 collapsed_proxy
             } else if let Some(proxy) = collapsed_proxy {
@@ -534,11 +595,11 @@ impl CanvasView {
                 collapsed.then_some(id)
             };
 
-            if let Some(children) = self.branch_children.get(&Some(id)) {
-                for &child in children.iter().rev() {
-                    stack.push((child, next_proxy));
-                }
-            }
+            stack.extend(
+                self.hierarchy_children(id)
+                    .rev()
+                    .map(|&child| (child, next_proxy)),
+            );
         }
     }
 
@@ -562,7 +623,10 @@ impl CanvasView {
                         path.push(id);
                     }
                 }
-                cursor = self.nodes.get(&id).and_then(|node| node.branch_parent);
+                cursor = self
+                    .nodes
+                    .get(&id)
+                    .and_then(super::InternalNode::hierarchy_parent);
             }
             path.clear();
         }

@@ -118,6 +118,16 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     node.branch_offset = *before;
                 }
             }
+            UndoOp::SetBranchSummary { node, before, .. } => {
+                if let Some(record) = self.node(*node) {
+                    record.branch_summary = before.as_ref();
+                }
+            }
+            UndoOp::SetBranchConnector { node, before, .. } => {
+                if let Some(record) = self.node(*node) {
+                    record.branch_connector = *before;
+                }
+            }
             UndoOp::SetBranchLayout { node, before, .. } => {
                 if let Some(node) = self.node(*node) {
                     node.branch_layout = *before;
@@ -305,6 +315,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 (Some(mut before), Some(after)) if before != after => {
                     delta.dirty_nodes.push(id);
                     delta.hierarchy_changed |= before.branch_parent != after.branch_parent
+                        || before.branch_summary != after.branch_summary
                         || before.sibling_order != after.sibling_order
                         || before.branch_side != after.branch_side
                         || before.branch_layout != after.branch_layout
@@ -315,7 +326,9 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     // Compare the remaining facts independently of canceled geometry edits.
                     revisions.geometry |= before.pos != after.pos
                         || before.sizing != after.sizing
+                        || before.branch_connector != after.branch_connector
                         || before.branch_offset != after.branch_offset;
+                    before.branch_connector = after.branch_connector;
                     before.pos = after.pos;
                     before.sizing = after.sizing;
                     before.branch_offset = after.branch_offset;

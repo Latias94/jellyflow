@@ -356,8 +356,7 @@ impl CanvasProfile {
 
     #[must_use]
     pub fn with_derived_structural_connectors(mut self, route: crate::EdgeRoute) -> Self {
-        self.scene.structural_connectors =
-            crate::StructuralConnectorMode::DerivedFromBranchHierarchy { route };
+        self.scene.structural_connectors = crate::StructuralConnectorMode::derived(route);
         self
     }
 

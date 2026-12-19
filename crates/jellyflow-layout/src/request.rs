@@ -118,6 +118,7 @@ pub struct TreeOptions {
     pub node_gap: f32,
     /// Separation along the growth axis, or indentation in [`TreeMode::IndentOutline`].
     pub rank_gap: f32,
+    pub summary_gap: f32,
     pub component_gap: f32,
     pub margin: CanvasSize,
     /// Include container frames in whole-canvas placement.
@@ -141,6 +142,7 @@ impl TreeOptions {
             source: TreeSource::BranchHierarchy,
             node_gap: 48.0,
             rank_gap: 80.0,
+            summary_gap: 36.0,
             component_gap: 24.0,
             margin: DEFAULT_MARGIN,
             include_containers: false,
@@ -168,6 +170,12 @@ impl TreeOptions {
     #[must_use]
     pub const fn with_apply_branch_offsets(mut self, enabled: bool) -> Self {
         self.apply_branch_offsets = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_summary_gap(mut self, gap: f32) -> Self {
+        self.summary_gap = gap;
         self
     }
 
