@@ -33,6 +33,8 @@ where
             node.container = p.spec.container;
             node.pos = p.pos;
             node.branch_parent = p.branch_parent;
+            node.branch_connector = p.branch_connector;
+            node.branch_summary.clone_from(&p.branch_summary);
             node.sibling_order = p.sibling_order;
             node.branch_side = p.branch_side;
             node.branch_side_locked = p.branch_side_locked;
@@ -88,7 +90,7 @@ where
         store.try_transaction_receipt(|tx| {
             let mut changed_nodes = vec![target];
             for &id in &request.drag_roots {
-                if let Some(parent) = tx.as_source().node(id).and_then(|n| n.branch_parent) {
+                if let Some(parent) = tx.as_source().node(id).and_then(|n| n.hierarchy_parent()) {
                     changed_nodes.push(parent);
                 }
             }

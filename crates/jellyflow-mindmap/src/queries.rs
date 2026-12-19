@@ -1,5 +1,5 @@
 use crate::{
-    MindmapCommand, MindmapError, MindmapPolicy,
+    MindmapCommand, MindmapError, MindmapLayoutStrategy, MindmapPolicy,
     ordering::{BranchIndex, Measurements, descendants, facts, root},
     planner::{finish, prepare},
 };
@@ -21,19 +21,11 @@ pub(crate) fn solve(
     anchor: Option<NodeId>,
     scratch: &mut LayoutScratch,
 ) -> Result<LayoutResult, MindmapError> {
-    let mode = match policy.default_layout {
-        Mode::Bilateral => TreeMode::Bilateral,
-        Mode::Left => TreeMode::Left,
-        Mode::TopDown => TreeMode::TopDown,
-        Mode::BottomUp => TreeMode::BottomUp,
-        Mode::IndentOutline => TreeMode::IndentOutline,
-        _ => TreeMode::Right,
+    let algorithm = match policy.layout_strategy {
+        MindmapLayoutStrategy::Tree => LayoutAlgorithm::Tree(tree_options(policy)),
+        MindmapLayoutStrategy::Radial(options) => LayoutAlgorithm::Radial(options),
     };
-    let tree = TreeOptions::new(mode)
-        .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
-        .with_balance_policy(BilateralBalancePolicy::KeepExistingSide)
-        .with_gaps(policy.spacing.nodesep, policy.spacing.ranksep);
-    let mut request = LayoutRequest::new(LayoutAlgorithm::Tree(tree))
+    let mut request = LayoutRequest::new(algorithm)
         .with_scope(LayoutScope::Branches(roots.to_vec()))
         .with_geometry(geometry.with_default_node_size(policy.default_card_size))
         .with_edge_routes(policy.compute_edge_routes);
@@ -43,6 +35,21 @@ pub(crate) fn solve(
         .container_fit
         .clone_from(&policy.container_fit);
     Ok(layout_with_scratch(source, &request, scratch)?)
+}
+
+fn tree_options(policy: &MindmapPolicy) -> TreeOptions {
+    let mode = match policy.default_layout {
+        Mode::Bilateral => TreeMode::Bilateral,
+        Mode::Left => TreeMode::Left,
+        Mode::TopDown => TreeMode::TopDown,
+        Mode::BottomUp => TreeMode::BottomUp,
+        Mode::IndentOutline => TreeMode::IndentOutline,
+        _ => TreeMode::Right,
+    };
+    TreeOptions::new(mode)
+        .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
+        .with_balance_policy(BilateralBalancePolicy::KeepExistingSide)
+        .with_gaps(policy.spacing.nodesep, policy.spacing.ranksep)
 }
 
 /// Preview only the destination component. The pointer continues to probe resting geometry.

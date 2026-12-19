@@ -26,7 +26,7 @@ pub fn navigate_branch(
     if !view.is_node_effectively_visible(current) {
         return None;
     }
-    let parent = source.node(current)?.branch_parent;
+    let parent = source.node(current)?.hierarchy_parent();
     let mut index = BranchIndex::new(source, policy, Measurements::View(view));
     let outgoing = index.get(current).ok()?;
     let zone = match parent {

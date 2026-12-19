@@ -1,0 +1,209 @@
+use super::*;
+use jellyflow_layout::{
+    LayoutAlgorithm, LayoutDirection, LayoutRequest, LayoutScope, RadialOptions, layout,
+};
+
+#[test]
+fn radial_edit_and_fold_match_the_requested_solver() {
+    let before = graph([
+        card(1, 0, Auto),
+        card(2, 1, Auto),
+        card(3, 1, Auto),
+        card(4, 1, Auto),
+        card(5, 2, Auto),
+    ]);
+    let mut store = GraphStore::new(before.clone());
+    let mut options = RadialOptions::default().with_direction(LayoutDirection::TopToBottom);
+    options.rank_gap = 146.;
+    let policy =
+        MindmapPolicy::default().with_layout_strategy(MindmapLayoutStrategy::Radial(options));
+    let mut scratch = LayoutScratch::default();
+    let geometry = LayoutGeometry::default();
+    let mut new_node = spec(6);
+    new_node.sizing = NodeSizing::fixed(new_node.size_hint.width, new_node.size_hint.height);
+    let command = Cmd::InsertChild {
+        parent: id(1),
+        new_node,
+        side: None,
+    };
+    let plan = plan_mindmap_command(&store, &policy, &geometry, &mut scratch, &command).unwrap();
+    let result = apply_mindmap_command(
+        &mut store,
+        &policy,
+        &geometry,
+        &mut scratch,
+        &command,
+        |_| card(6, 0, Auto),
+    )
+    .unwrap();
+    assert!(matches!(result, ApplyOutcome::Applied(_)));
+    let request = LayoutRequest::new(LayoutAlgorithm::Radial(options))
+        .with_scope(LayoutScope::Branches(vec![id(1)]))
+        .with_edge_routes(false);
+    let radial = layout(&store, &request).unwrap();
+    assert_eq!(plan.preview_positions.len(), 6);
+    for node in radial.nodes {
+        assert_eq!(plan.preview_positions[&node.node], node.pos);
+        assert_eq!(store.node(node.node).unwrap().pos, node.pos);
+    }
+    let mut view = CanvasView::default();
+    view.sync_graph(&store);
+    view.set_view_collapsed(&store, id(2), Some(true));
+    let compact = compact_view_for_fold(&store, &view, &policy, id(1), &mut scratch).unwrap();
+    let visible = LayoutGeometry::default().with_visible_nodes([1, 2, 3, 4, 6].map(id));
+    let folded = layout(&store, &request.with_geometry(visible)).unwrap();
+    assert_eq!(compact.len(), 5);
+    for node in folded.nodes {
+        assert_eq!(compact[&node.node], node.pos);
+    }
+    undo(&mut store, &before);
+}
+
+#[test]
+fn presets_round_trip_and_resolve_hierarchical_styles() {
+    for theme in [
+        MindmapTheme::organic_underline_light(),
+        MindmapTheme::organic_underline_dark(),
+        MindmapTheme::balanced_rainbow(),
+        MindmapTheme::structured_study(),
+        MindmapTheme::org_chart_clean(),
+        MindmapTheme::radial_bloom_dark(),
+    ] {
+        let encoded = serde_json::to_vec(&theme).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<MindmapTheme>(&encoded).unwrap(),
+            theme
+        );
+        let stroke = theme.skeleton.branch;
+        assert_eq!(
+            theme.structural_connector_mode(),
+            StructuralConnectorMode::derived_with_attachment(stroke.route, stroke.attachment)
+        );
+        assert_eq!(
+            theme.resolve_node_style(0, None).fill,
+            theme.palette.root_fill
+        );
+        let edge = theme.resolve_edge_style(1, 1);
+        let node = theme.resolve_node_style(1, Some(1));
+        let summary = theme.resolve_summary_style(1, Some(1));
+        assert_eq!(edge.start_width_px, stroke.root_width_px);
+        assert_eq!(edge.end_color, node.accent);
+        assert_eq!(summary.stroke_color, node.accent);
+        assert_eq!(summary.node, node);
+        assert_eq!(
+            theme.resolve_edge_style(u16::MAX, 1).start_width_px,
+            stroke.min_width_px
+        );
+    }
+    let organic = MindmapTheme::organic_underline_light();
+    let node = organic.resolve_node_style(1, Some(0));
+    assert!(node.underlined);
+    assert_eq!((node.fill.a, node.border_width_px), (0, 0.));
+    assert_eq!(organic.layout_strategy(), MindmapLayoutStrategy::Tree);
+    assert_eq!(
+        organic.skeleton.branch.attachment,
+        BranchAttachment::bottom_underline(1)
+    );
+    assert_eq!(organic.resolve_edge_style(1, 0).end_width_px, 5.5 * 0.68);
+    let balanced = MindmapTheme::balanced_rainbow();
+    assert!(!balanced.resolve_node_style(1, Some(0)).underlined);
+    assert!(balanced.resolve_node_style(2, Some(0)).underlined);
+    let bloom = MindmapTheme::radial_bloom_dark();
+    assert!(matches!(
+        bloom.layout_strategy(),
+        MindmapLayoutStrategy::Radial(_)
+    ));
+    assert_eq!(
+        bloom.skeleton.branch.attachment,
+        BranchAttachment::Floating(FloatingStrategy::RectIntersection)
+    );
+    assert_eq!(
+        bloom.resolve_node_style(2, Some(1)).shape,
+        NodeShape::Borderless
+    );
+}
+
+#[test]
+fn colors_and_custom_sizes_have_safe_fallbacks() {
+    let color = ThemeColor::from_hex(0x123456);
+    assert_eq!(color, ThemeColor::rgb(0x12, 0x34, 0x56));
+    assert_eq!(color.to_hex(), 0x123456);
+    assert_eq!(
+        color.with_alpha(42).lighten(1.),
+        ThemeColor::rgba(255, 255, 255, 42)
+    );
+    assert_eq!(color.darken(2.).to_f32_rgba(), [0., 0., 0., 1.]);
+    assert_eq!(color.mix(color.with_alpha(0), 0.5).a, 128);
+    let mut theme = MindmapTheme::balanced_rainbow();
+    theme.palette.branch_colors.clear();
+    theme.skeleton.levels.clear();
+    let fallback = theme.palette.neutral_trunk;
+    assert_eq!(theme.resolve_branch_color(usize::MAX), fallback);
+    assert_eq!(
+        theme.resolve_node_style(u16::MAX, Some(usize::MAX)).accent,
+        fallback
+    );
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1., f32::MAX] {
+        theme.skeleton.branch = theme.skeleton.branch.with_widths(bad, bad, bad, bad);
+        theme.skeleton.levels = vec![
+            LevelNodeStyle::new(NodeShape::RoundedRect { radius_px: bad }, bad, 0)
+                .with_padding(bad, bad),
+        ];
+        let edge = theme.resolve_edge_style(u16::MAX, usize::MAX);
+        assert!(
+            edge.start_width_px.is_finite()
+                && edge.start_width_px >= edge.end_width_px
+                && edge.end_width_px > 0.
+        );
+        let summary = theme.resolve_summary_style(u16::MAX, None);
+        let node = summary.node;
+        for size in [
+            node.radius_px,
+            node.font_size_px,
+            node.padding_x_px,
+            node.padding_y_px,
+            summary.stroke_width_px,
+        ] {
+            assert!(size.is_finite() && (0.0..=1024.).contains(&size));
+        }
+    }
+}
+
+#[test]
+fn root_branch_colors_use_document_order_across_folds_and_hoists() {
+    let mut hidden = card(5, 1, Left);
+    hidden.hidden = true;
+    hidden.sibling_order = 0;
+    let g = graph([
+        card(1, 0, Auto),
+        card(2, 1, Left),
+        card(3, 1, Right),
+        card(4, 3, Auto),
+        hidden,
+        card(6, 0, Auto).with_branch_summary(BranchSummary::new(id(1), [id(3)])),
+    ]);
+    let store = GraphStore::new(g.clone());
+    let theme = MindmapTheme::balanced_rainbow();
+    let check = |source: &dyn GraphSource| {
+        assert_eq!(document_root_branch_index(source, id(1)), None);
+        assert_eq!(document_root_branch_index(source, id(4)), None);
+        assert_eq!(document_root_branch_index(source, id(6)), Some(2));
+        let index = document_root_branch_index(source, id(3)).unwrap();
+        assert_eq!(index, 2);
+        assert_eq!(
+            theme.resolve_branch_color(index),
+            theme.palette.branch_colors[2]
+        );
+    };
+    check(&g);
+    let mut view = CanvasView::default();
+    view.sync_graph(&store);
+    check(&store);
+    view.set_view_collapsed(&store, id(1), Some(true));
+    assert!(!view.is_node_effectively_visible(id(3)));
+    check(&store);
+    view.clear_view_fold_overrides(&store);
+    view.set_focus_root(&store, Some(id(3)));
+    assert!(!view.is_node_effectively_visible(id(2)));
+    check(&store);
+}
