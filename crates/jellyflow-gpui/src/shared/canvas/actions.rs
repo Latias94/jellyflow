@@ -4,10 +4,11 @@ use jellyflow::{
     ModifiersState, NodeId, PasteOutcome, Selection,
 };
 
-use crate::backend::*;
+use rustc_hash::FxHashMap;
 
 use super::input::convert_modifiers;
 use super::{FlowCanvas, FlowCanvasEvent};
+use crate::backend::*;
 
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Returns a snapshot of the current node and edge selection.
@@ -211,6 +212,72 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window.focus(&self.focus_handle, cx);
     }
 
+    /// Set resting positions for a view-local fold or focus layout.
+    pub fn set_view_layout_overrides(
+        &mut self,
+        root: NodeId,
+        map: FxHashMap<NodeId, CanvasPoint>,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_layout_overrides(window, cx, |engine| {
+            engine.set_view_layout_overrides(root, map, animate)
+        })
+    }
+
+    /// Clear one root, or all view-local layouts when root is None.
+    pub fn clear_view_layout_overrides(
+        &mut self,
+        root: Option<NodeId>,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_layout_overrides(window, cx, |engine| {
+            engine.clear_view_layout_overrides(root, animate)
+        })
+    }
+
+    /// Set speculative positions without changing drop probe geometry.
+    pub fn set_drag_preview_overrides(
+        &mut self,
+        map: FxHashMap<NodeId, CanvasPoint>,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_layout_overrides(window, cx, |engine| {
+            engine.set_drag_preview_overrides(map, animate)
+        })
+    }
+
+    pub fn clear_drag_preview_overrides(
+        &mut self,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_layout_overrides(window, cx, |engine| {
+            engine.clear_drag_preview_overrides(animate)
+        })
+    }
+
+    fn update_layout_overrides(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut jellyflow::CanvasEngine) -> bool,
+    ) -> bool {
+        self.sync_reduce_motion(cx);
+        let changed = update(&mut self.engine.borrow_mut());
+        if changed {
+            self.ensure_tick_scheduled(window, cx);
+            cx.notify();
+        }
+        changed
+    }
+
     /// Applies the solver's changes as one command and animates the resulting geometry.
     pub fn apply_layout_animated_report<E>(
         &mut self,
@@ -270,7 +337,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.handle_key(&event.keystroke, true, window, cx);
+        self.handle_key(
+            &event.keystroke,
+            true,
+            event.is_held,
+            event.prefer_character_input,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn handle_key_up(
@@ -279,25 +353,45 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.handle_key(&event.keystroke, false, window, cx);
+        self.handle_key(&event.keystroke, false, false, false, window, cx);
     }
 
     fn handle_key(
         &mut self,
         key: &Keystroke,
         pressed: bool,
+        repeat: bool,
+        prefer_character_input: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(logical) = logical_key(&key.key) else {
             return;
         };
-        let sample =
-            KeySample::new(logical, convert_modifiers(key.modifiers, cx)).with_pressed(pressed);
+        // GPUI exposes character-input preference, but no marked range on key events.
+        // Never turn a bubbling editor keystroke into a canvas command.
+        let sample = KeySample::new(logical, convert_modifiers(key.modifiers, cx))
+            .with_pressed(pressed)
+            .with_repeat(repeat)
+            .with_composing(prefer_character_input);
         let mut context = jellyflow::InputContext::default();
         context.has_keyboard_focus = self.focus_handle.is_focused(window);
-        if pressed && context.has_keyboard_focus && self.editing_node().is_none() {
-            if logical == LogicalKey::Escape && BackendTextSelection::has_selection(window, cx) {
+        if pressed {
+            if !context.has_keyboard_focus || sample.composing {
+                return;
+            }
+            if self.editing_node().is_some() {
+                if logical == LogicalKey::Escape {
+                    self.end_edit(window, cx);
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            if logical == LogicalKey::Escape
+                && !self.current_presentation(cx).has_active_gesture()
+                && !self.engine.borrow().is_viewport_moving()
+                && BackendTextSelection::has_selection(window, cx)
+            {
                 BackendTextSelection::clear(window, cx);
                 cx.stop_propagation();
                 return;

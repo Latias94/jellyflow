@@ -8,10 +8,11 @@ use crate::backend::{
 };
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, BranchSide, CanvasPoint, CanvasRect, CanvasView, DropIntent,
-    DropPreview, EdgeFlattenOptions, EdgeId, EdgeKind, EdgeMarkerKind, EdgePaintItem,
+    DropPreview, EdgeEndpointPosition, EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintItem,
     EdgePaintPlan, EdgePath, EdgePathAnchor, FramePlan, GraphSource, HitTarget,
     InteractionPresentation, MiniMapOptions, MiniMapProjection, NodeEmphasis, NodeId, PathCommand,
-    ViewPoint, ViewSize, ViewportTransform, build_minimap_scene, flatten_edge_path,
+    ViewEdgeId, ViewPoint, ViewSize, ViewportTransform, build_minimap_scene, flatten_edge_path,
+    straight_edge_path,
 };
 use rustc_hash::FxHashMap;
 
@@ -267,6 +268,20 @@ fn paint_grid(
     }
 }
 
+pub(super) fn edge_flags(id: ViewEdgeId, presentation: &InteractionPresentation) -> (bool, bool) {
+    match id {
+        ViewEdgeId::Authored(edge) => (
+            presentation.cut_edges.contains(&edge),
+            presentation
+                .drop_preview
+                .is_some_and(|p| p.target_edge == Some(edge)),
+        ),
+        ViewEdgeId::Structural(child) => {
+            (presentation.cut_structural_branches.contains(&child), false)
+        }
+    }
+}
+
 /// Paints Phase B resting and elevated edges from post-flush geometry using pre-resolved styles.
 ///
 /// Returns `true` strictly when at least one edge that actually intersects the painted viewport
@@ -278,7 +293,7 @@ pub(crate) fn paint_edges(
     plan: &EdgePaintPlan,
     presentation: &InteractionPresentation,
     appearance: &CanvasAppearance,
-    resolved_styles: &FxHashMap<EdgeId, EdgeStyle>,
+    resolved_styles: &FxHashMap<ViewEdgeId, EdgeStyle>,
     edge_anim_phase: f32,
     window: &mut Window,
 ) -> bool {
@@ -289,15 +304,82 @@ pub(crate) fn paint_edges(
     let base_width = (appearance.edge_stroke_width * viewport.zoom.sqrt()).clamp(1.25, 4.5);
     let mut any_animated = false;
 
-    for item in plan.resting_edges.iter().chain(plan.elevated_edges.iter()) {
+    let items = plan.resting_edges.iter().chain(&plan.elevated_edges);
+    let style = |item: &EdgePaintItem| {
+        resolved_styles
+            .get(&item.view_edge)
+            .copied()
+            .unwrap_or_default()
+    };
+    if !plan.fork_trunks.is_empty() {
+        // A branch starts at its wing's exact junction, even for live routes. Prefer
+        // the most prominent branch and break ties by ID to avoid frame-to-frame flicker.
+        let junction = |parent, p: CanvasPoint| (parent, p.x.to_bits(), p.y.to_bits());
+        let priority = |item: &EdgePaintItem| {
+            (
+                item.selected,
+                item.hovered,
+                item.emphasis == NodeEmphasis::Highlighted,
+                item.emphasis != NodeEmphasis::Dimmed,
+                item.view_edge,
+            )
+        };
+        let mut branches = FxHashMap::default();
+        for item in items.clone() {
+            if let Some(PathCommand::MoveTo(start)) =
+                item.path.path(view).and_then(|p| p.commands.first())
+            {
+                let best = branches
+                    .entry(junction(item.effective_source, *start))
+                    .or_insert(item);
+                if priority(item) > priority(best) {
+                    *best = item;
+                }
+            }
+        }
+        for trunk in &plan.fork_trunks {
+            let Some(&item) = branches.get(&junction(trunk.parent, trunk.end)) else {
+                continue;
+            };
+            let endpoint = |point| EdgeEndpointPosition {
+                point,
+                position: trunk.side,
+            };
+            let Some(path) = straight_edge_path(endpoint(trunk.start), endpoint(trunk.end)) else {
+                continue;
+            };
+            // The common stem carries the source color and width. Decorations and
+            // cut feedback belong to the interactive child segments only.
+            let stem = EdgeStyle {
+                target_color: None,
+                end_width: None,
+                source_backoff_px: 0.0,
+                target_backoff_px: 0.0,
+                source_marker: Some(EdgeMarkerKind::None),
+                target_marker: Some(EdgeMarkerKind::None),
+                ..style(item)
+            };
+            any_animated |= paint_single_edge(
+                bounds,
+                viewport,
+                item,
+                &path,
+                base_width,
+                appearance,
+                stem,
+                false,
+                false,
+                edge_anim_phase,
+                window,
+            );
+        }
+    }
+    for item in items {
         let Some(path) = item.path.path(view) else {
             continue;
         };
-        let marked_for_cut = presentation.cut_edges.contains(&item.edge);
-        let splice_target = presentation
-            .drop_preview
-            .is_some_and(|p| p.target_edge == Some(item.edge));
-        let custom_style = resolved_styles.get(&item.edge).copied().unwrap_or_default();
+        let (marked_for_cut, splice_target) = edge_flags(item.view_edge, presentation);
+        let custom_style = style(item);
         if paint_single_edge(
             bounds,
             viewport,
@@ -1467,6 +1549,17 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
             theme.edge_selected,
         );
     }
+    for &(child, pos) in &frame.branch_reconnect_knobs {
+        handle(
+            HitTarget::StructuralBranch(child),
+            pos,
+            chrome.reconnect_knob_radius,
+            None,
+            1.75,
+            theme.handle_fill,
+            theme.edge_selected,
+        );
+    }
     for h in &frame.connect_handles {
         handle(
             HitTarget::Connect(h.node, h.side),
@@ -1634,6 +1727,7 @@ fn paint_drop_preview(
             indicator_end,
             ..
         } => {
+            // The core supplies both endpoints in canvas space for either sibling axis.
             if let (Some(a), Some(b)) = (
                 canvas_to_window(origin, viewport, indicator_start),
                 canvas_to_window(origin, viewport, indicator_end),
@@ -1772,6 +1866,33 @@ fn paint_drop_preview(
                     ),
                     theme.drop_splice,
                 ));
+            }
+        }
+        DropIntent::DetachBranch { pos } => {
+            if let Some(pt) = canvas_to_window(origin, viewport, pos) {
+                // An isolated root surrounded by a broken ring, independent of zoom.
+                let color = theme.drop_insert;
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(
+                        point(pt.x - px(14.0), pt.y - px(14.0)),
+                        size(px(28.0), px(28.0)),
+                    ),
+                    corner_radii: Corners::all(px(14.0)),
+                    background: Hsla { a: 0.16, ..color }.into(),
+                    border_widths: Edges::all(px(2.0)),
+                    border_color: color,
+                    border_style: BorderStyle::Dashed,
+                });
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(pt.x - px(5.0), pt.y - px(4.0)),
+                            size(px(10.0), px(8.0)),
+                        ),
+                        color,
+                    )
+                    .corner_radii(px(2.0)),
+                );
             }
         }
         DropIntent::Canvas { pos } => {

@@ -1823,6 +1823,12 @@ fn inline_edit_requests_suspend_shortcuts_and_restore_canvas_focus(cx: &mut Test
     vcx.update(|_, cx| canvas.update(cx, |c, cx| c.begin_edit(node, cx)));
     vcx.refresh().unwrap();
     assert!(rendered_editing.get());
+    vcx.simulate_event(gpui::KeyDownEvent {
+        keystroke: Keystroke::parse("escape").unwrap(),
+        is_held: false,
+        prefer_character_input: true,
+    });
+    assert_eq!(vcx.read(|cx| canvas.read(cx).editing_node()), Some(node));
     vcx.dispatch_keystroke(window, Keystroke::parse("space").unwrap());
     vcx.dispatch_keystroke(window, Keystroke::parse("backspace").unwrap());
     assert!(vcx.read(|cx| store.read(cx).node(node).is_some()));
@@ -2061,9 +2067,11 @@ fn stationary_modifiers_and_drop_preview_renderer_update_live(cx: &mut TestAppCo
         Some(DropPreviewOverlay::augment(div().size_full()))
     });
 
+    let mut profile = jellyflow::CanvasProfile::mindmap();
+    profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
     let (_window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         FlowCanvas::new("live-mod-canvas", store, renderer, cx)
-            .with_mindmap_preset()
+            .with_profile(profile)
             .with_drop_preview_renderer(preview_renderer)
     });
 
@@ -3224,4 +3232,372 @@ mod wave2 {
             });
         }
     }
+}
+
+#[gpui::test]
+fn external_drop_has_one_commit_or_one_host_fallback(cx: &mut TestAppContext) {
+    use jellyflow::{ApplyOutcome, CommitError, DropCommitOutcome, GraphChange};
+    use jellyflow_gpui::ExternalDragPayload;
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(Node::new("card", CanvasPoint::new(80., 80.), ()));
+    let moved = CanvasPoint::new(250., 260.);
+    let store = cx.new(|_| GraphStore::new(graph));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let observed = calls.clone();
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "atomic-drop",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_mindmap_preset()
+        .with_drop_handler(move |store, request| {
+            let id = request.external_payload_id.unwrap();
+            observed.borrow_mut().push(id.clone());
+            match id.as_str() {
+                "fallback" => DropCommitOutcome::Unhandled,
+                "noop" => DropCommitOutcome::Noop,
+                "reject" => DropCommitOutcome::Rejected(CommitError::ReadOnly),
+                "commit" => {
+                    let mut batch = request.default_batch;
+                    assert_eq!(
+                        batch.expected_geometry_rev,
+                        Some(store.revisions().geometry)
+                    );
+                    batch
+                        .changes
+                        .push(GraphChange::MoveNodes(vec![(node, moved)]));
+                    let ApplyOutcome::Applied(receipt) = store.apply_change_batch(&batch) else {
+                        panic!("expected a committed move")
+                    };
+                    DropCommitOutcome::Committed {
+                        receipt,
+                        semantic_completed: true,
+                    }
+                }
+                _ => unreachable!(),
+            }
+        })
+    });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    vcx.update(|_, cx| {
+        let events = events.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            events.borrow_mut().push(event.clone())
+        })
+        .detach();
+    });
+    let ids = ["commit", "fallback", "noop", "reject"];
+    for id in ids {
+        vcx.update(|window, cx| {
+            canvas.update(cx, |c, cx| {
+                let result = c.commit_external_drag(
+                    ExternalDragPayload::new(id, "card", "text"),
+                    point(px(520.), px(230.)),
+                    Modifiers::default(),
+                    window,
+                    cx,
+                );
+                assert_eq!(result.is_some(), id != "reject");
+                assert_eq!(c.engine().view().doc_pos(node), Some(moved));
+                assert_eq!(c.source().read(cx).graph().nodes[&node].pos, moved);
+            })
+        });
+    }
+    assert_eq!(calls.borrow().as_slice(), ids);
+    let events = events.borrow();
+    let fallbacks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            FlowCanvasEvent::ExternalDrop { payload, .. } => Some(payload.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fallbacks, ["fallback"]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, FlowCanvasEvent::GraphMutated))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                FlowCanvasEvent::Engine(CanvasEvent::DropCommitted { .. })
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, FlowCanvasEvent::MutationRejected(CommitError::ReadOnly)))
+            .count(),
+        1
+    );
+}
+
+#[gpui::test]
+fn ghost_slot_borrows_dispatch_view_and_clears_on_escape(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let card = |x, y| {
+        Node::new("card", CanvasPoint::new(x, y), ()).with_sizing(NodeSizing::fixed(80., 40.))
+    };
+    let moving = graph.add_node(card(100., 100.));
+    let target = graph.add_node(card(400., 200.));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let ghost = CanvasPoint::new(560., 310.);
+    let (handle, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "ghost-slot",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_mindmap_preset()
+        .with_drag_preview(move |store, view, preview, roots| {
+            assert_eq!(roots, [moving]);
+            assert_eq!(view.doc_pos(target), Some(store.graph().nodes[&target].pos));
+            (preview.target_node == Some(target)).then(|| [(target, ghost)].into_iter().collect())
+        })
+    });
+    vcx.simulate_mouse_down(
+        point(px(140.), px(120.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(440.), px(202.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        assert_eq!(
+            c.engine().view().drag_preview_overrides().get(&target),
+            Some(&ghost)
+        );
+        assert_eq!(
+            c.engine().drop_probe_pos(target),
+            Some(CanvasPoint::new(400., 200.))
+        );
+    });
+    vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        assert!(c.view_snapshot().drag_preview_overrides().is_empty());
+        assert!(c.selection().nodes.contains(&moving));
+    });
+    vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+    assert!(vcx.read(|cx| canvas.read(cx).selection().is_empty()));
+}
+
+#[gpui::test]
+fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
+    use jellyflow::{CanvasProfile, EdgeRoute, ViewEdgeId};
+    use jellyflow_gpui::{
+        EdgeStyle, EdgeStyleTarget, edge_hover_action_renderer, edge_style_resolver,
+    };
+    let mut graph: Graph = Graph::new();
+    let card = |x, y| {
+        Node::new("card", CanvasPoint::new(x, y), ()).with_sizing(NodeSizing::fixed(80., 40.))
+    };
+    let root = graph.add_node(card(100., 180.));
+    let a = graph.add_node(card(400., 180.).with_branch_parent(root, 1));
+    let b = graph.add_node(card(400., 300.).with_branch_parent(root, 2));
+    let leaf = graph.add_node(card(650., 130.).with_branch_parent(a, 1));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let red = gpui::hsla(0.01, 0.82, 0.54, 1.);
+    let blue = gpui::hsla(0.58, 0.82, 0.54, 1.);
+    let seen = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
+    let observed = seen.clone();
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "derived-fork",
+            store,
+            node_renderer(|_, _, _, _| div().size_full().bg(gpui::rgb(0x36445b)).rounded_md()),
+            cx,
+        )
+        .with_profile(
+            CanvasProfile::mindmap().with_derived_structural_connectors(EdgeRoute::fork_spine()),
+        )
+        .with_context_menu(true)
+        .with_edge_hover_action_renderer(edge_hover_action_renderer(|_, _, _, _| -> gpui::Div {
+            panic!("derived branch has no authored action")
+        }))
+        .with_edge_style_resolver(edge_style_resolver(move |_, target, _| {
+            assert!(target.is_derived_structural());
+            let EdgeStyleTarget::Edge {
+                view_edge,
+                source,
+                target,
+                effective_source,
+                effective_target,
+                branch_depth,
+                root_branch,
+                ..
+            } = *target
+            else {
+                unreachable!()
+            };
+            assert_eq!(view_edge, ViewEdgeId::Structural(target));
+            assert_eq!((source, target), (effective_source, effective_target));
+            observed
+                .borrow_mut()
+                .insert((source, target, branch_depth, root_branch));
+            EdgeStyle::default()
+                .with_color(if root_branch == Some(a) { red } else { blue })
+                .with_width(6. / f32::from(branch_depth))
+        }))
+    });
+    assert_eq!(
+        *seen.borrow(),
+        [
+            (root, a, 1, Some(a)),
+            (root, b, 1, Some(b)),
+            (a, leaf, 2, Some(a))
+        ]
+        .into_iter()
+        .collect()
+    );
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        let plan = c.view_snapshot().build_edge_paint_plan(
+            c.source().read(cx),
+            c.viewport_size(),
+            &c.current_presentation(cx),
+        );
+        assert_eq!(plan.fork_trunks.len(), 2);
+        for parent in [root, a] {
+            assert_eq!(
+                plan.fork_trunks
+                    .iter()
+                    .filter(|t| t.parent == parent)
+                    .count(),
+                1
+            );
+        }
+    });
+    let pos = point(px(300.), px(200.));
+    vcx.simulate_mouse_move(pos, None, Modifiers::default());
+    vcx.refresh().unwrap();
+    vcx.simulate_click(pos, Modifiers::default());
+    let selection = vcx.read(|cx| canvas.read(cx).selection());
+    assert!(selection.structural_branches.contains(&a));
+    assert!(selection.edges.is_empty());
+    let menu = Rc::new(std::cell::Cell::new(None));
+    vcx.update(|_, cx| {
+        let menu = menu.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            if let FlowCanvasEvent::ContextMenu(request) = event {
+                menu.set(Some(request.target));
+            }
+        })
+        .detach();
+    });
+    vcx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+    vcx.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+    assert_eq!(menu.get(), Some(jellyflow::HitTarget::StructuralBranch(a)));
+}
+
+#[gpui::test]
+fn default_drop_chrome_rotates_sibling_caps_and_marks_detach(cx: &mut TestAppContext) {
+    use jellyflow::{BranchLayoutMode, CanvasProfile, DropIntent};
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(Node::new("root", CanvasPoint::new(80., 140.), ()));
+    graph.add_node(
+        Node::new("child", CanvasPoint::new(400., 200.), ())
+            .with_sizing(NodeSizing::fixed(100., 60.))
+            .with_branch_parent(root, 1),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "drop-chrome",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    let color = vcx.read(|cx| canvas.read(cx).appearance().theme.drop_insert);
+    for mode in [
+        BranchLayoutMode::TopDown,
+        BranchLayoutMode::BottomUp,
+        BranchLayoutMode::Right,
+        BranchLayoutMode::Left,
+        BranchLayoutMode::Bilateral,
+    ] {
+        let vertical = matches!(mode, BranchLayoutMode::TopDown | BranchLayoutMode::BottomUp);
+        let pos = if vertical {
+            point(px(402.), px(230.))
+        } else {
+            point(px(450.), px(202.))
+        };
+        let endpoints = vcx.update(|w, cx| {
+            canvas.update(cx, |c, cx| {
+                let mut profile = CanvasProfile::mindmap();
+                profile.drop.orientation = mode;
+                profile.drop.enable_detach_zone = true;
+                c.set_profile(profile, cx);
+                let preview = c
+                    .update_external_drag("card", pos, Modifiers::default(), w, cx)
+                    .unwrap();
+                let DropIntent::InsertSibling {
+                    indicator_start,
+                    indicator_end,
+                    ..
+                } = preview.intent
+                else {
+                    panic!("expected sibling insertion for {mode:?}");
+                };
+                [indicator_start, indicator_end]
+                    .map(|p| c.viewport().screen_point_for_canvas(p).unwrap())
+            })
+        });
+        assert_eq!(endpoints[0].x == endpoints[1].x, vertical);
+        assert_eq!(endpoints[0].y == endpoints[1].y, !vertical);
+        vcx.refresh().unwrap();
+        vcx.update(|w, _| {
+            let scale = w.scale_factor();
+            let quads = w.painted_quads();
+            for p in endpoints {
+                assert!(
+                    quads.iter().any(|q| {
+                        let center = q.bounds.center();
+                        q.background.as_solid() == Some(color)
+                            && (center.x.as_f32() - p.x * scale).abs() < 0.6
+                            && (center.y.as_f32() - p.y * scale).abs() < 0.6
+                    }),
+                    "missing {mode:?} cap at {p:?}"
+                );
+            }
+        });
+        vcx.update(|w, cx| canvas.update(cx, |c, cx| c.cancel_external_drag(w, cx)));
+    }
+    vcx.simulate_mouse_down(
+        point(px(450.), px(230.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(640.), px(390.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    vcx.refresh().unwrap();
+    vcx.update(|w, cx| {
+        assert!(matches!(
+            canvas.read(cx).drop_preview(cx).unwrap().intent,
+            DropIntent::DetachBranch { .. }
+        ));
+        assert!(
+            w.painted_quads()
+                .iter()
+                .any(|q| q.border_color == color && q.border_style == gpui::BorderStyle::Dashed)
+        );
+    });
 }

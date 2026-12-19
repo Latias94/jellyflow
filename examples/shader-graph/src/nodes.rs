@@ -39,7 +39,7 @@ pub fn build_shader_edge_style_resolver(
         let animate = animate_flow.get();
         match target {
             EdgeStyleTarget::Edge {
-                edge,
+                view_edge: jellyflow::ViewEdgeId::Authored(edge),
                 selected,
                 hovered,
                 ..
