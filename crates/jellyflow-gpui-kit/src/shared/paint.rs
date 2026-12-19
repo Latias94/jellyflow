@@ -11,8 +11,8 @@ use jellyflow::{
     DropPreview, EdgeEndpointPosition, EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintItem,
     EdgePaintPlan, EdgePath, EdgePathAnchor, FramePlan, GraphSource, HitTarget,
     InteractionPresentation, MiniMapOptions, MiniMapProjection, NodeEmphasis, NodeId, PathCommand,
-    ViewEdgeId, ViewPoint, ViewSize, ViewportTransform, build_minimap_scene, flatten_edge_path,
-    straight_edge_path,
+    SummaryBracketPaintItem, ViewEdgeId, ViewPoint, ViewSize, ViewportTransform,
+    build_minimap_scene, flatten_edge_path, straight_edge_path,
 };
 use rustc_hash::FxHashMap;
 
@@ -301,12 +301,12 @@ fn resting_width(kind: EdgeKind, width: f32) -> f32 {
     }
 }
 
-fn base_color(item: &EdgePaintItem, appearance: &CanvasAppearance) -> Hsla {
+fn base_color(kind: EdgeKind, proxied: bool, appearance: &CanvasAppearance) -> Hsla {
     let theme = &appearance.theme;
-    if item.proxied {
+    if proxied {
         return theme.edge_proxied;
     }
-    match item.kind {
+    match kind {
         EdgeKind::Structural => theme.edge_structural,
         EdgeKind::Flow => theme.edge_flow,
         EdgeKind::Reference => theme.edge_reference,
@@ -327,10 +327,13 @@ fn paint_fork_trunks(
     // A wing can span both paint layers. Resolve its base stroke before hover and cut feedback.
     let mut wings = FxHashMap::default();
     for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
+        if !item.has_fork_trunk {
+            continue;
+        }
         let style = style(item);
         let color = style
             .stroke_color
-            .unwrap_or_else(|| base_color(item, appearance));
+            .unwrap_or_else(|| base_color(item.kind, item.proxied, appearance));
         let width = resting_width(item.kind, edge_base_width(style, zoom, base_width));
         let stroke = wings
             .entry((item.effective_source, item.source_side))
@@ -356,18 +359,25 @@ fn paint_fork_trunks(
     }
 }
 
-/// Paints Phase B resting and elevated edges from post-flush geometry using pre-resolved styles.
+#[derive(Default)]
+pub(super) struct ResolvedEdgeStyles {
+    pub edges: FxHashMap<ViewEdgeId, EdgeStyle>,
+    pub brackets: FxHashMap<NodeId, EdgeStyle>,
+    pub preview: Option<EdgeStyle>,
+}
+
+/// Paints Phase B resting and elevated edges and brackets using pre-resolved styles.
 ///
 /// Returns `true` strictly when at least one edge that actually intersects the painted viewport
 /// bounds requests flow animation with a finite non-zero speed.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_edges(
+pub(super) fn paint_edges(
     bounds: Bounds<Pixels>,
     view: &CanvasView,
     plan: &EdgePaintPlan,
     presentation: &InteractionPresentation,
     appearance: &CanvasAppearance,
-    resolved_styles: &FxHashMap<ViewEdgeId, EdgeStyle>,
+    resolved_styles: &ResolvedEdgeStyles,
     edge_anim_phase: f32,
     window: &mut Window,
 ) -> bool {
@@ -378,9 +388,9 @@ pub(crate) fn paint_edges(
     let base_width = (appearance.edge_stroke_width * viewport.zoom.sqrt()).clamp(1.25, 4.5);
     let mut any_animated = false;
 
-    let items = plan.resting_edges.iter().chain(&plan.elevated_edges);
     let style = |item: &EdgePaintItem| {
         resolved_styles
+            .edges
             .get(&item.view_edge)
             .copied()
             .unwrap_or_default()
@@ -414,52 +424,101 @@ pub(crate) fn paint_edges(
             }
         },
     );
-    for item in items {
-        let Some(path) = item.path.path(view) else {
-            continue;
-        };
-        let (marked_for_cut, splice_target) = edge_flags(item.view_edge, presentation);
-        let custom_style = style(item);
-        if paint_single_edge(
-            bounds,
-            viewport,
-            item,
-            path,
-            base_width,
+    let mut paint = |path: &EdgePath, state, style| {
+        let (wire, animated) = styled_wire(
+            state,
+            style,
             appearance,
-            custom_style,
-            marked_for_cut,
-            splice_target,
+            viewport.zoom,
+            base_width,
             edge_anim_phase,
-            window,
-        ) {
-            any_animated = true;
+        );
+        any_animated |= wire.paint(bounds, viewport, path, window) && animated;
+    };
+    for (elevated, edges) in [(false, &plan.resting_edges), (true, &plan.elevated_edges)] {
+        for item in edges {
+            if let Some(path) = item.path.path(view) {
+                paint(path, StrokeState::edge(item, presentation), style(item));
+            }
+        }
+        for item in &plan.summary_brackets {
+            let raised =
+                item.selected || item.hovered || item.emphasis == NodeEmphasis::Highlighted;
+            if raised == elevated {
+                let style = resolved_styles
+                    .brackets
+                    .get(&item.summary_node)
+                    .copied()
+                    .unwrap_or_default();
+                paint(&item.path, StrokeState::bracket(item), style);
+            }
         }
     }
     any_animated
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_single_edge(
-    bounds: Bounds<Pixels>,
-    viewport: ViewportTransform,
-    item: &EdgePaintItem,
-    path: &EdgePath,
-    base_width: f32,
-    appearance: &CanvasAppearance,
-    mut custom_style: EdgeStyle,
+#[derive(Default)]
+struct StrokeState {
+    kind: EdgeKind,
+    proxied: bool,
+    selected: bool,
+    hovered: bool,
+    emphasis: NodeEmphasis,
     marked_for_cut: bool,
     splice_target: bool,
+    source_marker: EdgeMarkerKind,
+    target_marker: EdgeMarkerKind,
+    target_marker_backoff_px: f32,
+}
+
+impl StrokeState {
+    fn edge(item: &EdgePaintItem, presentation: &InteractionPresentation) -> Self {
+        let (marked_for_cut, splice_target) = edge_flags(item.view_edge, presentation);
+        Self {
+            kind: item.kind,
+            proxied: item.proxied,
+            selected: item.selected,
+            hovered: item.hovered,
+            emphasis: item.emphasis,
+            marked_for_cut,
+            splice_target,
+            source_marker: item.source_marker,
+            target_marker: item.target_marker,
+            target_marker_backoff_px: item.target_marker_backoff_px,
+        }
+    }
+
+    fn bracket(item: &SummaryBracketPaintItem) -> Self {
+        Self {
+            kind: EdgeKind::Structural,
+            selected: item.selected,
+            hovered: item.hovered,
+            emphasis: item.emphasis,
+            ..Self::default()
+        }
+    }
+}
+
+fn styled_wire(
+    item: StrokeState,
+    mut custom_style: EdgeStyle,
+    appearance: &CanvasAppearance,
+    zoom: f32,
+    base_width: f32,
     edge_anim_phase: f32,
-    window: &mut Window,
-) -> bool {
+) -> (Wire, bool) {
+    let StrokeState {
+        marked_for_cut,
+        splice_target,
+        ..
+    } = item;
     let theme = &appearance.theme;
     let default_color = if item.selected {
         theme.edge_selected
     } else if item.hovered {
         theme.edge_hover
     } else {
-        base_color(item, appearance)
+        base_color(item.kind, item.proxied, appearance)
     };
     let dimmed = item.emphasis == NodeEmphasis::Dimmed
         && !item.selected
@@ -499,7 +558,7 @@ fn paint_single_edge(
     }
 
     let taper = positive(custom_style.end_width);
-    let edge_base_width = edge_base_width(custom_style, viewport.zoom, base_width);
+    let edge_base_width = edge_base_width(custom_style, zoom, base_width);
     let stroke_width = if marked_for_cut || splice_target {
         edge_base_width * 1.55
     } else if item.selected {
@@ -555,23 +614,20 @@ fn paint_single_edge(
     } else {
         0.0
     };
-    Wire {
+    let wire = Wire {
         style: custom_style,
         color,
         target: target_color,
         width: stroke_width,
-        end_width: positive(
-            taper.map(|w| w * viewport.zoom.sqrt() * (stroke_width / edge_base_width)),
-        ),
+        end_width: positive(taper.map(|w| w * zoom.sqrt() * (stroke_width / edge_base_width))),
         halo,
         dash,
         phase: dash_phase,
         source_marker: item.source_marker,
         target_marker: item.target_marker,
         target_marker_backoff: item.target_marker_backoff_px,
-    }
-    .paint(bounds, viewport, path, window)
-        && animated
+    };
+    (wire, animated)
 }
 
 fn edge_intersects_bounds(
@@ -624,8 +680,33 @@ struct Wire {
 }
 
 type ScreenPoint = Point<Pixels>;
+type ScreenSegment = (ScreenPoint, ScreenPoint, f64);
+
+fn screen_segments(
+    origin: ScreenPoint,
+    viewport: ViewportTransform,
+    path: &EdgePath,
+) -> Option<Vec<ScreenSegment>> {
+    let flat = flatten_edge_path(path, EdgeFlattenOptions::new(0.25 / viewport.zoom)).ok()?;
+    let segments = flat
+        .segments
+        .iter()
+        .filter_map(|segment| {
+            let a = canvas_to_window(origin, viewport, segment.from)?;
+            let b = canvas_to_window(origin, viewport, segment.to)?;
+            let len = f64::from((b.x - a.x).as_f32()).hypot(f64::from((b.y - a.y).as_f32()));
+            (len.is_finite() && len > 1e-5).then_some((a, b, len))
+        })
+        .collect();
+    Some(segments)
+}
 
 impl Wire {
+    fn radius_at(&self, distance: f64, total: f64, extra: f32) -> f32 {
+        let end = self.end_width.unwrap_or(self.width);
+        (self.width + extra + (end - self.width) * (distance / total) as f32) * 0.5
+    }
+
     fn paint(
         &self,
         bounds: Bounds<Pixels>,
@@ -728,29 +809,14 @@ impl Wire {
                     }
                 }
             } else {
-                let Ok(flat) =
-                    flatten_edge_path(path, EdgeFlattenOptions::new(0.25 / viewport.zoom))
-                else {
+                let Some(segments) = screen_segments(bounds.origin, viewport, path) else {
                     return;
                 };
-                let segments: Vec<_> = flat
-                    .segments
-                    .iter()
-                    .filter_map(|s| {
-                        let a = canvas_to_window(bounds.origin, viewport, s.from)?;
-                        let b = canvas_to_window(bounds.origin, viewport, s.to)?;
-                        let len =
-                            f64::from((b.x - a.x).as_f32()).hypot(f64::from((b.y - a.y).as_f32()));
-                        (len.is_finite() && len > 1e-5).then_some((a, b, len))
-                    })
-                    .collect();
                 let clip = bounds.dilate(px(64.0_f32.max(max_width + extra)));
                 let total: f64 = segments.iter().map(|s| s.2).sum();
                 visible_runs(&segments, clip, dash, phase, |run| {
                     if ribbon {
-                        let end_width = self.end_width.unwrap_or(self.width) + extra;
-                        let radius =
-                            |d: f64| (width + (end_width - width) * (d / total) as f32) * 0.5;
+                        let radius = |d| self.radius_at(d, total, extra);
                         ribbon_runs(run, cap, radius, |sections| {
                             if let Some(dst) = gradient {
                                 paint_gradient(sections, total, color, dst, window);
@@ -875,7 +941,7 @@ fn trim_path(path: &EdgePath, zoom: f32, source: f32, target: f32) -> Option<Edg
 // Keep contiguous segments in one run so corners join and only real dash ends get caps.
 // Phase uses full f64 arc length, while iteration is bounded to the clipped interval.
 fn visible_runs(
-    segments: &[(ScreenPoint, ScreenPoint, f64)],
+    segments: &[ScreenSegment],
     clip: Bounds<Pixels>,
     dash: Option<(f32, f32)>,
     phase: f64,

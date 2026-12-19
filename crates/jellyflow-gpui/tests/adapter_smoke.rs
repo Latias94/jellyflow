@@ -3392,6 +3392,112 @@ fn ghost_slot_borrows_dispatch_view_and_clears_on_escape(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext) {
+    use jellyflow::{
+        BranchAttachment, BranchConnectorStyle, BranchSummary, CanvasProfile, EdgeMarkerKind,
+        EdgeRoute, FloatingStrategy, NodeEmphasis,
+    };
+    use jellyflow_gpui::{EdgeStyle, EdgeStyleTarget, StrokeCap, edge_style_resolver};
+
+    let mut graph: Graph = Graph::new();
+    let card = |x, y| {
+        Node::new("card", CanvasPoint::new(x, y), ()).with_sizing(NodeSizing::fixed(80., 40.))
+    };
+    let root = graph.add_node(card(100., 180.));
+    let fork = graph.add_node(card(400., 100.).with_branch_parent(root, 0));
+    let floating = graph.add_node(
+        card(400., 260.)
+            .with_branch_parent(root, 1)
+            .with_branch_connector(BranchConnectorStyle::new().with_attachment(
+                BranchAttachment::Floating(FloatingStrategy::RectIntersection),
+            )),
+    );
+    let summary = graph
+        .add_node(card(600., 180.).with_branch_summary(BranchSummary::new(root, [fork, floating])));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let ink = gpui::hsla(0.8, 0.9, 0.5, 1.);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let observed = seen.clone();
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "mixed-fork",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_profile(
+            CanvasProfile::mindmap().with_derived_structural_connectors(EdgeRoute::fork_spine()),
+        )
+        .with_edge_style_resolver(edge_style_resolver(move |_, target, _| match *target {
+            EdgeStyleTarget::SummaryBracket {
+                summary_node,
+                parent,
+                branch_depth,
+                root_branch,
+                selected,
+                hovered,
+                emphasis,
+            } => {
+                assert_eq!((summary_node, parent), (summary, root));
+                assert_eq!((branch_depth, root_branch), (1, Some(summary)));
+                assert_eq!(emphasis, NodeEmphasis::Normal);
+                observed.borrow_mut().push((selected, hovered));
+                EdgeStyle::default()
+                    .with_color(ink)
+                    .with_width(3.)
+                    .with_dash(8., 4.)
+                    .with_line_cap(StrokeCap::Square)
+                    .with_halo(ink, 2.)
+                    .with_target_marker(EdgeMarkerKind::Circle)
+            }
+            EdgeStyleTarget::Edge { target, .. } if target == fork => EdgeStyle::default()
+                .with_color(gpui::hsla(0.3, 0.8, 0.5, 1.))
+                .with_width(5.),
+            EdgeStyleTarget::Edge { target, .. } if target == floating => EdgeStyle::default()
+                .with_color(gpui::hsla(0.6, 0.8, 0.5, 1.))
+                .with_width(2.),
+            _ => panic!("unexpected target {target:?}"),
+        }))
+    });
+    assert_eq!(seen.borrow().last(), Some(&(false, false)));
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        let plan = c.view_snapshot().build_edge_paint_plan(
+            c.source().read(cx),
+            c.viewport_size(),
+            &c.current_presentation(cx),
+        );
+        assert_eq!(plan.fork_trunks.len(), 2);
+        assert_eq!(plan.resting_edges.len(), 2);
+        for item in &plan.resting_edges {
+            assert_eq!(item.source_side, plan.fork_trunks[0].side);
+            assert_eq!(item.has_fork_trunk, item.target == fork);
+        }
+    });
+    // GPUI can split the circular marker into several quads with the same bounds.
+    vcx.update(|window, _| {
+        let quads = window.painted_quads();
+        let marker = quads
+            .iter()
+            .find(|q| {
+                q.background == gpui::solid_background(ink) && q.corner_radii.top_left.as_f32() > 0.
+            })
+            .expect("painted bracket endpoint");
+        let center = marker.bounds.center();
+        let scale = window.scale_factor();
+        assert!((center.x.as_f32() / scale - 504.).abs() < 1.);
+        assert!((center.y.as_f32() / scale - 300.).abs() < 1.);
+    });
+    let pos = point(px(630.), px(200.));
+    vcx.simulate_mouse_move(pos, None, Modifiers::default());
+    vcx.refresh().unwrap();
+    assert_eq!(seen.borrow().last(), Some(&(false, true)));
+    vcx.simulate_click(pos, Modifiers::default());
+    vcx.refresh().unwrap();
+    assert!(seen.borrow().last().unwrap().0);
+}
+
+#[gpui::test]
 fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
     use jellyflow::{CanvasProfile, EdgeRoute, ViewEdgeId};
     use jellyflow_gpui::{

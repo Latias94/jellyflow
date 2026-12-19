@@ -498,7 +498,7 @@ impl EdgeHalo {
     }
 }
 
-/// Custom per-edge or live-wire visual override returned by [`EdgeStyleResolver`].
+/// Visual override for an edge, summary bracket, or live wire.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeStyle {
@@ -647,7 +647,7 @@ impl EdgeStyle {
     }
 }
 
-/// Target passed to [`EdgeStyleResolver`] for either a committed edge or a live wire drag.
+/// Target passed to [`EdgeStyleResolver`] for an edge, summary bracket, or live wire.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 #[allow(
@@ -670,6 +670,16 @@ pub enum EdgeStyleTarget {
         proxied: bool,
         marked_for_cut: bool,
         splice_target: bool,
+        emphasis: NodeEmphasis,
+    },
+    /// Paint-only connector owned by the summary node.
+    SummaryBracket {
+        summary_node: NodeId,
+        parent: NodeId,
+        branch_depth: u16,
+        root_branch: Option<NodeId>,
+        selected: bool,
+        hovered: bool,
         emphasis: NodeEmphasis,
     },
     ConnectionPreview(ConnectionPreview),
