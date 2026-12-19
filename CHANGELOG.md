@@ -4,6 +4,39 @@ All notable changes to Jellyflow are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-19
+
+Major visual-craft, safe-area camera, and customizability release across `jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui` — bringing first-class 4-side safe-area insets & HUD occluders, interruptible spring & pan-inertia camera physics, fully styled native minimaps with exposed bounds, tapered/halo/round-cap edges with dynamic markers, multi-tier canvas backgrounds with vignette, and configurable chrome micro-interactions.
+
+### Breaking Changes
+- **`ViewportTransition` seam evolution (`jellyflow`)**:
+  - Added `#[non_exhaustive]` and `curve: CameraCurve` to `ViewportTransition` so camera transitions can choose between `CameraCurve::CubicEaseOut` and critically/under-damped `CameraCurve::Spring`. Downstream code previously using struct literals (`ViewportTransition { duration_secs: 0.25 }`) should migrate to `ViewportTransition::seconds(0.25)`, `ViewportTransition::millis(250)`, `ViewportTransition::SPRING`, or `ViewportTransition::spring(response_secs, damping_ratio)`.
+
+### Added
+- **Safe-area camera, interruptible springs, pan inertia & HUD occluders (`jellyflow`)**:
+  - Added `#[non_exhaustive]` `ViewInsets` (`ZERO`, `new`, `all`, `symmetric`) and `fit_viewport_with_insets` alongside `CanvasEngine::{fit_bounds, fit_bounds_with_insets, fit_view_with_insets, fit_selection_with_insets, fit_nodes_with_insets, safe_viewport_rect}` and `CameraSettings::safe_insets`.
+  - Added analytical `CameraCurve::Spring`, `ViewportTransition::{SPRING, SPRING_SNAPPY, spring, seconds}`, velocity-preserving retargeting on `ViewportAnimator`, optional `PanInertia` coasting (`CameraSettings::pan_inertia`), and optional smooth wheel zooming (`CameraSettings::wheel_zoom_smoothing_secs`) with strict zero-idle-tick convergence and `set_reduce_motion_with_effects`.
+  - Added first-class HUD occlusion (`CanvasEngine::{set_occluders, occluders}`, `HitTarget::Occluder`), unified minimap overrides (`CanvasEngine::{set_minimap_override, minimap_panel_rect}`, `SceneSettings::minimap_insets`), `SideMask` (`ConnectionPolicy::node_connect_handle_sides`), `InteractionPresentation::hovered_target`, and `EdgeLabelItem::{tangent, kind}`.
+- **Customizable native minimap & read-only bounds (`jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Added `MiniMapStyle` (`insets`, `size`, `min_viewport`, `inner_padding_px`, `corner_radius`, `border_width`, `shadow`, `top_rim`, `viewport_corner_radius`, `viewport_border_width`, `show_edges`, `edge_width`, `node_corner_radius`), `MiniMapShadow`, and `MiniMapNodeStyle::accent_bar` (horizontal top accent strip).
+  - Exposed read-only `FlowCanvas::{minimap_bounds, minimap_window_bounds, fit_bounds, fit_bounds_with_insets, fit_view_with_insets, fit_selection_with_insets, fit_nodes_with_insets, set_safe_insets, safe_insets, set_occluders, occluders}` (GPUI / GPUI-Kit) and `FlowCanvasState::{minimap_bounds, minimap_screen_rect, fit_bounds*, *_with_insets, set_safe_insets, safe_insets, set_occluders, occluders}` (egui), backed by core `set_minimap_override` as a single source of truth for painting, hit-testing, and clicks.
+- **Tapered, haloed, round-cap edges with dynamic markers & backoff (`jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Extended `EdgeStyle` with tapered branch widths (`end_width` / `with_taper`), configurable soft outer glow (`EdgeHalo` / `with_halo`), stroke caps (`StrokeCap::{Round, Butt, Square}`), dynamic `source_marker` / `target_marker` / `marker_scale` / `marker_color` overrides, and explicit `source_backoff_px` / `target_backoff_px`.
+  - Split sharp 180° foldback ribbons cleanly while preserving cumulative arc-length tapering and gradients, used `FillRule::NonZero` in GPUI to avoid EvenOdd holes on overlapping round tapered dashes, and aligned auto port backoff with target markers across both backends.
+- **Multi-tier `CanvasBackground` & `CanvasChromeStyle` (`jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Added `CanvasBackground` (`BackgroundPattern::{None, Dots, Lines, Cross}` with `major_every` dual-tier grid + `CanvasTheme::grid_major`, C¹ cross-octave `fade_at_low_zoom`, and non-overlapping `BackgroundVignette`).
+  - Added `CanvasChromeStyle` (configurable connect/resize/bend/reconnect handle geometry, `handle_hover_scale`, `connect_handle_show_plus`, marquee & drop-ring radii/borders, dimmed opacities, and default edge label chrome), `NodeRenderContext::{hovered_connect_side, is_connection_target}`, and `EdgeLabelRenderContext` / `EdgeLabelContext` `{tangent, kind}`.
+
+### Fixed
+- **Occlusion & external/internal gesture safety (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Prevented paused external drags entered over an occluder or minimap from wedging pointer input after release/cancel; blocked wheel/pinch/pointer-down side effects and captured wire-drop or internal node-drop commits over HUD occluders and minimaps.
+- **Camera boundary & motion fidelity (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Clamped zoom to `zoom_range` before deriving anchor pan during underdamped springs (eliminating anchor drift), zeroed outward velocity on `TranslateExtent`/zoom walls, guarded extreme spring parameters and sub-ULP `f64` coast deltas, isolated smooth wheel zoom from unrelated flights, and preserved `ViewportSettled` when toggling `reduce_motion` mid-flight.
+- **Rendering & animation parity (`jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Clipped GPUI minimap interior drawing to `panel_bounds` via `ContentMask`, restored arc-length gradient progression on GPUI edges, sanitized non-finite opacity/vignette/taper/corner-radius inputs in egui, fixed short animated dashed edges stalling inside gaps, and added animated `EdgeStyleTarget::Wire` previews suppressed cleanly under `reduce_motion`.
+
+---
+
 ## [0.11.1] - 2026-12-16
 
 100% backward-compatible additive release adding first-class camera quiescence (`ViewportSettled`), live viewport/layout motion queries, and semantic `NodeLod` inspection across `jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui` — letting hosts defer expensive post-pan/zoom work (high-res thumbnails, plugin refreshes, heavy card re-renders) with zero custom debounce timers and zero idle frame ticks.
@@ -257,6 +290,7 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
+[0.12.0]: https://github.com/Latias94/jellyflow/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/Latias94/jellyflow/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Latias94/jellyflow/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Latias94/jellyflow/compare/v0.9.0...v0.10.0
