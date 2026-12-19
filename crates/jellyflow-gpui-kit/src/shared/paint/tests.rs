@@ -242,3 +242,211 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         );
     }
 }
+
+// The floating sibling is elevated while the fork and underline share the resting layer.
+fn mixed_branches() -> (CanvasView, EdgePaintPlan, NodeId, NodeId) {
+    use jellyflow::{
+        BranchAttachment, BranchConnectorStyle, BranchSummary, CanvasSize, EdgeRoute,
+        FloatingStrategy, Graph, Node, StructuralConnectorMode,
+    };
+    let mut graph: Graph = Graph::new();
+    let card = |x, y| {
+        Node::new("topic", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(80., 40.))
+    };
+    let root = graph.add_node(card(20., 140.));
+    let fork = graph.add_node(card(220., 30.).with_branch_parent(root, 0));
+    let underline = graph.add_node(
+        card(220., 100.)
+            .with_branch_parent(root, 1)
+            .with_branch_connector(
+                BranchConnectorStyle::new()
+                    .with_route(EdgeRoute::mindmap_branch())
+                    .with_attachment(BranchAttachment::bottom_underline(1)),
+            ),
+    );
+    let floating = graph.add_node(
+        card(220., 230.)
+            .with_branch_parent(root, 2)
+            .with_branch_connector(BranchConnectorStyle::new().with_attachment(
+                BranchAttachment::Floating(FloatingStrategy::RectIntersection),
+            )),
+    );
+    graph.add_node(
+        card(370., 130.).with_branch_summary(BranchSummary::new(root, [fork, underline, floating])),
+    );
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::fork_spine()));
+    view.sync_graph(&graph);
+    let mut presentation = InteractionPresentation::default();
+    presentation.hovered_structural_branch = Some(floating);
+    let plan = view.build_edge_paint_plan(&graph, ViewSize::new(600., 480.), &presentation);
+    (view, plan, underline, floating)
+}
+
+#[test]
+fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
+    let (_, plan, _, _) = mixed_branches();
+    assert_eq!(plan.resting_edges.len(), 2);
+    assert_eq!(plan.elevated_edges.len(), 1);
+    assert!(!plan.elevated_edges[0].has_fork_trunk);
+    let fork = plan
+        .resting_edges
+        .iter()
+        .find(|item| item.has_fork_trunk)
+        .unwrap();
+    assert!(
+        plan.resting_edges
+            .iter()
+            .chain(&plan.elevated_edges)
+            .all(|item| (item.effective_source, item.source_side)
+                == (fork.effective_source, fork.source_side))
+    );
+    let green = hsla(0.4, 0.7, 0.5, 1.);
+    for other in [green, hsla(0.95, 0.7, 0.5, 1.)] {
+        let mut painted = 0;
+        paint_fork_trunks(
+            &plan,
+            &CanvasAppearance::default(),
+            1.,
+            2.,
+            |item| {
+                if item.view_edge == fork.view_edge {
+                    EdgeStyle::default().with_color(green).with_width(5.)
+                } else {
+                    EdgeStyle::default().with_color(other).with_width(2.)
+                }
+            },
+            |_, color, width| {
+                assert_eq!((color, width), (green, 5. * 1.15));
+                painted += 1;
+            },
+        );
+        assert!(painted > 0);
+        assert_eq!(painted, plan.fork_trunks.len());
+    }
+}
+
+#[test]
+fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
+    let (_, mut plan, _, _) = mixed_branches();
+    let item = &mut plan.summary_brackets[0];
+    let appearance = CanvasAppearance::default();
+    let stroke = |item: &SummaryBracketPaintItem, style| {
+        styled_wire(StrokeState::bracket(item), style, &appearance, 1., 2., 0.).0
+    };
+    let resting = stroke(item, EdgeStyle::default());
+    assert_eq!(resting.color, appearance.theme.edge_structural);
+    assert!(resting.halo.is_none());
+    item.emphasis = NodeEmphasis::Dimmed;
+    let ink = hsla(0.4, 0.7, 0.5, 0.8);
+    let style = EdgeStyle::default()
+        .with_color(ink)
+        .with_width(4.)
+        .with_dash(6., 3.)
+        .with_halo(ink, 4.)
+        .with_line_cap(StrokeCap::Square);
+    let dim = stroke(item, style);
+    let alpha = ink.a * appearance.chrome.dimmed_edge_opacity;
+    assert_eq!(dim.color, Hsla { a: alpha, ..ink });
+    assert_eq!(dim.width, 4. * 0.85);
+    assert_eq!(dim.dash, Some((6., 3.)));
+    assert_eq!(dim.style.halo.flatten().unwrap().color.a, alpha);
+    assert_eq!(dim.style.line_cap, Some(StrokeCap::Square));
+    item.hovered = true;
+    let hover = stroke(item, EdgeStyle::default());
+    assert_eq!(hover.color, appearance.theme.edge_hover);
+    assert!(hover.width > resting.width && hover.halo.is_some());
+    item.selected = true;
+    let selected = stroke(item, EdgeStyle::default());
+    assert_eq!(selected.color, appearance.theme.edge_selected);
+    assert!(selected.width > hover.width && selected.halo.is_some());
+    assert_eq!(stroke(item, style).color, ink);
+}
+
+#[test]
+fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
+    let (view, plan, underline, floating) = mixed_branches();
+    let underline = view.structural_route(underline).unwrap();
+    let floating = view.structural_route(floating).unwrap();
+    let bracket = &plan.summary_brackets[0];
+    assert!(matches!(
+        underline.path.commands.as_slice(),
+        [
+            PathCommand::MoveTo(_),
+            PathCommand::CubicTo { .. },
+            PathCommand::LineTo(_)
+        ]
+    ));
+    assert!(floating.trunk_segment.is_none());
+    assert_ne!(floating.endpoints.target.point.y, 250.);
+    assert!(matches!(
+        floating.path.commands.as_slice(),
+        [PathCommand::MoveTo(_), PathCommand::CubicTo { .. }]
+    ));
+    let bounds = Bounds::new(pt(0., 0.), size(px(2000.), px(1200.)));
+    for zoom in [0.25, 1., 4.] {
+        let viewport = ViewportTransform::new(CanvasPoint::new(0., 0.), zoom).unwrap();
+        let (wire, _) = styled_wire(
+            StrokeState::bracket(bracket),
+            EdgeStyle::default().with_taper(6., 1.8),
+            &CanvasAppearance::default(),
+            zoom,
+            2.,
+            0.,
+        );
+        assert!((wire.width - 6. * zoom.sqrt() * 1.15).abs() < 1e-4);
+        assert!((wire.end_width.unwrap() - 1.8 * zoom.sqrt() * 1.15).abs() < 1e-4);
+        for path in [&underline.path, &floating.path, &bracket.path] {
+            assert!(path.is_finite());
+            let segments = screen_segments(bounds.origin, viewport, path).unwrap();
+            let total: f64 = segments.iter().map(|s| s.2).sum();
+            assert!(total.is_finite() && total > 0.);
+            let mut builder = ribbon_builder();
+            let mut runs = 0;
+            visible_runs(&segments, bounds, None, 0., |run| {
+                runs += 1;
+                assert_eq!(run.len(), segments.len() + 1);
+                assert_eq!(run.last().unwrap().1, total);
+                let radius = |d| wire.radius_at(d, total, 0.);
+                let mut contours = 0;
+                ribbon_runs(run, StrokeCap::Round, radius, |sections| {
+                    contours += 1;
+                    for section in sections {
+                        let r = radius(section.distance);
+                        for vertex in [section.left, section.right] {
+                            let delta = vertex - section.center;
+                            let offset = delta.x.as_f32().hypot(delta.y.as_f32());
+                            assert!((r - 0.001..=2. * r + 0.001).contains(&offset));
+                        }
+                    }
+                    let outline = ribbon_outline(sections);
+                    assert!(
+                        outline
+                            .iter()
+                            .all(|p| p.x.as_f32().is_finite() && p.y.as_f32().is_finite())
+                    );
+                    builder.add_polygon(&outline, true);
+                });
+                if let Some(PathCommand::LineTo(end)) = path.commands.last() {
+                    assert_eq!(contours, 1);
+                    let near =
+                        canvas_to_window(bounds.origin, viewport, underline.endpoints.target.point)
+                            .unwrap();
+                    assert_eq!(run[run.len() - 2].0, near);
+                    assert_eq!(
+                        run.last().unwrap().0,
+                        canvas_to_window(bounds.origin, viewport, *end).unwrap()
+                    );
+                }
+            });
+            assert_eq!(runs, 1);
+            let painted = PaintedPath::new(
+                builder.build().unwrap(),
+                1.,
+                ContentMask { bounds },
+                wire.color.into(),
+            );
+            assert!(painted.tile_count() > 0);
+        }
+    }
+}

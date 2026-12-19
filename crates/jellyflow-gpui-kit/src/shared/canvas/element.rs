@@ -5,20 +5,21 @@ use std::time::Instant;
 use jellyflow::{
     AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, FramePlan,
     GraphCommandTarget, MeasuredPort, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod,
-    NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewEdgeId, ViewPoint, ViewRect,
-    ViewSize,
+    NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewPoint, ViewRect, ViewSize,
 };
 use rustc_hash::FxHashMap;
 
 use crate::backend::{prelude::FluentBuilder as _, *};
 use crate::shared::node::PortRecorder;
-use crate::shared::paint::{edge_flags, paint_background_and_grid, paint_edges, paint_overlays};
+use crate::shared::paint::{
+    ResolvedEdgeStyles, edge_flags, paint_background_and_grid, paint_edges, paint_overlays,
+};
 use crate::{
     CanvasAppearance, DropPreviewRenderContext, DropPreviewRenderer, EdgeHoverActionContext,
-    EdgeHoverActionRenderer, EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyle,
-    EdgeStyleResolver, EdgeStyleTarget, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
-    MiniMapStyleResolver, NodeHoverChromeContext, NodeHoverChromeRenderer, NodeRenderContext,
-    NodeRenderer, SelectionOverlayContext, SelectionOverlayRenderer,
+    EdgeHoverActionRenderer, EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyleResolver,
+    EdgeStyleTarget, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, MiniMapStyleResolver,
+    NodeHoverChromeContext, NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer,
+    SelectionOverlayContext, SelectionOverlayRenderer,
 };
 
 use super::input::convert_cursor_hint;
@@ -397,7 +398,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let Some(frame) = &state.frame else {
             return;
         };
-        let (edge_styles, preview_style) = self.resolve_edge_styles(frame, cx);
+        let edge_styles = self.resolve_edge_styles(frame, cx);
         let minimap_styles = self.resolve_minimap_styles(frame, cx);
         let phase = self.edge_anim_phase.get();
         let animated = window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -424,7 +425,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 self.engine.borrow().view(),
                 frame,
                 &self.appearance,
-                preview_style,
+                edge_styles.preview,
                 &minimap_styles,
                 phase,
                 state.show_default_drop_preview,
@@ -654,14 +655,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         elements
     }
 
-    fn resolve_edge_styles(
-        &self,
-        frame: &FramePlan,
-        cx: &App,
-    ) -> (FxHashMap<ViewEdgeId, EdgeStyle>, Option<EdgeStyle>) {
-        let mut styles = FxHashMap::default();
+    fn resolve_edge_styles(&self, frame: &FramePlan, cx: &App) -> ResolvedEdgeStyles {
+        let mut styles = ResolvedEdgeStyles::default();
         let Some(resolve) = &self.edge_style_resolver else {
-            return (styles, None);
+            return styles;
         };
         let presentation = &frame.presentation;
         for item in frame
@@ -691,16 +688,30 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 },
                 cx,
             );
-            styles.insert(item.view_edge, style);
+            styles.edges.insert(item.view_edge, style);
         }
-        let preview = presentation.connection_preview.clone().map(|preview| {
+        for item in &frame.edge_plan.summary_brackets {
+            let target = EdgeStyleTarget::SummaryBracket {
+                summary_node: item.summary_node,
+                parent: item.parent,
+                branch_depth: item.branch_depth,
+                root_branch: item.root_branch,
+                selected: item.selected,
+                hovered: item.hovered,
+                emphasis: item.emphasis,
+            };
+            styles
+                .brackets
+                .insert(item.summary_node, resolve(&self.source, &target, cx));
+        }
+        styles.preview = presentation.connection_preview.clone().map(|preview| {
             resolve(
                 &self.source,
                 &EdgeStyleTarget::ConnectionPreview(preview),
                 cx,
             )
         });
-        (styles, preview)
+        styles
     }
 
     fn resolve_minimap_styles(
