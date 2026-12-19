@@ -55,6 +55,17 @@ impl StudyCanvasWorkspace {
             else {
                 return;
             };
+            if (mods.control || mods.platform) && mods.shift && !mods.alt {
+                let action = match key.key.as_str() {
+                    "s" => chrome::StudyAction::AddSummary,
+                    "b" => chrome::StudyAction::ChangeConnector,
+                    _ => return,
+                };
+                self.selected_action(action, window, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
             let Some(intent) = key_intent(scope, key) else {
                 return;
             };
@@ -142,8 +153,14 @@ impl StudyCanvasWorkspace {
         }
     }
 
-    fn pending_card(&self, node: &Node<StudyCard>) -> PendingNodeSpec {
-        let mut spec = PendingNodeSpec::new(node.id, self.card_measurer.measure(node));
+    pub(super) fn pending_card(&self, node: &Node<StudyCard>) -> PendingNodeSpec {
+        let style = self
+            .layout
+            .borrow()
+            .preset
+            .theme
+            .resolve_node_style(1, None);
+        let mut spec = PendingNodeSpec::new(node.id, self.card_measurer.measure(node, style));
         spec.sizing = node.sizing;
         spec
     }
@@ -234,7 +251,7 @@ impl StudyCanvasWorkspace {
     ) -> bool {
         let policy = self.layout.borrow().mode.policy();
         let canvas = self.canvas.read(cx);
-        let geometry = LayoutGeometry::sizes_from_view(canvas.engine().view());
+        let geometry = self.layout.borrow().geometry();
         let before = canvas.engine().capture_layout_snapshot(self.store.read(cx));
         let result = self.store.update(cx, |store, cx| {
             let result = apply_mindmap_command(

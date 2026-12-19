@@ -2,6 +2,7 @@
 
 mod layout;
 mod store;
+mod theme;
 
 use std::collections::BTreeMap;
 
@@ -10,9 +11,11 @@ use jellyflow::{
     BranchSide, CanvasPoint, CanvasProfile, CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeKind,
     EdgeMarkerKind, EdgeRoute, Graph, Node, NodeId, NodeSizing,
 };
+use jellyflow_mindmap::MindmapTheme;
 
 pub use layout::{ActiveLayout, StudyLayout, apply_geometry_changes};
 pub use store::StudyStore;
+pub use theme::{StudyPreset, color, edge_style, node_style};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanvasMode {
@@ -21,7 +24,7 @@ pub enum CanvasMode {
 }
 
 impl CanvasMode {
-    pub fn profile(self) -> CanvasProfile {
+    pub fn profile(self, theme: &MindmapTheme) -> CanvasProfile {
         let mut profile = match self {
             Self::SpatialHypertext => {
                 let mut profile = CanvasProfile::spatial_hypertext();
@@ -38,7 +41,9 @@ impl CanvasMode {
         };
         profile.bindings.context_menu = true;
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
-        profile.with_derived_structural_connectors(EdgeRoute::fork_spine())
+        profile.scene.structural_connectors = theme.structural_connector_mode();
+        profile.drop.orientation = theme.skeleton.default_layout;
+        profile
     }
 }
 

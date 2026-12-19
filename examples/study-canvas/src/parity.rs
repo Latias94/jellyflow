@@ -2,19 +2,22 @@
 pub mod model;
 
 use jellyflow::{
-    ApplyOutcome, BranchSide, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CanvasSize,
-    ChangeBatch, DropCommitOutcome, DropIntent, DropPreview, DropRequest, Edge, EdgeAnchor, EdgeId,
-    EdgeKind, EdgeRoute, ExternalDragInput, Graph, GraphCommandTarget, GraphId, GraphSource,
-    InputContext, KeySample, LogicalKey, ModifiersState, Node, NodeId, NodeSizing, PointerButton,
-    PointerSample, Port, PortDirection, PortId, ToolMode, ViewPoint, ViewSize,
+    ApplyOutcome, BranchAttachment, BranchSide, CanvasEngine, CanvasEvent, CanvasInput,
+    CanvasPoint, CanvasSize, ChangeBatch, DropCommitOutcome, DropIntent, DropPreview, DropRequest,
+    Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeRoute, ExternalDragInput, Graph, GraphCommandTarget,
+    GraphId, GraphSource, InputContext, KeySample, LogicalKey, ModifiersState, Node, NodeId,
+    NodeSizing, PathCommand, PointerButton, PointerSample, Port, PortDirection, PortId, ToolMode,
+    ViewPoint, ViewSize,
 };
+use jellyflow_gpui_kit::{EdgeStyleTarget, GridStyle};
 use jellyflow_layout::LayoutScratch;
 use jellyflow_mindmap::{
-    CollectorTarget, MindmapCommand, PendingNodeSpec, apply_mindmap_command, compact_view_for_fold,
-    plan_ghost_slot,
+    CollectorTarget, MindmapCommand, MindmapTheme, NodeShape, PendingNodeSpec,
+    apply_mindmap_command, compact_view_for_fold, plan_ghost_slot,
 };
 use model::{
-    AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyLayout, StudyStore,
+    AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyLayout, StudyPreset,
+    StudyStore,
 };
 
 const SCREEN: ViewSize = ViewSize::new(1200., 800.);
@@ -112,7 +115,8 @@ fn study_mindmap_parity() {
     let link = graph.add_edge(link);
     let mut layout = StudyLayout::new(root);
     let mut store = StudyStore::new(graph.clone());
-    let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+    let mut engine =
+        CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
     let mut context = InputContext::default();
     context.has_keyboard_focus = true;
     let mount = engine.begin_frame(&store, SCREEN);
@@ -170,7 +174,8 @@ fn study_mindmap_parity() {
     assert!(!store.document().can_undo());
 
     for cut in [false, true] {
-        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mut engine =
+            CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
         let mount = engine.begin_frame(&store, SCREEN);
         engine.finish_frame(&store, mount, []);
         assert_eq!(engine.view().structural_route(right).unwrap().parent, root);
@@ -219,7 +224,8 @@ fn study_mindmap_parity() {
         let changes = layout.layout_changes(&reflowed, None, None).unwrap();
         crate::model::apply_geometry_changes(&mut reflowed, changes);
         let reflowed = StudyStore::new(reflowed);
-        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mut engine =
+            CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
         let mount = engine.begin_frame(&reflowed, SCREEN);
         engine.finish_frame(&reflowed, mount, []);
         assert!(engine.view().structural_route(right).is_none());
@@ -353,7 +359,8 @@ fn external_excerpt_is_created_or_merged_exactly_once() {
     let layout = StudyLayout::new(root);
     for merge in [false, true] {
         let mut store = StudyStore::new(graph.clone());
-        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mut engine =
+            CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
         let mut sample = pointer(510., 220.);
         sample.modifiers.alt = merge;
         let context = InputContext::default();
@@ -408,7 +415,8 @@ fn folding_compacts_the_visible_tree_without_document_edits() {
     let seed = model::build_initial_study_workspace();
     let store = seed.store;
     let revisions = store.document().revisions();
-    let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+    let mut engine =
+        CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
     engine.sync(&store);
     let root = seed.root_id;
     let branch = seed.foldable_branch_id;
@@ -437,5 +445,311 @@ fn folding_compacts_the_visible_tree_without_document_edits() {
         Some(store.card(branch).unwrap().pos)
     );
     assert_eq!(store.document().revisions(), revisions);
+    assert!(!store.document().can_undo());
+}
+
+fn theme_fixture() -> (StudyStore, StudyLayout) {
+    let mut graph = Graph::new();
+    graph.id = GraphId::from_u64(42);
+    graph.add_node(topic(1, 300., 320.));
+    // The right wing starts at palette index one, even though its IDs precede the left wing.
+    for (child, order, side, x, y) in [
+        (5, 40, BranchSide::Right, 520., 460.),
+        (4, 30, BranchSide::Right, 520., 320.),
+        (3, 20, BranchSide::Right, 520., 180.),
+        (8, 10, BranchSide::Left, 80., 320.),
+    ] {
+        graph.add_node(
+            topic(child, x, y)
+                .with_branch_parent(id(1), order)
+                .with_branch_side(side),
+        );
+    }
+    graph.add_node(topic(6, 740., 180.).with_branch_parent(id(3), 10));
+    (StudyStore::new(graph), StudyLayout::new(id(1)))
+}
+
+fn summary_spec() -> PendingNodeSpec {
+    let mut spec = PendingNodeSpec::new(id(7), SIZE);
+    spec.sizing = NodeSizing::fixed(SIZE.width, SIZE.height);
+    spec
+}
+
+#[test]
+fn presets_drive_layout_surface_and_document_ordered_styles() {
+    let (mut store, mut layout) = theme_fixture();
+    let add = store
+        .summary_command(vec![id(5), id(4)], summary_spec())
+        .unwrap();
+    command(&mut store, &layout, add);
+    let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile(&layout.preset.theme));
+    let expected = [
+        (
+            "Study Cards",
+            MindmapTheme::structured_study(),
+            GridStyle::Dots,
+        ),
+        (
+            "Organic Underline",
+            MindmapTheme::organic_underline_light(),
+            GridStyle::None,
+        ),
+        (
+            "Balanced Rainbow",
+            MindmapTheme::balanced_rainbow(),
+            GridStyle::Dots,
+        ),
+        (
+            "Org Chart",
+            MindmapTheme::org_chart_clean(),
+            GridStyle::None,
+        ),
+        (
+            "Midnight Dark",
+            MindmapTheme::organic_underline_dark(),
+            GridStyle::Dots,
+        ),
+        (
+            "Radial Bloom",
+            MindmapTheme::radial_bloom_dark(),
+            GridStyle::Dots,
+        ),
+    ];
+    assert_eq!(StudyPreset::all().len(), expected.len());
+    assert_eq!(layout.preset.label, "Study Cards");
+    for (preset, (name, theme, grid)) in StudyPreset::all().iter().zip(expected) {
+        layout.set_preset(preset);
+        assert_eq!(layout.preset.label, name);
+        let profile = CanvasMode::Mindmap.profile(&layout.preset.theme);
+        engine.set_profile(profile);
+        assert_eq!(
+            engine.view().structural_connectors(),
+            theme.structural_connector_mode()
+        );
+        assert_eq!(profile.drop.orientation, theme.skeleton.default_layout);
+        assert_eq!(layout.mode.orientation(), theme.skeleton.default_layout);
+        assert_eq!(
+            layout.mode.policy().layout_strategy,
+            theme.layout_strategy()
+        );
+        let appearance = preset.appearance();
+        assert_eq!(appearance.grid, grid);
+        assert_eq!(
+            appearance.theme.background,
+            model::color(theme.palette.surface.background)
+        );
+        assert_eq!(
+            appearance.theme.grid,
+            model::color(theme.palette.surface.grid_color)
+        );
+        let mut graph = store.graph().clone();
+        let changes = layout.layout_changes(&graph, None, None).unwrap();
+        model::apply_geometry_changes(&mut graph, changes);
+        let root = graph.nodes[&id(1)].pos;
+        let left = graph.nodes[&id(8)].pos;
+        let right = graph.nodes[&id(3)].pos;
+        match layout.mode {
+            ActiveLayout::TopDown => assert!(left.y > root.y && right.y > root.y),
+            ActiveLayout::Radial(_) => assert!(left.y != root.y && left.x != root.x),
+            _ => assert!(left.x < root.x && right.x > root.x),
+        }
+        let active = &layout.preset.theme;
+        for (node, depth, index) in [
+            (1, 0, None),
+            (8, 1, Some(0)),
+            (3, 1, Some(1)),
+            (6, 2, Some(1)),
+        ] {
+            let style = model::node_style(&store, active, id(node));
+            assert_eq!(style, theme.resolve_node_style(depth, index));
+            if matches!(style.shape, NodeShape::Underline | NodeShape::Borderless) {
+                assert_eq!(
+                    (style.fill.a, style.border.a, style.border_width_px),
+                    (0, 0, 0.)
+                );
+            }
+        }
+        let mount = engine.begin_frame(&store, SCREEN);
+        let plan = engine.finish_frame(&store, mount, []).edge_plan;
+        let edge = plan
+            .resting_edges
+            .iter()
+            .find(|edge| edge.target == id(6))
+            .unwrap();
+        let target = EdgeStyleTarget::Edge {
+            view_edge: edge.view_edge,
+            source: edge.source,
+            target: edge.target,
+            effective_source: edge.effective_source,
+            effective_target: edge.effective_target,
+            branch_depth: edge.branch_depth,
+            root_branch: edge.root_branch,
+            kind: edge.kind,
+            selected: false,
+            hovered: false,
+            proxied: false,
+            marked_for_cut: false,
+            splice_target: false,
+            emphasis: edge.emphasis,
+        };
+        let style = model::edge_style(&store, active, &target);
+        let expected = theme.resolve_edge_style(2, 1);
+        assert_eq!(style.stroke_color, Some(model::color(expected.start_color)));
+        assert_eq!(style.stroke_width, Some(expected.start_width_px));
+        assert_eq!(
+            style.end_width,
+            expected.is_tapered.then_some(expected.end_width_px)
+        );
+        let bracket = &plan.summary_brackets[0];
+        let target = EdgeStyleTarget::SummaryBracket {
+            summary_node: bracket.summary_node,
+            parent: bracket.parent,
+            branch_depth: bracket.branch_depth,
+            root_branch: bracket.root_branch,
+            selected: false,
+            hovered: false,
+            emphasis: bracket.emphasis,
+        };
+        let style = model::edge_style(&store, active, &target);
+        let expected = theme.resolve_summary_style(1, Some(2));
+        assert_eq!(
+            style.stroke_color,
+            Some(model::color(expected.stroke_color))
+        );
+        assert_eq!(style.stroke_width, Some(expected.stroke_width_px));
+        assert_eq!(style.end_width, None);
+        assert_eq!(model::node_style(&store, active, id(7)), expected.node);
+    }
+}
+
+#[test]
+fn summary_packs_and_paints_then_undo_restores_the_document() {
+    for preset in StudyPreset::all() {
+        for targets in [vec![id(4)], vec![id(4), id(5)]] {
+            let (mut store, mut layout) = theme_fixture();
+            layout.set_preset(preset);
+            let before = store.graph().clone();
+            let add = store
+                .summary_command(targets.iter().rev().copied().collect(), summary_spec())
+                .unwrap();
+            command(&mut store, &layout, add);
+            let summary = store.card(id(7)).unwrap().branch_summary.as_ref().unwrap();
+            assert_eq!(summary.targets, targets);
+            let mut owners = Vec::new();
+            store.for_each_summary_for_target(id(4), &mut |owner| owners.push(owner));
+            assert_eq!(owners, [id(7)]);
+            let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile(&layout.preset.theme));
+            let mount = engine.begin_frame(&store, ViewSize::new(1800., 1400.));
+            let plan = engine.finish_frame(&store, mount, []);
+            let brackets = plan.edge_plan.summary_brackets;
+            assert_eq!(brackets.len(), 1);
+            assert_eq!(brackets[0].summary_node, id(7));
+            assert_eq!(brackets[0].parent, id(1));
+            assert!(brackets[0].path.commands.len() > 2);
+            assert!(plan.foreground_nodes.iter().any(|node| node.id == id(7)));
+            let rect = engine.view().node_rect(&store, id(7)).unwrap();
+            for &other in before.nodes.keys() {
+                assert!(!rect.intersects(engine.view().node_rect(&store, other).unwrap()));
+            }
+            assert!(store.undo());
+            assert_eq!(store.graph(), &before);
+            assert!(!store.document().can_undo());
+            let mount = engine.begin_frame(&store, SCREEN);
+            assert!(
+                engine
+                    .finish_frame(&store, mount, [])
+                    .edge_plan
+                    .summary_brackets
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_summary_selections_leave_history_empty() {
+    let (mut store, layout) = theme_fixture();
+    let before = store.graph().clone();
+    for targets in [vec![], vec![id(1)], vec![id(3), id(6)]] {
+        assert!(store.summary_command(targets, summary_spec()).is_err());
+    }
+    for targets in [vec![id(3), id(5)], vec![id(3), id(8)]] {
+        let add = store.summary_command(targets, summary_spec()).unwrap();
+        assert!(
+            apply_mindmap_command(
+                store.document_mut(),
+                &layout.mode.policy(),
+                &layout.geometry(),
+                &mut LayoutScratch::default(),
+                &add,
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(store.graph(), &before);
+    assert!(!store.document().can_undo());
+}
+
+#[test]
+fn subtree_connector_override_inherits_and_undo_restores_each_step() {
+    let (mut store, layout) = theme_fixture();
+    let theme = &layout.preset.theme;
+    let before = store.graph().clone();
+    let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile(theme));
+    engine.sync(&store);
+    let sibling = engine.view().structural_route(id(4)).unwrap().clone();
+    let cycle = |store: &mut StudyStore| {
+        let change = store.connector_command(&[id(3)], theme).unwrap();
+        command(store, &layout, change);
+    };
+    cycle(&mut store);
+    let underline = store.graph().clone();
+    let style = store.card(id(3)).unwrap().branch_connector.unwrap();
+    assert_eq!(
+        style.attachment,
+        Some(BranchAttachment::bottom_underline(1))
+    );
+    assert!(matches!(style.route, Some(EdgeRoute::MindmapBranch { .. })));
+    engine.sync(&store);
+    for node in [id(3), id(6)] {
+        let rect = engine.view().node_rect(&store, node).unwrap();
+        let route = engine.view().structural_route(node).unwrap();
+        assert_eq!(
+            route.endpoints.target.point,
+            CanvasPoint::new(rect.left(), rect.bottom())
+        );
+        assert_eq!(
+            route.path.commands.last(),
+            Some(&PathCommand::LineTo(CanvasPoint::new(
+                rect.right(),
+                rect.bottom()
+            )))
+        );
+        let style = model::node_style(&store, theme, node);
+        assert_eq!(style.shape, NodeShape::Underline);
+        assert_eq!(style.fill.a, 0);
+    }
+    assert_eq!(engine.view().structural_route(id(4)), Some(&sibling));
+    cycle(&mut store);
+    let fork = store.graph().clone();
+    let style = store.card(id(3)).unwrap().branch_connector.unwrap();
+    assert_eq!(style.route, Some(EdgeRoute::fork_spine()));
+    assert_eq!(style.attachment, Some(BranchAttachment::SideCenter));
+    engine.sync(&store);
+    assert!(
+        engine
+            .view()
+            .structural_route(id(6))
+            .unwrap()
+            .trunk_segment
+            .is_some()
+    );
+    cycle(&mut store);
+    assert!(store.card(id(3)).unwrap().branch_connector.is_none());
+    for snapshot in [fork, underline, before] {
+        assert!(store.undo());
+        assert_eq!(store.graph(), &snapshot);
+    }
     assert!(!store.document().can_undo());
 }

@@ -3,7 +3,7 @@
 mod chrome;
 mod editing;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::base::input::{InputEvent, InputState};
@@ -19,9 +19,8 @@ use jellyflow::{
     ViewportTransition,
 };
 use jellyflow_gpui_kit::{
-    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload, FlowCanvas,
-    FlowCanvasEvent, GridStyle, MiniMapNodeStyle, edge_style_resolver, minimap_style_resolver,
-    selection_overlay_renderer,
+    ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle,
+    edge_style_resolver, minimap_style_resolver, selection_overlay_renderer,
 };
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
 use jellyflow_mindmap::{
@@ -31,12 +30,11 @@ use jellyflow_mindmap::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cards::{
-    ActiveTagCell, CardInteractions, DragPassageGhost, StudyCardMeasurer, ThemeModeCell,
-    build_study_card_renderer,
+    ActiveTagCell, CardInteractions, DragPassageGhost, StudyCardMeasurer, build_study_card_renderer,
 };
 use crate::model::{
-    AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyLayout, StudyStore,
-    build_initial_study_workspace,
+    AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyLayout, StudyPreset,
+    StudyStore, build_initial_study_workspace, color, edge_style, node_style,
 };
 use chrome::CardSearch;
 
@@ -73,7 +71,6 @@ pub struct StudyCanvasWorkspace {
     layout: Rc<RefCell<StudyLayout>>,
     card_measurer: Rc<StudyCardMeasurer>,
     obstacle_routing_on: bool,
-    dark_mode: ThemeModeCell,
     status_banner: String,
     initial_settle_pass: u8,
     demo_state: DemoState,
@@ -82,8 +79,6 @@ pub struct StudyCanvasWorkspace {
 impl StudyCanvasWorkspace {
     pub fn new(demo_state: DemoState, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let seed = build_initial_study_workspace();
-        let dark = demo_state == DemoState::Dark;
-        let dark_mode: ThemeModeCell = Rc::new(Cell::new(dark));
         let active_tag: ActiveTagCell = Rc::new(RefCell::new(None));
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -97,6 +92,10 @@ impl StudyCanvasWorkspace {
                 .context_menu(false)
         });
         let layout = Rc::new(RefCell::new(StudyLayout::new(seed.root_id)));
+        if demo_state == DemoState::Dark {
+            layout.borrow_mut().set_preset(StudyPreset::midnight_dark());
+        }
+        let preset = layout.borrow().preset;
         let passages: Rc<[ReaderPassage]> = seed.passages.into();
         let card_measurer = Rc::new(StudyCardMeasurer::new(window));
         let canvas_mode = CanvasMode::Mindmap;
@@ -150,26 +149,24 @@ impl StudyCanvasWorkspace {
             }),
         };
         let renderer = build_study_card_renderer(
-            dark_mode.clone(),
+            layout.clone(),
             interactions,
             title_input.clone(),
             note_input.clone(),
         );
-        let mut appearance = CanvasAppearance::default();
-        appearance.theme = if dark {
-            CanvasTheme::dark()
-        } else {
-            CanvasTheme::light()
-        };
-
-        let mm_dark = dark_mode.clone();
+        let mm_layout = layout.clone();
         let minimap_resolver =
             minimap_style_resolver(move |src: &Entity<StudyStore>, target, cx| {
-                let dark = mm_dark.get();
+                let theme = &mm_layout.borrow().preset.theme;
+                let dark = theme.palette.surface.dark;
                 let Some(node) = src.read(cx).graph().nodes.get(&target.node) else {
                     return MiniMapNodeStyle::default();
                 };
-                let accent = node.data.accent.stripe(dark);
+                let accent = if target.is_container {
+                    node.data.accent.stripe(dark)
+                } else {
+                    color(node_style(src.read(cx), theme, target.node).accent)
+                };
                 if target.is_container {
                     MiniMapNodeStyle::default()
                         .with_fill(hsla(
@@ -189,60 +186,42 @@ impl StudyCanvasWorkspace {
                 }
             });
 
-        let chrome_theme = dark_mode.clone();
+        let chrome_layout = layout.clone();
         let selection_host = weak_self.clone();
-        let edge_theme = dark_mode.clone();
+        let edge_layout = layout.clone();
         let drop_layout = layout.clone();
         let preview_layout = layout.clone();
         let drop_passages = passages.clone();
         let measure_drop = card_measurer.clone();
         let canvas = cx.new(|cx| {
             let mut canvas = FlowCanvas::new("study-flow-canvas", store.clone(), renderer, cx)
-                .with_profile(canvas_mode.profile())
+                .with_profile(canvas_mode.profile(&preset.theme))
                 .with_edge_style_resolver(edge_style_resolver(
                     move |store: &Entity<StudyStore>, edge, cx| {
-                        let EdgeStyleTarget::Edge {
-                            branch_depth,
-                            root_branch: Some(branch),
-                            selected,
-                            hovered,
-                            marked_for_cut,
-                            ..
-                        } = edge
-                        else {
-                            return EdgeStyle::default();
-                        };
-                        if !edge.is_derived_structural() || *marked_for_cut {
-                            return EdgeStyle::default();
-                        }
-                        let Some(root) = store.read(cx).graph().nodes.get(branch) else {
-                            return EdgeStyle::default();
-                        };
-                        let width = (3.6 - f32::from(*branch_depth) * 0.55).max(1.2);
-                        EdgeStyle::default()
-                            .with_color(root.data.accent.stripe(edge_theme.get()))
-                            .with_width(if *selected || *hovered {
-                                width + 1.5
-                            } else {
-                                width
-                            })
+                        edge_style(store.read(cx), &edge_layout.borrow().preset.theme, edge)
                     },
                 ))
-                .with_appearance(appearance)
+                .with_appearance(preset.appearance())
                 .with_selection_overlay_renderer(selection_overlay_renderer(
                     move |store: &Entity<StudyStore>, selection, _, cx| {
                         chrome::selection_bar(
                             store.read(cx).graph(),
                             &selection.selected_nodes,
-                            chrome_theme.get(),
+                            chrome_layout.borrow().preset.theme.palette.surface.dark,
                             &selection_host,
                         )
                     },
                 ))
                 .with_minimap_style_resolver(minimap_resolver);
             canvas.on_drop_handler(move |store, request| {
-                store.handle_drop(request, &drop_layout.borrow(), &drop_passages, |node| {
-                    measure_drop.measure(node)
+                let layout = drop_layout.borrow();
+                let theme = &layout.preset.theme;
+                let style = match request.preview.intent {
+                    DropIntent::MergeInto { target } => node_style(store, theme, target),
+                    _ => theme.resolve_node_style(1, None),
+                };
+                store.handle_drop(request, &layout, &drop_passages, |node| {
+                    measure_drop.measure(node, style)
                 })
             });
             canvas.on_drag_preview(move |store, view, preview, roots| {
@@ -357,7 +336,6 @@ impl StudyCanvasWorkspace {
             layout,
             card_measurer,
             obstacle_routing_on: false,
-            dark_mode,
             status_banner:
                 "Drag a passage onto the canvas · Alt-drop on a card to merge · Double-click to edit."
                     .into(),
@@ -487,7 +465,8 @@ impl StudyCanvasWorkspace {
     fn settle_initial_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.store.read(cx).document().can_undo() && !self.store.read(cx).document().can_redo()
         {
-            self.apply_mindmap_layout(ActiveLayout::Bilateral, false, window, cx);
+            let mode = self.layout.borrow().mode;
+            self.apply_mindmap_layout(mode, false, window, cx);
             self.reposition_synthesis_frame_below_map(cx);
             self.store.update(cx, |s, src_cx| {
                 s.document_mut().clear_history();
@@ -576,7 +555,7 @@ impl StudyCanvasWorkspace {
             let mut frame_nodes = Vec::new();
             for (&id, node) in &store.graph().nodes {
                 let rect = eng.view().node_rect(store, id);
-                let on_tree = id == self.root_id || node.branch_parent.is_some();
+                let on_tree = id == self.root_id || node.hierarchy_parent().is_some();
                 if node.is_container || (node.container.is_some() && !on_tree) {
                     frame_nodes.push((id, node.pos));
                     if let Some(r) = rect {
@@ -690,18 +669,14 @@ impl StudyCanvasWorkspace {
     ) {
         self.layout.borrow_mut().mode = mode;
         self.canvas.update(cx, |canvas, cx| {
-            let mut profile = canvas.profile();
+            let mut profile = self.canvas_mode.profile(&self.layout.borrow().preset.theme);
             profile.drop.orientation = mode.orientation();
             canvas.set_profile(profile, cx);
         });
-        let root = self.root_id;
-        let compute = move |source: &StudyStore, view: &jellyflow::CanvasView| {
-            let layout = StudyLayout {
-                root,
-                mode,
-                sizes: view.measured_node_sizes(),
-            };
-            layout.layout_changes(source.graph(), None, None)
+        let compute = |source: &StudyStore, _: &jellyflow::CanvasView| {
+            self.layout
+                .borrow()
+                .layout_changes(source.graph(), None, None)
         };
 
         if animate {
@@ -823,7 +798,7 @@ impl StudyCanvasWorkspace {
         }
         self.canvas_mode = mode;
         self.canvas.update(cx, |canvas, cx| {
-            let mut profile = mode.profile();
+            let mut profile = mode.profile(&self.layout.borrow().preset.theme);
             profile.drop.orientation = self.layout.borrow().mode.orientation();
             canvas.set_profile(profile, cx);
         });
@@ -839,19 +814,51 @@ impl StudyCanvasWorkspace {
         cx.notify();
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        let next = !self.dark_mode.get();
-        self.dark_mode.set(next);
-        self.canvas.update(cx, |c, cx| {
-            let mut app = *c.appearance();
-            app.theme = if next {
-                CanvasTheme::dark()
-            } else {
-                CanvasTheme::light()
-            };
-            c.set_appearance(app, cx);
+    fn dark(&self) -> bool {
+        self.layout.borrow().preset.theme.palette.surface.dark
+    }
+
+    fn switch_preset(
+        &mut self,
+        preset: &'static StudyPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = {
+            let store = self.store.read(cx);
+            let mut layout = self.layout.borrow_mut();
+            layout.set_preset(preset);
+            // Predict the new wrapping before the next resting Full pass measures it.
+            for node in store
+                .graph()
+                .nodes
+                .values()
+                .filter(|node| !node.is_container)
+            {
+                let style = node_style(store, &preset.theme, node.id);
+                layout
+                    .sizes
+                    .insert(node.id, self.card_measurer.measure(node, style));
+            }
+            layout.mode
+        };
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.set_appearance(preset.appearance(), cx);
         });
-        cx.notify();
+        let modifier = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        self.status_banner = format!(
+            "{} · {modifier}+Shift+S Add Summary · {modifier}+Shift+B Subtree Connector",
+            preset.label
+        );
+        self.apply_mindmap_layout(mode, true, window, cx);
+        self.refresh_fold_layout(window, cx);
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.fit_view(34.0, Some(ViewportTransition::FAST), window, cx);
+        });
     }
 
     fn cycle_grid(&mut self, cx: &mut Context<Self>) {
@@ -900,7 +907,7 @@ impl StudyCanvasWorkspace {
     }
 
     fn render_toolbar(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let dark = self.dark_mode.get();
+        let dark = self.dark();
         let bar_bg = if dark {
             hsla(0.62, 0.20, 0.13, 1.0)
         } else {
@@ -1249,18 +1256,13 @@ impl StudyCanvasWorkspace {
                                 this.cycle_grid(cx);
                             },
                         )),
-                    )
-                    .child(
-                        toolbar_btn("theme", if dark { "Light" } else { "Dark" }, false, dark)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_theme(cx);
-                            })),
                     ),
             )
+            .child(self.render_theme_tools(dark, cx))
     }
 
     fn render_reader_pane(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let dark = self.dark_mode.get();
+        let dark = self.dark();
         let bg = if dark {
             hsla(0.62, 0.18, 0.125, 1.0)
         } else {
@@ -1444,7 +1446,7 @@ impl StudyCanvasWorkspace {
     }
 
     fn render_outline_pane(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let dark = self.dark_mode.get();
+        let dark = self.dark();
         let bg = if dark {
             hsla(0.62, 0.18, 0.125, 1.0)
         } else {
@@ -1547,7 +1549,9 @@ impl StudyCanvasWorkspace {
                             return None;
                         }
                         let card_title = node.data.title.clone();
-                        let accent = node.data.accent.stripe(dark);
+                        let accent = color(
+                            node_style(store, &self.layout.borrow().preset.theme, row.node).accent,
+                        );
                         let is_selected = selected_nodes.contains(&row.node);
                         let node_id = row.node;
                         let indent = (row.depth as f32 * 14.0).min(70.0);
@@ -1560,7 +1564,10 @@ impl StudyCanvasWorkspace {
                                 .py(px(5.5))
                                 .rounded(px(6.0))
                                 .bg(if is_selected {
-                                    node.data.accent.pill_bg(dark)
+                                    gpui_kit::Hsla {
+                                        a: if dark { 0.24 } else { 0.14 },
+                                        ..accent
+                                    }
                                 } else {
                                     hsla(0.0, 0.0, 0.0, 0.0)
                                 })
@@ -1630,7 +1637,7 @@ impl StudyCanvasWorkspace {
     }
 
     fn render_status_bar(&self, _cx: &App) -> gpui_kit::Div {
-        let dark = self.dark_mode.get();
+        let dark = self.dark();
         div()
             .h(px(26.0))
             .w_full()
@@ -1680,7 +1687,7 @@ impl Render for StudyCanvasWorkspace {
         let outline = self.render_outline_pane(window, cx);
         let status = self.render_status_bar(cx);
         let offscreen = self.canvas.read(cx).is_content_offscreen();
-        let dark = self.dark_mode.get();
+        let dark = self.dark();
 
         div()
             .size_full()
@@ -2013,7 +2020,8 @@ mod tests {
         let original = graph.clone();
         let mut store = StudyStore::new(graph);
         let layout = StudyLayout::new(target);
-        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mut engine =
+            CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
         let mut selection = Selection::default();
         selection.select_node(title_only, SelectionMode::Replace);
         selection.select_node(excerpt, SelectionMode::Add);
@@ -2152,7 +2160,8 @@ mod tests {
         let source = graph.add_node(source);
         let original = graph.clone();
         let mut store = StudyStore::new(graph);
-        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mut engine =
+            CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
         let effects = drag_with_study_handler(
             &mut engine,
             &mut store,
@@ -2193,7 +2202,8 @@ mod tests {
         let reference = graph.add_edge(Edge::reference(moved, old_parent));
         let original = graph.clone();
         let mut store = StudyStore::new(graph);
-        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile());
+        let mut engine =
+            CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
         let effects = drag_with_study_handler(
             &mut engine,
             &mut store,

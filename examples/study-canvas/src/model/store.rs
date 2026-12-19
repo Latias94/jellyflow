@@ -1,14 +1,18 @@
 use std::collections::BTreeSet;
 
 use jellyflow::{
-    ApplyOutcome, CanvasPoint, CanvasSize, ChangeBatch, CommitError, ConnectionEndpoint,
-    DropCommitOutcome, DropIntent, DropRequest, EdgeFacts, EdgeId, EdgeKind, EdgeMarkerKind,
-    EdgeRoute, Graph, GraphChange, GraphCommandTarget, GraphId, GraphIndexCapabilities,
-    GraphPolicy, GraphRevisions, GraphSource, GraphStore, MergeSelfLoopPolicy,
-    MergeTopologyOptions, Node, NodeFacts, NodeId, PasteOutcome, PortFacts, PortId,
+    ApplyOutcome, BranchAttachment, BranchConnectorStyle, CanvasPoint, CanvasSize, ChangeBatch,
+    CommitError, ConnectionEndpoint, DropCommitOutcome, DropIntent, DropRequest, EdgeFacts, EdgeId,
+    EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, GraphChange, GraphCommandTarget, GraphId,
+    GraphIndexCapabilities, GraphPolicy, GraphRevisions, GraphSource, GraphStore,
+    MergeSelfLoopPolicy, MergeTopologyOptions, Node, NodeFacts, NodeId, PasteOutcome, PortFacts,
+    PortId,
 };
 use jellyflow_layout::LayoutScratch;
-use jellyflow_mindmap::{MindmapCommand, handle_mindmap_drop, plan_mindmap_command};
+use jellyflow_mindmap::{
+    MindmapCommand, MindmapError, MindmapTheme, PendingNodeSpec, handle_mindmap_drop,
+    plan_mindmap_command,
+};
 
 use super::{ReaderPassage, StudyCard, StudyLayout};
 
@@ -39,6 +43,74 @@ impl StudyStore {
 
     pub fn card(&self, id: NodeId) -> Result<&Node<StudyCard>, CommitError> {
         study_card(self.graph(), id)
+    }
+
+    pub fn summary_command(
+        &self,
+        mut targets: Vec<NodeId>,
+        node: PendingNodeSpec,
+    ) -> Result<MindmapCommand, MindmapError> {
+        let Some(&first) = targets.first() else {
+            return Err(MindmapError::Invalid(
+                "Select one or more adjacent siblings.",
+            ));
+        };
+        let Some(parent) = self.card(first)?.branch_parent else {
+            return Err(MindmapError::Invalid("Select a branch below a parent."));
+        };
+        for &target in &targets {
+            if self.card(target)?.branch_parent != Some(parent) {
+                return Err(MindmapError::Invalid(
+                    "Select siblings under the same parent.",
+                ));
+            }
+        }
+        // The planner validates contiguity on the effective wing, including hidden siblings.
+        targets.sort_by_key(|id| (self.graph().nodes[id].sibling_order, *id));
+        Ok(MindmapCommand::AddSummary {
+            parent,
+            targets,
+            node,
+        })
+    }
+
+    pub fn connector_command(
+        &self,
+        nodes: &[NodeId],
+        theme: &MindmapTheme,
+    ) -> Result<MindmapCommand, MindmapError> {
+        let &[node] = nodes else {
+            return Err(MindmapError::Invalid(
+                "Select one branch to change its connector.",
+            ));
+        };
+        let card = self.card(node)?;
+        let mut parent = card.hierarchy_parent();
+        let mut inherited = theme.skeleton.branch.route;
+        while let Some(ancestor) = parent.and_then(|id| self.graph().nodes.get(&id)) {
+            if let Some(route) = ancestor.branch_connector.and_then(|style| style.route) {
+                inherited = route;
+                break;
+            }
+            parent = ancestor.hierarchy_parent();
+        }
+        let underline = BranchConnectorStyle::new()
+            .with_route(EdgeRoute::mindmap_branch())
+            .with_attachment(BranchAttachment::bottom_underline(1));
+        let fork = BranchConnectorStyle::new()
+            .with_route(EdgeRoute::fork_spine())
+            .with_attachment(BranchAttachment::SideCenter);
+        let (first, second) = if matches!(inherited, EdgeRoute::ForkSpine { .. }) {
+            (underline, fork)
+        } else {
+            (fork, underline)
+        };
+        let connector = match card.branch_connector {
+            None => Some(first),
+            Some(style) if style == first => Some(second),
+            _ => None,
+        };
+        Ok(MindmapCommand::SetBranchConnector { node, connector })
     }
 
     pub fn handle_drop(
@@ -254,6 +326,14 @@ impl GraphSource for StudyStore {
 
     fn for_each_branch_child(&self, parent: Option<NodeId>, visit: &mut dyn FnMut(NodeId)) {
         self.document.for_each_branch_child(parent, visit);
+    }
+
+    fn for_each_branch_summary_child(&self, parent: NodeId, visit: &mut dyn FnMut(NodeId)) {
+        self.document.for_each_branch_summary_child(parent, visit);
+    }
+
+    fn for_each_summary_for_target(&self, target: NodeId, visit: &mut dyn FnMut(NodeId)) {
+        self.document.for_each_summary_for_target(target, visit);
     }
 
     fn for_each_container_child(&self, container: NodeId, visit: &mut dyn FnMut(NodeId)) {

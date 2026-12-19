@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jellyflow::{BranchLayoutMode, CanvasSize, Graph, GraphChange, NodeId};
+use jellyflow::{BranchLayoutMode, CanvasSize, Graph, GraphChange, Node, NodeId};
 use jellyflow_layout::{
     BilateralBalancePolicy, ContainerFitGeometry, ContainerFitMode, ContainerFitOptions,
     GroupPadding, LayoutAlgorithm, LayoutApplyOptions, LayoutConstraints, LayoutError,
-    LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, ShoalOptions, TreeForestPolicy,
-    TreeMode, TreeOptions, fit_containers, layout,
+    LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, RadialOptions, ShoalOptions,
+    TreeForestPolicy, TreeMode, TreeOptions, fit_containers, layout,
 };
-use jellyflow_mindmap::MindmapPolicy;
+use jellyflow_mindmap::{MindmapLayoutStrategy, MindmapPolicy};
 
-use super::StudyCard;
+use super::{StudyCard, StudyPreset};
 
 const CARD_SIZE: CanvasSize = CanvasSize::new(256.0, 120.0);
 const SPACING: LayoutSpacing = LayoutSpacing {
@@ -24,19 +24,22 @@ const FRAME_PADDING: GroupPadding = GroupPadding {
     left: 24.0,
 };
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum ActiveLayout {
     #[default]
     Bilateral,
     Right,
     Outline,
     ShoalDag,
+    TopDown,
+    Radial(RadialOptions),
 }
 
 impl ActiveLayout {
     pub fn orientation(self) -> BranchLayoutMode {
         match self {
-            Self::Bilateral => BranchLayoutMode::Bilateral,
+            Self::Bilateral | Self::Radial(_) => BranchLayoutMode::Bilateral,
+            Self::TopDown => BranchLayoutMode::TopDown,
             Self::Right | Self::ShoalDag => BranchLayoutMode::Right,
             Self::Outline => BranchLayoutMode::IndentOutline,
         }
@@ -45,6 +48,9 @@ impl ActiveLayout {
     pub fn policy(self) -> MindmapPolicy {
         let mut policy = MindmapPolicy::default();
         policy.default_layout = self.orientation();
+        if let Self::Radial(options) = self {
+            policy.layout_strategy = MindmapLayoutStrategy::Radial(options);
+        }
         policy.default_card_size = CARD_SIZE;
         policy.spacing = SPACING;
         policy.container_fit = Some(ContainerFitOptions::new(
@@ -57,6 +63,8 @@ impl ActiveLayout {
     fn algorithm(self) -> LayoutAlgorithm {
         let mode = match self {
             Self::Bilateral => TreeMode::Bilateral,
+            Self::TopDown => TreeMode::TopDown,
+            Self::Radial(options) => return LayoutAlgorithm::Radial(options),
             Self::Right => TreeMode::Right,
             Self::Outline => TreeMode::IndentOutline,
             Self::ShoalDag => {
@@ -76,6 +84,7 @@ impl ActiveLayout {
 
 pub struct StudyLayout {
     pub root: NodeId,
+    pub preset: &'static StudyPreset,
     pub mode: ActiveLayout,
     pub sizes: BTreeMap<NodeId, CanvasSize>,
 }
@@ -84,9 +93,21 @@ impl StudyLayout {
     pub fn new(root: NodeId) -> Self {
         Self {
             root,
+            preset: StudyPreset::study_cards(),
             mode: ActiveLayout::default(),
             sizes: BTreeMap::new(),
         }
+    }
+
+    pub fn set_preset(&mut self, preset: &'static StudyPreset) {
+        self.preset = preset;
+        self.mode = match preset.theme.layout_strategy() {
+            MindmapLayoutStrategy::Radial(options) => ActiveLayout::Radial(options),
+            _ if preset.theme.skeleton.default_layout == BranchLayoutMode::TopDown => {
+                ActiveLayout::TopDown
+            }
+            _ => ActiveLayout::Bilateral,
+        };
     }
 
     pub fn geometry(&self) -> LayoutGeometry {
@@ -104,14 +125,14 @@ impl StudyLayout {
         let parents: BTreeSet<_> = graph
             .nodes
             .values()
-            .filter_map(|n| n.branch_parent)
+            .filter_map(Node::hierarchy_parent)
             .collect();
         let roots: Vec<_> = graph
             .nodes
             .values()
             .filter(|n| {
                 !n.is_container
-                    && n.branch_parent.is_none()
+                    && n.hierarchy_parent().is_none()
                     && (n.id == self.root || parents.contains(&n.id))
             })
             .map(|n| n.id)

@@ -22,6 +22,8 @@ pub(super) struct CardSearch {
 #[derive(Clone, Copy)]
 pub(super) enum StudyAction {
     AddChild,
+    AddSummary,
+    ChangeConnector,
     Rename,
     Fold,
     Focus,
@@ -144,8 +146,10 @@ impl StudyCanvasWorkspace {
             let draft = self.title_input.read(cx).value();
             let note = self.note_input.read(cx).value();
             let result = self.store.update(cx, |store, cx| {
-                let result = edit_card(store, node, &draft, &note, &self.layout.borrow(), |n| {
-                    self.card_measurer.measure(n)
+                let layout = self.layout.borrow();
+                let style = node_style(store, &layout.preset.theme, node);
+                let result = edit_card(store, node, &draft, &note, &layout, |n| {
+                    self.card_measurer.measure(n, style)
                 });
                 if matches!(result, Ok(true)) {
                     cx.notify();
@@ -163,6 +167,16 @@ impl StudyCanvasWorkspace {
         cx.notify();
     }
 
+    pub(super) fn selected_action(
+        &mut self,
+        action: StudyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let nodes: Vec<_> = self.canvas.read(cx).selection().nodes.into_iter().collect();
+        self.run_study_action(action, &nodes, window, cx);
+    }
+
     fn run_study_action(
         &mut self,
         action: StudyAction,
@@ -177,6 +191,48 @@ impl StudyCanvasWorkspace {
             StudyAction::AddChild => {
                 if let Some(parent) = node {
                     self.add_branch(parent, None, window, cx);
+                }
+            }
+            StudyAction::AddSummary => {
+                let mut card = new_topic(CanvasPoint::default());
+                card.data.title = "Summary".into();
+                let id = card.id;
+                let spec = self.pending_card(&card);
+                match self.store.read(cx).summary_command(nodes.to_vec(), spec) {
+                    Ok(command) => {
+                        if self.run_command(command, Some(card), cx) {
+                            self.status_banner =
+                                "Added a summary. Double-click the title to edit.".into();
+                            self.canvas.update(cx, |canvas, cx| {
+                                canvas.select_node(Some(id), cx);
+                                if !canvas.visible_node_ids().contains(&id) {
+                                    canvas.focus_node(id, true, transition, window, cx);
+                                }
+                            });
+                        }
+                    }
+                    Err(error) => self.status_banner = error.to_string(),
+                }
+            }
+            StudyAction::ChangeConnector => {
+                let preset = self.layout.borrow().preset;
+                match self.store.read(cx).connector_command(nodes, &preset.theme) {
+                    Ok(command) => {
+                        if self.run_command(command, None, cx) {
+                            let route = self.store.read(cx).graph().nodes[&nodes[0]]
+                                .branch_connector
+                                .and_then(|style| style.route);
+                            self.status_banner = match route {
+                                Some(EdgeRoute::ForkSpine { .. }) => {
+                                    "Subtree uses fork connectors."
+                                }
+                                Some(_) => "Subtree uses curved connectors with underlines.",
+                                None => "Subtree inherits its connector style.",
+                            }
+                            .into();
+                        }
+                    }
+                    Err(error) => self.status_banner = error.to_string(),
                 }
             }
             StudyAction::Rename => {
@@ -305,9 +361,11 @@ impl StudyCanvasWorkspace {
                     if anchor.is_some() {
                         let layout = self.layout.borrow();
                         let mut geometry = layout.geometry();
-                        geometry
-                            .node_sizes
-                            .insert(node, self.card_measurer.measure(&tx.graph().nodes[&node]));
+                        let style = node_style(&tx.as_source(), &layout.preset.theme, node);
+                        geometry.node_sizes.insert(
+                            node,
+                            self.card_measurer.measure(&tx.graph().nodes[&node], style),
+                        );
                         reflow_card(tx, node, &layout, &geometry)?;
                     }
                     Ok((node, anchor))
@@ -356,6 +414,40 @@ impl StudyCanvasWorkspace {
             Ok(()) => "Deleted link.".into(),
             Err(err) => format!("Could not delete link: {err}"),
         };
+    }
+
+    pub(super) fn render_theme_tools(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let active = self.layout.borrow().preset;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .children(StudyPreset::all().iter().map(|preset| {
+                toolbar_btn(
+                    preset.label,
+                    preset.label,
+                    preset.label == active.label,
+                    dark,
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.switch_preset(preset, window, cx)),
+                )
+            }))
+            .child(
+                toolbar_btn("add-summary", "Add Summary", false, dark)
+                    .ml(px(8.0))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.selected_action(StudyAction::AddSummary, window, cx)
+                    })),
+            )
+            .child(
+                toolbar_btn("subtree-connector", "Subtree Connector", false, dark).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.selected_action(StudyAction::ChangeConnector, window, cx)
+                    }),
+                ),
+            )
     }
 
     pub(super) fn render_camera_tools(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -424,7 +516,7 @@ impl StudyCanvasWorkspace {
     }
 
     pub(super) fn render_search(&self, search: &CardSearch, cx: &mut Context<Self>) -> Div {
-        let dark = self.dark_mode.get();
+        let dark = self.dark();
         let query = self.search_input.read(cx).value();
         let palette = ChromePalette::new(dark);
         div()
@@ -489,7 +581,7 @@ impl StudyCanvasWorkspace {
     ) -> Div {
         let store = self.store.read(cx);
         let canvas = self.canvas.read(cx);
-        let palette = ChromePalette::new(self.dark_mode.get());
+        let palette = ChromePalette::new(self.dark());
         let mut target_nodes = Vec::new();
         let (title, items) = match req.target {
             HitTarget::Node(node) => {
