@@ -3010,3 +3010,611 @@ fn viewport_settled_and_moving_signals_cover_pan_wheel_resize_and_zero_idle_repa
         "frame after programmatic fit_view settle must be idle, got {delay:?}"
     );
 }
+
+#[test]
+fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
+    use jellyflow::{MiniMapProjection, ViewInsets, ViewRect, ViewSize};
+    use jellyflow_egui::{MiniMapNodeStyle, MiniMapStyle};
+    let mut graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("near", CanvasPoint::new(40.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
+    );
+    let b = graph.add_node(
+        Node::new("far", CanvasPoint::new(820.0, 300.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    graph.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let style = MiniMapStyle::floating_dark()
+        .with_insets(ViewInsets::new(13.0, 29.0, 37.0, 41.0))
+        .with_size(vec2(180.0, 120.0))
+        .with_min_viewport(vec2(300.0, 200.0))
+        .with_inner_padding_px(24.0)
+        .with_top_rim(Color32::RED)
+        .with_show_edges(true)
+        .with_edge_width(2.5);
+    let mut canvas = FlowCanvasState::default().with_appearance(
+        CanvasAppearance::default()
+            .with_minimap_min_viewport(Vec2::splat(900.0))
+            .with_minimap_style(style),
+    );
+    canvas.appearance.minimap_options.show_edges = false;
+    let offset = vec2(30.0, 20.0);
+    let size = ViewSize::new(600.0, 440.0);
+    let draw = |canvas: &mut FlowCanvasState, store: &mut GraphStore, time, events| {
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                offset.to_pos2(),
+                vec2(size.width, size.height),
+            )));
+            let mut resolve =
+                |_: &GraphStore, _| MiniMapNodeStyle::default().with_accent_bar(Color32::MAGENTA);
+            let mut render = card;
+            let mut cb = FlowCanvasCallbacks::new(&mut render);
+            cb.minimap_style = Some(&mut resolve);
+            canvas.show(&mut child, store, &mut cb);
+        })
+    };
+    assert_eq!(canvas.minimap_bounds(), None);
+    for (i, (placement, x, y)) in [
+        (MiniMapPlacement::TopLeft, 41.0, 13.0),
+        (MiniMapPlacement::TopRight, 391.0, 13.0),
+        (MiniMapPlacement::BottomRight, 391.0, 283.0),
+        (MiniMapPlacement::BottomLeft, 41.0, 283.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        canvas.appearance.minimap = placement;
+        let out = draw(&mut canvas, &mut store, i as f64 * 0.01, vec![]);
+        let rect = ViewRect::new(ViewPoint::new(x, y), ViewSize::new(180.0, 120.0));
+        assert_eq!(canvas.minimap_bounds(), Some(rect));
+        assert_eq!(
+            canvas.minimap_screen_rect(),
+            Some(Rect::from_min_size(pos2(x, y) + offset, vec2(180.0, 120.0)))
+        );
+        assert_eq!(
+            hit(&canvas, &store, pos2(x + 1.0, y + 1.0)),
+            HitTarget::MiniMap
+        );
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == style.shadow.unwrap().color && r.blur_width > 0.0)));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment {stroke, ..} if stroke.color == Color32::RED && stroke.width == 1.0)));
+        assert!(
+            out.shapes.iter().any(
+                |s| matches!(&s.shape, Shape::LineSegment {stroke, ..} if stroke.width == 2.5)
+            )
+        );
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == Color32::MAGENTA && r.rect.width() <= 3.0)));
+    }
+    let world = MiniMapProjection::world_bounds(
+        &store,
+        canvas.engine.view(),
+        &canvas.engine.presentation(&store),
+        size,
+    )
+    .unwrap();
+    let frozen = canvas.minimap_bounds().unwrap();
+    let map = MiniMapProjection::build(world, frozen, 24.0).unwrap();
+    let screen = |world| {
+        let p = map.canvas_to_minimap(world);
+        pos2(p.x, p.y) + offset
+    };
+    let start = CanvasPoint::new(870.0, 330.0);
+    let end = CanvasPoint::new(100.0, 120.0);
+    let center = |canvas: &FlowCanvasState| {
+        let p = canvas
+            .engine
+            .viewport()
+            .canvas_point_at_screen(ViewPoint::new(300.0, 220.0))
+            .unwrap();
+        pos2(p.x, p.y)
+    };
+    draw(
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![
+            Event::PointerMoved(screen(start)),
+            button(screen(start), true),
+        ],
+    );
+    assert_point(center(&canvas), pos2(start.x, start.y));
+    canvas.appearance.minimap_style = style.with_inner_padding_px(2.0);
+    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    draw(
+        &mut canvas,
+        &mut store,
+        0.2,
+        vec![Event::PointerMoved(screen(end))],
+    );
+    assert_eq!(canvas.minimap_bounds(), Some(frozen));
+    assert_point(center(&canvas), pos2(end.x, end.y));
+    draw(
+        &mut canvas,
+        &mut store,
+        0.3,
+        vec![button(screen(end), false)],
+    );
+    assert_point(center(&canvas), pos2(end.x, end.y));
+    canvas.appearance.minimap_style = style.with_min_viewport(Vec2::splat(800.0));
+    draw(&mut canvas, &mut store, 0.4, vec![]);
+    assert_eq!(canvas.minimap_screen_rect(), None);
+}
+
+#[test]
+fn safe_camera_spring_and_inertia_settle_on_last_tick() {
+    use jellyflow::{CanvasRect, PanInertia, ViewInsets};
+    let ctx = egui::Context::default();
+    let mut profile = jellyflow::CanvasProfile::default();
+    profile.camera.pan_inertia = Some(PanInertia::crisp());
+    let mut canvas = FlowCanvasState::new(profile);
+    let mut store = store_with_graph_clipboard();
+    let bounds = CanvasRect::new(
+        CanvasPoint::new(100.0, 100.0),
+        CanvasSize::new(300.0, 200.0),
+    );
+    assert!(!canvas.fit_bounds(bounds, 0.0, None));
+    let safe = ViewInsets::new(70.0, 20.0, 10.0, 120.0);
+    canvas.set_safe_insets(safe);
+    assert_eq!(canvas.safe_insets(), safe);
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    let check_motion = |canvas: &mut FlowCanvasState, store: &mut GraphStore, start: f64| {
+        assert!(canvas.engine.needs_tick());
+        for n in 1..=180 {
+            let mut settled = None;
+            let now = start + n as f64 / 60.0;
+            let out = run_frame(&ctx, raw_frame(now, vec![]), |ui| {
+                settled = canvas
+                    .show(ui, store, &mut FlowCanvasCallbacks::new(&mut card))
+                    .viewport_settled();
+            });
+            if canvas.engine.needs_tick() {
+                assert!(canvas.is_viewport_moving());
+                assert_eq!(settled, None);
+                assert!(
+                    out.viewport_output[&egui::ViewportId::ROOT]
+                        .repaint_delay
+                        .is_zero()
+                );
+            } else {
+                assert_eq!(settled.unwrap().viewport, canvas.engine.viewport());
+                assert!(!canvas.is_viewport_moving());
+                for i in 1..=3 {
+                    let out = run_frame(&ctx, raw_frame(now + i as f64 / 60.0, vec![]), |ui| {
+                        assert!(
+                            canvas
+                                .show(ui, store, &mut FlowCanvasCallbacks::new(&mut card))
+                                .viewport_settled()
+                                .is_none()
+                        );
+                    });
+                    if i == 3 {
+                        assert!(
+                            out.viewport_output[&egui::ViewportId::ROOT]
+                                .repaint_delay
+                                .as_secs_f32()
+                                > 1.0
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        panic!("camera failed to settle");
+    };
+    assert!(canvas.fit_bounds_with_insets(bounds, safe, Some(ViewportTransition::SPRING)));
+    check_motion(&mut canvas, &mut store, 0.0);
+    let point = canvas
+        .engine
+        .viewport()
+        .screen_point_for_canvas(CanvasPoint::new(250.0, 200.0))
+        .unwrap();
+    assert_point(pos2(point.x, point.y), pos2(370.0, 270.0));
+    assert!(canvas.center_on_with_insets(CanvasPoint::default(), 1.0, ViewInsets::ZERO, None));
+    assert_eq!(canvas.safe_insets(), safe);
+    let pan = |x, pressed| Event::PointerButton {
+        pos: pos2(x, 240.0),
+        button: PointerButton::Middle,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    step_canvas(&ctx, &mut canvas, &mut store, 4.0, vec![pan(200.0, true)]);
+    for i in 1..=4 {
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            4.0 + i as f64 * 0.016,
+            vec![Event::PointerMoved(pos2(200.0 + i as f32 * 20.0, 240.0))],
+        );
+    }
+    let release = step_canvas(&ctx, &mut canvas, &mut store, 4.08, vec![pan(300.0, false)]);
+    assert_eq!(release.viewport_settled(), None);
+    let pan = canvas.engine.viewport().pan;
+    check_motion(&mut canvas, &mut store, 4.08);
+    assert_ne!(canvas.engine.viewport().pan, pan);
+}
+
+#[test]
+fn grid_tiers_follow_world_pan_and_fade_with_vignette() {
+    use jellyflow_egui::{BackgroundPattern, BackgroundVignette, CanvasBackground};
+    let ctx = egui::Context::default();
+    let mut store = GraphStore::new(Graph::new());
+    let mut canvas = FlowCanvasState::default();
+    let theme = canvas.appearance.theme;
+    let mut draw = |time, pattern, zoom| {
+        canvas.appearance.background =
+            Some(CanvasBackground::new(pattern).with_vignette(BackgroundVignette::subtle_dark()));
+        canvas.engine.set_viewport(ViewportTransform {
+            pan: CanvasPoint::new(-30.0, -30.0),
+            zoom,
+        });
+        run_frame(&ctx, raw_frame(time, vec![]), |ui| {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        })
+    };
+    let dots = draw(0.0, BackgroundPattern::dots(20.0), 1.0);
+    for (center, color, radius) in [
+        (pos2(70.0, 70.0), theme.grid_major, 1.5),
+        (pos2(90.0, 70.0), theme.grid, 1.0),
+    ] {
+        assert!(dots.shapes.iter().any(|entry|matches!(&entry.shape, Shape::Circle(dot) if dot.center==center && dot.fill==color && dot.radius==radius)));
+    }
+    let vignette = dots
+        .shapes
+        .iter()
+        .find_map(|entry| match &entry.shape {
+            Shape::Mesh(mesh) => Some(mesh),
+            _ => None,
+        })
+        .unwrap();
+    assert!(vignette.is_valid());
+    assert_eq!(vignette.indices.len(), 24);
+    assert_eq!(
+        vignette
+            .vertices
+            .iter()
+            .filter(|vertex| vertex.color.a() == 0)
+            .count(),
+        4
+    );
+    assert_eq!(vignette.calc_bounds().size(), vec2(640.0, 480.0));
+    for pattern in [
+        BackgroundPattern::lines(20.0),
+        BackgroundPattern::cross(20.0),
+    ] {
+        let out = draw(0.1, pattern, 1.0);
+        for color in [theme.grid, theme.grid_major] {
+            assert!(out.shapes.iter().any(
+                |entry| matches!(&entry.shape, Shape::LineSegment{stroke,..} if stroke.color==color)
+            ));
+        }
+    }
+    let faded = draw(0.2, BackgroundPattern::dots(20.0), 0.6);
+    assert!(faded.shapes.iter().any(
+        |entry| matches!(&entry.shape,Shape::Circle(dot) if (1..255).contains(&dot.fill.a()))
+    ));
+}
+
+#[test]
+fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
+    use jellyflow_egui::CanvasChromeStyle;
+    let mut graph = Graph::new();
+    let left = graph.add_node(
+        Node::new("left", CanvasPoint::new(100.0, 150.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 100.0))
+            .with_resizable(true),
+    );
+    let right = graph.add_node(
+        Node::new("right", CanvasPoint::new(420.0, 150.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 100.0)),
+    );
+    let edge = graph.add_edge(Edge::between_nodes(left, right).with_route(EdgeRoute::orthogonal()));
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let chrome = CanvasChromeStyle::default()
+        .with_handle_hover_scale(1.5)
+        .with_resize_handle_radius(6.0)
+        .with_bend_handle_radius(6.0)
+        .with_reconnect_knob_radius(7.0)
+        .with_connect_handle_show_plus(false);
+    let mut canvas =
+        FlowCanvasState::default().with_appearance(CanvasAppearance::default().with_chrome(chrome));
+    let mut selection = Selection::default();
+    selection.select_node(left, SelectionMode::Replace);
+    selection.select_edge(edge, SelectionMode::Add);
+    canvas.engine.set_selection(&store, selection);
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    let route = canvas.engine.view().edge_route(edge).unwrap();
+    let midpoint = route.path.label.point;
+    let endpoint = route.path.sample(EdgePathAnchor::Target).unwrap();
+    let reconnect = pos2(endpoint.point.x, endpoint.point.y)
+        - vec2(endpoint.tangent.x, endpoint.tangent.y) * 14.0;
+    let resize = pos2(260.0, 250.0);
+    for (time, center, radius) in [
+        (0.1, resize, 9.0),
+        (0.2, pos2(midpoint.x, midpoint.y), 9.0),
+        (0.3, reconnect, 10.5),
+    ] {
+        let out = run_frame(
+            &ctx,
+            raw_frame(time, vec![Event::PointerMoved(center)]),
+            |ui| {
+                canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+            },
+        );
+        assert!(
+            out.shapes.iter().any(|entry| match &entry.shape {
+                Shape::Circle(knob) => knob.center == center && knob.radius == radius,
+                Shape::Rect(handle) =>
+                    handle.rect.center() == center && handle.rect.width() == radius * 2.0,
+                _ => false,
+            }),
+            "missing scaled handle at {center:?}, hit {:?}",
+            hit(&canvas, &store, center)
+        );
+    }
+    canvas = canvas.with_spatial_preset();
+    canvas.select_node(&store, Some(left));
+    step_canvas(&ctx, &mut canvas, &mut store, 0.4, vec![]);
+    let start = pos2(276.0, 200.0);
+    let mut hovered = None;
+    let mut target = None;
+    for (time, events) in [
+        (0.5, vec![Event::PointerMoved(start)]),
+        (0.6, vec![button(start, true)]),
+        (0.7, vec![Event::PointerMoved(pos2(470.0, 200.0))]),
+    ] {
+        let out = run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut render =
+                |ui: &mut egui::Ui, graph: &GraphStore, node: &mut NodeRenderContext<'_>| {
+                    if let Some(side) = node.hovered_connect_side() {
+                        hovered = Some((node.id(), side));
+                    }
+                    if node.is_connection_target() {
+                        target = Some(node.id());
+                    }
+                    card(ui, graph, node);
+                };
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut render));
+        });
+        if time == 0.5 {
+            assert!(out.shapes.iter().any(|entry|matches!(&entry.shape,Shape::Circle(handle) if handle.center==start && handle.radius==6.0)));
+        }
+    }
+    assert_eq!(hovered, Some((left, HandlePosition::Right)));
+    assert_eq!(target, Some(right));
+}
+
+#[test]
+fn hud_blocks_hits_pauses_external_drag_and_clamps_overlays() {
+    use jellyflow::{ViewInsets, ViewRect, ViewSize};
+    use jellyflow_egui::{
+        EdgeHoverActionContext, ExternalDragPayload, NodeHoverChromeContext,
+        SelectionOverlayContext,
+    };
+    let mut graph = Graph::new();
+    let left = graph.add_node(
+        Node::new("left", CanvasPoint::new(20.0, 10.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
+    );
+    let right = graph.add_node(
+        Node::new("right", CanvasPoint::new(340.0, 10.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
+    );
+    graph.add_edge(Edge::between_nodes(left, right).with_route(EdgeRoute::Straight));
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default().with_shader_graph_preset();
+    canvas.set_safe_insets(ViewInsets::new(40.0, 20.0, 30.0, 90.0));
+    let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(90.0, 480.0));
+    canvas.set_occluders(vec![hud]);
+    assert_eq!(canvas.occluders(), &[hud]);
+    let blocked = pos2(45.0, 50.0);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.0,
+        vec![
+            Event::PointerMoved(blocked),
+            button(blocked, true),
+            button(blocked, false),
+        ],
+    );
+    assert!(canvas.engine.view().selection().nodes.is_empty());
+    assert!(matches!(
+        hit(&canvas, &store, blocked),
+        HitTarget::Overlay(_)
+    ));
+    canvas.select_node(&store, Some(left));
+    let safe = Rect::from_min_max(pos2(90.0, 40.0), pos2(620.0, 450.0));
+    let mut overlays = [None; 3];
+    for (time, point) in [(0.1, pos2(120.0, 80.0)), (0.2, pos2(240.0, 50.0))] {
+        run_frame(
+            &ctx,
+            raw_frame(time, vec![Event::PointerMoved(point)]),
+            |ui| {
+                let [selection, node, edge] = &mut overlays;
+                let mut selected =
+                    |_: &mut egui::Ui, _: &GraphStore, overlay: SelectionOverlayContext| {
+                        *selection = Some(overlay.rect)
+                    };
+                let mut hovered =
+                    |_: &mut egui::Ui, _: &GraphStore, overlay: NodeHoverChromeContext| {
+                        *node = Some(overlay.rect)
+                    };
+                let mut action =
+                    |_: &mut egui::Ui, _: &GraphStore, overlay: EdgeHoverActionContext| {
+                        *edge = Some(overlay.rect)
+                    };
+                let mut render = card;
+                let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+                let size = vec2(80.0, 32.0);
+                callbacks.selection_overlay = Some(ScreenOverlay::new(size, &mut selected));
+                callbacks.node_hover_chrome = Some(ScreenOverlay::new(size, &mut hovered));
+                callbacks.edge_hover_action = Some(ScreenOverlay::new(size, &mut action));
+                canvas.show(ui, &mut store, &mut callbacks);
+            },
+        );
+    }
+    for rect in overlays {
+        assert!(safe.contains_rect(rect.expect("missing overlay")));
+    }
+    canvas.begin_external_drag(ExternalDragPayload::new("op", "Operation"));
+    let open = pos2(310.0, 290.0);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.3,
+        vec![button(open, true), Event::PointerMoved(open)],
+    );
+    assert!(canvas.engine.presentation(&store).drop_preview.is_some());
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.4,
+        vec![Event::PointerMoved(blocked)],
+    );
+    let paused = canvas.engine.presentation(&store);
+    assert_eq!(canvas.active_external_drag().unwrap().id, "op");
+    assert!(paused.external_payload_id.is_none());
+    assert!(paused.drop_preview.is_none());
+    assert!(!canvas.engine.needs_tick());
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.5,
+        vec![Event::PointerMoved(open)],
+    );
+    assert!(canvas.engine.presentation(&store).drop_preview.is_some());
+    let released = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.6,
+        vec![button(blocked, false)],
+    );
+    assert!(released.external_drop().is_none());
+    assert!(canvas.active_external_drag().is_none());
+}
+
+#[test]
+fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
+    use jellyflow::EdgeMarkerKind;
+    use jellyflow_egui::{EdgeHalo, StrokeCap};
+    let mut graph = Graph::new();
+    let left = graph.add_node(
+        Node::new("left", CanvasPoint::new(40.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let right = graph.add_node(
+        Node::new("right", CanvasPoint::new(340.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    graph.add_edge(
+        Edge::between_nodes(left, right)
+            .with_route(EdgeRoute::Straight)
+            .with_label("link"),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    let style = EdgeStyle::default()
+        .with_taper(12.0, 4.0)
+        .with_line_cap(StrokeCap::Butt)
+        .with_endpoint_backoff(10.0, 20.0)
+        .with_solid();
+    let mut draw = |time, style| {
+        run_frame(&ctx, raw_frame(time, vec![]), |ui| {
+            let mut resolve = |_: &GraphStore, _| style;
+            let mut label =
+                |_: &mut egui::Ui, _: &GraphStore, label: jellyflow_egui::EdgeLabelContext| {
+                    assert!(label.tangent().x > 0.99);
+                    assert_eq!(label.kind(), label.item.kind);
+                };
+            let mut render = card;
+            let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+            callbacks.edge_style = Some(&mut resolve);
+            callbacks.edge_label = Some(ScreenOverlay::new(vec2(24.0, 12.0), &mut label));
+            canvas.show(ui, &mut store, &mut callbacks);
+        })
+        .shapes
+        .into_iter()
+        .find_map(|entry| match entry.shape {
+            Shape::Vec(shapes) if !shapes.is_empty() => Some(shapes),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let styled = draw(
+        0.0,
+        style
+            .with_gradient(Color32::RED, Color32::BLUE)
+            .with_halo(EdgeHalo::new(Color32::GREEN, 5.0))
+            .with_source_marker(EdgeMarkerKind::Circle)
+            .with_target_marker(EdgeMarkerKind::ArrowClosed)
+            .with_marker_scale(2.0)
+            .with_marker_color(Color32::MAGENTA),
+    );
+    let [
+        Shape::Mesh(glow),
+        Shape::Mesh(stroke),
+        Shape::Circle(source),
+        Shape::Path(target),
+    ] = styled.as_slice()
+    else {
+        panic!("expected halo, ribbon and markers");
+    };
+    assert!(glow.is_valid() && stroke.is_valid());
+    assert!(
+        glow.vertices
+            .iter()
+            .any(|vertex| vertex.color == Color32::GREEN)
+    );
+    assert_eq!(glow.calc_bounds().height(), 22.0);
+    for (color, expected) in [
+        (Color32::RED, pos2(150.0, 156.0)),
+        (Color32::BLUE, pos2(320.0, 152.0)),
+    ] {
+        assert!(
+            stroke
+                .vertices
+                .iter()
+                .any(|vertex| vertex.color == color && vertex.pos.distance(expected) < 0.01)
+        );
+    }
+    assert_point(source.center, pos2(157.0, 150.0));
+    assert_eq!(source.radius, 7.0);
+    assert_eq!(source.fill, Color32::MAGENTA);
+    assert_point(target.points[0], pos2(320.0, 150.0));
+    assert_eq!(target.fill, Color32::MAGENTA);
+    let solid = draw(
+        0.1,
+        style
+            .with_color(Color32::RED)
+            .without_halo()
+            .with_line_cap(StrokeCap::Square)
+            .with_source_marker(EdgeMarkerKind::None)
+            .with_target_marker(EdgeMarkerKind::None),
+    );
+    let [Shape::Mesh(mesh)] = solid.as_slice() else {
+        panic!("expected one solid ribbon");
+    };
+    assert_eq!(
+        mesh.calc_bounds().x_range(),
+        egui::Rangef::new(144.0, 322.0)
+    );
+    let dashed = draw(
+        0.2,
+        style.with_dash(12.0, 8.0).with_line_cap(StrokeCap::Round),
+    );
+    assert!(
+        matches!(&dashed[0], Shape::Mesh(mesh) if mesh.is_valid() && mesh.vertices.len() > 100)
+    );
+}

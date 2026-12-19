@@ -13,9 +13,12 @@ pub use canvas::{
 };
 pub use jellyflow::{self, CanvasProfile, EmphasisMode, InputPreset, ToolMode};
 pub use node::{
-    DropHook, EdgeHoverActionContext, EdgeLabelContext, EdgeSpliceResolver, EdgeStyle,
+    DropHook, EdgeHalo, EdgeHoverActionContext, EdgeLabelContext, EdgeSpliceResolver, EdgeStyle,
     EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks, MiniMapNodeStyle, MiniMapNodeTarget,
     MiniMapStyleResolver, NodeHoverChromeContext, NodeRenderContext, NodeRenderer, ScreenOverlay,
-    SelectionOverlayContext,
+    SelectionOverlayContext, StrokeCap,
 };
-pub use theme::{CanvasAppearance, CanvasTheme, GridStyle, MiniMapPlacement};
+pub use theme::{
+    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,
+    CanvasTheme, GridStyle, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
+};

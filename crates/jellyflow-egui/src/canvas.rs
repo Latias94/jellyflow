@@ -5,11 +5,11 @@ use egui::{
     UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use jellyflow::{
-    AxisSize, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize,
+    AxisSize, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize,
     ContextMenuRequest, DropIntent, DropPreview, EmphasisMode, FramePlan, GraphCommandTarget,
     GraphId, GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset,
     InteractionPresentation, MiniMapProjection, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement,
-    OverlayId, PortMeasurement, SceneSettings, ToolMode, ViewPoint, ViewRect, ViewSize,
+    OverlayId, PortMeasurement, SceneSettings, ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize,
     ViewportBookmark, ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
 };
 use rustc_hash::FxHashMap;
@@ -126,6 +126,7 @@ pub struct FlowCanvasState {
     input: NativeInput,
     last_document: Option<GraphId>,
     last_viewport_rect: Option<Rect>,
+    minimap_bounds: Option<ViewRect>,
     viewport_settle_delay: Duration,
     last_viewport: Option<ViewportTransform>,
     viewport_dirty: bool,
@@ -149,6 +150,7 @@ impl FlowCanvasState {
             input: NativeInput::default(),
             last_document: None,
             last_viewport_rect: None,
+            minimap_bounds: None,
             viewport_settle_delay: DEFAULT_VIEWPORT_SETTLE_DELAY,
             last_viewport: None,
             viewport_dirty: false,
@@ -337,6 +339,128 @@ impl FlowCanvasState {
         self.engine.restore_bookmark(source, bookmark, transition);
     }
 
+    /// Bounds of the last painted minimap in canvas-local screen points.
+    pub const fn minimap_bounds(&self) -> Option<ViewRect> {
+        self.minimap_bounds
+    }
+
+    /// Bounds of the last painted minimap in egui screen coordinates.
+    pub fn minimap_screen_rect(&self) -> Option<Rect> {
+        let projection = Projection {
+            rect: self.last_viewport_rect?,
+            viewport: self.engine.viewport(),
+        };
+        Some(projection.screen_rect(self.minimap_bounds?))
+    }
+
+    /// Changing the camera profile cancels active gestures and camera motion.
+    pub fn set_safe_insets(&mut self, insets: ViewInsets) {
+        let mut profile = *self.engine.profile();
+        let insets = insets.sanitized();
+        if profile.camera.safe_insets != insets {
+            profile.camera.safe_insets = insets;
+            self.engine.set_profile(profile);
+        }
+    }
+
+    pub const fn safe_insets(&self) -> ViewInsets {
+        self.engine.profile().camera.safe_insets
+    }
+
+    /// Reserves canvas-local HUD rectangles for host input.
+    pub fn set_occluders(&mut self, rects: Vec<ViewRect>) {
+        self.engine.set_occluders(rects);
+    }
+
+    pub fn occluders(&self) -> &[ViewRect] {
+        self.engine.occluders()
+    }
+
+    fn camera_size(&mut self) -> Option<ViewSize> {
+        let rect = self.last_viewport_rect?;
+        self.engine.set_reduce_motion(self.reduce_motion);
+        Some(ViewSize::new(rect.width(), rect.height()))
+    }
+
+    pub fn fit_bounds(
+        &mut self,
+        bounds: CanvasRect,
+        padding_px: f32,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.engine.fit_bounds(bounds, size, padding_px, transition)
+    }
+
+    pub fn fit_bounds_with_insets(
+        &mut self,
+        bounds: CanvasRect,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.engine
+            .fit_bounds_with_insets(bounds, size, insets, transition)
+    }
+
+    pub fn fit_view_with_insets<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.engine
+            .fit_view_with_insets(source, size, insets, transition)
+    }
+
+    pub fn fit_nodes_with_insets<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        nodes: &[NodeId],
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.engine
+            .fit_nodes_with_insets(source, nodes, size, insets, transition)
+    }
+
+    pub fn center_on_with_insets(
+        &mut self,
+        world: CanvasPoint,
+        zoom: f32,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.engine
+            .center_on_with_insets(size, world, zoom, insets, transition)
+    }
+
+    pub fn back_to_content_with_insets<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.engine
+            .back_to_content_with_insets(source, size, insets, transition)
+    }
+
     pub fn fit_view<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -520,17 +644,13 @@ impl FlowCanvasState {
         }
         self.last_viewport
             .get_or_insert_with(|| self.engine.viewport());
-        self.sync_scene_settings();
         let projection = Projection {
             rect,
             viewport: self.engine.viewport(),
         };
-        let minimap_rect = minimap_rect(
-            projection.size(),
-            self.engine.profile().scene,
-            self.appearance.minimap,
-        );
-        self.input.set_minimap_rect(minimap_rect);
+        let minimap_rect = self.sync_scene_settings(projection.size());
+        self.input
+            .set_minimap_rect(minimap_rect, self.appearance.minimap_style.inner_padding_px);
         let input = self
             .input
             .handle(&response, projection, &mut self.engine, target, callbacks);
@@ -658,21 +778,22 @@ impl FlowCanvasState {
         .paint_frame(target, &frame, callbacks);
 
         let minimap = frame.minimap_projection.and_then(|map| {
-            if self.input.minimap_captured() {
-                Some(map)
-            } else {
-                minimap_rect.map(|rect| place_minimap(map, rect))
-            }
+            MiniMapProjection::build(map.world, map.panel_rect, self.input.minimap_padding())
         });
+        self.minimap_bounds = minimap.map(|map| map.panel_rect);
         self.input.finish_frame(widgets);
         if let Some(map) = minimap {
+            let mut options = self.appearance.minimap_options;
+            if let Some(show) = self.appearance.minimap_style.show_edges {
+                options.show_edges = show;
+            }
             let scene = build_minimap_scene(
                 target,
                 self.engine.view(),
                 &frame.presentation,
                 frame.viewport_size,
                 map,
-                self.appearance.minimap_options,
+                options,
             );
             paint::minimap(
                 &painter,
@@ -805,10 +926,13 @@ impl FlowCanvasState {
         }
     }
 
-    fn sync_scene_settings(&mut self) {
+    fn sync_scene_settings(&mut self, viewport: ViewSize) -> Option<ViewRect> {
         let mut scene = self.engine.profile().scene;
-        let size = self.appearance.minimap_size;
-        let min = self.appearance.minimap_min_viewport;
+        let style = self.appearance.minimap_style;
+        let size = style.size.unwrap_or(self.appearance.minimap_size);
+        let min = style
+            .min_viewport
+            .unwrap_or(self.appearance.minimap_min_viewport);
         scene.minimap_size =
             if self.appearance.minimap != MiniMapPlacement::Hidden && size.is_finite() {
                 ViewSize::new(size.x, size.y)
@@ -823,7 +947,20 @@ impl FlowCanvasState {
         scene.show_resize_handles = self.appearance.show_resize_handles;
         scene.show_bend_handles = self.appearance.show_bend_handles;
         scene.show_reconnect_knobs = self.appearance.show_reconnect_knobs;
+        let panel = minimap_rect(viewport, scene, self.appearance.minimap, style.insets);
+        // Core anchors at bottom right. Encode the resolved corner in its trailing
+        // insets so the HitPlan, external drags and paint all use the same panel.
+        scene.minimap_insets = panel.map(|rect| {
+            ViewInsets::new(
+                0.0,
+                (viewport.width - rect.size.width - rect.origin.x).max(0.0),
+                (viewport.height - rect.size.height - rect.origin.y).max(0.0),
+                0.0,
+            )
+        });
+        scene.minimap_size = panel.map_or(ViewSize::default(), |rect| rect.size);
         self.engine.set_scene_settings(scene);
+        panel
     }
 }
 
@@ -861,6 +998,7 @@ impl OverlayPainter<'_> {
         if frame.presentation.has_active_gesture() {
             return;
         }
+        let safe = projection.screen_rect(self.engine.safe_viewport_rect(frame.viewport_size));
         if let (Some(overlay), Some(sel_bounds)) = (
             callbacks.selection_overlay.as_mut(),
             frame.selection_screen_bounds,
@@ -879,7 +1017,7 @@ impl OverlayPainter<'_> {
                 let bottom =
                     overlay_bottom(frame, projection, bounds.top(), x, overlay.size.x, 8.0);
                 let desired = Rect::from_min_size(pos2(x, bottom - overlay.size.y), overlay.size);
-                let rect = clamp_overlay(desired, projection.rect, 6.0);
+                let rect = clamp_overlay(desired, safe, 6.0);
                 self.paint(
                     "selection-overlay",
                     rect,
@@ -907,7 +1045,7 @@ impl OverlayPainter<'_> {
             let x = node_rect.right() - overlay.size.x;
             let bottom = overlay_bottom(frame, projection, node_rect.top(), x, overlay.size.x, 4.0);
             let desired = Rect::from_min_size(pos2(x, bottom - overlay.size.y), overlay.size);
-            let rect = clamp_overlay(desired, projection.rect, 6.0);
+            let rect = clamp_overlay(desired, safe, 6.0);
             self.paint(
                 ("node-hover-chrome", node),
                 rect,
@@ -927,7 +1065,8 @@ impl OverlayPainter<'_> {
         ) {
             let screen_pos = projection.screen(midpoint);
             if projection.rect.contains(screen_pos) {
-                let rect = Rect::from_center_size(screen_pos, overlay.size);
+                let rect =
+                    clamp_overlay(Rect::from_center_size(screen_pos, overlay.size), safe, 0.0);
                 self.paint(
                     ("edge-hover-action", edge),
                     rect,
@@ -1002,6 +1141,16 @@ impl CardRenderer<'_> {
             zoom,
             viewport: projection.viewport,
             rect: node_rect,
+            hovered_connect_side: match self.presentation.hovered_target {
+                HitTarget::Connect(node, side) if node == item.id => Some(side),
+                _ => None,
+            },
+            is_connection_target: self
+                .presentation
+                .connection_preview
+                .as_ref()
+                .and_then(|wire| wire.target.as_ref())
+                .is_some_and(|(end, _)| end.node == item.id),
             editing: self.engine.editing_node() == Some(item.id),
             is_dragged: self.presentation.dragging_nodes.contains(&item.id),
             is_drag_root: self.presentation.drag_roots.contains(&item.id),
@@ -1125,48 +1274,42 @@ fn minimap_rect(
     viewport: ViewSize,
     scene: SceneSettings,
     placement: MiniMapPlacement,
+    insets: Option<ViewInsets>,
 ) -> Option<ViewRect> {
     if !viewport.is_positive_finite()
         || !scene.minimap_size.is_positive_finite()
         || viewport.width < scene.minimap_min_viewport.width
         || viewport.height < scene.minimap_min_viewport.height
-        || !scene.minimap_margin_px.is_finite()
+        || (insets.is_none() && !scene.minimap_margin_px.is_finite())
     {
         return None;
     }
-    let margin = scene.minimap_margin_px.max(0.0);
+    let insets = insets
+        .unwrap_or(ViewInsets::all(scene.minimap_margin_px))
+        .sanitized();
+    let safe = insets.inset_rect(viewport)?;
     let size = ViewSize::new(
-        scene.minimap_size.width.min(viewport.width - 2.0 * margin),
-        scene
-            .minimap_size
-            .height
-            .min(viewport.height - 2.0 * margin),
+        scene.minimap_size.width.min(safe.size.width),
+        scene.minimap_size.height.min(safe.size.height),
     );
     let x = if matches!(
         placement,
         MiniMapPlacement::TopLeft | MiniMapPlacement::BottomLeft
     ) {
-        margin
+        insets.left
     } else {
-        viewport.width - size.width - margin
+        viewport.width - size.width - insets.right
     };
     let y = if matches!(
         placement,
         MiniMapPlacement::TopLeft | MiniMapPlacement::TopRight
     ) {
-        margin
+        insets.top
     } else {
-        viewport.height - size.height - margin
+        viewport.height - size.height - insets.bottom
     };
     let rect = ViewRect::new(ViewPoint::new(x, y), size);
     rect.is_positive_finite().then_some(rect)
-}
-
-fn place_minimap(mut map: MiniMapProjection, rect: ViewRect) -> MiniMapProjection {
-    map.offset_x += rect.origin.x - map.panel_rect.origin.x;
-    map.offset_y += rect.origin.y - map.panel_rect.origin.y;
-    map.panel_rect = rect;
-    map
 }
 
 fn paint_drag_ghost(
@@ -1219,7 +1362,8 @@ fn format_node_accessible_label(base: &str, item: &NodeLayoutItem) -> String {
 }
 
 fn clamp_overlay(desired: Rect, canvas_rect: Rect, margin: f32) -> Rect {
-    let size = desired.size();
+    let size = desired.size().min(canvas_rect.size());
+    let margin = margin.min((canvas_rect.size() - size).min_elem() * 0.5);
     let min_x = canvas_rect.left() + margin;
     let max_x = (canvas_rect.right() - margin - size.x).max(min_x);
     let min_y = canvas_rect.top() + margin;
