@@ -1,4 +1,4 @@
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ids::{EdgeId, GraphId, NodeId};
 use crate::model::normalized_origin;
@@ -81,17 +81,18 @@ impl CanvasView {
         if !dead_nodes.is_empty() {
             hierarchy_dirty = true;
             bounds_dirty = true;
-            for id in dead_nodes {
+            let mut lost_focus = false;
+            for &id in &dead_nodes {
                 self.nodes.remove(&id);
-                self.forget_overrides(id);
                 self.fold_overrides.remove(&id);
                 if self.focus_root == Some(id) {
                     self.focus_root = None;
-                    self.replace_resting(None, Default::default());
+                    lost_focus = true;
                 }
                 self.node_index.remove(id);
                 self.invalidate_node_ports(id);
             }
+            self.forget_overrides(&dead_nodes, lost_focus, &mut moved_or_changed_nodes);
         }
 
         self.sync_draw_order();
@@ -318,15 +319,14 @@ impl CanvasView {
         self.touch_scene();
         let mut changed = FxHashSet::default();
         let mut geometry = FxHashSet::default();
-        for &id in &hierarchy {
-            if let Some(old) = self.nodes.get(&id) {
-                if let Some(siblings) = self.branch_children.get_mut(&old.branch_parent) {
-                    siblings.retain(|&n| n != id);
-                }
-                if let Some(owner) = old.container
-                    && let Some(members) = self.container_children.get_mut(&owner)
-                {
-                    members.retain(|&n| n != id);
+        // Collect both old and new owners, then patch each list exactly once.
+        let mut branches = FxHashMap::<_, Vec<NodeId>>::default();
+        let mut containers = FxHashMap::<_, Vec<NodeId>>::default();
+        for id in &hierarchy {
+            if let Some(old) = self.nodes.get(id) {
+                branches.entry(old.branch_parent).or_default();
+                if let Some(owner) = old.container {
+                    containers.entry(owner).or_default();
                 }
             }
         }
@@ -337,10 +337,12 @@ impl CanvasView {
                 self.node_index.remove(id);
                 self.fold_overrides.remove(&id);
                 self.invalidate_node_ports(id);
-                self.forget_overrides(id);
                 self.selection.nodes.remove(&id);
                 changed.insert(id);
             }
+        }
+        if !delta.removed_nodes.is_empty() {
+            self.forget_overrides(&delta.removed_nodes, false, &mut geometry);
         }
         for node in &dirty_nodes {
             if self.nodes.contains_key(&node.id) {
@@ -372,28 +374,47 @@ impl CanvasView {
                     .branch_parent
                     .is_some_and(|p| !self.nodes.contains_key(&p))
                 {
-                    self.last_sync = None;
-                    self.resync_graph(source);
+                    self.rebuild_after_patch(source);
                     return;
                 }
-                let siblings = self.branch_children.entry(node.branch_parent).or_default();
-                let index = siblings.partition_point(|id| {
-                    (self.nodes[id].sibling_order, *id) < (node.sibling_order, node.id)
-                });
-                siblings.insert(index, node.id);
+                branches
+                    .entry(node.branch_parent)
+                    .or_default()
+                    .push(node.id);
                 if let Some(owner) = node
                     .container
-                    .filter(|owner| self.nodes.contains_key(owner))
+                    .filter(|p| *p != node.id && self.nodes.contains_key(p))
                 {
-                    let members = self.container_children.entry(owner).or_default();
-                    members.insert(members.partition_point(|&id| id < node.id), node.id);
+                    containers.entry(owner).or_default().push(node.id);
                 }
             }
+            let indexed = source.index_capabilities();
+            patch_children(
+                &mut self.branch_children,
+                branches,
+                &hierarchy,
+                |id| (self.nodes[&id].sibling_order, id),
+                indexed.branch_children,
+                |parent, visit| source.for_each_branch_child(parent, visit),
+            );
+            patch_children(
+                &mut self.container_children,
+                containers,
+                &hierarchy,
+                |id| id,
+                indexed.container_children,
+                |owner, visit| {
+                    if self.nodes.contains_key(&owner) {
+                        source.for_each_container_child(owner, &mut |id| {
+                            if id != owner {
+                                visit(id);
+                            }
+                        });
+                    }
+                },
+            );
             if !self.update_subtrees(&hierarchy, &mut affected, &mut changed) {
-                // Facts have already been patched. Force a fresh hierarchy walk even if
-                // a full diff would find the same parent fields in the source.
-                self.last_sync = None;
-                self.resync_graph(source);
+                self.rebuild_after_patch(source);
                 return;
             }
         }
@@ -465,6 +486,15 @@ impl CanvasView {
                 .fold(DEFAULT_EDGE_INTERACTION_WIDTH, f32::max);
         }
         self.invalidate_parallel_routes(pair_changed);
+    }
+
+    fn rebuild_after_patch<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        // The full diff sees already-patched node positions. Invalidate routes before
+        // rebuilding so a simultaneous move and cycle cannot reuse old geometry.
+        self.last_sync = None;
+        self.dirty_edges
+            .extend(self.edge_fingerprints.keys().copied());
+        self.resync_graph(source);
     }
 
     fn decrement_proxy(&mut self, proxy: Option<NodeId>) {
@@ -607,5 +637,45 @@ impl InternalNode {
             || self.doc_collapsed != node.collapsed
             || self.container != node.container
             || self.doc_hidden != node.hidden
+    }
+}
+
+/// Read each indexed list once. For an unindexed source avoid a document scan per
+/// parent by sorting only the additions and merging with the untouched subsequence.
+fn patch_children<K: Copy + Eq + std::hash::Hash, T: Ord>(
+    lists: &mut FxHashMap<K, Vec<NodeId>>,
+    groups: FxHashMap<K, Vec<NodeId>>,
+    changed: &FxHashSet<NodeId>,
+    key: impl Fn(NodeId) -> T,
+    indexed: bool,
+    visit: impl Fn(K, &mut dyn FnMut(NodeId)),
+) {
+    for (owner, mut additions) in groups {
+        if indexed {
+            let children = lists.entry(owner).or_default();
+            children.clear();
+            visit(owner, &mut |id| children.push(id));
+            // Custom container indexes need not guarantee NodeId order.
+            if children.is_empty() {
+                lists.remove(&owner);
+            } else if !children.is_sorted_by_key(|&id| key(id)) {
+                children.sort_unstable_by_key(|&id| key(id));
+            }
+            continue;
+        }
+        additions.sort_unstable_by_key(|&id| key(id));
+        let old = lists.remove(&owner).unwrap_or_default();
+        let mut next = Vec::with_capacity(old.len() + additions.len());
+        let mut pending = additions.into_iter().peekable();
+        for id in old.into_iter().filter(|id| !changed.contains(id)) {
+            while pending.peek().is_some_and(|&new| key(new) < key(id)) {
+                next.push(pending.next().unwrap());
+            }
+            next.push(id);
+        }
+        next.extend(pending);
+        if !next.is_empty() {
+            lists.insert(owner, next);
+        }
     }
 }

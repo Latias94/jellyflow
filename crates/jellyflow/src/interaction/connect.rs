@@ -41,6 +41,7 @@ impl CanvasController {
     pub fn port_compatibility<S: GraphSource + ?Sized>(
         &self,
         source: &S,
+        view: &CanvasView,
         port_id: PortId,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
@@ -63,6 +64,7 @@ impl CanvasController {
         Some(
             evaluate_connection_for_gesture(
                 source,
+                view,
                 policy,
                 *from,
                 target,
@@ -123,6 +125,7 @@ impl CanvasController {
             }
             return finish_connection(
                 source,
+                view,
                 policy,
                 validator,
                 from,
@@ -177,6 +180,7 @@ impl CanvasController {
             return self.idle_output();
         };
         if !edge_effectively_visible(view, &edge)
+            || (endpoint == EdgeEndpoint::Target && view.explicit_branch(&edge).is_some())
             || !policy.edge_reconnectable(&edge, endpoint)
             || view.is_edge_proxied(edge_id)
         {
@@ -267,6 +271,7 @@ impl CanvasController {
             }
             return finish_connection(
                 source,
+                view,
                 policy,
                 validator,
                 from,
@@ -306,6 +311,9 @@ impl CanvasController {
                     && !view.is_edge_proxied(edge.id)
                     && policy.edge_reconnectable(&edge, ep)
                 {
+                    if ep == EdgeEndpoint::Target && view.explicit_branch(&edge).is_some() {
+                        return self.idle_output();
+                    }
                     reconnecting = Some((edge.id, ep));
                     anchor_ep = other_ep;
                     anchor_dir = other_ep
@@ -444,6 +452,7 @@ fn build_cycle_reach_cache<S: GraphSource + ?Sized>(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
     source: &S,
+    view: &CanvasView,
     policy: &GraphPolicy,
     anchor: ConnectionEndpoint,
     target: ConnectionEndpoint,
@@ -452,6 +461,14 @@ fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
     cycle_cache: Option<&CycleReachCache>,
     validator: Option<ConnectionValidator<'_>>,
 ) -> ConnectionDecision {
+    if let Some((id, endpoint)) = reconnecting
+        && let Some(child) = source.edge(id).and_then(|edge| view.explicit_branch(&edge))
+        && (endpoint != EdgeEndpoint::Source
+            || child == target.node
+            || view.ancestors(target.node).contains(&child))
+    {
+        return ConnectionDecision::Rejected(crate::ConnectionRejection::CycleDetected);
+    }
     let ignoring = reconnecting.map(|(eid, _)| eid);
     let (a, b) = ordered_connection_pair(anchor, target, reconnecting);
     evaluate_connection_with_cycle_check(
@@ -485,6 +502,7 @@ fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish_connection<S: GraphSource + ?Sized>(
     source: &S,
+    view: &CanvasView,
     policy: &GraphPolicy,
     validator: Option<ConnectionValidator<'_>>,
     from: ConnectionEndpoint,
@@ -495,6 +513,7 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
 ) -> CanvasEffects {
     match evaluate_connection_for_gesture(
         source,
+        view,
         policy,
         from,
         target,
@@ -523,8 +542,23 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
                     kind,
                 },
             };
+            let mut changes = vec![change];
+            if let Some((edge, EdgeEndpoint::Source)) = reconnecting
+                && let Some(facts) = source.edge(edge)
+                && let Some(child) = view.explicit_branch(&facts)
+                && facts.source != target.node
+            {
+                changes.extend(super::drag::branch_drop_changes(
+                    source,
+                    view,
+                    &mut vec![child],
+                    Some(target.node),
+                    [None, None],
+                    Some(crate::BranchSide::Auto),
+                ));
+            }
             CanvasEffects {
-                batch: ChangeBatch::new(vec![change]),
+                batch: ChangeBatch::new(changes),
                 cursor,
                 redraw: true,
                 ..CanvasEffects::default()
@@ -608,6 +642,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
         if still_within {
             let decision = evaluate_connection_for_gesture(
                 source,
+                view,
                 policy,
                 from,
                 prev,
@@ -641,6 +676,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
         let ep = ConnectionEndpoint::port(port.node, pid);
         let decision = evaluate_connection_for_gesture(
             source,
+            view,
             policy,
             from,
             ep,
@@ -671,7 +707,14 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
         } else {
             view.pick_node(source, pointer)
         }
-        .filter(|&node| node != from.node)
+        .filter(|&node| {
+            node != from.node
+                || reconnecting.is_some_and(|(edge, _)| {
+                    source
+                        .edge(edge)
+                        .is_some_and(|e| view.explicit_branch(&e).is_some())
+                })
+        })
     };
     if from_port.is_none()
         && let Some(hit_node) = node_hit()
@@ -682,6 +725,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
         );
         let decision = evaluate_connection_for_gesture(
             source,
+            view,
             policy,
             from,
             ep,

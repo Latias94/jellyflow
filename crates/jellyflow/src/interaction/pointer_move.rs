@@ -651,6 +651,8 @@ impl NodeDrag {
         self.guides = guides;
         self.locks = locks;
         if rules.enable_detach_zone
+            && !self.has_locked_selection
+            && (self.primary_nodes.len() == 1 || !rules.single_node_reparent_only)
             && matches!(preview.intent, DropIntent::Canvas { .. })
             && self.raw_delta.distance_to(CanvasPoint::default()) * view.viewport.zoom
                 >= rules.detach_distance_px.max(0.0)
@@ -696,7 +698,7 @@ impl ResizeState {
             && (!self.handle.moves_vertical() || y == 0.0)
         {
             self.current_rect = self.initial_rect;
-            self.current_pos = self.initial_pos;
+            self.current_pos = self.initial_view_anchor;
             self.current_sizing = self.initial_sizing;
             self.guides.clear();
             self.fitted_containers.clear();
@@ -751,7 +753,7 @@ impl ResizeState {
         }
         self.current_rect = rect;
         self.current_pos = if rect == self.initial_rect {
-            self.initial_pos
+            self.initial_view_anchor
         } else {
             pos
         };

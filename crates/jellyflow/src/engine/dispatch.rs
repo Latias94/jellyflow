@@ -82,7 +82,24 @@ impl CanvasEngine {
             CanvasInput::Tick { .. } | CanvasInput::Wheel(_) | CanvasInput::Pinch(_)
         );
         let dropping = self.controller.has_drop_preview();
+        let previous_drop = self.controller.active_drop().map(|(preview, _)| preview);
         self.sync(target);
+        // Preserve the last pointer's native overlay status across timer ticks.
+        if matches!(
+            input,
+            CanvasInput::PointerDown(_)
+                | CanvasInput::PointerMove(_)
+                | CanvasInput::PointerUp(_)
+                | CanvasInput::ExternalDrag(_)
+                | CanvasInput::Wheel(_)
+                | CanvasInput::Pinch(_)
+        ) || context.over_overlay.is_some()
+        {
+            self.over_overlay = context.over_overlay.is_some();
+        }
+        if self.over_overlay && self.controller.has_drop_preview() {
+            self.refresh_occlusion();
+        }
         let current = DocumentStamp::from_source(target);
         let stamp = match &input {
             CanvasInput::PointerDown(_)
@@ -139,6 +156,8 @@ impl CanvasEngine {
         if refresh && self.controller.has_drop_preview() {
             self.refresh_drop_preview(target);
         }
+        effects.redraw |=
+            previous_drop != self.controller.active_drop().map(|(preview, _)| preview);
         if let Some((preview, roots)) = self.controller.active_drop() {
             if entering || self.preview_slot.is_none_or(|old| !old.same_slot(preview)) {
                 let next = on_preview(target, &self.view, &preview, roots).unwrap_or_default();
@@ -200,6 +219,7 @@ impl CanvasEngine {
         self.release_pending |= had_capture;
         self.gesture_stamp = None;
         self.last_sample = None;
+        self.over_overlay = false;
         self.clicks.clear();
         effects.redraw |= had_capture;
         effects.consumed |= had_capture;
@@ -316,6 +336,7 @@ impl CanvasEngine {
             ExternalDragInput::Enter { payload_id, .. } => {
                 let cancelled = self.cancel_gesture();
                 self.gesture_stamp = Some(stamp);
+                self.over_overlay = context.over_overlay.is_some();
                 self.animator.cancel();
                 if blocked {
                     let mut effects = self.controller.pause_external_drag(Some(payload_id));
@@ -497,6 +518,7 @@ impl CanvasEngine {
         for (id, was_collapsed, descendants) in candidates {
             if was_collapsed != self.view.is_collapsed(id) {
                 self.animate_fold(target, id, was_collapsed, descendants);
+                self.drop_probe_dirty = true;
                 effects.redraw = true;
             }
         }

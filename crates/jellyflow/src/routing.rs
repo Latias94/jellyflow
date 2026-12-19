@@ -833,6 +833,36 @@ pub fn fork_spine_segments(
     })
 }
 
+/// The public split retains the complete path from the junction for standalone
+/// callers. In the canvas the straight run along the spine is paint-only too.
+/// Keep the rounded elbow and outgoing leg as the child-specific hit path.
+pub(crate) fn interactive_fork(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    offset: f32,
+    radius: f32,
+) -> Option<ForkSpineSegments> {
+    let mut split = fork_spine_segments(source, target, offset, radius)?;
+    let junction = split.trunk_segment.map_or(source.point, |(_, end)| end);
+    let path = &mut split.branch_path;
+    if let Some(&PathCommand::LineTo(end)) = path.commands.get(1) {
+        let along_spine = match source.position {
+            HandlePosition::Left | HandlePosition::Right => end.x == junction.x,
+            HandlePosition::Top | HandlePosition::Bottom => end.y == junction.y,
+        };
+        // If the target lies on the spine there is no exclusive leg. A
+        // MoveTo alone contributes paint bounds but no hit or cut segments.
+        if along_spine {
+            path.commands.remove(0);
+            path.commands[0] = PathCommand::MoveTo(end);
+            path.label = edge_center_label(end, target.point)?;
+            // A zero offset still needs a junction for the paint-only spine.
+            split.trunk_segment = Some((source.point, junction));
+        }
+    }
+    Some(split)
+}
+
 /// Returns the complete path for a standalone fork connector.
 #[must_use]
 pub fn fork_spine_edge_path(

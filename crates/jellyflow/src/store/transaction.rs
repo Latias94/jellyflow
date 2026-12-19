@@ -6,6 +6,7 @@ use crate::model::{
 };
 use crate::policy::{ConnectionEndpoint, ConnectionRejection};
 
+use super::delta::PayloadEq;
 use super::history::UndoOp;
 use super::source::GraphIndex;
 use super::{
@@ -188,16 +189,47 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, Err>,
     ) -> Result<R, Err> {
-        self.commit_transaction(f).map(|(value, _)| value)
+        self.commit_transaction(f, None).map(|(value, _)| value)
     }
 
     /// Commits an indexed transaction and reports its net changes since the base revisions.
+    /// The Clone-only path compares port metadata. Use [`Self::try_transaction_receipt_eq`]
+    /// when replacing a port can change only its application data.
     pub fn try_transaction_receipt<Err: From<StoreError>>(
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<(), Err>,
     ) -> Result<ApplyOutcome, Err> {
+        self.transaction_receipt(f, None)
+    }
+
+    /// Compares original and final payloads as well as structural facts, so reverted
+    /// data edits do not advance revisions or invalidate redo history.
+    pub fn try_transaction_receipt_eq<Err: From<StoreError>>(
+        &mut self,
+        f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<(), Err>,
+    ) -> Result<ApplyOutcome, Err>
+    where
+        N: PartialEq,
+        E: PartialEq,
+        P: PartialEq,
+    {
+        self.transaction_receipt(
+            f,
+            Some(PayloadEq {
+                node: N::eq,
+                edge: E::eq,
+                port: P::eq,
+            }),
+        )
+    }
+
+    fn transaction_receipt<Err: From<StoreError>>(
+        &mut self,
+        f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<(), Err>,
+        eq: Option<PayloadEq<N, E, P>>,
+    ) -> Result<ApplyOutcome, Err> {
         let base = self.revisions;
-        let ((), delta) = self.commit_transaction(f)?;
+        let ((), delta) = self.commit_transaction(f, eq)?;
         Ok(match delta {
             None => ApplyOutcome::Noop,
             Some(delta) => ApplyOutcome::Applied(
@@ -210,6 +242,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     fn commit_transaction<R, Err: From<StoreError>>(
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, Err>,
+        eq: Option<PayloadEq<N, E, P>>,
     ) -> Result<(R, Option<GraphDelta>), Err> {
         let mut tx = GraphTransaction {
             store: self,
@@ -222,7 +255,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 return Err(error);
             }
         };
-        let (delta, revisions) = GraphDelta::from_undo_ops(tx.graph(), &tx.ops);
+        let (delta, revisions) = GraphDelta::from_undo_ops(tx.graph(), &tx.ops, eq);
         if delta.is_empty() && !revisions.content {
             return Ok((value, None));
         }
@@ -586,6 +619,28 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             report.retargeted_edges.push(id);
         }
         report.removed_edges = self.delete([source], []).removed_edges;
+        // A contraction can close a longer path even when no self-loop survives.
+        // Validate the final adjacency, excluding edges removed by this merge.
+        let policy = &self.store.policy;
+        if !policy.allow_cycles
+            && report.retargeted_edges.iter().any(|&id| {
+                let edge = &self.store.graph.edges[&id];
+                crate::policy::edge_participates_in_cycle_check(edge.kind, policy)
+                    && crate::policy::creates_cycle(
+                        self.store,
+                        policy,
+                        edge.source,
+                        edge.target,
+                        Some(id),
+                        &Default::default(),
+                    )
+            })
+        {
+            self.rollback_to(checkpoint);
+            return Err(StoreError::ConnectionRejected(
+                ConnectionRejection::CycleDetected,
+            ));
+        }
         Ok(report)
     }
 
@@ -904,7 +959,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<GraphDelta, StoreError> {
         let checkpoint = self.ops.len();
         self.stage_changes(changes)?;
-        Ok(GraphDelta::from_undo_ops(self.graph(), &self.ops[checkpoint..]).0)
+        Ok(GraphDelta::from_undo_ops(self.graph(), &self.ops[checkpoint..], None).0)
     }
 
     fn stage_changes(&mut self, changes: &[GraphChange]) -> Result<(), StoreError> {
@@ -1031,7 +1086,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
     /// Applies unstamped commands atomically. Queued user commands should use a stamped
     /// [`ChangeBatch`] and [`Self::apply_change_batch`].
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<ChangeSummary, StoreError> {
-        let (_, delta) = self.commit_transaction(|tx| tx.stage_changes(changes))?;
+        let (_, delta) = self.commit_transaction(|tx| tx.stage_changes(changes), None)?;
         Ok(delta.map_or_else(ChangeSummary::default, |delta| {
             ChangeReceipt::new(self.source_id(), self.revisions, delta).summary
         }))

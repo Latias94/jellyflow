@@ -146,7 +146,7 @@ pub(super) fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
     }
 }
 
-fn port_to_facts<P>(port: &Port<P>) -> PortFacts<'_> {
+pub(super) fn port_to_facts<P>(port: &Port<P>) -> PortFacts<'_> {
     PortFacts {
         id: port.id,
         node: port.node,

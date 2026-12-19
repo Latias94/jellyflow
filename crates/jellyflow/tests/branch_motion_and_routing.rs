@@ -197,7 +197,7 @@ fn small_damping_can_overshoot_positions_but_sizes_remain_monotonic() {
     for _ in 0..10 {
         animator.advance(0.01);
         let size = animator.visual_size(id, closer);
-        assert!(size.width >= closer.width && size.height >= 1.0);
+        assert!(size.width >= closer.width && size.height >= closer.height);
     }
 }
 
@@ -248,4 +248,24 @@ fn motion_sources_filter_prune_reduce_and_force_settle_slow_springs() {
     assert!(animator.advance(0.02));
     assert!(!animator.is_active());
     assert!(!animator.animate_node(id, from, to));
+}
+
+#[test]
+fn subpixel_spring_preserves_positive_sizes() {
+    let mut motion = LayoutAnimator::default();
+    let id = NodeId::from_u64(1);
+    let from = CanvasSize::new(0.25, 10.0);
+    let to = CanvasSize::new(0.5, 100.0);
+    assert!(motion.animate_size(id, from, to));
+    assert_eq!(motion.visual_size(id, to), from);
+    let mut prev = from;
+    for _ in 0..121 {
+        motion.advance(1.0 / 60.0);
+        let size = motion.visual_size(id, to);
+        assert!((prev.width..=to.width).contains(&size.width));
+        assert!((prev.height..=to.height).contains(&size.height));
+        prev = size;
+    }
+    assert_eq!(prev, to);
+    assert!(!motion.is_active());
 }

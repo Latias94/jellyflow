@@ -120,6 +120,9 @@ impl CanvasController {
             CanvasKeyAction::SelectAll => {
                 let before = view.selection.clone();
                 source.for_each_node(&mut |node| {
+                    if view.structural_route(node.id).is_some() {
+                        view.selection.structural_branches.insert(node.id);
+                    }
                     if view.is_node_effectively_visible(node.id) && policy.node_selectable(&node) {
                         view.selection.nodes.insert(node.id);
                     }
@@ -205,7 +208,7 @@ impl CanvasController {
                     changes.push(GraphChange::MoveNodes(moves));
                     changes.extend(shifted_bent_edge_changes(source, &translated, delta));
                 }
-                changes.extend(expanded_container_changes(source, &fitted));
+                changes.extend(expanded_container_changes(source, view, &fitted));
                 CanvasEffects {
                     batch: ChangeBatch::new(changes),
                     cursor: self.cursor_hint(),

@@ -285,15 +285,15 @@ impl CanvasEngine {
         let continuous = !receipt.full_resync
             && receipt.document == current.id
             && current.revisions == Some(receipt.revisions)
-            && receipt.base_revisions.is_some_and(|base| {
-                self.spatial_stamp == Some((current.id, Some(base.spatial_key())))
-            });
+            && self.synced_revisions.is_some()
+            && receipt.base_revisions == self.synced_revisions;
         if continuous {
             self.view.sync_delta(target, &receipt.delta);
         } else {
             self.view.resync_graph(target);
         }
         self.spatial_stamp = Some(current.spatial_key());
+        self.synced_revisions = current.revisions;
         self.refresh_drop_preview(target);
         self.invalidate_frame();
         self.prune_transients(target);

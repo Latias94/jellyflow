@@ -403,3 +403,92 @@ fn removing_a_connected_port_reports_every_removed_edge_and_undo_restores_incide
     assert!(store.redo());
     assert!(!store.is_port_connected(port));
 }
+
+#[test]
+fn port_round_trip_and_reverted_payload_preserve_redo() {
+    let mut graph: Graph<i32, (), i32> = Graph::new();
+    let id = graph.add_node(node(1));
+    let pid = graph.add_port(Port::with_data(id, "value", PortDirection::Out, 17));
+    let mut store = GraphStore::new(graph.clone());
+    store
+        .transaction(|tx| tx.update_node_data(id, |n| *n += 5))
+        .unwrap();
+    assert!(store.undo());
+    let before = store.revisions();
+    let outcome = store
+        .try_transaction_receipt::<StoreError>(|tx| {
+            let port = tx.remove_port(pid)?;
+            tx.add_port(port)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(outcome, ApplyOutcome::Noop);
+    let outcome = store
+        .try_transaction_receipt_eq::<StoreError>(|tx| {
+            tx.update_node_data(id, |n| *n += 3)?;
+            tx.update_node_data(id, |n| *n -= 3)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(outcome, ApplyOutcome::Noop);
+    assert_eq!(store.graph(), &graph);
+    assert_eq!(store.revisions(), before);
+    assert!(store.redo());
+    assert_eq!(store.graph().nodes[&id].data, 47);
+    for payload in [false, true] {
+        let replace = |tx: &mut GraphTransaction<'_, i32, (), i32>| -> Result<(), StoreError> {
+            let mut port = tx.remove_port(pid)?;
+            if payload {
+                port.data += 1;
+            } else {
+                port.side = Some(HandlePosition::Bottom);
+            }
+            tx.add_port(port)?;
+            Ok(())
+        };
+        let result = if payload {
+            store.try_transaction_receipt_eq(replace)
+        } else {
+            store.try_transaction_receipt(replace)
+        };
+        assert!(receipt(result.unwrap()).delta.ports_changed);
+        assert!(store.undo());
+        assert_eq!(store.graph().ports, graph.ports);
+    }
+}
+
+#[test]
+fn dag_merge_cycle_rolls_back_only_the_failed_operation() {
+    let mut graph: Graph<i32> = Graph::new();
+    let a = graph.add_node(node(1));
+    let b = graph.add_node(node(2));
+    let c = graph.add_node(node(3));
+    let child = graph.add_node(node(4).with_branch_parent(a, 0));
+    let port = graph.add_port(Port::new(a, "out", PortDirection::Out));
+    let first = graph.add_edge(Edge::between_nodes(a, b));
+    graph.add_edge(Edge::between_nodes(b, c));
+    let mut store =
+        GraphStore::new(graph.clone()).with_policy(GraphPolicy::default().with_cycles(false));
+    store
+        .transaction(|tx| {
+            tx.update_node_data(b, |n| *n += 1)?;
+            let checkpoint = tx.graph().clone();
+            assert!(matches!(
+                tx.merge_node_topology(a, c, MergeTopologyOptions::default()),
+                Err(StoreError::ConnectionRejected(
+                    ConnectionRejection::CycleDetected
+                ))
+            ));
+            assert_eq!(tx.graph(), &checkpoint);
+            let source = tx.as_source();
+            assert_eq!(children(&source, a), [child]);
+            assert_eq!(source.port(port).unwrap().node, a);
+            let mut ids = Vec::new();
+            source.for_each_node_edge(a, &mut |e| ids.push(e));
+            assert_eq!(ids, [first]);
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+}

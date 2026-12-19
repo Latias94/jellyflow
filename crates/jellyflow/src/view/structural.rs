@@ -2,7 +2,7 @@ use super::{CanvasView, LiveNodeRects, LiveStructuralRoutes, visual_node_ids};
 use crate::{
     BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, EdgeKind, EdgePath, EdgePosition,
     EdgeRoute, FlattenedEdgePath, InteractionPresentation, NodeId, StructuralConnectorMode,
-    flatten_edge_path, fork_spine_segments, handle_anchor_position, resolve_edge_path,
+    flatten_edge_path, handle_anchor_position, resolve_edge_path,
 };
 use rustc_hash::FxHashSet;
 
@@ -29,6 +29,17 @@ pub struct CachedStructuralRoute {
 }
 
 impl CanvasView {
+    /// Only an exact authored parent -> child mirror participates in branch editing.
+    pub(crate) fn explicit_branch(&self, edge: &crate::EdgeFacts<'_>) -> Option<NodeId> {
+        (self.detach_structural_edges
+            && edge.kind == EdgeKind::Structural
+            && self
+                .nodes
+                .get(&edge.target)
+                .is_some_and(|n| n.branch_parent == Some(edge.source)))
+        .then_some(edge.target)
+    }
+
     pub(crate) fn suppresses(&self, kind: EdgeKind) -> bool {
         kind == EdgeKind::Structural && self.derived_route().is_some()
     }
@@ -74,7 +85,9 @@ impl CanvasView {
     pub(super) fn update_branch_context(&mut self, id: NodeId) {
         let node = &self.nodes[&id];
         let mut branch = BranchContext::default();
-        if let Some(parent) = node.branch_parent.and_then(|p| self.nodes.get(&p)) {
+        if self.outline_cycle_roots.binary_search(&id).is_err()
+            && let Some(parent) = node.branch_parent.and_then(|p| self.nodes.get(&p))
+        {
             branch.depth = parent.branch.depth.saturating_add(1);
             branch.first = parent.branch.first.or(Some(id));
             branch.layout = parent.branch.layout;
@@ -181,7 +194,11 @@ impl CanvasView {
                     self.branch_children(Some(id))
                         .iter()
                         .copied()
-                        .filter(|child| self.nodes[child].branch_side == BranchSide::Auto),
+                        .filter(|child| {
+                            self.nodes
+                                .get(child)
+                                .is_some_and(|n| n.branch_side == BranchSide::Auto)
+                        }),
                 );
             }
         }
@@ -190,7 +207,11 @@ impl CanvasView {
             if visited.insert(parent) {
                 for &child in self.branch_children(Some(parent)) {
                     affected.insert(child);
-                    if self.nodes[&child].branch_layout.is_none() {
+                    if self
+                        .nodes
+                        .get(&child)
+                        .is_some_and(|n| n.branch_layout.is_none())
+                    {
                         wings.push(child);
                     }
                 }
@@ -247,7 +268,8 @@ impl CanvasView {
             border_radius,
         } = route
         {
-            let split = fork_spine_segments(source, target, spine_offset, border_radius)?;
+            let split =
+                crate::routing::interactive_fork(source, target, spine_offset, border_radius)?;
             (split.branch_path, split.trunk_segment)
         } else {
             (resolve_edge_path(route, endpoints)?, None)

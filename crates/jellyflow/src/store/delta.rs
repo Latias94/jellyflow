@@ -1,12 +1,19 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::Graph;
+use crate::model::{Edge, Graph};
 
 use super::history::{RevisionChanges, UndoOp};
-use super::source::{edge_to_facts, node_to_facts};
-use super::{EdgeFacts, GraphDelta, GraphSource, NodeFacts};
+use super::source::{edge_to_facts, node_to_facts, port_to_facts};
+use super::{EdgeFacts, GraphDelta, GraphSource, NodeFacts, PortFacts};
+
+/// Equality witnesses supplied only by callers that can compare opaque data.
+pub(super) struct PayloadEq<N, E, P> {
+    pub node: fn(&N, &N) -> bool,
+    pub edge: fn(&E, &E) -> bool,
+    pub port: fn(&P, &P) -> bool,
+}
 
 impl GraphDelta {
     /// Reconstructs the original facts of touched records by walking the transaction backwards.
@@ -14,18 +21,20 @@ impl GraphDelta {
     pub(super) fn from_undo_ops<N, E, P>(
         graph: &Graph<N, E, P>,
         ops: &[UndoOp<N, E, P>],
+        eq: Option<PayloadEq<N, E, P>>,
     ) -> (Self, RevisionChanges) {
         let mut before = BeforeChanges {
             graph,
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
             ports: BTreeMap::new(),
-            payloads: BTreeSet::new(),
+            payloads: BTreeMap::new(),
+            edge_payloads: BTreeMap::new(),
         };
         for op in ops.iter().rev() {
             before.rewind(op);
         }
-        before.into_delta()
+        before.into_delta(eq)
     }
 }
 
@@ -33,9 +42,9 @@ struct BeforeChanges<'a, N, E, P> {
     graph: &'a Graph<N, E, P>,
     nodes: BTreeMap<NodeId, Option<NodeFacts<'a>>>,
     edges: BTreeMap<EdgeId, Option<EdgeFacts<'a>>>,
-    // Original membership. Replacing an existing port may also change its opaque payload.
-    ports: BTreeMap<PortId, bool>,
-    payloads: BTreeSet<NodeId>,
+    ports: BTreeMap<PortId, Option<(PortFacts<'a>, &'a P)>>,
+    payloads: BTreeMap<NodeId, &'a N>,
+    edge_payloads: BTreeMap<EdgeId, &'a E>,
 }
 
 impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
@@ -53,6 +62,16 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             .entry(id)
             .or_insert_with(|| graph.edge(id))
             .as_mut()
+    }
+
+    fn restore_edges(&mut self, removed: &'a [Edge<E>]) {
+        for edge in removed {
+            // A replacement with the same ID can differ only in application data.
+            if self.edges.contains_key(&edge.id) {
+                self.edge_payloads.insert(edge.id, &edge.data);
+            }
+            self.edges.insert(edge.id, Some(edge_to_facts(edge)));
+        }
     }
 
     fn rewind(&mut self, op: &'a UndoOp<N, E, P>) {
@@ -134,17 +153,20 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 edges,
                 ports,
             } => {
-                self.ports.extend(ports.iter().map(|p| (p.id, false)));
+                self.ports.extend(ports.iter().map(|p| (p.id, None)));
+                for node in nodes {
+                    self.payloads.remove(&node.id);
+                }
+                for edge in edges {
+                    self.edge_payloads.remove(&edge.id);
+                }
                 self.nodes.extend(nodes.iter().map(|node| (node.id, None)));
                 self.edges.extend(edges.iter().map(|edge| (edge.id, None)));
             }
             UndoOp::Connect { added, removed } => {
                 self.edges.insert(added.id, None);
-                self.edges.extend(
-                    removed
-                        .iter()
-                        .map(|edge| (edge.id, Some(edge_to_facts(edge)))),
-                );
+                self.edge_payloads.remove(&added.id);
+                self.restore_edges(removed);
             }
             UndoOp::Reconnect {
                 edge,
@@ -161,15 +183,9 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     before.target = *old_target;
                     before.target_anchor = *old_target_anchor;
                 }
-                self.edges.extend(
-                    removed
-                        .iter()
-                        .map(|edge| (edge.id, Some(edge_to_facts(edge)))),
-                );
+                self.restore_edges(removed);
             }
-            UndoOp::RemoveEdge(edge) => {
-                self.edges.insert(edge.id, Some(edge_to_facts(edge)));
-            }
+            UndoOp::RemoveEdge(edge) => self.restore_edges(std::slice::from_ref(edge)),
             UndoOp::SetEdgeRoute {
                 edge,
                 before_route,
@@ -188,24 +204,24 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 reparented_containers,
                 ports,
             } => {
-                self.ports.extend(ports.iter().map(|p| (p.id, true)));
+                self.ports.extend(
+                    ports
+                        .iter()
+                        .map(|p| (p.id, Some((port_to_facts(p), &p.data)))),
+                );
                 // Delete followed by insertion with the same ID can replace the payload.
                 self.payloads.extend(
                     nodes
                         .iter()
                         .filter(|node| self.nodes.contains_key(&node.id))
-                        .map(|node| node.id),
+                        .map(|node| (node.id, &node.data)),
                 );
                 self.nodes.extend(
                     nodes
                         .iter()
                         .map(|node| (node.id, Some(node_to_facts(node)))),
                 );
-                self.edges.extend(
-                    edges
-                        .iter()
-                        .map(|edge| (edge.id, Some(edge_to_facts(edge)))),
-                );
+                self.restore_edges(edges);
                 for &(node, parent, _) in reparented_branches {
                     if let Some(before) = self.node(node) {
                         before.branch_parent = parent;
@@ -218,21 +234,32 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 }
             }
             UndoOp::AddPort(port) => {
-                self.ports.insert(port.id, false);
+                self.ports.insert(port.id, None);
             }
             UndoOp::RemovePort { port, edges } => {
-                self.ports.insert(port.id, true);
-                self.edges.extend(
-                    edges
-                        .iter()
-                        .map(|edge| (edge.id, Some(edge_to_facts(edge)))),
-                );
+                self.ports
+                    .insert(port.id, Some((port_to_facts(port), &port.data)));
+                self.restore_edges(edges);
             }
-            UndoOp::TransferPort { port, .. } => {
-                self.ports.insert(*port, true);
+            UndoOp::TransferPort {
+                port,
+                source,
+                old_key,
+                ..
+            } => {
+                let entry = self.ports.entry(*port).or_insert_with(|| {
+                    self.graph
+                        .ports
+                        .get(port)
+                        .map(|p| (port_to_facts(p), &p.data))
+                });
+                if let Some((facts, _)) = entry {
+                    facts.node = *source;
+                    facts.key = Cow::Borrowed(old_key);
+                }
             }
-            UndoOp::UpdateNodeData { node, .. } => {
-                self.payloads.insert(*node);
+            UndoOp::UpdateNodeData { node, before, .. } => {
+                self.payloads.insert(*node, before);
             }
             UndoOp::Batch { ops, .. } => {
                 for op in ops.iter().rev() {
@@ -243,19 +270,32 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         }
     }
 
-    fn into_delta(self) -> (GraphDelta, RevisionChanges) {
+    fn into_delta(self, eq: Option<PayloadEq<N, E, P>>) -> (GraphDelta, RevisionChanges) {
         let mut delta = GraphDelta {
-            ports_changed: self
-                .ports
-                .into_iter()
-                .any(|(id, existed)| existed || self.graph.ports.contains_key(&id)),
+            ports_changed: self.ports.into_iter().any(|(id, before)| {
+                match (before, self.graph.ports.get(&id)) {
+                    (None, None) => false,
+                    (Some((facts, data)), Some(port)) => {
+                        facts != port_to_facts(port)
+                            || eq.as_ref().is_some_and(|cmp| !(cmp.port)(data, &port.data))
+                    }
+                    _ => true,
+                }
+            }),
             ..GraphDelta::default()
         };
         let mut revisions = RevisionChanges {
-            content: self
-                .payloads
-                .iter()
-                .any(|id| self.graph.nodes.contains_key(id)),
+            content: self.payloads.into_iter().any(|(id, before)| {
+                self.graph
+                    .nodes
+                    .get(&id)
+                    .is_some_and(|n| eq.as_ref().is_none_or(|cmp| !(cmp.node)(before, &n.data)))
+            }) || self.edge_payloads.into_iter().any(|(id, before)| {
+                self.graph
+                    .edges
+                    .get(&id)
+                    .is_some_and(|e| eq.as_ref().is_none_or(|cmp| !(cmp.edge)(before, &e.data)))
+            }),
             ..RevisionChanges::default()
         };
         for (id, before) in self.nodes {

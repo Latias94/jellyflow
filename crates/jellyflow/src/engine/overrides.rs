@@ -57,6 +57,7 @@ impl CanvasEngine {
                 self.layout_animator.cancel_node(id);
             }
         }
+        self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
     }

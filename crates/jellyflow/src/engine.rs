@@ -83,6 +83,9 @@ pub struct CanvasEngine {
     controller: CanvasController,
     document: Option<GraphId>,
     spatial_stamp: Option<(GraphId, Option<(u64, u64)>)>,
+    synced_revisions: Option<GraphRevisions>,
+    drop_probe_dirty: bool,
+    over_overlay: bool,
     graph_policy: Option<GraphPolicy>,
     gesture_stamp: Option<DocumentStamp>,
     pointer: Option<HeldPointer>,
@@ -118,6 +121,7 @@ impl CanvasEngine {
     #[must_use]
     pub fn new(profile: CanvasProfile) -> Self {
         let mut view = CanvasView::new();
+        view.detach_structural_edges = profile.gestures.structural_edge_delete_detaches_branch;
         view.configure_connectors(
             profile.scene.structural_connectors,
             profile.drop.orientation,
@@ -132,6 +136,9 @@ impl CanvasEngine {
             controller: CanvasController::new(profile),
             document: None,
             spatial_stamp: None,
+            synced_revisions: None,
+            drop_probe_dirty: false,
+            over_overlay: false,
             graph_policy: None,
             gesture_stamp: None,
             pointer: None,
@@ -185,6 +192,7 @@ impl CanvasEngine {
         let mut effects = self.cancel_gesture();
         self.space_held = false;
         self.controller.profile = profile;
+        self.view.detach_structural_edges = profile.gestures.structural_edge_delete_detaches_branch;
         self.view.configure_connectors(
             profile.scene.structural_connectors,
             profile.drop.orientation,
@@ -320,12 +328,14 @@ impl CanvasEngine {
         if self.spatial_stamp != Some(stamp.spatial_key())
             || self.view.scene_rev() != before
             || self.graph_policy != Some(policy)
+            || self.drop_probe_dirty
         {
             self.refresh_drop_preview(source);
             self.invalidate_frame();
         }
         self.graph_policy = Some(policy);
         self.spatial_stamp = Some(stamp.spatial_key());
+        self.synced_revisions = stamp.revisions;
         self.prune_transients(source);
     }
 
@@ -430,8 +440,13 @@ impl CanvasEngine {
             return None;
         }
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
-        self.controller
-            .port_compatibility(target, port, &target.policy(), Some(&validator))
+        self.controller.port_compatibility(
+            target,
+            &self.view,
+            port,
+            &target.policy(),
+            Some(&validator),
+        )
     }
 
     #[must_use]
@@ -562,6 +577,7 @@ impl CanvasEngine {
         }
         self.prune_transients(source);
         self.animate_fold(source, node, expanding, descendants);
+        self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
     }

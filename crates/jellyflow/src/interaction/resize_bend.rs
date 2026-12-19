@@ -103,6 +103,7 @@ impl CanvasController {
         }
         view.bring_to_front(node);
         self.set_hover(None, None, None);
+        let initial_view_anchor = view.view_resting_pos(node).unwrap_or(facts.pos);
         self.mode = InteractionMode::PendingResize {
             start_view: pos,
             state: ResizeState {
@@ -112,9 +113,10 @@ impl CanvasController {
                 initial_rect,
                 initial_sizing: facts.sizing,
                 initial_origin: normalized_origin(facts.origin),
-                initial_pos: facts.pos,
+                initial_doc_pos: facts.pos,
+                initial_view_anchor,
                 current_rect: initial_rect,
-                current_pos: facts.pos,
+                current_pos: initial_view_anchor,
                 current_sizing: facts.sizing,
                 guides: Vec::new(),
                 fitted_containers: Default::default(),
