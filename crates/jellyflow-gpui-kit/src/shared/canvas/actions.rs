@@ -218,6 +218,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
         compute: impl FnOnce(&S, &CanvasView) -> Result<Vec<GraphChange>, E>,
     ) -> Result<ApplyOutcome, E> {
+        self.sync_reduce_motion(cx);
         let source = self.source.read(cx);
         self.engine.borrow_mut().sync(source);
         let (before, changes) = {
@@ -237,7 +238,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         });
         match &outcome {
             ApplyOutcome::Applied(_) => {
-                engine.set_reduce_motion(cx.reduce_motion());
                 engine.animate_layout_from_rect_snapshot(&before, self.source.read(cx));
                 drop(engine);
                 self.ensure_tick_scheduled(window, cx);

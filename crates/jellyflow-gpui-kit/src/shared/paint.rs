@@ -2,9 +2,9 @@
 //! interactive minimaps.
 
 use crate::backend::{
-    Background, BorderStyle, Bounds, BoxShadow, Corners, Edges, Hsla, LineCap, LineJoin, PaintQuad,
-    PathBuilder, PathStyle, Pixels, Point, Size, StrokeOptions, Window, fill, linear_color_stop,
-    linear_gradient, point, px, size,
+    Background, BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, FillOptions, FillRule,
+    Hsla, LineCap, LineJoin, LinearColorStop, PaintQuad, PathBuilder, PathStyle, Pixels, Point,
+    Rgba, Size, StrokeOptions, Window, fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, BranchSide, CanvasPoint, CanvasRect, CanvasView, DropIntent,
@@ -19,6 +19,9 @@ use crate::{
     BackgroundPattern, CanvasAppearance, CanvasBackground, EdgeHalo, EdgeStyle, GridStyle,
     MiniMapNodeStyle, StrokeCap,
 };
+
+#[cfg(test)]
+mod tests;
 
 /// Converts a canvas-space point into window-space pixels using `viewport` and `origin`.
 #[inline]
@@ -62,29 +65,59 @@ pub(crate) fn paint_background_and_grid(
         paint_grid(bounds, viewport, background, appearance, window);
     }
     if let Some(v) = background.vignette {
-        let ratio = v.extent_ratio.clamp(0.0, 0.5);
-        let color = Hsla {
-            a: v.color.a * v.strength.clamp(0.0, 1.0),
-            ..v.color
-        };
-        if !(ratio > 0.0 && color.a > 0.0) {
-            return;
-        }
-        let from = linear_color_stop(color, 0.0);
-        let to = linear_color_stop(Hsla { a: 0.0, ..color }, 1.0);
-        let w = bounds.size.width;
-        let h = bounds.size.height;
-        for (x, y, width, height, angle) in [
-            (px(0.0), px(0.0), w, h * ratio, 180.0),
-            (px(0.0), h - h * ratio, w, h * ratio, 0.0),
-            (px(0.0), px(0.0), w * ratio, h, 90.0),
-            (w - w * ratio, px(0.0), w * ratio, h, 270.0),
-        ] {
-            window.paint_quad(fill(
-                Bounds::new(bounds.origin + point(x, y), size(width, height)),
-                linear_gradient(angle, from, to),
-            ));
-        }
+        vignette_panels(bounds, v, |points, paint| {
+            let mut builder = PathBuilder::fill();
+            builder.add_polygon(&points, true);
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, paint);
+            }
+        });
+    }
+}
+
+pub(super) fn opacity(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn vignette_panels(
+    bounds: Bounds<Pixels>,
+    v: crate::BackgroundVignette,
+    mut emit: impl FnMut([ScreenPoint; 4], Background),
+) {
+    if !v.extent_ratio.is_finite() || !v.strength.is_finite() {
+        return;
+    }
+    let ratio = v.extent_ratio.clamp(0.0, 0.5);
+    let color = Hsla {
+        a: opacity(v.color.a) * opacity(v.strength),
+        ..v.color
+    };
+    if ratio == 0.0 || color.a == 0.0 {
+        return;
+    }
+    let from = linear_color_stop(color, 0.0);
+    let to = linear_color_stop(Hsla { a: 0.0, ..color }, 1.0);
+    let corners = |inset: f32| {
+        let dx = bounds.size.width * inset;
+        let dy = bounds.size.height * inset;
+        let l = bounds.left() + dx;
+        let r = bounds.right() - dx;
+        let t = bounds.top() + dy;
+        let b = bounds.bottom() - dy;
+        [point(l, t), point(r, t), point(r, b), point(l, b)]
+    };
+    let outer = corners(0.0);
+    let inner = corners(ratio);
+    for (i, angle) in [180.0, 270.0, 0.0, 90.0].into_iter().enumerate() {
+        let j = (i + 1) % 4;
+        emit(
+            [outer[i], outer[j], inner[j], inner[i]],
+            linear_gradient(angle, from, to),
+        );
     }
 }
 
@@ -331,8 +364,12 @@ fn paint_single_edge(
     } else {
         custom_style.target_color
     };
+    color.a = opacity(color.a);
+    if let Some(dst) = &mut target_color {
+        dst.a = opacity(dst.a);
+    }
     if dimmed {
-        let opacity = appearance.chrome.dimmed_edge_opacity.clamp(0.0, 1.0);
+        let opacity = opacity(appearance.chrome.dimmed_edge_opacity);
         color.a *= opacity;
         if let Some(c) = &mut custom_style.marker_color {
             c.a *= opacity;
@@ -416,7 +453,9 @@ fn paint_single_edge(
         color,
         target: target_color,
         width: stroke_width,
-        end_width: taper.map(|w| w * viewport.zoom.sqrt() * (stroke_width / edge_base_width)),
+        end_width: positive(
+            taper.map(|w| w * viewport.zoom.sqrt() * (stroke_width / edge_base_width)),
+        ),
         halo,
         dash,
         phase: dash_phase,
@@ -514,29 +553,15 @@ impl Wire {
                 sample.tangent,
             ))
         };
-        let start = (source != EdgeMarkerKind::None || self.target.is_some())
+        let start = (source != EdgeMarkerKind::None)
             .then(|| endpoint(EdgePathAnchor::Source))
             .flatten();
-        let end = (target != EdgeMarkerKind::None || self.target.is_some())
+        let end = (target != EdgeMarkerKind::None)
             .then(|| endpoint(EdgePathAnchor::Target))
             .flatten();
-        // One paint across the entire path avoids antialiasing cracks at band boundaries.
-        let paint = if let (Some(dst), Some((a, _)), Some((b, _))) = (self.target, start, end) {
-            let angle = (b.x - a.x)
-                .as_f32()
-                .atan2((a.y - b.y).as_f32())
-                .to_degrees()
-                .rem_euclid(360.0);
-            linear_gradient(
-                angle,
-                linear_color_stop(self.color, 0.0),
-                linear_color_stop(dst, 1.0),
-            )
-        } else {
-            self.color.into()
-        };
         let stroke = |extra: f32,
-                      paint: Background,
+                      color: Hsla,
+                      gradient: Option<Hsla>,
                       dash: Option<(f32, f32)>,
                       phase: f64,
                       window: &mut Window| {
@@ -548,7 +573,8 @@ impl Wire {
             let inside = |p| {
                 canvas_to_window(bounds.origin, viewport, p).is_some_and(|pt| safe.contains(&pt))
             };
-            let native = self.end_width.is_none()
+            let ribbon = self.end_width.is_some() || gradient.is_some();
+            let native = !ribbon
                 && (dash.is_none()
                     || (phase == 0.0
                         && path.commands.iter().all(|cmd| match *cmd {
@@ -559,8 +585,8 @@ impl Wire {
                                 to,
                             } => inside(control1) && inside(control2) && inside(to),
                         })));
-            let mut builder = if self.end_width.is_some() {
-                PathBuilder::fill()
+            let mut builder = if ribbon {
+                ribbon_builder()
             } else {
                 stroke_builder(width, cap)
             };
@@ -614,9 +640,16 @@ impl Wire {
                 let clip = bounds.dilate(px(64.0_f32.max(max_width + extra)));
                 let total: f64 = segments.iter().map(|s| s.2).sum();
                 visible_runs(&segments, clip, dash, phase, |run| {
-                    if let Some(end) = self.end_width {
-                        ribbon(&mut builder, run, cap, |d| {
-                            (width + (end + extra - width) * (d / total) as f32) * 0.5
+                    if ribbon {
+                        let end_width = self.end_width.unwrap_or(self.width) + extra;
+                        let radius =
+                            |d: f64| (width + (end_width - width) * (d / total) as f32) * 0.5;
+                        ribbon_runs(run, cap, radius, |sections| {
+                            if let Some(dst) = gradient {
+                                paint_gradient(sections, total, color, dst, window);
+                            } else {
+                                builder.add_polygon(&ribbon_outline(sections), true);
+                            }
                         });
                     } else {
                         builder.move_to(run[0].0);
@@ -626,8 +659,10 @@ impl Wire {
                     }
                 });
             }
-            if let Ok(built) = builder.build() {
-                window.paint_path(built, paint);
+            if gradient.is_none()
+                && let Ok(built) = builder.build()
+            {
+                window.paint_path(built, color);
             }
         };
         if let Some(halo) = self
@@ -636,9 +671,9 @@ impl Wire {
             .unwrap_or(self.halo)
             .filter(|h| h.width_px.is_finite() && h.width_px > 0.0)
         {
-            stroke(halo.width_px, halo.color.into(), None, 0.0, window);
+            stroke(halo.width_px, halo.color, None, None, 0.0, window);
         }
-        stroke(0.0, paint, self.dash, self.phase, window);
+        stroke(0.0, self.color, self.target, self.dash, self.phase, window);
         let scale = viewport.zoom.sqrt().clamp(0.75, 1.35)
             * positive(self.style.marker_scale).unwrap_or(1.0);
         if source != EdgeMarkerKind::None
@@ -792,13 +827,27 @@ fn visible_runs(
     }
 }
 
-fn ribbon(
-    builder: &mut PathBuilder,
+// All contours follow the same winding. EvenOdd would subtract overlapping round caps.
+fn ribbon_builder() -> PathBuilder {
+    PathBuilder::default().with_style(PathStyle::Fill(FillOptions {
+        fill_rule: FillRule::NonZero,
+    }))
+}
+
+struct Section {
+    center: ScreenPoint,
+    distance: f64,
+    left: ScreenPoint,
+    right: ScreenPoint,
+    round: bool,
+}
+
+fn ribbon_runs(
     run: &[(ScreenPoint, f64)],
     cap: StrokeCap,
     radius: impl Fn(f64) -> f32,
+    mut emit: impl FnMut(&[Section]),
 ) {
-    // A shared bisector on each side gives consecutive segments identical join vertices.
     let normal = |i: usize| {
         let (a, b) = (run[i].0, run[i + 1].0);
         let dx = (b.x - a.x).as_f32();
@@ -807,47 +856,189 @@ fn ribbon(
         (-dy / length, dx / length)
     };
     let last = run.len() - 1;
-    let vertex = |i: usize, side: f32| {
-        let (p, d) = run[i];
-        let r = radius(d);
+    let mut sections = Vec::with_capacity(run.len());
+    for (i, &(center, distance)) in run.iter().enumerate() {
         let (ax, ay) = normal(i.saturating_sub(1));
         let (bx, by) = normal(i.min(last - 1));
-        let k = side * r / (1.0 + ax * bx + ay * by).max(0.5);
-        let extension = if cap != StrokeCap::Square {
-            0.0
-        } else if i == 0 {
-            -r
-        } else if i == last {
-            r
-        } else {
-            0.0
+        let dot = ax * bx + ay * by;
+        let r = radius(distance);
+        let section = |nx: f32, ny: f32, end: Option<f32>| {
+            let extension = if cap == StrokeCap::Square {
+                end.unwrap_or_default() * r
+            } else {
+                0.0
+            };
+            let offset = point(px(nx * r), px(ny * r));
+            let p = center + point(px(ny * extension), px(-nx * extension));
+            Section {
+                center,
+                distance,
+                left: p + offset,
+                right: p - offset,
+                round: end.is_some() && cap == StrokeCap::Round,
+            }
         };
-        point(
-            p.x + px((ax + bx) * k + ay * extension),
-            p.y + px((ay + by) * k - ax * extension),
-        )
-    };
-    let mut outline = Vec::with_capacity(run.len() * 2 + 16);
-    let tip = |i: usize, side: f32, outline: &mut Vec<ScreenPoint>| {
-        if cap != StrokeCap::Round {
-            return;
+        if i == 0 {
+            sections.push(section(bx, by, Some(-1.0)));
+        } else if i == last {
+            sections.push(section(ax, ay, Some(1.0)));
+        } else if dot < -0.95 {
+            // A foldback has no stable bisector. Both caps use the original arc distance.
+            sections.push(section(ax, ay, Some(1.0)));
+            emit(&sections);
+            sections.clear();
+            sections.push(section(bx, by, Some(-1.0)));
+        } else {
+            // Limit the miter to two radii without shrinking acute joins below one radius.
+            let k = (1.0 + dot).max(((1.0 + dot) * 0.5).sqrt()).recip();
+            sections.push(section((ax + bx) * k, (ay + by) * k, None));
         }
-        let (p, d) = run[i];
-        let r = radius(d) * side;
-        let (nx, ny) = normal(i.min(last - 1));
-        for j in 1..8 {
-            let (sin, cos) = (std::f32::consts::PI * j as f32 / 8.0).sin_cos();
-            outline.push(point(
-                p.x + px((nx * cos + ny * sin) * r),
-                p.y + px((ny * cos - nx * sin) * r),
-            ));
+    }
+    emit(&sections);
+}
+
+fn ribbon_outline(sections: &[Section]) -> Vec<ScreenPoint> {
+    let mut outline = Vec::with_capacity(sections.len() * 2 + 14);
+    let tip = |section: &Section, start: ScreenPoint, outline: &mut Vec<ScreenPoint>| {
+        if section.round {
+            let offset = start - section.center;
+            for j in 1..8 {
+                let (sin, cos) = (std::f32::consts::PI * j as f32 / 8.0).sin_cos();
+                outline.push(
+                    section.center
+                        + point(
+                            offset.x * cos + offset.y * sin,
+                            offset.y * cos - offset.x * sin,
+                        ),
+                );
+            }
         }
     };
-    outline.extend((0..=last).map(|i| vertex(i, 1.0)));
-    tip(last, 1.0, &mut outline);
-    outline.extend((0..=last).rev().map(|i| vertex(i, -1.0)));
-    tip(0, -1.0, &mut outline);
-    builder.add_polygon(&outline, true);
+    let first = &sections[0];
+    let last = &sections[sections.len() - 1];
+    outline.extend(sections.iter().map(|s| s.left));
+    tip(last, last.left, &mut outline);
+    outline.extend(sections.iter().rev().map(|s| s.right));
+    tip(first, first.right, &mut outline);
+    outline
+}
+
+fn paint_gradient(
+    sections: &[Section],
+    total: f64,
+    source: Hsla,
+    target: Hsla,
+    window: &mut Window,
+) {
+    let pixel = 1.0 / window.scale_factor();
+    let mut paint = |outline: &[ScreenPoint], background: Background| {
+        let mut path = ribbon_builder();
+        path.add_polygon(outline, true);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, background);
+        }
+    };
+    gradient_bands(
+        sections,
+        total,
+        source,
+        target,
+        |outline, angle, from, to, join| {
+            if let Some(join) = join {
+                // Two independently antialiased halves cover only 75% of a shared pixel.
+                // Back just the joint, compensating for source-over at half coverage.
+                let mut color = to.color;
+                color.a = (color.a / (2.0 - color.a)).powi(2);
+                paint(&joint_backing(join, pixel), color.into());
+            }
+            paint(outline, linear_gradient(angle, from, to));
+        },
+    );
+}
+
+// Follow the outline on both sides of the miter so the backing stays inside the ribbon.
+fn joint_backing([prev, joint, next]: &[Section; 3], pixel: f32) -> [ScreenPoint; 6] {
+    let toward = |p: ScreenPoint, q: ScreenPoint| {
+        let d = q - p;
+        let len = d.x.as_f32().hypot(d.y.as_f32());
+        p + d * (pixel / len).min(0.5)
+    };
+    [
+        toward(joint.left, prev.left),
+        joint.left,
+        toward(joint.left, next.left),
+        toward(joint.right, next.right),
+        joint.right,
+        toward(joint.right, prev.right),
+    ]
+}
+
+fn gradient_bands(
+    sections: &[Section],
+    total: f64,
+    source: Hsla,
+    target: Hsla,
+    mut emit: impl FnMut(&[ScreenPoint], f32, LinearColorStop, LinearColorStop, Option<&[Section; 3]>),
+) {
+    let a = Rgba::from(source);
+    let b = Rgba::from(target);
+    let color_at = |d: f64| {
+        let t = (d / total) as f32;
+        let mix = |x: f32, y: f32| x + (y - x) * t;
+        Rgba {
+            r: mix(a.r, b.r),
+            g: mix(a.g, b.g),
+            b: mix(a.b, b.b),
+            a: mix(a.a, b.a),
+        }
+    };
+    // The same section terminates one band and starts the next. Only true run ends
+    // carry caps, and clipping/dashing never reset the distance along the original path.
+    for (i, pair) in sections.windows(2).enumerate() {
+        let outline = ribbon_outline(pair);
+        let (angle, from, to) = band_gradient(&pair[0], &pair[1], &outline);
+        emit(
+            &outline,
+            angle,
+            linear_color_stop(color_at(pair[0].distance), from),
+            linear_color_stop(color_at(pair[1].distance), to),
+            sections[i..].first_chunk::<3>(),
+        );
+    }
+}
+
+// GPUI scales the gradient direction by the path bounds' aspect ratio and uses
+// the dominant axis extent for stop positions. Undo that scaling to follow the tangent.
+fn band_gradient(a: &Section, b: &Section, outline: &[ScreenPoint]) -> (f32, f32, f32) {
+    let mut lo = a.center;
+    let mut hi = a.center;
+    for p in outline {
+        lo.x = lo.x.min(p.x);
+        lo.y = lo.y.min(p.y);
+        hi.x = hi.x.max(p.x);
+        hi.y = hi.y.max(p.y);
+    }
+    let w = (hi.x - lo.x).as_f32();
+    let h = (hi.y - lo.y).as_f32();
+    let dx = (b.center.x - a.center.x).as_f32();
+    let dy = (b.center.y - a.center.y).as_f32();
+    let angle = (dx * h).atan2(-dy * w).to_degrees().rem_euclid(360.0);
+    let extent = if dx.abs() > dy.abs() { w } else { h };
+    let mid = Bounds::from_corners(lo, hi).center();
+    let scale = dx.hypot(dy) * extent;
+    let project = |p: ScreenPoint| {
+        let d = p - mid;
+        0.5 + (d.x.as_f32() * dx + d.y.as_f32() * dy) / scale
+    };
+    // Clamp each miter to its joint color, including the part extending past the
+    // centerline. On very short segments the two miters can span the whole band.
+    let from = project(a.left).max(project(a.right)).max(0.0);
+    let to = project(b.left).min(project(b.right)).min(1.0);
+    if from < to {
+        (angle, from, to)
+    } else {
+        (angle, 0.0, 1.0)
+    }
 }
 
 fn clip_segment_to_bounds(
@@ -1290,7 +1481,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
 
     if let Some(projection) = frame.minimap_projection {
         paint_minimap(
-            origin,
+            bounds,
             source,
             view,
             presentation,
@@ -1639,7 +1830,7 @@ fn paint_canvas_box(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_minimap<S: GraphSource + ?Sized>(
-    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
     source: &S,
     view: &CanvasView,
     presentation: &InteractionPresentation,
@@ -1650,9 +1841,10 @@ fn paint_minimap<S: GraphSource + ?Sized>(
     window: &mut Window,
 ) {
     let theme = &appearance.theme;
+    let origin = bounds.origin;
     let panel_rect = projection.panel_rect;
     let panel = appearance.minimap_style;
-    let dim = appearance.chrome.dimmed_minimap_opacity.clamp(0.0, 1.0);
+    let dim = opacity(appearance.chrome.dimmed_minimap_opacity);
     let panel_bounds = Bounds::new(
         view_to_window(origin, panel_rect.origin),
         size(px(panel_rect.size.width), px(panel_rect.size.height)),
@@ -1708,108 +1900,114 @@ fn paint_minimap<S: GraphSource + ?Sized>(
         opts,
     );
 
-    let paint_node = |node: &jellyflow::MiniMapNodeRect, container: bool, window: &mut Window| {
-        let style = minimap_styles.get(&node.node).copied().unwrap_or_default();
-        let width = node.rect.size.width.max(if container { 2.0 } else { 3.0 });
-        let height = node.rect.size.height.max(if container { 2.0 } else { 2.5 });
-        let b = Bounds::new(
-            view_to_window(origin, node.rect.origin),
-            size(px(width), px(height)),
-        );
-        let tint = |mut c: Hsla| {
-            if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
-                c.a *= dim;
+    let mask = ContentMask {
+        bounds: panel_bounds.intersect(&bounds),
+    };
+    window.with_content_mask(Some(mask), |window| {
+        let paint_node =
+            |node: &jellyflow::MiniMapNodeRect, container: bool, window: &mut Window| {
+                let style = minimap_styles.get(&node.node).copied().unwrap_or_default();
+                let width = node.rect.size.width.max(if container { 2.0 } else { 3.0 });
+                let height = node.rect.size.height.max(if container { 2.0 } else { 2.5 });
+                let b = Bounds::new(
+                    view_to_window(origin, node.rect.origin),
+                    size(px(width), px(height)),
+                );
+                let tint = |mut c: Hsla| {
+                    if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
+                        c.a *= dim;
+                    }
+                    c
+                };
+                let bg = style.fill.unwrap_or(if container {
+                    theme.minimap_container
+                } else if node.selected {
+                    theme.minimap_node_selected
+                } else {
+                    theme.minimap_node
+                });
+                let border = style.border.or(if container {
+                    None
+                } else if node.selected {
+                    Some(theme.minimap_node_selected)
+                } else if node.emphasis == NodeEmphasis::Highlighted {
+                    Some(theme.minimap_viewport_stroke)
+                } else {
+                    None
+                });
+                let r = panel
+                    .node_corner_radius
+                    .max(0.0)
+                    .min(width.min(height) * 0.5);
+                if let Some(color) = border {
+                    window.paint_quad(PaintQuad {
+                        bounds: b,
+                        corner_radii: Corners::all(px(r)),
+                        background: tint(bg).into(),
+                        border_widths: Edges::all(px(1.0)),
+                        border_color: tint(color),
+                        border_style: BorderStyle::Solid,
+                    });
+                } else {
+                    window.paint_quad(fill(b, tint(bg)).corner_radii(px(r)));
+                }
+                if let Some(color) = style.accent_bar
+                    && height >= 4.0
+                {
+                    let inset = r.min(width * 0.25);
+                    let top = if border.is_some() { 1.0 } else { 0.0 };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            b.origin + point(px(inset), px(top)),
+                            size(px(width - 2.0 * inset), px((height * 0.25).clamp(1.5, 2.0))),
+                        ),
+                        tint(color),
+                    ));
+                }
+            };
+        for node in &scene.containers {
+            paint_node(node, true, window);
+        }
+        if !scene.edges.is_empty() && panel.edge_width.is_finite() && panel.edge_width > 0.0 {
+            let mut builder = PathBuilder::stroke(px(panel.edge_width));
+            for &(a, b) in &scene.edges {
+                builder.move_to(view_to_window(origin, a));
+                builder.line_to(view_to_window(origin, b));
             }
-            c
-        };
-        let bg = style.fill.unwrap_or(if container {
-            theme.minimap_container
-        } else if node.selected {
-            theme.minimap_node_selected
-        } else {
-            theme.minimap_node
-        });
-        let border = style.border.or(if container {
-            None
-        } else if node.selected {
-            Some(theme.minimap_node_selected)
-        } else if node.emphasis == NodeEmphasis::Highlighted {
-            Some(theme.minimap_viewport_stroke)
-        } else {
-            None
-        });
-        let r = panel
-            .node_corner_radius
-            .max(0.0)
-            .min(width.min(height) * 0.5);
-        if let Some(color) = border {
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, theme.minimap_edge);
+            }
+        }
+        for node in &scene.nodes {
+            paint_node(node, false, window);
+        }
+        if panel_rect.size.width <= 4.0 || panel_rect.size.height <= 4.0 {
+            return;
+        }
+        // Clamp viewport lens strictly inside panel bounds.
+        let panel_left = panel_rect.origin.x + 2.0;
+        let panel_top = panel_rect.origin.y + 2.0;
+        let panel_right = panel_rect.origin.x + panel_rect.size.width - 2.0;
+        let panel_bottom = panel_rect.origin.y + panel_rect.size.height - 2.0;
+
+        let vl = scene.viewport_rect.origin.x.clamp(panel_left, panel_right);
+        let vt = scene.viewport_rect.origin.y.clamp(panel_top, panel_bottom);
+        let vr = (scene.viewport_rect.origin.x + scene.viewport_rect.size.width)
+            .clamp(panel_left, panel_right);
+        let vb = (scene.viewport_rect.origin.y + scene.viewport_rect.size.height)
+            .clamp(panel_top, panel_bottom);
+        if vr > vl + 2.0 && vb > vt + 2.0 {
             window.paint_quad(PaintQuad {
-                bounds: b,
-                corner_radii: Corners::all(px(r)),
-                background: tint(bg).into(),
-                border_widths: Edges::all(px(1.0)),
-                border_color: tint(color),
+                bounds: Bounds::new(
+                    view_to_window(origin, ViewPoint::new(vl, vt)),
+                    size(px(vr - vl), px(vb - vt)),
+                ),
+                corner_radii: Corners::all(px(panel.viewport_corner_radius.max(0.0))),
+                background: theme.minimap_viewport_fill.into(),
+                border_widths: Edges::all(px(panel.viewport_border_width.max(0.0))),
+                border_color: theme.minimap_viewport_stroke,
                 border_style: BorderStyle::Solid,
             });
-        } else {
-            window.paint_quad(fill(b, tint(bg)).corner_radii(px(r)));
         }
-        if let Some(color) = style.accent_bar
-            && height >= 4.0
-        {
-            let inset = r.min(width * 0.25);
-            let top = if border.is_some() { 1.0 } else { 0.0 };
-            window.paint_quad(fill(
-                Bounds::new(
-                    b.origin + point(px(inset), px(top)),
-                    size(px(width - 2.0 * inset), px((height * 0.25).clamp(1.5, 2.0))),
-                ),
-                tint(color),
-            ));
-        }
-    };
-    for node in &scene.containers {
-        paint_node(node, true, window);
-    }
-    if !scene.edges.is_empty() && panel.edge_width.is_finite() && panel.edge_width > 0.0 {
-        let mut builder = PathBuilder::stroke(px(panel.edge_width));
-        for &(a, b) in &scene.edges {
-            builder.move_to(view_to_window(origin, a));
-            builder.line_to(view_to_window(origin, b));
-        }
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, theme.minimap_edge);
-        }
-    }
-    for node in &scene.nodes {
-        paint_node(node, false, window);
-    }
-    if panel_rect.size.width <= 4.0 || panel_rect.size.height <= 4.0 {
-        return;
-    }
-    // Clamp viewport lens strictly inside panel bounds.
-    let panel_left = panel_rect.origin.x + 2.0;
-    let panel_top = panel_rect.origin.y + 2.0;
-    let panel_right = panel_rect.origin.x + panel_rect.size.width - 2.0;
-    let panel_bottom = panel_rect.origin.y + panel_rect.size.height - 2.0;
-
-    let vl = scene.viewport_rect.origin.x.clamp(panel_left, panel_right);
-    let vt = scene.viewport_rect.origin.y.clamp(panel_top, panel_bottom);
-    let vr = (scene.viewport_rect.origin.x + scene.viewport_rect.size.width)
-        .clamp(panel_left, panel_right);
-    let vb = (scene.viewport_rect.origin.y + scene.viewport_rect.size.height)
-        .clamp(panel_top, panel_bottom);
-    if vr > vl + 2.0 && vb > vt + 2.0 {
-        window.paint_quad(PaintQuad {
-            bounds: Bounds::new(
-                view_to_window(origin, ViewPoint::new(vl, vt)),
-                size(px(vr - vl), px(vb - vt)),
-            ),
-            corner_radii: Corners::all(px(panel.viewport_corner_radius.max(0.0))),
-            background: theme.minimap_viewport_fill.into(),
-            border_widths: Edges::all(px(panel.viewport_border_width.max(0.0))),
-            border_color: theme.minimap_viewport_stroke,
-            border_style: BorderStyle::Solid,
-        });
-    }
+    });
 }

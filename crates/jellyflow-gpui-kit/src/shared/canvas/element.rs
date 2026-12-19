@@ -4,9 +4,8 @@ use std::time::Instant;
 
 use jellyflow::{
     AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeId, FramePlan,
-    GraphCommandTarget, MeasuredPort, MiniMapProjection, NodeEmphasis, NodeId, NodeLayoutItem,
-    NodeLod, NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewPoint, ViewRect,
-    ViewSize,
+    GraphCommandTarget, MeasuredPort, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod,
+    NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewPoint, ViewRect, ViewSize,
 };
 use rustc_hash::FxHashMap;
 
@@ -56,19 +55,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                     }
                 }));
         }
-        let reduce_motion_snapped = {
-            let mut engine = self.engine.borrow_mut();
-            if engine.reduce_motion() != cx.reduce_motion() {
-                let before = engine.viewport();
-                engine.set_reduce_motion(cx.reduce_motion());
-                engine.viewport() != before
-            } else {
-                false
-            }
-        };
-        if reduce_motion_snapped {
-            self.reconcile_viewport_settle(true, false, cx);
-        }
+        self.sync_reduce_motion(cx);
         self.ensure_tick_scheduled(window, cx);
 
         let viewport = FlowCanvasViewport {
@@ -86,11 +73,6 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             minimap_style_resolver: self.minimap_style_resolver.clone(),
             viewport_bounds: self.viewport_bounds.clone(),
             last_viewport_size: self.last_viewport_size.clone(),
-            minimap_rect: self.minimap_rect.clone(),
-            minimap_projection: self.minimap_projection.clone(),
-            minimap_drag: self.minimap_drag.filter(|_| {
-                self.engine.borrow().captured_button() == Some(jellyflow::PointerButton::Left)
-            }),
             mounted_nodes: self.mounted_nodes.clone(),
             edge_anim_scheduled: self.edge_anim_scheduled.clone(),
             edge_anim_phase: self.edge_anim_phase.clone(),
@@ -147,9 +129,6 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     last_viewport_size: Rc<Cell<ViewSize>>,
-    minimap_rect: Rc<Cell<Option<ViewRect>>>,
-    minimap_projection: Rc<Cell<Option<MiniMapProjection>>>,
-    minimap_drag: Option<MiniMapProjection>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
@@ -206,10 +185,9 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
     ) -> ViewportPrepaintState {
         self.viewport_bounds.set(bounds);
         let size = ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
+        sync_minimap_override(&mut self.engine.borrow_mut(), size, &self.appearance);
         if !size.is_positive_finite() {
             self.mounted_nodes.borrow_mut().clear();
-            self.minimap_rect.set(None);
-            self.minimap_projection.set(None);
             return ViewportPrepaintState::default();
         }
         let previous_size = self.last_viewport_size.replace(size);
@@ -346,7 +324,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             prepaint_node(item);
         }
 
-        let (mut frame, measurement_changed) = {
+        let (frame, measurement_changed) = {
             let mut engine = self.engine.borrow_mut();
             let source = self.source.read(cx);
             let previous: Vec<_> = measurements
@@ -360,29 +338,6 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 .any(|(node, before)| before != measured_geometry(engine.view(), source, node));
             (frame, changed)
         };
-        frame.minimap_projection = self.minimap_drag.or_else(|| {
-            let engine = self.engine.borrow();
-            let style = self.appearance.minimap_style;
-            let panel =
-                resolve_minimap_rect(size, self.appearance.minimap, engine.profile().scene, style)?;
-            // Reuse the core world bounds, including live geometry. A style can also enable
-            // the panel below the scene's normal minimum viewport size.
-            let world = frame.minimap_projection.map(|p| p.world).or_else(|| {
-                MiniMapProjection::world_bounds(
-                    self.source.read(cx),
-                    engine.view(),
-                    &frame.presentation,
-                    size,
-                )
-            })?;
-            MiniMapProjection::build(world, panel, style.inner_padding_px)
-        });
-        self.minimap_projection.set(frame.minimap_projection);
-        self.minimap_rect.set(
-            frame
-                .minimap_projection
-                .map(|projection| projection.panel_rect),
-        );
         {
             let mut nodes = self.mounted_nodes.borrow_mut();
             nodes.clear();
@@ -845,6 +800,31 @@ fn measured_geometry(
     (view.node_size(node), ports)
 }
 
+impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
+    pub(super) fn sync_minimap(&self) {
+        sync_minimap_override(
+            &mut self.engine.borrow_mut(),
+            self.viewport_size(),
+            &self.appearance,
+        );
+    }
+}
+
+fn sync_minimap_override(engine: &mut CanvasEngine, size: ViewSize, appearance: &CanvasAppearance) {
+    let style = appearance.minimap_style;
+    let panel = resolve_minimap_rect(size, appearance.minimap, engine.profile().scene, style);
+    // Replacing the override cancels a captured projection. Defer visible panel changes
+    // during a left-button camera drag, but always honor a hidden or collapsed panel.
+    if panel.is_some()
+        && engine.minimap_panel_rect().is_some()
+        && engine.captured_button() == Some(jellyflow::PointerButton::Left)
+        && engine.is_viewport_moving()
+    {
+        return;
+    }
+    engine.set_minimap_override(Some(panel), Some(style.inner_padding_px));
+}
+
 fn resolve_minimap_rect(
     viewport: ViewSize,
     placement: MiniMapPlacement,
@@ -968,7 +948,7 @@ fn render_default_edge_label(
         .border_color(border)
         .opacity(
             if item.emphasis == NodeEmphasis::Dimmed && !item.selected && !item.hovered {
-                appearance.chrome.dimmed_label_opacity
+                crate::shared::paint::opacity(appearance.chrome.dimmed_label_opacity)
             } else {
                 1.0
             },
