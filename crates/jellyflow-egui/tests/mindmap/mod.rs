@@ -1,3 +1,5 @@
+mod painting;
+
 use super::*;
 use jellyflow::{
     BranchLayoutMode, CanvasProfile, CommitError, DropCommitOutcome, DropIntent, GraphChange,

@@ -260,8 +260,50 @@ impl EdgePainter {
         let mut animated = false;
         let theme = self.appearance.theme;
         let default_width = positive(Some(self.appearance.edge_width)).unwrap_or(2.0);
+        let mut resolve = |target, default_color, dashed: bool| {
+            let style = callbacks
+                .edge_style
+                .as_mut()
+                .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
+            let start = style.color.unwrap_or(default_color);
+            let width = positive(style.width).unwrap_or(default_width);
+            Ink {
+                style,
+                start,
+                end: style.target_color.unwrap_or(start),
+                width,
+                end_width: positive(style.end_width).unwrap_or(width),
+                dash: style
+                    .dash
+                    .unwrap_or((dashed || style.animated).then_some((8.0, 5.0))),
+                halo: style.halo.flatten(),
+                marker_color: style.marker_color,
+                markers: [EdgeMarkerKind::None; 2],
+                target_backoff: 0.0,
+            }
+        };
         // Reserve the back layer so even stateful resolvers run only once per branch.
         shapes.resize(plan.fork_trunks.len(), Shape::Noop);
+        for item in &plan.summary_brackets {
+            let target = EdgeStyleTarget::SummaryBracket {
+                summary_node: item.summary_node,
+                parent: item.parent,
+                branch_depth: item.branch_depth,
+                root_branch: item.root_branch,
+                selected: item.selected,
+                hovered: item.hovered,
+                emphasis: item.emphasis,
+            };
+            let mut ink = resolve(target, theme.structural, false);
+            ink.apply_state(
+                &self.appearance,
+                item.selected,
+                item.hovered,
+                item.emphasis,
+                None,
+            );
+            animated |= self.path(&mut shapes, &item.path, ink);
+        }
         let mut wings = FxHashMap::default();
         for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
             let Some(path) = item.path.path(view) else {
@@ -281,10 +323,6 @@ impl EdgePainter {
                 hovered: item.hovered,
                 emphasis: item.emphasis,
             };
-            let style = callbacks
-                .edge_style
-                .as_mut()
-                .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
             let default = if item.proxied {
                 theme.proxied
             } else {
@@ -294,71 +332,48 @@ impl EdgePainter {
                     _ => theme.flow,
                 }
             };
-            let mut start = style.color.unwrap_or(default);
-            let mut end = style.target_color.unwrap_or(start);
-            let base_width = positive(style.width).unwrap_or(default_width);
-            if !plan.fork_trunks.is_empty() {
+            let mut ink = resolve(
+                target,
+                default,
+                item.proxied || item.kind == EdgeKind::Reference,
+            );
+            ink.markers = [item.source_marker, item.target_marker];
+            ink.target_backoff = item.target_marker_backoff_px;
+            if item.has_fork_trunk {
                 let stroke = wings
                     .entry((item.effective_source, item.source_side))
-                    .or_insert(Some(Stroke::new(base_width, start)));
+                    .or_insert(Some(Stroke::new(ink.width, ink.start)));
                 if let Some(shared) = stroke {
-                    if shared.color == start {
-                        shared.width = shared.width.min(base_width);
+                    if shared.color == ink.start {
+                        shared.width = shared.width.min(ink.width);
                     } else {
                         *stroke = None;
                     }
                 }
             }
-            let mut width = base_width;
-            let mut opacity = 1.0;
             let cut = match item.view_edge {
                 ViewEdgeId::Authored(id) => presentation.cut_edges.contains(&id),
                 ViewEdgeId::Structural(child) => {
                     presentation.cut_structural_branches.contains(&child)
                 }
             };
-            if cut {
-                start = theme.cut;
-                end = start;
-                width += 2.0;
-            } else if presentation.drop_preview.is_some_and(|drop| matches!(drop.intent, DropIntent::SpliceEdge { edge, .. } if item.view_edge == ViewEdgeId::Authored(edge))) {
-                start = theme.valid;
-                end = start;
-                width += 2.0;
-            } else if item.selected || item.hovered {
-                start = blend(start, theme.accent, 0.55);
-                end = blend(end, theme.accent, 0.55);
-                width += if item.selected { 1.5 } else { 0.8 };
-            } else if item.emphasis == NodeEmphasis::Dimmed {
-                opacity = finite_opacity(
-                    self.appearance.chrome.dimmed_edge_opacity,
-                    crate::CanvasChromeStyle::default().dimmed_edge_opacity,
-                );
-                start = start.gamma_multiply(opacity);
-                end = end.gamma_multiply(opacity);
-            }
-            let dashed = item.proxied || item.kind == EdgeKind::Reference || style.animated;
-            let ink = Ink {
-                style,
-                halo: style
-                    .halo
-                    .unwrap_or_else(|| {
-                        (item.selected || item.hovered)
-                            .then(|| EdgeHalo::new(theme.accent.gamma_multiply(0.32), 4.0))
-                    })
-                    .map(|halo| halo.with_color(halo.color.gamma_multiply(opacity))),
-                marker_color: style
-                    .marker_color
-                    .map(|color| color.gamma_multiply(opacity)),
-                end_width: positive(style.end_width)
-                    .map_or(width, |end| end + (width - base_width)),
-                width,
-                start,
-                end,
-                dash: style.dash.unwrap_or(dashed.then_some((8.0, 5.0))),
-                markers: [item.source_marker, item.target_marker],
-                target_backoff: item.target_marker_backoff_px,
+            let preview = if cut {
+                Some(theme.cut)
+            } else if presentation.drop_preview.is_some_and(|drop| {
+                matches!(drop.intent, DropIntent::SpliceEdge { edge, .. }
+                    if item.view_edge == ViewEdgeId::Authored(edge))
+            }) {
+                Some(theme.valid)
+            } else {
+                None
             };
+            ink.apply_state(
+                &self.appearance,
+                item.selected,
+                item.hovered,
+                item.emphasis,
+                preview,
+            );
             animated |= self.path(&mut shapes, path, ink);
         }
         for (slot, trunk) in shapes.iter_mut().zip(&plan.fork_trunks) {
@@ -537,6 +552,45 @@ struct Ink {
     dash: Option<(f32, f32)>,
     markers: [EdgeMarkerKind; 2],
     target_backoff: f32,
+}
+
+impl Ink {
+    fn apply_state(
+        &mut self,
+        appearance: &CanvasAppearance,
+        selected: bool,
+        hovered: bool,
+        emphasis: NodeEmphasis,
+        preview: Option<Color32>,
+    ) {
+        let accent = appearance.theme.accent;
+        if (selected || hovered) && self.style.halo.is_none() {
+            self.halo = Some(EdgeHalo::new(accent.gamma_multiply(0.32), 4.0));
+        }
+        if let Some(color) = preview {
+            self.start = color;
+            self.end = color;
+            self.width += 2.0;
+            self.end_width += 2.0;
+        } else if selected || hovered {
+            self.start = blend(self.start, accent, 0.55);
+            self.end = blend(self.end, accent, 0.55);
+            let extra_width = if selected { 1.5 } else { 0.8 };
+            self.width += extra_width;
+            self.end_width += extra_width;
+        } else if emphasis == NodeEmphasis::Dimmed {
+            let opacity = finite_opacity(
+                appearance.chrome.dimmed_edge_opacity,
+                crate::CanvasChromeStyle::default().dimmed_edge_opacity,
+            );
+            self.start = self.start.gamma_multiply(opacity);
+            self.end = self.end.gamma_multiply(opacity);
+            if let Some(halo) = &mut self.halo {
+                halo.color = halo.color.gamma_multiply(opacity);
+            }
+            self.marker_color = self.marker_color.map(|color| color.gamma_multiply(opacity));
+        }
+    }
 }
 
 fn blend(a: Color32, b: Color32, t: f32) -> Color32 {

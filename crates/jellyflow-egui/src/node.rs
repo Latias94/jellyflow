@@ -340,6 +340,16 @@ pub enum EdgeStyleTarget {
         hovered: bool,
         emphasis: NodeEmphasis,
     },
+    /// Paint-only bracket connecting a sibling range to its summary node.
+    SummaryBracket {
+        summary_node: NodeId,
+        parent: NodeId,
+        branch_depth: u16,
+        root_branch: Option<NodeId>,
+        selected: bool,
+        hovered: bool,
+        emphasis: NodeEmphasis,
+    },
     Wire {
         from_port: Option<PortId>,
         target_port: Option<PortId>,
