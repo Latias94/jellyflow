@@ -67,31 +67,7 @@ impl CanvasView {
                 hierarchy_dirty = true;
                 bounds_dirty = true;
                 moved_or_changed_nodes.insert(node.id);
-                let expected_size = node.sizing.resolve(None, self.default_node_size);
-                let rect = node_rect_from_facts(&node, expected_size);
-                self.nodes.insert(
-                    node.id,
-                    InternalNode {
-                        pos: node.pos,
-                        rect,
-                        canonical_size: None,
-                        sizing: node.sizing,
-                        origin: normalized_origin(node.origin),
-                        z_index: node.z_index,
-                        draw_rank: u64::MAX,
-                        branch_parent: node.branch_parent,
-                        sibling_order: node.sibling_order,
-                        branch_side: node.branch_side,
-                        doc_collapsed: node.collapsed,
-                        container: node.container,
-                        is_container: node.is_container,
-                        doc_hidden: node.hidden,
-                        in_focus_scope: true,
-                        effectively_visible: !node.hidden,
-                        collapsed_descendant_count: 0,
-                        visible_ancestor_proxy: None,
-                    },
-                );
+                self.insert_synced_node(&node);
             }
         });
 
@@ -107,9 +83,11 @@ impl CanvasView {
             bounds_dirty = true;
             for id in dead_nodes {
                 self.nodes.remove(&id);
+                self.forget_overrides(id);
                 self.fold_overrides.remove(&id);
                 if self.focus_root == Some(id) {
                     self.focus_root = None;
+                    self.replace_resting(None, Default::default());
                 }
                 self.node_index.remove(id);
                 self.invalidate_node_ports(id);
@@ -203,13 +181,46 @@ impl CanvasView {
         // Parallel siblings need fresh offsets whenever group cardinality changes.
         self.invalidate_parallel_routes(pair_members_changed);
 
+        self.refresh_all_structural();
         self.prune_edge_selection();
         if scene_dirty || bounds_dirty || hierarchy_dirty {
             self.touch_scene();
         }
     }
 
+    fn insert_synced_node(&mut self, node: &NodeFacts<'_>) {
+        let expected_size = node.sizing.resolve(None, self.default_node_size);
+        let rect = node_rect_from_facts(node, expected_size);
+        self.nodes.insert(
+            node.id,
+            InternalNode {
+                doc_pos: node.pos,
+                branch: Default::default(),
+                branch_layout: node.branch_layout,
+                pos: node.pos,
+                rect,
+                canonical_size: None,
+                sizing: node.sizing,
+                origin: normalized_origin(node.origin),
+                z_index: node.z_index,
+                draw_rank: u64::MAX,
+                branch_parent: node.branch_parent,
+                sibling_order: node.sibling_order,
+                branch_side: node.branch_side,
+                doc_collapsed: node.collapsed,
+                container: node.container,
+                is_container: node.is_container,
+                doc_hidden: node.hidden,
+                in_focus_scope: true,
+                effectively_visible: !node.hidden,
+                collapsed_descendant_count: 0,
+                visible_ancestor_proxy: None,
+            },
+        );
+    }
+
     fn update_synced_node(&mut self, node: &NodeFacts<'_>) -> bool {
+        let pos = self.resting_override(node.id).unwrap_or(node.pos);
         let Some(existing) = self.nodes.get_mut(&node.id) else {
             return false;
         };
@@ -232,10 +243,12 @@ impl CanvasView {
         let expected_size = node
             .sizing
             .resolve(existing.canonical_size, self.default_node_size);
-        let rect = node_rect_from_facts(node, expected_size);
+        let rect = super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size);
         let prev_rect = existing.rect;
         existing.rect = rect;
-        existing.pos = node.pos;
+        existing.pos = pos;
+        existing.doc_pos = node.pos;
+        existing.branch_layout = node.branch_layout;
         existing.sizing = node.sizing;
         existing.origin = normalized_origin(node.origin);
         existing.z_index = node.z_index;
@@ -263,7 +276,7 @@ impl CanvasView {
 
     /// Fast `O(dirty)` view sync for controlled or incremental callers that know exactly which
     /// nodes and edges changed. Include edges whose port attachments changed. Falls back to a full
-    /// sync on document switches, structural node changes, or untracked measured-port changes.
+    /// sync on document switches, cycles, focus root removal, or port mutations.
     /// An empty delta on an already synced, versionless document means there are no changes.
     pub fn sync_delta<S: GraphSource + ?Sized>(&mut self, source: &S, delta: &GraphDelta) {
         let source_id = source.source_id();
@@ -274,59 +287,151 @@ impl CanvasView {
             }
             return;
         }
-        let previous_topology = self.last_sync.and_then(|(_, key)| key.map(|key| key.0));
-        let ports_may_have_changed = !self.port_geometry.is_empty()
-            && (spatial_key.is_none() || spatial_key.map(|key| key.0) != previous_topology);
-        if delta.hierarchy_changed
-            || !delta.added_nodes.is_empty()
-            || !delta.removed_nodes.is_empty()
-            || ports_may_have_changed
+        if delta.ports_changed
+            || !self.outline_cycle_roots.is_empty()
             || self
-                .last_sync
-                .is_none_or(|(prev_id, _)| prev_id != source_id)
+                .focus_root
+                .is_some_and(|root| delta.removed_nodes.contains(&root))
+            || self.last_sync.is_none_or(|(id, _)| id != source_id)
         {
             self.sync_full(source, source_id, spatial_key);
             return;
         }
-        // Check the entire node delta before mutating caches. A new or changed hierarchy member
-        // needs the full projection, including draw ranks and edges affected by folding or hoist.
-        let mut dirty_nodes = Vec::with_capacity(delta.dirty_nodes.len());
-        for &id in &delta.dirty_nodes {
-            let Some(node) = source.node(id).filter(|node| {
-                self.nodes
-                    .get(&id)
-                    .is_some_and(|existing| !existing.hierarchy_differs(node))
-            }) else {
-                self.sync_full(source, source_id, spatial_key);
+        let mut dirty_nodes = Vec::new();
+        let mut hierarchy = FxHashSet::default();
+        for &id in delta.dirty_nodes.iter().chain(&delta.added_nodes) {
+            let Some(node) = source.node(id) else {
+                self.resync_graph(source);
                 return;
             };
+            if self
+                .nodes
+                .get(&id)
+                .is_none_or(|old| old.hierarchy_differs(&node))
+            {
+                hierarchy.insert(id);
+            }
             dirty_nodes.push(node);
         }
+        hierarchy.extend(delta.removed_nodes.iter().copied());
         self.last_sync = Some((source_id, spatial_key));
         self.touch_scene();
-
-        for node in dirty_nodes {
-            if self.update_synced_node(&node) {
-                self.cached_content_bounds = None;
-                self.dirty_edges.extend(
-                    self.node_route_edges
-                        .get(&node.id)
-                        .into_iter()
-                        .flatten()
-                        .copied(),
-                );
+        let mut changed = FxHashSet::default();
+        let mut geometry = FxHashSet::default();
+        for &id in &hierarchy {
+            if let Some(old) = self.nodes.get(&id) {
+                if let Some(siblings) = self.branch_children.get_mut(&old.branch_parent) {
+                    siblings.retain(|&n| n != id);
+                }
+                if let Some(owner) = old.container
+                    && let Some(members) = self.container_children.get_mut(&owner)
+                {
+                    members.retain(|&n| n != id);
+                }
             }
         }
-
+        for &id in &delta.removed_nodes {
+            if let Some(old) = self.nodes.remove(&id) {
+                self.effectively_visible_nodes -= usize::from(old.effectively_visible);
+                self.decrement_proxy(old.visible_ancestor_proxy);
+                self.node_index.remove(id);
+                self.fold_overrides.remove(&id);
+                self.invalidate_node_ports(id);
+                self.forget_overrides(id);
+                self.selection.nodes.remove(&id);
+                changed.insert(id);
+            }
+        }
+        for node in &dirty_nodes {
+            if self.nodes.contains_key(&node.id) {
+                if self.update_synced_node(node) {
+                    geometry.insert(node.id);
+                }
+            } else {
+                self.insert_synced_node(node);
+                self.nodes.get_mut(&node.id).unwrap().effectively_visible = false;
+                changed.insert(node.id);
+            }
+        }
+        if !delta.removed_nodes.is_empty() {
+            self.draw_order.retain(|id| self.nodes.contains_key(id));
+        }
+        if !delta.added_nodes.is_empty() {
+            let mut added = delta.added_nodes.clone();
+            added.sort_unstable();
+            for id in added {
+                self.nodes.get_mut(&id).unwrap().draw_rank = self.next_draw_rank;
+                self.next_draw_rank += 1;
+                self.draw_order.push(id);
+            }
+        }
+        let mut affected = FxHashSet::default();
+        if !hierarchy.is_empty() {
+            for node in dirty_nodes.iter().filter(|n| hierarchy.contains(&n.id)) {
+                if node
+                    .branch_parent
+                    .is_some_and(|p| !self.nodes.contains_key(&p))
+                {
+                    self.last_sync = None;
+                    self.resync_graph(source);
+                    return;
+                }
+                let siblings = self.branch_children.entry(node.branch_parent).or_default();
+                let index = siblings.partition_point(|id| {
+                    (self.nodes[id].sibling_order, *id) < (node.sibling_order, node.id)
+                });
+                siblings.insert(index, node.id);
+                if let Some(owner) = node
+                    .container
+                    .filter(|owner| self.nodes.contains_key(owner))
+                {
+                    let members = self.container_children.entry(owner).or_default();
+                    members.insert(members.partition_point(|&id| id < node.id), node.id);
+                }
+            }
+            if !self.update_subtrees(&hierarchy, &mut affected, &mut changed) {
+                // Facts have already been patched. Force a fresh hierarchy walk even if
+                // a full diff would find the same parent fields in the source.
+                self.last_sync = None;
+                self.resync_graph(source);
+                return;
+            }
+        }
+        if !geometry.is_empty() || !hierarchy.is_empty() {
+            self.cached_content_bounds = None;
+        }
+        for id in &geometry {
+            self.dirty_edges
+                .extend(self.node_route_edges.get(id).into_iter().flatten().copied());
+        }
+        self.refresh_structural_nodes(
+            affected
+                .into_iter()
+                .chain(geometry)
+                .chain(changed.iter().copied()),
+        );
+        let mut incident: FxHashSet<_> = changed
+            .iter()
+            .flat_map(|id| {
+                self.node_document_edges
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+            })
+            .collect();
+        incident.extend(
+            delta
+                .dirty_edges
+                .iter()
+                .chain(&delta.added_edges)
+                .chain(&delta.removed_edges)
+                .copied(),
+        );
         let mut pair_changed = FxHashSet::default();
         let previous_max_width = self.max_edge_interaction_width;
         let mut width_may_shrink = false;
-        for &id in delta
-            .dirty_edges
-            .iter()
-            .chain(&delta.added_edges)
-            .chain(&delta.removed_edges)
-        {
+        for id in incident {
             let prev_width = self
                 .edge_fingerprints
                 .get(&id)
@@ -362,8 +467,109 @@ impl CanvasView {
         self.invalidate_parallel_routes(pair_changed);
     }
 
+    fn decrement_proxy(&mut self, proxy: Option<NodeId>) {
+        if let Some(node) = proxy.and_then(|id| self.nodes.get_mut(&id)) {
+            node.collapsed_descendant_count = node.collapsed_descendant_count.saturating_sub(1);
+        }
+    }
+
+    /// Recompute only the highest changed subtrees. A cycle has no valid top-down order.
+    pub(super) fn update_subtrees(
+        &mut self,
+        roots: &FxHashSet<NodeId>,
+        affected: &mut FxHashSet<NodeId>,
+        changed: &mut FxHashSet<NodeId>,
+    ) -> bool {
+        let mut stack = Vec::new();
+        for &id in roots {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            let mut parent = node.branch_parent;
+            let mut proxy = None;
+            // The number of ancestors is bounded even for an untrusted source.
+            let mut remaining = self.nodes.len();
+            let mut nested = false;
+            let mut scope = self.focus_root.is_none() || self.focus_root == Some(id);
+            while let Some(p) = parent {
+                if remaining == 0 || p == id {
+                    return false;
+                }
+                remaining -= 1;
+                if roots.contains(&p) {
+                    nested = true;
+                    break;
+                }
+                let Some(ancestor) = self.nodes.get(&p) else {
+                    return false;
+                };
+                scope |= self.focus_root == Some(p);
+                if proxy.is_none() && !ancestor.doc_hidden {
+                    proxy = ancestor.visible_ancestor_proxy.or_else(|| {
+                        (ancestor.effectively_visible && self.is_collapsed(p)).then_some(p)
+                    });
+                }
+                parent = ancestor.branch_parent;
+            }
+            if !nested {
+                stack.push((id, scope, proxy));
+            }
+        }
+        while let Some((id, in_scope, mut proxy)) = stack.pop() {
+            if !affected.insert(id) {
+                return false;
+            }
+            self.update_branch_context(id);
+            let in_scope = in_scope || Some(id) == self.focus_root;
+            if !in_scope || Some(id) == self.focus_root {
+                proxy = None;
+            }
+            let node = &self.nodes[&id];
+            let old = (node.effectively_visible, node.visible_ancestor_proxy);
+            let eligible = in_scope && !node.doc_hidden;
+            let visible = eligible && proxy.is_none();
+            let next_proxy = proxy.filter(|_| eligible);
+            if old != (visible, next_proxy) {
+                self.decrement_proxy(old.1);
+                if let Some(parent) = next_proxy.and_then(|p| self.nodes.get_mut(&p)) {
+                    parent.collapsed_descendant_count += 1;
+                }
+                self.effectively_visible_nodes =
+                    self.effectively_visible_nodes + usize::from(visible) - usize::from(old.0);
+                if visible {
+                    self.node_index.upsert(id, self.nodes[&id].rect);
+                } else {
+                    self.node_index.remove(id);
+                    self.selection.nodes.remove(&id);
+                }
+                changed.insert(id);
+            }
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.in_focus_scope = in_scope;
+            node.effectively_visible = visible;
+            node.visible_ancestor_proxy = next_proxy;
+            if visible && self.is_collapsed(id) {
+                proxy = Some(id);
+            }
+            stack.extend(
+                self.branch_children(Some(id))
+                    .iter()
+                    .map(|&child| (child, in_scope, proxy)),
+            );
+        }
+        // A cycle consisting of multiple changed roots never entered the stack.
+        roots
+            .iter()
+            .all(|id| !self.nodes.contains_key(id) || affected.contains(id))
+    }
+
     fn reset_document_caches(&mut self) {
         self.nodes.clear();
+        self.view_layout_overrides.clear();
+        self.drag_preview_overrides.clear();
+        self.structural_routes.clear();
+        self.structural_index.clear();
+        self.node_document_edges.clear();
         self.effectively_visible_nodes = 0;
         self.branch_children.clear();
         self.outline_cycle_roots.clear();
@@ -397,6 +603,7 @@ impl InternalNode {
             || self.branch_parent != node.branch_parent
             || self.sibling_order != node.sibling_order
             || self.branch_side != node.branch_side
+            || self.branch_layout != node.branch_layout
             || self.doc_collapsed != node.collapsed
             || self.container != node.container
             || self.doc_hidden != node.hidden

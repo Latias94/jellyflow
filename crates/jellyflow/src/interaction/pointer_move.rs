@@ -148,6 +148,14 @@ impl CanvasController {
             return self.reject_read_only();
         }
         self.activate_pending(source, view, pos, policy);
+        if let InteractionMode::DraggingNodes(state) = &self.mode
+            && state
+                .moving_nodes
+                .iter()
+                .any(|&id| !source.node(id).is_some_and(|n| policy.node_draggable(&n)))
+        {
+            return self.cancel();
+        }
         let settings = self.profile.gestures;
         let selection_before = matches!(
             self.mode,
@@ -248,6 +256,7 @@ impl CanvasController {
             InteractionMode::CuttingEdges {
                 polyline,
                 hit_edges,
+                hit_branches,
             } => {
                 let prev = polyline.last().copied().unwrap_or(canvas_pos);
                 let min_step = if releasing {
@@ -256,6 +265,11 @@ impl CanvasController {
                     2.0 / view.viewport.zoom.max(0.05)
                 };
                 if prev != canvas_pos && prev.distance_to(canvas_pos) >= min_step {
+                    hit_branches.extend(view.branches_crossing(
+                        prev,
+                        canvas_pos,
+                        hits.layout.map(|geometry| &geometry.structural),
+                    ));
                     hit_edges.extend(
                         view.live_edges_crossing_segment(
                             source,
@@ -478,7 +492,7 @@ impl NodeDrag {
         }
         let origins: Vec<_> = moving
             .iter()
-            .filter_map(|&id| source.node(id).map(|node| (id, node.pos)))
+            .filter_map(|&id| view.view_resting_pos(id).map(|pos| (id, pos)))
             .collect();
         if origins.is_empty() {
             return None;
@@ -501,6 +515,7 @@ impl NodeDrag {
             moving_nodes,
             start_canvas,
             delta: CanvasPoint::default(),
+            raw_delta: CanvasPoint::default(),
             guides: Vec::new(),
             locks: AlignmentSnapLocks::default(),
             drop_preview: None,
@@ -519,6 +534,7 @@ impl NodeDrag {
         hits: GestureHits<'_>,
     ) {
         let mut raw = canvas_pos - self.start_canvas;
+        self.raw_delta = raw;
         let locked_axis = sample.modifiers.shift.then(|| {
             if raw.x.abs() >= raw.y.abs() {
                 raw.y = 0.0;
@@ -599,6 +615,7 @@ impl NodeDrag {
             sample.modifiers,
             view.viewport.zoom,
             hits.layout,
+            self.drop_preview,
         );
         let merge = matches!(preview.intent, DropIntent::MergeInto { .. });
         let container = if merge { None } else { container };
@@ -633,6 +650,17 @@ impl NodeDrag {
         self.delta = delta;
         self.guides = guides;
         self.locks = locks;
+        if rules.enable_detach_zone
+            && matches!(preview.intent, DropIntent::Canvas { .. })
+            && self.raw_delta.distance_to(CanvasPoint::default()) * view.viewport.zoom
+                >= rules.detach_distance_px.max(0.0)
+            && self
+                .primary_nodes
+                .iter()
+                .any(|&id| source.node(id).is_some_and(|n| n.branch_parent.is_some()))
+        {
+            preview.intent = DropIntent::DetachBranch { pos: canvas_pos };
+        }
         self.drop_preview = Some(preview);
         let mut proposed = BTreeMap::new();
         if !merge {

@@ -5,6 +5,7 @@ mod clicks;
 mod commands;
 mod dispatch;
 mod frame;
+mod overrides;
 mod pointer;
 
 use rustc_hash::FxHashMap;
@@ -27,6 +28,11 @@ enum HeldPointer {
     Gesture(PointerButton),
     RightClickOrPan(PointerSample),
     EdgeClick(EdgeId),
+    Branch {
+        child: NodeId,
+        start: crate::ViewPoint,
+        can_reparent: bool,
+    },
     MiniMap(MiniMapProjection),
 }
 
@@ -35,7 +41,7 @@ impl HeldPointer {
         match self {
             Self::Gesture(button) => button,
             Self::RightClickOrPan(_) => PointerButton::Right,
-            Self::EdgeClick(_) | Self::MiniMap(_) => PointerButton::Left,
+            Self::Branch { .. } | Self::EdgeClick(_) | Self::MiniMap(_) => PointerButton::Left,
         }
     }
 }
@@ -90,6 +96,8 @@ pub struct CanvasEngine {
     motion_origin: crate::ChangeOrigin,
     viewport_history: ViewportHistory,
     layout_animator: LayoutAnimator,
+    preview_animator: LayoutAnimator,
+    preview_slot: Option<crate::DropPreview>,
     viewport_size: ViewSize,
     frame_rev: u64,
     pending_frame: Option<u64>,
@@ -110,6 +118,10 @@ impl CanvasEngine {
     #[must_use]
     pub fn new(profile: CanvasProfile) -> Self {
         let mut view = CanvasView::new();
+        view.configure_connectors(
+            profile.scene.structural_connectors,
+            profile.drop.orientation,
+        );
         view.viewport = profile
             .camera
             .constrain(view.viewport)
@@ -132,6 +144,8 @@ impl CanvasEngine {
             motion_origin: crate::ChangeOrigin::Programmatic,
             viewport_history: ViewportHistory::default(),
             layout_animator: LayoutAnimator::default(),
+            preview_animator: LayoutAnimator::default(),
+            preview_slot: None,
             viewport_size: ViewSize::default(),
             frame_rev: 0,
             pending_frame: None,
@@ -157,6 +171,10 @@ impl CanvasEngine {
     pub fn set_scene_settings(&mut self, scene: SceneSettings) {
         if self.controller.profile.scene != scene {
             self.controller.profile.scene = scene;
+            self.view.configure_connectors(
+                scene.structural_connectors,
+                self.controller.profile.drop.orientation,
+            );
             self.view
                 .set_min_measured_port_hit_size(scene.min_measured_port_hit_size_px);
             self.invalidate_frame();
@@ -167,6 +185,10 @@ impl CanvasEngine {
         let mut effects = self.cancel_gesture();
         self.space_held = false;
         self.controller.profile = profile;
+        self.view.configure_connectors(
+            profile.scene.structural_connectors,
+            profile.drop.orientation,
+        );
         self.view
             .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         self.animator.cancel();
@@ -213,6 +235,7 @@ impl CanvasEngine {
     pub fn needs_tick(&self) -> bool {
         self.animator.is_active()
             || self.layout_animator.is_active()
+            || self.preview_animator.is_active()
             || self
                 .last_sample
                 .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel))
@@ -233,7 +256,7 @@ impl CanvasEngine {
     /// `true` while [`LayoutAnimator`] is interpolating node positions or container sizes.
     #[must_use]
     pub fn is_layout_animating(&self) -> bool {
-        self.layout_animator.is_active()
+        self.layout_animator.is_active() || self.preview_animator.is_active()
     }
 
     /// Resolves the active semantic level-of-detail tier from the current zoom and scene profile.
@@ -278,6 +301,7 @@ impl CanvasEngine {
             self.controller.on_pointer_leave();
             self.animator.cancel();
             self.layout_animator.clear();
+            self.preview_animator.clear();
             self.viewport_history.clear();
             self.edit = None;
             self.space_held = false;
@@ -289,11 +313,15 @@ impl CanvasEngine {
         if policy.is_read_only() && self.controller.has_document_gesture() {
             self.cancel_gesture();
         }
+        if self.spatial_stamp != Some(stamp.spatial_key()) || stamp.revisions.is_none() {
+            self.prune_layout_roots(source);
+        }
         self.view.sync_graph(source);
         if self.spatial_stamp != Some(stamp.spatial_key())
             || self.view.scene_rev() != before
             || self.graph_policy != Some(policy)
         {
+            self.refresh_drop_preview(source);
             self.invalidate_frame();
         }
         self.graph_policy = Some(policy);
@@ -302,6 +330,8 @@ impl CanvasEngine {
     }
 
     fn prune_transients<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.layout_animator.prune_missing(source);
+        self.preview_animator.prune_missing(source);
         self.controller.prune_hover(source, &self.view);
         self.edit = self.edit.and_then(|edit| {
             let collapsed = self.view.is_collapsed(edit.node);
@@ -332,9 +362,27 @@ impl CanvasEngine {
         }
         let mut presentation = self.controller.presentation(source, &self.view);
         presentation.gesture_active |= self.pointer.is_some();
+        if let Some(HeldPointer::Branch {
+            child,
+            start,
+            can_reparent: true,
+        }) = self.pointer
+            && let Some((sample, _)) = self.last_sample
+            && start.distance_to(sample.view_pos)
+                >= self.profile().gestures.connection_drag_threshold_px
+            && let Some(pos) = sample.view_pos.to_canvas_point(self.viewport())
+        {
+            presentation.branch_reconnect = Some((child, pos));
+        }
         presentation.is_viewport_moving = self.is_viewport_moving();
-        presentation.is_layout_animating = self.layout_animator.is_active();
-        if self.layout_animator.is_active() {
+        presentation.is_layout_animating = self.is_layout_animating();
+        if self.is_layout_animating() || !self.view.drag_preview_overrides.is_empty() {
+            for (id, pos) in self.preview_animator.visual_overrides() {
+                presentation.node_visual_overrides.entry(id).or_insert(pos);
+            }
+            for (&id, &pos) in &self.view.drag_preview_overrides {
+                presentation.node_visual_overrides.entry(id).or_insert(pos);
+            }
             self.add_layout_overrides(&mut presentation);
             self.controller
                 .refresh_connection_preview(source, &self.view, &mut presentation);
@@ -343,7 +391,10 @@ impl CanvasEngine {
     }
 
     fn add_layout_overrides(&self, presentation: &mut InteractionPresentation) {
-        for (id, pos) in self.layout_animator.visual_overrides() {
+        for (id, pos) in self
+            .layout_animator
+            .visual_overrides_excluding(crate::AnimationSource::DragPreview)
+        {
             presentation.node_visual_overrides.entry(id).or_insert(pos);
         }
         for (id, size) in self.layout_animator.size_overrides() {
@@ -402,13 +453,17 @@ impl CanvasEngine {
 
     fn apply_reduce_motion(&mut self, reduce_motion: bool) -> CanvasEffects {
         self.layout_animator.reduce_motion = reduce_motion;
+        self.preview_animator.reduce_motion = reduce_motion;
         let mut effects = CanvasEffects::default();
         if reduce_motion {
             if let Some(destination) = self.animator.target() {
                 effects = self.update_viewport(destination, self.motion_origin);
             }
-            effects.redraw |= self.animator.cancel() || self.layout_animator.is_active();
+            effects.redraw |= self.animator.cancel()
+                || self.layout_animator.is_active()
+                || self.preview_animator.is_active();
             self.layout_animator.clear();
+            self.preview_animator.clear();
         }
         effects
     }
@@ -416,6 +471,7 @@ impl CanvasEngine {
     pub fn set_selection<S: GraphSource + ?Sized>(&mut self, source: &S, selection: Selection) {
         self.sync(source);
         self.view.selection = selection;
+        self.view.prune_structural_selection();
         self.invalidate_frame();
     }
 
@@ -477,6 +533,7 @@ impl CanvasEngine {
         let changed = self.view.set_focus_root(source, root);
         if changed {
             self.edit = None;
+            self.layout_animator.clear();
             self.cancel_gesture();
             self.prune_transients(source);
             self.invalidate_frame();
@@ -527,11 +584,13 @@ impl CanvasEngine {
     ) {
         if expanding {
             if let Some(parent) = source.node(node) {
-                let anchor = self.layout_animator.visual_pos(node, parent.pos);
+                let anchor = self
+                    .layout_animator
+                    .visual_pos(node, self.view.view_resting_pos(node).unwrap_or(parent.pos));
                 let revealed = descendants
                     .into_iter()
                     .filter(|&id| self.view.is_node_effectively_visible(id))
-                    .filter_map(|id| source.node(id).map(|child| (id, child.pos)));
+                    .filter_map(|id| self.view.view_resting_pos(id).map(|pos| (id, pos)));
                 self.layout_animator.animate_spawn_from(anchor, revealed);
             }
         } else {
@@ -548,7 +607,28 @@ impl CanvasEngine {
         &self,
         source: &S,
     ) -> FxHashMap<NodeId, CanvasPoint> {
-        self.layout_animator.capture_positions(source)
+        let mut positions = self.layout_animator.capture_positions(source);
+        self.apply_resting_positions(&mut positions, source.source_id());
+        positions
+    }
+
+    fn apply_resting_positions(
+        &self,
+        positions: &mut FxHashMap<NodeId, CanvasPoint>,
+        document: GraphId,
+    ) {
+        if self.document == Some(document) {
+            for id in self
+                .view
+                .view_layout_overrides()
+                .values()
+                .flat_map(|m| m.keys())
+            {
+                if let (Some(pos), Some(rest)) = (positions.get_mut(id), self.drop_probe_pos(*id)) {
+                    *pos = rest;
+                }
+            }
+        }
     }
 
     #[must_use]
@@ -556,8 +636,11 @@ impl CanvasEngine {
         &self,
         source: &S,
     ) -> LayoutSnapshot {
-        self.layout_animator
-            .capture_snapshot(source, Some(&self.view))
+        let mut snapshot = self
+            .layout_animator
+            .capture_snapshot(source, Some(&self.view));
+        self.apply_resting_positions(&mut snapshot.positions, source.source_id());
+        snapshot
     }
 
     pub fn animate_layout_from<S: GraphSource + ?Sized>(
@@ -566,7 +649,12 @@ impl CanvasEngine {
         source: &S,
     ) -> bool {
         self.sync(source);
-        let active = self.layout_animator.animate_from_snapshot(before, source);
+        let mut active = false;
+        for (&id, &from) in before {
+            if let Some(to) = self.view.view_resting_pos(id) {
+                active |= self.layout_animator.animate_node(id, from, to);
+            }
+        }
         self.invalidate_frame();
         active
     }
@@ -576,10 +664,12 @@ impl CanvasEngine {
         before: &LayoutSnapshot,
         source: &S,
     ) -> bool {
-        self.sync(source);
-        let active = self
-            .layout_animator
-            .animate_from_layout_snapshot(before, source);
+        let mut active = self.animate_layout_from(&before.positions, source);
+        for (&id, &from) in &before.sizes {
+            if let Some(to) = source.node(id).and_then(|node| node.sizing.explicit_size()) {
+                active |= self.layout_animator.animate_size(id, from, to);
+            }
+        }
         self.invalidate_frame();
         active
     }

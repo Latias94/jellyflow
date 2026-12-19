@@ -461,6 +461,8 @@ pub struct ContextMenuRequest {
 #[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasEffects {
+    /// Suppress host external-drop fallback when the engine or handler consumed this drop.
+    pub drop_handled: bool,
     pub capture: PointerCaptureEffect,
     pub cursor: CursorHint,
     pub focus: FocusEffect,

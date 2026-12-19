@@ -136,9 +136,15 @@ impl CanvasController {
         if source.policy().is_read_only() {
             return self.reject_read_only();
         }
-        let Some(drop_preview) =
-            external_preview(source, view, sample, &payload_id, self.profile.drop, layout)
-        else {
+        let Some(drop_preview) = external_preview(
+            source,
+            view,
+            sample,
+            &payload_id,
+            self.profile.drop,
+            layout,
+            None,
+        ) else {
             return self.idle_output();
         };
         self.mode = InteractionMode::ExternalDragging {
@@ -170,9 +176,15 @@ impl CanvasController {
         else {
             return self.idle_output();
         };
-        let Some(preview) =
-            external_preview(source, view, sample, payload_id, self.profile.drop, layout)
-        else {
+        let Some(preview) = external_preview(
+            source,
+            view,
+            sample,
+            payload_id,
+            self.profile.drop,
+            layout,
+            *drop_preview,
+        ) else {
             return self.idle_output();
         };
         let redraw = drop_preview.replace(preview) != Some(preview);
@@ -194,9 +206,14 @@ impl CanvasController {
         if source.policy().is_read_only() {
             return self.reject_read_only();
         }
-        let InteractionMode::ExternalDragging { payload_id, .. } = &mut self.mode else {
+        let InteractionMode::ExternalDragging {
+            payload_id,
+            drop_preview,
+        } = &mut self.mode
+        else {
             return self.idle_output();
         };
+        let held = *drop_preview;
         let payload_id = std::mem::take(payload_id);
         self.mode = InteractionMode::Idle;
         self.last_sample = None;
@@ -204,10 +221,18 @@ impl CanvasController {
             redraw: true,
             ..self.idle_output()
         };
-        if let Some(preview) =
-            external_preview(source, view, sample, &payload_id, self.profile.drop, layout)
-        {
+        if let Some(preview) = external_preview(
+            source,
+            view,
+            sample,
+            &payload_id,
+            self.profile.drop,
+            layout,
+            held,
+        ) {
             effects.events.push(CanvasEvent::DropRequested {
+                drag_delta: CanvasPoint::default(),
+                raw_delta: CanvasPoint::default(),
                 preview,
                 drag_roots: Vec::new(),
                 dragging_nodes: Vec::new(),
@@ -232,6 +257,7 @@ fn external_preview<S: GraphSource + ?Sized>(
     payload_id: &str,
     rules: DropPolicy,
     layout: Option<&LiveGeometry>,
+    held: Option<DropPreview>,
 ) -> Option<DropPreview> {
     let pos = sample.view_pos.to_canvas_point(view.viewport)?;
     let excluded = FxHashSet::default();
@@ -247,6 +273,7 @@ fn external_preview<S: GraphSource + ?Sized>(
             sample.modifiers,
             view.viewport.zoom,
             layout,
+            held,
         )
         .0,
     )

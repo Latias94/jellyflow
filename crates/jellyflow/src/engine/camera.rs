@@ -481,7 +481,9 @@ impl CanvasEngine {
     }
 
     fn has_live_geometry(&self) -> bool {
-        self.layout_animator.is_active() || self.controller.has_live_node_geometry()
+        self.is_layout_animating()
+            || !self.view.drag_preview_overrides.is_empty()
+            || self.controller.has_live_node_geometry()
     }
 
     pub(super) fn live_node_rect(&self, id: NodeId) -> Option<CanvasRect> {
@@ -499,7 +501,7 @@ impl CanvasEngine {
         let rect = self
             .controller
             .visual_rect(id, rect_at(position))
-            .unwrap_or_else(|| rect_at(self.layout_animator.visual_pos(id, position)));
+            .unwrap_or_else(|| rect_at(self.presented_pos(id).unwrap_or(position)));
         rect.is_positive_finite().then_some(rect)
     }
 
@@ -512,10 +514,14 @@ impl CanvasEngine {
         self.view.has_visible_nodes_where(screen, viewport, |node| {
             !self.controller.has_visual_override(node)
                 && !self.layout_animator.has_node_override(node)
+                && !self.preview_animator.has_node_override(node)
+                && !self.view.drag_preview_overrides.contains_key(&node)
         }) || screen.to_canvas_rect(viewport).is_some_and(|world| {
             self.controller
                 .visual_node_ids()
                 .chain(self.layout_animator.visual_node_ids())
+                .chain(self.preview_animator.visual_node_ids())
+                .chain(self.view.drag_preview_overrides.keys().copied())
                 .any(|id| {
                     self.live_node_rect(id).is_some_and(|rect| {
                         rect.left() < world.right()

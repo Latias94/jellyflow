@@ -1,8 +1,10 @@
 mod geometry;
 mod hierarchy;
+mod overrides;
 mod queries;
 mod routes;
 mod selection;
+mod structural;
 mod sync;
 
 #[cfg(test)]
@@ -23,6 +25,7 @@ use crate::store::GraphSource;
 use crate::viewport::{ViewportBookmark, ViewportTransform};
 
 pub(crate) use self::geometry::{has_visual_override, visual_node_ids, visual_position_size};
+pub(crate) use self::queries::flattened_touches_rect as branch_touches_rect;
 use self::routes::ParallelPair;
 pub(crate) use self::routes::shared_edge_translation;
 #[cfg(test)]
@@ -30,10 +33,13 @@ use self::routes::translated_waypoints;
 
 const DEFAULT_FALLBACK_NODE_SIZE: CanvasSize = CanvasSize::new(220.0, 120.0);
 
+pub use structural::CachedStructuralRoute;
+pub(crate) type LiveStructuralRoutes = FxHashMap<NodeId, Option<CachedStructuralRoute>>;
 pub(crate) type LiveNodeRects = FxHashMap<NodeId, Option<CanvasRect>>;
 pub(crate) type LiveEdgeRoutes = FxHashMap<EdgeId, Option<CachedEdgeRoute>>;
 
 pub(crate) struct LiveGeometry {
+    pub structural: LiveStructuralRoutes,
     pub nodes: LiveNodeRects,
     pub edges: LiveEdgeRoutes,
 }
@@ -94,6 +100,8 @@ pub enum EmphasisMode {
 /// View-local selected nodes and edges.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
+    #[serde(default)]
+    pub structural_branches: BTreeSet<NodeId>,
     pub nodes: BTreeSet<NodeId>,
     pub edges: BTreeSet<EdgeId>,
 }
@@ -188,10 +196,14 @@ pub struct CachedEdgeRoute {
     pub flattened: FlattenedEdgePath,
     pub bounds: CanvasRect,
     pub interaction_width: f32,
+    pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
 }
 
 #[derive(Debug, Clone)]
 struct InternalNode {
+    doc_pos: CanvasPoint,
+    branch_layout: Option<crate::BranchLayoutMode>,
+    branch: structural::BranchContext,
     pos: CanvasPoint,
     rect: CanvasRect,
     canonical_size: Option<CanvasSize>,
@@ -240,6 +252,13 @@ pub struct CanvasView {
     pub(crate) draw_order: Vec<NodeId>,
     default_node_size: CanvasSize,
     nodes: FxHashMap<NodeId, InternalNode>,
+    view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
+    pub(crate) drag_preview_overrides: FxHashMap<NodeId, CanvasPoint>,
+    pub(crate) structural_connectors: crate::StructuralConnectorMode,
+    orientation: crate::BranchLayoutMode,
+    structural_routes: FxHashMap<NodeId, CachedStructuralRoute>,
+    structural_index: HierarchicalSpatialIndex<NodeId>,
+    node_document_edges: FxHashMap<NodeId, Vec<EdgeId>>,
     effectively_visible_nodes: usize,
     branch_children: FxHashMap<Option<NodeId>, Vec<NodeId>>,
     outline_cycle_roots: Vec<NodeId>,
@@ -282,6 +301,13 @@ impl CanvasView {
             draw_order: Vec::new(),
             default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
             nodes: FxHashMap::default(),
+            view_layout_overrides: BTreeMap::new(),
+            drag_preview_overrides: FxHashMap::default(),
+            structural_connectors: crate::StructuralConnectorMode::default(),
+            orientation: crate::BranchLayoutMode::default(),
+            structural_routes: FxHashMap::default(),
+            structural_index: HierarchicalSpatialIndex::default(),
+            node_document_edges: FxHashMap::default(),
             effectively_visible_nodes: 0,
             branch_children: FxHashMap::default(),
             outline_cycle_roots: Vec::new(),
@@ -382,6 +408,9 @@ impl CanvasView {
             .into_iter()
             .filter(|(id, _)| self.nodes.contains_key(id))
             .collect();
+        if self.focus_root != state.focus_root {
+            self.replace_resting(None, FxHashMap::default());
+        }
         self.focus_root = state.focus_root.filter(|id| self.nodes.contains_key(id));
         self.bookmarks = state.bookmarks;
         self.sync_draw_order();
@@ -471,7 +500,7 @@ impl CanvasView {
         self.scene_rev
     }
 
-    fn touch_scene(&mut self) {
+    pub(crate) fn touch_scene(&mut self) {
         self.scene_rev = self.scene_rev.wrapping_add(1);
     }
 }

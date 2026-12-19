@@ -36,8 +36,8 @@ pub use self::drop_zone::{
 use self::snap::{AlignmentSnapLocks, auto_pan_velocity};
 pub use self::types::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, CanvasPressAction, ChangeOrigin,
-    ConnectionPreview, CursorHint, EdgeBendPreview, InteractionPresentation, NodeResizePreview,
-    ResizeHandle, ToolMode, WireDrop,
+    ConnectionPreview, CursorHint, DropCommitOutcome, DropRequest, EdgeBendPreview,
+    InteractionPresentation, NodeResizePreview, ResizeHandle, ToolMode, WireDrop,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +59,7 @@ struct NodeDrag {
     moving_nodes: FxHashSet<NodeId>,
     start_canvas: CanvasPoint,
     delta: CanvasPoint,
+    raw_delta: CanvasPoint,
     guides: Vec<AlignmentGuide>,
     locks: AlignmentSnapLocks,
     drop_preview: Option<DropPreview>,
@@ -174,6 +175,7 @@ enum InteractionMode {
     CuttingEdges {
         polyline: Vec<CanvasPoint>,
         hit_edges: BTreeSet<EdgeId>,
+        hit_branches: BTreeSet<NodeId>,
     },
     Connecting {
         from: ConnectionEndpoint,
@@ -254,6 +256,23 @@ impl CanvasController {
 
     pub fn is_idle(&self) -> bool {
         matches!(self.mode, InteractionMode::Idle)
+    }
+
+    pub(crate) fn drag_delta_for(&self, id: NodeId) -> Option<CanvasPoint> {
+        match &self.mode {
+            InteractionMode::DraggingNodes(d) if d.moving_nodes.contains(&id) => Some(d.delta),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn active_drop(&self) -> Option<(DropPreview, &[NodeId])> {
+        match &self.mode {
+            InteractionMode::DraggingNodes(state) => {
+                Some((state.drop_preview?, &state.primary_nodes))
+            }
+            InteractionMode::ExternalDragging { drop_preview, .. } => Some(((*drop_preview)?, &[])),
+            _ => None,
+        }
     }
 
     pub fn has_drop_preview(&self) -> bool {
@@ -350,6 +369,7 @@ impl CanvasController {
                 Some(port),
                 None,
             ),
+            HitTarget::StructuralBranch(_) => (hover_bridge, None, None, Some(CursorHint::Pointer)),
             HitTarget::Edge(edge) => (hover_bridge, Some(edge), None, None),
             HitTarget::Resize(node, handle) => (Some(node), None, None, Some(handle.cursor_hint())),
             HitTarget::Bend(edge) => (None, Some(edge), None, Some(CursorHint::Move)),
@@ -399,6 +419,11 @@ impl CanvasController {
     }
 
     pub fn prune_hover<S: GraphSource + ?Sized>(&mut self, source: &S, view: &CanvasView) {
+        if let HitTarget::StructuralBranch(child) = self.hovered_target
+            && view.structural_route(child).is_none()
+        {
+            self.set_hover(None, None, None);
+        }
         let visible = self.visible_hover(source, view);
         if visible != (self.hovered_node, self.hovered_edge, self.hovered_port) {
             self.set_hover(visible.0, visible.1, visible.2);
@@ -705,10 +730,11 @@ impl CanvasController {
             InteractionMode::CuttingEdges {
                 polyline,
                 hit_edges,
-                ..
+                hit_branches,
             } => {
                 out.cut_polyline = polyline.clone();
                 out.cut_edges = hit_edges.clone();
+                out.cut_structural_branches = hit_branches.clone();
             }
             InteractionMode::ExternalDragging {
                 payload_id,
@@ -811,7 +837,7 @@ fn resolve_endpoint_position<S: GraphSource + ?Sized>(
 }
 
 fn edge_effectively_visible(view: &CanvasView, edge: &EdgeFacts<'_>) -> bool {
-    if edge.hidden {
+    if edge.hidden || view.suppresses(edge.kind) {
         return false;
     }
     let Some(src) = view.visible_endpoint_or_proxy(edge.source) else {

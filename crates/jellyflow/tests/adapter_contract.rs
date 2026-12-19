@@ -92,6 +92,7 @@ impl GraphCommandTarget for Workflow {
         if let Err(error) = batch.validate(self) {
             return ApplyOutcome::Rejected(error);
         }
+        let base = self.revisions.unwrap_or_default();
         let mut delta = GraphDelta::default();
         match batch.changes.as_slice() {
             [GraphChange::MoveNodes(moves)] => {
@@ -140,6 +141,7 @@ impl GraphCommandTarget for Workflow {
                     delta
                 },
             )
+            .with_base_revisions(base)
             .with_full_resync(self.full_resync),
         )
     }

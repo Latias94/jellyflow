@@ -58,6 +58,67 @@ pub enum ChangeOrigin {
     Programmatic,
 }
 
+/// A spatial drop validated against the document on which the gesture began.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DropRequest {
+    pub preview: DropPreview,
+    pub drag_roots: Vec<NodeId>,
+    pub dragging_nodes: Vec<NodeId>,
+    pub drag_delta: CanvasPoint,
+    pub raw_delta: CanvasPoint,
+    pub external_payload_id: Option<String>,
+    pub default_batch: crate::ChangeBatch,
+}
+
+impl DropRequest {
+    #[must_use]
+    pub fn new(
+        preview: DropPreview,
+        drag_roots: Vec<NodeId>,
+        dragging_nodes: Vec<NodeId>,
+        drag_delta: CanvasPoint,
+        raw_delta: CanvasPoint,
+        external_payload_id: Option<String>,
+        default_batch: crate::ChangeBatch,
+    ) -> Self {
+        Self {
+            preview,
+            drag_roots,
+            dragging_nodes,
+            drag_delta,
+            raw_delta,
+            external_payload_id,
+            default_batch,
+        }
+    }
+
+    pub(crate) fn event(&self) -> CanvasEvent {
+        CanvasEvent::DropRequested {
+            preview: self.preview,
+            drag_roots: self.drag_roots.clone(),
+            dragging_nodes: self.dragging_nodes.clone(),
+            drag_delta: self.drag_delta,
+            raw_delta: self.raw_delta,
+            external_payload_id: self.external_payload_id.clone(),
+        }
+    }
+}
+
+/// Only Unhandled permits default processing or external host fallback.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+#[allow(clippy::large_enum_variant, reason = "keep receipts allocation-free")]
+pub enum DropCommitOutcome {
+    Unhandled,
+    Committed {
+        receipt: crate::ChangeReceipt,
+        semantic_completed: bool,
+    },
+    Noop,
+    Rejected(CommitError),
+}
+
 /// Structured lifecycle and semantic events emitted in [`crate::CanvasEffects`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -104,6 +165,8 @@ pub enum CanvasEvent {
         view_pos: ViewPoint,
     },
     DropRequested {
+        drag_delta: CanvasPoint,
+        raw_delta: CanvasPoint,
         preview: DropPreview,
         /// Explicitly dragged root nodes (empty for external drags).
         drag_roots: Vec<NodeId>,
@@ -120,6 +183,9 @@ pub enum CanvasEvent {
         /// container members (empty for external drags).
         dragging_nodes: Vec<NodeId>,
         external_payload_id: Option<String>,
+    },
+    BranchesDetached {
+        nodes: Vec<NodeId>,
     },
     WireDropped(WireDrop),
     ContextMenuRequested(crate::input::ContextMenuRequest),
@@ -335,6 +401,9 @@ pub struct InteractionPresentation {
     pub cut_polyline: Vec<CanvasPoint>,
     /// Edges currently intersected by `cut_polyline` that will disconnect on pointer release.
     pub cut_edges: BTreeSet<EdgeId>,
+    pub cut_structural_branches: BTreeSet<NodeId>,
+    /// The child stays attached while its parent endpoint follows the pointer.
+    pub branch_reconnect: Option<(NodeId, CanvasPoint)>,
     pub connection_preview: Option<ConnectionPreview>,
     pub drop_preview: Option<DropPreview>,
     /// Identifier of the active external drag payload while hovering over the canvas.

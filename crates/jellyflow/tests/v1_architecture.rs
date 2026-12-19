@@ -376,7 +376,9 @@ fn document_swap_at_equal_revisions_cancels_drag_and_rejects_stale_batch() {
 #[test]
 fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
     let (mut store, root, b, c, d, _) = build_study_mindmap();
-    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    let mut profile = jellyflow::CanvasProfile::mindmap();
+    profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
+    let mut engine = CanvasEngine::new(profile);
     let mount = engine.begin_frame(&store, VP);
     engine.finish_frame(
         &store,
@@ -1456,7 +1458,9 @@ fn drop_zone_tightened_merge_alt_only_and_dify_right_ctrl_cut() {
     let wire = graph.add_edge(Edge::between_nodes(target, wire_dst));
 
     let mut store = GraphStore::new(graph);
-    let mut profile = CanvasProfile::mindmap();
+    let mut profile = jellyflow::CanvasProfile::mindmap();
+    assert_eq!(profile.drop.merge_mode, DropMergeMode::Disabled);
+    profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
     let mut engine = CanvasEngine::new(profile);
     let _ = frame(&mut engine, &store);
     let defaults = CanvasProfile::default().gestures;

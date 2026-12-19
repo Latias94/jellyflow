@@ -607,7 +607,11 @@ fn gap_requires_document_adjacency_after_excluding_dragged_siblings() {
     let mut graph: Graph = Graph::new();
     let parent = graph.add_node(card(1, 40.0, 80.0));
     let top = graph.add_node(card(2, 310.0, 100.0).with_branch_parent(parent, -10));
-    let middle = graph.add_node(card(3, 610.0, 300.0).with_branch_parent(parent, 0));
+    let middle = graph.add_node(
+        card(3, 610.0, 300.0)
+            .with_branch_parent(parent, 0)
+            .with_branch_side(BranchSide::Right),
+    );
     let bottom = graph.add_node(card(4, 310.0, 176.0).with_branch_parent(parent, 10));
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
@@ -771,7 +775,7 @@ fn branch_drop_moves_selected_descendants_without_reparenting_them() {
                     GraphChange::MoveNodes(moves),
                     GraphChange::ReparentBranch { node, parent: Some(parent), sibling_order, side },
                 ] if moves.len() == 3 && *node == root && *parent == target
-                    && (*sibling_order, *side) == if insert_sibling { (50, None) } else { (110, Some(BranchSide::Right)) }
+                    && (*sibling_order, *side) == if insert_sibling { (50, Some(BranchSide::Right)) } else { (110, Some(BranchSide::Right)) }
                 ));
                 Ok(())
             },
@@ -1633,7 +1637,33 @@ fn assert_delta_parity<S: GraphSource>(
     view.ensure_content_bounds_cached();
     view.sync_delta(source, delta);
     let mut fresh = CanvasView::new();
+    fresh.set_structural_connectors(view.structural_connectors());
     fresh.restore_state(before, source);
+    for (&root, map) in view.view_layout_overrides() {
+        fresh.set_view_layout_overrides(root, map.clone());
+    }
+    source.for_each_node(&mut |node| {
+        let id = node.id;
+        assert_eq!(
+            view.structural_route(id),
+            fresh.structural_route(id),
+            "route {id}"
+        );
+        assert_eq!(view.view_resting_pos(id), fresh.view_resting_pos(id));
+        assert_eq!(view.doc_pos(id), fresh.doc_pos(id));
+        assert_eq!(
+            view.visible_endpoint_or_proxy(id),
+            fresh.visible_endpoint_or_proxy(id)
+        );
+        assert_eq!(
+            view.collapsed_descendant_count(id),
+            fresh.collapsed_descendant_count(id)
+        );
+        assert_eq!(
+            view.branch_children(Some(id)),
+            fresh.branch_children(Some(id))
+        );
+    });
     assert_eq!(view.save_state(), fresh.save_state());
     assert_eq!(
         view.ensure_content_bounds_cached(),
@@ -1650,6 +1680,10 @@ fn assert_delta_parity<S: GraphSource>(
     assert_eq!(
         view.visible_nodes(source, region, 0.0),
         fresh.visible_nodes(source, region, 0.0)
+    );
+    assert_eq!(
+        view.visible_view_edge_ids(source, region),
+        fresh.visible_view_edge_ids(source, region)
     );
     let edges = view.visible_edge_ids(source, region, None);
     assert_eq!(edges, fresh.visible_edge_ids(source, region, None));
@@ -1838,6 +1872,8 @@ fn delta_document_switch_clears_view_state_even_when_ids_and_revisions_match() {
 struct ObservedSource<'a, S> {
     source: &'a S,
     topology_reads: Cell<usize>,
+    edge_scans: Cell<usize>,
+    edge_reads: Cell<usize>,
 }
 
 impl<'a, S> ObservedSource<'a, S> {
@@ -1845,6 +1881,8 @@ impl<'a, S> ObservedSource<'a, S> {
         Self {
             source,
             topology_reads: Cell::new(0),
+            edge_scans: Cell::new(0),
+            edge_reads: Cell::new(0),
         }
     }
 
@@ -1874,11 +1912,13 @@ impl<S: GraphSource> GraphSource for ObservedSource<'_, S> {
 
     fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
         self.count_read();
+        self.edge_reads.set(self.edge_reads.get() + 1);
         self.source.edge(id)
     }
 
     fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
         self.count_read();
+        self.edge_scans.set(self.edge_scans.get() + 1);
         self.source.for_each_edge(f);
     }
 }
@@ -2497,7 +2537,7 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                         let muted = store.node(a).unwrap().muted;
                         let result = engine.dispatch_with_hook(&mut store, drop, input_context(), |_, request, batch| {
                             assert!(matches!(request, CanvasEvent::DropRequested {
-                                preview, drag_roots, dragging_nodes, external_payload_id: Some(id),
+                                preview, drag_roots, dragging_nodes, external_payload_id: Some(id), ..
                             } if preview.intent == (DropIntent::MergeInto { target: a }) && drag_roots.is_empty() && dragging_nodes.is_empty() && id == &payload));
                             assert!(batch.is_empty());
                             batch.changes.push(GraphChange::SetNodesMuted { nodes: vec![a], muted: !muted });
@@ -3157,7 +3197,8 @@ fn drag_roots_separates_carried_subtree_and_collapses_selected_descendants() {
     let locked = graph.add_node(locked);
     let mut store = GraphStore::new(graph);
 
-    let mut profile = CanvasProfile::mindmap();
+    let mut profile = jellyflow::CanvasProfile::mindmap();
+    profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
     profile.drop.single_node_reparent_only = true;
     profile.drop.single_node_merge_only = true;
     let mut engine = CanvasEngine::new(profile);
@@ -3201,7 +3242,7 @@ fn drag_roots_separates_carried_subtree_and_collapses_selected_descendants() {
                     preview,
                     drag_roots,
                     dragging_nodes,
-                    external_payload_id: None,
+                    external_payload_id: None, ..
                 } if preview.intent == (DropIntent::MergeInto { target })
                     && drag_roots == &[root]
                     && dragging_nodes == &[root, child, leaf]
@@ -3305,7 +3346,8 @@ fn stationary_modifiers_changed_refreshes_drag_resize_bend_and_external_drag() {
         step_position: 0.5,
     }));
     let mut store = GraphStore::new(graph);
-    let mut profile = CanvasProfile::mindmap();
+    let mut profile = jellyflow::CanvasProfile::mindmap();
+    profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
     profile.gestures.grid_snap = Some(CanvasSize::new(20.0, 20.0));
     profile.gestures.alignment_snap_px = None;
     let mut engine = CanvasEngine::new(profile);
@@ -3613,4 +3655,125 @@ fn viewport_motion_layout_animation_settled_and_lod_signals() {
             .iter()
             .any(|event| matches!(event, CanvasEvent::LayoutAnimationSettled))
     );
+}
+
+#[test]
+fn incremental_branch_projection_matches_full_rebuild_and_folds_only_read_incident_edges() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1, 500., 100.));
+    let left = graph.add_node(card(2, 200., 200.).with_branch_parent(root, 1));
+    let right = graph.add_node(card(3, 800., 200.).with_branch_parent(root, 2));
+    let leaf = graph.add_node(card(4, 100., 200.).with_branch_parent(left, 1));
+    graph.add_edge(Edge::between_nodes(leaf, right));
+    for i in 5..1010 {
+        let child =
+            graph.add_node(card(i, 1000., i as f32 * 50.).with_branch_parent(right, i as i64));
+        graph.add_edge(Edge::between_nodes(right, child));
+    }
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(
+        jellyflow::StructuralConnectorMode::DerivedFromBranchHierarchy {
+            route: EdgeRoute::fork_spine(),
+        },
+    );
+    graph.nodes.get_mut(&root).unwrap().branch_layout =
+        Some(jellyflow::BranchLayoutMode::Bilateral);
+    view.sync_graph(&graph);
+    view.set_view_layout_overrides(
+        root,
+        [(leaf, CanvasPoint::new(150., 220.))].into_iter().collect(),
+    );
+    for collapsed in [true, false] {
+        let observed = ObservedSource::new(&graph);
+        assert!(view.set_view_collapsed(&observed, left, Some(collapsed)));
+        assert_eq!(observed.edge_scans.get(), 0);
+        assert_eq!(observed.edge_reads.get(), 1);
+        let before = view.save_state();
+        assert_delta_parity(&mut view, &graph, before, &GraphDelta::default());
+    }
+    let mut store = GraphStore::new(graph);
+    let extra = NodeId::from_u64(2000);
+    for step in 0..6 {
+        let before = view.save_state();
+        let outcome = store
+            .try_transaction_receipt::<jellyflow::StoreError>(|tx| {
+                match step {
+                    0 => {
+                        tx.add_node_with_ports(
+                            card(2000, 50., 220.).with_branch_parent(leaf, 1),
+                            [],
+                        )?;
+                    }
+                    1 => {
+                        tx.reparent_branch(leaf, Some(right), 0, None)?;
+                    }
+                    2 => {
+                        tx.reparent_branch(right, Some(root), 2, Some(BranchSide::Left))?;
+                    }
+                    3 | 4 => {
+                        tx.set_collapsed(leaf, step == 3)?;
+                    }
+                    _ => {
+                        tx.apply_changes(&[GraphChange::Delete {
+                            nodes: vec![extra],
+                            edges: vec![],
+                        }])?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let receipt = applied(outcome);
+        let observed = ObservedSource::new(&store);
+        view.sync_delta(&observed, &receipt.delta);
+        assert_eq!(observed.edge_scans.get(), 0, "step {step}");
+        assert!(observed.edge_reads.get() <= 1);
+        assert_delta_parity(&mut view, &store, before, &GraphDelta::default());
+        assert_eq!(
+            view.view_resting_pos(leaf),
+            Some(CanvasPoint::new(150., 220.))
+        );
+    }
+}
+
+#[test]
+fn incremental_cycle_fallback_and_raw_incidence_follow_hidden_reconnected_edges() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(1, 100., 100.));
+    let b = graph.add_node(card(2, 300., 100.).with_branch_parent(a, 0));
+    let c = graph.add_node(card(3, 500., 100.));
+    let d = graph.add_node(card(4, 700., 100.).with_branch_parent(c, 0));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(CanvasProfile::mindmap_derived().scene.structural_connectors);
+    view.sync_graph(&graph);
+    for parent in [Some(b), None] {
+        let before = view.save_state();
+        graph.nodes.get_mut(&a).unwrap().branch_parent = parent;
+        let mut delta = GraphDelta::default();
+        delta.hierarchy_changed = true;
+        delta.dirty_nodes = vec![a, b];
+        assert_delta_parity(&mut view, &graph, before, &delta);
+    }
+    let row = graph.edges.get_mut(&edge).unwrap();
+    row.target = d;
+    row.hidden = true;
+    let before = view.save_state();
+    let mut delta = GraphDelta::default();
+    delta.dirty_edges.push(edge);
+    assert_delta_parity(&mut view, &graph, before, &delta);
+    let observed = ObservedSource::new(&graph);
+    view.toggle_view_collapsed(&observed, a);
+    assert_eq!(observed.edge_reads.get(), 0);
+    view.toggle_view_collapsed(&observed, c);
+    assert_eq!(observed.edge_reads.get(), 1);
+    assert_eq!(observed.edge_scans.get(), 0);
+    graph.remove_edge(edge);
+    let before = view.save_state();
+    let mut delta = GraphDelta::default();
+    delta.removed_edges.push(edge);
+    assert_delta_parity(&mut view, &graph, before, &delta);
+    let observed = ObservedSource::new(&graph);
+    view.toggle_view_collapsed(&observed, c);
+    assert_eq!(observed.edge_reads.get(), 0);
 }

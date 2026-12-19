@@ -87,19 +87,22 @@ impl CanvasController {
                         })
                     })
                     .collect();
-                if nodes.is_empty() && edges.is_empty() {
-                    return CanvasEffects {
-                        cursor: self.cursor_hint(),
-                        redraw: canceled,
-                        ..CanvasEffects::default()
-                    };
-                }
-                CanvasEffects {
-                    batch: ChangeBatch::new(vec![GraphChange::Delete { nodes, edges }]),
+                let mut effects = CanvasEffects {
                     cursor: self.cursor_hint(),
-                    redraw: true,
-                    ..CanvasEffects::default()
-                }
+                    redraw: canceled,
+                    ..Default::default()
+                };
+                super::selection::delete_selection(
+                    source,
+                    view,
+                    nodes,
+                    edges,
+                    &view.selection.structural_branches,
+                    self.profile.gestures.structural_edge_delete_detaches_branch,
+                    &mut effects,
+                );
+                effects.redraw |= !effects.batch.is_empty();
+                effects
             }
             CanvasKeyAction::EditSelection => {
                 let mut selected = view.selection.nodes.iter().copied().filter(|&id| {

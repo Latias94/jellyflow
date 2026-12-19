@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
 use crate::ids::{EdgeId, NodeId};
 use crate::input::ModifiersState;
-use crate::model::BranchSide;
+use crate::model::{BranchAxis, BranchLayoutMode, BranchSide};
 use crate::store::GraphSource;
 use crate::view::{CanvasView, LiveGeometry};
 
@@ -33,9 +33,9 @@ pub enum DropMergeMode {
 #[serde(rename_all = "snake_case")]
 pub enum ChildDropZoneMode {
     Disabled,
-    /// Left and right edge bands inside the target card.
+    /// Growth-side bands inside the target card.
     BodyEdgeRatio(f32),
-    /// Zoom-invariant badges centered alongside the left and right edges.
+    /// Zoom-invariant badges centered along eligible growth edges.
     ExternalSideBadge {
         width_px: f32,
         height_px: f32,
@@ -48,6 +48,11 @@ pub enum ChildDropZoneMode {
 #[non_exhaustive]
 #[serde(default)]
 pub struct DropPolicy {
+    pub orientation: BranchLayoutMode,
+    pub hysteresis_px: f32,
+    pub enable_detach_zone: bool,
+    pub detach_distance_px: f32,
+    pub emit_blank_canvas_drop_request: bool,
     pub merge_mode: DropMergeMode,
     pub child_zone: ChildDropZoneMode,
     pub enable_sibling_reorder: bool,
@@ -56,7 +61,7 @@ pub struct DropPolicy {
     pub edge_splice_radius_px: f32,
     pub single_node_reparent_only: bool,
     pub single_node_merge_only: bool,
-    /// Normalized vertical inset ratio (from top and bottom of card) reserved for sibling insertion.
+    /// Fraction of each end of the sibling axis reserved for insertion.
     pub sibling_band_ratio: f32,
     /// Screen-space tolerance for sibling cards beside the pointer. Gaps up to twice this distance
     /// are eligible. A nonpositive or non-finite value disables gap probing.
@@ -70,6 +75,11 @@ pub struct DropPolicy {
 impl Default for DropPolicy {
     fn default() -> Self {
         Self {
+            orientation: BranchLayoutMode::Right,
+            hysteresis_px: 6.0,
+            enable_detach_zone: false,
+            detach_distance_px: 96.0,
+            emit_blank_canvas_drop_request: false,
             merge_mode: DropMergeMode::CenterZone,
             child_zone: ChildDropZoneMode::BodyEdgeRatio(0.36),
             enable_sibling_reorder: true,
@@ -112,6 +122,8 @@ impl DragSubject<'_> {
 pub enum DropIntent {
     /// Free canvas placement at `pos`.
     Canvas { pos: CanvasPoint },
+    /// Release a branch as an independent root at this canvas point.
+    DetachBranch { pos: CanvasPoint },
     /// Place inside a canvas container/frame node.
     InsideContainer { container: NodeId },
     /// Reparent as a mindmap child of `parent` on `side`.
@@ -119,6 +131,8 @@ pub enum DropIntent {
     /// Insert as a sibling under `parent` between the named neighbors, with a provisional
     /// `sibling_order` and an indicator segment in canvas coordinates.
     InsertSibling {
+        #[serde(default)]
+        side: Option<BranchSide>,
         parent: Option<NodeId>,
         before_node: Option<NodeId>,
         after_node: Option<NodeId>,
@@ -167,6 +181,31 @@ pub struct DropPreview {
 }
 
 impl DropPreview {
+    pub(crate) fn same_slot(self, other: Self) -> bool {
+        use DropIntent::*;
+        match (self.intent, other.intent) {
+            (
+                InsertSibling {
+                    parent: a,
+                    before_node: b,
+                    after_node: c,
+                    side: d,
+                    ..
+                },
+                InsertSibling {
+                    parent: e,
+                    before_node: f,
+                    after_node: g,
+                    side: h,
+                    ..
+                },
+            ) => (a, b, c, d) == (e, f, g, h),
+            (Canvas { .. }, Canvas { .. }) | (DetachBranch { .. }, DetachBranch { .. }) => true,
+            (SpliceEdge { edge: a, .. }, SpliceEdge { edge: b, .. }) => a == b,
+            (a, b) => a == b,
+        }
+    }
+
     #[must_use]
     pub const fn new(
         intent: DropIntent,
@@ -238,12 +277,135 @@ pub fn evaluate_drop_zone<S: GraphSource + ?Sized>(
         modifiers,
         viewport_zoom,
         None,
+        None,
     )
     .0
 }
 
+/// Re-probe the closest point of the previous slot. This validates the old slot against
+/// current neighbors, permissions and occlusion, even on release without a pointer move.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    pos: CanvasPoint,
+    subject: DragSubject<'_>,
+    branches: &FxHashSet<NodeId>,
+    containers: &FxHashSet<NodeId>,
+    config: DropPolicy,
+    modifiers: ModifiersState,
+    zoom: f32,
+    live: Option<&LiveGeometry>,
+    held: Option<DropPreview>,
+) -> (DropPreview, Option<NodeId>) {
+    let probe = |p| {
+        probe_drop(
+            source, view, p, subject, branches, containers, config, modifiers, zoom, live,
+        )
+    };
+    let current = probe(pos);
+    let Some(old) = held else {
+        return current;
+    };
+    let pad = config.hysteresis_px / zoom;
+    if !pad.is_finite()
+        || pad <= 0.0
+        || old.same_slot(current.0)
+        || current
+            .0
+            .target_node
+            .is_some_and(|id| Some(id) != old.target_node)
+    {
+        return current;
+    }
+    let Some(id) = old
+        .target_node
+        .filter(|&id| view.is_node_effectively_visible(id))
+    else {
+        return current;
+    };
+    let Some(mut rect) = live
+        .and_then(|l| l.nodes.get(&id))
+        .copied()
+        .unwrap_or_else(|| view.node_rect(source, id))
+    else {
+        return current;
+    };
+    match old.intent {
+        DropIntent::InsertSibling {
+            after_node,
+            indicator_start,
+            indicator_end,
+            ..
+        } => {
+            let rotate = indicator_start.x == indicator_end.x;
+            rect = oriented_rect(rect, rotate);
+            let h = rect.size.height * config.sibling_band_ratio.clamp(0.0, 0.45);
+            if !h.is_finite() {
+                return current;
+            }
+            if after_node != Some(id) {
+                rect.origin.y = rect.bottom() - h;
+            }
+            rect.size.height = h;
+            rect = oriented_rect(rect, rotate);
+        }
+        DropIntent::AsChild { side, .. } => {
+            if let Some(badge) = old.badge_rect {
+                rect = badge;
+            } else {
+                let mode = view.orientation_for(id, config.orientation);
+                let rotate = mode.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
+                let zone = if matches!(subject, DragSubject::External(_)) {
+                    config.external_child_zone.unwrap_or(config.child_zone)
+                } else {
+                    config.child_zone
+                };
+                let ChildDropZoneMode::BodyEdgeRatio(band) = zone else {
+                    return current;
+                };
+                let width = if rotate || config.merge_mode == DropMergeMode::CenterZone {
+                    band.clamp(0.0, 0.45)
+                } else {
+                    0.5
+                };
+                rect = oriented_rect(rect, rotate);
+                let w = rect.size.width * width;
+                if side == BranchSide::Right || mode == BranchLayoutMode::TopDown {
+                    rect.origin.x = rect.right() - w;
+                }
+                rect.size.width = w;
+                rect = oriented_rect(rect, rotate);
+            }
+        }
+        DropIntent::InsideContainer { .. } | DropIntent::MergeInto { .. } => {}
+        _ => return current,
+    }
+    if !rect.is_positive_finite() {
+        return current;
+    }
+    // Re-probe inside the live slot. A held preview may never bypass a policy,
+    // modifier, exclusion, visibility or hierarchy change.
+    let mut near = CanvasPoint::new(
+        pos.x.clamp(rect.left(), rect.right()),
+        pos.y.clamp(rect.top(), rect.bottom()),
+    );
+    if pos.distance_to(near) > pad {
+        return current;
+    }
+    if let Some(center) = rect.center() {
+        near = near.lerp(center, 0.0001);
+    }
+    let candidate = probe(near);
+    if old.same_slot(candidate.0) {
+        candidate
+    } else {
+        current
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_drop<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     canvas_pos: CanvasPoint,
@@ -290,7 +452,7 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     let margin = config.gap_probe_margin_px / zoom;
     let max_gap = 2.0 * margin;
     let expanded = if reorder && margin > 0.0 && max_gap.is_finite() {
-        let offset = CanvasPoint::new(margin, max_gap);
+        let offset = CanvasPoint::new(max_gap, max_gap);
         CanvasRect::from_points(canvas_pos - offset, canvas_pos + offset)
     } else {
         None
@@ -300,6 +462,44 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
         .and_then(|badge_probe| expanded.unwrap_or(point).union(badge_probe))
         .unwrap_or_else(|| expanded.unwrap_or(point));
     let overrides = live.map(|geometry| &geometry.nodes);
+    let sibling_mode =
+        |parent: Option<NodeId>, id| view.orientation_for(parent.unwrap_or(id), config.orientation);
+    let wing = |parent: Option<NodeId>, id| {
+        parent.and_then(|p| {
+            (sibling_mode(parent, id) == BranchLayoutMode::Bilateral)
+                .then(|| view.child_wing(p, Some(id), overrides))
+                .flatten()
+        })
+    };
+    let horizontal = |parent, id| {
+        sibling_mode(parent, id).resolve_axes(None).sibling_axis == BranchAxis::Horizontal
+    };
+    let outward = |id| {
+        (view.orientation_for(id, config.orientation) == BranchLayoutMode::Bilateral)
+            .then(|| view.child_wing(id, None, overrides))
+            .flatten()
+    };
+    let badges = |badge: BadgeGeometry, id, rect, active: Option<BranchSide>| {
+        let mode = view.orientation_for(id, config.orientation);
+        if let Some(bounds) = badge.vertical_rect(rect, mode) {
+            return [
+                Some(DropSideBadge {
+                    parent: id,
+                    side: BranchSide::Auto,
+                    rect: bounds,
+                    active: active.is_some(),
+                }),
+                None,
+            ];
+        }
+        let mut slots = badge.side_badges(id, rect, active);
+        for slot in &mut slots {
+            if slot.is_some_and(|s| outward(id).is_some_and(|side| s.side != side)) {
+                *slot = None;
+            }
+        }
+        slots
+    };
     let mut candidates = view.live_nodes_in_rect(probe, overrides);
     view.sort_nodes_for_paint(&mut candidates);
 
@@ -355,16 +555,41 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
             } else {
                 if badge_hit.is_none() {
                     badge_hit = badge
-                        .and_then(|badge| badge.hit(rect, canvas_pos))
+                        .and_then(|badge| {
+                            if let Some(bounds) = badge
+                                .vertical_rect(rect, view.orientation_for(id, config.orientation))
+                            {
+                                bounds
+                                    .contains_point(canvas_pos)
+                                    .then_some((BranchSide::Auto, bounds))
+                            } else {
+                                badge.hit(rect, canvas_pos)
+                            }
+                        })
+                        .filter(|(side, _)| outward(id).is_none_or(|wing| wing == *side))
                         .map(|(side, badge_rect)| (id, rect, side, badge_rect));
                 }
                 if bridge_hit.is_none()
-                    && badge.is_some_and(|badge| badge.hits_bridge(rect, canvas_pos))
+                    && badge.is_some_and(|badge| {
+                        badge.hits_bridge(
+                            rect,
+                            canvas_pos,
+                            view.orientation_for(id, config.orientation),
+                        )
+                    })
                 {
                     bridge_hit = Some((id, rect));
                 }
                 if expanded.is_some() && parent.is_none_or(|id| !branch_excludes(id)) {
-                    gap_candidates.entry(parent).or_default().insert(id, rect);
+                    let rotate = horizontal(parent, id);
+                    let r = oriented_rect(rect, rotate);
+                    let p = oriented_point(canvas_pos, rotate);
+                    if p.x >= r.left() - margin && p.x <= r.right() + margin {
+                        gap_candidates
+                            .entry((parent, wing(parent, id), rotate))
+                            .or_default()
+                            .insert(id, r);
+                    }
                 }
             }
         }
@@ -394,60 +619,73 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
         let sib_band = config.sibling_band_ratio.clamp(0.0, 0.45);
         let siblings = view.branch_children(parent);
 
-        // Top and bottom bands insert above or below the card.
+        let rotate = horizontal(parent, target_id);
+        let ratio = if rotate { u } else { v };
+        let side = wing(parent, target_id);
+        let neighbor = |&id: &NodeId| {
+            !branch_excludes(id) && view.is_node_effectively_visible(id) && wing(parent, id) == side
+        };
         if reorder
-            && (v <= sib_band || v >= 1.0 - sib_band)
-            && parent.is_none_or(|id| !branch_excludes(id))
+            && (ratio <= sib_band || ratio >= 1.0 - sib_band)
+            && parent.is_none_or(|p| !branch_excludes(p))
             && let Some(index) = view.branch_child_index(parent, target_id)
         {
-            let (before_node, after_node, line_y) = if v <= sib_band {
-                let prev = siblings[..index]
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&id| !branch_excludes(id));
-                (prev, Some(target_id), rect.top() - 4.0)
+            let r = oriented_rect(rect, rotate);
+            let (before, after, line) = if ratio <= sib_band {
+                (
+                    siblings[..index].iter().rev().copied().find(neighbor),
+                    Some(target_id),
+                    r.top() - 4.0,
+                )
             } else {
-                let next = siblings[index + 1..]
-                    .iter()
-                    .copied()
-                    .find(|&id| !branch_excludes(id));
-                (Some(target_id), next, rect.bottom() + 4.0)
+                (
+                    Some(target_id),
+                    siblings[index + 1..].iter().copied().find(neighbor),
+                    r.bottom() + 4.0,
+                )
             };
             return with_container(sibling_preview(
                 source,
                 parent,
-                before_node,
-                after_node,
+                before,
+                after,
+                side,
                 [
-                    CanvasPoint::new(rect.left(), line_y),
-                    CanvasPoint::new(rect.right(), line_y),
+                    oriented_point(CanvasPoint::new(r.left(), line), rotate),
+                    oriented_point(CanvasPoint::new(r.right(), line), rotate),
                 ],
                 (target_id, rect),
             ));
         }
-
-        // 2. Left / right outer edge -> AsChild on that side.
-        if let ChildDropZoneMode::BodyEdgeRatio(child_band) = child_zone
-            && child_band.is_finite()
-            && (u <= child_band.clamp(0.0, 0.45) || u >= 1.0 - child_band.clamp(0.0, 0.45))
-        {
+        if let ChildDropZoneMode::BodyEdgeRatio(band) = child_zone {
+            let band = band.clamp(0.0, 0.45);
+            let mode = view.orientation_for(target_id, config.orientation);
             let side = if u >= 0.5 {
                 BranchSide::Right
             } else {
                 BranchSide::Left
             };
-            return with_container(DropPreview::new(
-                DropIntent::AsChild {
-                    parent: target_id,
-                    side,
-                },
-                Some(target_id),
-                Some(rect),
-            ));
+            let attach = match mode {
+                BranchLayoutMode::TopDown => (v >= 1.0 - band).then_some(BranchSide::Auto),
+                BranchLayoutMode::BottomUp => (v <= band).then_some(BranchSide::Auto),
+                BranchLayoutMode::Bilateral
+                    if outward(target_id).is_some_and(|wing| wing != side) =>
+                {
+                    None
+                }
+                _ => (!merge || u <= band || u >= 1.0 - band).then_some(side),
+            };
+            if let Some(side) = attach {
+                return with_container(DropPreview::new(
+                    DropIntent::AsChild {
+                        parent: target_id,
+                        side,
+                    },
+                    Some(target_id),
+                    Some(rect),
+                ));
+            }
         }
-
-        // 3. Center zone -> MergeInto (when active under `CenterZone`), else fallback to AsChild.
         if merge {
             return with_container(DropPreview::new(
                 DropIntent::MergeInto { target: target_id },
@@ -455,29 +693,14 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
                 Some(rect),
             ));
         }
-        if matches!(child_zone, ChildDropZoneMode::BodyEdgeRatio(_)) {
-            let side = if u >= 0.5 {
-                BranchSide::Right
-            } else {
-                BranchSide::Left
-            };
-            return with_container(DropPreview::new(
-                DropIntent::AsChild {
-                    parent: target_id,
-                    side,
-                },
-                Some(target_id),
-                Some(rect),
-            ));
-        }
         if let Some(badge) = badge {
-            armed_side_badges = badge.side_badges(target_id, rect, None);
+            armed_side_badges = badges(badge, target_id, rect, None);
         }
     } else if let Some((parent, rect, side, badge_rect)) = badge_hit {
         return with_container(DropPreview {
             badge_rect: Some(badge_rect),
             side_badges: badge.map_or([None, None], |badge| {
-                badge.side_badges(parent, rect, Some(side))
+                badges(badge, parent, rect, Some(side))
             }),
             ..DropPreview::new(
                 DropIntent::AsChild { parent, side },
@@ -489,65 +712,65 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
         if let Some((parent, rect)) = bridge_hit
             && let Some(badge) = badge
         {
-            armed_side_badges = badge.side_badges(parent, rect, None);
+            armed_side_badges = badges(badge, parent, rect, None);
         }
-        let horizontal_miss = |rect: CanvasRect| {
-            (rect.left() - canvas_pos.x)
-                .max(canvas_pos.x - rect.right())
-                .max(0.0)
-        };
-        let best_gap = gap_candidates
-            .iter()
-            .flat_map(|(&parent, nearby)| {
-                let siblings = view.branch_children(parent);
-                nearby.iter().filter_map(move |(&above, &upper)| {
-                    if upper.bottom() >= canvas_pos.y {
-                        return None;
-                    }
-                    let index = view.branch_child_index(parent, above)?;
-                    let below = siblings[index + 1..]
-                        .iter()
-                        .copied()
-                        .find(|&id| !branch_excludes(id))?;
-                    let lower = *nearby.get(&below)?;
-                    if lower.top() <= canvas_pos.y || lower.top() - upper.bottom() > max_gap {
-                        return None;
-                    }
-                    let left = f32::midpoint(upper.left(), lower.left());
-                    let right = f32::midpoint(upper.right(), lower.right());
-                    let blocked = nearby.values().any(|rect| {
-                        rect.left() < right
-                            && rect.right() > left
-                            && rect.top() < lower.top()
-                            && rect.bottom() > upper.bottom()
-                    });
-                    (!blocked).then_some((parent, (above, upper), (below, lower)))
-                })
-            })
-            .min_by(
-                |(_, (a, upper_a), (b, lower_a)), (_, (c, upper_b), (d, lower_b))| {
-                    (horizontal_miss(*upper_a) + horizontal_miss(*lower_a))
-                        .total_cmp(&(horizontal_miss(*upper_b) + horizontal_miss(*lower_b)))
-                        .then_with(|| {
-                            (lower_a.top() - upper_a.bottom())
-                                .total_cmp(&(lower_b.top() - upper_b.bottom()))
-                        })
-                        .then_with(|| (a, b).cmp(&(c, d)))
-                },
-            );
-        if let Some((parent, (above, upper), (below, lower))) = best_gap {
-            let y = f32::midpoint(upper.bottom(), lower.top());
-            return with_container(sibling_preview(
-                source,
-                parent,
-                Some(above),
-                Some(below),
-                [
-                    CanvasPoint::new(f32::midpoint(upper.left(), lower.left()), y),
-                    CanvasPoint::new(f32::midpoint(upper.right(), lower.right()), y),
-                ],
-                (below, lower),
-            ));
+        let mut best = None;
+        for (&(parent, side, rotate), nearby) in &gap_candidates {
+            let pos = oriented_point(canvas_pos, rotate);
+            let siblings = view.branch_children(parent);
+            let miss = |r: CanvasRect| (r.left() - pos.x).max(pos.x - r.right()).max(0.0);
+            for (&above, &upper) in nearby {
+                if upper.bottom() >= pos.y {
+                    continue;
+                }
+                let Some(index) = view.branch_child_index(parent, above) else {
+                    continue;
+                };
+                let Some(below) = siblings[index + 1..].iter().copied().find(|&id| {
+                    !branch_excludes(id)
+                        && view.is_node_effectively_visible(id)
+                        && wing(parent, id) == side
+                }) else {
+                    continue;
+                };
+                let Some(&lower) = nearby.get(&below) else {
+                    continue;
+                };
+                let gap = lower.top() - upper.bottom();
+                if lower.top() <= pos.y || gap > max_gap {
+                    continue;
+                }
+                let left = f32::midpoint(upper.left(), lower.left());
+                let right = f32::midpoint(upper.right(), lower.right());
+                if nearby.values().any(|r| {
+                    r.left() < right
+                        && r.right() > left
+                        && r.top() < lower.top()
+                        && r.bottom() > upper.bottom()
+                }) {
+                    continue;
+                }
+                let score = (miss(upper) + miss(lower), gap, above, below);
+                if best.as_ref().is_none_or(|(best, _)| score < *best) {
+                    let mid = f32::midpoint(upper.bottom(), lower.top());
+                    let preview = sibling_preview(
+                        source,
+                        parent,
+                        Some(above),
+                        Some(below),
+                        side,
+                        [
+                            oriented_point(CanvasPoint::new(left, mid), rotate),
+                            oriented_point(CanvasPoint::new(right, mid), rotate),
+                        ],
+                        (below, oriented_rect(lower, rotate)),
+                    );
+                    best = Some((score, preview));
+                }
+            }
+        }
+        if let Some((_, preview)) = best {
+            return with_container(preview);
         }
     }
 
@@ -619,8 +842,20 @@ impl BadgeGeometry {
     }
 
     fn probe(self, point: CanvasPoint) -> Option<CanvasRect> {
-        let spread = CanvasPoint::new(self.width + self.gap, self.height * 0.5);
+        let spread = CanvasPoint::new(self.width + self.gap, self.height + self.gap);
         CanvasRect::from_points(point - spread, point + spread)
+    }
+
+    fn vertical_rect(self, node: CanvasRect, mode: BranchLayoutMode) -> Option<CanvasRect> {
+        let top = match mode {
+            BranchLayoutMode::TopDown => node.bottom() + self.gap,
+            BranchLayoutMode::BottomUp => node.top() - self.gap - self.height,
+            _ => return None,
+        };
+        Some(CanvasRect::new(
+            CanvasPoint::new(node.center()?.x - self.width * 0.5, top),
+            CanvasSize::new(self.width, self.height),
+        ))
     }
 
     fn rect_for_side(self, node: CanvasRect, side: BranchSide) -> Option<CanvasRect> {
@@ -663,7 +898,13 @@ impl BadgeGeometry {
         bounds.contains_point(point).then_some((side, bounds))
     }
 
-    fn hits_bridge(self, node: CanvasRect, point: CanvasPoint) -> bool {
+    fn hits_bridge(self, node: CanvasRect, point: CanvasPoint, mode: BranchLayoutMode) -> bool {
+        if let Some(badge) = self.vertical_rect(node, mode) {
+            return point.x >= badge.left()
+                && point.x <= badge.right()
+                && ((point.y >= node.bottom() && point.y <= badge.top())
+                    || (point.y >= badge.bottom() && point.y <= node.top()));
+        }
         let Some(center) = node.center() else {
             return false;
         };
@@ -693,17 +934,38 @@ fn container_drop_allowed<S: GraphSource + ?Sized>(
     true
 }
 
+// Transpose horizontal sibling bands into the same coordinates as vertical bands.
+fn oriented_point(p: CanvasPoint, rotate: bool) -> CanvasPoint {
+    if rotate {
+        CanvasPoint::new(p.y, p.x)
+    } else {
+        p
+    }
+}
+fn oriented_rect(r: CanvasRect, rotate: bool) -> CanvasRect {
+    if rotate {
+        CanvasRect::new(
+            oriented_point(r.origin, true),
+            CanvasSize::new(r.size.height, r.size.width),
+        )
+    } else {
+        r
+    }
+}
+
 fn sibling_preview<S: GraphSource + ?Sized>(
     source: &S,
     parent: Option<NodeId>,
     before_node: Option<NodeId>,
     after_node: Option<NodeId>,
+    side: Option<BranchSide>,
     [indicator_start, indicator_end]: [CanvasPoint; 2],
     (target, rect): (NodeId, CanvasRect),
 ) -> DropPreview {
     DropPreview::new(
         DropIntent::InsertSibling {
             parent,
+            side,
             before_node,
             after_node,
             sibling_order: compute_sibling_order(source, before_node, after_node),

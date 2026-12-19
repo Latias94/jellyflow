@@ -5,6 +5,8 @@ use crate::{
     KeyBinding, KeySample, LogicalKey, ModifiersState, PointerCaptureEffect, ToolMode,
     ViewportTransition,
 };
+use crate::{CanvasPoint, CanvasView, DropCommitOutcome, DropPreview, DropRequest, NodeId};
+use rustc_hash::FxHashMap;
 
 use super::{CanvasEngine, DocumentStamp, HeldPointer};
 
@@ -16,7 +18,7 @@ impl CanvasEngine {
         input: CanvasInput,
         context: InputContext,
     ) -> CanvasEffects {
-        self.dispatch_with_hook(target, input, context, |_, _, _| Ok(()))
+        self.dispatch_with_drop_handler(target, input, context, |_, _| DropCommitOutcome::Unhandled)
     }
 
     /// Extends or rejects a semantic drop before any graph changes are applied. The hook receives
@@ -32,6 +34,54 @@ impl CanvasEngine {
         T: GraphCommandTarget + ?Sized,
         F: FnMut(&T, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError>,
     {
+        self.dispatch_with_drop_handler(target, input, context, |target, request| {
+            super::commands::legacy_drop(target, request, &mut hook)
+        })
+    }
+
+    /// Handles a validated spatial drop once, synchronously, with exclusive access to the target.
+    pub fn dispatch_with_drop_handler<T, F>(
+        &mut self,
+        target: &mut T,
+        input: CanvasInput,
+        context: InputContext,
+        on_drop: F,
+    ) -> CanvasEffects
+    where
+        T: GraphCommandTarget + ?Sized,
+        F: FnMut(&mut T, DropRequest) -> DropCommitOutcome,
+    {
+        self.dispatch_with_handlers(target, input, context, |_, _, _, _| None, on_drop)
+    }
+
+    /// The preview callback sees probe geometry before any speculative layout is applied.
+    pub fn dispatch_with_handlers<T, P, F>(
+        &mut self,
+        target: &mut T,
+        input: CanvasInput,
+        context: InputContext,
+        mut on_preview: P,
+        mut on_drop: F,
+    ) -> CanvasEffects
+    where
+        T: GraphCommandTarget + ?Sized,
+        P: FnMut(
+            &T,
+            &CanvasView,
+            &DropPreview,
+            &[NodeId],
+        ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
+        F: FnMut(&mut T, DropRequest) -> DropCommitOutcome,
+    {
+        let entering = matches!(
+            input,
+            CanvasInput::ExternalDrag(ExternalDragInput::Enter { .. })
+        );
+        let refresh = matches!(
+            input,
+            CanvasInput::Tick { .. } | CanvasInput::Wheel(_) | CanvasInput::Pinch(_)
+        );
+        let dropping = self.controller.has_drop_preview();
         self.sync(target);
         let current = DocumentStamp::from_source(target);
         let stamp = match &input {
@@ -66,7 +116,14 @@ impl CanvasEngine {
                 self.space_held = false;
                 self.cancel_gesture()
             }
-            CanvasInput::PointerLeave => self.controller.on_pointer_leave(),
+            CanvasInput::PointerLeave => {
+                let mut effects = self.controller.on_pointer_leave();
+                if self.controller.is_external_dragging() {
+                    self.last_sample = None;
+                    effects.redraw |= self.controller.pause_external_drag(None).redraw;
+                }
+                effects
+            }
             CanvasInput::Key(sample) => self.key(target, sample, context),
             CanvasInput::ModifiersChanged(modifiers) => self.modifiers_changed(target, modifiers),
             CanvasInput::Wheel(sample) if camera_input(sample.view_pos, sample.viewport_size) => {
@@ -79,7 +136,20 @@ impl CanvasEngine {
             CanvasInput::Tick { dt_secs } => self.tick(target, dt_secs),
             CanvasInput::Wheel(_) | CanvasInput::Pinch(_) => CanvasEffects::default(),
         };
-        self.resolve_changes(target, &mut effects, stamp, &mut hook);
+        if refresh && self.controller.has_drop_preview() {
+            self.refresh_drop_preview(target);
+        }
+        if let Some((preview, roots)) = self.controller.active_drop() {
+            if entering || self.preview_slot.is_none_or(|old| !old.same_slot(preview)) {
+                let next = on_preview(target, &self.view, &preview, roots).unwrap_or_default();
+                self.preview_slot = Some(preview);
+                effects.redraw |= self.set_drag_preview_overrides(next, true);
+            }
+        } else if dropping || self.preview_slot.is_some() {
+            self.preview_slot = None;
+            effects.redraw |= self.clear_drag_preview_overrides(false);
+        }
+        self.resolve_changes(target, &mut effects, stamp, &mut on_drop);
         if let Some(before) = selection_before {
             let selection = &self.view.selection;
             let mut emit = before != *selection;
@@ -124,6 +194,8 @@ impl CanvasEngine {
 
     pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
         let mut effects = self.controller.cancel();
+        self.preview_slot = None;
+        effects.redraw |= self.clear_drag_preview_overrides(false);
         let had_capture = self.pointer.take().is_some();
         self.release_pending |= had_capture;
         self.gesture_stamp = None;
@@ -169,12 +241,13 @@ impl CanvasEngine {
                 self.update_viewport(next, self.motion_origin)
             });
         effects.redraw |= camera_was_active && !self.animator.is_active();
-        let layout_was_active = self.layout_animator.is_active();
-        let layout_changed = self.layout_animator.advance(dt_secs);
+        let layout_was_active = self.is_layout_animating();
+        let layout_changed =
+            self.layout_animator.advance(dt_secs) | self.preview_animator.advance(dt_secs);
         if layout_changed {
             self.invalidate_frame();
         }
-        if layout_was_active && !self.layout_animator.is_active() {
+        if layout_was_active && !self.is_layout_animating() {
             effects.events.push(CanvasEvent::LayoutAnimationSettled);
         }
         effects.redraw |= layout_changed;
@@ -203,8 +276,6 @@ impl CanvasEngine {
             effects.events.extend(auto_pan.events);
             effects.redraw |= auto_pan.redraw;
             effects.apply_outcome = auto_pan.apply_outcome;
-        } else if layout_changed {
-            self.refresh_drop_preview(target);
         }
         effects
     }
@@ -430,6 +501,7 @@ impl CanvasEngine {
             }
         }
         if self.view.focus_root() != focus {
+            self.layout_animator.clear();
             self.edit = None;
             let canceled = self.cancel_gesture();
             effects.redraw |= canceled.redraw;

@@ -216,6 +216,31 @@ impl CanvasView {
         self.edge_index.query_rect(bounds)
     }
 
+    /// The complete resting edge projection, with separate namespaces for stored and derived paths.
+    pub fn visible_view_edge_ids<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport: ViewRect,
+    ) -> Vec<crate::ViewEdgeId> {
+        use crate::ViewEdgeId;
+        let mut ids: Vec<_> = self
+            .visible_edge_ids(source, viewport, None)
+            .into_iter()
+            .map(ViewEdgeId::Authored)
+            .collect();
+        if self.derived_route().is_some()
+            && let Some(bounds) = viewport.to_canvas_rect(self.viewport)
+        {
+            let query = bounds.expand(32.0 / self.viewport.zoom).unwrap_or(bounds);
+            ids.extend(
+                self.structural_candidates(query, None)
+                    .into_iter()
+                    .map(ViewEdgeId::Structural),
+            );
+        }
+        ids
+    }
+
     /// Recomputes any dirty edge routes and returns references to all visible edges in `viewport`.
     pub fn visible_edges<S: GraphSource + ?Sized>(
         &mut self,
@@ -368,8 +393,14 @@ impl CanvasView {
             CanvasHitTarget::Port(port)
         } else if let Some(node) = self.pick_foreground_node(source, point) {
             CanvasHitTarget::ForegroundNode(node)
-        } else if let Some(edge) = self.pick_edge_at(source, point, edge_radius_px) {
-            CanvasHitTarget::Edge(edge)
+        } else if let Some(edge) = point
+            .to_canvas_point(self.viewport)
+            .and_then(|p| self.pick_live_view_edge(source, p, edge_radius_px, None, None))
+        {
+            match edge {
+                crate::ViewEdgeId::Authored(id) => CanvasHitTarget::Edge(id),
+                crate::ViewEdgeId::Structural(id) => CanvasHitTarget::StructuralBranch(id),
+            }
         } else if let Some(node) = self.pick_backdrop_node(source, point) {
             CanvasHitTarget::BackdropNode(node)
         } else {
@@ -567,6 +598,90 @@ impl CanvasView {
             true,
             |_| true,
         )
+    }
+
+    /// Pick an authored edge or a derived branch using the same distances as the hit plan.
+    pub fn pick_view_edge<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        point: ViewPoint,
+        radius_px: f32,
+    ) -> Option<crate::ViewEdgeId> {
+        if !radius_px.is_finite() || radius_px <= 0.0 {
+            return None;
+        }
+        self.refresh_dirty_routes(source);
+        self.pick_live_view_edge(
+            source,
+            point.to_canvas_point(self.viewport)?,
+            radius_px,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn pick_live_view_edge<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: CanvasPoint,
+        radius: f32,
+        edges: Option<&LiveEdgeRoutes>,
+        branches: Option<&super::LiveStructuralRoutes>,
+    ) -> Option<crate::ViewEdgeId> {
+        let authored = self.pick_edge_in_canvas(source, point, radius, edges, true, |_| true);
+        if self.derived_route().is_none() || radius <= 0.0 || !radius.is_finite() {
+            return authored.map(crate::ViewEdgeId::Authored);
+        }
+        let mut best = authored.and_then(|id| {
+            let route = edges
+                .and_then(|e| e.get(&id))
+                .map_or_else(|| self.edge_route(id), Option::as_ref)?;
+            Some((
+                crate::ViewEdgeId::Authored(id),
+                flattened_edge_distance(&route.flattened, point).ok()??,
+            ))
+        });
+        let pad = radius.max(crate::DEFAULT_EDGE_INTERACTION_WIDTH * 0.5) / self.viewport.zoom;
+        let rect = CanvasRect::new(
+            point - CanvasPoint::new(pad, pad),
+            CanvasSize::new(2.0 * pad, 2.0 * pad),
+        );
+        for id in self.structural_candidates(rect, branches) {
+            if let Some(route) = branches
+                .and_then(|b| b.get(&id))
+                .map_or_else(|| self.structural_route(id), Option::as_ref)
+                && let Ok(Some(distance)) = flattened_edge_distance(&route.flattened, point)
+                && distance <= pad
+                && best.is_none_or(|(_, d)| distance < d)
+            {
+                best = Some((crate::ViewEdgeId::Structural(id), distance));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    pub(crate) fn branches_crossing(
+        &self,
+        a: CanvasPoint,
+        b: CanvasPoint,
+        live: Option<&super::LiveStructuralRoutes>,
+    ) -> Vec<NodeId> {
+        let Some(rect) = CanvasRect::from_points(a, b).and_then(|r| r.expand(2.0)) else {
+            return Vec::new();
+        };
+        self.structural_candidates(rect, live)
+            .into_iter()
+            .filter(|&id| {
+                live.and_then(|routes| routes.get(&id))
+                    .map_or_else(|| self.structural_route(id), Option::as_ref)
+                    .is_some_and(|r| {
+                        r.flattened
+                            .segments
+                            .iter()
+                            .any(|s| segments_intersect(a, b, s.from, s.to))
+                    })
+            })
+            .collect()
     }
 
     pub(crate) fn pick_edge_in_canvas<S: GraphSource + ?Sized>(
@@ -925,7 +1040,7 @@ impl CanvasView {
     }
 }
 
-fn flattened_touches_rect(flattened: &FlattenedEdgePath, rect: CanvasRect) -> bool {
+pub(crate) fn flattened_touches_rect(flattened: &FlattenedEdgePath, rect: CanvasRect) -> bool {
     let Some(rmax) = rect.checked_max() else {
         return false;
     };

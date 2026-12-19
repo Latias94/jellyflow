@@ -9,6 +9,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct GestureSettings {
+    pub structural_edge_delete_detaches_branch: bool,
     pub node_drag_threshold_px: f32,
     pub connection_drag_threshold_px: f32,
     pub canvas_drag_threshold_px: f32,
@@ -44,6 +45,7 @@ impl Default for GestureSettings {
             carry_container_members: true,
             carry_branch_subtree: false,
             alt_disables_drag_carry: true,
+            structural_edge_delete_detaches_branch: false,
             container_drag_header_height: Some(36.0),
             container_drag_border_px: 8.0,
         }
@@ -238,6 +240,7 @@ pub enum TextDragPolicy {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct SceneSettings {
+    pub structural_connectors: crate::StructuralConnectorMode,
     pub compact_zoom: Option<f32>,
     pub overview_zoom: Option<f32>,
     pub overscan_px: f32,
@@ -259,6 +262,7 @@ pub struct SceneSettings {
 impl Default for SceneSettings {
     fn default() -> Self {
         Self {
+            structural_connectors: crate::StructuralConnectorMode::ExplicitEdges,
             compact_zoom: None,
             overview_zoom: None,
             overscan_px: 128.0,
@@ -346,10 +350,26 @@ impl CanvasProfile {
     }
 
     #[must_use]
+    pub fn mindmap_derived() -> Self {
+        Self::mindmap().with_derived_structural_connectors(crate::EdgeRoute::mindmap_branch())
+    }
+
+    #[must_use]
+    pub fn with_derived_structural_connectors(mut self, route: crate::EdgeRoute) -> Self {
+        self.scene.structural_connectors =
+            crate::StructuralConnectorMode::DerivedFromBranchHierarchy { route };
+        self
+    }
+
+    #[must_use]
     pub fn mindmap() -> Self {
         let mut profile = Self::spatial_hypertext();
         profile.gestures.carry_branch_subtree = true;
-        profile.drop.merge_mode = DropMergeMode::AltOnly;
+        profile.gestures.alt_disables_drag_carry = false;
+        profile.gestures.structural_edge_delete_detaches_branch = true;
+        profile.drop.merge_mode = DropMergeMode::Disabled;
+        profile.drop.orientation = crate::BranchLayoutMode::Bilateral;
+        profile.drop.emit_blank_canvas_drop_request = true;
         profile.drop.child_zone = ChildDropZoneMode::BodyEdgeRatio(0.36);
         profile.drop.enable_sibling_reorder = true;
         profile.scene.compact_zoom = Some(0.50);

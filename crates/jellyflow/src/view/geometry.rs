@@ -44,7 +44,8 @@ impl CanvasView {
         let resolved_size = facts
             .sizing
             .resolve(Some(bounds.size), self.default_node_size);
-        let canonical_rect = node_rect_from_facts(&facts, resolved_size);
+        let pos = self.resting_override(node).unwrap_or(facts.pos);
+        let canonical_rect = rect_at(pos, normalized_origin(facts.origin), resolved_size);
 
         let mut changed = false;
         let (prev_rect, canonical_rect, eff_visible) =
@@ -58,7 +59,8 @@ impl CanvasView {
                 }
                 internal.sizing = facts.sizing;
                 internal.origin = normalized_origin(facts.origin);
-                internal.pos = facts.pos;
+                internal.doc_pos = facts.pos;
+                internal.pos = pos;
                 let rect_changed = !rects_close(prev, canonical_rect, MEASURE_GEOMETRY_EPSILON);
                 if rect_changed {
                     internal.rect = canonical_rect;
@@ -71,7 +73,10 @@ impl CanvasView {
                 self.nodes.insert(
                     node,
                     InternalNode {
-                        pos: facts.pos,
+                        doc_pos: facts.pos,
+                        branch: Default::default(),
+                        branch_layout: facts.branch_layout,
+                        pos,
                         rect: canonical_rect,
                         canonical_size: Some(bounds.size),
                         sizing: facts.sizing,
@@ -190,6 +195,7 @@ impl CanvasView {
 
         if changed {
             self.touch_scene();
+            self.refresh_structural_nodes([node]);
             if self.last_sync.is_none() {
                 source.for_each_node_edge(node, &mut |edge| {
                     self.dirty_edges.insert(edge);
@@ -233,6 +239,7 @@ impl CanvasView {
             }
             changed.push(id);
         }
+        self.refresh_structural_nodes(changed.iter().copied());
         for id in changed {
             self.invalidate_node_ports(id);
             self.dirty_edges.extend(
@@ -508,7 +515,7 @@ pub(super) fn node_rect_from_facts(node: &NodeFacts<'_>, size: CanvasSize) -> Ca
     rect_at(node.pos, normalized_origin(node.origin), size)
 }
 
-fn rect_at(pos: CanvasPoint, origin: (f32, f32), size: CanvasSize) -> CanvasRect {
+pub(super) fn rect_at(pos: CanvasPoint, origin: (f32, f32), size: CanvasSize) -> CanvasRect {
     CanvasRect::new(
         CanvasPoint::new(
             pos.x - size.width * origin.0,

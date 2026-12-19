@@ -77,6 +77,8 @@ impl CanvasEngine {
     }
 
     pub(super) fn refresh_drop_preview<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        // Measuring or advancing layout can change the slot with a stationary pointer.
+        // Probe the layout animation only, even when a preview spring is in flight.
         if let Some((sample, panel)) = self
             .last_sample
             .filter(|_| self.controller.has_drop_preview())
@@ -96,6 +98,15 @@ impl CanvasEngine {
                     ..Default::default()
                 },
             );
+            if let Some(slot) = self.preview_slot
+                && self
+                    .controller
+                    .active_drop()
+                    .is_none_or(|(preview, _)| !slot.same_slot(preview))
+            {
+                self.preview_slot = None;
+                self.clear_drag_preview_overrides(false);
+            }
         }
     }
 
@@ -117,6 +128,8 @@ impl CanvasEngine {
         }) {
             self.controller.on_pointer_leave();
             self.controller.clear_occluded_targets();
+            self.preview_slot = None;
+            self.clear_drag_preview_overrides(false);
             if self.controller.is_external_dragging() {
                 self.last_sample = None;
                 self.controller.pause_external_drag(None);

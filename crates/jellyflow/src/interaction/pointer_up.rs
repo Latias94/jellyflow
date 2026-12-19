@@ -62,7 +62,8 @@ impl CanvasController {
         let pos = sample.view_pos;
         let needs_final_point = matches!(
             self.mode,
-            InteractionMode::Lassoing { .. }
+            InteractionMode::DraggingNodes(_)
+                | InteractionMode::Lassoing { .. }
                 | InteractionMode::CuttingEdges { .. }
                 | InteractionMode::Connecting {
                     phase: ConnectPhase::Pressed { dragged: true, .. },
@@ -112,7 +113,14 @@ impl CanvasController {
             }
             InteractionMode::PendingResize { .. } | InteractionMode::PendingBend { .. } => true,
             InteractionMode::DraggingNodes(state) => {
-                finish_drag(source, view, *state, hits.pointer_occluded, &mut effects);
+                finish_drag(
+                    source,
+                    view,
+                    *state,
+                    hits.pointer_occluded,
+                    self.profile.drop.emit_blank_canvas_drop_request,
+                    &mut effects,
+                );
                 false
             }
             InteractionMode::ResizingNode(state) => {
@@ -208,12 +216,17 @@ impl CanvasController {
                 effects.redraw = true;
                 false
             }
-            InteractionMode::CuttingEdges { hit_edges, .. } => {
+            InteractionMode::CuttingEdges {
+                hit_edges,
+                hit_branches,
+                ..
+            } => {
                 let edges: Vec<_> = hit_edges
                     .into_iter()
                     .filter(|&id| {
                         source.edge(id).is_some_and(|edge| {
                             !edge.hidden
+                                && !view.suppresses(edge.kind)
                                 && view.is_node_effectively_visible(edge.source)
                                 && view.is_node_effectively_visible(edge.target)
                                 && policy.edge_deletable(&edge)
@@ -221,12 +234,19 @@ impl CanvasController {
                     })
                     .collect();
                 if !edges.is_empty() {
-                    effects.batch = ChangeBatch::new(vec![GraphChange::Delete {
-                        nodes: Vec::new(),
+                    effects.events.push(CanvasEvent::EdgesCut {
                         edges: edges.clone(),
-                    }]);
-                    effects.events.push(CanvasEvent::EdgesCut { edges });
+                    });
                 }
+                super::selection::delete_selection(
+                    source,
+                    view,
+                    Vec::new(),
+                    edges,
+                    &hit_branches,
+                    self.profile.gestures.structural_edge_delete_detaches_branch,
+                    &mut effects,
+                );
                 effects.redraw = true;
                 false
             }
@@ -317,6 +337,7 @@ fn finish_drag<S: GraphSource + ?Sized>(
     view: &CanvasView,
     mut state: NodeDrag,
     pointer_occluded: bool,
+    emit_blank: bool,
     effects: &mut CanvasEffects,
 ) {
     if pointer_occluded {
@@ -327,6 +348,7 @@ fn finish_drag<S: GraphSource + ?Sized>(
         origins,
         moving_nodes,
         delta,
+        raw_delta,
         drop_preview,
         container_overrides,
         fitted_containers,
@@ -346,12 +368,11 @@ fn finish_drag<S: GraphSource + ?Sized>(
     {
         let moves: Vec<_> = origins
             .into_iter()
-            .filter_map(|(node, pos)| {
-                let target = pos + delta;
-                (source.node(node).is_some()
-                    && target.is_finite()
-                    && !fitted_containers.contains_key(&node))
-                .then_some((node, target))
+            .filter_map(|(node, _)| {
+                // Drag anchors include local compaction. Only the translation is persistent.
+                let target = source.node(node)?.pos + delta;
+                (target.is_finite() && !fitted_containers.contains_key(&node))
+                    .then_some((node, target))
             })
             .collect();
         if !moves.is_empty() {
@@ -383,6 +404,7 @@ fn finish_drag<S: GraphSource + ?Sized>(
                 parent,
                 before_node,
                 after_node,
+                side,
                 ..
             } => {
                 changes.extend(branch_drop_changes(
@@ -391,17 +413,35 @@ fn finish_drag<S: GraphSource + ?Sized>(
                     &mut primary_nodes,
                     parent,
                     [before_node, after_node],
-                    None,
+                    side,
                 ));
                 !primary_nodes.is_empty()
             }
             DropIntent::InsideContainer { .. }
             | DropIntent::MergeInto { .. }
             | DropIntent::SpliceEdge { .. } => true,
-            DropIntent::Canvas { .. } => !container_overrides.is_empty(),
+            DropIntent::DetachBranch { .. } => {
+                primary_nodes
+                    .retain(|&id| source.node(id).is_some_and(|n| n.branch_parent.is_some()));
+                effects.events.push(CanvasEvent::BranchesDetached {
+                    nodes: primary_nodes.clone(),
+                });
+                changes.extend(branch_drop_changes(
+                    source,
+                    view,
+                    &mut primary_nodes,
+                    None,
+                    [None, None],
+                    Some(crate::BranchSide::Auto),
+                ));
+                true
+            }
+            DropIntent::Canvas { .. } => emit_blank || !container_overrides.is_empty(),
         };
         if requested {
             effects.events.push(CanvasEvent::DropRequested {
+                drag_delta: delta,
+                raw_delta,
                 preview,
                 drag_roots: primary_nodes,
                 dragging_nodes,

@@ -69,6 +69,11 @@ impl CanvasController {
                 }
                 InteractionMode::CuttingEdges {
                     polyline: vec![start_canvas],
+                    hit_branches: if let HitTarget::StructuralBranch(id) = target {
+                        BTreeSet::from([id])
+                    } else {
+                        BTreeSet::new()
+                    },
                     hit_edges,
                 }
             }
@@ -127,7 +132,15 @@ pub(super) fn apply_marquee_selection<S: GraphSource + ?Sized>(
         .into_iter()
         .filter(|&id| source.edge(id).is_some_and(|e| policy.edge_selectable(&e)))
         .collect();
-    apply_hit_selection(view, hit_nodes, hit_edges, mode, baseline);
+    let branches = view
+        .structural_candidates(rect, None)
+        .into_iter()
+        .filter(|&id| {
+            view.structural_route(id)
+                .is_some_and(|r| crate::view::branch_touches_rect(&r.flattened, rect))
+        })
+        .collect();
+    apply_hit_selection(view, hit_nodes, hit_edges, branches, mode, baseline);
 }
 
 pub(super) fn apply_lasso_selection<S: GraphSource + ?Sized>(
@@ -165,13 +178,22 @@ pub(super) fn apply_lasso_selection<S: GraphSource + ?Sized>(
                     .is_some_and(|r| point_in_polygon(r.path.label.point, polygon))
         })
         .collect();
-    apply_hit_selection(view, hit_nodes, hit_edges, mode, baseline);
+    let branches = view
+        .structural_candidates(bounds, None)
+        .into_iter()
+        .filter(|&id| {
+            view.structural_route(id)
+                .is_some_and(|r| point_in_polygon(r.path.label.point, polygon))
+        })
+        .collect();
+    apply_hit_selection(view, hit_nodes, hit_edges, branches, mode, baseline);
 }
 
 fn apply_hit_selection(
     view: &mut CanvasView,
     hit_nodes: BTreeSet<NodeId>,
     hit_edges: BTreeSet<EdgeId>,
+    branches: BTreeSet<NodeId>,
     mode: SelectionMode,
     baseline: &Selection,
 ) {
@@ -179,14 +201,19 @@ fn apply_hit_selection(
         SelectionMode::Replace => {
             view.selection.nodes = hit_nodes;
             view.selection.edges = hit_edges;
+            view.selection.structural_branches = branches;
         }
         SelectionMode::Add => {
             view.selection = baseline.clone();
             view.selection.nodes.extend(hit_nodes);
             view.selection.edges.extend(hit_edges);
+            view.selection.structural_branches.extend(branches);
         }
         SelectionMode::Toggle => {
             view.selection = baseline.clone();
+            for child in branches {
+                view.selection.select_structural_branch(child, mode);
+            }
             for id in hit_nodes {
                 if !view.selection.nodes.remove(&id) {
                     view.selection.nodes.insert(id);
@@ -241,4 +268,74 @@ fn point_in_polygon(point: CanvasPoint, polygon: &[CanvasPoint]) -> bool {
         j = i;
     }
     inside
+}
+
+/// Deleting a branch connector and detaching the child share a single undo boundary.
+pub(super) fn delete_selection<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    nodes: Vec<NodeId>,
+    edges: Vec<crate::EdgeId>,
+    branches: &BTreeSet<NodeId>,
+    detach_explicit: bool,
+    effects: &mut CanvasEffects,
+) {
+    use crate::{BranchSide, CanvasEvent, EdgeKind, GraphChange};
+    let mut detach: BTreeSet<_> = branches
+        .iter()
+        .copied()
+        .filter(|&id| view.structural_route(id).is_some())
+        .collect();
+    if detach_explicit {
+        for &id in &edges {
+            if let Some(edge) = source.edge(id)
+                && edge.kind == EdgeKind::Structural
+                && source
+                    .node(edge.target)
+                    .is_some_and(|n| n.branch_parent == Some(edge.source))
+            {
+                detach.insert(edge.target);
+            }
+        }
+    }
+    detach.retain(|id| !nodes.contains(id));
+    if !detach.is_empty() {
+        let mut roots: Vec<_> = view
+            .branch_children(None)
+            .iter()
+            .copied()
+            .filter(|id| !nodes.contains(id))
+            .collect();
+        let mut order = roots
+            .last()
+            .and_then(|&id| source.node(id))
+            .map_or(-10, |n| n.sibling_order);
+        let mut normalize = false;
+        for &node in &detach {
+            normalize |= order.checked_add(10).is_none();
+            order = order.saturating_add(10);
+            effects.batch.changes.push(GraphChange::ReparentBranch {
+                node,
+                parent: None,
+                sibling_order: order,
+                side: Some(BranchSide::Auto),
+            });
+            roots.push(node);
+        }
+        if normalize {
+            effects.batch.changes.push(GraphChange::ReorderSiblings {
+                parent: None,
+                ordered_nodes: roots,
+            });
+        }
+        effects.events.push(CanvasEvent::BranchesDetached {
+            nodes: detach.into_iter().collect(),
+        });
+    }
+    if !nodes.is_empty() || !edges.is_empty() {
+        effects
+            .batch
+            .changes
+            .push(GraphChange::Delete { nodes, edges });
+    }
 }

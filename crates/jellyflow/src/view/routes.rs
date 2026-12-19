@@ -177,13 +177,27 @@ impl CanvasView {
         );
         let waypoints = translated_waypoints(&edge.waypoints, translation);
 
-        let path = resolve_edge_path_ex(route, endpoints, &waypoints, parallel_offset)?;
+        let (path, trunk_segment) = if let EdgeRoute::ForkSpine {
+            spine_offset,
+            border_radius,
+        } = route
+            && waypoints.is_empty()
+        {
+            let split = crate::fork_spine_segments(src_ep, dst_ep, spine_offset, border_radius)?;
+            (split.branch_path, split.trunk_segment)
+        } else {
+            (
+                resolve_edge_path_ex(route, endpoints, &waypoints, parallel_offset)?,
+                None,
+            )
+        };
         let flattened = flatten_edge_path(&path, EdgeFlattenOptions::default()).unwrap_or_default();
         let bounds = flattened
             .conservative_bounds
             .or_else(|| path.conservative_bounds())?;
 
         Some(CachedEdgeRoute {
+            trunk_segment,
             edge: edge.id,
             effective_source: eff_src,
             effective_target: eff_dst,
@@ -276,7 +290,7 @@ impl CanvasView {
         &self,
         edge: &EdgeFacts<'_>,
     ) -> (Option<NodeId>, Option<NodeId>, bool) {
-        if edge.hidden {
+        if edge.hidden || self.suppresses(edge.kind) {
             return (None, None, true);
         }
         let Some(eff_src) = self.visible_endpoint_or_proxy(edge.source) else {
@@ -328,6 +342,23 @@ impl CanvasView {
         endpoints: Option<(NodeId, NodeId)>,
         changed: &mut FxHashSet<ParallelPair>,
     ) {
+        let previous = self
+            .edge_fingerprints
+            .get(&edge.id)
+            .map(|fp| (fp.source, fp.target));
+        if previous != Some((edge.source, edge.target)) {
+            self.remove_document_incidence(edge.id);
+            self.node_document_edges
+                .entry(edge.source)
+                .or_default()
+                .push(edge.id);
+            if edge.target != edge.source {
+                self.node_document_edges
+                    .entry(edge.target)
+                    .or_default()
+                    .push(edge.id);
+            }
+        }
         let pair = endpoints.map(|(src, dst)| {
             let source = ParallelAnchor::effective(src, edge.source, edge.source_anchor);
             let target = ParallelAnchor::effective(dst, edge.target, edge.target_anchor);
@@ -390,7 +421,22 @@ impl CanvasView {
         }
     }
 
+    fn remove_document_incidence(&mut self, id: EdgeId) {
+        let Some(old) = self.edge_fingerprints.get(&id) else {
+            return;
+        };
+        for node in [old.source, old.target] {
+            if let Some(edges) = self.node_document_edges.get_mut(&node) {
+                edges.retain(|&edge| edge != id);
+                if edges.is_empty() {
+                    self.node_document_edges.remove(&node);
+                }
+            }
+        }
+    }
+
     pub(super) fn remove_synced_edge(&mut self, id: EdgeId, changed: &mut FxHashSet<ParallelPair>) {
+        self.remove_document_incidence(id);
         self.update_edge_pair(id, None, changed);
         self.update_route_nodes(id, [None; 4]);
         self.routes.remove(&id);
@@ -409,6 +455,7 @@ impl CanvasView {
     }
 
     pub(super) fn prune_edge_selection(&mut self) {
+        self.prune_structural_selection();
         self.selection
             .edges
             .retain(|id| self.edge_fingerprints.get(id).is_some_and(|fp| !fp.hidden));

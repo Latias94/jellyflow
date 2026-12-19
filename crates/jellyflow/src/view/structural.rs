@@ -1,0 +1,312 @@
+use super::{CanvasView, LiveNodeRects, LiveStructuralRoutes, visual_node_ids};
+use crate::{
+    BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, EdgeKind, EdgePath, EdgePosition,
+    EdgeRoute, FlattenedEdgePath, InteractionPresentation, NodeId, StructuralConnectorMode,
+    flatten_edge_path, fork_spine_segments, handle_anchor_position, resolve_edge_path,
+};
+use rustc_hash::FxHashSet;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct BranchContext {
+    depth: u16,
+    first: Option<NodeId>,
+    layout: Option<BranchLayoutMode>,
+    wing_anchor: Option<NodeId>,
+}
+
+/// Independent geometry for the parent link of a visible child. The optional shared
+/// stem is deliberately excluded from the flattened hit and slicing geometry.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct CachedStructuralRoute {
+    pub parent: NodeId,
+    pub child: NodeId,
+    pub endpoints: EdgePosition,
+    pub path: EdgePath,
+    pub flattened: FlattenedEdgePath,
+    pub bounds: CanvasRect,
+    pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
+}
+
+impl CanvasView {
+    pub(crate) fn suppresses(&self, kind: EdgeKind) -> bool {
+        kind == EdgeKind::Structural && self.derived_route().is_some()
+    }
+
+    pub(crate) fn derived_route(&self) -> Option<EdgeRoute> {
+        match self.structural_connectors {
+            StructuralConnectorMode::ExplicitEdges => None,
+            StructuralConnectorMode::DerivedFromBranchHierarchy { route } => Some(route),
+        }
+    }
+
+    #[must_use]
+    pub const fn structural_connectors(&self) -> StructuralConnectorMode {
+        self.structural_connectors
+    }
+
+    pub fn set_structural_connectors(&mut self, mode: StructuralConnectorMode) {
+        self.configure_connectors(mode, self.orientation);
+    }
+
+    pub(crate) fn configure_connectors(
+        &mut self,
+        mode: StructuralConnectorMode,
+        orientation: BranchLayoutMode,
+    ) {
+        if self.structural_connectors == mode && self.orientation == orientation {
+            return;
+        }
+        self.structural_connectors = mode;
+        self.orientation = orientation;
+        self.structural_routes.clear();
+        self.structural_index.clear();
+        self.dirty_edges
+            .extend(self.edge_fingerprints.keys().copied());
+        if let Some((_, key)) = &mut self.last_sync {
+            *key = None;
+        }
+        self.touch_scene();
+        self.refresh_all_structural();
+        self.prune_structural_selection();
+    }
+
+    pub(super) fn update_branch_context(&mut self, id: NodeId) {
+        let node = &self.nodes[&id];
+        let mut branch = BranchContext::default();
+        if let Some(parent) = node.branch_parent.and_then(|p| self.nodes.get(&p)) {
+            branch.depth = parent.branch.depth.saturating_add(1);
+            branch.first = parent.branch.first.or(Some(id));
+            branch.layout = parent.branch.layout;
+            branch.wing_anchor = parent.branch.wing_anchor.or(Some(id));
+        }
+        if let Some(layout) = node.branch_layout {
+            branch.layout = Some(layout);
+            branch.wing_anchor = None;
+        }
+        self.nodes.get_mut(&id).unwrap().branch = branch;
+    }
+
+    pub(crate) fn branch_metadata(&self, id: NodeId) -> (u16, Option<NodeId>) {
+        self.nodes
+            .get(&id)
+            .map_or((0, None), |n| (n.branch.depth, n.branch.first))
+    }
+
+    pub(crate) fn orientation_for(
+        &self,
+        id: NodeId,
+        fallback: BranchLayoutMode,
+    ) -> BranchLayoutMode {
+        self.nodes
+            .get(&id)
+            .and_then(|n| n.branch.layout)
+            .unwrap_or(fallback)
+    }
+
+    pub(crate) fn child_wing(
+        &self,
+        parent: NodeId,
+        child: Option<NodeId>,
+        live: Option<&LiveNodeRects>,
+    ) -> Option<BranchSide> {
+        let anchor = self.nodes.get(&parent)?.branch.wing_anchor.or(child)?;
+        let node = self.nodes.get(&anchor)?;
+        if node.branch_side != BranchSide::Auto {
+            return Some(node.branch_side);
+        }
+        let center = |id| {
+            live.and_then(|nodes| nodes.get(&id))
+                .copied()
+                .unwrap_or_else(|| self.nodes.get(&id).map(|n| n.rect))?
+                .center()
+        };
+        Some(if center(anchor)?.x < center(node.branch_parent?)?.x {
+            BranchSide::Left
+        } else {
+            BranchSide::Right
+        })
+    }
+
+    #[must_use]
+    pub fn structural_route(&self, child: NodeId) -> Option<&CachedStructuralRoute> {
+        self.structural_routes.get(&child)
+    }
+
+    pub(crate) fn prune_structural_selection(&mut self) {
+        self.selection
+            .structural_branches
+            .retain(|id| self.structural_routes.contains_key(id));
+    }
+
+    pub(super) fn refresh_all_structural(&mut self) {
+        if self.derived_route().is_none() {
+            return;
+        }
+        self.structural_routes.clear();
+        self.structural_index.clear();
+        for id in self.nodes.keys().copied().collect::<Vec<_>>() {
+            self.refresh_structural(id);
+        }
+    }
+
+    pub(super) fn refresh_structural_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        if self.derived_route().is_none() {
+            return;
+        }
+        let affected = self.incident_branches(ids);
+        for child in affected {
+            self.refresh_structural(child);
+        }
+    }
+
+    fn incident_branches(&self, ids: impl IntoIterator<Item = NodeId>) -> FxHashSet<NodeId> {
+        let mut affected = FxHashSet::default();
+        let mut wings = Vec::new();
+        for id in ids {
+            affected.insert(id);
+            affected.extend(self.branch_children(Some(id)).iter().copied());
+            // Auto wings are inferred from the first card and its parent's centers.
+            // Their descendants share that decision, including during live motion.
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if self.orientation_for(id, self.orientation) != BranchLayoutMode::Bilateral {
+                continue;
+            }
+            if node.branch.wing_anchor == Some(id) && node.branch_side == BranchSide::Auto {
+                wings.push(id);
+            } else if node.branch.wing_anchor.is_none() {
+                wings.extend(
+                    self.branch_children(Some(id))
+                        .iter()
+                        .copied()
+                        .filter(|child| self.nodes[child].branch_side == BranchSide::Auto),
+                );
+            }
+        }
+        let mut visited = FxHashSet::default();
+        while let Some(parent) = wings.pop() {
+            if visited.insert(parent) {
+                for &child in self.branch_children(Some(parent)) {
+                    affected.insert(child);
+                    if self.nodes[&child].branch_layout.is_none() {
+                        wings.push(child);
+                    }
+                }
+            }
+        }
+        affected
+    }
+
+    fn refresh_structural(&mut self, child: NodeId) {
+        if let Some(route) = self.compute_structural(child, None, None) {
+            let bounds = route.bounds.expand(1.0).unwrap_or(route.bounds);
+            self.structural_index.upsert(child, bounds);
+            self.structural_routes.insert(child, route);
+        } else {
+            self.structural_routes.remove(&child);
+            self.structural_index.remove(child);
+            self.selection.structural_branches.remove(&child);
+        }
+    }
+
+    fn compute_structural(
+        &self,
+        child: NodeId,
+        live: Option<&LiveNodeRects>,
+        dragging_parent: Option<CanvasPoint>,
+    ) -> Option<CachedStructuralRoute> {
+        let route = self.derived_route()?;
+        let parent = self.navigate_parent(child)?;
+        if !self.is_node_effectively_visible(child) || parent == child || !route.is_valid() {
+            return None;
+        }
+        let rect = |id| {
+            live.and_then(|nodes| nodes.get(&id))
+                .copied()
+                .unwrap_or_else(|| self.nodes.get(&id).map(|n| n.rect))
+        };
+        let axes = self
+            .orientation_for(parent, self.orientation)
+            .resolve_axes(self.child_wing(parent, Some(child), live));
+        let mut source = handle_anchor_position(rect(parent)?, None, axes.growth_handle)?;
+        if let Some(pos) = dragging_parent {
+            source.point = pos;
+        }
+        let target = handle_anchor_position(rect(child)?, None, axes.incoming_handle)?;
+        let endpoints = EdgePosition { source, target };
+        // A free endpoint has no parent trunk to share.
+        let route = if dragging_parent.is_some() {
+            EdgeRoute::mindmap_branch()
+        } else {
+            route
+        };
+        let (path, trunk_segment) = if let EdgeRoute::ForkSpine {
+            spine_offset,
+            border_radius,
+        } = route
+        {
+            let split = fork_spine_segments(source, target, spine_offset, border_radius)?;
+            (split.branch_path, split.trunk_segment)
+        } else {
+            (resolve_edge_path(route, endpoints)?, None)
+        };
+        let flattened = flatten_edge_path(&path, Default::default()).ok()?;
+        let mut bounds = flattened
+            .conservative_bounds
+            .or_else(|| path.conservative_bounds())?;
+        if let Some((a, b)) = trunk_segment
+            && let Some(stem) = CanvasRect::from_points(a, b)
+        {
+            bounds = bounds.union(stem).unwrap_or(bounds);
+        }
+        Some(CachedStructuralRoute {
+            parent,
+            child,
+            endpoints,
+            path,
+            flattened,
+            bounds,
+            trunk_segment,
+        })
+    }
+
+    pub(crate) fn live_structural(
+        &self,
+        presentation: &InteractionPresentation,
+        nodes: &LiveNodeRects,
+    ) -> LiveStructuralRoutes {
+        if self.derived_route().is_none() {
+            return Default::default();
+        }
+        let mut affected = self.incident_branches(visual_node_ids(presentation));
+        if let Some((child, _)) = presentation.branch_reconnect {
+            affected.insert(child);
+        }
+        affected
+            .into_iter()
+            .map(|id| {
+                let drag = presentation
+                    .branch_reconnect
+                    .filter(|&(child, _)| child == id)
+                    .map(|(_, p)| p);
+                (id, self.compute_structural(id, Some(nodes), drag))
+            })
+            .collect()
+    }
+
+    pub(crate) fn structural_candidates(
+        &self,
+        bounds: CanvasRect,
+        live: Option<&LiveStructuralRoutes>,
+    ) -> Vec<NodeId> {
+        let mut ids = self.structural_index.query_rect(bounds);
+        if let Some(live) = live {
+            ids.extend(live.keys().copied());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}

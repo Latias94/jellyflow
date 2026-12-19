@@ -54,6 +54,7 @@ pub enum HitTarget {
     Port(PortId),
     Node(NodeId),
     Edge(EdgeId),
+    StructuralBranch(NodeId),
     #[default]
     Background,
 }
@@ -78,9 +79,11 @@ struct HitGeometry {
     node_overrides: LiveNodeRects,
     dragging_nodes: BTreeSet<NodeId>,
     edge_overrides: LiveEdgeRoutes,
+    structural: crate::view::LiveStructuralRoutes,
     resize: Vec<ResizeHandleItem>,
     bends: Vec<BendHandleItem>,
     reconnect: Vec<ReconnectKnobItem>,
+    branch_handles: Vec<(NodeId, ViewPoint)>,
     connects: Vec<NodeConnectHandleItem>,
     labels: Vec<EdgeLabelItem>,
     connect_bridges: Vec<(NodeId, ViewRect)>,
@@ -119,6 +122,28 @@ impl HitPlan {
         minimap: Option<ViewRect>,
     ) -> Self {
         let live = view.live_geometry(source, presentation);
+        let branch_handles = view
+            .selection()
+            .structural_branches
+            .iter()
+            .copied()
+            .filter_map(|child| {
+                if layout.lod == NodeLod::Overview
+                    || presentation.gesture_active
+                    || !source.policy().node_draggable(&source.node(child)?)
+                {
+                    return None;
+                }
+                let route = live
+                    .structural
+                    .get(&child)
+                    .map_or_else(|| view.structural_route(child), Option::as_ref)?;
+                let start = layout
+                    .viewport
+                    .screen_point_for_canvas(route.flattened.segments.first()?.from)?;
+                Some((child, start))
+            })
+            .collect();
         let connect_bridges = handles
             .iter()
             .filter_map(|handle| {
@@ -152,9 +177,11 @@ impl HitPlan {
                 node_overrides: live.nodes,
                 dragging_nodes: presentation.dragging_nodes.clone(),
                 edge_overrides: live.edges,
+                structural: live.structural,
                 resize: layout.resize_handles.clone(),
                 bends: layout.bend_handles.clone(),
                 reconnect: layout.reconnect_knobs.clone(),
+                branch_handles,
                 connects: handles.to_vec(),
                 labels: layout.edge_labels.clone(),
                 connect_bridges,
@@ -187,6 +214,25 @@ impl HitPlan {
     #[must_use]
     pub fn minimap_panel_rect(&self) -> Option<ViewRect> {
         self.geometry.minimap
+    }
+
+    pub(super) fn branch_handles(&self) -> &[(NodeId, ViewPoint)] {
+        &self.geometry.branch_handles
+    }
+
+    /// Parent-end handles are keyed by child identity. The shared trunk has no handle.
+    pub(crate) fn branch_parent_handle(
+        &self,
+        view: &CanvasView,
+        child: NodeId,
+    ) -> Option<ViewPoint> {
+        let route = self
+            .geometry
+            .structural
+            .get(&child)
+            .map_or_else(|| view.structural_route(child), Option::as_ref)?;
+        let first = route.flattened.segments.first()?;
+        self.geometry.viewport.screen_point_for_canvas(first.from)
     }
 
     pub(crate) fn live_node_overrides(&self, document: GraphId) -> Option<&LiveNodeRects> {
@@ -274,15 +320,16 @@ impl HitPlan {
         };
         pick_node(true)
             .or_else(|| {
-                view.pick_edge_in_canvas(
+                match view.pick_live_view_edge(
                     source,
                     point.to_canvas_point(geometry.viewport)?,
                     geometry.edge_radius,
                     Some(&geometry.edge_overrides),
-                    true,
-                    |_| true,
-                )
-                .map(HitTarget::Edge)
+                    Some(&geometry.structural),
+                )? {
+                    crate::ViewEdgeId::Authored(id) => Some(HitTarget::Edge(id)),
+                    crate::ViewEdgeId::Structural(id) => Some(HitTarget::StructuralBranch(id)),
+                }
             })
             .or_else(|| pick_node(false))
             .unwrap_or(HitTarget::Background)
@@ -342,6 +389,11 @@ impl HitPlan {
         }
         if let Some(knob) = closest(reconnect, point, |knob| (knob.screen_pos, radius)) {
             return Some(HitTarget::Reconnect(knob.edge, knob.endpoint));
+        }
+        if let Some(&(child, _)) =
+            closest(&geometry.branch_handles, point, |(_, pos)| (*pos, radius))
+        {
+            return Some(HitTarget::StructuralBranch(child));
         }
         if let Some(handle) = closest(&geometry.connects, point, |handle| {
             (handle.screen_pos, handle.hit_radius_px)
@@ -472,7 +524,9 @@ impl HitPlan {
             | HitTarget::Connect(node, _)
             | HitTarget::DropBadge(node, _) => Some(node),
             HitTarget::Port(port) => source.port(port).map(|port| port.node),
-            HitTarget::Edge(_) | HitTarget::Background => bridged_card(),
+            HitTarget::StructuralBranch(_) | HitTarget::Edge(_) | HitTarget::Background => {
+                bridged_card()
+            }
             HitTarget::Bend(_) | HitTarget::Reconnect(_, _) => None,
         }
     }

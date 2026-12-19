@@ -100,6 +100,8 @@ pub struct FramePlan {
     pub resize_handles: Vec<ResizeHandleItem>,
     pub bend_handles: Vec<BendHandleItem>,
     pub reconnect_knobs: Vec<ReconnectKnobItem>,
+    /// Parent handles for selected derived branches, in logical screen pixels.
+    pub branch_reconnect_knobs: Vec<(NodeId, crate::ViewPoint)>,
     pub connect_handles: Vec<NodeConnectHandleItem>,
     pub edge_labels: Vec<EdgeLabelItem>,
     pub selection_screen_bounds: Option<ViewRect>,
@@ -211,8 +213,12 @@ impl CanvasView {
             self.scene_edges(source, viewport_rect(options.viewport_size), &presentation)
         };
         self.fill_edge_chrome(source, &presentation, policy, options, &mut layout, true);
-        let edge_plan =
-            self.build_edge_paint_plan_for_edges(source, &presentation, &layout.visible_edges);
+        let edge_plan = self.paint_edges(
+            source,
+            &presentation,
+            &layout.visible_edges,
+            viewport_rect(options.viewport_size).to_canvas_rect(self.viewport),
+        );
         let handles = connect_handles(self, source, policy, profile, &layout, &presentation);
         let hit_plan = HitPlan::build(
             self,
@@ -244,6 +250,7 @@ impl CanvasView {
             resize_handles: layout.resize_handles,
             bend_handles: layout.bend_handles,
             reconnect_knobs: layout.reconnect_knobs,
+            branch_reconnect_knobs: hit_plan.branch_handles().to_vec(),
             connect_handles: handles,
             edge_labels: layout.edge_labels,
             selection_screen_bounds: layout.selection_screen_bounds,

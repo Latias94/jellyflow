@@ -42,7 +42,19 @@ impl CanvasView {
         if before == after {
             return false;
         }
-        self.recompute_visibility_and_folds(source);
+        let mut changed = FxHashSet::default();
+        if self.outline_cycle_roots.is_empty()
+            && self.update_subtrees(
+                &[node].into_iter().collect(),
+                &mut FxHashSet::default(),
+                &mut changed,
+            )
+        {
+            self.touch_scene();
+            self.refresh_visibility_edges(source, changed);
+        } else {
+            self.recompute_visibility_and_folds(source);
+        }
         true
     }
 
@@ -95,6 +107,7 @@ impl CanvasView {
         if self.focus_root == next {
             return false;
         }
+        self.replace_resting(None, FxHashMap::default());
         self.focus_root = next;
         self.recompute_visibility_and_folds(source);
         true
@@ -337,30 +350,41 @@ impl CanvasView {
         self.touch_scene();
         let mut changed = FxHashSet::default();
         self.rebuild_hierarchy_and_visibility(&mut changed);
+        self.refresh_visibility_edges(source, changed);
+    }
+
+    fn refresh_visibility_edges<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        changed: FxHashSet<NodeId>,
+    ) {
         self.cached_content_bounds = None;
         self.prune_node_selection();
 
-        // Re-evaluate effective edge endpoints (proxying / un-proxying).
+        self.refresh_structural_nodes(changed.iter().copied());
         let mut pair_changed = FxHashSet::default();
-        source.for_each_edge(&mut |edge| {
-            let (eff_src, eff_dst, hidden) = self.resolve_effective_edge_endpoints(&edge);
-            self.update_edge_projection(&edge, eff_src.zip(eff_dst), &mut pair_changed);
-            if let Some(fp) = self.edge_fingerprints.get_mut(&edge.id) {
-                if fp.effective_source != eff_src
-                    || fp.effective_target != eff_dst
-                    || fp.hidden != hidden
-                {
-                    fp.effective_source = eff_src;
-                    fp.effective_target = eff_dst;
-                    fp.hidden = hidden;
-                    self.dirty_edges.insert(edge.id);
-                }
-            } else {
+        let incident: FxHashSet<_> = changed
+            .iter()
+            .flat_map(|id| {
+                self.node_document_edges
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+            })
+            .collect();
+        for id in incident {
+            if let Some(edge) = source.edge(id) {
                 let fp = self.edge_fingerprint(source, &edge);
-                self.edge_fingerprints.insert(edge.id, fp);
-                self.dirty_edges.insert(edge.id);
+                self.update_edge_projection(
+                    &edge,
+                    fp.effective_source.zip(fp.effective_target),
+                    &mut pair_changed,
+                );
+                self.edge_fingerprints.insert(id, fp);
+                self.dirty_edges.insert(id);
             }
-        });
+        }
         self.invalidate_parallel_routes(pair_changed);
         self.prune_edge_selection();
     }
@@ -404,6 +428,12 @@ impl CanvasView {
             children.sort();
         }
 
+        // A hoisted subtree still inherits orientation from its document ancestors.
+        if let Some(root) = self.focus_root {
+            for id in self.ancestors(root).into_iter().rev() {
+                self.update_branch_context(id);
+            }
+        }
         // Compute focus scope.
         let mut focus_set: Option<FxHashSet<NodeId>> = None;
         if let Some(root) = self.focus_root.filter(|id| self.nodes.contains_key(id)) {
@@ -483,6 +513,7 @@ impl CanvasView {
                 continue;
             }
             let collapsed = self.is_collapsed(id);
+            self.update_branch_context(id);
             let doc_hidden = self.nodes.get(&id).is_none_or(|n| n.doc_hidden);
             let in_scope = self.nodes.get(&id).is_some_and(|n| n.in_focus_scope);
 

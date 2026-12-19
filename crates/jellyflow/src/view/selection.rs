@@ -11,19 +11,19 @@ use super::{CanvasView, EmphasisMode, NodeEmphasis, Selection, SelectionMode, Su
 impl Selection {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.edges.is_empty()
+        self.nodes.is_empty() && self.edges.is_empty() && self.structural_branches.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.edges.clear();
+        self.structural_branches.clear();
     }
 
     pub fn select_node(&mut self, id: NodeId, mode: SelectionMode) {
         match mode {
             SelectionMode::Replace => {
-                self.nodes.clear();
-                self.edges.clear();
+                self.clear();
                 self.nodes.insert(id);
             }
             SelectionMode::Add => {
@@ -37,11 +37,19 @@ impl Selection {
         }
     }
 
+    pub fn select_structural_branch(&mut self, child: NodeId, mode: SelectionMode) {
+        if mode == SelectionMode::Replace {
+            self.clear();
+        }
+        if mode != SelectionMode::Toggle || !self.structural_branches.remove(&child) {
+            self.structural_branches.insert(child);
+        }
+    }
+
     pub fn select_edge(&mut self, id: EdgeId, mode: SelectionMode) {
         match mode {
             SelectionMode::Replace => {
-                self.nodes.clear();
-                self.edges.clear();
+                self.clear();
                 self.edges.insert(id);
             }
             SelectionMode::Add => {
@@ -179,6 +187,18 @@ impl CanvasView {
                 if depth >= hops {
                     continue;
                 }
+                if self.derived_route().is_some() {
+                    if let Some(parent) = self.structural_route(cur).map(|r| r.parent)
+                        && reach.nodes.insert(parent)
+                    {
+                        queue.push_back((parent, depth + 1));
+                    }
+                    for &child in self.branch_children(Some(cur)) {
+                        if self.structural_route(child).is_some() && reach.nodes.insert(child) {
+                            queue.push_back((child, depth + 1));
+                        }
+                    }
+                }
                 let Some(incident) = self.node_route_edges.get(&cur) else {
                     continue;
                 };
@@ -265,6 +285,21 @@ impl CanvasView {
                 if max_depth.is_some_and(|limit| depth >= limit) {
                     continue;
                 }
+                if self.derived_route().is_some() {
+                    if reverse
+                        && let Some(parent) = self.structural_route(cur).map(|r| r.parent)
+                        && reach.nodes.insert(parent)
+                    {
+                        queue.push_back((parent, depth + 1));
+                    }
+                    if !reverse {
+                        for &child in self.branch_children(Some(cur)) {
+                            if self.structural_route(child).is_some() && reach.nodes.insert(child) {
+                                queue.push_back((child, depth + 1));
+                            }
+                        }
+                    }
+                }
                 let Some(incident) = self.node_route_edges.get(&cur) else {
                     continue;
                 };
@@ -334,19 +369,29 @@ impl CanvasView {
     /// Returns `None` when no emphasis dimming is active (`EmphasisMode::None` or empty selection).
     #[must_use]
     pub fn resolve_emphasis<S: GraphSource + ?Sized>(&self, source: &S) -> Option<SubgraphReach> {
+        let selection_seeds = || {
+            self.selection.nodes.iter().copied().chain(
+                self.selection
+                    .structural_branches
+                    .iter()
+                    .flat_map(|&child| {
+                        [Some(child), self.navigate_parent(child)]
+                            .into_iter()
+                            .flatten()
+                    }),
+            )
+        };
         match &self.emphasis_mode {
             EmphasisMode::None => None,
             EmphasisMode::SelectionNeighborhood { hops } => {
                 if self.selection.is_empty() {
                     return None;
                 }
-                if !self.selection.nodes.is_empty() {
-                    let mut reach = self.connected_neighborhood(
-                        source,
-                        self.selection.nodes.iter().copied(),
-                        *hops,
-                        true,
-                    );
+                if !self.selection.nodes.is_empty()
+                    || !self.selection.structural_branches.is_empty()
+                {
+                    let mut reach =
+                        self.connected_neighborhood(source, selection_seeds(), *hops, true);
                     reach.edges.extend(self.selection.edges.iter().copied());
                     Some(reach)
                 } else {
@@ -374,7 +419,7 @@ impl CanvasView {
                 if self.selection.is_empty() {
                     return None;
                 }
-                let mut seeds: Vec<NodeId> = self.selection.nodes.iter().copied().collect();
+                let mut seeds: Vec<NodeId> = selection_seeds().collect();
                 let mut reach = SubgraphReach::default();
                 for &eid in &self.selection.edges {
                     if let Some(e) = source.edge(eid) {

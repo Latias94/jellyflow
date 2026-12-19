@@ -30,6 +30,7 @@ pub enum CanvasHitTarget {
     Port(PortId),
     ForegroundNode(NodeId),
     Edge(EdgeId),
+    StructuralBranch(NodeId),
     BackdropNode(NodeId),
     Background,
 }
@@ -266,6 +267,8 @@ impl RenderLayoutPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub enum EdgePathRef {
     Cached(EdgeId),
+    /// Cached branch paths have a separate identity and storage from authored paths.
+    Structural(NodeId),
     Dynamic(EdgePath),
 }
 
@@ -274,6 +277,7 @@ impl EdgePathRef {
     pub fn path<'a>(&'a self, view: &'a CanvasView) -> Option<&'a EdgePath> {
         match self {
             Self::Cached(edge) => view.edge_route(*edge).map(|route| &route.path),
+            Self::Structural(child) => view.structural_route(*child).map(|route| &route.path),
             Self::Dynamic(path) => Some(path),
         }
     }
@@ -282,6 +286,14 @@ impl EdgePathRef {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct EdgePaintItem {
+    pub view_edge: crate::ViewEdgeId,
+    pub source: NodeId,
+    pub target: NodeId,
+    pub effective_source: NodeId,
+    pub effective_target: NodeId,
+    pub branch_depth: u16,
+    pub root_branch: Option<NodeId>,
+    /// Legacy authored ID. Derived items use a placeholder that must never be used as an identity.
     pub edge: EdgeId,
     pub kind: EdgeKind,
     pub proxied: bool,
@@ -294,10 +306,29 @@ pub struct EdgePaintItem {
     pub path: EdgePathRef,
 }
 
+impl EdgePaintItem {
+    /// Derived items have no graph edge row. Use view_edge for identity and source/target for styling.
+    #[must_use]
+    pub const fn is_derived_structural(&self) -> bool {
+        matches!(self.view_edge, crate::ViewEdgeId::Structural(_))
+    }
+}
+
+/// Paint once behind the interactive branches. A trunk is never a hit or cut target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ForkTrunkPaintItem {
+    pub parent: NodeId,
+    pub side: HandlePosition,
+    pub start: CanvasPoint,
+    pub end: CanvasPoint,
+}
+
 /// Phase B. Build after flushing measurements and use with the same frame's view cache.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct EdgePaintPlan {
+    pub fork_trunks: Vec<ForkTrunkPaintItem>,
     pub resting_edges: Vec<EdgePaintItem>,
     pub elevated_edges: Vec<EdgePaintItem>,
 }
@@ -395,7 +426,8 @@ impl CanvasView {
                 continue;
             };
             let resize = presentation.resizing_node.filter(|r| r.node == id);
-            let canonical_pos = resize.map_or(node.pos, |r| r.pos);
+            let canonical_pos =
+                resize.map_or(self.view_resting_pos(id).unwrap_or(node.pos), |r| r.pos);
             let animated_size = if resize.is_none() {
                 presentation.node_size_overrides.get(&id).copied()
             } else {
@@ -588,7 +620,12 @@ impl CanvasView {
     ) -> EdgePaintPlan {
         let view_rect = ViewRect::new(ViewPoint::default(), viewport_size);
         let scene_edges = self.scene_edges(source, view_rect, presentation);
-        self.build_edge_paint_plan_for_edges(source, presentation, &scene_edges)
+        self.paint_edges(
+            source,
+            presentation,
+            &scene_edges,
+            view_rect.to_canvas_rect(self.viewport),
+        )
     }
 
     /// Resolves paths and layer membership from post-flush measurements using a precomputed
@@ -599,9 +636,32 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         edges: &[EdgeId],
     ) -> EdgePaintPlan {
+        self.paint_edges(source, presentation, edges, None)
+    }
+
+    fn paint_edges<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        edges: &[EdgeId],
+        bounds: Option<CanvasRect>,
+    ) -> EdgePaintPlan {
         self.refresh_dirty_routes(source);
         let emphasis_reach = self.resolve_emphasis(source);
         let mut plan = EdgePaintPlan::default();
+        let mut trunks = FxHashSet::default();
+        let mut trunk = |parent, side, segment| {
+            if let Some((start, end)) = segment
+                && trunks.insert((parent, side))
+            {
+                plan.fork_trunks.push(ForkTrunkPaintItem {
+                    parent,
+                    side,
+                    start,
+                    end,
+                });
+            }
+        };
         for &edge in edges {
             let Some(facts) = source.edge(edge) else {
                 continue;
@@ -610,6 +670,14 @@ impl CanvasView {
                 continue;
             };
             let proxied = route.proxied;
+            let effective_source = route.effective_source;
+            let effective_target = route.effective_target;
+            trunk(
+                effective_source,
+                route.endpoints.source.position,
+                route.trunk_segment,
+            );
+            let (branch_depth, root_branch) = self.branch_metadata(facts.target);
             let path = match route {
                 Cow::Owned(route) => EdgePathRef::Dynamic(route.path),
                 Cow::Borrowed(_) => EdgePathRef::Cached(edge),
@@ -629,6 +697,13 @@ impl CanvasView {
                     .map_or(0.0, |pid| self.target_border_backoff_px(pid, presentation))
             };
             let item = EdgePaintItem {
+                view_edge: crate::ViewEdgeId::Authored(edge),
+                source: facts.source,
+                target: facts.target,
+                effective_source,
+                effective_target,
+                branch_depth,
+                root_branch,
                 edge,
                 kind: facts.kind,
                 proxied,
@@ -644,6 +719,65 @@ impl CanvasView {
                 plan.elevated_edges.push(item);
             } else {
                 plan.resting_edges.push(item);
+            }
+        }
+        if self.derived_route().is_some() {
+            let live = self.live_structural(presentation, &self.live_node_overrides(presentation));
+            let ids = if let Some(bounds) = bounds {
+                self.structural_candidates(
+                    bounds.expand(32.0 / self.viewport.zoom).unwrap_or(bounds),
+                    Some(&live),
+                )
+            } else {
+                self.draw_order.clone()
+            };
+            for child in ids {
+                let Some(route) = live
+                    .get(&child)
+                    .map_or_else(|| self.structural_route(child), Option::as_ref)
+                else {
+                    continue;
+                };
+                let parent = route.parent;
+                trunk(parent, route.endpoints.source.position, route.trunk_segment);
+                let (branch_depth, root_branch) = self.branch_metadata(child);
+                let selected = self.selection.structural_branches.contains(&child);
+                let hovered = presentation.hovered_target == HitTarget::StructuralBranch(child);
+                let emphasis = emphasis_reach.as_ref().map_or(NodeEmphasis::Normal, |r| {
+                    if r.nodes.contains(&parent) && r.nodes.contains(&child) {
+                        NodeEmphasis::Highlighted
+                    } else {
+                        NodeEmphasis::Dimmed
+                    }
+                });
+                let item = EdgePaintItem {
+                    view_edge: crate::ViewEdgeId::Structural(child),
+                    edge: EdgeId::from_u128(0),
+                    kind: EdgeKind::Structural,
+                    source: parent,
+                    target: child,
+                    effective_source: parent,
+                    effective_target: child,
+                    branch_depth,
+                    root_branch,
+                    selected,
+                    hovered,
+                    emphasis,
+                    proxied: false,
+                    source_marker: EdgeMarkerKind::None,
+                    target_marker: EdgeMarkerKind::None,
+                    target_marker_backoff_px: 0.0,
+                    path: if live.contains_key(&child) {
+                        EdgePathRef::Dynamic(route.path.clone())
+                    } else {
+                        EdgePathRef::Structural(child)
+                    },
+                };
+                if selected || hovered || emphasis == NodeEmphasis::Highlighted {
+                    plan.elevated_edges.push(item);
+                } else {
+                    plan.resting_edges.push(item);
+                }
             }
         }
         plan
@@ -694,8 +828,10 @@ impl CanvasView {
         if let Some(hidden) = reconnecting_edge(presentation) {
             edges.insert(hidden, None);
         }
+        let nodes = self.live_node_overrides(presentation);
         LiveGeometry {
-            nodes: self.live_node_overrides(presentation),
+            structural: self.live_structural(presentation, &nodes),
+            nodes,
             edges,
         }
     }
@@ -706,6 +842,9 @@ impl CanvasView {
         edge: &EdgeFacts<'_>,
         presentation: &InteractionPresentation,
     ) -> Option<Cow<'_, CachedEdgeRoute>> {
+        if self.suppresses(edge.kind) {
+            return None;
+        }
         let bend = presentation.bending_edge.filter(|b| b.edge == edge.id);
         let eff_src = self.visible_endpoint_or_proxy(edge.source)?;
         let eff_dst = self.visible_endpoint_or_proxy(edge.target)?;
@@ -1084,8 +1223,32 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
     if options.show_edges {
         let hidden = reconnecting_edge(presentation);
         let max_edges = options.max_edges.unwrap_or(usize::MAX);
+        if view.derived_route().is_some() {
+            for &id in view.draw_order() {
+                if scene.edges.len() >= max_edges {
+                    break;
+                }
+                if let Some(route) = view.structural_route(id)
+                    && let Some(a) = view
+                        .effective_node_rect(route.parent, presentation)
+                        .and_then(CanvasRect::center)
+                    && let Some(b) = view
+                        .effective_node_rect(id, presentation)
+                        .and_then(CanvasRect::center)
+                {
+                    scene.edges.push((
+                        projection.canvas_to_minimap(a),
+                        projection.canvas_to_minimap(b),
+                    ));
+                }
+            }
+        }
         source.for_each_edge(&mut |edge| {
-            if scene.edges.len() >= max_edges || edge.hidden || Some(edge.id) == hidden {
+            if view.suppresses(edge.kind)
+                || scene.edges.len() >= max_edges
+                || edge.hidden
+                || Some(edge.id) == hidden
+            {
                 return;
             }
             let (Some(eff_src), Some(eff_dst)) = (

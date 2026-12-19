@@ -1,12 +1,13 @@
 use crate::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasPoint, ChangeBatch, ChangeReceipt, CommitError,
-    DropIntent, GraphChange, GraphCommandTarget, GraphDelta, GraphSource, NodeId, PasteOutcome,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasPoint, ChangeBatch, ChangeReceipt,
+    DropCommitOutcome, DropIntent, DropRequest, GraphChange, GraphCommandTarget, GraphDelta,
+    GraphSource, NodeId, PasteOutcome,
 };
 
 use super::{CanvasEngine, DocumentStamp};
 
 impl DocumentStamp {
-    fn stamp(self, batch: &mut ChangeBatch, geometry: bool) {
+    pub(super) fn stamp(self, batch: &mut ChangeBatch, geometry: bool) {
         batch.source_id = Some(self.id);
         batch.expected_topology_rev = self.revisions.map(|rev| rev.topology);
         if geometry && let Some(revisions) = self.revisions {
@@ -23,9 +24,73 @@ fn changes_geometry(batch: &ChangeBatch) -> bool {
             change,
             GraphChange::MoveNodes(_)
                 | GraphChange::ResizeNode { .. }
+                | GraphChange::SetBranchOffset { .. }
+                | GraphChange::ReparentBranch { .. }
                 | GraphChange::SetEdgeRoute { .. }
         )
     })
+}
+
+fn semantic_drop<S: GraphSource + ?Sized>(
+    target: &S,
+    intent: DropIntent,
+    receipt: &ChangeReceipt,
+    extended: bool,
+) -> bool {
+    match intent {
+        DropIntent::SpliceEdge { edge, .. } => {
+            target.edge(edge).is_none()
+                && (receipt.full_resync || receipt.delta.removed_edges.contains(&edge))
+        }
+        DropIntent::MergeInto { .. } => extended,
+        _ => true,
+    }
+}
+
+/// Adapt legacy, read-only hooks to the atomic drop protocol until hosts migrate.
+pub(super) fn legacy_drop<T: GraphCommandTarget + ?Sized>(
+    target: &mut T,
+    request: DropRequest,
+    hook: &mut impl FnMut(&T, &CanvasEvent, &mut ChangeBatch) -> Result<(), crate::CommitError>,
+) -> DropCommitOutcome {
+    let event = request.event();
+    let mut batch = request.default_batch;
+    let original = batch.changes.len();
+    let required = (
+        batch.source_id,
+        batch.expected_topology_rev,
+        batch.expected_geometry_rev,
+    );
+    if let Err(error) = hook(target, &event, &mut batch) {
+        return DropCommitOutcome::Rejected(error);
+    }
+    if batch.is_empty() {
+        return if original == 0 {
+            DropCommitOutcome::Unhandled
+        } else {
+            DropCommitOutcome::Noop
+        };
+    }
+    // A legacy hook may replace the batch. Never weaken its spatial precondition.
+    batch.source_id = batch.source_id.or(required.0);
+    batch.expected_topology_rev = batch.expected_topology_rev.or(required.1);
+    batch.expected_geometry_rev = batch.expected_geometry_rev.or(required.2);
+    if let Err(error) = batch.validate(target) {
+        return DropCommitOutcome::Rejected(error);
+    }
+    match target.apply_change_batch(&batch) {
+        ApplyOutcome::Applied(receipt) => DropCommitOutcome::Committed {
+            semantic_completed: semantic_drop(
+                target,
+                request.preview.intent,
+                &receipt,
+                batch.changes.len() > original,
+            ),
+            receipt,
+        },
+        ApplyOutcome::Noop => DropCommitOutcome::Noop,
+        ApplyOutcome::Rejected(error) => DropCommitOutcome::Rejected(error),
+    }
 }
 
 impl CanvasEngine {
@@ -74,10 +139,10 @@ impl CanvasEngine {
         target: &mut T,
         effects: &mut CanvasEffects,
         stamp: DocumentStamp,
-        hook: &mut F,
+        on_drop: &mut F,
     ) where
         T: GraphCommandTarget + ?Sized,
-        F: FnMut(&T, &CanvasEvent, &mut ChangeBatch) -> Result<(), CommitError>,
+        F: FnMut(&mut T, DropRequest) -> DropCommitOutcome,
     {
         let mut batch = std::mem::take(&mut effects.batch);
         let request = effects
@@ -87,88 +152,106 @@ impl CanvasEngine {
         if batch.is_empty() && request.is_none() {
             return;
         }
-        let geometry = changes_geometry(&batch)
-            || matches!(
-                request,
-                Some(CanvasEvent::DropRequested {
-                    external_payload_id: None,
-                    ..
-                })
-            )
-            || effects
-                .events
-                .iter()
-                .any(|event| matches!(event, CanvasEvent::EdgesCut { .. }));
-        stamp.stamp(&mut batch, geometry);
-        let geometry_before_hook = batch.expected_geometry_rev;
-        let before_hook = batch.changes.len();
-        if let Some(request) = request
-            && let Err(error) = batch.validate(target).and_then(|()| {
-                hook(target, request, &mut batch)?;
-                if let Some(revision) = geometry_before_hook
-                    && batch.expected_geometry_rev != Some(revision)
-                {
-                    ChangeBatch::default()
-                        .with_expected_geometry_rev(revision)
-                        .validate(target)?;
-                    batch.expected_geometry_rev.get_or_insert(revision);
-                }
-                Ok(())
-            })
+        let spatial = request.is_some()
+            || changes_geometry(&batch)
+            || effects.events.iter().any(|event| {
+                matches!(
+                    event,
+                    CanvasEvent::EdgesCut { .. } | CanvasEvent::BranchesDetached { .. }
+                )
+            });
+        stamp.stamp(&mut batch, spatial);
+        let mut committed = None;
+        let outcome = if let Some(CanvasEvent::DropRequested {
+            preview,
+            drag_roots,
+            dragging_nodes,
+            drag_delta,
+            raw_delta,
+            external_payload_id,
+        }) = request
         {
-            self.report_outcome(effects, ApplyOutcome::Rejected(error));
-            return;
-        }
-        let has_domain_changes = batch.changes.len() > before_hook;
-        let geometry = changes_geometry(&batch);
-        stamp.stamp(&mut batch, geometry);
-
-        let outcome = self.submit_batch(target, &batch);
-        let committed = match (&outcome, request) {
-            (
-                ApplyOutcome::Applied(receipt),
-                Some(CanvasEvent::DropRequested {
-                    preview,
-                    drag_roots,
-                    dragging_nodes,
-                    external_payload_id,
-                }),
-            ) if match preview.intent {
-                DropIntent::SpliceEdge { edge, .. } => {
-                    if receipt.full_resync {
-                        target.edge(edge).is_none()
-                    } else {
-                        receipt.delta.removed_edges.contains(&edge)
-                    }
+            effects.drop_handled = true;
+            let result = match batch.validate(target) {
+                Err(err) => {
+                    // An invalid spatial request must never reach a host fallback.
+                    effects.events.retain(|event| {
+                        !matches!(
+                            event,
+                            CanvasEvent::DropRequested { .. }
+                                | CanvasEvent::BranchesDetached { .. }
+                        )
+                    });
+                    self.report_outcome(effects, ApplyOutcome::Rejected(err));
+                    return;
                 }
-                DropIntent::MergeInto { .. } => has_domain_changes,
-                _ => true,
-            } =>
-            {
-                Some(CanvasEvent::DropCommitted {
+                Ok(()) => on_drop(
+                    target,
+                    DropRequest::new(
+                        *preview,
+                        drag_roots.clone(),
+                        dragging_nodes.clone(),
+                        *drag_delta,
+                        *raw_delta,
+                        external_payload_id.clone(),
+                        batch.clone(),
+                    ),
+                ),
+            };
+            let (outcome, completed) = match result {
+                DropCommitOutcome::Unhandled if external_payload_id.is_some() => {
+                    effects.drop_handled = false;
+                    (ApplyOutcome::Noop, false)
+                }
+                DropCommitOutcome::Unhandled => {
+                    let outcome = self.submit_batch(target, &batch);
+                    let done = matches!(
+                        &outcome, ApplyOutcome::Applied(receipt)
+                            if semantic_drop(target, preview.intent, receipt, false)
+                    );
+                    (outcome, done)
+                }
+                DropCommitOutcome::Committed {
+                    receipt,
+                    semantic_completed,
+                } => {
+                    self.sync_receipt(target, &receipt);
+                    (ApplyOutcome::Applied(receipt), semantic_completed)
+                }
+                DropCommitOutcome::Noop => (ApplyOutcome::Noop, false),
+                DropCommitOutcome::Rejected(error) => (ApplyOutcome::Rejected(error), false),
+            };
+            if completed {
+                committed = Some(CanvasEvent::DropCommitted {
                     preview: *preview,
                     drag_roots: drag_roots.clone(),
                     dragging_nodes: dragging_nodes.clone(),
                     external_payload_id: external_payload_id.clone(),
-                })
+                });
             }
-            _ => None,
+            outcome
+        } else {
+            self.submit_batch(target, &batch)
         };
-        effects.events.retain_mut(|event| {
-            let CanvasEvent::EdgesCut { edges } = event else {
-                return true;
-            };
-            let ApplyOutcome::Applied(receipt) = &outcome else {
-                return false;
-            };
-            edges.retain(|edge| {
-                if receipt.full_resync {
-                    target.edge(*edge).is_none()
-                } else {
-                    receipt.delta.removed_edges.contains(edge)
-                }
-            });
-            !edges.is_empty()
+        effects.events.retain_mut(|event| match event {
+            CanvasEvent::EdgesCut { edges } => {
+                let ApplyOutcome::Applied(receipt) = &outcome else {
+                    return false;
+                };
+                edges.retain(|edge| {
+                    if receipt.full_resync {
+                        target.edge(*edge).is_none()
+                    } else {
+                        receipt.delta.removed_edges.contains(edge)
+                    }
+                });
+                !edges.is_empty()
+            }
+            CanvasEvent::BranchesDetached { nodes } => {
+                nodes.retain(|&id| target.node(id).is_some_and(|n| n.branch_parent.is_none()));
+                matches!(outcome, ApplyOutcome::Applied(_)) && !nodes.is_empty()
+            }
+            _ => true,
         });
         effects.events.extend(committed);
         self.report_outcome(effects, outcome);
@@ -193,18 +276,27 @@ impl CanvasEngine {
     }
 
     fn sync_receipt<S: GraphSource + ?Sized>(&mut self, target: &S, receipt: &ChangeReceipt) {
-        if self.document != Some(target.source_id()) || receipt.document != target.source_id() {
+        let current = DocumentStamp::from_source(target);
+        if self.document != Some(current.id) {
             self.sync(target);
-        } else {
-            if receipt.full_resync {
-                self.view.resync_graph(target);
-            } else {
-                self.view.sync_delta(target, &receipt.delta);
-            }
-            self.spatial_stamp = Some(DocumentStamp::from_source(target).spatial_key());
-            self.invalidate_frame();
-            self.prune_transients(target);
+            return;
         }
+        self.prune_layout_roots(target);
+        let continuous = !receipt.full_resync
+            && receipt.document == current.id
+            && current.revisions == Some(receipt.revisions)
+            && receipt.base_revisions.is_some_and(|base| {
+                self.spatial_stamp == Some((current.id, Some(base.spatial_key())))
+            });
+        if continuous {
+            self.view.sync_delta(target, &receipt.delta);
+        } else {
+            self.view.resync_graph(target);
+        }
+        self.spatial_stamp = Some(current.spatial_key());
+        self.refresh_drop_preview(target);
+        self.invalidate_frame();
+        self.prune_transients(target);
     }
 
     pub(super) fn report_outcome(&self, effects: &mut CanvasEffects, outcome: ApplyOutcome) {
@@ -224,6 +316,8 @@ impl CanvasEngine {
         undo: bool,
     ) -> CanvasEffects {
         let mut effects = self.cancel_gesture();
+        self.clear_view_layout_overrides(None, false);
+        self.layout_animator.clear();
         let outcome = if if undo { target.undo() } else { target.redo() } {
             let receipt = ChangeReceipt::new(
                 target.source_id(),

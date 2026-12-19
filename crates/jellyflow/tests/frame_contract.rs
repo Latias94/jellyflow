@@ -30,7 +30,9 @@ fn semantic_merge_rejects_a_moved_target_before_the_hook() {
     let a = graph.add_node(Node::new("a", CanvasPoint::new(80.0, 200.0), ()));
     let b = graph.add_node(Node::new("b", CanvasPoint::new(430.0, 200.0), ()));
     let mut store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::new(jellyflow::CanvasProfile::mindmap());
+    let mut profile = jellyflow::CanvasProfile::mindmap();
+    profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
+    let mut engine = CanvasEngine::new(profile);
     let sample = |x, time| {
         PointerSample::new(
             ViewPoint::new(x, 260.0),

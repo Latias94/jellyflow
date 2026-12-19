@@ -209,6 +209,27 @@ impl CanvasEngine {
                     .map_or_else(CanvasEffects::default, |port| {
                         self.node_press(target, port.node, sample, selection, editing_here)
                     }),
+                HitTarget::StructuralBranch(child) if !connect_tool && !connection_active => {
+                    // Only the start of the interactive path is a reconnect handle.
+                    // For fork routes this is the fork, never the shared trunk.
+                    let can_reparent = target
+                        .node(child)
+                        .is_some_and(|n| policy.node_draggable(&n))
+                        && self
+                            .hit_plan
+                            .as_ref()
+                            .and_then(|plan| plan.branch_parent_handle(&self.view, child))
+                            .is_some_and(|handle| {
+                                sample.view_pos.distance_to(handle)
+                                    <= profile.scene.handle_hit_radius_px
+                            });
+                    self.pointer = Some(HeldPointer::Branch {
+                        child,
+                        start: sample.view_pos,
+                        can_reparent,
+                    });
+                    CanvasEffects::default()
+                }
                 HitTarget::Edge(edge)
                     if !connect_tool
                         && !connection_active
@@ -333,6 +354,13 @@ impl CanvasEngine {
                     };
                 }
             }
+            Some(HeldPointer::Branch { can_reparent, .. }) => {
+                return CanvasEffects {
+                    consumed: true,
+                    redraw: can_reparent,
+                    ..CanvasEffects::default()
+                };
+            }
             Some(HeldPointer::EdgeClick(_)) => {
                 return CanvasEffects {
                     consumed: true,
@@ -390,7 +418,7 @@ impl CanvasEngine {
         }
         self.set_viewport_size(sample.viewport_size);
         self.clicks.moved(sample);
-        let hit = if self.clicks.is_pressed() {
+        let hit = if self.clicks.is_pressed() || matches!(pointer, HeldPointer::Branch { .. }) {
             self.input_hit(target, sample.view_pos, ctx).0
         } else {
             HitTarget::Background
@@ -404,6 +432,44 @@ impl CanvasEngine {
                     let hit = self.input_hit(target, start.view_pos, ctx).0;
                     (self.context_menu(hit, start.view_pos), false)
                 }
+            }
+            HeldPointer::Branch {
+                child,
+                start,
+                can_reparent,
+            } => {
+                let mut effects = CanvasEffects::default();
+                if self.view.structural_route(child).is_some() {
+                    let dragging = start.distance_to(sample.view_pos)
+                        >= self.profile().gestures.connection_drag_threshold_px;
+                    if !dragging && hit == HitTarget::StructuralBranch(child) {
+                        let mode = self.profile().bindings.selection_mode(sample.modifiers);
+                        self.view.selection.select_structural_branch(child, mode);
+                    } else if dragging
+                        && can_reparent
+                        && let HitTarget::Node(parent) = hit
+                        && !target.policy().is_read_only()
+                        && parent != child
+                        && !self.view.ancestors(parent).contains(&child)
+                        && target.node(child).is_some_and(|n| {
+                            n.branch_parent != Some(parent) && target.policy().node_draggable(&n)
+                        })
+                    {
+                        let order = self
+                            .view
+                            .branch_children(Some(parent))
+                            .last()
+                            .and_then(|&id| target.node(id))
+                            .map_or(0, |n| n.sibling_order.saturating_add(10));
+                        effects.batch = ChangeBatch::new(vec![GraphChange::ReparentBranch {
+                            node: child,
+                            parent: Some(parent),
+                            sibling_order: order,
+                            side: Some(crate::BranchSide::Auto),
+                        }]);
+                    }
+                }
+                (effects, false)
             }
             HeldPointer::EdgeClick(_) => (CanvasEffects::default(), true),
             HeldPointer::Gesture(_) => self.release_machine(target, sample, ctx),

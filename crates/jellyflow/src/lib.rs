@@ -39,9 +39,9 @@ pub use input::{
 };
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, ChangeOrigin, ChildDropZoneMode,
-    ConnectionPreview, CursorHint, DragSubject, DropIntent, DropMergeMode, DropPolicy, DropPreview,
-    DropSideBadge, EdgeBendPreview, InteractionPresentation, NodeResizePreview, ResizeHandle,
-    ToolMode, WireDrop, evaluate_drop_zone, fit_container_rect,
+    ConnectionPreview, CursorHint, DragSubject, DropCommitOutcome, DropIntent, DropMergeMode,
+    DropPolicy, DropPreview, DropRequest, DropSideBadge, EdgeBendPreview, InteractionPresentation,
+    NodeResizePreview, ResizeHandle, ToolMode, WireDrop, evaluate_drop_zone, fit_container_rect,
 };
 pub use model::{
     AxisSize, BranchAxes, BranchAxis, BranchLayoutMode, BranchSide, Edge, EdgeAnchor, EdgeEndpoint,
@@ -69,9 +69,9 @@ pub use routing::{
 };
 pub use scene::{
     BendHandleItem, CanvasHitTarget, EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef,
-    FramePlan, HitPlan, HitTarget, MiniMapNodeRect, MiniMapOptions, MiniMapProjection,
-    MiniMapScene, MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod,
-    NodeMeasurement, OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions,
+    ForkTrunkPaintItem, FramePlan, HitPlan, HitTarget, MiniMapNodeRect, MiniMapOptions,
+    MiniMapProjection, MiniMapScene, MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem,
+    NodeLod, NodeMeasurement, OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions,
     RenderLayoutPlan, ResizeHandleItem, build_minimap_scene,
 };
 pub use spatial::HierarchicalSpatialIndex;
@@ -82,8 +82,9 @@ pub use store::{
     MergeTopologyReport, NodeFacts, PasteOutcome, PortFacts, StoreError, TransactionSource,
 };
 pub use view::{
-    CachedEdgeRoute, CanvasView, EmphasisMode, MeasuredPort, MeasurementKind, NodeEmphasis,
-    OutlineRow, PortGeometry, Selection, SelectionMode, SubgraphReach, ViewState,
+    CachedEdgeRoute, CachedStructuralRoute, CanvasView, EmphasisMode, MeasuredPort,
+    MeasurementKind, NodeEmphasis, OutlineRow, PortGeometry, Selection, SelectionMode,
+    SubgraphReach, ViewState,
 };
 pub use viewport::{
     CameraCurve, PanInertia, TranslateExtent, ViewportAnimator, ViewportBookmark,
