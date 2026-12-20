@@ -184,7 +184,7 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
     let [.., Shape::Circle(ring), Shape::Path(diamond)] = shapes.as_slice() else {
         panic!("missing open markers")
     };
-    assert_eq!(ring.center, pos2(140., 150.));
+    assert_eq!(ring.center, pos2(147.6, 150.));
     assert_eq!(ring.radius, 7.6);
     assert_eq!(ring.fill, bg);
     assert_eq!(ring.stroke, Stroke::new(3.2, Color32::RED));
@@ -192,9 +192,9 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
         diamond.points,
         [
             pos2(340., 150.),
-            pos2(322., 158.),
-            pos2(308., 150.),
-            pos2(322., 142.)
+            pos2(328.5, 158.),
+            pos2(317., 150.),
+            pos2(328.5, 142.)
         ]
     );
     assert_eq!(diamond.fill, bg);
@@ -222,7 +222,7 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
         for ((shape, color), x) in shapes[shapes.len() - 2..]
             .iter()
             .zip(colors)
-            .zip([140., 340.])
+            .zip([143., 337.])
         {
             let Shape::LineSegment { points, stroke } = shape else {
                 panic!("missing bar")

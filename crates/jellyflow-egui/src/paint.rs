@@ -665,16 +665,25 @@ impl EdgePainter {
         } else {
             0.0
         };
-        let has_visible_geometry = ribbon::paint(
-            shapes,
-            self.clip,
-            &segments,
-            &ink,
-            start..end,
-            phase,
-            labels,
-            self.projection.rect.min,
-        );
+        let raw_scale = ink.style.marker_scale.unwrap_or(1.0);
+        let zoom = self.projection.viewport.zoom;
+        let source_kind = ink.style.source_marker.unwrap_or(ink.markers[0]);
+        let target_kind = ink.style.target_marker.unwrap_or(ink.markers[1]);
+        let source_metrics = jellyflow::marker_metrics(source_kind, zoom, raw_scale);
+        let target_metrics = jellyflow::marker_metrics(target_kind, zoom, raw_scale);
+        let shaft_start = start + f64::from(source_metrics.shaft_trim_px);
+        let shaft_end = end - f64::from(target_metrics.shaft_trim_px);
+        let has_visible_geometry = shaft_start < shaft_end
+            && ribbon::paint(
+                shapes,
+                self.clip,
+                &segments,
+                &ink,
+                shaft_start..shaft_end,
+                phase,
+                labels,
+                self.projection.rect.min,
+            );
         let animated = moving
             && has_visible_geometry
             && (ink.start.a() > 0
@@ -682,55 +691,53 @@ impl EdgePainter {
                 || ink
                     .halo
                     .is_some_and(|h| h.color.a() > 0 && h.width_px.is_finite() && h.width_px > 0.));
-        let scale = ink.style.marker_scale.unwrap_or(1.0);
-        if !scale.is_finite() || scale <= 0.0 {
+        if !source_metrics.is_visible() && !target_metrics.is_visible() {
             return animated;
         }
-        for (index, mut remaining, color, kind) in [
+        let view_segments: Vec<_> = segments
+            .iter()
+            .map(|&(a, b, len)| (ViewPoint::new(a.x, a.y), ViewPoint::new(b.x, b.y), len))
+            .collect();
+        for (from_start, tip_dist, color, kind, metrics) in [
             (
-                0,
+                true,
                 start,
                 ink.style
                     .source_marker_color
                     .or(ink.marker_color)
                     .unwrap_or(ink.start),
-                ink.style.source_marker,
+                source_kind,
+                source_metrics,
             ),
             (
-                1,
-                target_backoff,
+                false,
+                end,
                 ink.style
                     .target_marker_color
                     .or(ink.marker_color)
                     .unwrap_or(ink.end),
-                ink.style.target_marker,
+                target_kind,
+                target_metrics,
             ),
         ] {
-            let kind = kind.unwrap_or(ink.markers[index]);
-            if kind == EdgeMarkerKind::None {
+            if !metrics.is_visible() {
                 continue;
             }
-            // Walk across short flattened segments to find the trimmed endpoint tangent.
-            for i in 0..segments.len() {
-                let (a, b, len) = segments[if index == 0 {
-                    i
-                } else {
-                    segments.len() - 1 - i
-                }];
-                if remaining <= len {
-                    let (tip, inside) = if index == 0 { (a, b) } else { (b, a) };
-                    shapes.extend(marker(
-                        self.clip,
-                        kind,
-                        segment_point(tip, inside, remaining / len),
-                        tip - inside,
-                        color,
-                        scale,
-                        self.appearance.theme.background,
-                    ));
-                    break;
-                }
-                remaining -= len;
+            if let Some(pose) = jellyflow::sample_polyline_marker_pose(
+                &view_segments,
+                start,
+                end,
+                tip_dist,
+                from_start,
+                metrics,
+            ) {
+                shapes.extend(marker(
+                    self.clip,
+                    kind,
+                    pose,
+                    color,
+                    self.appearance.theme.background,
+                ));
             }
         }
         animated
@@ -848,49 +855,50 @@ fn clip_segment(from: Pos2, to: Pos2, rect: Rect) -> Option<(f64, f64)> {
 fn marker(
     clip: Rect,
     kind: EdgeMarkerKind,
-    tip: Pos2,
-    direction: Vec2,
+    pose: jellyflow::MarkerPose,
     color: Color32,
-    scale: f32,
     bg_fill: Color32,
 ) -> Option<Shape> {
-    if kind == EdgeMarkerKind::None || !clip.expand(17.0 * scale).contains(tip) {
+    let m = pose.metrics;
+    let tip = pos2(pose.tip.x, pose.tip.y);
+    if kind == EdgeMarkerKind::None || !m.is_visible() || !clip.expand(17.0 * m.scale).contains(tip)
+    {
         return None;
     }
-    let unit = direction.normalized() * scale;
-    let back = tip - unit * 9.0;
-    let wing = vec2(-unit.y, unit.x) * 4.0;
+    let dir = vec2(pose.direction.x, pose.direction.y);
+    let perp = vec2(-dir.y, dir.x);
+    let back = tip - dir * m.length_px;
+    let wing = perp * m.wing_px;
+    let inset_center = pose.inset_center();
+    let center = pos2(inset_center.x, inset_center.y);
     let shape = match kind {
         EdgeMarkerKind::Arrow => Shape::line(
             vec![back + wing, tip, back - wing],
-            Stroke::new(1.6 * scale, color),
+            Stroke::new(1.6 * m.scale, color),
         ),
         EdgeMarkerKind::ArrowClosed => {
             Shape::convex_polygon(vec![tip, back + wing, back - wing], color, Stroke::NONE)
         }
-        EdgeMarkerKind::Circle => Shape::circle_filled(tip - unit * 3.5, 3.5 * scale, color),
+        EdgeMarkerKind::Circle => Shape::circle_filled(center, m.radius_px, color),
         EdgeMarkerKind::CircleOpen => Shape::Circle(egui::epaint::CircleShape {
-            center: tip,
-            radius: 3.8 * scale,
+            center,
+            radius: m.radius_px,
             fill: bg_fill,
-            stroke: Stroke::new(1.6 * scale, color),
+            stroke: Stroke::new(1.6 * m.scale, color),
         }),
         EdgeMarkerKind::Diamond | EdgeMarkerKind::DiamondOpen => {
+            let mid = tip - dir * (m.length_px * 0.5);
             let (fill, stroke) = if kind == EdgeMarkerKind::DiamondOpen {
-                (bg_fill, Stroke::new(1.5 * scale, color))
+                (bg_fill, Stroke::new(1.5 * m.scale, color))
             } else {
                 (color, Stroke::NONE)
             };
-            Shape::convex_polygon(
-                vec![tip, back + wing, back - unit * 7.0, back - wing],
-                fill,
-                stroke,
-            )
+            Shape::convex_polygon(vec![tip, mid + wing, back, mid - wing], fill, stroke)
         }
-        EdgeMarkerKind::Bar => {
-            let perp = vec2(-unit.y, unit.x) * 5.2;
-            Shape::line_segment([tip + perp, tip - perp], Stroke::new(1.8 * scale, color))
-        }
+        EdgeMarkerKind::Bar => Shape::line_segment(
+            [center + wing, center - wing],
+            Stroke::new(1.8 * m.scale, color),
+        ),
         _ => return None,
     };
     Some(shape)

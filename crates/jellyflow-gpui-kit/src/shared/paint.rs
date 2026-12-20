@@ -965,45 +965,131 @@ impl Wire {
         } else {
             half_width
         };
-        let knockout = self
-            .style
-            .label_knockout_padding_px
-            .filter(|pad| !labels.is_empty() && pad.is_finite() && *pad >= 0.)
-            .map(|pad| {
-                let margin = pad + half_width + halo_width + allowance + 1.;
-                let rects: Vec<_> = labels
-                    .iter()
-                    .map(|r| {
-                        ViewRect::new(
-                            ViewPoint::new(r.origin.x - margin, r.origin.y - margin),
-                            ViewSize::new(r.size.width + 2. * margin, r.size.height + 2. * margin),
-                        )
-                    })
-                    .collect();
-                let segments =
-                    screen_segments(Point::default(), viewport, path).unwrap_or_default();
-                KnockoutStroke::new(bounds.origin, &segments, &rects)
-            });
-        let visible = knockout.as_ref().map_or_else(
-            || edge_intersects_bounds(bounds, viewport, path, max_width),
-            |stroke| stroke.intersects(bounds.dilate(px((max_width + halo_width) * 0.5))),
-        );
         let source = self.style.source_marker.unwrap_or(self.source_marker);
         let target = self.style.target_marker.unwrap_or(self.target_marker);
-        let endpoint = |anchor| {
-            let sample = path.sample(anchor).ok()?;
-            Some((
-                canvas_to_window(bounds.origin, viewport, sample.point)?,
-                sample.tangent,
-            ))
+        let raw_scale = positive(self.style.marker_scale).unwrap_or(1.0);
+        let source_metrics = jellyflow::marker_metrics(source, viewport.zoom, raw_scale);
+        let target_metrics = jellyflow::marker_metrics(target, viewport.zoom, raw_scale);
+        let marker_segments = (source_metrics.is_visible() || target_metrics.is_visible())
+            .then(|| {
+                screen_segments(bounds.origin, viewport, path).map(|segs| {
+                    let total: f64 = segs.iter().map(|s| s.2).sum();
+                    let view_segs: Vec<_> = segs
+                        .into_iter()
+                        .map(|(a, b, len)| {
+                            (
+                                ViewPoint::new(a.x.as_f32(), a.y.as_f32()),
+                                ViewPoint::new(b.x.as_f32(), b.y.as_f32()),
+                                len,
+                            )
+                        })
+                        .collect();
+                    (view_segs, total)
+                })
+            })
+            .flatten();
+        let fallback_pose =
+            |anchor, flip: bool, backoff: f32, metrics: jellyflow::MarkerMetrics| {
+                let sample = path.sample(anchor).ok()?;
+                let tip_win = canvas_to_window(bounds.origin, viewport, sample.point)?;
+                let mut tip = ViewPoint::new(tip_win.x.as_f32(), tip_win.y.as_f32());
+                if backoff > 0.0 {
+                    tip.x -= sample.tangent.x * backoff;
+                    tip.y -= sample.tangent.y * backoff;
+                }
+                let dir = if flip {
+                    ViewPoint::new(-sample.tangent.x, -sample.tangent.y)
+                } else {
+                    ViewPoint::new(sample.tangent.x, sample.tangent.y)
+                };
+                Some(jellyflow::MarkerPose::new(tip, dir, metrics))
+            };
+        let start = source_metrics
+            .is_visible()
+            .then(|| {
+                marker_segments
+                    .as_ref()
+                    .and_then(|(segs, total)| {
+                        jellyflow::sample_polyline_marker_pose(
+                            segs,
+                            0.0,
+                            *total,
+                            0.0,
+                            true,
+                            source_metrics,
+                        )
+                    })
+                    .or_else(|| fallback_pose(EdgePathAnchor::Source, true, 0.0, source_metrics))
+            })
+            .flatten();
+        let end = target_metrics
+            .is_visible()
+            .then(|| {
+                let backoff = self.target_marker_backoff.max(0.0);
+                marker_segments
+                    .as_ref()
+                    .and_then(|(segs, total)| {
+                        jellyflow::sample_polyline_marker_pose(
+                            segs,
+                            0.0,
+                            *total,
+                            (*total - f64::from(backoff)).max(0.0),
+                            false,
+                            target_metrics,
+                        )
+                    })
+                    .or_else(|| {
+                        fallback_pose(EdgePathAnchor::Target, false, backoff, target_metrics)
+                    })
+            })
+            .flatten();
+        let source_trim = source_metrics.shaft_trim_px;
+        let target_trim = target_metrics.shaft_trim_px;
+        let shaft_trimmed;
+        let shaft_path = if source_trim > 0.0 || target_trim > 0.0 {
+            match trim_path(path, viewport.zoom, source_trim, target_trim) {
+                Some(shortened) => {
+                    shaft_trimmed = shortened;
+                    Some(&shaft_trimmed)
+                }
+                None => None,
+            }
+        } else {
+            Some(path)
         };
-        let start = (source != EdgeMarkerKind::None)
-            .then(|| endpoint(EdgePathAnchor::Source))
-            .flatten();
-        let end = (target != EdgeMarkerKind::None)
-            .then(|| endpoint(EdgePathAnchor::Target))
-            .flatten();
+        let knockout = shaft_path.and_then(|shaft_path| {
+            self.style
+                .label_knockout_padding_px
+                .filter(|pad| !labels.is_empty() && pad.is_finite() && *pad >= 0.)
+                .map(|pad| {
+                    let margin = pad + half_width + halo_width + allowance + 1.;
+                    let rects: Vec<_> = labels
+                        .iter()
+                        .map(|r| {
+                            ViewRect::new(
+                                ViewPoint::new(r.origin.x - margin, r.origin.y - margin),
+                                ViewSize::new(
+                                    r.size.width + 2. * margin,
+                                    r.size.height + 2. * margin,
+                                ),
+                            )
+                        })
+                        .collect();
+                    let segments =
+                        screen_segments(Point::default(), viewport, shaft_path).unwrap_or_default();
+                    KnockoutStroke::new(bounds.origin, &segments, &rects)
+                })
+        });
+        let visible = shaft_path.is_some_and(|shaft_path| {
+            knockout.as_ref().map_or_else(
+                || edge_intersects_bounds(bounds, viewport, shaft_path, max_width),
+                |stroke| stroke.intersects(bounds.dilate(px((max_width + halo_width) * 0.5))),
+            )
+        });
         let stroke = |extra: f32, color: Hsla, gradient: Option<Hsla>, window: &mut Window| {
+            let Some(path) = shaft_path else {
+                return;
+            };
             let width = (self.width + extra).min(MAX_STROKE_WIDTH_PX);
             let phase = self.phase;
             let dash = self.dash;
@@ -1075,14 +1161,11 @@ impl Wire {
             stroke(halo.width_px, halo.color, None, window);
         }
         stroke(0.0, self.color, self.target, window);
-        let scale = viewport.zoom.sqrt().clamp(0.75, 1.35)
-            * positive(self.style.marker_scale).unwrap_or(1.0);
-        if source != EdgeMarkerKind::None
-            && let Some((tip, dir)) = start
+        if source_metrics.is_visible()
+            && let Some(pose) = start
         {
             paint_marker(
-                tip,
-                (-dir.x, -dir.y),
+                pose,
                 source,
                 self.style
                     .source_marker_color
@@ -1090,20 +1173,15 @@ impl Wire {
                     .unwrap_or(self.color),
                 self.bg_fill,
                 self.width,
-                scale,
                 cap,
                 window,
             );
         }
-        if target != EdgeMarkerKind::None
-            && let Some((mut tip, dir)) = end
+        if target_metrics.is_visible()
+            && let Some(pose) = end
         {
-            let backoff = self.target_marker_backoff.max(0.0);
-            tip.x -= px(dir.x * backoff);
-            tip.y -= px(dir.y * backoff);
             paint_marker(
-                tip,
-                (dir.x, dir.y),
+                pose,
                 target,
                 self.style
                     .target_marker_color
@@ -1112,7 +1190,6 @@ impl Wire {
                     .unwrap_or(self.color),
                 self.bg_fill,
                 self.end_width.unwrap_or(self.width),
-                scale,
                 cap,
                 window,
             );
@@ -1605,34 +1682,35 @@ fn clip_segment_to_bounds(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_marker(
-    tip: Point<Pixels>,
-    dir: (f32, f32),
+    pose: jellyflow::MarkerPose,
     kind: EdgeMarkerKind,
     color: Hsla,
     bg_fill: Hsla,
     stroke_width: f32,
-    scale: f32,
     cap: StrokeCap,
     window: &mut Window,
 ) {
-    let len = dir.0.hypot(dir.1);
-    if len <= 1e-4 {
+    let m = pose.metrics;
+    if !m.is_visible() {
         return;
     }
-    let ux = dir.0 / len;
-    let uy = dir.1 / len;
+    let tip = point(px(pose.tip.x), px(pose.tip.y));
+    let ux = pose.direction.x;
+    let uy = pose.direction.y;
     let nx = -uy;
     let ny = ux;
+    let inset = pose.inset_center();
+    let center = point(px(inset.x), px(inset.y));
 
     match kind {
         EdgeMarkerKind::Circle | EdgeMarkerKind::CircleOpen => {
-            let radius = 3.8 * scale;
+            let radius = m.radius_px;
             let bounds = Bounds::new(
-                point(tip.x - px(radius), tip.y - px(radius)),
+                point(center.x - px(radius), center.y - px(radius)),
                 size(px(radius * 2.0), px(radius * 2.0)),
             );
             let circle = if kind == EdgeMarkerKind::CircleOpen {
-                let stroke_w = stroke_width.clamp(1.4 * scale, radius * 0.6);
+                let stroke_w = stroke_width.clamp(1.4 * m.scale, radius * 0.6);
                 fill(bounds, bg_fill)
                     .border_widths(px(stroke_w))
                     .border_color(color)
@@ -1642,9 +1720,9 @@ fn paint_marker(
             window.paint_quad(circle.corner_radii(px(radius)));
         }
         EdgeMarkerKind::Diamond | EdgeMarkerKind::DiamondOpen => {
-            let half_l = 5.5 * scale;
-            let half_w = 3.8 * scale;
-            let back = point(tip.x - px(ux * half_l * 2.0), tip.y - px(uy * half_l * 2.0));
+            let half_l = m.length_px * 0.5;
+            let half_w = m.wing_px;
+            let back = point(tip.x - px(ux * m.length_px), tip.y - px(uy * m.length_px));
             let mid_x = tip.x - px(ux * half_l);
             let mid_y = tip.y - px(uy * half_l);
             let left = point(mid_x - px(nx * half_w), mid_y - px(ny * half_w));
@@ -1661,30 +1739,28 @@ fn paint_marker(
             };
             if kind == EdgeMarkerKind::DiamondOpen {
                 diamond(PathBuilder::fill(), bg_fill);
-                diamond(stroke_builder(stroke_width.max(1.4 * scale), cap), color);
+                diamond(stroke_builder(stroke_width.max(1.4 * m.scale), cap), color);
             } else {
                 diamond(PathBuilder::fill(), color);
             }
         }
         EdgeMarkerKind::Bar => {
-            let half = 5.2 * scale;
-            let mut builder = stroke_builder(stroke_width.max(1.6 * scale), cap);
-            builder.move_to(point(tip.x - px(nx * half), tip.y - px(ny * half)));
-            builder.line_to(point(tip.x + px(nx * half), tip.y + px(ny * half)));
+            let half = m.wing_px;
+            let mut builder = stroke_builder(stroke_width.max(1.6 * m.scale), cap);
+            builder.move_to(point(center.x - px(nx * half), center.y - px(ny * half)));
+            builder.line_to(point(center.x + px(nx * half), center.y + px(ny * half)));
             if let Ok(path) = builder.build() {
                 window.paint_path(path, color);
             }
         }
         EdgeMarkerKind::Arrow => {
-            let length = 9.5 * scale;
-            let wing = 4.8 * scale;
             let left = point(
-                tip.x - px(ux * length - nx * wing),
-                tip.y - px(uy * length - ny * wing),
+                tip.x - px(ux * m.length_px - nx * m.wing_px),
+                tip.y - px(uy * m.length_px - ny * m.wing_px),
             );
             let right = point(
-                tip.x - px(ux * length + nx * wing),
-                tip.y - px(uy * length + ny * wing),
+                tip.x - px(ux * m.length_px + nx * m.wing_px),
+                tip.y - px(uy * m.length_px + ny * m.wing_px),
             );
             let mut builder = stroke_builder(stroke_width, cap);
             builder.move_to(left);
@@ -1695,15 +1771,13 @@ fn paint_marker(
             }
         }
         EdgeMarkerKind::ArrowClosed => {
-            let length = 10.5 * scale;
-            let wing = 5.0 * scale;
             let left = point(
-                tip.x - px(ux * length - nx * wing),
-                tip.y - px(uy * length - ny * wing),
+                tip.x - px(ux * m.length_px - nx * m.wing_px),
+                tip.y - px(uy * m.length_px - ny * m.wing_px),
             );
             let right = point(
-                tip.x - px(ux * length + nx * wing),
-                tip.y - px(uy * length + ny * wing),
+                tip.x - px(ux * m.length_px + nx * m.wing_px),
+                tip.y - px(uy * m.length_px + ny * m.wing_px),
             );
             let mut builder = PathBuilder::fill();
             builder.move_to(tip);

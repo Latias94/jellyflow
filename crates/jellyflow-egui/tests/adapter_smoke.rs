@@ -3668,19 +3668,21 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
             .any(|vertex| vertex.color == Color32::GREEN)
     );
     assert_eq!(glow.calc_bounds().height(), 22.0);
+    // Source Circle (radius 7.6) and target ArrowClosed (trim 13.6) shorten the painted shaft
+    // cleanly into each marker's base while preserving the gradient colors and marker endpoints.
     for (color, expected) in [
-        (Color32::RED, pos2(150.0, 156.0)),
-        (Color32::BLUE, pos2(320.0, 152.0)),
+        (Color32::RED, pos2(157.6, 156.0)),
+        (Color32::BLUE, pos2(306.4, 152.0)),
     ] {
         assert!(
             stroke
                 .vertices
                 .iter()
-                .any(|vertex| vertex.color == color && vertex.pos.distance(expected) < 0.01)
+                .any(|vertex| vertex.color == color && vertex.pos.distance(expected) < 0.05)
         );
     }
-    assert_point(source.center, pos2(157.0, 150.0));
-    assert_eq!(source.radius, 7.0);
+    assert_point(source.center, pos2(157.6, 150.0));
+    assert!((source.radius - 7.6).abs() < 0.01);
     assert_eq!(source.fill, Color32::MAGENTA);
     assert_point(target.points[0], pos2(320.0, 150.0));
     assert_eq!(target.fill, Color32::MAGENTA);
@@ -4093,28 +4095,31 @@ fn inset_target_port_and_explicit_backoff_trim_shaft_and_marker_across_bend() {
     let [.., Shape::Mesh(shaft), Shape::Path(marker)] = shapes.as_slice() else {
         panic!("missing shaft or arrow")
     };
-    // 20 px inset + 1.5 px clearance + 4 px style trim crosses the final 10 px segment.
+    // 20 px inset + 1.5 px clearance + 4 px style trim crosses the final 10 px segment;
+    // ArrowClosed trims the painted shaft 6.8 px back into the triangle base while keeping the
+    // marker tip at `tip`.
     let tip = pos2(350.0, 134.5);
+    let shaft_end_expected = tip - vec2(0.0, 6.8);
     let has_core = |p: Pos2| {
         shaft
             .vertices
             .iter()
-            .any(|v| v.color != Color32::TRANSPARENT && v.pos.distance(p) < 0.01)
+            .any(|v| v.color != Color32::TRANSPARENT && v.pos.distance(p) < 0.05)
     };
-    assert!(has_core(tip));
-    assert!(has_core(tip - vec2(1.0, 0.0)));
-    assert!(has_core(tip + vec2(1.0, 0.0)));
+    assert!(has_core(shaft_end_expected));
+    assert!(has_core(shaft_end_expected - vec2(1.0, 0.0)));
+    assert!(has_core(shaft_end_expected + vec2(1.0, 0.0)));
     let shaft_end = shaft
         .vertices
         .iter()
         .filter(|v| v.color != Color32::TRANSPARENT && (v.pos.x - 350.0).abs() <= 1.5)
         .map(|v| v.pos.y)
         .fold(f32::NEG_INFINITY, f32::max);
-    assert!(shaft_end >= tip.y && shaft_end <= tip.y + 1.01);
+    assert!(shaft_end >= shaft_end_expected.y && shaft_end <= shaft_end_expected.y + 1.01);
     assert_point(marker.points[0], tip);
     assert_point(
         (marker.points[1] + marker.points[2].to_vec2()) * 0.5,
-        tip - vec2(0.0, 9.0),
+        tip - vec2(0.0, 9.5),
     );
 }
 

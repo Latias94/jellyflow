@@ -819,7 +819,9 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
             .expect("painted bracket endpoint");
         let center = marker.bounds.center();
         let scale = window.scale_factor();
-        assert!((center.x.as_f32() / scale - 504.).abs() < 1.);
+        // Circle target marker (radius 3.8 at zoom 1.0) sits tangentially inset along the
+        // brace tip arriving from spine x=552 to rim x=504 (center x = 504 + 3.8 = 507.8).
+        assert!((center.x.as_f32() / scale - 507.8).abs() < 1.);
         assert!((center.y.as_f32() / scale - 300.).abs() < 1.);
     });
     let pos = point(px(630.), px(200.));

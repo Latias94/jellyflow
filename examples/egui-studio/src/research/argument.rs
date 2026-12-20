@@ -94,18 +94,26 @@ pub(super) fn build() -> Diagram {
         VIOLET,
         None,
     );
-    for (from, to, text, c) in [
-        (a, thesis, "leads to", BLUE),
-        (b, thesis, "", BLUE),
-        (thesis, claim, "supports", GREEN),
-        (thesis, risk, "opposed by", ROSE),
-        (claim, data, "", GREEN),
-        (risk, reply, "rebutted by", ROSE),
-        (data, synthesis, "informs", GREEN),
-        (reply, synthesis, "", ROSE),
-        (reply, outlook, "", VIOLET),
+    for (from, to, text, c, src_ratio, dst_ratio) in [
+        (a, thesis, "leads to", BLUE, None, Some(0.32)),
+        (b, thesis, "", BLUE, None, Some(0.68)),
+        (thesis, claim, "supports", GREEN, Some(0.32), None),
+        (thesis, risk, "opposed by", ROSE, Some(0.68), None),
+        (claim, data, "", GREEN, None, None),
+        (risk, reply, "rebutted by", ROSE, None, None),
+        (data, synthesis, "informs", GREEN, None, Some(0.34)),
+        (reply, synthesis, "", ROSE, Some(0.34), Some(0.66)),
+        (reply, outlook, "", VIOLET, Some(0.66), None),
     ] {
         let mut link = wire(from, to, c);
+        if let Some(ratio) = src_ratio {
+            link.source_anchor =
+                jellyflow::EdgeAnchor::side_at(jellyflow::HandlePosition::Right, ratio);
+        }
+        if let Some(ratio) = dst_ratio {
+            link.target_anchor =
+                jellyflow::EdgeAnchor::side_at(jellyflow::HandlePosition::Left, ratio);
+        }
         if !text.is_empty() {
             link = link.with_label(text);
         }

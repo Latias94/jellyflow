@@ -66,10 +66,11 @@ pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
     EdgeFlattenOptions, EdgeHitTestOptions, EdgePath, EdgePathAnchor, EdgePathLabel,
     EdgePathSample, EdgePathSegment, EdgePosition, FlattenedEdgePath, ForkSpineSegments,
-    HandleBounds, PathCommand, bezier_edge_path, edge_path_contains_point, edge_path_distance,
-    flatten_edge_path, flattened_edge_distance, fork_spine_edge_path, fork_spine_segments,
-    handle_anchor_position, mindmap_branch_edge_path, orthogonal_edge_path, polyline_edge_path,
-    resolve_anchor_position, resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor,
+    HandleBounds, MarkerMetrics, MarkerPose, PathCommand, bezier_edge_path,
+    edge_path_contains_point, edge_path_distance, flatten_edge_path, flattened_edge_distance,
+    fork_spine_edge_path, fork_spine_segments, handle_anchor_position, marker_metrics,
+    mindmap_branch_edge_path, orthogonal_edge_path, polyline_edge_path, resolve_anchor_position,
+    resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor, sample_polyline_marker_pose,
     smoothstep_edge_path, straight_edge_path,
 };
 pub use scene::{
