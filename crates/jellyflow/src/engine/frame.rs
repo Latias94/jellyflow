@@ -83,6 +83,7 @@ impl CanvasEngine {
         self.last_frame_rev = Some(frame.frame_rev);
         self.hit_stamp = Some(self.frame_hit_stamp());
         self.saved_hits = Arc::default();
+        self.view.clear_drop_labels();
         if let Some(HeldPointer::Adornment { node, .. }) = self.pointer
             && !frame
                 .foreground_nodes
@@ -335,6 +336,8 @@ impl CanvasEngine {
         };
         plan.hits = Arc::new(hits);
         frame.hit_plan = plan.clone();
+        self.view
+            .set_drop_labels(&frame.hit_plan.hits, self.synced_revisions);
         if lost_hover {
             self.controller.on_pointer_leave();
             frame.presentation.hovered_part = None;
@@ -382,6 +385,7 @@ impl CanvasEngine {
 
     fn record_label_hit(&mut self, edge: EdgeId, index: usize, bounds: Option<ViewRect>) {
         let stamp = self.frame_hit_stamp();
+        self.view.clear_drop_labels();
         let hits = self
             .hit_plan
             .as_mut()
@@ -391,6 +395,7 @@ impl CanvasEngine {
             self.hit_stamp = Some(stamp);
         }
         Arc::make_mut(hits).push_label(edge, index, bounds);
+        self.view.set_drop_labels(hits, self.synced_revisions);
     }
 
     /// The latest hit plan, if the scene has not been invalidated since it was built.

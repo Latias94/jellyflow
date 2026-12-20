@@ -402,7 +402,10 @@ impl CanvasView {
         let Some(topology) = source.revisions().map(|r| r.topology) else {
             return self.compute_emphasis(source).map(std::sync::Arc::new);
         };
-        if let Some(entry) = self.emphasis_cache.0.read().unwrap().as_ref()
+        let cache = &self.emphasis_cache.0;
+        let guard = cache.read().unwrap_or_else(|err| err.into_inner());
+        if !cache.is_poisoned()
+            && let Some(entry) = guard.as_ref()
             && entry.document == document
             && entry.topology == topology
             && entry.selection == self.selection
@@ -410,8 +413,15 @@ impl CanvasView {
         {
             return entry.reach.clone();
         }
+        drop(guard);
         let reach = self.compute_emphasis(source).map(std::sync::Arc::new);
-        *self.emphasis_cache.0.write().unwrap() = Some(EmphasisEntry {
+        let mut guard = cache.write().unwrap_or_else(|err| {
+            let mut guard = err.into_inner();
+            *guard = None;
+            cache.clear_poison();
+            guard
+        });
+        *guard = Some(EmphasisEntry {
             document,
             topology,
             selection: self.selection.clone(),
@@ -651,5 +661,38 @@ impl CanvasView {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanvasPoint, Graph, GraphStore, Node};
+
+    #[test]
+    fn poisoned_emphasis_entry_is_rebuilt_before_reuse() {
+        let mut graph: Graph = Graph::new();
+        let node = graph.add_node(Node::new("card", CanvasPoint::default(), ()));
+        let store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        view.selection_mut()
+            .select_node(node, SelectionMode::Replace);
+        view.set_emphasis_mode(EmphasisMode::selection_neighborhood(1));
+        let original = view.cached_emphasis(&store).unwrap();
+        let cache = &view.emphasis_cache.0;
+        let interrupted = std::panic::catch_unwind(|| {
+            let mut guard = cache.write().unwrap();
+            guard.as_mut().unwrap().reach = None;
+            panic!("interrupted cache update");
+        });
+        assert!(interrupted.is_err() && cache.is_poisoned());
+        let rebuilt = view.cached_emphasis(&store).unwrap();
+        assert_eq!(rebuilt, original);
+        assert!(!cache.is_poisoned());
+        assert!(std::sync::Arc::ptr_eq(
+            &rebuilt,
+            &view.cached_emphasis(&store).unwrap()
+        ));
     }
 }

@@ -389,8 +389,7 @@ fn finish_drag<S: GraphSource + ?Sized>(
     dragging_nodes.sort_unstable();
     let mut changes = Vec::new();
     if delta != CanvasPoint::default()
-        && !drop_preview
-            .is_some_and(|preview| matches!(preview.intent, DropIntent::MergeInto { .. }))
+        && !drop_preview.is_some_and(|preview| preview.intent.is_host_only())
     {
         let moves: Vec<_> = origins
             .into_iter()
@@ -445,6 +444,7 @@ fn finish_drag<S: GraphSource + ?Sized>(
             }
             DropIntent::InsideContainer { .. }
             | DropIntent::MergeInto { .. }
+            | DropIntent::AttachToEdge { .. }
             | DropIntent::SpliceEdge { .. } => true,
             DropIntent::DetachBranch { .. } => {
                 primary_nodes

@@ -51,8 +51,9 @@ pub use interaction::ExternalDragSession;
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, ChangeOrigin, ChildDropZoneMode,
     ConnectionPreview, CursorHint, DragSubject, DropCommitOutcome, DropIntent, DropMergeMode,
-    DropPolicy, DropPreview, DropRequest, DropSideBadge, EdgeBendPreview, InteractionPresentation,
-    NodeResizePreview, ResizeHandle, ToolMode, WireDrop, evaluate_drop_zone, fit_container_rect,
+    DropPolicy, DropPreview, DropRequest, DropSideBadge, EdgeBendPreview, EdgeDropMode,
+    InteractionPresentation, NodeResizePreview, ResizeHandle, ToolMode, WireDrop,
+    evaluate_drop_zone, fit_container_rect,
 };
 pub use knockout::{knockout_polyline_spans, visible_segment_intervals_outside_rects};
 pub use model::{

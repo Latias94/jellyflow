@@ -455,6 +455,7 @@ impl super::DropIntent {
         match self {
             Self::Canvas { pos } | Self::DetachBranch { pos } => pos,
             Self::SpliceEdge { canvas_pos, .. } => canvas_pos,
+            Self::AttachToEdge { position, .. } => position,
             Self::InsideContainer { .. }
             | Self::AsChild { .. }
             | Self::InsertSibling { .. }
@@ -476,6 +477,23 @@ impl InteractionPresentation {
     pub fn is_edge_splice_target(&self, edge: crate::ViewEdgeId) -> bool {
         matches!(self.drop_preview.map(|p| p.intent), Some(super::DropIntent::SpliceEdge { edge: id, .. })
             if edge == crate::ViewEdgeId::Authored(id))
+    }
+
+    /// The authored relation and optional measured label receiving the drop.
+    #[must_use]
+    pub fn edge_attach_target(&self) -> Option<(EdgeId, Option<usize>)> {
+        match self.drop_preview?.intent {
+            super::DropIntent::AttachToEdge {
+                edge, label_slot, ..
+            } => Some((edge, label_slot)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_edge_attach_target(&self, edge: crate::ViewEdgeId) -> bool {
+        self.edge_attach_target()
+            .is_some_and(|(id, _)| edge == crate::ViewEdgeId::Authored(id))
     }
 
     /// Returns the hovered foreground adornment slot for `node`, if any.

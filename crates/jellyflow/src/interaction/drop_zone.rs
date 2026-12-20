@@ -43,6 +43,22 @@ pub enum ChildDropZoneMode {
     },
 }
 
+/// Controls what dropping onto an edge or its measured label proposes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeDropMode {
+    /// Disabled unless the legacy splice flag is set.
+    #[default]
+    Disabled,
+    /// Propose splitting the edge via [`DropIntent::SpliceEdge`].
+    Splice,
+    /// Attach a card or excerpt to the relation via [`DropIntent::AttachToEdge`].
+    Attach,
+    /// Attach on a measured label and splice on the wire itself.
+    AttachOnLabelSpliceOnWire,
+}
+
 /// Rules for resolving semantic drops. Probe distances are in screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -58,6 +74,10 @@ pub struct DropPolicy {
     pub enable_sibling_reorder: bool,
     pub enable_container_drop: bool,
     pub enable_edge_splice: bool,
+    #[serde(default)]
+    pub edge_drop_mode: EdgeDropMode,
+    /// Allow external excerpts to attach whenever the edge mode supports it.
+    pub external_allow_edge_attach: bool,
     pub edge_splice_radius_px: f32,
     pub single_node_reparent_only: bool,
     pub single_node_merge_only: bool,
@@ -85,6 +105,8 @@ impl Default for DropPolicy {
             enable_sibling_reorder: true,
             enable_container_drop: true,
             enable_edge_splice: false,
+            edge_drop_mode: EdgeDropMode::Disabled,
+            external_allow_edge_attach: true,
             edge_splice_radius_px: 18.0,
             single_node_reparent_only: false,
             single_node_merge_only: false,
@@ -92,6 +114,17 @@ impl Default for DropPolicy {
             gap_probe_margin_px: 48.0,
             external_allow_merge: true,
             external_child_zone: None,
+        }
+    }
+}
+
+impl DropPolicy {
+    /// Explicit modes take precedence over the legacy splice flag.
+    #[must_use]
+    pub const fn effective_edge_drop_mode(&self) -> EdgeDropMode {
+        match self.edge_drop_mode {
+            EdgeDropMode::Disabled if self.enable_edge_splice => EdgeDropMode::Splice,
+            mode => mode,
         }
     }
 }
@@ -148,6 +181,19 @@ pub enum DropIntent {
         edge: EdgeId,
         canvas_pos: CanvasPoint,
     },
+    /// Attach a dragged card or external excerpt to an authored relation without splitting it.
+    AttachToEdge {
+        edge: EdgeId,
+        /// The measured label slot, or `None` for the wire itself.
+        label_slot: Option<usize>,
+        position: CanvasPoint,
+    },
+}
+
+impl DropIntent {
+    pub(crate) fn is_host_only(self) -> bool {
+        matches!(self, Self::MergeInto { .. } | Self::AttachToEdge { .. })
+    }
 }
 
 /// One external side-badge drop affordance shown beside a hovered target card when
@@ -202,6 +248,18 @@ impl DropPreview {
             ) => (a, b, c, d) == (e, f, g, h),
             (Canvas { .. }, Canvas { .. }) | (DetachBranch { .. }, DetachBranch { .. }) => true,
             (SpliceEdge { edge: a, .. }, SpliceEdge { edge: b, .. }) => a == b,
+            (
+                AttachToEdge {
+                    edge: a,
+                    label_slot: i,
+                    ..
+                },
+                AttachToEdge {
+                    edge: b,
+                    label_slot: j,
+                    ..
+                },
+            ) => (a, i) == (b, j),
             (a, b) => a == b,
         }
     }
@@ -282,6 +340,74 @@ pub fn evaluate_drop_zone<S: GraphSource + ?Sized>(
     .0
 }
 
+/// Probe measured labels before wires at the real pointer position. Legacy splice-only
+/// profiles keep their existing priority below card, badge and sibling targets.
+fn probe_relation<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    position: CanvasPoint,
+    subject: DragSubject<'_>,
+    excluded: &FxHashSet<NodeId>,
+    policy: DropPolicy,
+    live: Option<&LiveGeometry>,
+) -> Option<DropPreview> {
+    let mode = policy.effective_edge_drop_mode();
+    if matches!(mode, EdgeDropMode::Disabled | EdgeDropMode::Splice) {
+        return None;
+    }
+    let external = matches!(subject, DragSubject::External(_));
+    if !external && subject.nodes().is_empty() {
+        return None;
+    }
+    let can_attach = !external || policy.external_allow_edge_attach;
+    let eligible = |id| {
+        source.edge(id).is_some_and(|edge| {
+            super::edge_effectively_visible(view, &edge)
+                && [edge.source, edge.target]
+                    .into_iter()
+                    .all(|node| !excluded.contains(&node) && !subject.nodes().contains(&node))
+        })
+    };
+    if can_attach
+        && let Some(hits) = view.drop_label_hits(source)
+        && let Some(point) = view.viewport().screen_point_for_canvas(position)
+        && let Some(((edge, slot), _)) = hits.pick_label_where(point, eligible)
+    {
+        let intent = DropIntent::AttachToEdge {
+            edge,
+            label_slot: Some(slot),
+            position,
+        };
+        return Some(DropPreview::for_edge(intent, edge));
+    }
+
+    let splice = mode == EdgeDropMode::AttachOnLabelSpliceOnWire;
+    if (splice && !external && subject.nodes().len() != 1) || (!splice && !can_attach) {
+        return None;
+    }
+    let (edge, _) = view.pick_edge_in_canvas(
+        source,
+        position,
+        policy.edge_splice_radius_px,
+        live.map(|geometry| &geometry.edges),
+        false,
+        eligible,
+    )?;
+    let intent = if splice {
+        DropIntent::SpliceEdge {
+            edge,
+            canvas_pos: position,
+        }
+    } else {
+        DropIntent::AttachToEdge {
+            edge,
+            label_slot: None,
+            position,
+        }
+    };
+    Some(DropPreview::for_edge(intent, edge))
+}
+
 /// Re-probe the closest point of the previous slot. This validates the old slot against
 /// current neighbors, permissions and occlusion, even on release without a pointer move.
 #[allow(clippy::too_many_arguments)]
@@ -298,6 +424,9 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     live: Option<&LiveGeometry>,
     held: Option<DropPreview>,
 ) -> (DropPreview, Option<NodeId>) {
+    if let Some(preview) = probe_relation(source, view, pos, subject, branches, config, live) {
+        return (preview, None);
+    }
     let probe = |p| {
         probe_drop(
             source, view, p, subject, branches, containers, config, modifiers, zoom, live,
@@ -812,11 +941,11 @@ fn probe_drop<S: GraphSource + ?Sized>(
         }
     }
 
-    if config.enable_edge_splice
+    if config.effective_edge_drop_mode() == EdgeDropMode::Splice
         && single
         && config.edge_splice_radius_px.is_finite()
         && config.edge_splice_radius_px > 0.0
-        && let Some(edge_id) = view.pick_edge_excluding(
+        && let Some(edge) = view.pick_edge_excluding(
             source,
             canvas_pos,
             config.edge_splice_radius_px,
@@ -825,13 +954,8 @@ fn probe_drop<S: GraphSource + ?Sized>(
             live.map(|geometry| &geometry.edges),
         )
     {
-        return with_container(DropPreview::for_edge(
-            DropIntent::SpliceEdge {
-                edge: edge_id,
-                canvas_pos,
-            },
-            edge_id,
-        ));
+        let intent = DropIntent::SpliceEdge { edge, canvas_pos };
+        return with_container(DropPreview::for_edge(intent, edge));
     }
 
     if let Some((container_id, rect)) = container_hit {

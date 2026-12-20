@@ -320,6 +320,7 @@ impl CanvasEngine {
         let layout_changed =
             self.layout_animator.advance(dt_secs) | self.preview_animator.advance(dt_secs);
         if layout_changed {
+            self.view.clear_drop_labels();
             self.text_surface = None;
             self.invalidate_frame();
         }

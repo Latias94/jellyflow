@@ -538,6 +538,27 @@ pub struct ViewRect {
 }
 
 impl ViewRect {
+    /// Expand each axis around its center to at least the requested size. Ignore invalid
+    /// minima and overflowing expansions per axis. Invalid input rectangles stay invalid.
+    #[must_use]
+    pub fn expand_to_min_size(self, min_size: ViewSize) -> Self {
+        if !self.is_positive_finite() {
+            return self;
+        }
+        let expand = |start: f32, size: f32, min: f32| {
+            if min.is_finite() && min > size {
+                let origin = start - (min - size) * 0.5;
+                if (origin + min).is_finite() {
+                    return (origin, min);
+                }
+            }
+            (start, size)
+        };
+        let (x, width) = expand(self.origin.x, self.size.width, min_size.width);
+        let (y, height) = expand(self.origin.y, self.size.height, min_size.height);
+        Self::new(ViewPoint::new(x, y), ViewSize::new(width, height))
+    }
+
     /// Clamp the child origin independently on each axis, preserving its size.
     /// An oversized child aligns to the near inset on the affected axis.
     #[must_use]

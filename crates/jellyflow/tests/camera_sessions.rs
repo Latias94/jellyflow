@@ -343,6 +343,123 @@ fn opt_in_reveal_restores_first_selection_pruned_after_deletion() {
 }
 
 #[test]
+fn chained_peeks_restore_exact_view_state_and_both_history_directions() {
+    let mut graph: Graph = Graph::new();
+    let card = |x| Node::new("topic", CanvasPoint::new(x, 100.), ());
+    let focus = graph.add_node(card(10.));
+    let first = graph.add_node(card(1100.).with_collapsed(true));
+    let a = graph.add_node(card(1350.).with_branch_parent(first, 0));
+    let second = graph.add_node(card(-1100.));
+    let b = graph.add_node(card(-1350.).with_branch_parent(second, 0));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    let mount = engine.begin_frame(&store, SIZE);
+    engine.finish_frame(&store, mount, []);
+    engine.set_view_collapsed(&store, second, Some(true));
+    engine.set_focus_root(&store, Some(focus));
+    engine.select_node(&store, Some(focus));
+    engine.navigate_to(camera(45.), None);
+    engine.navigate_to(camera(90.), None);
+    engine.navigate_back(None);
+    let before = engine.view().save_state();
+    let options = RevealOptions::default()
+        .with_allow_exit_focus_root(true)
+        .with_restore_selection(true);
+    let transition = Some(ViewportTransition::millis(100));
+    let (plan, effects) = engine
+        .begin_peek_reveal(&store, RevealTarget::Node(a), options, transition)
+        .unwrap();
+    assert!(plan.exit_focus_root && effects.needs_tick && engine.is_peek_reveal_active());
+    assert_eq!(engine.view().focus_root(), None);
+    assert!(engine.view().is_node_effectively_visible(a));
+    engine.select_node(&store, Some(a));
+    let target = RevealTarget::NodeSubRect {
+        node: b,
+        local_rect: CanvasRect::new(CanvasPoint::new(20., 10.), CanvasSize::new(30., 20.)),
+    };
+    let (next, _) = engine
+        .begin_peek_reveal(&store, target, options, None)
+        .unwrap();
+    assert_eq!(next.start_viewport(), plan.target_viewport);
+    assert_eq!(next.unfolded_ancestors, [second]);
+    assert!(engine.view().is_node_effectively_visible(b));
+    engine.select_node(&store, Some(b));
+    assert!(!engine.needs_tick());
+    assert!(engine.can_navigate_back() && engine.can_navigate_forward());
+    let effects = engine.end_peek_reveal(&store, transition).unwrap();
+    assert!(effects.needs_tick && !engine.is_peek_reveal_active());
+    assert!(effects.events.contains(&CanvasEvent::SelectionChanged {
+        selection: before.selection.clone(),
+        origin: ChangeOrigin::Programmatic,
+    }));
+    engine.dispatch(
+        &mut store,
+        CanvasInput::Tick { dt_secs: 1. },
+        InputContext::default(),
+    );
+    assert!(!engine.needs_tick());
+    assert_eq!(engine.view().save_state(), before);
+    assert!(engine.end_peek_reveal(&store, None).is_none());
+    assert!(!store.can_undo() && !store.can_redo());
+    engine.navigate_forward(None);
+    assert_eq!(engine.viewport(), camera(90.));
+    assert!(!engine.can_navigate_forward());
+    engine.navigate_back(None);
+    assert_eq!(engine.viewport(), camera(45.));
+    engine.navigate_back(None);
+    assert_eq!(engine.viewport(), camera(0.));
+    assert!(!engine.can_navigate_back());
+}
+
+#[test]
+fn peek_commit_keeps_destination_and_document_reload_drops_pending_return() {
+    let (graph, [root, child, ..]) = tree();
+    let mut store = GraphStore::new(graph.clone());
+    let mut engine = CanvasEngine::default();
+    let mount = engine.begin_frame(&store, SIZE);
+    engine.finish_frame(&store, mount, []);
+    engine.set_viewport(camera(-1400.));
+    engine.set_view_collapsed(&store, root, Some(true));
+    let before = engine.view().save_state();
+    let options = RevealOptions::default();
+    let (plan, _) = engine
+        .begin_peek_reveal(&store, RevealTarget::Node(child), options, None)
+        .unwrap();
+    assert!(
+        engine
+            .begin_peek_reveal(
+                &store,
+                RevealTarget::CanvasRect(CanvasRect::default()),
+                options,
+                None
+            )
+            .is_none()
+    );
+    let restore = engine.commit_peek_reveal().unwrap();
+    assert_eq!(restore, plan.restore);
+    assert_eq!(engine.viewport(), plan.target_viewport);
+    assert!(!engine.view().is_collapsed(root));
+    assert!(
+        engine.commit_peek_reveal().is_none() && engine.end_peek_reveal(&store, None).is_none()
+    );
+    engine.restore_reveal(&store, &restore, None);
+    assert_eq!(engine.view().save_state(), before);
+    engine
+        .begin_peek_reveal(
+            &store,
+            RevealTarget::Node(child),
+            options,
+            Some(ViewportTransition::SMOOTH),
+        )
+        .unwrap();
+    assert!(engine.is_peek_reveal_active());
+    store.reload_graph(graph).unwrap();
+    engine.sync(&store);
+    assert!(!engine.is_peek_reveal_active() && !engine.needs_tick());
+    assert!(engine.end_peek_reveal(&store, None).is_none());
+}
+
+#[test]
 fn external_drag_reenters_and_synthesizes_enter_before_drop() {
     use ExternalDragInput::*;
     let mut store = GraphStore::<(), (), ()>::default();

@@ -44,8 +44,7 @@ fn semantic_drop<S: GraphSource + ?Sized>(
             target.edge(edge).is_none()
                 && (receipt.full_resync || receipt.delta.removed_edges.contains(&edge))
         }
-        DropIntent::MergeInto { .. } => false,
-        _ => true,
+        _ => !intent.is_host_only(),
     }
 }
 

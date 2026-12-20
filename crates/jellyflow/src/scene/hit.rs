@@ -274,6 +274,21 @@ pub struct FrameHits {
 }
 
 impl FrameHits {
+    /// Register a centered minimum hit area for a measured label. A missing label stays suppressed.
+    pub fn push_label_with_min_hit(
+        &mut self,
+        edge: EdgeId,
+        label_index: usize,
+        rect: Option<ViewRect>,
+        min_hit: ViewSize,
+    ) {
+        self.push_label(
+            edge,
+            label_index,
+            rect.map(|r| r.expand_to_min_size(min_hit)),
+        );
+    }
+
     /// A missing rectangle explicitly suppresses the anchor fallback.
     pub fn push_label(&mut self, edge: EdgeId, label_index: usize, rect: Option<ViewRect>) {
         let key = (edge, label_index);
@@ -301,6 +316,17 @@ impl FrameHits {
             self.entries.push((edge, bounds));
             self.slots.push(label_index);
         }
+    }
+
+    /// Register a centered minimum hit area in the part's paint layer.
+    pub fn push_host_part_with_min_hit(
+        &mut self,
+        id: HostPartId,
+        rect: ViewRect,
+        layer: CanvasPaintLayer,
+        min_hit: ViewSize,
+    ) {
+        self.push_host_part(id, rect.expand_to_min_size(min_hit), layer);
     }
 
     /// Replace a part's bounds. The last registration wins within its paint layer.
@@ -346,6 +372,17 @@ impl FrameHits {
             }
             _ => true,
         }
+    }
+
+    /// Register a centered minimum hit area for a node adornment.
+    pub fn push_adornment_with_min_hit(
+        &mut self,
+        node: NodeId,
+        slot: u32,
+        rect: ViewRect,
+        min_hit: ViewSize,
+    ) {
+        self.push_adornment(node, slot, rect.expand_to_min_size(min_hit));
     }
 
     pub fn push_adornment(&mut self, node: NodeId, slot: u32, rect: ViewRect) {
@@ -396,9 +433,18 @@ impl FrameHits {
     }
 
     fn pick_label(&self, point: ViewPoint) -> Option<(LabelKey, ViewRect)> {
+        self.pick_label_where(point, |_| true)
+    }
+
+    pub(crate) fn pick_label_where(
+        &self,
+        point: ViewPoint,
+        eligible: impl Fn(EdgeId) -> bool,
+    ) -> Option<(LabelKey, ViewRect)> {
         self.index
             .iter()
             .filter(|(_, (index, _))| self.entries[*index].1.contains_point(point))
+            .filter(|((edge, _), _)| eligible(*edge))
             .max_by_key(|(_, (_, order))| *order)
             .map(|(&key, &(index, _))| (key, self.entries[index].1))
     }
