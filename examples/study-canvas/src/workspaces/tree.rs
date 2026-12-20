@@ -250,20 +250,32 @@ pub(super) fn edit(
     id: NodeId,
     window: &mut Window,
     cx: &mut Context<Research>,
-) {
+) -> bool {
     let Some(card) = this.store.read(cx).graph().nodes.get(&id) else {
-        return;
+        return false;
     };
+    if card.data.face != Face::Letters {
+        return false;
+    }
+    let value = card.data.body.clone();
     if let Some(editor) = &this.editor {
         if editor.session.target() == id {
             editor.input.update(cx, |input, cx| input.focus(window, cx));
+            return true;
         }
-        return;
+        if editor.input.read(cx).is_composing() {
+            return false;
+        }
+        this.suspend_draft(cx);
+        if this
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.session.is_dirty())
+        {
+            cx.notify();
+            return false;
+        }
     }
-    if card.data.face != Face::Letters {
-        return;
-    }
-    let value = card.data.body.clone();
     if !this.canvas.read(cx).visible_node_ids().contains(&id) {
         this.reveal(id, cx);
     }
@@ -289,9 +301,11 @@ pub(super) fn edit(
     // intercept Escape and Undo even after focus returns to the canvas.
     this.editor = Some(Editor::new(this.store.read(cx), id, input));
     cx.notify();
+    true
 }
 impl Research {
     pub(crate) fn suspend_draft(&mut self, cx: &mut Context<Self>) {
+        self.cancel_peek(cx);
         if let Some(editor) = &mut self.editor {
             *editor.session.draft_mut() = editor.input.read(cx).value().to_string();
             editor.session.suspend();
@@ -388,6 +402,22 @@ fn excerpt_shortcuts_defer_to_composition_and_escape_suspends_dirty_text(
             let session = &view.editor.as_ref().unwrap().session;
             assert_eq!(session.phase(), jellyflow::EditPhase::Suspended);
             assert!(session.draft().contains('字'));
+            let original = session.target();
+            let other = view.store.update(cx, |store, _| {
+                store
+                    .duplicate_nodes([original], CanvasPoint::new(50., 50.))
+                    .unwrap()
+                    .0[0]
+            });
+            view.canvas
+                .update(cx, |canvas, cx| canvas.select_node(Some(other), cx));
+            assert!(!view.shortcut(&Keystroke::parse("f2").unwrap(), window, cx));
+            assert_eq!(view.editor.as_ref().unwrap().session.target(), original);
+            assert!(edit(view, original, window, cx));
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            close(view, window, cx);
+            assert!(edit(view, other, window, cx));
+            assert_eq!(view.editor.as_ref().unwrap().session.target(), other);
         });
     });
 }
@@ -542,7 +572,8 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
     let mut rows = vec![];
     visit(graph, None, 0, &mut rows);
     let review = this
-        .review
+        .peek
+        .or(this.review)
         .and_then(|id| graph.nodes.get(&id))
         .or_else(|| graph.nodes.get(&rows.first()?.0));
     let heading = |text: &'static str| {
@@ -573,6 +604,7 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
                     let card = &graph.nodes[&id].data;
                     div()
                         .id(("topic", i))
+                        .on_hover(cx.listener(move |this,hovered:&bool,_,cx|this.hover_review(id,*hovered,cx)))
                         .pl(px(5. + depth as f32 * 9.))
                         .py(px(6.))
                         .pr(px(4.))
@@ -597,16 +629,21 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
             let conflict = editor.session.conflict().is_some();
             let save = button(if conflict { "Overwrite" } else { "Save" }, true)
                 .on_click(cx.listener(move |this, _, w, cx| save_draft(this, conflict, w, cx)));
-            let cancel = button("Cancel", false)
+            let cancel = button("Discard", false)
                 .on_click(cx.listener(|this, _, w, cx| close(this, w, cx)));
-            d.child(Textarea::new(&editor.input))
+            d.when(editor.session.is_dirty() && !missing && !conflict, |d| {
+                let title=graph.nodes[&editor.session.target()].data.title;
+                d.child(div().text_size(px(12.)).text_color(rgb(ROSE))
+                    .child(format!("Draft for {title} · Resume here, save or discard before switching.")))
+            })
+                .child(Textarea::new(&editor.input))
                 .when(missing || conflict, |d| {
                     d.child(
                         div().text_size(px(12.)).text_color(rgb(ROSE))
                             .child(if missing {
                                 "Excerpt unavailable. Copy your draft or undo the removal."
                             } else {
-                                "The excerpt changed. Overwrite it with your draft or cancel to keep the current text."
+                                "The excerpt changed. Overwrite it with your draft or discard to keep the current text."
                             }),
                     )
                 })
@@ -617,7 +654,7 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
                 let id = n.id;
                 d.child(
                     button("Edit excerpt", true)
-                        .on_click(cx.listener(move |this, _, w, cx| edit(this, id, w, cx))),
+                        .on_click(cx.listener(move |this, _, w, cx| {edit(this, id, w, cx);})),
                 )
             })
             .child(
@@ -644,4 +681,42 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
                     ),
             )
         })
+}
+
+#[gpui_kit::test]
+fn review_hover_returns_without_losing_the_last_committed_review(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.add_empty_window().update(|window, cx| {
+        let view = cx.new(|cx| Research::new(ExtractionTree, window, cx));
+        view.update(cx, |view, cx| {
+            let id = view.report.unwrap();
+            let before = view.canvas.update(cx, |canvas, cx| {
+                let store = view.store.read(cx);
+                let mut engine = canvas.engine_mut();
+                let mount = engine.begin_frame(store, ViewSize::new(560., 400.));
+                engine.finish_frame(store, mount, []);
+                engine.viewport()
+            });
+            for commit in [false, true] {
+                view.hover_review(id, true, cx);
+                assert!(view.canvas.read(cx).is_peek_reveal_active());
+                if commit {
+                    view.reveal(id, cx);
+                    assert_eq!(view.review, Some(id));
+                    assert!(view.shortcut(
+                        &gpui_kit::Keystroke::parse("escape").unwrap(),
+                        window,
+                        cx
+                    ));
+                } else {
+                    view.hover_review(id, false, cx);
+                }
+                assert_eq!(view.review, None);
+                assert!(view.returns.is_empty());
+                assert_eq!(view.canvas.read(cx).viewport(), before);
+            }
+        });
+    });
 }

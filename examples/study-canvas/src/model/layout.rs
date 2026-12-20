@@ -89,6 +89,7 @@ impl ActiveLayout {
     }
 }
 
+#[derive(Clone)]
 pub struct StudyLayout {
     pub root: NodeId,
     pub preset: StudyPreset,

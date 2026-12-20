@@ -395,7 +395,7 @@ fn external_root_insert_clears_the_target_and_nearby_cards() {
 
 #[test]
 fn linked_reader_pill_includes_view_label() {
-    let reader = include_str!("app.rs");
+    let reader = include_str!("app/reader.rs");
     let (_, actions) = reader.split_once(r#".id(("view-excerpt", ix))"#).unwrap();
     let (pill, _) = actions.split_once(r#".id(("excerpt-btn", ix))"#).unwrap();
     assert!(pill.contains(r#".child("View")"#));
@@ -495,7 +495,7 @@ fn preset_and_layout_changes_clear_offsets_and_keep_cluster_members_contained() 
         let mut graph = seed.store.graph().clone();
         graph
             .nodes
-            .get_mut(&seed.foldable_branch_id)
+            .get_mut(&seed.layout_chapter_id)
             .unwrap()
             .branch_offset = CanvasPoint::new(500., 730.);
         let mut store = StudyStore::new(graph.clone());

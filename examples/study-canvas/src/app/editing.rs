@@ -41,6 +41,12 @@ impl StudyCanvasWorkspace {
         let mods = key.modifiers;
         if key.key == "f" && (mods.control || mods.platform) && !mods.alt && !mods.shift {
             self.toggle_search(window, cx);
+        } else if search.focus_handle(cx).is_focused(window)
+            && self.search.is_some()
+            && mods == Default::default()
+            && matches!(key.key.as_str(), "up" | "down")
+        {
+            self.step_search(key.key == "down", cx);
         } else if editor_focused {
             let scope = FocusScope::InlineTextEdit {
                 ime_composing: false,
@@ -72,6 +78,14 @@ impl StudyCanvasWorkspace {
             cx.notify();
         } else if key.key == "escape" && self.search.is_some() {
             self.toggle_search(window, cx);
+        } else if key.key == "escape" && self.peek.is_some() {
+            self.cancel_peek(cx);
+        } else if key.key == "enter"
+            && mods == Default::default()
+            && self.search.is_none()
+            && let Some(peek) = &self.peek
+        {
+            self.activate_card(peek.node, None, window, cx);
         } else if key.key == "escape" && self.chooser.take().is_some() {
             cx.notify();
         } else if key.key == "escape" && self.search.is_none() && self.return_from_reveal(cx) {
@@ -91,6 +105,9 @@ impl StudyCanvasWorkspace {
         {
             self.fit_layout(28., Some(ViewportTransition::FAST), window, cx);
         } else {
+            if self.search.is_none() {
+                self.cancel_peek(cx);
+            }
             let canvas = self.canvas.read(cx);
             let scope = if self.outline_focus.is_focused(window) {
                 FocusScope::OutlineRow
@@ -101,6 +118,24 @@ impl StudyCanvasWorkspace {
             } else {
                 return;
             };
+            // Deleting the active row invalidates the target, but history remains available.
+            if scope == FocusScope::OutlineRow
+                && (mods.control || mods.platform)
+                && !mods.alt
+                && (key.key == "z" || (key.key == "y" && !mods.shift))
+            {
+                self.canvas.update(cx, |canvas, cx| {
+                    if mods.shift || key.key == "y" {
+                        canvas.redo(window, cx);
+                    } else {
+                        canvas.undo(window, cx);
+                    }
+                });
+                window.focus(&self.outline_focus, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
             let selection = canvas.selection();
             let target = if scope == FocusScope::OutlineRow {
                 outline_target(self.active_node, &selection)
@@ -112,6 +147,7 @@ impl StudyCanvasWorkspace {
             };
             if (mods.control || mods.platform) && mods.shift && !mods.alt {
                 let action = match key.key.as_str() {
+                    "p" => chrome::StudyAction::WrapSelection,
                     "s" => chrome::StudyAction::AddSummary,
                     "b" => chrome::StudyAction::ChangeConnector,
                     _ => return,

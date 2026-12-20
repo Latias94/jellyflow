@@ -1,10 +1,10 @@
-use gpui_kit::base::input::Input;
-use gpui_kit::{Div, Focusable as _, Hsla, Stateful, WeakEntity};
+use super::drafts::reflow_card;
+use gpui_kit::{Div, Hsla, Stateful, WeakEntity};
 use jellyflow::{
     EdgeAnchor, FloatingStrategy, GraphTransaction, HitTarget, StoreError, ViewEdgeId, ViewPoint,
     ViewSize,
 };
-use jellyflow_mindmap::{MindmapError, MindmapPolicy, ReflowAnchorPolicy};
+use jellyflow_mindmap::MindmapError;
 
 use super::*;
 
@@ -27,17 +27,12 @@ const MENU_WIDTH: f32 = 200.0;
 const MENU_ROW: f32 = 28.0;
 const TOPIC_WIDTH: f32 = 192.0;
 
-#[derive(Default)]
-pub(super) struct CardSearch {
-    hits: Vec<NodeId>,
-    next: usize,
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum StudyAction {
     CopyText,
     AddChild,
     AddSummary,
+    WrapSelection,
     ChangeConnector,
     Rename,
     Fold,
@@ -54,197 +49,6 @@ pub(super) enum StudyAction {
 }
 
 impl StudyCanvasWorkspace {
-    pub(super) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_title_edit(EditExitMode::Suspend, window, cx);
-        self.context_menu = None;
-        if self.search.take().is_some() {
-            self.canvas.update(cx, |canvas, cx| {
-                canvas.set_emphasis_mode(EmphasisMode::None, cx);
-                window.focus(&canvas.focus_handle(cx), cx);
-            });
-        } else {
-            self.active_tag.borrow_mut().take();
-            self.search = Some(CardSearch::default());
-            self.search_input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.focus(window, cx);
-            });
-            self.refresh_search(cx);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn refresh_search(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = self.search.as_mut() else {
-            return;
-        };
-        let query = self.search_input.read(cx).value();
-        let hits = search_cards(self.store.read(cx).graph(), &query);
-        if search.hits != hits {
-            search.next = 0;
-            search.hits = hits;
-        }
-        let mode = if query.trim().is_empty() {
-            EmphasisMode::None
-        } else {
-            EmphasisMode::custom_nodes(search.hits.iter().copied())
-        };
-        self.canvas
-            .update(cx, |canvas, cx| canvas.set_emphasis_mode(mode, cx));
-        cx.notify();
-    }
-
-    pub(super) fn jump_to_search_hit(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = self.search.as_mut() else {
-            return;
-        };
-        let Some(&node) = search.hits.get(search.next) else {
-            return;
-        };
-        search.next = (search.next + 1) % search.hits.len();
-        self.reveal(node, None, false, cx);
-    }
-
-    pub(super) fn begin_title_edit(
-        &mut self,
-        node: NodeId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let document = self.store.read(cx).document_key();
-        self.edit.sync_document(document);
-        if self.edit.active == Some(node) {
-            return;
-        }
-        self.finish_title_edit(EditExitMode::Suspend, window, cx);
-        let Some(card) = self.store.read(cx).graph().nodes.get(&node) else {
-            return;
-        };
-        let title = card.data.title.clone();
-        let note = card.data.note.clone();
-        let started = self.canvas.update(cx, |canvas, cx| {
-            let _ = canvas.select_node(Some(node), cx);
-            if canvas.render_options().resolve_lod(canvas.viewport().zoom) != NodeLod::Full
-                || !canvas.visible_node_ids().contains(&node)
-            {
-                canvas.focus_node(node, true, None, window, cx);
-            }
-            canvas.set_editing_node(Some(node), cx);
-            canvas.editing_node() == Some(node)
-        });
-        if started {
-            let (CardBaseline { title, note }, conflict) =
-                self.edit.begin(document, node, &title, &note);
-            self.status_banner = if conflict {
-                "Conflict · Draft restored · Save to overwrite or discard draft"
-            } else if self.edit.drafts[&node].is_dirty() {
-                "Draft restored"
-            } else {
-                "Editing · Enter to save"
-            }
-            .into();
-            self.note_input
-                .update(cx, |input, cx| input.set_value(note, window, cx));
-            self.title_input.update(cx, |input, cx| {
-                input.set_value(title, window, cx);
-                input.select_all(window, cx);
-                input.focus(window, cx);
-            });
-            cx.notify();
-        }
-    }
-
-    fn update_card_inputs(
-        &self,
-        values: CardBaseline,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        for (input, value) in [
-            (&self.title_input, values.title),
-            (&self.note_input, values.note),
-        ] {
-            if input.read(cx).value().as_ref() != value {
-                input.update(cx, |input, cx| input.set_value(value, window, cx));
-            }
-        }
-    }
-
-    pub(super) fn finish_title_edit(
-        &mut self,
-        mode: EditExitMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.edit.sync_document(self.store.read(cx).document_key());
-        let Some(node) = self.edit.active else { return };
-        let mut values = CardBaseline::new(
-            self.title_input.read(cx).value().to_string(),
-            self.note_input.read(cx).value().to_string(),
-        );
-        if mode == EditExitMode::Commit {
-            if self.editor_composing(cx) {
-                return;
-            }
-            let Some(card) = self.store.read(cx).graph().nodes.get(&node) else {
-                self.edit.remember(&values);
-                self.status_banner =
-                    "Card unavailable · Draft kept · Undo the removal to retry".into();
-                cx.notify();
-                return;
-            };
-            if !self.edit.prepare_commit(&card.data, &mut values) {
-                self.update_card_inputs(values, window, cx);
-                self.status_banner = "Conflict · Card updated elsewhere · Press Enter again to overwrite or discard draft".into();
-                cx.notify();
-                return;
-            }
-            let (title, note) = self.edit.changes(&values);
-            let result = self.store.update(cx, |store, cx| {
-                let layout = self.layout.borrow();
-                let style = node_style(store, &layout.preset.theme, node);
-                let result = edit_card(store, node, title, note, &layout, |n| {
-                    self.card_measurer.measure(n, style)
-                });
-                if matches!(result, Ok(Some(_))) {
-                    cx.notify();
-                }
-                result
-            });
-            match result {
-                Ok(Some(delta)) => {
-                    self.canvas.update(cx, |canvas, cx| {
-                        canvas.sync_now(cx);
-                        canvas.compensate_world_shift(delta, cx)
-                    });
-                    self.status_banner = "Saved card.".into();
-                }
-                Ok(None) => self.status_banner = "Kept the original card.".into(),
-                Err(error) => {
-                    self.update_card_inputs(values, window, cx);
-                    self.status_banner = format!("Could not save card. {error} · Draft kept");
-                    cx.notify();
-                    return;
-                }
-            }
-        } else if mode == EditExitMode::Discard {
-            self.status_banner = "Draft discarded.".into();
-        } else if self.edit.changes(&values) != (None, None) {
-            self.status_banner = "Draft suspended · Reopen the card to continue".into();
-        } else {
-            self.status_banner = "Kept the original card.".into();
-        }
-        self.edit.finish(mode, &values);
-        self.canvas.update(cx, |canvas, cx| {
-            if mode == EditExitMode::Suspend && !self.editor_focused(window, cx) {
-                canvas.set_editing_node(None, cx)
-            } else {
-                canvas.end_edit(window, cx)
-            }
-        });
-        cx.notify();
-    }
-
     pub(super) fn selected_action(
         &mut self,
         action: StudyAction,
@@ -289,20 +93,28 @@ impl StudyCanvasWorkspace {
                     self.add_branch(parent, None, window, cx);
                 }
             }
-            StudyAction::AddSummary => {
+            StudyAction::AddSummary | StudyAction::WrapSelection => {
+                let wrap = matches!(action, StudyAction::WrapSelection);
                 let mut card = new_topic(CanvasPoint::default());
-                card.data.title = "Summary".into();
+                card.data.title = if wrap { "New parent" } else { "Summary" }.into();
                 let id = card.id;
                 let spec = self.pending_card(&card);
-                match MindmapCommand::add_summary_from_selection_with_spec(
-                    self.store.read(cx),
-                    nodes.iter().copied(),
-                    spec,
-                ) {
+                let source = self.store.read(cx);
+                let selected = nodes.iter().copied();
+                let command = if wrap {
+                    MindmapCommand::wrap_selection(source, selected, spec, None)
+                } else {
+                    MindmapCommand::add_summary_from_selection_with_spec(source, selected, spec)
+                };
+                match command {
                     Some(command) => {
                         if self.run_command(command, Some(card), cx) {
-                            self.status_banner =
-                                "Added a summary. Double-click the title to edit.".into();
+                            self.status_banner = if wrap {
+                                "Wrapped selection. Double-click the parent to rename."
+                            } else {
+                                "Added a summary. Double-click the title to edit."
+                            }
+                            .into();
                             self.canvas.update(cx, |canvas, cx| {
                                 canvas.select_node(Some(id), cx);
                                 if !canvas.visible_node_ids().contains(&id) {
@@ -312,8 +124,12 @@ impl StudyCanvasWorkspace {
                         }
                     }
                     None => {
-                        self.status_banner =
-                            "Select adjacent siblings under the same parent.".into()
+                        self.status_banner = if wrap {
+                            "Select compatible cards or branches to wrap."
+                        } else {
+                            "Select adjacent siblings under the same parent."
+                        }
+                        .into()
                     }
                 }
             }
@@ -347,14 +163,9 @@ impl StudyCanvasWorkspace {
                 let branches: Vec<_> = nodes
                     .iter()
                     .copied()
-                    .filter(|node| {
-                        !self
-                            .canvas
-                            .read(cx)
-                            .engine()
-                            .view()
-                            .branch_children(Some(*node))
-                            .is_empty()
+                    .filter(|&node| {
+                        let engine = self.canvas.read(cx).engine();
+                        engine.view().has_branch_children(node) || engine.view().is_collapsed(node)
                     })
                     .collect();
                 self.canvas.update(cx, |canvas, cx| {
@@ -554,6 +365,13 @@ impl StudyCanvasWorkspace {
                 )),
             )
             .child(
+                toolbar_btn("wrap-selection", "Wrap", false, dark).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.selected_action(StudyAction::WrapSelection, window, cx)
+                    },
+                )),
+            )
+            .child(
                 toolbar_btn("subtree-connector", "Branch Style", false, dark).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.selected_action(StudyAction::ChangeConnector, window, cx)
@@ -627,65 +445,6 @@ impl StudyCanvasWorkspace {
             )
     }
 
-    pub(super) fn render_search(&self, search: &CardSearch, cx: &mut Context<Self>) -> Div {
-        let dark = self.dark();
-        let query = self.search_input.read(cx).value();
-        let palette = ChromePalette::new(dark);
-        div()
-            .absolute()
-            .top(px(10.0))
-            .right(px(10.0))
-            .w(px(310.0))
-            .max_w_full()
-            .occlude()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(6.0))
-            .py(px(5.0))
-            .rounded(px(9.0))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.surface)
-            .text_color(palette.text)
-            .text_size(px(11.0))
-            .shadow_md()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(26.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .bg(palette.hover)
-                    .line_height(px(16.0))
-                    .child(Input::new(&self.search_input)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .child(if query.trim().is_empty() {
-                        "Enter ↵".into()
-                    } else {
-                        format!(
-                            "{} {}",
-                            search.hits.len(),
-                            if search.hits.len() == 1 {
-                                "match"
-                            } else {
-                                "matches"
-                            }
-                        )
-                    }),
-            )
-            .child(
-                chrome_button("close-search", "×", palette)
-                    .flex_none()
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_search(window, cx))),
-            )
-    }
-
     pub(super) fn render_context_menu(
         &self,
         req: ContextMenuRequest,
@@ -702,7 +461,8 @@ impl StudyCanvasWorkspace {
                 };
                 target_nodes.push(node);
                 let engine = canvas.engine();
-                let has_children = !engine.view().branch_children(Some(node)).is_empty();
+                let has_children =
+                    engine.view().has_branch_children(node) || engine.view().is_collapsed(node);
                 (
                     card.data.title.clone(),
                     vec![
@@ -838,124 +598,6 @@ impl StudyCanvasWorkspace {
     }
 }
 
-pub(super) fn search_cards(graph: &Graph<StudyCard, (), ()>, query: &str) -> Vec<NodeId> {
-    let query = query.to_lowercase();
-    let terms: Vec<_> = query
-        .split_whitespace()
-        .map(|term| term.trim_start_matches('#'))
-        .filter(|term| !term.is_empty())
-        .collect();
-    if terms.is_empty() {
-        return Vec::new();
-    }
-    graph
-        .nodes
-        .values()
-        .filter(|node| {
-            if node.hidden {
-                return false;
-            }
-            let card = &node.data;
-            let fields: Vec<_> = [&card.title, &card.excerpt, &card.note]
-                .into_iter()
-                .chain(&card.tags)
-                .map(|text| text.to_lowercase())
-                .collect();
-            terms
-                .iter()
-                .all(|term| fields.iter().any(|text| text.contains(term)))
-        })
-        .map(|node| node.id)
-        .collect()
-}
-
-pub(super) fn edit_card(
-    store: &mut StudyStore,
-    node: NodeId,
-    draft: Option<&str>,
-    note: Option<&str>,
-    layout: &StudyLayout,
-    measure: impl FnOnce(&Node<StudyCard>) -> jellyflow::CanvasSize,
-) -> Result<Option<CanvasPoint>, MindmapError> {
-    let title = draft.map(str::trim).filter(|s| !s.is_empty());
-    let current = store
-        .graph()
-        .nodes
-        .get(&node)
-        .ok_or(StoreError::MissingNode(node))?;
-    if title.is_none_or(|t| current.data.title == t) && note.is_none_or(|n| current.data.note == n)
-    {
-        return Ok(None);
-    }
-    let delta = store
-        .document_mut()
-        .try_transaction::<_, MindmapError>(|tx| {
-            tx.update_node_data(node, |card| {
-                if let Some(title) = title {
-                    title.clone_into(&mut card.title);
-                }
-                if let Some(note) = note {
-                    note.clone_into(&mut card.note);
-                }
-            })?;
-            let card = &tx.graph().nodes[&node];
-            if !card.is_container {
-                let mut geometry = layout.geometry();
-                geometry.node_sizes.insert(node, measure(card));
-                let mut policy = layout
-                    .mode
-                    .policy()
-                    .with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
-                // The local solver requires a frame-free tree. Keep tight fitting for
-                // edits that can move a frame or one of its members.
-                if !tree_needs_container_fit(&tx.as_source(), node) {
-                    policy.container_fit = None;
-                }
-                return reflow_card(tx, node, &policy, &geometry);
-            }
-            Ok(CanvasPoint::default())
-        })?;
-    Ok(Some(delta))
-}
-
-fn tree_needs_container_fit(source: &impl GraphSource, mut root: NodeId) -> bool {
-    while let Some(parent) = source.node(root).and_then(|n| n.hierarchy_parent()) {
-        root = parent;
-    }
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        if source
-            .node(id)
-            .is_some_and(|n| n.is_container || n.container.is_some())
-        {
-            return true;
-        }
-        source.for_each_branch_child(Some(id), &mut |child| pending.push(child));
-        source.for_each_branch_summary_child(id, &mut |child| pending.push(child));
-    }
-    false
-}
-
-fn reflow_card(
-    tx: &mut GraphTransaction<'_, StudyCard, (), ()>,
-    node: NodeId,
-    policy: &MindmapPolicy,
-    geometry: &LayoutGeometry,
-) -> Result<CanvasPoint, MindmapError> {
-    let plan = plan_mindmap_command(
-        &tx.as_source(),
-        policy,
-        geometry,
-        &mut LayoutScratch::default(),
-        &MindmapCommand::ReflowOnSizeChange {
-            changed_nodes: vec![node],
-            anchor: Some(node),
-        },
-    )?;
-    tx.apply_changes(&plan.changes)?;
-    Ok(plan.anchor_world_delta)
-}
-
 pub(super) fn new_topic(pos: CanvasPoint) -> Node<StudyCard> {
     Node::new(
         "study.card",
@@ -997,15 +639,15 @@ pub(super) fn insert_topic_on_link(
 }
 
 #[derive(Clone, Copy)]
-struct ChromePalette {
-    surface: Hsla,
-    border: Hsla,
-    text: Hsla,
-    hover: Hsla,
+pub(super) struct ChromePalette {
+    pub(super) surface: Hsla,
+    pub(super) border: Hsla,
+    pub(super) text: Hsla,
+    pub(super) hover: Hsla,
 }
 
 impl ChromePalette {
-    fn new(dark: bool) -> Self {
+    pub(super) fn new(dark: bool) -> Self {
         if dark {
             Self {
                 surface: hsla(0.62, 0.22, 0.16, 1.0),
@@ -1024,10 +666,15 @@ impl ChromePalette {
     }
 }
 
-fn chrome_button(id: &'static str, label: &'static str, palette: ChromePalette) -> Stateful<Div> {
+pub(super) fn chrome_button(
+    id: &'static str,
+    label: &'static str,
+    palette: ChromePalette,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(23.0))
+        .h(px(24.0))
+        .min_w(px(24.))
         .px(px(7.0))
         .rounded(px(5.0))
         .flex()
