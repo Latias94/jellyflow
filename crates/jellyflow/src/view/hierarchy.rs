@@ -8,6 +8,21 @@ use crate::store::GraphSource;
 
 use super::{CanvasView, OutlineRow};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VisibilityBlock {
+    Folded(NodeId),
+    HiddenRange(Option<NodeId>),
+}
+
+impl VisibilityBlock {
+    pub(super) fn folded(self) -> Option<NodeId> {
+        match self {
+            Self::Folded(id) => Some(id),
+            Self::HiddenRange(_) => None,
+        }
+    }
+}
+
 impl CanvasView {
     pub(crate) fn hierarchy_children(
         &self,
@@ -18,7 +33,25 @@ impl CanvasView {
             .chain(self.summaries_by_parent.get(&id).into_iter().flatten())
     }
 
-    pub(super) fn summary_proxy(&self, id: NodeId) -> Option<NodeId> {
+    pub(super) fn branch_visibility(
+        &self,
+        id: NodeId,
+        in_scope: bool,
+        inherited: Option<VisibilityBlock>,
+    ) -> (bool, Option<VisibilityBlock>, Option<VisibilityBlock>) {
+        if !in_scope {
+            return (false, None, None);
+        }
+        let eligible = !self.nodes[&id].doc_hidden;
+        let block = inherited.or_else(|| self.summary_block(id));
+        let visible = eligible && block.is_none();
+        let own = block.filter(|b| eligible || b.folded().is_none());
+        let children = block
+            .or_else(|| (visible && self.is_collapsed(id)).then_some(VisibilityBlock::Folded(id)));
+        (visible, own, children)
+    }
+
+    fn summary_block(&self, id: NodeId) -> Option<VisibilityBlock> {
         let summary = self.nodes.get(&id)?.branch_summary.as_ref()?;
         if self.focus_root == Some(id)
             || summary
@@ -28,9 +61,11 @@ impl CanvasView {
         {
             return None;
         }
-        self.ancestors(id)
+        let endpoint = self
+            .ancestors(id)
             .into_iter()
-            .find(|&ancestor| self.is_node_effectively_visible(ancestor))
+            .find(|&ancestor| self.is_node_effectively_visible(ancestor));
+        Some(VisibilityBlock::HiddenRange(endpoint))
     }
 
     /// Children in outline order, with each summary after its last visible target.
@@ -200,7 +235,10 @@ impl CanvasView {
         if internal.effectively_visible {
             Some(node)
         } else {
-            internal.visible_ancestor_proxy
+            match internal.visibility_block? {
+                VisibilityBlock::Folded(id) => Some(id),
+                VisibilityBlock::HiddenRange(endpoint) => endpoint,
+            }
         }
     }
 
@@ -523,17 +561,17 @@ impl CanvasView {
         }
 
         // Reset derived visibility fields before top-down walk.
-        let prev_vis: FxHashMap<NodeId, (bool, Option<NodeId>)> = self
+        let prev_vis: FxHashMap<_, _> = self
             .nodes
             .iter()
-            .map(|(&id, n)| (id, (n.effectively_visible, n.visible_ancestor_proxy)))
+            .map(|(&id, n)| (id, (n.effectively_visible, n.visibility_block)))
             .collect();
 
         for (&id, node) in &mut self.nodes {
             node.in_focus_scope = focus_set.as_ref().is_none_or(|s| s.contains(&id));
             node.effectively_visible = false;
             node.collapsed_descendant_count = 0;
-            node.visible_ancestor_proxy = None;
+            node.visibility_block = None;
         }
 
         // Top-down traversal from focus_root (if hoisted) or from top-level branch roots.
@@ -544,7 +582,7 @@ impl CanvasView {
         };
 
         let mut visited = FxHashSet::default();
-        let mut stack: Vec<(NodeId, Option<NodeId>)> = Vec::new();
+        let mut stack: Vec<(NodeId, Option<VisibilityBlock>)> = Vec::new();
         for &r in start_roots.iter().rev() {
             stack.push((r, None));
         }
@@ -560,7 +598,7 @@ impl CanvasView {
         // Sync spatial index & collect changed visibility nodes.
         self.effectively_visible_nodes = 0;
         for (&id, node) in &self.nodes {
-            let now = (node.effectively_visible, node.visible_ancestor_proxy);
+            let now = (node.effectively_visible, node.visibility_block);
             if prev_vis.get(&id).copied() != Some(now) {
                 changed_nodes.insert(id);
             }
@@ -575,36 +613,24 @@ impl CanvasView {
 
     fn walk_branch_visibility(
         &mut self,
-        stack: &mut Vec<(NodeId, Option<NodeId>)>,
+        stack: &mut Vec<(NodeId, Option<VisibilityBlock>)>,
         visited: &mut FxHashSet<NodeId>,
     ) {
         while let Some((id, collapsed_proxy)) = stack.pop() {
             if !visited.insert(id) {
                 continue;
             }
-            let collapsed = self.is_collapsed(id);
             self.update_branch_context(id);
-            let doc_hidden = self.nodes.get(&id).is_none_or(|n| n.doc_hidden);
-            let in_scope = self.nodes.get(&id).is_some_and(|n| n.in_focus_scope);
-
-            let collapsed_proxy = collapsed_proxy.or_else(|| self.summary_proxy(id));
-            let next_proxy = if doc_hidden || !in_scope {
-                collapsed_proxy
-            } else if let Some(proxy) = collapsed_proxy {
-                if let Some(node) = self.nodes.get_mut(&id) {
-                    node.visible_ancestor_proxy = Some(proxy);
-                }
-                if let Some(proxy_node) = self.nodes.get_mut(&proxy) {
-                    proxy_node.collapsed_descendant_count += 1;
-                }
-                Some(proxy)
-            } else {
-                if let Some(node) = self.nodes.get_mut(&id) {
-                    node.effectively_visible = true;
-                }
-                collapsed.then_some(id)
-            };
-
+            let (visible, block, next_proxy) =
+                self.branch_visibility(id, self.nodes[&id].in_focus_scope, collapsed_proxy);
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.effectively_visible = visible;
+            node.visibility_block = block;
+            if let Some(VisibilityBlock::Folded(proxy)) = block
+                && let Some(parent) = self.nodes.get_mut(&proxy)
+            {
+                parent.collapsed_descendant_count += 1;
+            }
             stack.extend(
                 self.hierarchy_children(id)
                     .rev()

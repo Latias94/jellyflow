@@ -106,7 +106,9 @@ pub fn layout_with_scratch<S: GraphSource + ?Sized>(
 ) -> Result<LayoutResult, LayoutError> {
     match &request.algorithm {
         LayoutAlgorithm::Tree(options) => solve_layout(source, request, |input, work| {
-            scratch.tree.solve(source, input, options, work)
+            scratch
+                .tree
+                .solve(source, input, options, &request.geometry, work)
         }),
         LayoutAlgorithm::Radial(options) => solve_layout(source, request, |input, work| {
             mind_map::run(

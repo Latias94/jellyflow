@@ -246,15 +246,12 @@ impl LayoutResult {
             changes.insert(0, GraphChange::MoveNodes(moves));
         }
         if options.persist_resolved_sides {
-            let mut updates = Vec::new();
-            let mut targets = BTreeSet::new();
             for (id, side) in self.resolved_sides {
                 let Some(node) = source.node(id) else {
                     continue;
                 };
                 if side != BranchSide::Auto && node.branch_side != side {
-                    targets.insert(id);
-                    updates.push(GraphChange::ReparentBranch {
+                    changes.push(GraphChange::ReparentBranch {
                         node: id,
                         parent: node.branch_parent,
                         sibling_order: node.sibling_order,
@@ -262,36 +259,6 @@ impl LayoutResult {
                     });
                 }
             }
-            // No intermediate wing assignment may prune a range that moves as a unit.
-            let mut owners = BTreeSet::new();
-            if source.index_capabilities().branch_summaries {
-                for target in targets {
-                    source.for_each_summary_for_target(target, &mut |owner| {
-                        owners.insert(owner);
-                    });
-                }
-            } else if !targets.is_empty() {
-                source.for_each_node(&mut |node| {
-                    if node
-                        .branch_summary
-                        .is_some_and(|s| s.targets.iter().any(|id| targets.contains(id)))
-                    {
-                        owners.insert(node.id);
-                    }
-                });
-            }
-            changes.extend(owners.iter().map(|&node| GraphChange::SetBranchSummary {
-                node,
-                summary: None,
-            }));
-            changes.extend(updates);
-            changes.extend(owners.into_iter().filter_map(|node| {
-                let summary = source.node(node)?.branch_summary?.clone();
-                Some(GraphChange::SetBranchSummary {
-                    node,
-                    summary: Some(summary),
-                })
-            }));
         }
         if options.include_edge_routes {
             changes.extend(route_changes(self.edge_routes, |id, waypoints| {

@@ -34,7 +34,7 @@ struct LocalSolver {
 pub(crate) struct Forest {
     pub roots: Vec<u32>,
     pub links: Vec<Branch>,
-    indices: HashMap<NodeId, u32>,
+    pub(crate) indices: HashMap<NodeId, u32>,
     parent: Vec<u32>,
     order: Vec<u32>,
     ordered: Vec<u32>,
@@ -522,40 +522,92 @@ fn effective_mode(layout: Option<BranchLayoutMode>, inherited: TreeMode) -> Tree
 
 #[derive(Default)]
 struct SummaryGroups {
-    leaders: HashMap<u32, u32>,
+    // Parity edges join target groups and force intervening siblings onto the opposite wing.
+    links: HashMap<u32, Vec<(u32, bool)>>,
+    forced: HashMap<u32, Vec<BranchSide>>,
     ranges: BTreeMap<u32, Vec<u32>>,
 }
 
+fn flip(side: BranchSide) -> BranchSide {
+    match side {
+        BranchSide::Left => BranchSide::Right,
+        BranchSide::Right => BranchSide::Left,
+        BranchSide::Auto => BranchSide::Auto,
+    }
+}
+
 impl SummaryGroups {
-    fn leader(&mut self, mut index: u32) -> u32 {
-        while let Some(&parent) = self.leaders.get(&index) {
-            let next = self.leaders.get(&parent).copied().unwrap_or(parent);
-            self.leaders.insert(index, next);
-            index = next;
+    fn link(&mut self, a: u32, b: u32, opposite: bool) {
+        if a != b {
+            self.links.entry(a).or_default().push((b, opposite));
+            self.links.entry(b).or_default().push((a, opposite));
         }
-        index
     }
 
-    fn collect(
+    fn collect<S: GraphSource + ?Sized>(
+        source: &S,
         forest: &Forest,
         input: &PreparedInput,
         work: &mut WorkBudget,
     ) -> Result<Self, LayoutError> {
         let mut groups = Self::default();
+        let mut siblings = HashMap::<_, BTreeMap<_, _>>::new();
+        for summary in input.summaries.values() {
+            if forest.indices.contains_key(&summary.parent) {
+                siblings.entry(summary.parent).or_default();
+            }
+        }
+        // Document orders and concrete sides remain constraints even outside the projection.
+        let mut record = |node: jellyflow::NodeFacts<'_>| {
+            if let Some(rows) = node.branch_parent.and_then(|id| siblings.get_mut(&id)) {
+                rows.insert((node.sibling_order, node.id), node.branch_side);
+            }
+        };
+        if source.index_capabilities().branch_children {
+            let parents: HashSet<_> = input.summaries.values().map(|s| s.parent).collect();
+            for parent in parents {
+                if !forest.indices.contains_key(&parent) {
+                    continue;
+                }
+                let mut result = Ok(());
+                source.for_each_branch_child(Some(parent), &mut |id| {
+                    if result.is_ok() {
+                        result = work.charge(1);
+                        if result.is_ok()
+                            && let Some(node) = source.node(id)
+                        {
+                            record(node);
+                        }
+                    }
+                });
+                result?;
+            }
+        } else {
+            let mut result = Ok(());
+            source.for_each_node(&mut |node| {
+                if result.is_ok() {
+                    result = work.charge(1);
+                    if result.is_ok() {
+                        record(node);
+                    }
+                }
+            });
+            result?;
+        }
         for (&id, summary) in &input.summaries {
-            work.charge(summary.targets.len() + 1)?;
-            let owner = forest.indices[&id];
-            let Some(parent) = forest.parent(owner) else {
+            let Some(&parent) = forest.indices.get(&summary.parent) else {
                 continue;
             };
+            work.charge(summary.targets.len() + 1)?;
+            let owner = forest.indices.get(&id).copied();
             let targets: Vec<_> = summary
                 .targets
                 .iter()
                 .filter_map(|id| forest.indices.get(id).copied())
                 .collect();
-            if targets.is_empty() {
+            let Some(&first) = targets.first() else {
                 continue;
-            }
+            };
             for &child in &targets {
                 if forest.parent(child) != Some(parent)
                     || input
@@ -566,80 +618,170 @@ impl SummaryGroups {
                         "summary targets must be ordinary siblings",
                     ));
                 }
-                let leader = groups.leader(child);
-                let other = groups.leader(owner);
-                if leader != other {
-                    groups.leaders.insert(leader.max(other), leader.min(other));
+                groups.link(first, child, false);
+            }
+            if let Some(owner) = owner {
+                groups.link(first, owner, false);
+                groups.ranges.insert(owner, targets);
+            }
+            if let Some(node) = source.node(id)
+                && node.branch_side_locked
+            {
+                groups
+                    .forced
+                    .entry(first)
+                    .or_default()
+                    .push(node.branch_side);
+            }
+            let members: HashSet<_> = summary.targets.iter().copied().collect();
+            let mut keys = Vec::new();
+            for &target in &summary.targets {
+                work.charge(1)?;
+                if let Some(node) = source.node(target) {
+                    keys.push((node.sibling_order, target));
                 }
             }
-            groups.ranges.insert(owner, targets);
+            let (Some(min), Some(max)) = (keys.iter().min(), keys.iter().max()) else {
+                continue;
+            };
+            for (&(_, child), &side) in siblings[&summary.parent].range(*min..=*max) {
+                work.charge(1)?;
+                let opposite = !members.contains(&child);
+                if let Some(&index) = forest.indices.get(&child) {
+                    if opposite {
+                        groups.link(first, index, true);
+                    }
+                } else {
+                    groups.forced.entry(first).or_default().push(if opposite {
+                        flip(side)
+                    } else {
+                        side
+                    });
+                }
+            }
         }
         Ok(groups)
     }
 
     fn assign_wings(
-        &mut self,
+        &self,
         children: &[u32],
         input: &PreparedInput,
         options: &TreeOptions,
         weights: &[f64],
         sides: &mut BTreeMap<NodeId, BranchSide>,
     ) -> Result<(), LayoutError> {
-        let mut units = Vec::<(BranchSide, BranchSide, f64, Vec<u32>)>::new();
-        let mut indices = HashMap::new();
-        for &child in children {
-            let leader = self.leader(child);
-            let index = *indices.entry(leader).or_insert_with(|| {
-                units.push((BranchSide::Auto, BranchSide::Auto, 0.0, Vec::new()));
-                units.len() - 1
-            });
-            let (fixed, locked, weight, members) = &mut units[index];
-            let node = input.nodes[child as usize];
-            members.push(child);
-            *weight += weights[child as usize];
-            if node.branch_side == BranchSide::Auto
-                || (self.ranges.contains_key(&child) && !node.branch_side_locked)
-            {
+        let mut parity = HashMap::new();
+        let mut load = [0.0; 2];
+        let mut pending = Vec::new();
+        for &first in children {
+            if parity.contains_key(&first) {
                 continue;
             }
-            if node.branch_side_locked {
-                if *locked != BranchSide::Auto && *locked != node.branch_side {
-                    return Err(LayoutError::InvalidOptions(
-                        "conflicting locked summary wings",
-                    ));
+            let mut stack = vec![(first, false)];
+            let mut fixed = BranchSide::Auto;
+            let mut weight = [0.0; 2];
+            let mut members = Vec::new();
+            while let Some((child, opposite)) = stack.pop() {
+                if let Some(&previous) = parity.get(&child) {
+                    if previous != opposite {
+                        return Err(LayoutError::InvalidOptions("incompatible summary ranges"));
+                    }
+                    continue;
                 }
-                *locked = node.branch_side;
-            }
-            if options.balance_policy == BilateralBalancePolicy::KeepExistingSide
-                || (options.balance_policy == BilateralBalancePolicy::RebalanceUnlocked
-                    && node.branch_side_locked)
-            {
-                if *fixed != BranchSide::Auto && *fixed != node.branch_side {
-                    return Err(LayoutError::InvalidOptions("summary crosses fixed wings"));
+                parity.insert(child, opposite);
+                let node = input.nodes[child as usize];
+                members.push((node.id, opposite));
+                weight[usize::from(opposite)] += weights[child as usize];
+                let keep = (node.branch_side_locked
+                    && (self.links.contains_key(&child)
+                        || options.balance_policy != BilateralBalancePolicy::RebalanceAll))
+                    || (options.balance_policy == BilateralBalancePolicy::KeepExistingSide
+                        && !self.ranges.contains_key(&child));
+                for &side in self
+                    .forced
+                    .get(&child)
+                    .into_iter()
+                    .flatten()
+                    .chain(keep.then_some(&node.branch_side))
+                {
+                    if side == BranchSide::Auto {
+                        continue;
+                    }
+                    let side = if opposite { flip(side) } else { side };
+                    if fixed != BranchSide::Auto && fixed != side {
+                        return Err(LayoutError::InvalidOptions(
+                            "conflicting fixed summary wings",
+                        ));
+                    }
+                    fixed = side;
                 }
-                *fixed = node.branch_side;
+                if let Some(links) = self.links.get(&child) {
+                    stack.extend(links.iter().map(|&(id, invert)| (id, opposite ^ invert)));
+                }
             }
-        }
-        let mut load = [0.0, 0.0];
-        for (fixed, _, weight, _) in &units {
-            if *fixed != BranchSide::Auto {
-                load[usize::from(*fixed == BranchSide::Right)] += weight;
+            if fixed != BranchSide::Auto {
+                let wing = usize::from(fixed == BranchSide::Right);
+                load[wing] += weight[0];
+                load[1 - wing] += weight[1];
             }
+            pending.push((fixed, weight, members));
         }
-        for (mut side, _, weight, members) in units {
+        for (mut side, weight, members) in pending {
             if side == BranchSide::Auto {
-                side = if load[0] < load[1] {
+                let left = (load[0] < load[1]) ^ (weight[0] < weight[1]);
+                side = if left {
                     BranchSide::Left
                 } else {
                     BranchSide::Right
                 };
-                load[usize::from(side == BranchSide::Right)] += weight;
+                load[usize::from(!left)] += weight[0];
+                load[usize::from(left)] += weight[1];
             }
-            for child in members {
-                sides.insert(input.nodes[child as usize].id, side);
+            for (id, opposite) in members {
+                sides.insert(id, if opposite { flip(side) } else { side });
             }
         }
         Ok(())
+    }
+
+    // Merge overlapping intervals without extracting targets from document order.
+    fn blocks(&self, children: &[u32]) -> Vec<Vec<u32>> {
+        let rows: Vec<_> = children
+            .iter()
+            .copied()
+            .filter(|id| !self.ranges.contains_key(id))
+            .collect();
+        let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let mut ends: Vec<_> = (0..rows.len()).collect();
+        let mut owners = HashMap::<_, Vec<_>>::new();
+        for &owner in children {
+            if let Some(targets) = self.ranges.get(&owner) {
+                let first = targets.iter().map(|id| indices[id]).min().unwrap();
+                let last = targets.iter().map(|id| indices[id]).max().unwrap();
+                ends[first] = ends[first].max(last);
+                owners.entry(first).or_default().push(owner);
+            }
+        }
+        let mut blocks = Vec::new();
+        let mut start = 0;
+        while start < rows.len() {
+            let mut end = start;
+            let mut i = start;
+            let mut summaries = Vec::new();
+            while i <= end {
+                end = end.max(ends[i]);
+                if let Some(ids) = owners.remove(&i) {
+                    summaries.extend(ids);
+                }
+                i += 1;
+            }
+            let mut block = rows[start..=end].to_vec();
+            block.extend(summaries);
+            blocks.push(block);
+            start = end + 1;
+        }
+        blocks
     }
 
     fn pack_outline(
@@ -652,34 +794,52 @@ impl SummaryGroups {
     ) -> Result<Bounds, LayoutError> {
         let mut bounds = slots[parent as usize].bounds;
         let left = bounds.min.x + f64::from(options.rank_gap);
-        for &child in children {
-            if self.ranges.contains_key(&child) {
-                continue;
+        let gap = f64::from(options.node_gap);
+        let blocks = self.blocks(children);
+        let rows_max_x = children
+            .iter()
+            .filter(|id| !self.ranges.contains_key(id))
+            .map(|&id| left + slots[id as usize].bounds.size().x)
+            .fold(bounds.max.x, f64::max);
+        for block in blocks {
+            let mut cursor = bounds.max.y + gap;
+            let mut top = cursor;
+            let mut placed = Vec::new();
+            for &child in &block {
+                if let Some(targets) = self.ranges.get(&child) {
+                    work.charge(targets.len() + placed.len())?;
+                    let mut span = Bounds::EMPTY;
+                    for &target in targets {
+                        let slot = slots[target as usize];
+                        span.include(slot.bounds, slot.position);
+                    }
+                    let slot = &mut slots[child as usize];
+                    let y = span.min.y.midpoint(span.max.y);
+                    let min = y + slot.bounds.min.y;
+                    let max = y + slot.bounds.max.y;
+                    top = top.min(min);
+                    let mut x = rows_max_x;
+                    for &(start, end, right) in &placed {
+                        if start < max && min < end {
+                            x = x.max(right);
+                        }
+                    }
+                    slot.position =
+                        Point64::new(x + f64::from(options.summary_gap) - slot.bounds.min.x, y);
+                    placed.push((min, max, slot.position.x + slot.bounds.max.x));
+                } else {
+                    let slot = &mut slots[child as usize];
+                    slot.position =
+                        Point64::new(left - slot.bounds.min.x, cursor - slot.bounds.min.y);
+                    cursor += slot.bounds.size().y + gap;
+                }
             }
-            let slot = &mut slots[child as usize];
-            slot.position = Point64::new(
-                left - slot.bounds.min.x,
-                bounds.max.y + f64::from(options.node_gap) - slot.bounds.min.y,
-            );
-            bounds.include(slot.bounds, slot.position);
-        }
-        // Place summaries only after the ordinary rows have their final offsets.
-        for &owner in children {
-            let Some(targets) = self.ranges.get(&owner) else {
-                continue;
-            };
-            work.charge(targets.len())?;
-            let mut span = Bounds::EMPTY;
-            for &target in targets {
-                let slot = slots[target as usize];
-                span.include(slot.bounds, slot.position);
+            let shift = bounds.max.y + gap - top;
+            for child in block {
+                let slot = &mut slots[child as usize];
+                slot.position.y += shift;
+                bounds.include(slot.bounds, slot.position);
             }
-            let slot = &mut slots[owner as usize];
-            slot.position = Point64::new(
-                bounds.max.x + f64::from(options.summary_gap) - slot.bounds.min.x,
-                (span.min.y + span.max.y) * 0.5,
-            );
-            bounds.include(slot.bounds, slot.position);
         }
         Ok(bounds)
     }
@@ -709,25 +869,7 @@ impl SummaryGroups {
                 },
             )
         };
-        let mut blocks = Vec::<Vec<u32>>::new();
-        let mut index = HashMap::new();
-        for &child in children {
-            if self.ranges.contains_key(&child) {
-                continue;
-            }
-            let leader = self.leader(child);
-            let block = *index.entry(leader).or_insert_with(|| {
-                blocks.push(Vec::new());
-                blocks.len() - 1
-            });
-            blocks[block].push(child);
-        }
-        for &owner in children {
-            if self.ranges.contains_key(&owner) {
-                let leader = self.leader(owner);
-                blocks[index[&leader]].push(owner);
-            }
-        }
+        let mut blocks = self.blocks(children);
         let mut cursor = 0.0;
         for block in &mut blocks {
             let mut bounds = Bounds::EMPTY;
@@ -798,13 +940,14 @@ impl FlexTreeScratch {
         source: &S,
         input: &PreparedInput,
         options: &TreeOptions,
+        geometry: &crate::LayoutGeometry,
         work: &mut WorkBudget,
     ) -> Result<Placements, LayoutError> {
         self.forest.prepare(source, input, options.source, work)?;
         let mut sides = BTreeMap::new();
-        self.partition(source, input, options, work)?;
+        self.partition(source, input, options, geometry, work)?;
         if !input.summaries.is_empty() {
-            self.solve_summary_components(input, options, work, &mut sides)?;
+            self.solve_summary_components(source, input, options, work, &mut sides)?;
         }
         self.local.reset(input.nodes.len());
         // Reverse section order is a postorder. Each real card occurs once, and each
@@ -848,22 +991,24 @@ impl FlexTreeScratch {
         Ok(placements)
     }
 
-    fn solve_summary_components(
+    fn solve_summary_components<S: GraphSource + ?Sized>(
         &mut self,
+        source: &S,
         input: &PreparedInput,
         options: &TreeOptions,
         work: &mut WorkBudget,
         sides: &mut BTreeMap<NodeId, BranchSide>,
     ) -> Result<(), LayoutError> {
-        let mut groups = SummaryGroups::collect(&self.forest, input, work)?;
+        let mut groups = SummaryGroups::collect(source, &self.forest, input, work)?;
         let mut weights = vec![0.0_f64; self.slots.len()];
         let mut handled = HashSet::new();
         work.charge(self.slots.len())?;
         for component in self.forest.components() {
-            if !component
-                .iter()
-                .any(|&index| groups.ranges.contains_key(&index))
-            {
+            if !component.iter().any(|&index| {
+                groups.ranges.contains_key(&index)
+                    || groups.links.contains_key(&index)
+                    || groups.forced.contains_key(&index)
+            }) {
                 continue;
             }
             work.charge(component.len().saturating_mul(4))?;
@@ -958,6 +1103,7 @@ impl FlexTreeScratch {
         source: &S,
         input: &PreparedInput,
         options: &TreeOptions,
+        geometry: &crate::LayoutGeometry,
         work: &mut WorkBudget,
     ) -> Result<(), LayoutError> {
         work.charge(input.nodes.len())?;
@@ -987,7 +1133,7 @@ impl FlexTreeScratch {
                     continue;
                 }
             } else if node.branch_parent.is_some() && node.branch_layout.is_none() {
-                mode = inherited_mode(source, node, options.mode, &mut inherited, work)?;
+                mode = inherited_mode(source, node, options.mode, geometry, &mut inherited, work)?;
             }
             self.slots[index as usize].mode = mode;
             self.slots[index as usize].section = count;
@@ -1385,12 +1531,25 @@ fn inherited_mode<S: GraphSource + ?Sized>(
     source: &S,
     root: &PreparedNode,
     default_mode: TreeMode,
+    geometry: &crate::LayoutGeometry,
     cache: &mut HashMap<NodeId, TreeMode>,
     work: &mut WorkBudget,
 ) -> Result<TreeMode, LayoutError> {
     let mut path = HashSet::new();
-    let (mut id, mut parent, mut side, mut x) =
-        (root.id, root.branch_parent, root.branch_side, root.pos.x);
+    let (mut id, mut parent, mut side, mut x) = (
+        root.id,
+        root.branch_parent,
+        root.branch_side,
+        root.current_center.x,
+    );
+    let center_x = |node: &jellyflow::NodeFacts<'_>| {
+        let (rect, _) = crate::projection::resolved_rect(
+            node,
+            &geometry.node_sizes,
+            geometry.default_node_size,
+        )?;
+        Ok::<_, LayoutError>(f64::from(rect.left()) + f64::from(rect.size.width) * 0.5)
+    };
     let mode = loop {
         if let Some(&mode) = cache.get(&id) {
             break mode;
@@ -1410,7 +1569,7 @@ fn inherited_mode<S: GraphSource + ?Sized>(
                 ancestor.id,
                 ancestor.hierarchy_parent(),
                 ancestor.branch_side,
-                ancestor.pos.x,
+                center_x(ancestor)?,
             );
             continue;
         }
@@ -1424,7 +1583,15 @@ fn inherited_mode<S: GraphSource + ?Sized>(
         // For Auto, the last authored placement records the wing at this boundary.
         break match side {
             BranchSide::Left => TreeMode::Left,
-            BranchSide::Auto if next.is_some_and(|node| x < node.pos.x) => TreeMode::Left,
+            BranchSide::Auto
+                if next
+                    .as_ref()
+                    .map(center_x)
+                    .transpose()?
+                    .is_some_and(|parent| x < parent) =>
+            {
+                TreeMode::Left
+            }
             _ => TreeMode::Right,
         };
     };
@@ -1591,7 +1758,13 @@ mod tests {
         let mut work = WorkBudget::new(None);
         let run = PreparedRun::prepare(&graph, &LayoutRequest::default(), &mut work).unwrap();
         scratch
-            .solve(&graph, &run.input, &TreeOptions::default(), &mut work)
+            .solve(
+                &graph,
+                &run.input,
+                &TreeOptions::default(),
+                &Default::default(),
+                &mut work,
+            )
             .unwrap();
         let mut real = [0; 7];
         let mut proxies = [0; 7];

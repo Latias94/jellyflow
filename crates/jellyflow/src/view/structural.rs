@@ -71,6 +71,7 @@ impl CanvasView {
         if self.structural_connectors == mode && self.orientation == orientation {
             return;
         }
+        self.projection_dirty = true;
         self.structural_connectors = mode;
         self.orientation = orientation;
         self.structural_routes.clear();
@@ -187,7 +188,7 @@ impl CanvasView {
         let mut wings = Vec::new();
         for id in ids {
             affected.insert(id);
-            affected.extend(self.branch_children(Some(id)).iter().copied());
+            affected.extend(self.hierarchy_children(id).copied());
             // Auto wings are inferred from the first card and its parent's centers.
             // Their descendants share that decision, including during live motion.
             let Some(node) = self.nodes.get(&id) else {
@@ -199,22 +200,17 @@ impl CanvasView {
             if node.branch.wing_anchor == Some(id) && node.branch_side == BranchSide::Auto {
                 wings.push(id);
             } else if node.branch.wing_anchor.is_none() {
-                wings.extend(
-                    self.branch_children(Some(id))
-                        .iter()
-                        .copied()
-                        .filter(|child| {
-                            self.nodes
-                                .get(child)
-                                .is_some_and(|n| n.branch_side == BranchSide::Auto)
-                        }),
-                );
+                wings.extend(self.hierarchy_children(id).copied().filter(|child| {
+                    self.nodes
+                        .get(child)
+                        .is_some_and(|n| n.branch_side == BranchSide::Auto)
+                }));
             }
         }
         let mut visited = FxHashSet::default();
         while let Some(parent) = wings.pop() {
             if visited.insert(parent) {
-                for &child in self.branch_children(Some(parent)) {
+                for &child in self.hierarchy_children(parent) {
                     affected.insert(child);
                     if self
                         .nodes
@@ -346,12 +342,47 @@ impl CanvasView {
     pub(crate) fn summary_brackets(
         &self,
         live: &LiveNodeRects,
+        viewport: Option<CanvasRect>,
     ) -> Vec<crate::SummaryBracketPaintItem> {
+        if self.summaries_by_parent.is_empty() {
+            return Vec::new();
+        }
+        let viewport = viewport.and_then(|r| r.expand(128.0 / self.viewport.zoom));
         let rect = |id| {
             live.get(&id)
                 .copied()
                 .unwrap_or_else(|| self.nodes.get(&id).map(|node| node.rect))
         };
+        // Visit the union of target subtrees once, including nested summaries.
+        let mut stack: Vec<_> = self
+            .summaries_by_target
+            .keys()
+            .copied()
+            .map(|id| (id, false))
+            .collect();
+        let mut visited = FxHashSet::default();
+        let mut subtrees = rustc_hash::FxHashMap::default();
+        while let Some((id, expanded)) = stack.pop() {
+            if expanded {
+                let own = self
+                    .is_node_effectively_visible(id)
+                    .then(|| rect(id))
+                    .flatten();
+                let bounds = own
+                    .into_iter()
+                    .chain(
+                        self.hierarchy_children(id)
+                            .filter_map(|child| subtrees.get(child).copied()),
+                    )
+                    .reduce(|a, b| a.union(b).unwrap_or(a));
+                if let Some(bounds) = bounds {
+                    subtrees.insert(id, bounds);
+                }
+            } else if visited.insert(id) {
+                stack.push((id, true));
+                stack.extend(self.hierarchy_children(id).map(|&child| (child, false)));
+            }
+        }
         let mut items = Vec::new();
         for &id in self.summaries_by_parent.values().flatten() {
             if self.focus_root == Some(id) || !self.is_node_effectively_visible(id) {
@@ -374,19 +405,55 @@ impl CanvasView {
                 .orientation_for(parent, self.orientation)
                 .resolve_axes(self.child_wing(parent, Some(first), Some(live)));
             let bounds = targets
-                .flat_map(|target| std::iter::once(target).chain(self.descendants(target)))
-                .filter(|&node| self.is_node_effectively_visible(node))
-                .filter_map(rect)
+                .filter_map(|target| subtrees.get(&target).copied())
                 .reduce(|left, right| left.union(right).unwrap_or(left));
             let Some(bounds) = bounds else {
                 continue;
             };
-            let Some(anchor) =
-                rect(id).and_then(|card| handle_anchor_position(card, None, axes.incoming_handle))
-            else {
+            let Some(card) = rect(id) else { continue };
+            let branch = self.nodes[&id].branch;
+            let attachment = branch
+                .attachment
+                .unwrap_or(match self.structural_connectors {
+                    StructuralConnectorMode::DerivedFromBranchHierarchy { attachment, .. } => {
+                        attachment
+                    }
+                    _ => BranchAttachment::SideCenter,
+                });
+            // In a radial layout the summary may sit above or below its entire
+            // range. Use the facing edge when the nominal brace would cross it.
+            let axes = if matches!(attachment, BranchAttachment::SideCenter)
+                && axes.sibling_axis == crate::BranchAxis::Vertical
+                && card.left() < bounds.right()
+                && card.right() > bounds.left()
+            {
+                if card.bottom() < bounds.top() {
+                    BranchLayoutMode::BottomUp.resolve_axes(None)
+                } else if card.top() > bounds.bottom() {
+                    BranchLayoutMode::TopDown.resolve_axes(None)
+                } else {
+                    axes
+                }
+            } else {
+                axes
+            };
+            let Some(anchor) = crate::routing::branch_endpoint(
+                card,
+                bounds,
+                axes.incoming_handle,
+                attachment,
+                branch.depth,
+            ) else {
                 continue;
             };
             let path = crate::routing::summary_brace(bounds, axes.growth_handle, anchor.point);
+            if let Some(viewport) = viewport
+                && path
+                    .conservative_bounds()
+                    .is_some_and(|r| !r.intersects(viewport))
+            {
+                continue;
+            }
             let mut item =
                 crate::SummaryBracketPaintItem::new(id, parent, axes.growth_handle, path);
             (item.branch_depth, item.root_branch) = self.branch_metadata(id);

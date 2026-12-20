@@ -28,6 +28,7 @@ impl GraphDelta {
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
             ports: BTreeMap::new(),
+            removed_ports: Default::default(),
             payloads: BTreeMap::new(),
             edge_payloads: BTreeMap::new(),
         };
@@ -42,6 +43,7 @@ struct BeforeChanges<'a, N, E, P> {
     graph: &'a Graph<N, E, P>,
     nodes: BTreeMap<NodeId, Option<NodeFacts<'a>>>,
     edges: BTreeMap<EdgeId, Option<EdgeFacts<'a>>>,
+    removed_ports: rustc_hash::FxHashSet<PortId>,
     ports: BTreeMap<PortId, Option<(PortFacts<'a>, &'a P)>>,
     payloads: BTreeMap<NodeId, &'a N>,
     edge_payloads: BTreeMap<EdgeId, &'a E>,
@@ -214,6 +216,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 reparented_containers,
                 ports,
             } => {
+                self.removed_ports.extend(ports.iter().map(|port| port.id));
                 self.ports.extend(
                     ports
                         .iter()
@@ -247,6 +250,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 self.ports.insert(port.id, None);
             }
             UndoOp::RemovePort { port, edges } => {
+                self.removed_ports.insert(port.id);
                 self.ports
                     .insert(port.id, Some((port_to_facts(port), &port.data)));
                 self.restore_edges(edges);
@@ -281,33 +285,35 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
     }
 
     fn into_delta(self, eq: Option<PayloadEq<N, E, P>>) -> (GraphDelta, RevisionChanges) {
-        let mut delta = GraphDelta {
-            ports_changed: self.ports.into_iter().any(|(id, before)| {
-                match (before, self.graph.ports.get(&id)) {
-                    (None, None) => false,
-                    (Some((facts, data)), Some(port)) => {
-                        facts != port_to_facts(port)
-                            || eq.as_ref().is_some_and(|cmp| !(cmp.port)(data, &port.data))
-                    }
-                    _ => true,
+        let mut delta = GraphDelta::default();
+        let mut port_content = false;
+        for (id, before) in self.ports {
+            match (before, self.graph.ports.get(&id)) {
+                (None, None) => {}
+                (Some((facts, data)), Some(port)) => {
+                    port_content |= self.removed_ports.contains(&id)
+                        && eq.as_ref().is_none_or(|cmp| !(cmp.port)(data, &port.data));
+                    delta.ports_changed |= facts != port_to_facts(port);
                 }
-            }),
-            ..GraphDelta::default()
-        };
-        let mut revisions = RevisionChanges {
-            content: self.payloads.into_iter().any(|(id, before)| {
-                self.graph
-                    .nodes
-                    .get(&id)
-                    .is_some_and(|n| eq.as_ref().is_none_or(|cmp| !(cmp.node)(before, &n.data)))
-            }) || self.edge_payloads.into_iter().any(|(id, before)| {
-                self.graph
-                    .edges
-                    .get(&id)
-                    .is_some_and(|e| eq.as_ref().is_none_or(|cmp| !(cmp.edge)(before, &e.data)))
-            }),
-            ..RevisionChanges::default()
-        };
+                _ => delta.ports_changed = true,
+            }
+        }
+        delta.ports_changed |= port_content;
+        let mut revisions =
+            RevisionChanges {
+                content: port_content
+                    || self.payloads.into_iter().any(|(id, before)| {
+                        self.graph.nodes.get(&id).is_some_and(|n| {
+                            eq.as_ref().is_none_or(|cmp| !(cmp.node)(before, &n.data))
+                        })
+                    })
+                    || self.edge_payloads.into_iter().any(|(id, before)| {
+                        self.graph.edges.get(&id).is_some_and(|e| {
+                            eq.as_ref().is_none_or(|cmp| !(cmp.edge)(before, &e.data))
+                        })
+                    }),
+                ..RevisionChanges::default()
+            };
         for (id, before) in self.nodes {
             match (before, self.graph.node(id)) {
                 (None, Some(_)) => delta.added_nodes.push(id),

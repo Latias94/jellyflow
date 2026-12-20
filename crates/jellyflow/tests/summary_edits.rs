@@ -18,6 +18,9 @@ fn wing_and_order_edits_preserve_valid_ranges_and_undo() {
     use BranchSide::*;
     for (gap_order, gap_side, new_order, new_side) in [(2, Left, 1, Left), (4, Auto, 5, Auto)] {
         let (mut graph, [root, a, c, owner]) = fixture();
+        if gap_side == Left {
+            graph.nodes.get_mut(&c).unwrap().branch_side = Right;
+        }
         let b = graph.add_node(
             card(6)
                 .with_branch_parent(root, gap_order)

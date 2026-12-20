@@ -602,7 +602,9 @@ impl BranchSummary {
                 && let Some(sibling) = source.node(id)
             {
                 let key = (sibling.sibling_order, id);
-                gap |= (sibling.branch_side == wing || sibling.branch_side == BranchSide::Auto)
+                gap |= (wing == BranchSide::Auto
+                    || sibling.branch_side == wing
+                    || sibling.branch_side == BranchSide::Auto)
                     && orders.first() < Some(&key)
                     && Some(&key) < orders.last();
             }
@@ -1393,6 +1395,20 @@ impl<N, E, P> Graph<N, E, P> {
             }
             if node.container == Some(id) {
                 node.container = removed.container;
+            }
+        }
+        if let Some(parent) = removed.branch_parent {
+            let invalid: Vec<_> = self
+                .nodes
+                .values()
+                .filter_map(|node| {
+                    let summary = node.branch_summary.as_ref()?;
+                    (summary.parent == parent && !summary.valid_range(node.id, self))
+                        .then_some(node.id)
+                })
+                .collect();
+            for owner in invalid {
+                self.nodes.get_mut(&owner).unwrap().branch_summary = None;
             }
         }
         let port_ids: BTreeSet<PortId> = self

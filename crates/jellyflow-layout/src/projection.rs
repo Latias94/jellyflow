@@ -181,7 +181,11 @@ impl PreparedRun {
             ),
             _ => (&[][..], false),
         };
-        let scope = expand_scope(source, &request.scope, work)?;
+        let hierarchical = matches!(
+            request.algorithm,
+            LayoutAlgorithm::Tree(_) | LayoutAlgorithm::Radial(_)
+        );
+        let scope = expand_scope(source, &request.scope, hierarchical, work)?;
         let scoped = scope.is_some();
 
         let mut occupied_containers = HashSet::new();
@@ -189,11 +193,12 @@ impl PreparedRun {
             work.charge(swimlanes.len())?;
             occupied_containers.extend(swimlanes.iter().copied());
             let mut root_frames = HashSet::new();
-            visit_nodes(source, None, geometry, work, |node, _| {
+            visit_nodes(source, None, geometry, work, |node, work| {
                 // Shoal adds branch edges after pruning. Keep both endpoints of
                 // visible links just as we would for authored structural edges.
                 if include_branches && let Some(parent) = node.branch_parent {
                     occupied_containers.insert(parent);
+                    work.charge(usize::from(node.is_container))?;
                     if node.is_container
                         && source.node(parent).is_some_and(|p| geometry.is_visible(&p))
                     {
@@ -232,7 +237,14 @@ impl PreparedRun {
         let mut visible = HashSet::new();
         let mut prepared = Vec::new();
         let mut summaries = HashMap::new();
-        visit_nodes(source, scope.as_deref(), geometry, work, |node, work| {
+        visit_document_nodes(source, scope.as_deref(), work, |node, work| {
+            if hierarchical && let Some(summary) = node.branch_summary {
+                work.charge(summary.targets.len())?;
+                summaries.insert(node.id, summary.clone());
+            }
+            if !geometry.is_visible(&node) {
+                return Ok(());
+            }
             if !node.is_container
                 || include_containers
                 || scoped
@@ -261,12 +273,6 @@ impl PreparedRun {
                 )?;
                 let current_center =
                     Point64::from(node.pos).difference(origin_offset(rect.size, origin));
-                if matches!(request.algorithm, LayoutAlgorithm::Tree(_))
-                    && let Some(summary) = node.branch_summary
-                {
-                    work.charge(summary.targets.len())?;
-                    summaries.insert(node.id, summary.clone());
-                }
                 prepared.push(PreparedNode {
                     id: node.id,
                     size: rect.size,
@@ -298,6 +304,43 @@ impl PreparedRun {
             Ok(())
         })?;
 
+        // An explicit node scope can omit the owner of a visible target.
+        if matches!(request.algorithm, LayoutAlgorithm::Tree(_))
+            && matches!(request.scope, LayoutScope::Nodes(_))
+            && prepared
+                .iter()
+                .any(|node| node.branch_parent.is_some_and(|id| visible.contains(&id)))
+        {
+            if source.index_capabilities().branch_summaries {
+                let mut owners = BTreeSet::new();
+                for node in &prepared {
+                    work.charge(1)?;
+                    source.for_each_summary_for_target(node.id, &mut |owner| {
+                        owners.insert(owner);
+                    });
+                }
+                for owner in owners {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = summaries.entry(owner)
+                    {
+                        work.charge(1)?;
+                        if let Some(summary) = source.node(owner).and_then(|n| n.branch_summary) {
+                            work.charge(summary.targets.len())?;
+                            entry.insert(summary.clone());
+                        }
+                    }
+                }
+            } else {
+                visit_document_nodes(source, None, work, |node, work| {
+                    if let Some(summary) = node.branch_summary
+                        && visible.contains(&summary.parent)
+                    {
+                        work.charge(summary.targets.len())?;
+                        summaries.insert(node.id, summary.clone());
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         for parent in constrained_parents {
             work.charge(1)?;
             if !parent.is_some_and(|parent| {
@@ -558,6 +601,7 @@ fn placement_options(
 fn expand_scope<'a, S: GraphSource + ?Sized>(
     source: &S,
     scope: &'a LayoutScope,
+    hierarchical: bool,
     work: &mut WorkBudget,
 ) -> Result<Option<Cow<'a, BTreeSet<NodeId>>>, LayoutError> {
     let roots = match scope {
@@ -580,7 +624,7 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
                 if result.is_ok()
                     && let Some(parent) = node.hierarchy_parent()
                 {
-                    if let Some(summary) = node.branch_summary {
+                    if hierarchical && let Some(summary) = node.branch_summary {
                         result = work.charge(summary.targets.len());
                         if result.is_err() {
                             return;
@@ -598,10 +642,17 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
     // Cache both the component root and whether this path crosses a summary
     // dependency. Siblings share the ancestor suffix, not their own membership.
     let mut paths = HashMap::new();
+    let mut missing = HashSet::new();
     let mut chain = Vec::new();
     let mut walking = HashSet::new();
     for &id in roots {
         if visited.contains(&id) {
+            continue;
+        }
+        if !hierarchical {
+            work.charge(1)?;
+            visited.insert(id);
+            pending.push_back(id);
             continue;
         }
         let mut cursor = id;
@@ -609,13 +660,15 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
             if let Some(&cached) = paths.get(&cursor) {
                 break cached;
             }
-            let Some(node) = source.node(cursor) else {
-                break (cursor, false);
-            };
-            if !walking.insert(cursor) {
+            if missing.contains(&cursor) || !walking.insert(cursor) {
                 break (cursor, false);
             }
             work.charge(1)?;
+            let Some(node) = source.node(cursor) else {
+                missing.insert(cursor);
+                walking.remove(&cursor);
+                break (cursor, false);
+            };
             let Some(parent) = node.hierarchy_parent() else {
                 chain.push((cursor, false));
                 break (cursor, false);
@@ -742,10 +795,25 @@ pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
     work: &mut WorkBudget,
     mut visit: impl FnMut(NodeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
 ) -> Result<(), LayoutError> {
+    visit_document_nodes(source, scope, work, |node, work| {
+        if geometry.is_visible(&node) {
+            visit(node, work)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn visit_document_nodes<S: GraphSource + ?Sized>(
+    source: &S,
+    scope: Option<&BTreeSet<NodeId>>,
+    work: &mut WorkBudget,
+    mut visit: impl FnMut(NodeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
+) -> Result<(), LayoutError> {
     if let Some(scope) = scope {
         work.charge(scope.len())?;
         for &id in scope {
-            if let Some(node) = source.node(id).filter(|node| geometry.is_visible(node)) {
+            if let Some(node) = source.node(id) {
                 visit(node, work)?;
             }
         }
@@ -754,13 +822,7 @@ pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
     let mut result = Ok(());
     source.for_each_node(&mut |node| {
         if result.is_ok() {
-            result = work.charge(1).and_then(|()| {
-                if geometry.is_visible(&node) {
-                    visit(node, work)
-                } else {
-                    Ok(())
-                }
-            });
+            result = work.charge(1).and_then(|()| visit(node, work));
         }
     });
     result

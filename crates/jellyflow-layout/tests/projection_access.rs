@@ -532,7 +532,7 @@ fn locked_summary_constrains_its_targets_and_rejects_conflicts() {
 }
 
 #[test]
-fn summaries_share_the_radial_ring_and_leave_outline_rows_indented() {
+fn summaries_clear_the_outer_radial_ring_and_leave_outline_rows_indented() {
     let (mut graph, [root, first, a, b, owner]) = summary_group();
     let leaf = graph.add_node(card(6).with_branch_parent(a, 0));
     let radial = layout(&graph, &LayoutRequest::radial()).unwrap();
@@ -541,8 +541,8 @@ fn summaries_share_the_radial_ring_and_leave_outline_rows_indented() {
         let v = center(id) - center(root);
         v.x.hypot(v.y)
     };
-    assert!((radius(owner) - radius(a)).abs() < 0.001);
-    assert!(radius(leaf) > radius(owner));
+    assert!(radius(leaf) > radius(a));
+    assert!(radius(owner) > radius(leaf));
     let options = TreeOptions::new(TreeMode::IndentOutline).with_gaps(20., 30.);
     let outline = layout(&graph, &LayoutRequest::new(LayoutAlgorithm::Tree(options))).unwrap();
     let p = |id| outline.nodes.iter().find(|n| n.node == id).unwrap().center;
@@ -555,4 +555,211 @@ fn summaries_share_the_radial_ring_and_leave_outline_rows_indented() {
     }
     assert!(p(owner).x > p(leaf).x);
     assert_eq!(p(owner).y, (p(a).y + p(b).y) * 0.5);
+}
+
+#[test]
+fn missing_branch_roots_are_charged_once_and_before_lookup() {
+    let store: GraphStore = GraphStore::new(Graph::new());
+    let source = Counted::new(&store);
+    let missing = NodeId::from_u64(77);
+    let request = LayoutRequest::default().with_scope(LayoutScope::Branches(vec![missing; 100]));
+    layout(&source, &request).unwrap();
+    assert_eq!(source.lookups.get(), 1);
+    let source = Counted::new(&store);
+    let request = LayoutRequest::default()
+        .with_scope(LayoutScope::Branches(
+            (1..100).map(NodeId::from_u64).collect(),
+        ))
+        .with_budget(LayoutBudget::steps(3));
+    assert_eq!(
+        layout(&source, &request),
+        Err(LayoutError::WorkBudgetExceeded)
+    );
+    assert!(source.lookups.get() <= 3);
+}
+
+#[test]
+fn non_hierarchical_algorithms_keep_branch_scope_local() {
+    let (graph, [_, _, a, _, _]) = summary_group();
+    for request in [
+        LayoutRequest::freeform(),
+        #[cfg(feature = "shoal")]
+        LayoutRequest::grid(),
+        #[cfg(feature = "shoal")]
+        LayoutRequest::shoal(),
+    ] {
+        let result = layout(&graph, &request.with_scope(LayoutScope::Branches(vec![a]))).unwrap();
+        assert_eq!(result.nodes.iter().map(|n| n.node).collect::<Vec<_>>(), [a]);
+    }
+}
+
+#[test]
+fn hidden_targets_and_hidden_locked_owners_constrain_visible_members() {
+    let (mut graph, [root, _, a, b, owner]) = summary_group();
+    let request = LayoutRequest::new(LayoutAlgorithm::Tree(
+        TreeOptions::new(TreeMode::Bilateral)
+            .with_balance_policy(BilateralBalancePolicy::RebalanceUnlocked),
+    ));
+    graph.nodes.get_mut(&b).unwrap().branch_side = BranchSide::Auto;
+    for locked in [a, owner] {
+        for id in [a, owner] {
+            let node = graph.nodes.get_mut(&id).unwrap();
+            node.hidden = id == locked;
+            node.branch_side_locked = id == locked;
+            node.branch_side = if id == locked {
+                BranchSide::Left
+            } else {
+                BranchSide::Auto
+            };
+        }
+        let mut store = GraphStore::new(graph.clone());
+        for scope in [LayoutScope::All, LayoutScope::nodes([root, b])] {
+            let result = layout(&store, &request.clone().with_scope(scope)).unwrap();
+            assert_eq!(result.resolved_sides[&b], BranchSide::Left);
+        }
+        let changes = layout(&store, &request).unwrap().into_changes(
+            &store,
+            &LayoutApplyOptions::geometry().with_persist_resolved_sides(true),
+        );
+        assert!(
+            !changes
+                .iter()
+                .any(|change| matches!(change, jellyflow::GraphChange::SetBranchSummary { .. }))
+        );
+        store.apply_changes(&changes).unwrap();
+        store.graph().validate().unwrap();
+    }
+}
+
+#[test]
+fn interleaved_siblings_obey_document_order_and_opposite_wings() {
+    let (mut graph, [root, gap, a, b, owner]) = summary_group();
+    for id in [gap, a, b] {
+        let node = graph.nodes.get_mut(&id).unwrap();
+        node.sibling_order = if id == a {
+            0
+        } else if id == gap {
+            1
+        } else {
+            2
+        };
+        node.branch_side = if id == gap {
+            BranchSide::Right
+        } else {
+            BranchSide::Left
+        };
+    }
+    graph.validate().unwrap();
+    for mode in [
+        TreeMode::Right,
+        TreeMode::Left,
+        TreeMode::TopDown,
+        TreeMode::BottomUp,
+    ] {
+        let result = layout(&graph, &LayoutRequest::tree(mode)).unwrap();
+        let axis = |id| {
+            let p = result.nodes.iter().find(|n| n.node == id).unwrap().center;
+            if matches!(mode, TreeMode::TopDown | TreeMode::BottomUp) {
+                p.x
+            } else {
+                p.y
+            }
+        };
+        assert!(axis(a) < axis(gap) && axis(gap) < axis(b));
+    }
+    let request = LayoutRequest::new(LayoutAlgorithm::Tree(
+        TreeOptions::new(TreeMode::Bilateral)
+            .with_balance_policy(BilateralBalancePolicy::RebalanceAll),
+    ));
+    let mut store = GraphStore::new(graph.clone());
+    let result = layout(&store, &request).unwrap();
+    assert_eq!(result.resolved_sides[&a], result.resolved_sides[&b]);
+    assert_ne!(result.resolved_sides[&a], result.resolved_sides[&gap]);
+    let changes = result.into_changes(
+        &store,
+        &LayoutApplyOptions::geometry().with_persist_resolved_sides(true),
+    );
+    store.apply_changes(&changes).unwrap();
+    store.graph().validate().unwrap();
+    assert_eq!(
+        store.graph().nodes[&owner].branch_summary,
+        Some(BranchSummary::new(root, [a, b]))
+    );
+    for id in [gap, a] {
+        let node = graph.nodes.get_mut(&id).unwrap();
+        node.branch_side = BranchSide::Left;
+        node.branch_side_locked = true;
+    }
+    assert!(matches!(
+        layout(&graph, &request),
+        Err(LayoutError::InvalidOptions(_))
+    ));
+}
+
+#[test]
+fn outline_reserves_tall_subtrees_and_reuses_disjoint_columns() {
+    let (mut graph, [root, first, _, b, owner]) = summary_group();
+    let earlier = graph.add_node(card(6).with_branch_summary(BranchSummary::new(root, [first])));
+    for id in 7..12 {
+        graph.add_node(card(id).with_branch_parent(earlier, id as i64));
+    }
+    let result = layout(&graph, &LayoutRequest::tree(TreeMode::IndentOutline)).unwrap();
+    let at = |id| result.nodes.iter().find(|n| n.node == id).unwrap();
+    assert_eq!(at(earlier).center.x, at(owner).center.x);
+    let last = at(NodeId::from_u64(11));
+    assert!(
+        last.center.y + last.size.height * 0.5 < at(owner).center.y - at(owner).size.height * 0.5
+    );
+    assert!(last.center.y < at(b).center.y);
+}
+
+#[test]
+fn scoped_auto_uses_resolved_centers_and_origins() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(
+        card(1)
+            .with_fixed_size(CanvasSize::new(440., 60.))
+            .with_branch_layout(BranchLayoutMode::Bilateral),
+    );
+    let child = graph.add_node(
+        card(2)
+            .with_branch_parent(root, 0)
+            .with_origin((1., 0.5))
+            .with_fixed_size(CanvasSize::new(80., 40.)),
+    );
+    graph.nodes.get_mut(&child).unwrap().pos.x = graph.nodes[&root].pos.x + 100.;
+    let leaf = graph.add_node(card(3).with_branch_parent(child, 0));
+    let result = layout(&graph, &branch(child)).unwrap();
+    let x = |id| result.nodes.iter().find(|n| n.node == id).unwrap().center.x;
+    assert!(x(leaf) < x(child));
+}
+
+#[test]
+fn radial_keeps_roots_and_accumulates_offsets_outside_summary_sectors() {
+    let (mut graph, [root, _, a, b, owner]) = summary_group();
+    let other = graph.add_node(card(6));
+    graph.nodes.get_mut(&other).unwrap().pos = CanvasPoint::new(1800., 250.);
+    let leaf = graph.add_node(card(7).with_branch_parent(a, 0));
+    let tail = graph.add_node(card(8).with_branch_parent(owner, 0));
+    let request = LayoutRequest::radial();
+    let result = layout(&graph, &request).unwrap();
+    let at = |id| result.nodes.iter().find(|n| n.node == id).unwrap();
+    for id in [root, other] {
+        assert_eq!(at(id).pos, graph.nodes[&id].pos);
+    }
+    let offset = |id| at(id).center - at(root).center;
+    let radius = |id| offset(id).x.hypot(offset(id).y);
+    assert!(radius(tail) > radius(owner) && radius(owner) > radius(leaf));
+    let cross = |x: CanvasPoint, y: CanvasPoint| x.x * y.y - x.y * y.x;
+    assert!(cross(offset(a), offset(owner)) > 0. && cross(offset(owner), offset(b)) > 0.);
+    graph.nodes.get_mut(&a).unwrap().branch_offset = CanvasPoint::new(7., 8.);
+    graph.nodes.get_mut(&leaf).unwrap().branch_offset = CanvasPoint::new(3., 5.);
+    let moved = layout(&graph, &request).unwrap();
+    for (id, d) in [
+        (a, CanvasPoint::new(7., 8.)),
+        (leaf, CanvasPoint::new(10., 13.)),
+    ] {
+        let after = moved.nodes.iter().find(|n| n.node == id).unwrap();
+        assert!(after.center.distance_to(at(id).center.offset(d)) < 0.001);
+    }
 }

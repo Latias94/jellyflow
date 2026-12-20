@@ -1,3 +1,4 @@
+use super::hierarchy::VisibilityBlock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ids::{EdgeId, GraphId, NodeId};
@@ -40,6 +41,7 @@ impl CanvasView {
         source_id: GraphId,
         spatial_key: Option<(u64, u64)>,
     ) {
+        self.projection_dirty = false;
         let switching_document = self
             .last_sync
             .is_some_and(|(prev_id, _)| prev_id != source_id);
@@ -217,7 +219,7 @@ impl CanvasView {
                 in_focus_scope: true,
                 effectively_visible: !node.hidden,
                 collapsed_descendant_count: 0,
-                visible_ancestor_proxy: None,
+                visibility_block: None,
             },
         );
     }
@@ -286,8 +288,8 @@ impl CanvasView {
     pub fn sync_delta<S: GraphSource + ?Sized>(&mut self, source: &S, delta: &GraphDelta) {
         let source_id = source.source_id();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
-        if delta.is_empty() {
-            if self.last_sync != Some((source_id, spatial_key)) {
+        if self.projection_dirty || delta.is_empty() {
+            if self.projection_dirty || self.last_sync != Some((source_id, spatial_key)) {
                 self.sync_full(source, source_id, spatial_key);
             }
             return;
@@ -346,7 +348,7 @@ impl CanvasView {
         for &id in &delta.removed_nodes {
             if let Some(old) = self.nodes.remove(&id) {
                 self.effectively_visible_nodes -= usize::from(old.effectively_visible);
-                self.decrement_proxy(old.visible_ancestor_proxy);
+                self.decrement_proxy(old.visibility_block.and_then(VisibilityBlock::folded));
                 self.node_index.remove(id);
                 self.fold_overrides.remove(&id);
                 self.invalidate_node_ports(id);
@@ -551,6 +553,11 @@ impl CanvasView {
         affected: &mut FxHashSet<NodeId>,
         changed: &mut FxHashSet<NodeId>,
     ) -> bool {
+        if let Some(root) = self.focus_root {
+            for ancestor in self.ancestors(root).into_iter().rev() {
+                self.update_branch_context(ancestor);
+            }
+        }
         let mut stack = Vec::new();
         for &id in roots {
             let Some(node) = self.nodes.get(&id) else {
@@ -575,9 +582,10 @@ impl CanvasView {
                     return false;
                 };
                 scope |= self.focus_root == Some(p);
-                if proxy.is_none() && !ancestor.doc_hidden {
-                    proxy = ancestor.visible_ancestor_proxy.or_else(|| {
-                        (ancestor.effectively_visible && self.is_collapsed(p)).then_some(p)
+                if proxy.is_none() {
+                    proxy = ancestor.visibility_block.or_else(|| {
+                        (ancestor.effectively_visible && self.is_collapsed(p))
+                            .then_some(VisibilityBlock::Folded(p))
                     });
                 }
                 parent = ancestor.hierarchy_parent();
@@ -596,14 +604,14 @@ impl CanvasView {
                 proxy = None;
             }
             let node = &self.nodes[&id];
-            proxy = proxy.or_else(|| self.summary_proxy(id));
-            let old = (node.effectively_visible, node.visible_ancestor_proxy);
-            let eligible = in_scope && !node.doc_hidden;
-            let visible = eligible && proxy.is_none();
-            let next_proxy = proxy.filter(|_| eligible);
+            let old = (node.effectively_visible, node.visibility_block);
+            let (visible, next_proxy, child_block) = self.branch_visibility(id, in_scope, proxy);
             if old != (visible, next_proxy) {
-                self.decrement_proxy(old.1);
-                if let Some(parent) = next_proxy.and_then(|p| self.nodes.get_mut(&p)) {
+                self.decrement_proxy(old.1.and_then(VisibilityBlock::folded));
+                if let Some(parent) = next_proxy
+                    .and_then(VisibilityBlock::folded)
+                    .and_then(|p| self.nodes.get_mut(&p))
+                {
                     parent.collapsed_descendant_count += 1;
                 }
                 self.effectively_visible_nodes =
@@ -619,13 +627,10 @@ impl CanvasView {
             let node = self.nodes.get_mut(&id).unwrap();
             node.in_focus_scope = in_scope;
             node.effectively_visible = visible;
-            node.visible_ancestor_proxy = next_proxy;
-            if visible && self.is_collapsed(id) {
-                proxy = Some(id);
-            }
+            node.visibility_block = next_proxy;
             stack.extend(
                 self.hierarchy_children(id)
-                    .map(|&child| (child, in_scope, proxy)),
+                    .map(|&child| (child, in_scope, child_block)),
             );
         }
         // A cycle consisting of multiple changed roots never entered the stack.

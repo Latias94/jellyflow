@@ -188,13 +188,13 @@ impl CanvasView {
                     continue;
                 }
                 if self.derived_route().is_some() {
-                    if let Some(parent) = self.structural_route(cur).map(|r| r.parent)
+                    if let Some(parent) = self.navigate_parent(cur)
                         && reach.nodes.insert(parent)
                     {
                         queue.push_back((parent, depth + 1));
                     }
-                    for &child in self.branch_children(Some(cur)) {
-                        if self.structural_route(child).is_some() && reach.nodes.insert(child) {
+                    for &child in self.hierarchy_children(cur) {
+                        if self.is_node_effectively_visible(child) && reach.nodes.insert(child) {
                             queue.push_back((child, depth + 1));
                         }
                     }
@@ -287,14 +287,15 @@ impl CanvasView {
                 }
                 if self.derived_route().is_some() {
                     if reverse
-                        && let Some(parent) = self.structural_route(cur).map(|r| r.parent)
+                        && let Some(parent) = self.navigate_parent(cur)
                         && reach.nodes.insert(parent)
                     {
                         queue.push_back((parent, depth + 1));
                     }
                     if !reverse {
-                        for &child in self.branch_children(Some(cur)) {
-                            if self.structural_route(child).is_some() && reach.nodes.insert(child) {
+                        for &child in self.hierarchy_children(cur) {
+                            if self.is_node_effectively_visible(child) && reach.nodes.insert(child)
+                            {
                                 queue.push_back((child, depth + 1));
                             }
                         }
@@ -570,8 +571,9 @@ impl CanvasView {
                     neighbors.insert(edge.target);
                 }
             });
-            for &child in self.branch_children(Some(cur)) {
-                neighbors.insert(child);
+            neighbors.extend(self.branch_children(Some(cur)));
+            if self.derived_route().is_some() {
+                neighbors.extend(self.summaries_by_parent.get(&cur).into_iter().flatten());
             }
             for next in neighbors {
                 if parent.contains_key(&next) {

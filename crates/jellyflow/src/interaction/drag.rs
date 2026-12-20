@@ -449,6 +449,11 @@ pub(super) fn branch_drop_changes<S: GraphSource + ?Sized>(
         sibling_orders(before, order_at(index), dragged.len())
     };
     let normalize = !same_order && orders.is_none();
+    if normalize {
+        let order_at = |id: &NodeId| source.node(*id).map(|node| node.sibling_order);
+        orders = sibling_orders(existing.last().and_then(order_at), None, dragged.len())
+            .or_else(|| sibling_orders(None, existing.first().and_then(order_at), dragged.len()));
+    }
     let mut changes = Vec::new();
     for node in dragged {
         let sibling_order = orders
@@ -557,4 +562,37 @@ pub(super) fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
         }
     }
     changes
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{BranchSummary, CanvasPoint, CanvasView, Graph, GraphChange, GraphStore, Node};
+
+    #[test]
+    fn normalization_stages_new_siblings_beyond_existing_ranges() {
+        let mut graph: Graph = Graph::new();
+        let card = || Node::new("card", CanvasPoint::default(), ());
+        let root = graph.add_node(card());
+        let a = graph.add_node(card().with_branch_parent(root, 0));
+        let b = graph.add_node(card().with_branch_parent(root, 10));
+        let c = graph.add_node(card().with_branch_parent(root, 11));
+        graph.add_node(card().with_branch_summary(BranchSummary::new(root, [a, b])));
+        let dragged = graph.add_node(card().with_branch_parent(a, 5));
+        let mut view = CanvasView::new();
+        view.sync_graph(&graph);
+        let changes = super::branch_drop_changes(
+            &graph,
+            &view,
+            &mut vec![dragged],
+            Some(root),
+            [Some(b), Some(c)],
+            None,
+        );
+        assert!(
+            matches!(changes.as_slice(),[GraphChange::ReparentBranch{sibling_order,..},GraphChange::ReorderSiblings{..}] if !(0..=11).contains(sibling_order))
+        );
+        let mut store = GraphStore::new(graph);
+        store.apply_changes(&changes).unwrap();
+        store.graph().validate().unwrap();
+    }
 }

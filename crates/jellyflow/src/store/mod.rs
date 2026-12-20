@@ -599,6 +599,7 @@ pub struct MergeTopologyReport {
 /// Scoped atomic transaction handle created by [`GraphStore::transaction`].
 pub struct GraphTransaction<'a, N, E, P> {
     store: &'a mut GraphStore<N, E, P>,
+    touched_summary_parents: rustc_hash::FxHashSet<NodeId>,
     ops: Vec<UndoOp<N, E, P>>,
 }
 

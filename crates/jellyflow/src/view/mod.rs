@@ -223,7 +223,7 @@ struct InternalNode {
     in_focus_scope: bool,
     effectively_visible: bool,
     collapsed_descendant_count: usize,
-    visible_ancestor_proxy: Option<NodeId>,
+    visibility_block: Option<hierarchy::VisibilityBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -287,6 +287,7 @@ pub struct CanvasView {
     dirty_edges: FxHashSet<EdgeId>,
     scene_rev: u64,
     cached_content_bounds: Option<Option<CanvasRect>>,
+    projection_dirty: bool,
     last_sync: Option<(GraphId, Option<(u64, u64)>)>,
 }
 
@@ -339,6 +340,7 @@ impl CanvasView {
             dirty_edges: FxHashSet::default(),
             scene_rev: 0,
             cached_content_bounds: None,
+            projection_dirty: false,
             last_sync: None,
         }
     }

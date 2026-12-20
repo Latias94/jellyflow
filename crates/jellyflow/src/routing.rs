@@ -230,6 +230,8 @@ pub(crate) fn summary_brace(
     let rim = outer + (tip - outer) * 0.2;
     let spine = outer + (tip - outer) * 0.6;
     let radius = ((end - start) * 0.2).min(14.0);
+    let mid = mid.max(start + radius).min(end - radius);
+    let radius = radius.min(0.5 * (mid - start).min(end - mid)).max(0.0);
     let commands = vec![
         PathCommand::MoveTo(point(rim, start)),
         PathCommand::CubicTo {

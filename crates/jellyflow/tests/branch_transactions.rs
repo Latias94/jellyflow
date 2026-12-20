@@ -416,7 +416,7 @@ fn port_round_trip_and_reverted_payload_preserve_redo() {
     assert!(store.undo());
     let before = store.revisions();
     let outcome = store
-        .try_transaction_receipt::<StoreError>(|tx| {
+        .try_transaction_receipt_eq::<StoreError>(|tx| {
             let port = tx.remove_port(pid)?;
             tx.add_port(port)?;
             Ok(())

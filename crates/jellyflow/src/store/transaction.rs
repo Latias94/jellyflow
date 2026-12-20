@@ -176,8 +176,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok(out)
     }
 
-    /// Combines trusted store operations in one transaction and one undo entry. Individual
-    /// operations retain their validation rules. Use [`Self::apply_change_batch`] for user commands.
+    /// Combines trusted store operations in one transaction and one undo entry.
+    /// Summary ranges are checked against the final sibling order and wings. Use [`Self::apply_change_batch`] for user commands.
     pub fn transaction<R>(
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, StoreError>,
@@ -194,8 +194,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     }
 
     /// Commits an indexed transaction and reports its net changes since the base revisions.
-    /// The Clone-only path compares port metadata. Use [`Self::try_transaction_receipt_eq`]
-    /// when replacing a port can change only its application data.
+    /// The Clone-only path conservatively counts replaced port payloads as changed.
     pub fn try_transaction_receipt<Err: From<StoreError>>(
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<(), Err>,
@@ -245,28 +244,23 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, Err>,
         eq: Option<PayloadEq<N, E, P>>,
     ) -> Result<(R, Option<GraphDelta>), Err> {
-        let mut tx = GraphTransaction {
+        let mut guard = RollbackGuard(GraphTransaction {
             store: self,
+            touched_summary_parents: Default::default(),
             ops: Vec::new(),
-        };
-        let value = match f(&mut tx) {
-            Ok(value) => value,
-            Err(error) => {
-                tx.rollback_to(0);
-                return Err(error);
-            }
-        };
+        });
+        let tx = &mut guard.0;
+        let value = f(tx)?;
+        tx.validate_summaries()?;
         let (delta, revisions) = GraphDelta::from_undo_ops(tx.graph(), &tx.ops, eq);
+        // Taking the log disarms the guard, including for a net no-op.
+        let ops = std::mem::take(&mut tx.ops);
         if delta.is_empty() && !revisions.content {
             return Ok((value, None));
         }
-        // Record the net axes so undo and redo also ignore canceled intermediate edits.
-        let op = UndoOp::Batch {
-            ops: tx.ops,
-            revisions,
-        };
-        self.bump_revisions_for(&op);
-        self.push_undo_op(op, None);
+        let op = UndoOp::Batch { ops, revisions };
+        tx.store.bump_revisions_for(&op);
+        tx.store.push_undo_op(op, None);
         Ok((value, Some(delta)))
     }
 
@@ -307,7 +301,152 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     }
 }
 
+// Keep Clone bounds on the private guard rather than the public handle.
+struct RollbackGuard<'a, N: Clone, E: Clone, P: Clone>(GraphTransaction<'a, N, E, P>);
+
+impl<N: Clone, E: Clone, P: Clone> Drop for RollbackGuard<'_, N, E, P> {
+    fn drop(&mut self) {
+        self.0.rollback_to(0);
+    }
+}
+
 impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
+    fn validate_summaries(&mut self) -> Result<(), StoreError> {
+        let mut parents: Vec<_> = self.touched_summary_parents.drain().collect();
+        parents.sort_unstable();
+        let mut repairs = Vec::new();
+        for parent in parents {
+            let Some(owners) = self.store.index.summary_children_by_parent.get(&parent) else {
+                continue;
+            };
+            // GraphIndex keeps owners in NodeId order.
+            for &owner in owners {
+                let summary = self.store.graph.nodes[&owner]
+                    .branch_summary
+                    .as_ref()
+                    .unwrap();
+                if !summary.valid_range(owner, self.store) {
+                    let after = self.repair_invalid_range(owner, summary)?;
+                    repairs.push((owner, after));
+                }
+            }
+        }
+        for (owner, after) in repairs {
+            self.replace_summary(owner, after, false);
+        }
+        Ok(())
+    }
+
+    // Preserve the single-member move and infallible delete contracts. A
+    // separate insertion, reorder or explicit range edit must validate as given.
+    fn repair_invalid_range(
+        &self,
+        owner: NodeId,
+        summary: &BranchSummary,
+    ) -> Result<Option<BranchSummary>, StoreError> {
+        let parent = Some(summary.parent);
+        let mut moved = None;
+        let mut deleted = false;
+        let invalid = StoreError::InvalidSummary(owner);
+        for op in &self.ops {
+            match op {
+                UndoOp::ReparentBranch {
+                    node,
+                    old_parent,
+                    new_parent,
+                    ..
+                } if *new_parent == parent => {
+                    if *old_parent != parent
+                        || !summary.targets.contains(node)
+                        || moved.is_some_and(|id| id != *node)
+                    {
+                        return Err(invalid);
+                    }
+                    moved = Some(*node);
+                }
+                UndoOp::ReorderSiblings { parent: p, .. } if *p == parent => return Err(invalid),
+                UndoOp::AddSubgraph { nodes, .. }
+                    if nodes
+                        .iter()
+                        .any(|n| n.id == owner || n.branch_parent == parent) =>
+                {
+                    return Err(invalid);
+                }
+                UndoOp::SetBranchSummary {
+                    node,
+                    pruned_by_delete,
+                    ..
+                } if *node == owner => {
+                    if !pruned_by_delete {
+                        return Err(invalid);
+                    }
+                    deleted = true;
+                }
+                UndoOp::Delete {
+                    reparented_branches,
+                    ..
+                } => {
+                    deleted |= reparented_branches.iter().any(|r| r.2 == parent);
+                }
+                _ => {}
+            }
+        }
+        if let Some(id) = moved {
+            let mut after = summary.clone();
+            after.targets.retain(|&target| target != id);
+            if after.valid_range(owner, self.store) {
+                return Ok(Some(after));
+            }
+        } else if deleted {
+            return Ok(None);
+        }
+        Err(invalid)
+    }
+
+    fn replace_summary(
+        &mut self,
+        node: NodeId,
+        after: Option<BranchSummary>,
+        pruned_by_delete: bool,
+    ) {
+        let before = self.store.graph.nodes[&node].branch_summary.clone();
+        self.touched_summary_parents
+            .extend(before.iter().chain(&after).map(|s| s.parent));
+        let op = UndoOp::SetBranchSummary {
+            node,
+            before,
+            after,
+            pruned_by_delete,
+        };
+        self.store.apply_redo_op(&op);
+        self.ops.push(op);
+    }
+
+    fn prune_detached(&mut self, detached: &[NodeId], deleting: bool) {
+        let removed: rustc_hash::FxHashSet<_> = detached.iter().copied().collect();
+        let mut owners = std::collections::BTreeSet::new();
+        for &node in detached {
+            self.store.for_each_summary_for_target(node, &mut |id| {
+                owners.insert(id);
+            });
+            if deleting {
+                self.store.for_each_branch_summary_child(node, &mut |id| {
+                    owners.insert(id);
+                });
+            }
+        }
+        for owner in owners {
+            let mut after = self.store.graph.nodes[&owner]
+                .branch_summary
+                .clone()
+                .unwrap();
+            after.targets.retain(|id| !removed.contains(id));
+            let attached =
+                !after.targets.is_empty() && self.store.graph.nodes.contains_key(&after.parent);
+            self.replace_summary(owner, attached.then_some(after), deleting);
+        }
+    }
+
     #[must_use]
     pub fn graph(&self) -> &Graph<N, E, P> {
         &self.store.graph
@@ -331,6 +470,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     ) -> Result<NodeId, StoreError> {
         let (id, op) = self.store.exec_add_node_with_ports(node, ports)?;
         self.ops.push(op);
+        self.touched_summary_parents
+            .extend(self.store.graph.nodes[&id].hierarchy_parent());
         Ok(id)
     }
 
@@ -388,18 +529,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             .ok_or(StoreError::MissingNode(node))?;
         if let Some(range) = &summary {
             self.store
-                .validate_summary(node, record.branch_parent, range)?;
+                .validate_summary_parent(node, record.branch_parent, range)?;
         }
         if record.branch_summary == summary {
             return Ok(false);
         }
-        let op = UndoOp::SetBranchSummary {
-            node,
-            before: record.branch_summary.clone(),
-            after: summary,
-        };
-        self.store.apply_redo_op(&op);
-        self.ops.push(op);
+        self.replace_summary(node, summary, false);
         Ok(true)
     }
 
@@ -442,7 +577,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             .store
             .exec_reparent_branch(node, parent, sibling_order, side)?
         {
+            let UndoOp::ReparentBranch { old_parent, .. } = op else {
+                unreachable!()
+            };
             self.ops.push(op);
+            self.touched_summary_parents.extend(old_parent);
+            self.touched_summary_parents.extend(parent);
+            if old_parent.is_some() && old_parent != parent {
+                self.prune_detached(&[node], false);
+            }
             return Ok(true);
         }
         Ok(false)
@@ -454,6 +597,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         ordered_nodes: Vec<NodeId>,
     ) -> Result<bool, StoreError> {
         if let Some(op) = self.store.exec_reorder_siblings(parent, ordered_nodes)? {
+            self.touched_summary_parents.extend(parent);
             self.ops.push(op);
             return Ok(true);
         }
@@ -593,7 +737,19 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     ) -> ChangeSummary {
         let (summary, op) = self.store.exec_delete(nodes, edges);
         if let Some(op) = op {
+            if let UndoOp::Delete {
+                nodes,
+                reparented_branches,
+                ..
+            } = &op
+            {
+                self.touched_summary_parents
+                    .extend(nodes.iter().filter_map(|n| n.branch_parent));
+                self.touched_summary_parents
+                    .extend(reparented_branches.iter().filter_map(|r| r.2));
+            }
             self.ops.push(op);
+            self.prune_detached(&summary.removed_nodes, true);
         }
         summary
     }
@@ -629,7 +785,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         self.store
             .for_each_branch_child(Some(source), &mut |id| report.promoted_children.push(id));
         let checkpoint = self.ops.len();
-        if let Err(error) = self.append_children(source, target, &report.promoted_children) {
+        if let Err(error) = self.append_children(target, &report.promoted_children) {
             self.rollback_to(checkpoint);
             return Err(error);
         }
@@ -701,20 +857,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(report)
     }
 
-    fn append_children(
-        &mut self,
-        source: NodeId,
-        target: NodeId,
-        children: &[NodeId],
-    ) -> Result<(), StoreError> {
+    fn append_children(&mut self, target: NodeId, children: &[NodeId]) -> Result<(), StoreError> {
         if children.is_empty() {
             return Ok(());
         }
         let mut existing = Vec::new();
         self.store.for_each_branch_child(Some(target), &mut |id| {
-            if id != source {
-                existing.push(id);
-            }
+            existing.push(id);
         });
         let mut last = existing
             .last()
@@ -898,7 +1047,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             return Err(StoreError::SpliceWouldReplaceEdge { existing_edge });
         }
         let id = edge.id;
-        let op = self.store.exec_insert_connection(edge, &replaced);
+        let op = self.store.exec_insert_connection(edge, &replaced)?;
         self.ops.push(op);
         Ok(id)
     }
@@ -987,7 +1136,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                         self.store
                             .new_connection_edge(src, dst, e_in.kind, e_in.data.clone());
                     let id = edge.id;
-                    self.ops.push(self.store.exec_insert_connection(edge, &[]));
+                    self.ops.push(self.store.exec_insert_connection(edge, &[])?);
                     self.set_edge_route(id, e_in.route, None)?;
                     bridged.push(id);
                     break;

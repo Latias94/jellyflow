@@ -598,6 +598,7 @@ impl CanvasView {
             true,
             |_| true,
         )
+        .map(|(id, _)| id)
     }
 
     /// Pick an authored edge or a derived branch using the same distances as the hit plan.
@@ -630,17 +631,9 @@ impl CanvasView {
     ) -> Option<crate::ViewEdgeId> {
         let authored = self.pick_edge_in_canvas(source, point, radius, edges, true, |_| true);
         if self.derived_route().is_none() || radius <= 0.0 || !radius.is_finite() {
-            return authored.map(crate::ViewEdgeId::Authored);
+            return authored.map(|(id, _)| crate::ViewEdgeId::Authored(id));
         }
-        let mut best = authored.and_then(|id| {
-            let route = edges
-                .and_then(|e| e.get(&id))
-                .map_or_else(|| self.edge_route(id), Option::as_ref)?;
-            Some((
-                crate::ViewEdgeId::Authored(id),
-                flattened_edge_distance(&route.flattened, point).ok()??,
-            ))
-        });
+        let mut best = authored.map(|(id, distance)| (crate::ViewEdgeId::Authored(id), distance));
         let pad = radius.max(crate::DEFAULT_EDGE_INTERACTION_WIDTH * 0.5) / self.viewport.zoom;
         let rect = CanvasRect::new(
             point - CanvasPoint::new(pad, pad),
@@ -652,7 +645,8 @@ impl CanvasView {
                 .map_or_else(|| self.structural_route(id), Option::as_ref)
                 && !route.underline_end.is_some_and(|end| {
                     let near = route.endpoints.target.point;
-                    (point.x - near.x) * (end.x - near.x) > 0.0 && (point.y - near.y).abs() <= pad
+                    (near.x.min(end.x)..=near.x.max(end.x)).contains(&point.x)
+                        && (point.y - near.y).abs() <= pad
                 })
                 && let Ok(Some(distance)) = flattened_edge_distance(&route.flattened, point)
                 && distance <= pad
@@ -696,7 +690,7 @@ impl CanvasView {
         overrides: Option<&LiveEdgeRoutes>,
         allow_proxied: bool,
         mut include: impl FnMut(EdgeId) -> bool,
-    ) -> Option<EdgeId> {
+    ) -> Option<(EdgeId, f32)> {
         if !canvas_pt.is_finite()
             || !self.viewport.is_valid()
             || !radius_px.is_finite()
@@ -729,7 +723,7 @@ impl CanvasView {
                 best = Some((edge_id, dist));
             }
         });
-        best.map(|(id, _)| id)
+        best
     }
 
     /// Returns the closest visible edge within `radius_px` screen pixels of `canvas_pt`, ignoring
@@ -750,6 +744,7 @@ impl CanvasView {
                 !edge.hidden && !excluded(edge.source) && !excluded(edge.target)
             })
         })
+        .map(|(id, _)| id)
     }
 
     /// Returns all visible non-proxied edges whose flattened curve intersects the canvas segment
@@ -1158,6 +1153,34 @@ mod underline_tests {
         BranchAttachment, CanvasPoint, CanvasSize, CanvasView, EdgeRoute, Graph, Node,
         StructuralConnectorMode,
     };
+
+    #[test]
+    fn dirty_reference_competes_using_its_temporary_route_distance() {
+        let mut graph: Graph = Graph::new();
+        let card = |x, y| {
+            Node::new("card", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(80., 40.))
+        };
+        let parent = graph.add_node(card(0., 3.));
+        graph.add_node(card(300., 3.).with_branch_parent(parent, 0));
+        let a = graph.add_node(card(0., 100.));
+        let b = graph.add_node(card(300., 100.));
+        let edge = graph.add_edge(crate::Edge::reference(a, b).with_route(EdgeRoute::Straight));
+        let mut view = CanvasView::new();
+        view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::Straight));
+        view.sync_graph(&graph);
+        view.refresh_routes(&graph);
+        let mut delta = crate::GraphDelta::default();
+        for id in [a, b] {
+            graph.nodes.get_mut(&id).unwrap().pos.y = 0.;
+            delta.dirty_nodes.push(id);
+        }
+        view.sync_delta(&graph, &delta);
+        assert!(view.dirty_edges.contains(&edge));
+        assert_eq!(
+            view.pick_live_view_edge(&graph, CanvasPoint::new(170., 20.), 6., None, None),
+            Some(crate::ViewEdgeId::Authored(edge))
+        );
+    }
 
     #[test]
     fn cuts_only_intersect_the_branch_leg() {

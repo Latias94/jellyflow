@@ -15,6 +15,9 @@ struct RadialNode {
     demand: f64,
     children_demand: f64,
     depth: usize,
+    height: usize,
+    summary_depth: usize,
+    displacement: Point64,
     start: f64,
     span: f64,
     origin: Point64,
@@ -26,7 +29,7 @@ impl RadialNode {
     fn offset(self, radii: &[f64]) -> Point64 {
         let (sin, cos) = (self.start + self.span * 0.5).sin_cos();
         let radius = radii[self.depth];
-        Point64::new(radius * cos, radius * sin)
+        Point64::new(radius * cos, radius * sin).offset(self.displacement)
     }
 }
 
@@ -91,8 +94,15 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
             min_ring_step,
             work,
         )?;
-        let ComponentPositions { anchored, movable } =
-            place_component(input, forest, component, &mut plan, &radii, work)?;
+        let ComponentPositions { anchored, movable } = place_component(
+            input,
+            forest,
+            component,
+            &mut plan,
+            &radii,
+            tree_source,
+            work,
+        )?;
         work.charge(anchored.len())?;
         work.charge(movable.len())?;
         if !anchored.is_empty() {
@@ -151,12 +161,39 @@ fn prepare_rings(
     min_ring_step: f64,
     work: &mut WorkBudget,
 ) -> Result<Vec<f64>, LayoutError> {
+    // Reserve outer rings bottom-up. A summary uses its targets' sector and
+    // contributes no independent wedge to its parent's angular demand.
+    let targets = |index: u32| {
+        input
+            .summaries
+            .get(&input.nodes[index as usize].id)
+            .into_iter()
+            .flat_map(|summary| &summary.targets)
+            .filter_map(|id| forest.indices.get(id).copied())
+            .filter(move |&target| forest.parent(target) == forest.parent(index))
+    };
     for &index in component.iter().rev() {
         work.charge(1)?;
-        if let Some(parent) = forest.parent(index) {
-            let node = plan[index as usize];
-            plan[parent as usize].children_demand += node.demand + node.children_demand;
+        let mut height = 0;
+        let mut demand = 0.0;
+        let mut outer = 0;
+        for child in forest.children(index) {
+            let entry = plan[child as usize];
+            if let Some(summary) = input.summaries.get(&input.nodes[child as usize].id) {
+                work.charge(summary.targets.len())?;
+                if let Some(depth) = targets(child).map(|t| plan[t as usize].height).max() {
+                    let ring = (depth + 2).max(outer + 1);
+                    plan[child as usize].summary_depth = ring;
+                    outer = ring + entry.height;
+                    height = height.max(outer);
+                    continue;
+                }
+            }
+            demand += entry.demand + entry.children_demand;
+            height = height.max(1 + entry.height);
         }
+        plan[index as usize].height = height;
+        plan[index as usize].children_demand = demand;
     }
 
     let gap = f64::from(input.spacing.nodesep);
@@ -189,6 +226,9 @@ fn prepare_rings(
         for child in forest.children(index) {
             work.charge(1)?;
             let child = &mut plan[child as usize];
+            if child.summary_depth != 0 {
+                continue;
+            }
             let span = node.span * ((child.demand + child.children_demand) / node.children_demand);
             if !span.is_finite() || span <= 0.0 {
                 return Err(LayoutError::InvalidBounds);
@@ -197,6 +237,23 @@ fn prepare_rings(
             child.span = span;
             child.depth = node.depth + 1;
             start += span;
+        }
+        for child in forest.children(index) {
+            if plan[child as usize].summary_depth == 0 {
+                continue;
+            }
+            let mut start = f64::INFINITY;
+            let mut end = f64::NEG_INFINITY;
+            for target in targets(child) {
+                work.charge(1)?;
+                let target = plan[target as usize];
+                start = start.min(target.start);
+                end = end.max(target.start + target.span);
+            }
+            let child = &mut plan[child as usize];
+            child.start = start;
+            child.span = end - start;
+            child.depth = node.depth + child.summary_depth;
         }
     }
 
@@ -223,6 +280,7 @@ fn place_component(
     component: &[u32],
     plan: &mut [RadialNode],
     radii: &[f64],
+    tree_source: TreeSource,
     work: &mut WorkBudget,
 ) -> Result<ComponentPositions, LayoutError> {
     work.charge(component.len())?;
@@ -231,6 +289,17 @@ fn place_component(
         .copied()
         .find(|&index| input.anchor == Some(input.nodes[index as usize].id));
     let root = input.nodes[component[0] as usize];
+    let anchor = anchor.or_else(|| {
+        (input.anchor.is_none() && tree_source == TreeSource::BranchHierarchy)
+            .then_some(component[0])
+    });
+    for &index in component {
+        if let Some(parent) = forest.parent(index) {
+            let offset = input.nodes[index as usize].branch_offset;
+            plan[index as usize].displacement =
+                plan[parent as usize].displacement.offset(offset.into());
+        }
+    }
     let root_origin = if let Some(anchor) = anchor {
         let mut path = Some(anchor);
         while let Some(index) = path {

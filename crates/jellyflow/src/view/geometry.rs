@@ -95,7 +95,7 @@ impl CanvasView {
                         in_focus_scope: true,
                         effectively_visible: eff_vis,
                         collapsed_descendant_count: 0,
-                        visible_ancestor_proxy: None,
+                        visibility_block: None,
                     },
                 );
                 changed = true;

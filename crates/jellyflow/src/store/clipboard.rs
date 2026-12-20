@@ -115,9 +115,17 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         let mut new_ports = Vec::with_capacity(clipboard.ports.len());
         let mut new_edges = Vec::with_capacity(clipboard.edges.len());
 
+        // Preserve ID tie breaks regardless of clipboard traversal order.
+        let mut ids: Vec<_> = clipboard.nodes.iter().map(|_| NodeId::new()).collect();
+        ids.sort_unstable();
+        let mut originals: Vec<_> = clipboard.nodes.iter().map(|node| node.id).collect();
+        originals.sort_unstable();
+        node_map.extend(originals.into_iter().zip(ids));
+        if node_map.len() != clipboard.nodes.len() {
+            return Err(StoreError::InvalidGeometry);
+        }
         for src_node in &clipboard.nodes {
             if (src_node.branch_parent.is_some() && src_node.branch_summary.is_some())
-                || node_map.contains_key(&src_node.id)
                 || !src_node.pos.is_finite()
                 || !src_node.branch_offset.is_finite()
                 || !valid_origin(src_node.origin)
@@ -130,8 +138,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             if !next_pos.is_finite() {
                 return Err(StoreError::InvalidGeometry);
             }
-            let new_nid = NodeId::new();
-            node_map.insert(src_node.id, new_nid);
+            let new_nid = node_map[&src_node.id];
             let mut cloned = src_node.clone();
             cloned.id = new_nid;
             cloned.pos = next_pos;
@@ -152,14 +159,6 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 }
             }
         }
-        let mut fragment = crate::Graph::<N, (), ()>::new();
-        for node in &new_nodes {
-            fragment.add_node(node.clone());
-        }
-        if let Err(errors) = fragment.validate() {
-            return Err(StoreError::Validation(errors.len(), errors));
-        }
-
         let mut seen_port_keys: BTreeSet<(NodeId, String)> = BTreeSet::new();
         for src_port in &clipboard.ports {
             let Some(&new_owner) = node_map.get(&src_port.node) else {
@@ -230,12 +229,25 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             new_edges.push(cloned);
         }
 
-        let new_node_ids: Vec<NodeId> = new_nodes.iter().map(|n| n.id).collect();
-        let new_edge_ids: Vec<EdgeId> = new_edges.iter().map(|e| e.id).collect();
+        let new_node_ids = new_nodes.iter().map(|n| n.id).collect();
+        let new_edge_ids = new_edges.iter().map(|e| e.id).collect();
+        let mut fragment = crate::Graph::new();
+        fragment
+            .nodes
+            .extend(new_nodes.into_iter().map(|n| (n.id, n)));
+        fragment
+            .ports
+            .extend(new_ports.into_iter().map(|p| (p.id, p)));
+        fragment
+            .edges
+            .extend(new_edges.into_iter().map(|e| (e.id, e)));
+        if let Err(errors) = fragment.validate() {
+            return Err(StoreError::Validation(errors.len(), errors));
+        }
         let op = UndoOp::AddSubgraph {
-            nodes: new_nodes,
-            ports: new_ports,
-            edges: new_edges,
+            nodes: fragment.nodes.into_values().collect(),
+            ports: fragment.ports.into_values().collect(),
+            edges: fragment.edges.into_values().collect(),
         };
         self.apply_redo_op(&op);
         self.push_undo_op(op, None);

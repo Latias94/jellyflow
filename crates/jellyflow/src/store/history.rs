@@ -83,6 +83,7 @@ pub(super) enum UndoOp<N, E, P> {
         node: NodeId,
         before: Option<BranchSummary>,
         after: Option<BranchSummary>,
+        pruned_by_delete: bool,
     },
     SetBranchConnector {
         node: NodeId,
@@ -196,6 +197,12 @@ impl<N, E, P> GraphStore<N, E, P> {
     #[must_use]
     pub fn with_max_history(mut self, max_history: usize) -> Self {
         self.max_history = max_history;
+        if max_history == 0 {
+            self.clear_history();
+        } else {
+            self.undo_stack
+                .drain(..self.undo_stack.len().saturating_sub(max_history));
+        }
         self
     }
 
@@ -273,6 +280,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         };
         self.apply_redo_op(&entry.op);
         self.bump_revisions_for(&entry.op);
+        if self.undo_stack.len() >= self.max_history {
+            self.undo_stack.pop_front();
+        }
         self.undo_stack.push_back(UndoEntry {
             op: entry.op,
             coalesce_key: None,
@@ -786,10 +796,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     }
 
     pub(super) fn push_undo_op(&mut self, op: UndoOp<N, E, P>, coalesce_key: Option<String>) {
+        self.redo_stack.clear();
         if self.max_history == 0 {
             return;
         }
-        self.redo_stack.clear();
 
         if let Some(key) = &coalesce_key
             && let Some(last) = self.undo_stack.back_mut()

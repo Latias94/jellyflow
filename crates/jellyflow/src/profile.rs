@@ -333,6 +333,7 @@ impl CanvasProfile {
                 ..ConnectionPolicy::default()
             },
             drop: DropPolicy {
+                orientation: crate::BranchLayoutMode::Bilateral,
                 merge_mode: DropMergeMode::Disabled,
                 child_zone: ChildDropZoneMode::ExternalSideBadge {
                     width_px: 88.0,

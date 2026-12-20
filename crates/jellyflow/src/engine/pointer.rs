@@ -418,11 +418,12 @@ impl CanvasEngine {
         }
         self.set_viewport_size(sample.viewport_size);
         self.clicks.moved(sample);
-        let hit = if self.clicks.is_pressed() || matches!(pointer, HeldPointer::Branch { .. }) {
-            self.input_hit(target, sample.view_pos, ctx).0
-        } else {
-            HitTarget::Background
-        };
+        let (hit, bridge) =
+            if self.clicks.is_pressed() || matches!(pointer, HeldPointer::Branch { .. }) {
+                self.input_hit(target, sample.view_pos, ctx)
+            } else {
+                (HitTarget::Background, None)
+            };
         let (mut effects, confirmed) = match pointer {
             HeldPointer::MiniMap(projection) => (self.pan_minimap(projection, sample), false),
             HeldPointer::RightClickOrPan(start) => {
@@ -438,7 +439,9 @@ impl CanvasEngine {
                 start,
                 can_reparent,
             } => {
-                let mut effects = CanvasEffects::default();
+                let mut effects =
+                    self.controller
+                        .on_hover(target, &self.view, hit, sample.view_pos, bridge);
                 if self.view.structural_route(child).is_some() {
                     let dragging = start.distance_to(sample.view_pos)
                         >= self.profile().gestures.connection_drag_threshold_px;

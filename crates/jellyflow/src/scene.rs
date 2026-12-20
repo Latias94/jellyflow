@@ -704,7 +704,7 @@ impl CanvasView {
                 let Some((start, end)) = segment else {
                     return;
                 };
-                if start != end && stems.insert((key(start), key(end))) {
+                if start != end && stems.insert((parent, side, key(start), key(end))) {
                     plan.fork_trunks.push(ForkTrunkPaintItem {
                         parent,
                         side,
@@ -719,7 +719,13 @@ impl CanvasView {
                     return;
                 }
                 // Collinear runs on the same ray overlap. Paint their union only once.
-                let ray = (key(end), leg.x.total_cmp(&end.x), leg.y.total_cmp(&end.y));
+                let ray = (
+                    parent,
+                    side,
+                    key(end),
+                    leg.x.total_cmp(&end.x),
+                    leg.y.total_cmp(&end.y),
+                );
                 let index = *spines.entry(ray).or_insert_with(|| {
                     plan.fork_trunks.push(ForkTrunkPaintItem {
                         parent,
@@ -798,7 +804,7 @@ impl CanvasView {
             }
         }
         let nodes = self.live_node_overrides(presentation);
-        plan.summary_brackets = self.summary_brackets(&nodes);
+        plan.summary_brackets = self.summary_brackets(&nodes, bounds);
         for item in &mut plan.summary_brackets {
             item.hovered = presentation.hovered_node == Some(item.summary_node);
             item.emphasis = emphasis_reach

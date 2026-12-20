@@ -495,10 +495,11 @@ fn probe_drop<S: GraphSource + ?Sized>(
     let horizontal = |parent, id| {
         sibling_mode(parent, id).resolve_axes(None).sibling_axis == BranchAxis::Horizontal
     };
-    let outward = |id| {
-        (view.orientation_for(id, config.orientation) == BranchLayoutMode::Bilateral)
-            .then(|| view.child_wing(id, None, overrides))
-            .flatten()
+    let outward = |id| match view.orientation_for(id, config.orientation) {
+        BranchLayoutMode::Bilateral => view.child_wing(id, None, overrides),
+        BranchLayoutMode::Left => Some(BranchSide::Left),
+        BranchLayoutMode::Right | BranchLayoutMode::IndentOutline => Some(BranchSide::Right),
+        BranchLayoutMode::TopDown | BranchLayoutMode::BottomUp => None,
     };
     let badges = |badge: BadgeGeometry, id, rect, active: Option<BranchSide>| {
         let mode = view.orientation_for(id, config.orientation);
@@ -689,11 +690,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
             let attach = match mode {
                 BranchLayoutMode::TopDown => (v >= 1.0 - band).then_some(BranchSide::Auto),
                 BranchLayoutMode::BottomUp => (v <= band).then_some(BranchSide::Auto),
-                BranchLayoutMode::Bilateral
-                    if outward(target_id).is_some_and(|wing| wing != side) =>
-                {
-                    None
-                }
+                _ if outward(target_id).is_some_and(|wing| wing != side) => None,
                 _ => (!merge || u <= band || u >= 1.0 - band).then_some(side),
             };
             if let Some(side) = attach {
