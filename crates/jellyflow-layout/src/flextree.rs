@@ -40,8 +40,8 @@ pub(crate) struct Forest {
     ordered: Vec<u32>,
     sort_buffer: Vec<u32>,
     stack: Vec<u32>,
-    legacy_nodes: Vec<LegacyNode>,
-    legacy_edges: Vec<LegacyEdge>,
+    flow_nodes: Vec<FlowNode>,
+    flow_edges: Vec<FlowEdge>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,14 +60,14 @@ impl Branch {
 }
 
 #[derive(Clone, Copy)]
-struct LegacyNode {
+struct FlowNode {
     outgoing: u32,
     incoming: u32,
     visited: bool,
 }
 
 #[derive(Clone, Copy)]
-struct LegacyEdge {
+struct FlowEdge {
     source: u32,
     target: u32,
     next_outgoing: u32,
@@ -149,10 +149,10 @@ impl Forest {
         input: &PreparedInput,
         work: &mut WorkBudget,
     ) -> Result<(), LayoutError> {
-        self.legacy_nodes.clear();
-        self.legacy_nodes.resize(
+        self.flow_nodes.clear();
+        self.flow_nodes.resize(
             input.nodes.len(),
-            LegacyNode {
+            FlowNode {
                 outgoing: NONE,
                 incoming: NONE,
                 visited: false,
@@ -160,17 +160,17 @@ impl Forest {
         );
         for (index, node) in input.nodes.iter().enumerate() {
             if node.branch_parent.is_some() {
-                self.legacy_nodes[index].visited = true;
+                self.flow_nodes[index].visited = true;
                 let parent = self.parent[index];
                 if parent != NONE {
-                    self.legacy_nodes[parent as usize].visited = true;
+                    self.flow_nodes[parent as usize].visited = true;
                 }
             }
         }
-        if self.legacy_nodes.iter().all(|node| node.visited) {
+        if self.flow_nodes.iter().all(|node| node.visited) {
             return Ok(());
         }
-        self.legacy_edges.clear();
+        self.flow_edges.clear();
         work.charge(input.edges.len())?;
         self.stack
             .extend((0..dense_len(input.edges.len())?).filter(|&index| {
@@ -188,34 +188,34 @@ impl Forest {
             let edge = input.edges[index as usize];
             let source = self.indices[&edge.source];
             let target = self.indices[&edge.target];
-            let next = dense_len(self.legacy_edges.len())?;
+            let next = dense_len(self.flow_edges.len())?;
             if next == NONE {
                 return Err(LayoutError::AlgorithmFailed(
                     "layout index limit exceeded".into(),
                 ));
             }
-            self.legacy_edges.push(LegacyEdge {
+            self.flow_edges.push(FlowEdge {
                 source,
                 target,
-                next_outgoing: self.legacy_nodes[source as usize].outgoing,
-                next_incoming: self.legacy_nodes[target as usize].incoming,
+                next_outgoing: self.flow_nodes[source as usize].outgoing,
+                next_incoming: self.flow_nodes[target as usize].incoming,
             });
-            self.legacy_nodes[source as usize].outgoing = next;
-            self.legacy_nodes[target as usize].incoming = next;
+            self.flow_nodes[source as usize].outgoing = next;
+            self.flow_nodes[target as usize].incoming = next;
         }
-        if self.legacy_edges.is_empty() {
+        if self.flow_edges.is_empty() {
             return Ok(());
         }
         if input.scoped && source.index_capabilities().branch_children {
-            for (index, legacy) in self.legacy_nodes.iter_mut().enumerate() {
-                if legacy.visited || (legacy.incoming == NONE && legacy.outgoing == NONE) {
+            for (index, flow_node) in self.flow_nodes.iter_mut().enumerate() {
+                if flow_node.visited || (flow_node.incoming == NONE && flow_node.outgoing == NONE) {
                     continue;
                 }
                 let mut result = Ok(());
                 source.for_each_branch_child(Some(input.nodes[index].id), &mut |child| {
-                    if result.is_ok() && !legacy.visited {
+                    if result.is_ok() && !flow_node.visited {
                         result = work.charge(1);
-                        legacy.visited = !self.indices.contains_key(&child);
+                        flow_node.visited = !self.indices.contains_key(&child);
                     }
                 });
                 result?;
@@ -227,7 +227,7 @@ impl Forest {
                 if result.is_ok() {
                     result = work.charge(1);
                     if let Some(&parent) = node.branch_parent.and_then(|id| self.indices.get(&id)) {
-                        self.legacy_nodes[parent as usize].visited = true;
+                        self.flow_nodes[parent as usize].visited = true;
                     }
                 }
             });
@@ -237,10 +237,10 @@ impl Forest {
             self.ordered
                 .iter()
                 .copied()
-                .filter(|&index| self.legacy_nodes[index as usize].visited),
+                .filter(|&index| self.flow_nodes[index as usize].visited),
         );
         while let Some(index) = self.stack.pop() {
-            let node = self.legacy_nodes[index as usize];
+            let node = self.flow_nodes[index as usize];
             for incoming in [false, true] {
                 let mut edge = if incoming {
                     node.incoming
@@ -249,10 +249,10 @@ impl Forest {
                 };
                 while edge != NONE {
                     work.charge(1)?;
-                    let link = self.legacy_edges[edge as usize];
+                    let link = self.flow_edges[edge as usize];
                     let neighbor = if incoming { link.source } else { link.target };
-                    if !self.legacy_nodes[neighbor as usize].visited {
-                        self.legacy_nodes[neighbor as usize].visited = true;
+                    if !self.flow_nodes[neighbor as usize].visited {
+                        self.flow_nodes[neighbor as usize].visited = true;
                         self.stack.push(neighbor);
                     }
                     edge = if incoming {
@@ -269,7 +269,7 @@ impl Forest {
     fn fallback_parents(&mut self, work: &mut WorkBudget) -> Result<(), LayoutError> {
         for roots_only in [true, false] {
             for &start in &self.ordered {
-                let node = &mut self.legacy_nodes[start as usize];
+                let node = &mut self.flow_nodes[start as usize];
                 if node.visited || (roots_only && node.incoming != NONE) {
                     continue;
                 }
@@ -279,13 +279,13 @@ impl Forest {
                 while let Some(&parent) = self.stack.get(cursor) {
                     cursor += 1;
                     work.charge(1)?;
-                    let mut edge = self.legacy_nodes[parent as usize].outgoing;
+                    let mut edge = self.flow_nodes[parent as usize].outgoing;
                     while edge != NONE {
                         work.charge(1)?;
-                        let link = self.legacy_edges[edge as usize];
+                        let link = self.flow_edges[edge as usize];
                         let child = link.target;
-                        if !self.legacy_nodes[child as usize].visited {
-                            self.legacy_nodes[child as usize].visited = true;
+                        if !self.flow_nodes[child as usize].visited {
+                            self.flow_nodes[child as usize].visited = true;
                             self.parent[child as usize] = parent;
                             self.stack.push(child);
                         }

@@ -1,0 +1,370 @@
+use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, Edge, Graph, GraphStore, Node, NodeId};
+use jellyflow_layout::{
+    LayoutApplyOptions, LayoutBudget, LayoutConstraints, LayoutError, LayoutGeometry,
+    LayoutRequest, LayoutResult, LayoutScope, LayoutScratch, TimelineAxis,
+    TimelineItemSpec as Item, TimelineOptions,
+    TimelinePosition::{Point, Span, Undated},
+    TimelineScale, compute_timeline_bands, layout, layout_with_scratch,
+};
+
+use super::assert_no_pairwise_overlap;
+
+fn rect(result: &LayoutResult, id: NodeId) -> CanvasRect {
+    let n = result.nodes.iter().find(|n| n.node == id).unwrap();
+    CanvasRect::new(
+        CanvasPoint::new(
+            n.center.x - n.size.width / 2.0,
+            n.center.y - n.size.height / 2.0,
+        ),
+        n.size,
+    )
+}
+
+fn assert_bands(graph: &Graph, options: &TimelineOptions, result: &LayoutResult) {
+    let request = LayoutRequest::timeline(options.clone());
+    let bands = compute_timeline_bands(graph, &request, result);
+    let geometry = result.timeline.as_ref().unwrap();
+    assert_eq!(bands, geometry.lanes);
+    assert_eq!(geometry.axis, options.axis);
+    let horizontal = options.axis == TimelineAxis::Horizontal;
+    for pair in bands.windows(2) {
+        let (a, b) = (pair[0].rect, pair[1].rect);
+        let gap = if horizontal {
+            b.top() - a.bottom()
+        } else {
+            b.left() - a.right()
+        };
+        assert_eq!(gap, options.lane_gap);
+    }
+    let pad = options.lane_padding;
+    for node in &result.nodes {
+        let lane = options
+            .items
+            .iter()
+            .find(|item| item.node == node.node)
+            .map_or(0, |i| i.lane);
+        assert_eq!(bands[lane].lane, lane);
+        let band = bands[lane].rect;
+        let card = rect(result, node.node);
+        assert!(card.left() >= band.left() + pad.width && card.right() <= band.right() - pad.width);
+        assert!(
+            card.top() >= band.top() + pad.height && card.bottom() <= band.bottom() - pad.height
+        );
+    }
+    assert_no_pairwise_overlap(result, "timeline");
+}
+
+#[test]
+fn evidence_timeline_is_stable_across_axes_scales_and_apply() {
+    let mut graph: Graph = Graph::new();
+    let [a, b, c, d, e, f, letter, note, missing] = [
+        "19:20", "19:40", "19:50", "first", "span", "report", "letter", "note", "missing",
+    ]
+    .map(|name| graph.add_node(Node::new(name, CanvasPoint::default(), ())));
+    graph.add_edge(Edge::between_nodes(a, f));
+    let items = [
+        Item::new(a, 0, Point(1160.0)),
+        Item::new(b, 0, Point(1180.0)).with_tie_break(1),
+        Item::new(c, 0, Point(1190.0)),
+        Item::new(d, 0, Point(1180.0)).with_tie_break(-1),
+        Item::new(
+            e,
+            0,
+            Span {
+                start: 1160.0,
+                end: 1190.0,
+            },
+        ),
+        Item::new(f, 2, Point(1180.0)),
+        Item::new(
+            letter,
+            0,
+            Undated {
+                relative_order: i64::MAX,
+            },
+        ),
+        Item::new(
+            note,
+            0,
+            Undated {
+                relative_order: i64::MIN,
+            },
+        ),
+    ];
+    let sizes = LayoutGeometry::default()
+        .with_default_node_size(CanvasSize::new(96.0, 42.0))
+        .with_node_sizes(
+            [
+                (b, CanvasSize::new(156.0, 58.0)),
+                (f, CanvasSize::new(200.0, 82.0)),
+            ]
+            .into(),
+        );
+    let mut scratch = LayoutScratch::default();
+    for axis in [TimelineAxis::Horizontal, TimelineAxis::Vertical] {
+        for scale in [
+            TimelineScale::Compressed,
+            TimelineScale::Linear {
+                pixels_per_unit: 4.0,
+                min_step_px: 44.0,
+                max_gap_px: Some(72.0),
+            },
+        ] {
+            let options = TimelineOptions::default()
+                .with_items(items.clone())
+                .with_axis(axis)
+                .with_scale(scale)
+                .with_lane_count(4)
+                .with_lane_padding(CanvasSize::new(12.0, 16.0))
+                .with_margin(CanvasSize::new(24.0, 28.0));
+            let request = LayoutRequest::timeline(options.clone()).with_geometry(sizes.clone());
+            let mut store = GraphStore::new(graph.clone());
+            let result = layout_with_scratch(&store, &request, &mut scratch).unwrap();
+            assert_bands(&graph, &options, &result);
+            let geo = result.timeline.as_ref().unwrap();
+            assert_eq!(geo.lanes.len(), 4);
+            assert_eq!(geo.lanes[0].rect.origin, CanvasPoint::new(24.0, 28.0));
+            assert_eq!(result.edge_routes.len(), 1);
+            let horizontal = axis == TimelineAxis::Horizontal;
+            let along = |id| {
+                let r = rect(&result, id);
+                if horizontal { r.left() } else { r.top() }
+            };
+            let end = |id| {
+                let r = rect(&result, id);
+                if horizontal { r.right() } else { r.bottom() }
+            };
+            let cross = |id| {
+                let r = rect(&result, id);
+                if horizontal { r.top() } else { r.left() }
+            };
+            assert_eq!(
+                geo.ticks,
+                [(1160.0, along(a)), (1180.0, along(b)), (1190.0, along(c))]
+            );
+            assert!(along(a) < along(b) && along(b) < along(c));
+            assert_eq!(along(b), along(f));
+            assert_eq!(along(b), along(d));
+            assert_eq!(along(a), along(e));
+            assert!(cross(d) < cross(b));
+            assert_ne!(cross(e), cross(c));
+            assert_eq!(geo.undated_start, Some(along(note)));
+            assert_eq!(geo.axis_bounds, (along(a), end(letter)));
+            assert!(
+                along(note)
+                    >= [a, b, c, d, e, f].map(end).into_iter().fold(0.0, f32::max)
+                        + options.undated_gap
+            );
+            assert_eq!(end(note) + options.item_gap, along(missing));
+            assert_eq!(end(missing) + options.item_gap, along(letter));
+            if scale == TimelineScale::Compressed {
+                assert_eq!(along(c), end(f) + options.column_gap);
+                assert_eq!(
+                    cross(b) - cross(e),
+                    (if horizontal { 42.0 } else { 96.0 }) + options.track_gap
+                );
+            } else {
+                assert_eq!(along(b) - along(a), 72.0);
+                assert_eq!(along(c) - along(b), 44.0);
+            }
+            let mut reversed = options.clone();
+            reversed.items.reverse();
+            assert_eq!(
+                result,
+                layout(
+                    &store,
+                    &LayoutRequest::timeline(reversed).with_geometry(sizes.clone())
+                )
+                .unwrap()
+            );
+            let apply = LayoutApplyOptions::moves_only();
+            store
+                .apply_changes(&result.clone().into_changes(&store, &apply))
+                .unwrap();
+            let repeated = layout_with_scratch(&store, &request, &mut scratch).unwrap();
+            assert_eq!(result, repeated);
+            assert!(repeated.into_changes(&store, &apply).is_empty());
+        }
+    }
+}
+
+#[test]
+fn shared_year_columns_reserve_spans_and_reuse_the_lowest_free_track() {
+    let mut graph: Graph = Graph::new();
+    let [span, early, mid, late, peer, last] =
+        ["era", "2014", "2017", "2025", "peer", "last"].map(|name| {
+            graph.add_node(
+                Node::new(name, CanvasPoint::default(), ())
+                    .with_fixed_size(CanvasSize::new(100.0, 54.0)),
+            )
+        });
+    let options = TimelineOptions::default()
+        .with_items([
+            Item::new(
+                span,
+                0,
+                Span {
+                    start: 2012.0,
+                    end: 2017.0,
+                },
+            ),
+            Item::new(early, 0, Point(2014.0)),
+            Item::new(mid, 0, Point(2017.0)),
+            Item::new(late, 0, Point(2025.0)),
+            Item::new(peer, 1, Point(2017.0)),
+            Item::new(
+                last,
+                3,
+                Span {
+                    start: 2017.0,
+                    end: 2024.0,
+                },
+            ),
+        ])
+        .with_item_gap(0.0);
+    let result = layout(&graph, &LayoutRequest::timeline(options.clone())).unwrap();
+    assert_bands(&graph, &options, &result);
+    let geo = result.timeline.as_ref().unwrap();
+    assert_eq!(geo.lanes.len(), 4);
+    assert_eq!(geo.lanes[2].rect.size.height, options.min_lane_breadth);
+    assert_eq!(geo.undated_start, None);
+    assert_eq!(
+        geo.ticks.iter().map(|t| t.0).collect::<Vec<_>>(),
+        [2012., 2014., 2017., 2024., 2025.]
+    );
+    let r = |id| rect(&result, id);
+    assert!(
+        r(span).left() < r(early).left()
+            && r(early).left() < r(mid).left()
+            && r(mid).left() < r(late).left()
+    );
+    assert_eq!(r(early).top(), r(span).bottom() + options.track_gap);
+    assert_eq!(r(mid).top(), r(early).top());
+    assert_eq!(r(late).top(), r(span).top());
+    assert_eq!(r(mid).left(), r(peer).left());
+    assert_eq!(r(mid).left(), r(last).left());
+}
+
+#[test]
+fn scoped_and_anchored_bands_follow_nonzero_card_origins() {
+    let mut graph: Graph = Graph::new();
+    let root = graph
+        .add_node(Node::new("root", CanvasPoint::new(300.0, 50.0), ()).with_origin((0.5, 0.5)));
+    let child = graph.add_node(
+        Node::new("child", CanvasPoint::new(10.0, 100.0), ()).with_branch_parent(root, 0),
+    );
+    let other = graph.add_node(Node::new("other", CanvasPoint::default(), ()));
+    let options = TimelineOptions::default().with_items([
+        Item::new(root, 1, Point(7.0)),
+        Item::new(child, 2, Point(8.0)),
+        Item::new(other, 10, Point(f64::NAN)),
+    ]);
+    let request = LayoutRequest::timeline(options.clone())
+        .with_scope(LayoutScope::Branches(vec![root]))
+        .with_edge_routes(false);
+    let scoped = layout(&graph, &request).unwrap();
+    assert_eq!(scoped.nodes.len(), 2);
+    assert_eq!(scoped.bounds.unwrap().origin, CanvasPoint::new(10.0, -10.0));
+    assert_bands(&graph, &options, &scoped);
+    let constraints = LayoutConstraints::default()
+        .with_anchor_node(root)
+        .with_pinned_nodes([other]);
+    let anchored = layout(&graph, &request.clone().with_constraints(constraints)).unwrap();
+    assert_eq!(
+        anchored.nodes.iter().find(|n| n.node == root).unwrap().pos,
+        graph.nodes[&root].pos
+    );
+    assert_bands(&graph, &options, &anchored);
+    let geo = anchored.timeline.unwrap();
+    assert_eq!(geo.lanes.len(), 3);
+    assert_eq!(geo.ticks[0], (7.0, 190.0));
+    assert_eq!(geo.lanes[1].rect.top(), -30.0);
+    let pinned = request.with_constraints(LayoutConstraints::default().with_pinned_nodes([child]));
+    assert_eq!(
+        layout(&graph, &pinned),
+        Err(LayoutError::UnsupportedPin(child))
+    );
+}
+
+#[test]
+fn empty_and_undated_only_scopes_have_no_ticks_or_phantom_date_gap() {
+    let mut graph: Graph = Graph::new();
+    let opts = TimelineOptions::default().with_lane_count(3);
+    let request = LayoutRequest::timeline(opts.clone());
+    let empty = layout(&graph, &request).unwrap().timeline.unwrap();
+    assert_eq!(empty.lanes.len(), 3);
+    assert_eq!(empty.lanes[0].rect.origin, CanvasPoint::new(32.0, 32.0));
+    assert_eq!(empty.undated_start, None);
+    assert!(empty.ticks.is_empty());
+    for _ in 0..4 {
+        graph.add_node(Node::new("unknown", CanvasPoint::default(), ()));
+    }
+    let result = layout(&graph, &request).unwrap();
+    assert_bands(&graph, &opts, &result);
+    let geo = result.timeline.unwrap();
+    assert!(geo.ticks.is_empty());
+    assert_eq!(geo.undated_start, Some(52.0));
+    assert!(result.nodes.windows(2).all(|p| p[0].pos.x < p[1].pos.x));
+    assert_eq!(
+        layout(&graph, &request.with_budget(LayoutBudget::steps(4))),
+        Err(LayoutError::WorkBudgetExceeded)
+    );
+}
+
+#[test]
+fn invalid_time_scale_and_lane_requests_fail_without_poisoning_scratch() {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(Node::new("card", CanvasPoint::default(), ()));
+    let mut scratch = LayoutScratch::default();
+    let options = TimelineOptions::default();
+    for bad in [
+        options
+            .clone()
+            .with_items([Item::new(id, 0, Point(f64::NAN))]),
+        options.clone().with_items([Item::new(
+            id,
+            0,
+            Span {
+                start: 1.,
+                end: f64::INFINITY,
+            },
+        )]),
+        options
+            .clone()
+            .with_items([Item::new(id, 0, Span { start: 2., end: 1. })]),
+        options
+            .clone()
+            .with_items([Item::new(id, usize::MAX, Point(0.))]),
+        options.clone().with_lane_count(usize::MAX),
+        options.clone().with_column_gap(-1.0),
+        options.clone().with_scale(TimelineScale::Linear {
+            pixels_per_unit: 2.0,
+            min_step_px: 50.0,
+            max_gap_px: Some(10.0),
+        }),
+    ] {
+        assert!(matches!(
+            layout_with_scratch(&graph, &LayoutRequest::timeline(bad), &mut scratch),
+            Err(LayoutError::InvalidOptions(_))
+        ));
+    }
+    assert!(layout_with_scratch(&graph, &LayoutRequest::timeline(options), &mut scratch).is_ok());
+}
+#[test]
+fn simultaneous_cards_sort_by_node_id_and_leave_room_for_every_track() {
+    let mut graph: Graph = Graph::new();
+    let mut ids: Vec<_> = (0..128)
+        .map(|_| graph.add_node(Node::new("event", CanvasPoint::default(), ())))
+        .collect();
+    ids.sort_unstable();
+    let options = TimelineOptions::default()
+        .with_items(ids.iter().rev().map(|&id| Item::new(id, 0, Point(1.0))));
+    let result = layout(&graph, &LayoutRequest::timeline(options.clone())).unwrap();
+    assert_bands(&graph, &options, &result);
+    for pair in ids.windows(2) {
+        assert_eq!(
+            rect(&result, pair[1]).top(),
+            rect(&result, pair[0]).bottom() + options.track_gap
+        );
+    }
+}
