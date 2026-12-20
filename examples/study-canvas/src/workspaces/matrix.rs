@@ -149,34 +149,45 @@ pub(super) fn build() -> Scene {
     .map(|(i, c)| add(3, i, c))
     .collect();
     use EdgeMarkerKind::{Bar, Circle, CircleOpen};
-    let mut join = |a, b, end| {
+    let mut join = |a, b, end, exit, entry| {
         let c = g.nodes[&a].data.color;
         let mut link = wire(a, b, c)
             .with_source_marker(Circle)
             .with_target_marker(end);
-        // Separate direct and diagonal sockets even when two links share a paper.
-        let across_rows = g.nodes[&a].pos.y != g.nodes[&b].pos.y;
-        link.source_anchor = jellyflow::EdgeAnchor::side_at(
-            jellyflow::HandlePosition::Right,
-            if across_rows { 0.26 } else { 0.5 },
-        );
-        link.target_anchor = jellyflow::EdgeAnchor::side_at(
-            jellyflow::HandlePosition::Left,
-            if across_rows { 0.74 } else { 0.5 },
-        );
+        link.source_anchor = jellyflow::EdgeAnchor::side_at(jellyflow::HandlePosition::Right, exit);
+        link.target_anchor = jellyflow::EdgeAnchor::side_at(jellyflow::HandlePosition::Left, entry);
         g.add_edge(link);
     };
     for i in 0..4 {
-        join(sources[i], methods[i], CircleOpen);
+        join(sources[i], methods[i], CircleOpen, 0.5, 0.5);
     }
     for i in 0..3 {
-        join(methods[i], cells[i], Circle);
-        join(methods[i + 1], cells[i], CircleOpen);
-        join(cells[i], cells[i + 3], CircleOpen);
-        join(cells[i + 3], verdict[i], if i == 1 { Bar } else { Circle });
+        // Keep the upper and lower sockets ordered by the row at the other end.
+        join(
+            methods[i],
+            cells[i],
+            Circle,
+            if i == 0 { 0.5 } else { 0.64 },
+            0.36,
+        );
+        join(
+            methods[i + 1],
+            cells[i],
+            CircleOpen,
+            if i == 2 { 0.5 } else { 0.36 },
+            0.64,
+        );
+        join(cells[i], cells[i + 3], CircleOpen, 0.5, 0.5);
+        join(
+            cells[i + 3],
+            verdict[i],
+            if i == 1 { Bar } else { Circle },
+            if i == 0 { 0.5 } else { 0.64 },
+            if i == 2 { 0.5 } else { 0.36 },
+        );
     }
-    join(cells[4], verdict[0], CircleOpen);
-    join(cells[5], verdict[1], Bar);
+    join(cells[4], verdict[0], CircleOpen, 0.36, 0.64);
+    join(cells[5], verdict[1], Bar, 0.36, 0.64);
     for col in cells.as_chunks::<3>().0 {
         for pair in col.windows(2) {
             let mut e = wire(pair[0], pair[1], g.nodes[&pair[0]].data.color)

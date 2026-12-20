@@ -260,38 +260,29 @@ pub(super) fn camera_era(engine: &CanvasEngine, size: ViewSize) -> Option<usize>
     )
 }
 
-fn preview(engine: &mut CanvasEngine, size: ViewSize, index: usize) {
-    let Some(anchor) = engine.safe_viewport_rect(size).center() else {
-        return;
-    };
+fn era_viewport(engine: &CanvasEngine, size: ViewSize, index: usize) -> Option<ViewportTransform> {
+    let anchor = engine.safe_viewport_rect(size).center()?;
     let mut target = engine.viewport();
     target.pan = CanvasPoint::new(anchor.x / target.zoom, anchor.y / target.zoom) - center(index);
-    engine.set_viewport(target);
+    Some(target)
 }
 
-fn finish_scrub(engine: &mut CanvasEngine, start: ViewportTransform, commit: bool) {
-    let end = engine.viewport();
-    // Rebase inside one update so only the final move enters navigation history.
-    engine.set_viewport(start);
-    if commit {
-        engine.navigate_to(end, None);
-    }
-}
-
-fn scrub(this: &mut Research, index: usize, cx: &mut Context<Research>) {
+fn scrub(this: &mut Research, index: usize, window: &mut Window, cx: &mut Context<Research>) {
     this.canvas.update(cx, |canvas, cx| {
-        this.scrub_start.get_or_insert_with(|| canvas.viewport());
-        preview(&mut canvas.engine_mut(), canvas.viewport_size(), index);
-        cx.notify();
+        let Some(target) = era_viewport(&canvas.engine(), canvas.viewport_size(), index) else {
+            return;
+        };
+        if canvas.is_camera_preview_active() || canvas.begin_camera_preview(cx) {
+            canvas.preview_viewport(target, window, cx);
+        }
     });
     cx.notify();
 }
 
-fn finish(this: &mut Research, commit: bool, cx: &mut Context<Research>) {
-    if let Some(start) = this.scrub_start.take() {
+fn finish(this: &mut Research, window: &mut Window, cx: &mut Context<Research>) {
+    if this.canvas.read(cx).is_camera_preview_active() {
         this.canvas.update(cx, |canvas, cx| {
-            finish_scrub(&mut canvas.engine_mut(), start, commit);
-            cx.notify();
+            canvas.commit_camera_preview(None, window, cx)
         });
         cx.notify();
     }
@@ -303,9 +294,12 @@ pub(super) fn step(
     window: &mut Window,
     cx: &mut Context<Research>,
 ) -> bool {
-    if this.scrub_start.is_some() {
+    if this.canvas.read(cx).is_camera_preview_active() {
         if key.key == "escape" {
-            finish(this, false, cx);
+            this.canvas.update(cx, |canvas, cx| {
+                canvas.cancel_camera_preview(None, window, cx)
+            });
+            cx.notify();
         }
         return matches!(key.key.as_str(), "escape" | "left" | "right");
     }
@@ -359,11 +353,11 @@ pub(super) fn scrubber(this: &Research, cx: &mut Context<Research>) -> Div {
                 .rounded(px(14.))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| finish(this, true, cx)),
+                    cx.listener(|this, _, window, cx| finish(this, window, cx)),
                 )
                 .on_mouse_up_out(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| finish(this, true, cx)),
+                    cx.listener(|this, _, window, cx| finish(this, window, cx)),
                 )
                 .children(ERAS.iter().enumerate().map(|(i, &(_, _, name))| {
                     let active = era == Some(i);
@@ -396,21 +390,21 @@ pub(super) fn scrubber(this: &Research, cx: &mut Context<Research>) -> Div {
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                scrub(this, i, cx);
+                            cx.listener(move |this, _, window, cx| {
+                                scrub(this, i, window, cx);
                                 cx.stop_propagation();
                             }),
                         )
                         .on_mouse_move(cx.listener(
-                            move |this, event: &gpui_kit::MouseMoveEvent, _, cx| {
-                                if this.scrub_start.is_some()
+                            move |this, event: &gpui_kit::MouseMoveEvent, window, cx| {
+                                if this.canvas.read(cx).is_camera_preview_active()
                                     && event.pressed_button == Some(MouseButton::Left)
                                 {
                                     let canvas = this.canvas.read(cx);
                                     if camera_era(&canvas.engine(), canvas.viewport_size())
                                         != Some(i)
                                     {
-                                        scrub(this, i, cx);
+                                        scrub(this, i, window, cx);
                                     }
                                 }
                             },
@@ -428,16 +422,20 @@ fn scrub_coalesces_history_and_escape_preserves_prior_stop() {
         engine.center_on(size, center(1), 1.25, None);
         let start = engine.viewport();
         assert_eq!(camera_era(&engine, size), Some(1));
+        assert!(engine.begin_camera_preview());
         for i in 0..40 {
-            preview(&mut engine, size, i % 4);
+            engine.preview_viewport(era_viewport(&engine, size, i % 4).unwrap());
             assert_eq!(camera_era(&engine, size), Some(i % 4));
         }
         let end = engine.viewport();
-        finish_scrub(&mut engine, start, commit);
         if commit {
+            engine.commit_camera_preview(None);
             assert_eq!(engine.viewport(), end);
             engine.navigate_back(None);
+        } else {
+            engine.cancel_camera_preview(None);
         }
+        assert!(!engine.is_camera_preview_active());
         assert_eq!(engine.viewport(), start);
         engine.navigate_back(None);
         assert_eq!(engine.viewport(), prior);

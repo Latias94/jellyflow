@@ -1,24 +1,23 @@
 use std::collections::BTreeSet;
 
 use jellyflow::{
-    ApplyOutcome, CanvasPoint, CanvasSize, ChangeBatch, CommitError, ConnectionEndpoint,
-    DropCommitOutcome, DropIntent, DropRequest, EdgeFacts, EdgeId, EdgeKind, EdgeMarkerKind,
-    EdgeRoute, Graph, GraphChange, GraphCommandTarget, GraphId, GraphIndexCapabilities,
-    GraphPolicy, GraphRevisions, GraphSource, GraphStore, MergeSelfLoopPolicy,
-    MergeTopologyOptions, Node, NodeFacts, NodeId, PasteOutcome, PortFacts, PortId,
+    ApplyOutcome, CanvasPoint, CanvasSize, CommitError, DropCommitOutcome, DropIntent, DropRequest,
+    EdgeId, EdgeMarkerKind, EdgeRoute, Graph, GraphChange, GraphSource, GraphStore,
+    MergeSelfLoopPolicy, MergeTopologyOptions, Node, NodeId, PasteOutcome,
 };
 use jellyflow_layout::LayoutScratch;
 use jellyflow_mindmap::{
-    MindmapCommand, MindmapError, MindmapTheme, PendingNodeSpec, handle_mindmap_drop,
-    plan_mindmap_command,
+    BranchPaletteCache, MindmapCommand, MindmapError, MindmapTheme, handle_mindmap_drop,
+    plan_mindmap_command, root_drop_position,
 };
+use std::cell::RefCell;
 
 use super::{PendingExcerpt, StudyCard, StudyLayout};
 
 /// The typed Study document, participating in the same command and undo path as the canvas.
 pub struct StudyStore {
     document: GraphStore<StudyCard>,
-    pub(crate) palette: super::shared::PaletteCache,
+    pub(crate) palette: RefCell<BranchPaletteCache>,
 }
 
 impl StudyStore {
@@ -46,35 +45,6 @@ impl StudyStore {
         study_card(self.graph(), id)
     }
 
-    pub fn summary_command(
-        &self,
-        mut targets: Vec<NodeId>,
-        node: PendingNodeSpec,
-    ) -> Result<MindmapCommand, MindmapError> {
-        let Some(&first) = targets.first() else {
-            return Err(MindmapError::Invalid(
-                "Select one or more adjacent siblings.",
-            ));
-        };
-        let Some(parent) = self.card(first)?.branch_parent else {
-            return Err(MindmapError::Invalid("Select a branch below a parent."));
-        };
-        for &target in &targets {
-            if self.card(target)?.branch_parent != Some(parent) {
-                return Err(MindmapError::Invalid(
-                    "Select siblings under the same parent.",
-                ));
-            }
-        }
-        // The planner validates contiguity on the effective wing, including hidden siblings.
-        targets.sort_by_key(|id| (self.graph().nodes[id].sibling_order, *id));
-        Ok(MindmapCommand::AddSummary {
-            parent,
-            targets,
-            node,
-        })
-    }
-
     pub fn connector_command(
         &self,
         nodes: &[NodeId],
@@ -86,7 +56,7 @@ impl StudyStore {
             ));
         };
         self.card(node)?;
-        let connector = super::shared::next_connector(self, theme, node);
+        let connector = theme.cycle_branch_connector_style(self, node);
         Ok(MindmapCommand::SetBranchConnector { node, connector })
     }
 
@@ -160,7 +130,7 @@ impl StudyStore {
             if let Some(PendingExcerpt { node, .. }) = &mut external {
                 let size = geometry.node_sizes[&node.id];
                 let policy = layout.mode.policy();
-                if let Some(pos) = super::shared::root_drop_position(
+                if let Some(pos) = root_drop_position(
                     self,
                     &request.preview,
                     &geometry,
@@ -260,139 +230,31 @@ impl StudyStore {
     }
 }
 
-impl GraphSource for StudyStore {
-    fn instance_id(&self) -> Option<u64> {
-        self.document.instance_id()
-    }
+jellyflow::delegate_graph_source!(impl for StudyStore => |this| &this.document;);
+jellyflow::delegate_graph_command_target!(
+    impl for StudyStore => |this| &mut this.document;
+    overrides {
+        fn undo(&mut self) -> bool {
+            self.document_mut().undo()
+        }
 
-    fn index_capabilities(&self) -> GraphIndexCapabilities {
-        self.document.index_capabilities()
-    }
+        fn redo(&mut self) -> bool {
+            self.document_mut().redo()
+        }
 
-    fn source_id(&self) -> GraphId {
-        self.document.source_id()
-    }
+        fn paste_clipboard(&mut self, step: CanvasPoint) -> PasteOutcome {
+            self.document_mut().paste_clipboard(step)
+        }
 
-    fn revisions(&self) -> Option<GraphRevisions> {
-        Some(self.document.revisions())
+        fn duplicate_selection(
+            &mut self,
+            nodes: &[NodeId],
+            offset: CanvasPoint,
+        ) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
+            self.document_mut().duplicate_selection(nodes, offset)
+        }
     }
-
-    fn policy(&self) -> GraphPolicy {
-        self.document.policy()
-    }
-
-    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
-        self.document.node(id)
-    }
-
-    fn for_each_node(&self, visit: &mut dyn FnMut(NodeFacts<'_>)) {
-        self.document.for_each_node(visit);
-    }
-
-    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
-        self.document.port(id)
-    }
-
-    fn for_each_node_port(&self, node: NodeId, visit: &mut dyn FnMut(PortFacts<'_>)) {
-        self.document.for_each_node_port(node, visit);
-    }
-
-    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
-        self.document.edge(id)
-    }
-
-    fn for_each_edge(&self, visit: &mut dyn FnMut(EdgeFacts<'_>)) {
-        self.document.for_each_edge(visit);
-    }
-
-    fn for_each_port_edge(&self, port: PortId, visit: &mut dyn FnMut(EdgeId)) {
-        self.document.for_each_port_edge(port, visit);
-    }
-
-    fn for_each_node_edge(&self, node: NodeId, visit: &mut dyn FnMut(EdgeId)) {
-        self.document.for_each_node_edge(node, visit);
-    }
-
-    fn for_each_branch_child(&self, parent: Option<NodeId>, visit: &mut dyn FnMut(NodeId)) {
-        self.document.for_each_branch_child(parent, visit);
-    }
-
-    fn for_each_branch_summary_child(&self, parent: NodeId, visit: &mut dyn FnMut(NodeId)) {
-        self.document.for_each_branch_summary_child(parent, visit);
-    }
-
-    fn for_each_summary_for_target(&self, target: NodeId, visit: &mut dyn FnMut(NodeId)) {
-        self.document.for_each_summary_for_target(target, visit);
-    }
-
-    fn for_each_container_child(&self, container: NodeId, visit: &mut dyn FnMut(NodeId)) {
-        self.document.for_each_container_child(container, visit);
-    }
-}
-
-impl GraphCommandTarget for StudyStore {
-    fn validate_custom_connection(
-        &self,
-        source: ConnectionEndpoint,
-        target: ConnectionEndpoint,
-        kind: EdgeKind,
-    ) -> Result<(), String> {
-        self.document
-            .validate_custom_connection(source, target, kind)
-    }
-
-    fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
-        self.document.apply_change_batch(batch)
-    }
-
-    fn undo(&mut self) -> bool {
-        self.document_mut().undo()
-    }
-
-    fn redo(&mut self) -> bool {
-        self.document_mut().redo()
-    }
-
-    fn has_graph_clipboard(&self) -> bool {
-        self.document.has_graph_clipboard()
-    }
-
-    fn cut_selection(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
-        self.document.cut_selection(batch)
-    }
-
-    fn duplicate_selection_outcome(
-        &mut self,
-        nodes: &[NodeId],
-        offset: CanvasPoint,
-    ) -> PasteOutcome {
-        self.document.duplicate_selection_outcome(nodes, offset)
-    }
-
-    fn copy_selection(&mut self, nodes: &[NodeId]) -> bool {
-        self.document.copy_selection(nodes)
-    }
-
-    fn pasted_nodes_have_ports(&self, nodes: &[NodeId]) -> bool {
-        self.document.pasted_nodes_have_ports(nodes)
-    }
-
-    fn paste_is_insert_only(&self) -> bool {
-        self.document.paste_is_insert_only()
-    }
-
-    fn paste_clipboard(&mut self, step: CanvasPoint) -> PasteOutcome {
-        self.document_mut().paste_clipboard(step)
-    }
-
-    fn duplicate_selection(
-        &mut self,
-        nodes: &[NodeId],
-        offset: CanvasPoint,
-    ) -> Option<(Vec<NodeId>, Vec<EdgeId>)> {
-        self.document_mut().duplicate_selection(nodes, offset)
-    }
-}
+);
 
 pub fn study_card(graph: &Graph<StudyCard>, id: NodeId) -> Result<&Node<StudyCard>, CommitError> {
     graph

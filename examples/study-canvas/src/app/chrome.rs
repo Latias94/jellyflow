@@ -94,7 +94,7 @@ impl StudyCanvasWorkspace {
         cx.notify();
     }
 
-    pub(super) fn jump_to_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_search_hit(&mut self, cx: &mut Context<Self>) {
         let Some(search) = self.search.as_mut() else {
             return;
         };
@@ -102,7 +102,7 @@ impl StudyCanvasWorkspace {
             return;
         };
         search.next = (search.next + 1) % search.hits.len();
-        self.reveal(node, None, window, cx);
+        self.reveal(node, None, false, cx);
     }
 
     pub(super) fn begin_title_edit(
@@ -111,6 +111,8 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let document = self.store.read(cx).document_key();
+        self.edit.sync_document(document);
         if self.edit.active == Some(node) {
             return;
         }
@@ -131,10 +133,11 @@ impl StudyCanvasWorkspace {
             canvas.editing_node() == Some(node)
         });
         if started {
-            let (CardBaseline { title, note }, conflict) = self.edit.begin(node, &title, &note);
+            let (CardBaseline { title, note }, conflict) =
+                self.edit.begin(document, node, &title, &note);
             self.status_banner = if conflict {
                 "Draft restored with conflict · Card updated elsewhere"
-            } else if self.edit.unsaved_drafts.contains_key(&node) {
+            } else if self.edit.drafts[&node].is_dirty() {
                 "Draft restored"
             } else {
                 "Editing · Enter to save"
@@ -151,12 +154,29 @@ impl StudyCanvasWorkspace {
         }
     }
 
+    fn update_card_inputs(
+        &self,
+        values: CardBaseline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (input, value) in [
+            (&self.title_input, values.title),
+            (&self.note_input, values.note),
+        ] {
+            if input.read(cx).value().as_ref() != value {
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+        }
+    }
+
     pub(super) fn finish_title_edit(
         &mut self,
         mode: EditExitMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit.sync_document(self.store.read(cx).document_key());
         let Some(node) = self.edit.active else { return };
         let mut values = CardBaseline::new(
             self.title_input.read(cx).value().to_string(),
@@ -166,14 +186,7 @@ impl StudyCanvasWorkspace {
             if let Some(card) = self.store.read(cx).graph().nodes.get(&node)
                 && !self.edit.prepare_commit(&card.data, &mut values)
             {
-                for (input, value) in [
-                    (&self.title_input, values.title),
-                    (&self.note_input, values.note),
-                ] {
-                    if input.read(cx).value().as_ref() != value {
-                        input.update(cx, |input, cx| input.set_value(value, window, cx));
-                    }
-                }
+                self.update_card_inputs(values, window, cx);
                 self.status_banner = "Conflict · Card updated elsewhere · Press Enter again to overwrite or discard draft".into();
                 cx.notify();
                 return;
@@ -200,7 +213,7 @@ impl StudyCanvasWorkspace {
                 }
                 Ok(None) => self.status_banner = "Kept the original card.".into(),
                 Err(error) => {
-                    self.edit.remember(&values);
+                    self.update_card_inputs(values, window, cx);
                     self.status_banner = format!("Could not save card. {error} · Draft kept");
                     cx.notify();
                     return;
@@ -273,8 +286,12 @@ impl StudyCanvasWorkspace {
                 card.data.title = "Summary".into();
                 let id = card.id;
                 let spec = self.pending_card(&card);
-                match self.store.read(cx).summary_command(nodes.to_vec(), spec) {
-                    Ok(command) => {
+                match MindmapCommand::add_summary_from_selection_with_spec(
+                    self.store.read(cx),
+                    nodes.iter().copied(),
+                    spec,
+                ) {
+                    Some(command) => {
                         if self.run_command(command, Some(card), cx) {
                             self.status_banner =
                                 "Added a summary. Double-click the title to edit.".into();
@@ -286,7 +303,10 @@ impl StudyCanvasWorkspace {
                             });
                         }
                     }
-                    Err(error) => self.status_banner = error.to_string(),
+                    None => {
+                        self.status_banner =
+                            "Select adjacent siblings under the same parent.".into()
+                    }
                 }
             }
             StudyAction::ChangeConnector => {
@@ -434,13 +454,15 @@ impl StudyCanvasWorkspace {
                     if anchor.is_some() {
                         let layout = self.layout.borrow();
                         let mut geometry = layout.geometry();
-                        let style = crate::model::shared::card_style(
-                            &Default::default(),
-                            &tx.as_source(),
-                            &layout.preset.theme,
-                            node,
-                        )
-                        .0;
+                        let style = layout
+                            .preset
+                            .theme
+                            .resolve_node_style_for_node(
+                                &tx.as_source(),
+                                &mut Default::default(),
+                                node,
+                            )
+                            .0;
                         geometry.node_sizes.insert(
                             node,
                             self.card_measurer.measure(&tx.graph().nodes[&node], style),
@@ -794,7 +816,12 @@ impl StudyCanvasWorkspace {
                         enabled,
                         |button| {
                             button.on_click(cx.listener(move |this, _, window, cx| {
-                                this.run_study_action(action, &nodes, window, cx)
+                                if req.is_valid_for(this.store.read(cx)) {
+                                    this.run_study_action(action, &nodes, window, cx)
+                                } else {
+                                    this.context_menu = None;
+                                    cx.notify();
+                                }
                             }))
                         },
                         |button| button.opacity(0.4).cursor_default(),
