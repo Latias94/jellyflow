@@ -2,27 +2,28 @@ use std::time::Duration;
 
 use egui::{
     Color32, FontId, Id, Order, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+    UiBuilder, Vec2, WidgetInfo, vec2,
 };
 use jellyflow::{
-    AxisSize, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize,
-    ContextMenuRequest, DocumentKey, DropIntent, DropPreview, EmphasisMode, FramePlan,
-    GraphCommandTarget, GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset,
-    InteractionPresentation, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
-    PortMeasurement, RevealOptions, RevealPlan, RevealRestore, RevealTarget, SceneSettings,
-    ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark, ViewportTransform,
-    ViewportTransition, WireDrop, build_minimap_scene,
+    AxisSize, CanvasEngine, CanvasEvent, CanvasPaintLayer, CanvasPoint, CanvasProfile, CanvasRect,
+    CanvasSize, ContextMenuRequest, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DocumentKey, DropIntent,
+    DropPreview, EmphasisMode, FramePlan, GraphCommandTarget, GraphSource, HitTarget,
+    InputBindings, InputPreset, InteractionPresentation, NodeId, NodeLayoutItem, NodeLod,
+    NodeMeasurement, OverlayId, PortMeasurement, RevealOptions, RevealPlan, RevealRestore,
+    RevealTarget, SceneSettings, ToolMode, ViewInsets, ViewRect, ViewSize, ViewportBookmark,
+    ViewportSettleAction, ViewportSettleTracker, ViewportSettled, ViewportTransform,
+    ViewportTransition, WireDrop, build_minimap_scene, resolve_minimap_panel_rect,
 };
 use rustc_hash::FxHashMap;
 
 use crate::input::{self, NativeInput, WidgetRegions};
 use crate::node::{
-    CanvasPaintContext, CanvasPaintLayer, EdgeHoverActionContext, EdgeLabelContext,
-    FlowCanvasCallbacks, NodeAdornmentContext, NodeAdornments, NodeHoverChromeContext,
-    NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    CanvasPaintContext, EdgeHoverActionContext, EdgeLabelContext, FlowCanvasCallbacks,
+    NodeAdornmentContext, NodeAdornments, NodeHoverChromeContext, NodeRenderContext, ScreenOverlay,
+    SelectionOverlayContext,
 };
 use crate::paint::{self, EdgePainter, Projection};
-use crate::theme::{CanvasAppearance, MiniMapPlacement};
+use crate::theme::CanvasAppearance;
 
 /// Payload describing an external item dragged from a palette or sidebar into the canvas.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,18 +50,6 @@ pub struct ExternalDrop {
     pub preview: DropPreview,
     pub intent: DropIntent,
     pub canvas_pos: CanvasPoint,
-}
-
-const DEFAULT_VIEWPORT_SETTLE_DELAY: Duration = Duration::from_millis(150);
-
-/// Camera quiescence snapshot emitted by [`FlowCanvasResponse::viewport_settled`] after panning,
-/// camera animations, wheel/pinch bursts, programmatic moves, or viewport resizes settle.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct ViewportSettled {
-    pub viewport: ViewportTransform,
-    pub viewport_size: ViewSize,
-    pub lod: NodeLod,
 }
 
 /// Result emitted by [`FlowCanvasState::show`] for one immediate-mode frame.
@@ -132,10 +121,7 @@ impl FlowCanvasResponse {
                 payload: payload.clone(),
                 preview: *preview,
                 intent: preview.intent,
-                canvas_pos: match preview.intent {
-                    DropIntent::Canvas { pos } | DropIntent::DetachBranch { pos } => pos,
-                    _ => *release_pos,
-                },
+                canvas_pos: preview.intent.canvas_position(*release_pos),
             }),
             _ => None,
         })
@@ -148,14 +134,13 @@ pub struct FlowCanvasState {
     pub appearance: CanvasAppearance,
     pub reduce_motion: bool,
     input: NativeInput,
-    pending_motion_events: Vec<CanvasEvent>,
+    pending_motion_events: Vec<(Option<DocumentKey>, CanvasEvent)>,
     last_document: Option<DocumentKey>,
     last_viewport_rect: Option<Rect>,
     minimap_bounds: Option<ViewRect>,
-    viewport_settle_delay: Duration,
-    last_viewport: Option<ViewportTransform>,
-    viewport_dirty: bool,
-    was_viewport_moving: bool,
+    // Preserve the exact Duration supplied to the public const getter.
+    settle_delay: Duration,
+    settle: ViewportSettleTracker,
     viewport_settle_deadline: Option<f64>,
 }
 
@@ -177,10 +162,10 @@ impl FlowCanvasState {
             last_document: None,
             last_viewport_rect: None,
             minimap_bounds: None,
-            viewport_settle_delay: DEFAULT_VIEWPORT_SETTLE_DELAY,
-            last_viewport: None,
-            viewport_dirty: false,
-            was_viewport_moving: false,
+            settle_delay: Duration::from_millis(
+                (DEFAULT_VIEWPORT_SETTLE_DELAY_SECS * 1000.).round() as u64,
+            ),
+            settle: ViewportSettleTracker::default(),
             viewport_settle_deadline: None,
         }
     }
@@ -243,26 +228,27 @@ impl FlowCanvasState {
     /// Defaults to 150ms. Passing `Duration::ZERO` disables debouncing.
     #[must_use]
     pub fn with_viewport_settle_delay(mut self, delay: Duration) -> Self {
-        self.viewport_settle_delay = delay;
+        self.set_viewport_settle_delay(delay);
         self
     }
 
     /// Updates the debounce delay used for wheel, pinch, and viewport-resize settle notifications.
     pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
-        self.viewport_settle_delay = delay;
+        self.settle_delay = delay;
+        self.settle.set_delay_secs(delay.as_secs_f32());
     }
 
     /// Returns the debounce delay used for wheel, pinch, and viewport-resize settle notifications.
     #[must_use]
     pub const fn viewport_settle_delay(&self) -> Duration {
-        self.viewport_settle_delay
+        self.settle_delay
     }
 
     /// `true` while the camera is actively panning, animating, auto-panning, or within the
     /// post-wheel/pinch/resize settle debounce window.
     #[must_use]
     pub fn is_viewport_moving(&self) -> bool {
-        self.engine.is_viewport_moving() || self.viewport_settle_deadline.is_some()
+        self.engine.is_viewport_moving() || self.settle.is_pending()
     }
 
     /// `true` while a layout transition animation is in flight.
@@ -357,26 +343,63 @@ impl FlowCanvasState {
         transition: Option<ViewportTransition>,
     ) {
         self.sync_reduce_motion();
-        let _ = self.engine.navigate_to(target, transition);
+        let effects = self.engine.navigate_to(target, transition);
+        self.queue_camera_effects(effects);
     }
 
     pub fn navigate_back(&mut self, transition: Option<ViewportTransition>) -> bool {
         self.sync_reduce_motion();
         let can_navigate = self.engine.can_navigate_back();
-        self.engine.navigate_back(transition);
+        let effects = self.engine.navigate_back(transition);
+        self.queue_camera_effects(effects);
         can_navigate
     }
 
     pub fn navigate_forward(&mut self, transition: Option<ViewportTransition>) -> bool {
         self.sync_reduce_motion();
         let can_navigate = self.engine.can_navigate_forward();
-        self.engine.navigate_forward(transition);
+        let effects = self.engine.navigate_forward(transition);
+        self.queue_camera_effects(effects);
         can_navigate
     }
 
     #[must_use]
     pub fn capture_bookmark(&self, name: impl Into<String>) -> ViewportBookmark {
         self.engine.capture_bookmark(name)
+    }
+
+    /// Save or replace a named camera and focus root in the engine's view.
+    pub fn save_bookmark(&mut self, name: impl Into<String>) {
+        self.engine.save_bookmark(name);
+    }
+
+    pub fn remove_bookmark(&mut self, name: &str) -> bool {
+        self.engine.remove_bookmark(name)
+    }
+
+    #[must_use]
+    pub fn bookmark(&self, name: &str) -> Option<&ViewportBookmark> {
+        self.engine.bookmark(name)
+    }
+
+    #[must_use]
+    pub fn bookmarks(&self) -> &[ViewportBookmark] {
+        self.engine.bookmarks()
+    }
+
+    /// Returns whether the name was found. The next response carries any camera and focus events.
+    pub fn goto_bookmark<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        name: &str,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.sync_reduce_motion();
+        let Some(effects) = self.engine.goto_bookmark(source, name, transition) else {
+            return false;
+        };
+        self.queue_camera_effects(effects);
+        true
     }
 
     pub fn restore_bookmark<S: GraphSource + ?Sized>(
@@ -386,7 +409,56 @@ impl FlowCanvasState {
         transition: Option<ViewportTransition>,
     ) {
         self.sync_reduce_motion();
-        self.engine.restore_bookmark(source, bookmark, transition);
+        let effects = self.engine.restore_bookmark(source, bookmark, transition);
+        self.queue_camera_effects(effects);
+    }
+
+    /// Unfold ancestors and center a node using the last shown viewport.
+    pub fn focus_node<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        min_zoom: f32,
+        transition: Option<ViewportTransition>,
+    ) {
+        self.sync_reduce_motion();
+        let effects = self.engine.focus_node(source, node, min_zoom, transition);
+        self.queue_camera_effects(effects);
+    }
+
+    /// Begin a camera scrub that can be committed as a single navigation.
+    pub fn begin_camera_preview(&mut self) -> bool {
+        self.sync_reduce_motion();
+        self.engine.begin_camera_preview()
+    }
+
+    #[must_use]
+    pub const fn is_camera_preview_active(&self) -> bool {
+        self.engine.is_camera_preview_active()
+    }
+
+    pub fn preview_viewport(&mut self, target: ViewportTransform) {
+        let effects = self.engine.preview_viewport(target);
+        self.queue_camera_effects(effects);
+    }
+
+    pub fn commit_camera_preview(&mut self, transition: Option<ViewportTransition>) {
+        self.sync_reduce_motion();
+        let effects = self.engine.commit_camera_preview(transition);
+        self.queue_camera_effects(effects);
+    }
+
+    pub fn cancel_camera_preview(&mut self, transition: Option<ViewportTransition>) {
+        self.sync_reduce_motion();
+        let effects = self.engine.cancel_camera_preview(transition);
+        self.queue_camera_effects(effects);
+    }
+
+    /// Replace the interaction profile and rebuild transient geometry on the next frame.
+    pub fn reset_profile_preserving_view(&mut self, profile: CanvasProfile) {
+        self.cancel_external_drag();
+        self.engine.reset_profile_preserving_view(profile);
+        self.sync_reduce_motion();
     }
 
     /// Reveal a node using the last shown viewport. Returns `None` before the first frame.
@@ -412,7 +484,7 @@ impl FlowCanvasState {
         self.engine.sync(source);
         let plan = self.engine.plan_reveal(source, target, size, options)?;
         let effects = self.engine.apply_reveal(source, &plan, transition);
-        self.pending_motion_events.extend(effects.events);
+        self.queue_camera_effects(effects);
         Some(plan)
     }
 
@@ -425,13 +497,13 @@ impl FlowCanvasState {
     ) {
         self.sync_reduce_motion();
         let effects = self.engine.restore_reveal(source, restore, transition);
-        self.pending_motion_events.extend(effects.events);
+        self.queue_camera_effects(effects);
     }
 
     /// Offset a world-space layout shift so the shifted content stays in place on screen.
     pub fn compensate_world_shift(&mut self, world_delta: CanvasPoint) {
         let effects = self.engine.compensate_world_shift(world_delta);
-        self.pending_motion_events.extend(effects.events);
+        self.queue_camera_effects(effects);
     }
 
     /// Bounds of the last painted minimap in canvas-local screen points.
@@ -720,42 +792,34 @@ impl FlowCanvasState {
     ) -> FlowCanvasResponse {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (rect, response) = ui.allocate_exact_size(available, Sense::focusable_noninteractive());
-        let previous_size = self
-            .last_viewport_rect
-            .map(|prev| ViewSize::new(prev.width(), prev.height()));
         self.last_viewport_rect = Some(rect);
         let document = target.document_key();
         let canvas_id = response.id.with((ui.ctx().viewport_id(), document));
         self.engine.sync(target);
-        if self
-            .last_document
-            .replace(document)
-            .is_some_and(|last| last != document)
-        {
+        let previous = self.last_document.replace(document);
+        if previous.is_some_and(|last| last != document) {
             self.input.reset_document(&response);
-            self.pending_motion_events.clear();
-            self.reset_viewport_settle_state();
         }
         self.sync_reduce_motion();
-        self.last_viewport
-            .get_or_insert_with(|| self.engine.viewport());
         let projection = Projection {
             rect,
             viewport: self.engine.viewport(),
         };
+        if previous != Some(document) {
+            self.settle.reset(projection.viewport, projection.size());
+            self.viewport_settle_deadline = None;
+        }
         self.sync_scene_settings(projection.size());
         let mut input =
             self.input
                 .handle(&response, projection, &mut self.engine, target, callbacks);
-        input
-            .events
-            .splice(..0, self.pending_motion_events.drain(..));
-        let viewport_settled = self.reconcile_viewport_settle(
-            previous_size,
-            projection.size(),
-            input.now,
-            input.viewport_debounced,
-        );
+        let pending = self
+            .pending_motion_events
+            .drain(..)
+            .filter_map(|(key, event)| key.is_none_or(|key| key == document).then_some(event));
+        input.events.splice(..0, pending);
+        let viewport_settled =
+            self.reconcile_viewport_settle(projection.size(), input.now, input.viewport_debounced);
         let viewport_moving = self.is_viewport_moving();
 
         let mut mount = self.engine.begin_frame(target, projection.size());
@@ -832,7 +896,7 @@ impl FlowCanvasState {
                 }
             };
         paint::background(&painter, projection, self.appearance);
-        paint_layer(callbacks, CanvasPaintLayer::BehindBackdrop, None);
+        paint_layer(callbacks, CanvasPaintLayer::CanvasBackdrop, None);
         for item in &mount.backdrop_nodes {
             measurements.extend(card_painter.render(
                 ui,
@@ -871,7 +935,7 @@ impl FlowCanvasState {
         let first_art = painter
             .ctx()
             .graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
-        paint_layer(callbacks, CanvasPaintLayer::AboveBackdrop, Some(&frame));
+        paint_layer(callbacks, CanvasPaintLayer::BelowNodes, Some(&frame));
         if let Some(adorn) = callbacks.node_adornments.as_mut() {
             for &item in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
                 let context = NodeAdornmentContext {
@@ -920,7 +984,7 @@ impl FlowCanvasState {
         );
         painter.set(edge_slot, Shape::Vec(edge_shapes));
 
-        paint_layer(callbacks, CanvasPaintLayer::AboveForeground, Some(&frame));
+        paint_layer(callbacks, CanvasPaintLayer::AboveNodes, Some(&frame));
         let hovered = input.hover_pos.map_or(HitTarget::Background, |pos| {
             overlays.engine.hit_plan().unwrap_or(&frame.hit_plan).pick(
                 overlays.engine.view(),
@@ -1024,8 +1088,9 @@ impl FlowCanvasState {
             && let Some(deadline) = self.viewport_settle_deadline
         {
             let remaining = (deadline - input.now).max(0.001);
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(remaining));
+            ui.ctx().request_repaint_after(
+                Duration::try_from_secs_f32(remaining as f32).unwrap_or(Duration::MAX),
+            );
         }
         let mut paste_requests = input.paste_requests.into_iter();
         FlowCanvasResponse {
@@ -1042,76 +1107,42 @@ impl FlowCanvasState {
         }
     }
 
-    fn reset_viewport_settle_state(&mut self) {
-        self.last_viewport = Some(self.engine.viewport());
-        self.viewport_dirty = false;
-        self.was_viewport_moving = false;
-        self.viewport_settle_deadline = None;
-    }
-
     fn reconcile_viewport_settle(
         &mut self,
-        previous_size: Option<ViewSize>,
-        current_size: ViewSize,
+        size: ViewSize,
         now: f64,
-        viewport_debounced: bool,
+        debounce: bool,
     ) -> Option<ViewportSettled> {
-        let current_viewport = self.engine.viewport();
-        let viewport_changed = self
-            .last_viewport
-            .replace(current_viewport)
-            .is_some_and(|prev| prev != current_viewport);
-        let size_changed =
-            previous_size.is_some_and(|prev| prev.is_positive_finite() && prev != current_size);
-        let any_change = viewport_changed || size_changed;
-        if any_change {
-            self.viewport_dirty = true;
-        }
-        if self.engine.is_viewport_moving() {
-            self.was_viewport_moving = true;
-            self.viewport_settle_deadline = None;
-            return None;
-        }
-        let ended_motion = std::mem::take(&mut self.was_viewport_moving);
-        if !self.viewport_dirty {
-            self.viewport_settle_deadline = None;
-            return None;
-        }
-        if ended_motion {
-            self.viewport_dirty = false;
-            self.viewport_settle_deadline = None;
-            return Some(self.settled_snapshot(current_viewport, current_size));
-        }
-        if any_change {
-            let debounce = viewport_debounced || size_changed;
-            if !debounce || self.viewport_settle_delay.is_zero() {
-                self.viewport_dirty = false;
-                self.viewport_settle_deadline = None;
-                return Some(self.settled_snapshot(current_viewport, current_size));
+        let viewport = self.engine.viewport();
+        let lod = self.engine.lod();
+        let moving = self.engine.is_viewport_moving();
+        match self.settle.reconcile(viewport, size, lod, moving, debounce) {
+            ViewportSettleAction::ScheduleAfterSecs(secs) => {
+                self.viewport_settle_deadline = Some(now + f64::from(secs));
             }
-            self.viewport_settle_deadline = Some(now + self.viewport_settle_delay.as_secs_f64());
-            return None;
-        }
-        if let Some(deadline) = self.viewport_settle_deadline
-            && now + 1e-4 >= deadline
-        {
-            self.viewport_dirty = false;
-            self.viewport_settle_deadline = None;
-            return Some(self.settled_snapshot(current_viewport, current_size));
+            ViewportSettleAction::Settled(snapshot) => {
+                self.viewport_settle_deadline = None;
+                return Some(snapshot);
+            }
+            _ if !self.settle.is_pending() => self.viewport_settle_deadline = None,
+            _ if self
+                .viewport_settle_deadline
+                .is_some_and(|deadline| now + 1e-4 >= deadline) =>
+            {
+                self.viewport_settle_deadline = None;
+                return self.settle.on_timer_elapsed(viewport, size, lod, moving);
+            }
+            _ => {}
         }
         None
     }
 
-    fn settled_snapshot(
-        &self,
-        viewport: ViewportTransform,
-        viewport_size: ViewSize,
-    ) -> ViewportSettled {
-        ViewportSettled {
-            viewport,
-            viewport_size,
-            lod: self.engine.lod(),
-        }
+    // A helper can sync a replacement document before its first show. Deliver only
+    // that document's events, including focus changes made before the frame.
+    fn queue_camera_effects(&mut self, effects: jellyflow::CanvasEffects) {
+        let key = self.engine.document_key();
+        self.pending_motion_events
+            .extend(effects.events.into_iter().map(|event| (key, event)));
     }
 
     fn sync_reduce_motion(&mut self) {
@@ -1120,7 +1151,7 @@ impl FlowCanvasState {
             let effects = self
                 .engine
                 .set_reduce_motion_with_effects(self.reduce_motion);
-            self.pending_motion_events.extend(effects.events);
+            self.queue_camera_effects(effects);
         }
     }
 
@@ -1130,7 +1161,33 @@ impl FlowCanvasState {
         if self.input.captured_minimap && self.engine.captured_button().is_some() {
             return;
         }
-        let panel = minimap_rect(viewport, scene, self.appearance);
+        let style = self.appearance.minimap_style;
+        let size = style.size.unwrap_or(self.appearance.minimap_size);
+        let min = style.min_viewport.unwrap_or_else(|| {
+            if scene.minimap_min_viewport == SceneSettings::default().minimap_min_viewport {
+                self.appearance.minimap_min_viewport
+            } else {
+                vec2(
+                    scene.minimap_min_viewport.width,
+                    scene.minimap_min_viewport.height,
+                )
+            }
+        });
+        let insets = style.insets.or(scene.minimap_insets).or_else(|| {
+            scene
+                .minimap_margin_px
+                .is_finite()
+                .then(|| ViewInsets::all(scene.minimap_margin_px))
+        });
+        let panel = insets.and_then(|insets| {
+            resolve_minimap_panel_rect(
+                viewport,
+                self.appearance.minimap,
+                ViewSize::new(size.x, size.y),
+                ViewSize::new(min.x, min.y),
+                insets,
+            )
+        });
         self.engine.set_minimap_override(
             Some(panel),
             Some(self.appearance.minimap_style.inner_padding_px),
@@ -1263,7 +1320,7 @@ impl OverlayPainter<'_> {
                 hits.push_label(item.edge, item.label_index, None);
                 continue;
             }
-            let rect = clamp_overlay(Rect::from_center_size(center, size), projection.rect, 4.0);
+            let rect = projection.clamp_to_canvas(Rect::from_center_size(center, size), 4.0);
             context.rect = rect;
             let id = self
                 .canvas_id
@@ -1329,14 +1386,12 @@ impl OverlayPainter<'_> {
     ) {
         let projection = self.projection;
         let zoom = frame.viewport.zoom;
-        if frame.presentation.has_active_gesture() {
-            return;
-        }
-        let safe = projection.screen_rect(self.engine.safe_viewport_rect(frame.viewport_size));
-        if let (Some(overlay), Some(sel_bounds)) = (
-            callbacks.selection_overlay.as_mut(),
-            frame.selection_screen_bounds,
-        ) {
+        let safe = self.engine.safe_viewport_rect(frame.viewport_size);
+        let size = |v: Vec2| ViewSize::new(v.x, v.y);
+        if let Some(overlay) = callbacks.selection_overlay.as_mut()
+            && let Some(sel_bounds) = frame.selection_screen_bounds
+            && let Some(panel) = frame.place_selection_overlay(safe, size(overlay.size), 6.)
+        {
             let selected_nodes: Vec<_> = self
                 .engine
                 .view()
@@ -1347,11 +1402,7 @@ impl OverlayPainter<'_> {
                 .collect();
             if !selected_nodes.is_empty() {
                 let bounds = projection.screen_rect(sel_bounds);
-                let x = bounds.center().x - overlay.size.x * 0.5;
-                let bottom =
-                    overlay_bottom(frame, projection, bounds.top(), x, overlay.size.x, 8.0);
-                let desired = Rect::from_min_size(pos2(x, bottom - overlay.size.y), overlay.size);
-                let rect = clamp_overlay(desired, safe, 6.0);
+                let rect = projection.screen_rect(panel);
                 self.paint(
                     "selection-overlay",
                     rect,
@@ -1368,18 +1419,15 @@ impl OverlayPainter<'_> {
             }
         }
         if let Some(overlay) = callbacks.node_hover_chrome.as_mut()
-            && let Some((node, owner_rect)) = frame.hovered_node_rect
+            && let Some((node, owner_rect, panel)) =
+                frame.place_node_hover_chrome(safe, size(overlay.size), 6.)
             && let Some(item) = frame
                 .foreground_nodes
                 .iter()
                 .chain(&frame.backdrop_nodes)
                 .find(|item| item.id == node)
         {
-            let node_rect = projection.screen_rect(owner_rect);
-            let x = node_rect.right() - overlay.size.x;
-            let bottom = overlay_bottom(frame, projection, node_rect.top(), x, overlay.size.x, 4.0);
-            let desired = Rect::from_min_size(pos2(x, bottom - overlay.size.y), overlay.size);
-            let rect = clamp_overlay(desired, safe, 6.0);
+            let rect = projection.screen_rect(panel);
             self.paint(
                 ("node-hover-chrome", node),
                 rect,
@@ -1393,53 +1441,26 @@ impl OverlayPainter<'_> {
                 },
             );
         }
-        if let (Some(overlay), Some((edge, midpoint))) = (
-            callbacks.edge_hover_action.as_mut(),
-            frame.hovered_edge_midpoint,
-        ) {
-            let screen_pos = projection.screen(midpoint);
-            if projection.rect.contains(screen_pos) {
-                let rect =
-                    clamp_overlay(Rect::from_center_size(screen_pos, overlay.size), safe, 0.0);
-                self.paint(
-                    ("edge-hover-action", edge),
+        if let Some(overlay) = callbacks.edge_hover_action.as_mut()
+            && let Some((edge, midpoint, panel)) =
+                frame.place_edge_hover_action(safe, size(overlay.size))
+        {
+            let rect = projection.screen_rect(panel);
+            self.paint(
+                ("edge-hover-action", edge),
+                rect,
+                OverlayInput::Child,
+                source,
+                overlay,
+                EdgeHoverActionContext {
+                    edge,
+                    screen_pos: projection.screen(midpoint),
                     rect,
-                    OverlayInput::Child,
-                    source,
-                    overlay,
-                    EdgeHoverActionContext {
-                        edge,
-                        screen_pos,
-                        rect,
-                        zoom,
-                    },
-                );
-            }
+                    zoom,
+                },
+            );
         }
     }
-}
-
-fn overlay_bottom(
-    frame: &FramePlan,
-    projection: Projection,
-    top: f32,
-    x: f32,
-    width: f32,
-    gap: f32,
-) -> f32 {
-    frame
-        .connect_handles
-        .iter()
-        .filter(|handle| handle.side == HandlePosition::Top)
-        .fold(top - gap, |bottom, handle| {
-            let center = projection.screen(handle.screen_pos);
-            let radius = handle.hit_radius_px;
-            if center.x + radius >= x && center.x - radius <= x + width && center.y <= top {
-                bottom.min(center.y - radius - gap)
-            } else {
-                bottom
-            }
-        })
 }
 
 struct CardRenderer<'a> {
@@ -1621,61 +1642,6 @@ impl OverlayPainter<'_> {
     }
 }
 
-fn minimap_rect(
-    viewport: ViewSize,
-    scene: SceneSettings,
-    appearance: CanvasAppearance,
-) -> Option<ViewRect> {
-    let placement = appearance.minimap;
-    let style = appearance.minimap_style;
-    let insets = style.insets.or(scene.minimap_insets);
-    let size = style.size.unwrap_or(appearance.minimap_size);
-    // Keep explicit legacy thresholds while allowing scene defaults to follow the host.
-    let min = style.min_viewport.unwrap_or_else(|| {
-        if scene.minimap_min_viewport == SceneSettings::default().minimap_min_viewport {
-            appearance.minimap_min_viewport
-        } else {
-            vec2(
-                scene.minimap_min_viewport.width,
-                scene.minimap_min_viewport.height,
-            )
-        }
-    });
-    if placement == MiniMapPlacement::Hidden
-        || !viewport.is_positive_finite()
-        || !size.is_finite()
-        || !min.is_finite()
-        || viewport.width < min.x
-        || viewport.height < min.y
-        || (insets.is_none() && !scene.minimap_margin_px.is_finite())
-    {
-        return None;
-    }
-    let insets = insets
-        .unwrap_or(ViewInsets::all(scene.minimap_margin_px))
-        .sanitized();
-    let safe = insets.inset_rect(viewport)?;
-    let size = ViewSize::new(size.x.min(safe.size.width), size.y.min(safe.size.height));
-    let x = if matches!(
-        placement,
-        MiniMapPlacement::TopLeft | MiniMapPlacement::BottomLeft
-    ) {
-        insets.left
-    } else {
-        viewport.width - size.width - insets.right
-    };
-    let y = if matches!(
-        placement,
-        MiniMapPlacement::TopLeft | MiniMapPlacement::TopRight
-    ) {
-        insets.top
-    } else {
-        viewport.height - size.height - insets.bottom
-    };
-    let rect = ViewRect::new(ViewPoint::new(x, y), size);
-    rect.is_positive_finite().then_some(rect)
-}
-
 fn paint_drag_ghost(
     ui: &Ui,
     response: &Response,
@@ -1723,16 +1689,4 @@ fn format_node_accessible_label(base: &str, item: &NodeLayoutItem) -> String {
     } else {
         format!("{base} ({})", parts.join(", "))
     }
-}
-
-pub(crate) fn clamp_overlay(desired: Rect, canvas_rect: Rect, margin: f32) -> Rect {
-    let size = desired.size().min(canvas_rect.size());
-    let margin = margin.min((canvas_rect.size() - size).min_elem() * 0.5);
-    let min_x = canvas_rect.left() + margin;
-    let max_x = (canvas_rect.right() - margin - size.x).max(min_x);
-    let min_y = canvas_rect.top() + margin;
-    let max_y = (canvas_rect.bottom() - margin - size.y).max(min_y);
-    let x = desired.left().clamp(min_x, max_x);
-    let y = desired.top().clamp(min_y, max_y);
-    Rect::from_min_size(pos2(x, y), size)
 }

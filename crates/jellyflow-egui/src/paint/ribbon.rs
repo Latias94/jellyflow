@@ -1,8 +1,12 @@
 //! Screen-space stroke tessellation. Measure before clipping so panning does
 //! not change dash phase, taper, or gradient stops.
-use super::{Ink, MAX_VISIBLE_DASHES, blend, clip_segment, segment_point};
-use crate::StrokeCap;
-use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2};
+use super::{Ink, blend, screen_clip, view_point};
+use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2, pos2};
+use jellyflow::{
+    MAX_HALO_WIDTH_PX, MAX_VISIBLE_DASHES, StrokeCap, ViewPoint, ViewRect, expand_knockout_rects,
+    knockout_margin_px, ribbon_outer_arc_steps, segments_intersect_rect,
+    solve_ribbon_joins_with_fringe, walk_visible_stroke_runs,
+};
 
 #[derive(Clone, Copy)]
 struct Stop {
@@ -15,25 +19,13 @@ struct Stop {
 pub(super) fn paint(
     shapes: &mut Vec<Shape>,
     clip: Rect,
-    segments: &[(Pos2, Pos2, f64)],
+    segments: &[(ViewPoint, ViewPoint, f64)],
     ink: &Ink,
     extent: std::ops::Range<f64>,
     phase: f64,
-    labels: &[jellyflow::ViewRect],
+    labels: &[ViewRect],
     origin: Pos2,
 ) -> bool {
-    let std::ops::Range { start, end } = extent;
-    if end <= start {
-        return false;
-    }
-    let dash = ink.dash.map(|(on, off)| (f64::from(on), f64::from(off)));
-    let phase = dash.map_or(0.0, |(on, off)| {
-        if phase.is_finite() {
-            phase.rem_euclid(on + off)
-        } else {
-            0.0
-        }
-    });
     let cap = ink.style.line_cap.unwrap_or_default();
     let halo = ink
         .halo
@@ -44,144 +36,73 @@ pub(super) fn paint(
     let mut stroke = Mesh::default();
     let mut glow = Mesh::default();
     let mut run = Vec::<Stop>::new();
-    let mut flush = |run: &mut Vec<Stop>| {
-        if run.len() >= 2 {
-            if let Some(halo) = halo {
-                strip(&mut glow, run, StrokeCap::Round, Some(halo));
-            }
-            strip(&mut stroke, run, cap, None);
-        }
-        run.clear();
-    };
-    let mut remaining_dashes = MAX_VISIBLE_DASHES;
-    let mut has_visible_geometry = false;
-    // Keep the original f64 distance origin for every segment. Splitting in
-    // segment-local coordinates also avoids loss of dash phase on long edges.
-    let knockout = ink
+    let mut holes = Vec::new();
+    if let Some(pad) = ink
         .style
         .label_knockout_padding_px
-        .filter(|p| p.is_finite() && *p >= 0. && !labels.is_empty());
-    let holes: Vec<_> = if let Some(pad) = knockout {
-        let radius = ink.width.max(ink.end_width) * 0.5;
-        let cap_extent = if cap == StrokeCap::Butt { 0. } else { radius };
-        let margin = pad + radius + halo.map_or(0., |h| h.width_px) + cap_extent + 1.;
-        labels
-            .iter()
-            .map(|rect| {
-                jellyflow::ViewRect::new(
-                    jellyflow::ViewPoint::new(
-                        origin.x + rect.origin.x - margin,
-                        origin.y + rect.origin.y - margin,
-                    ),
-                    jellyflow::ViewSize::new(
-                        rect.size.width + 2. * margin,
-                        rect.size.height + 2. * margin,
-                    ),
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut distance = 0.0;
-    for &(from, to, length) in segments {
-        let base = distance;
-        distance += length;
-        let Some((lo, hi)) = clip_segment(from, to, clip) else {
-            continue;
-        };
-        let begin = (lo * length).max(start - base);
-        let limit = (hi * length).min(end - base);
-        if begin >= limit {
-            continue;
-        }
-        let stop = |offset: f64| {
-            let t = ((base - start + offset) / (end - start)).clamp(0.0, 1.0) as f32;
-            Stop {
-                pos: segment_point(from, to, offset / length),
-                radius: 0.5 * egui::lerp(ink.width.max(0.0)..=ink.end_width.max(0.0), t),
-                color: blend(ink.start, ink.end, t),
-            }
-        };
-        let mut paint_span = |mut cursor: f64, limit: f64| {
-            has_visible_geometry |= cursor < limit;
-            while cursor < limit && remaining_dashes > 0 {
-                let (draw, span) = if let Some((on, off)) = dash {
-                    let progress = (base - start + cursor - phase).rem_euclid(on + off);
-                    if progress < on {
-                        (true, on - progress)
-                    } else {
-                        (false, on + off - progress)
-                    }
-                } else {
-                    (true, limit - cursor)
-                };
-                let next = (cursor + span.max(0.001)).min(limit);
-                if next <= cursor {
-                    break;
-                }
-                if draw {
-                    let a = stop(cursor);
-                    let b = stop(next);
-                    if a.pos.distance_sq(b.pos) > 1e-6 {
-                        if run
-                            .last()
-                            .is_some_and(|last| last.pos.distance_sq(a.pos) > 1e-6)
-                        {
-                            flush(&mut run);
-                        }
-                        if run.is_empty() {
-                            if dash.is_some() {
-                                remaining_dashes -= 1;
-                            }
-                            run.push(a);
-                        }
-                        if run
-                            .last()
-                            .is_none_or(|last| last.pos.distance_sq(b.pos) > 1e-6)
-                        {
-                            run.push(b);
-                        }
-                    }
-                } else {
-                    flush(&mut run);
-                }
-                cursor = next;
-            }
-        };
-        if holes.is_empty() {
-            paint_span(begin, limit);
-        } else {
-            let points = [begin, limit].map(|offset| {
-                let p = segment_point(from, to, offset / length);
-                jellyflow::ViewPoint::new(p.x, p.y)
-            });
-            let span = limit - begin;
-            for (_, distances) in
-                jellyflow::knockout_polyline_spans(&points, &[0., span as f32], &holes)
-            {
-                let [a, b] = [distances[0], distances[1]].map(|d| {
-                    if d == span as f32 {
-                        limit
-                    } else {
-                        begin + f64::from(d)
-                    }
-                });
-                paint_span(a, b);
-            }
+        .filter(|p| p.is_finite() && *p >= 0.)
+    {
+        let margin = knockout_margin_px(
+            pad,
+            ink.width.max(ink.end_width) * 0.5,
+            halo.map_or(0., |h| h.width_px),
+            cap,
+        );
+        holes = expand_knockout_rects(labels, margin);
+        for rect in &mut holes {
+            rect.origin.x += origin.x;
+            rect.origin.y += origin.y;
         }
     }
-    flush(&mut run);
+    let clip = screen_clip(clip);
+    let length = extent.end - extent.start;
+    // The egui pattern starts at the trimmed shaft, while core distances start at the path origin.
+    let emitted = walk_visible_stroke_runs(
+        segments,
+        extent.clone(),
+        clip,
+        &holes,
+        ink.dash,
+        extent.start + phase,
+        MAX_VISIBLE_DASHES,
+        |samples| {
+            run.clear();
+            for sample in samples {
+                let pos = pos2(sample.point.x, sample.point.y);
+                if run
+                    .last()
+                    .is_some_and(|prev| prev.pos.distance_sq(pos) <= 1e-6)
+                {
+                    continue;
+                }
+                let t = ((sample.distance_px - extent.start) / length).clamp(0., 1.) as f32;
+                run.push(Stop {
+                    pos,
+                    radius: 0.5 * egui::lerp(ink.width..=ink.end_width, t),
+                    color: blend(ink.start, ink.end, t),
+                });
+            }
+            if run.len() >= 2 {
+                if let Some(halo) = halo {
+                    strip(&mut glow, &run, StrokeCap::Round, Some(halo));
+                }
+                strip(&mut stroke, &run, cap, None);
+            }
+        },
+    );
     for mesh in [glow, stroke] {
         if !mesh.is_empty() {
             shapes.push(Shape::mesh(mesh));
         }
     }
-    has_visible_geometry
+    // A short visible shaft may be entirely in a gap on this animation frame.
+    emitted
+        || (ink.style.animated
+            && ink.dash.is_some()
+            && segments_intersect_rect(segments, extent, clip, &holes))
 }
 
 const AA: f32 = 0.65;
-const MAX_HALO_WIDTH_PX: f32 = 64.;
 
 // A side of a cross-section, from the solid boundary to the transparent fringe.
 #[derive(Clone, Copy)]
@@ -234,9 +155,7 @@ fn arc(
 ) -> Option<()> {
     let [start, end] = ends;
     let direction = (mesh.vertices[start.core as usize].pos - stop.pos).normalized();
-    let steps = (angle.abs() * (stop.radius + fringe).sqrt() * 1.6)
-        .ceil()
-        .clamp(1., 32.) as usize;
+    let steps = ribbon_outer_arc_steps(angle, stop.radius + fringe);
     let mut prev = start;
     for i in 1..=steps {
         let next = if i == steps {
@@ -291,90 +210,6 @@ fn endpoint(
     Some(sides)
 }
 
-// When adjacent inner offsets cross, remove the reversed interval from
-// the inside contour. Keep every sample on the outside of the turn.
-struct Join {
-    first: usize,
-    last: usize,
-    sign: f32,
-    core: Pos2,
-    fade: Pos2,
-}
-
-fn cross(a: Vec2, b: Vec2) -> f32 {
-    a.x * b.y - a.y * b.x
-}
-
-fn inner_joins(run: &[Stop], fringe: f32) -> Vec<Join> {
-    let mut joins: Vec<Join> = Vec::with_capacity(run.len() - 2);
-    for i in 1..run.len() - 1 {
-        let next = (run[i + 1].pos - run[i].pos).normalized();
-        let mut first = i;
-        loop {
-            let a = run[first];
-            let b = run[i];
-            let prev = (a.pos - run[first - 1].pos).normalized();
-            let turn = cross(prev, next);
-            let dot = prev.dot(next);
-            let sign = if turn < 0. { -1. } else { 1. };
-            let offset = |extra: f32| {
-                if dot <= -0.2 {
-                    return b.pos;
-                }
-                let p = a.pos - prev.rot90() * (sign * (a.radius + extra));
-                if turn.abs() <= 1e-6 {
-                    return p;
-                }
-                if first == i {
-                    return p - prev * ((a.radius + extra) * turn.abs() / (1. + dot));
-                }
-                let q = b.pos - next.rot90() * (sign * (b.radius + extra));
-                p + prev * (cross(q - p, next) / turn)
-            };
-            let mut join = Join {
-                first,
-                last: i,
-                sign,
-                core: offset(0.),
-                fade: offset(fringe),
-            };
-            if let Some(last) = joins.last()
-                && last.sign == sign
-                && dot > -0.2
-                && (join.fade - last.fade).dot(prev) < 0.02 * a.pos.distance(run[first - 1].pos)
-            {
-                let before = (run[last.first].pos - run[last.first - 1].pos).normalized();
-                if before.dot(next) > -0.2 && cross(before, next) * sign > 1e-4 {
-                    first = last.first;
-                    joins.pop();
-                    continue;
-                }
-            }
-            // Clamp only against an actual cap. An interior neighbor may itself
-            // turn in the opposite direction, and two short sides have no miter.
-            let before = run[first - 1];
-            let after = run[i + 1];
-            let short_in = (join.fade - before.pos).dot(prev) < 0.02 * a.pos.distance(before.pos);
-            let short_out = (after.pos - join.fade).dot(next) < 0.02 * b.pos.distance(after.pos);
-            let cap = match (short_in, short_out) {
-                (true, false) if first == 1 => Some((before, prev)),
-                (false, true) if i + 2 == run.len() => Some((after, next)),
-                _ => None,
-            };
-            if let Some((end, dir)) = cap {
-                join.core = end.pos - dir.rot90() * (sign * end.radius);
-                join.fade = end.pos - dir.rot90() * (sign * (end.radius + fringe));
-            } else if short_in || short_out {
-                join.core = b.pos;
-                join.fade = b.pos;
-            }
-            joins.push(join);
-            break;
-        }
-    }
-    joins
-}
-
 fn strip(mesh: &mut Mesh, run: &[Stop], cap: StrokeCap, halo: Option<crate::EdgeHalo>) {
     let vertices = mesh.vertices.len();
     let indices = mesh.indices.len();
@@ -391,8 +226,8 @@ fn support_section(
     neighbor: Stop,
     normal: Vec2,
     fringe: f32,
+    t: f32,
 ) -> Option<[Edge; 2]> {
-    let t = (joint.radius + fringe) / joint.pos.distance(neighbor.pos);
     let stop = Stop {
         pos: joint.pos.lerp(neighbor.pos, t),
         radius: egui::lerp(joint.radius..=neighbor.radius, t),
@@ -420,63 +255,61 @@ fn try_strip(
     let mut tangent = (run[1].pos - run[0].pos).normalized();
     let [b, a] = endpoint(mesh, layer(run[0]), -tangent, cap, fringe)?;
     let mut start = [a, b];
-    let mut joins = inner_joins(run, fringe).into_iter().peekable();
+    let groups = if run.len() > 2 {
+        let (points, radii): (Vec<_>, Vec<_>) =
+            run.iter().map(|s| (view_point(s.pos), s.radius)).unzip();
+        solve_ribbon_joins_with_fringe(&points, &radii, fringe)
+    } else {
+        Vec::new()
+    };
+    let mut joins = groups.into_iter();
     while let Some(join) = joins.next() {
-        let i = join.first;
-        // Two opposing round fans would cut notches into each other's
-        // contours. Bridge the full-width sections on the parallel legs.
-        if join.last == i
-            && join.core == run[i].pos
-            && let Some(other) = joins.peek()
-            && other.first == i + 1
-            && other.last == i + 1
-            && other.core == run[i + 1].pos
-            && other.sign != join.sign
-        {
-            let outgoing = (run[i + 2].pos - run[i + 1].pos).normalized();
-            if tangent.dot(outgoing) > 0.999
-                && run[i].pos.distance(run[i + 1].pos)
-                    <= run[i].radius.min(run[i + 1].radius) + fringe
-                && run[i].pos.distance(run[i - 1].pos) > 2. * (run[i].radius + fringe)
-                && run[i + 1].pos.distance(run[i + 2].pos) > 2. * (run[i + 1].radius + fringe)
-            {
-                let before = support_section(
-                    mesh,
-                    layer(run[i]),
-                    layer(run[i - 1]),
-                    tangent.rot90(),
-                    fringe,
-                )?;
-                let after = support_section(
-                    mesh,
-                    layer(run[i + 1]),
-                    layer(run[i + 2]),
-                    outgoing.rot90(),
-                    fringe,
-                )?;
-                segment(mesh, start, before);
-                segment(mesh, before, after);
-                start = after;
-                tangent = outgoing;
-                joins.next();
-                continue;
-            }
+        if join.bridge_to_next {
+            let other = joins.next()?;
+            let i = join.last;
+            let j = other.last;
+            let outgoing = (run[j + 1].pos - run[j].pos).normalized();
+            let before = support_section(
+                mesh,
+                layer(run[i]),
+                layer(run[i - 1]),
+                tangent.rot90(),
+                fringe,
+                join.support_before?,
+            )?;
+            let after = support_section(
+                mesh,
+                layer(run[j]),
+                layer(run[j + 1]),
+                outgoing.rot90(),
+                fringe,
+                other.support_after?,
+            )?;
+            segment(mesh, start, before);
+            segment(mesh, before, after);
+            start = after;
+            tangent = outgoing;
+            continue;
         }
         let anchor = Edge {
-            core: vertex(mesh, join.core, layer(run[join.first]).color)?,
-            fade: vertex(mesh, join.fade, Color32::TRANSPARENT)?,
+            core: vertex(
+                mesh,
+                pos2(join.core.x, join.core.y),
+                layer(run[join.first]).color,
+            )?,
+            fade: vertex(mesh, pos2(join.fade.x, join.fade.y), Color32::TRANSPARENT)?,
         };
         let outer = usize::from(join.sign < 0.);
         for i in join.first..=join.last {
             let stop = layer(run[i]);
             let next = (run[i + 1].pos - stop.pos).normalized();
-            let turn = cross(tangent, next);
+            let turn = tangent.x * next.y - tangent.y * next.x;
             let dot = tangent.dot(next);
-            let collapsed = join.core == stop.pos && dot > -0.2;
-            let span = 2. * (stop.radius + fringe);
-            if collapsed && stop.pos.distance(run[i - 1].pos) > span {
+            if i == join.last
+                && let Some(t) = join.support_before
+            {
                 let section =
-                    support_section(mesh, stop, layer(run[i - 1]), tangent.rot90(), fringe)?;
+                    support_section(mesh, stop, layer(run[i - 1]), tangent.rot90(), fringe, t)?;
                 segment(mesh, start, section);
                 start = section;
             }
@@ -497,8 +330,11 @@ fn try_strip(
                     (turn + 0.0).atan2(dot),
                 )?;
             }
-            if collapsed && stop.pos.distance(run[i + 1].pos) > span {
-                let section = support_section(mesh, stop, layer(run[i + 1]), next.rot90(), fringe)?;
+            if i == join.last
+                && let Some(t) = join.support_after
+            {
+                let section =
+                    support_section(mesh, stop, layer(run[i + 1]), next.rot90(), fringe, t)?;
                 segment(mesh, start, section);
                 start = section;
             }
@@ -624,7 +460,7 @@ mod tests {
     fn draw(points: &[Pos2], clip: Rect, ink: &Ink) -> Vec<Shape> {
         let segments: Vec<_> = points
             .windows(2)
-            .map(|p| (p[0], p[1], super::super::segment_length(p[0], p[1])))
+            .map(|p| super::super::stroke_segment(p[0], p[1]))
             .collect();
         let mut shapes = vec![];
         let total = segments.iter().map(|s| s.2).sum();
@@ -639,6 +475,40 @@ mod tests {
             Pos2::ZERO,
         );
         shapes
+    }
+
+    #[test]
+    fn forward_dash_phase_starts_at_the_trimmed_shaft_and_keeps_gaps_animated() {
+        let mut ink = ink();
+        ink.dash = Some(jellyflow::DEFAULT_ANIMATED_DASH_PATTERN);
+        ink.style = ink.style.with_animated(1.);
+        let segments = [super::super::stroke_segment(Pos2::ZERO, pos2(40., 0.))];
+        let render = |end| {
+            let mut shapes = Vec::new();
+            assert!(paint(
+                &mut shapes,
+                Rect::EVERYTHING,
+                &segments,
+                &ink,
+                5.0..end,
+                3.,
+                &[],
+                Pos2::ZERO
+            ));
+            shapes
+        };
+        assert!(render(7.).is_empty());
+        let shapes = render(21.);
+        let [Shape::Mesh(mesh)] = shapes.as_slice() else {
+            panic!()
+        };
+        let xs: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color == ink.start)
+            .map(|v| v.pos.x)
+            .collect();
+        assert_eq!(xs, [8., 8., 16., 16.]);
     }
 
     #[test]
@@ -662,13 +532,9 @@ mod tests {
 
     #[test]
     fn short_corners_collapse_locally_and_leave_straights_full_width() {
-        let run = [pos2(-1., 0.), Pos2::ZERO, pos2(0., 1.)].map(|pos| Stop {
-            pos,
-            radius: 6.,
-            color: Color32::BLUE,
-        });
-        let join = &inner_joins(&run, AA)[0];
-        assert_eq!((join.core, join.fade), (Pos2::ZERO, Pos2::ZERO));
+        let points = [pos2(-1., 0.), Pos2::ZERO, pos2(0., 1.)].map(view_point);
+        let join = solve_ribbon_joins_with_fringe(&points, &[6.; 3], AA)[0];
+        assert_eq!((join.core, join.fade), (points[1], points[1]));
 
         let points = [pos2(0., 0.), pos2(100., 0.), pos2(100., 1.), pos2(200., 1.)];
         let shapes = draw(&points, Rect::EVERYTHING, &ink());

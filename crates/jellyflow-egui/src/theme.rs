@@ -1,5 +1,5 @@
 use egui::{Color32, Vec2, vec2};
-use jellyflow::{MiniMapOptions, ViewInsets};
+use jellyflow::{GridStyle, MiniMapOptions, MiniMapPlacement, ViewInsets};
 
 pub(crate) fn finite_opacity(value: f32, fallback: f32) -> f32 {
     if value.is_finite() {
@@ -7,27 +7,6 @@ pub(crate) fn finite_opacity(value: f32, fallback: f32) -> f32 {
     } else {
         fallback
     }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum GridStyle {
-    #[default]
-    Dots,
-    Lines,
-    Cross,
-    None,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum MiniMapPlacement {
-    #[default]
-    Hidden,
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
 }
 
 /// Colors for canvas primitives and interaction feedback.
@@ -93,6 +72,8 @@ impl Default for CanvasTheme {
     }
 }
 
+/// Canvas styling in logical egui points. Grid spacing follows world zoom, while
+/// edge widths and selection highlights stay constant on screen. See [crate::EdgeStyle].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasAppearance {
