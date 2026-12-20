@@ -36,6 +36,9 @@ impl StudyScene {
 
     pub(crate) fn toggle_fold(&mut self, node: NodeId) {
         if self.canvas.toggle_view_collapsed(&self.store, node) {
+            if self.topics {
+                self.changed_topic_folds.insert(node);
+            }
             self.refresh_fold_layout();
         }
     }
@@ -177,6 +180,9 @@ impl StudyScene {
                     {
                         self.canvas
                             .set_view_collapsed(&self.store, parent, Some(false));
+                        if self.topics {
+                            self.changed_topic_folds.insert(parent);
+                        }
                     }
                     self.canvas.select_node(&self.store, Some(id));
                     if self.topics {
