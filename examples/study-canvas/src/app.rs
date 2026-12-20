@@ -16,8 +16,8 @@ use gpui_kit::{
 };
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentKey, DropIntent, EdgeId,
-    EdgeKind, EdgeRoute, EditSession, EmphasisMode, Graph, GraphChange, GraphSource, Node, NodeId,
-    NodeLod, ToolMode, ViewportTransition,
+    EdgeKind, EdgeRoute, EditSession, EmphasisMode, Graph, GraphChange, GraphRevisions,
+    GraphSource, Node, NodeId, NodeLod, ToolMode, ViewportTransition,
 };
 use jellyflow_gpui_kit::{
     ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle,
@@ -70,6 +70,7 @@ impl CardBaseline {
 struct CardDraft {
     title: EditSession<String>,
     note: EditSession<String>,
+    overwrite_pending: bool,
 }
 
 impl CardDraft {
@@ -129,10 +130,13 @@ impl CardEditor {
         let draft = self.drafts.entry(id).or_insert_with(|| CardDraft {
             title: EditSession::new_active(document, id, title.to_owned()),
             note: EditSession::new_active(document, id, note.to_owned()),
+            overwrite_pending: false,
         });
         draft.title.promote_active();
         draft.note.promote_active();
-        draft.reconcile(document, title, note)
+        let (values, conflict) = draft.reconcile(document, title, note);
+        draft.overwrite_pending &= draft.is_dirty();
+        (values, conflict || draft.overwrite_pending)
     }
 
     fn changes<'a>(&self, values: &'a CardBaseline) -> (Option<&'a str>, Option<&'a str>) {
@@ -160,6 +164,7 @@ impl CardEditor {
         *values = reconciled;
         if conflict {
             // The next Enter confirms this version only. Recheck both fields on retry.
+            draft.overwrite_pending = true;
             draft.title.accept_live_as_baseline(current.title.clone());
             draft.note.accept_live_as_baseline(current.note.clone());
         }
@@ -257,6 +262,7 @@ pub struct StudyCanvasWorkspace {
     pinned_collector: Option<CollectorTarget>,
     pending_drag: Rc<RefCell<Option<PendingExcerpt>>>,
     occurrences: Occurrences<usize>,
+    indexed_passages: (DocumentKey, Option<GraphRevisions>),
     passage: Option<usize>,
     chooser: Option<usize>,
     reader_scroll: gpui_kit::ScrollHandle,
@@ -521,37 +527,35 @@ impl StudyCanvasWorkspace {
 
         cx.subscribe_in(&canvas, window, Self::on_canvas_event)
             .detach();
-        cx.subscribe(&search_input, |this, _, event, cx| match event {
+        cx.subscribe(&search_input, |this, input, event, cx| match event {
             InputEvent::Change => this.refresh_search(cx),
-            InputEvent::PressEnter { .. } => this.jump_to_search_hit(cx),
+            InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
+                this.jump_to_search_hit(cx)
+            }
             _ => {}
         })
         .detach();
         for editor in [&title_input, &note_input] {
-            cx.subscribe_in(
-                editor,
-                window,
-                |this, input, event, window, cx| match event {
-                    InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
-                        this.finish_title_edit(EditExitMode::Commit, window, cx)
-                    }
-                    InputEvent::Blur if !this.editor_focused(window, cx) => {
-                        this.finish_title_edit(EditExitMode::Suspend, window, cx)
-                    }
-                    _ => {}
-                },
-            )
+            cx.subscribe_in(editor, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.finish_title_edit(EditExitMode::Commit, window, cx)
+                }
+                InputEvent::Blur if !this.editor_focused(window, cx) => {
+                    this.finish_title_edit(EditExitMode::Suspend, window, cx)
+                }
+                _ => {}
+            })
             .detach();
         }
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                this.finish_title_edit(EditExitMode::Suspend, window, cx);
+                this.suspend_drafts(window, cx);
             }
         })
         .detach();
         cx.observe_in(&store, window, |this, _, window, cx| {
             this.edit.sync_document(this.store.read(cx).document_key());
-            this.occurrences = Occurrences::index(this.store.read(cx).graph(), &this.passages);
+            this.rebuild_passage_index(cx);
             this.refresh_fold_layout(window, cx);
             this.context_menu
                 .take_if(|(req, _)| !req.is_valid_for(this.store.read(cx)));
@@ -591,6 +595,7 @@ impl StudyCanvasWorkspace {
             kind,
             research,
             occurrences: Occurrences::index(store.read(cx).graph(), &passages),
+            indexed_passages: (store.read(cx).document_key(), store.read(cx).revisions()),
             store,
             canvas,
             passages,
@@ -623,6 +628,14 @@ impl StudyCanvasWorkspace {
                     .into(),
             initial_layout_pending: true,
             demo_state,
+        }
+    }
+
+    fn suspend_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.research.get(&self.kind) {
+            view.update(cx, |view, cx| view.suspend_draft(cx));
+        } else {
+            self.finish_title_edit(EditExitMode::Suspend, window, cx);
         }
     }
 
@@ -664,7 +677,7 @@ impl StudyCanvasWorkspace {
                                 if this.kind == kind {
                                     return;
                                 }
-                                this.finish_title_edit(EditExitMode::Suspend, window, cx);
+                                this.suspend_drafts(window, cx);
                                 this.context_menu = None;
                                 this.chooser = None;
                                 if this.search.is_some() {
@@ -693,13 +706,14 @@ impl StudyCanvasWorkspace {
             .when(self.kind == WorkspaceKind::Clusters, |bar| {
                 bar.child(self.camera_strip(dark, cx)).child(
                     toolbar_btn("palette", if dark { "Light" } else { "Dark" }, false, dark)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.swap_palette(
                                 if dark {
                                     StudyPreset::study_cards()
                                 } else {
                                     StudyPreset::midnight_dark()
                                 },
+                                window,
                                 cx,
                             )
                         })),
@@ -752,6 +766,17 @@ impl StudyCanvasWorkspace {
             self.status_banner = "Cleared tag filter.".into();
         }
         cx.notify();
+    }
+
+    fn rebuild_passage_index(&mut self, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        let key = (store.document_key(), store.revisions());
+        if key.1.is_some() && self.indexed_passages == key {
+            return false;
+        }
+        self.occurrences = Occurrences::index(store.graph(), &self.passages);
+        self.indexed_passages = key;
+        true
     }
 
     fn on_canvas_event(
@@ -831,7 +856,7 @@ impl StudyCanvasWorkspace {
                 cx.notify();
             }
             FlowCanvasEvent::GraphMutated => {
-                self.occurrences = Occurrences::index(self.store.read(cx).graph(), &self.passages);
+                self.rebuild_passage_index(cx);
                 self.reconcile_selection_after_mutation(cx);
                 cx.notify();
             }
@@ -1151,16 +1176,16 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.clear_reveals();
         if self.layout.borrow().preset.theme.skeleton == preset.theme.skeleton {
             {
                 let mut layout = self.layout.borrow_mut();
                 layout.preset.slug = preset.slug;
                 layout.preset.label = preset.label;
             }
-            self.swap_palette(preset, cx);
+            self.swap_palette(preset, window, cx);
             return;
         }
+        self.finish_title_edit(EditExitMode::Suspend, window, cx);
         let mode = {
             let store = self.store.read(cx);
             let mut layout = self.layout.borrow_mut();
@@ -1206,7 +1231,8 @@ impl StudyCanvasWorkspace {
         self.apply_mindmap_layout(mode, true, window, cx);
     }
 
-    fn swap_palette(&mut self, preset: &StudyPreset, cx: &mut Context<Self>) {
+    fn swap_palette(&mut self, preset: &StudyPreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_title_edit(EditExitMode::Suspend, window, cx);
         self.layout.borrow_mut().swap_palette(preset);
         self.canvas.update(cx, |canvas, cx| {
             canvas.update_appearance(
@@ -3438,11 +3464,200 @@ mod tests {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    use gpui_kit::{EntityInputHandler as _, Focusable as _, Keystroke, TestAppContext};
     use jellyflow::{
         BranchLayoutMode, BranchSide, CanvasSize, ChangeBatch, DropCommitOutcome, DropPreview,
         DropRequest,
     };
     use jellyflow::{CanvasRect, ViewInsets, ViewRect, ViewSize};
+
+    fn with_workspace(
+        cx: &mut TestAppContext,
+        test: impl FnOnce(&mut StudyCanvasWorkspace, &mut Window, &mut Context<StudyCanvasWorkspace>),
+    ) {
+        cx.update(gpui_kit::init);
+        cx.add_empty_window().update(|window, cx| {
+            let app = cx.new(|cx| {
+                StudyCanvasWorkspace::new(
+                    WorkspaceKind::Clusters,
+                    DemoState::Full,
+                    &StudyPreset::all()[1],
+                    window,
+                    cx,
+                )
+            });
+            app.update(cx, |app, cx| test(app, window, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn composing_inputs_own_shortcuts_before_search_or_canvas(cx: &mut TestAppContext) {
+        with_workspace(cx, |app, window, cx| {
+            let count = app.store.read(cx).node_count();
+            let id = app.root_id;
+            app.begin_title_edit(id, window, cx);
+            for input in [
+                app.title_input.clone(),
+                app.note_input.clone(),
+                app.search_input.clone(),
+            ] {
+                let searching = input == app.search_input;
+                if searching {
+                    app.toggle_search(window, cx);
+                }
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.replace_and_mark_text_in_range(None, "拼", None, window, cx);
+                });
+                for key in ["ctrl-f", "enter", "escape", "ctrl-z"] {
+                    app.on_shortcut(&Keystroke::parse(key).unwrap(), window, cx);
+                    assert!(input.read(cx).is_composing());
+                    assert!(input.read(cx).focus_handle(cx).is_focused(window));
+                    assert_eq!(app.search.is_some(), searching);
+                    assert_eq!(app.edit.active, (!searching).then_some(id));
+                    assert_eq!(app.store.read(cx).node_count(), count);
+                }
+                input.update(cx, |input, cx| input.unmark_text(window, cx));
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn search_and_theme_changes_preserve_conflicting_card_inputs(cx: &mut TestAppContext) {
+        with_workspace(cx, |app, window, cx| {
+            let id = app.root_id;
+            app.begin_title_edit(id, window, cx);
+            app.title_input
+                .update(cx, |input, cx| input.set_value("My title", window, cx));
+            app.note_input
+                .update(cx, |input, cx| input.set_value("My note", window, cx));
+            app.on_shortcut(&Keystroke::parse("ctrl-f").unwrap(), window, cx);
+            assert!(app.search.is_some());
+            assert_eq!(
+                app.edit.drafts[&id].note.phase(),
+                jellyflow::EditPhase::Suspended
+            );
+            app.toggle_search(window, cx);
+            app.begin_title_edit(id, window, cx);
+            app.store.update(cx, |store, _| {
+                store
+                    .document_mut()
+                    .update_node_data(id, |c| c.note = "Remote note".into())
+                    .unwrap();
+            });
+            app.finish_title_edit(EditExitMode::Commit, window, cx);
+            assert_eq!(app.edit.active, Some(id));
+            assert!(app.status_banner.contains("Conflict"));
+            app.switch_preset(StudyPreset::midnight_dark(), window, cx);
+            assert_eq!(app.edit.active, None);
+            app.begin_title_edit(id, window, cx);
+            assert!(app.status_banner.contains("Conflict"));
+            assert_eq!(app.title_input.read(cx).value().as_ref(), "My title");
+            assert_eq!(app.note_input.read(cx).value().as_ref(), "My note");
+            assert_eq!(
+                app.store.read(cx).card(id).unwrap().data.note,
+                "Remote note"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn palette_and_same_skeleton_preset_preserve_escape_return(cx: &mut TestAppContext) {
+        with_workspace(cx, |app, window, cx| {
+            let root = app.root_id;
+            let target = app.foldable_branch_id;
+            let before = app.canvas.update(cx, |canvas, cx| {
+                let store = app.store.read(cx);
+                let mut engine = canvas.engine_mut();
+                assert!(engine.set_view_collapsed(store, root, Some(true)));
+                let mount = engine.begin_frame(store, ViewSize::new(640., 420.));
+                engine.finish_frame(store, mount, []);
+                engine.viewport()
+            });
+            assert!(app.reveal(target, None, false, cx));
+            assert!(!app.canvas.read(cx).engine().view().is_collapsed(root));
+            assert_ne!(app.canvas.read(cx).viewport(), before);
+            app.switch_preset(StudyPreset::midnight_dark(), window, cx);
+            assert!(app.dark());
+            app.swap_palette(StudyPreset::study_cards(), window, cx);
+            assert!(!app.dark());
+            assert!(!app.returns.is_empty());
+            app.on_shortcut(&Keystroke::parse("escape").unwrap(), window, cx);
+            assert!(app.returns.is_empty());
+            let engine = app.canvas.read(cx).engine();
+            assert!(engine.view().is_collapsed(root));
+            assert_eq!(engine.viewport(), before);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn passage_index_rebuilds_once_per_document_revision(cx: &mut TestAppContext) {
+        with_workspace(cx, |app, _, cx| {
+            assert!(!app.rebuild_passage_index(cx));
+            let old = app.indexed_passages;
+            app.store.update(cx, |store, _| {
+                *store = StudyStore::new(store.graph().clone())
+            });
+            assert!(app.rebuild_passage_index(cx));
+            assert_ne!(app.indexed_passages.0, old.0);
+            assert_eq!(app.indexed_passages.1, old.1);
+            assert!(!app.rebuild_passage_index(cx));
+            let excerpt = app.passages[0].excerpt_node(CanvasPoint::default());
+            let id = excerpt.id;
+            app.store.update(cx, |store, _| {
+                store
+                    .document_mut()
+                    .transaction(|tx| tx.add_node_with_ports(excerpt, []))
+                    .unwrap();
+            });
+            assert!(app.rebuild_passage_index(cx));
+            assert!(app.occurrences.cards[&0].contains(&id));
+            assert!(!app.rebuild_passage_index(cx));
+            app.store.update(cx, |store, _| {
+                store
+                    .document_mut()
+                    .update_node_data(id, |card| {
+                        *card = StudyCard::topic("Topic", "", AccentColor::Teal);
+                    })
+                    .unwrap();
+            });
+            assert!(app.rebuild_passage_index(cx));
+            assert!(!app.occurrences.passages.contains_key(&id));
+            assert!(!app.rebuild_passage_index(cx));
+            app.store
+                .update(cx, |store, _| assert!(store.document_mut().undo()));
+            assert!(app.rebuild_passage_index(cx));
+            assert!(app.occurrences.cards[&0].contains(&id));
+            assert!(!app.rebuild_passage_index(cx));
+        });
+    }
+
+    #[test]
+    fn inline_growth_uses_existing_gap_without_moving_other_branches() {
+        let mut graph = Graph::new();
+        let root = graph.add_node(chrome::new_topic(CanvasPoint::default()));
+        let edited = graph
+            .add_node(chrome::new_topic(CanvasPoint::new(480., -200.)).with_branch_parent(root, 0));
+        let sibling = graph
+            .add_node(chrome::new_topic(CanvasPoint::new(480., 200.)).with_branch_parent(root, 1));
+        let mut layout = StudyLayout::new(root);
+        layout.mode = ActiveLayout::Right;
+        let mut store = StudyStore::new(graph.clone());
+        let delta = chrome::edit_card(
+            &mut store,
+            edited,
+            None,
+            Some("Longer note"),
+            &layout,
+            |_| CanvasSize::new(256., 140.),
+        )
+        .unwrap();
+        assert_eq!(delta, Some(CanvasPoint::default()));
+        for id in [root, edited, sibling] {
+            assert_eq!(store.graph().nodes[&id].pos, graph.nodes[&id].pos);
+        }
+    }
+
     #[test]
     fn suspended_inputs_are_isolated_and_discard_is_explicit() {
         let seed = build_initial_study_workspace();

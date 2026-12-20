@@ -4,7 +4,7 @@ use jellyflow::{
     EdgeAnchor, FloatingStrategy, GraphTransaction, HitTarget, StoreError, ViewEdgeId, ViewPoint,
     ViewSize,
 };
-use jellyflow_mindmap::MindmapError;
+use jellyflow_mindmap::{MindmapError, MindmapPolicy, ReflowAnchorPolicy};
 
 use super::*;
 
@@ -55,6 +55,7 @@ pub(super) enum StudyAction {
 
 impl StudyCanvasWorkspace {
     pub(super) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_title_edit(EditExitMode::Suspend, window, cx);
         self.context_menu = None;
         if self.search.take().is_some() {
             self.canvas.update(cx, |canvas, cx| {
@@ -62,7 +63,6 @@ impl StudyCanvasWorkspace {
                 window.focus(&canvas.focus_handle(cx), cx);
             });
         } else {
-            self.finish_title_edit(EditExitMode::Suspend, window, cx);
             self.active_tag.borrow_mut().take();
             self.search = Some(CardSearch::default());
             self.search_input.update(cx, |input, cx| {
@@ -136,7 +136,7 @@ impl StudyCanvasWorkspace {
             let (CardBaseline { title, note }, conflict) =
                 self.edit.begin(document, node, &title, &note);
             self.status_banner = if conflict {
-                "Draft restored with conflict · Card updated elsewhere"
+                "Conflict · Draft restored · Save to overwrite or discard draft"
             } else if self.edit.drafts[&node].is_dirty() {
                 "Draft restored"
             } else {
@@ -183,9 +183,17 @@ impl StudyCanvasWorkspace {
             self.note_input.read(cx).value().to_string(),
         );
         if mode == EditExitMode::Commit {
-            if let Some(card) = self.store.read(cx).graph().nodes.get(&node)
-                && !self.edit.prepare_commit(&card.data, &mut values)
-            {
+            if self.editor_composing(cx) {
+                return;
+            }
+            let Some(card) = self.store.read(cx).graph().nodes.get(&node) else {
+                self.edit.remember(&values);
+                self.status_banner =
+                    "Card unavailable · Draft kept · Undo the removal to retry".into();
+                cx.notify();
+                return;
+            };
+            if !self.edit.prepare_commit(&card.data, &mut values) {
                 self.update_card_inputs(values, window, cx);
                 self.status_banner = "Conflict · Card updated elsewhere · Press Enter again to overwrite or discard draft".into();
                 cx.notify();
@@ -228,7 +236,7 @@ impl StudyCanvasWorkspace {
         }
         self.edit.finish(mode, &values);
         self.canvas.update(cx, |canvas, cx| {
-            if mode == EditExitMode::Suspend {
+            if mode == EditExitMode::Suspend && !self.editor_focused(window, cx) {
                 canvas.set_editing_node(None, cx)
             } else {
                 canvas.end_edit(window, cx)
@@ -467,7 +475,7 @@ impl StudyCanvasWorkspace {
                             node,
                             self.card_measurer.measure(&tx.graph().nodes[&node], style),
                         );
-                        reflow_card(tx, node, &layout, &geometry)?;
+                        reflow_card(tx, node, &layout.mode.policy(), &geometry)?;
                     }
                     Ok((node, anchor))
                 });
@@ -894,22 +902,49 @@ pub(super) fn edit_card(
             if !card.is_container {
                 let mut geometry = layout.geometry();
                 geometry.node_sizes.insert(node, measure(card));
-                return reflow_card(tx, node, layout, &geometry);
+                let mut policy = layout
+                    .mode
+                    .policy()
+                    .with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
+                // The local solver requires a frame-free tree. Keep tight fitting for
+                // edits that can move a frame or one of its members.
+                if !tree_needs_container_fit(&tx.as_source(), node) {
+                    policy.container_fit = None;
+                }
+                return reflow_card(tx, node, &policy, &geometry);
             }
             Ok(CanvasPoint::default())
         })?;
     Ok(Some(delta))
 }
 
+fn tree_needs_container_fit(source: &impl GraphSource, mut root: NodeId) -> bool {
+    while let Some(parent) = source.node(root).and_then(|n| n.hierarchy_parent()) {
+        root = parent;
+    }
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if source
+            .node(id)
+            .is_some_and(|n| n.is_container || n.container.is_some())
+        {
+            return true;
+        }
+        source.for_each_branch_child(Some(id), &mut |child| pending.push(child));
+        source.for_each_branch_summary_child(id, &mut |child| pending.push(child));
+    }
+    false
+}
+
 fn reflow_card(
     tx: &mut GraphTransaction<'_, StudyCard, (), ()>,
     node: NodeId,
-    layout: &StudyLayout,
+    policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
 ) -> Result<CanvasPoint, MindmapError> {
     let plan = plan_mindmap_command(
         &tx.as_source(),
-        &layout.mode.policy(),
+        policy,
         geometry,
         &mut LayoutScratch::default(),
         &MindmapCommand::ReflowOnSizeChange {
