@@ -2426,6 +2426,289 @@ fn viewport_settled_and_moving_signals_cover_pan_animation_wheel_debounce_and_do
     assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
 }
 
+#[gpui::test]
+fn custom_layers_project_world_geometry_inside_the_canvas_clip(cx: &mut TestAppContext) {
+    use jellyflow::{CanvasRect, CanvasSize, ViewSize};
+    use jellyflow_gpui::{
+        CanvasLayerPainter, CanvasPaintContext, CanvasPaintLayer, canvas_layer_painter,
+    };
+
+    let store = cx.new(|_| GraphStore::new(Graph::new()));
+    let frames = Rc::new(RefCell::new(Vec::<CanvasPaintContext>::new()));
+    let observed = frames.clone();
+    let painter: CanvasLayerPainter<GraphStore> = canvas_layer_painter(move |_, ctx, window, _| {
+        assert_eq!(window.content_mask().bounds, ctx.bounds);
+        observed.borrow_mut().push(*ctx);
+    });
+    let canvas = cx.new(|cx| {
+        let canvas = FlowCanvas::new("layers", store, node_renderer(|_, _, _, _| div()), cx)
+            .with_layer_painter(painter);
+        canvas
+            .engine_mut()
+            .set_viewport(ViewportTransform::new(CanvasPoint::new(-10., 5.), 2.).unwrap());
+        canvas
+    });
+    let (_, mut vcx, _) = mount_with_side_pane(cx, canvas.clone());
+    let painted = frames.take();
+    assert!(!painted.is_empty());
+    for pass in painted.chunks(3) {
+        assert_eq!(
+            pass.iter()
+                .map(CanvasPaintContext::layer)
+                .collect::<Vec<_>>(),
+            [
+                CanvasPaintLayer::BehindBackdrop,
+                CanvasPaintLayer::AboveBackdrop,
+                CanvasPaintLayer::AboveForeground,
+            ]
+        );
+        for ctx in pass {
+            assert_eq!(ctx.zoom(), 2.);
+            assert_eq!(ctx.viewport_size, ViewSize::new(780., 640.));
+            let visible = ctx.visible_canvas.unwrap();
+            assert_eq!(visible.origin, CanvasPoint::new(10., -5.));
+            assert_eq!(ctx.canvas_rect_to_window(visible), Some(ctx.bounds));
+            let rect = CanvasRect::new(CanvasPoint::new(13., 8.), CanvasSize::new(7., 9.));
+            let origin = point(px(126.), px(26.));
+            assert_eq!(ctx.canvas_to_window(rect.origin), Some(origin));
+            assert_eq!(
+                ctx.canvas_rect_to_window(rect),
+                Some(Bounds::new(origin, size(px(14.), px(18.))))
+            );
+            assert!(
+                ctx.canvas_to_window(CanvasPoint::new(f32::NAN, 0.))
+                    .is_none()
+            );
+            assert!(
+                ctx.canvas_rect_to_window(CanvasRect::new(rect.origin, CanvasSize::default()))
+                    .is_none()
+            );
+        }
+    }
+    vcx.update(|_, cx| canvas.update(cx, |c, cx| c.set_layer_painter(None, cx)));
+    vcx.refresh().unwrap();
+    assert!(frames.borrow().is_empty());
+    assert!(!vcx.read(|cx| canvas.read(cx).engine().needs_tick()));
+}
+
+#[gpui::test]
+fn measured_label_edges_pick_the_wire_away_from_its_path(cx: &mut TestAppContext) {
+    use jellyflow::{EdgeLabelPlacement, HitTarget, ViewPoint, ViewSize};
+    use jellyflow_gpui::edge_label_renderer;
+
+    for custom in [false, true] {
+        let mut graph = Graph::new();
+        let a = graph.add_node(Node::new("a", CanvasPoint::new(60., 80.), ()));
+        let b = graph.add_node(Node::new("b", CanvasPoint::new(530., 80.), ()));
+        let edge = graph.add_edge(
+            Edge::between_nodes(a, b)
+                .with_label("A wide label with a detached anchor")
+                .with_label_placement(EdgeLabelPlacement::CanvasPoint(CanvasPoint::new(
+                    360., 360.,
+                ))),
+        );
+        let store = cx.new(|_| GraphStore::new(graph));
+        let canvas = cx.new(|cx| {
+            let canvas = FlowCanvas::new(
+                "label",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            );
+            if custom {
+                canvas.with_edge_label_renderer(edge_label_renderer(|_, _, _, _| {
+                    div().w(px(280.)).h(px(36.))
+                }))
+            } else {
+                canvas
+            }
+        });
+        let (_, mut vcx, _) = mount_with_side_pane(cx, canvas.clone());
+        let click = vcx.read(|cx| {
+            let c = canvas.read(cx);
+            let engine = c.engine();
+            let hits = engine.hit_plan().unwrap();
+            let rect = hits.edge_label_bounds(edge).unwrap();
+            assert_eq!(rect.center(), Some(ViewPoint::new(360., 360.)));
+            if custom {
+                assert_eq!(rect.size, ViewSize::new(280., 36.));
+            }
+            for x in [rect.origin.x + 1., rect.origin.x + rect.size.width - 1.] {
+                for y in [rect.origin.y + 1., rect.origin.y + rect.size.height - 1.] {
+                    assert_eq!(
+                        hits.pick(engine.view(), c.source().read(cx), ViewPoint::new(x, y)),
+                        HitTarget::Edge(edge)
+                    );
+                }
+            }
+            point(px(120. + rect.origin.x + 1.), px(360.))
+        });
+        vcx.simulate_click(click, Modifiers::default());
+        assert!(vcx.read(|cx| canvas.read(cx).selection().edges.contains(&edge)));
+    }
+}
+
+#[gpui::test]
+fn reveals_preserve_keyboard_focus_and_world_shift_settles_only_on_change(cx: &mut TestAppContext) {
+    use jellyflow::{CanvasRect, CanvasSize, NodeLod};
+    use jellyflow_gpui::{
+        RevealOptions, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy,
+    };
+    let mut graph = Graph::new();
+    let parent =
+        graph.add_node(Node::new("parent", CanvasPoint::new(80., 100.), ()).with_collapsed(true));
+    let child = graph.add_node(
+        Node::new("child", CanvasPoint::new(1700., 80.), ()).with_branch_parent(parent, 0),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let canvas = cx.new(|cx| {
+        FlowCanvas::new(
+            "reveal",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    let (_, mut vcx, focus) = mount_with_side_pane(cx, canvas.clone());
+    vcx.update(|window, cx| {
+        window.focus(&focus, cx);
+        canvas.update(cx, |c, cx| {
+            let before = c.viewport();
+            let opts = RevealOptions::default().with_zoom_policy(RevealZoomPolicy::Preserve);
+            assert!(
+                c.reveal_node(child, opts.with_allow_unfold(false), None, cx)
+                    .is_none()
+            );
+            let plan: RevealPlan = c.reveal_node(child, opts, None, cx).unwrap();
+            assert!(plan.moved);
+            assert_eq!(plan.unfolded_ancestors, [parent]);
+            assert_eq!(c.viewport(), plan.target_viewport);
+            assert!(!c.engine().view().is_collapsed(parent));
+            let restore: RevealRestore = plan.restore;
+            c.restore_reveal(&restore, None, cx);
+            assert!(c.engine().view().is_collapsed(parent));
+            assert_eq!(c.viewport(), before);
+            let target = RevealTarget::CanvasRect(CanvasRect::new(
+                CanvasPoint::new(100., 100.),
+                CanvasSize::new(50., 50.),
+            ));
+            assert!(!c.reveal_target(target, opts, None, cx).unwrap().moved);
+            assert!(c.set_node_lod_override(parent, Some(NodeLod::Compact), cx));
+            assert!(!c.set_node_lod_override(parent, Some(NodeLod::Compact), cx));
+            assert_eq!(
+                c.engine().view().node_lod_override(parent),
+                Some(NodeLod::Compact)
+            );
+            c.clear_node_lod_overrides(cx);
+            assert_eq!(c.engine().view().node_lod_override(parent), None);
+        });
+    });
+    vcx.refresh().unwrap();
+    let settled = Rc::new(Cell::new(0));
+    vcx.update(|window, cx| {
+        assert!(focus.is_focused(window));
+        let events = settled.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            if matches!(event, FlowCanvasEvent::ViewportSettled { .. }) {
+                events.set(events.get() + 1);
+            }
+        })
+        .detach();
+        canvas.update(cx, |c, cx| {
+            let before = c.viewport();
+            let shift = CanvasPoint::new(15., -30.);
+            c.compensate_world_shift(shift, cx);
+            c.compensate_world_shift(CanvasPoint::default(), cx);
+            assert_eq!(c.viewport().pan, before.pan - shift);
+            assert!(!c.engine().needs_tick());
+        });
+    });
+    assert_eq!(settled.get(), 1);
+}
+
+#[gpui::test]
+fn marker_colors_override_shared_and_gradient_colors_per_end(cx: &mut TestAppContext) {
+    use jellyflow::EdgeMarkerKind;
+    use jellyflow_gpui::{EdgeStyle, edge_style_resolver};
+    let mut graph = Graph::new();
+    let a = graph.add_node(Node::new("a", CanvasPoint::new(40., 100.), ()));
+    let b = graph.add_node(Node::new("b", CanvasPoint::new(600., 100.), ()));
+    graph.add_edge(Edge::between_nodes(a, b));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let source = gpui::hsla(0.05, 0.9, 0.5, 1.);
+    let target = gpui::hsla(0.75, 0.9, 0.5, 1.);
+    let common = gpui::hsla(0.35, 0.9, 0.5, 1.);
+    let base = EdgeStyle::default()
+        .with_gradient(source, target)
+        .with_source_marker(EdgeMarkerKind::CircleOpen)
+        .with_target_marker(EdgeMarkerKind::CircleOpen)
+        .with_endpoint_backoff(14., 14.);
+    assert_eq!(
+        (base.source_marker_color, base.target_marker_color),
+        (None, None)
+    );
+    let shared = base.with_marker_color(common);
+    let custom = shared
+        .with_source_marker_color(target)
+        .with_target_marker_color(source);
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "markers",
+            store,
+            node_renderer(|_: &Entity<GraphStore>, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    for (style, expected) in [
+        (base, vec![source, target]),
+        (shared, vec![common, common]),
+        (custom, vec![target, source]),
+        (
+            custom
+                .with_source_marker(EdgeMarkerKind::DiamondOpen)
+                .with_target_marker(EdgeMarkerKind::Bar),
+            vec![],
+        ),
+    ] {
+        vcx.update(|_, cx| {
+            canvas.update(cx, |c, cx| {
+                c.set_edge_style_resolver(Some(edge_style_resolver(move |_, _, _| style)), cx);
+            })
+        });
+        vcx.refresh().unwrap();
+        vcx.update(|window, cx| {
+            let bg = canvas.read(cx).appearance().theme.background;
+            let mut rings: Vec<_> = window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| {
+                    q.border_widths.top.as_f32() > 0.
+                        && [source, target, common].contains(&q.border_color)
+                })
+                .collect();
+            rings.sort_by(|a, b| {
+                a.bounds
+                    .origin
+                    .x
+                    .as_f32()
+                    .total_cmp(&b.bounds.origin.x.as_f32())
+            });
+            // GPUI can split a rounded quad into several masked strips with identical bounds.
+            rings.dedup_by_key(|ring| ring.bounds);
+            assert_eq!(rings.len(), expected.len());
+            for (ring, color) in rings.iter().zip(expected) {
+                assert_eq!(ring.border_color, color);
+                assert_eq!(ring.background, gpui::solid_background(bg));
+                assert!(
+                    (ring.corner_radii.top_left.as_f32() / window.scale_factor() - 3.8).abs()
+                        < 0.01
+                );
+            }
+        });
+    }
+    assert!(!vcx.read(|cx| canvas.read(cx).engine().needs_tick()));
+}
+
 mod wave2 {
     use super::*;
     use jellyflow::{

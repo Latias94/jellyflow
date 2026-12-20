@@ -1,7 +1,8 @@
 use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphCommandTarget,
-    GraphSource, NodeId, ViewInsets, ViewRect, ViewSize, ViewportBookmark, ViewportTransform,
-    ViewportTransition, zoom_viewport,
+    GraphSource, NodeId, NodeLod, RevealOptions, RevealPlan, RevealRestore, RevealTarget,
+    ViewInsets, ViewRect, ViewSize, ViewportBookmark, ViewportTransform, ViewportTransition,
+    zoom_viewport,
 };
 
 use crate::backend::*;
@@ -370,6 +371,86 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             engine.viewport_destination().zoom * factor
         };
         self.set_zoom(desired_zoom, transition, window, cx);
+    }
+
+    /// Brings a card into view while preserving keyboard focus and selection.
+    pub fn reveal_node(
+        &mut self,
+        node: NodeId,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+        cx: &mut Context<Self>,
+    ) -> Option<RevealPlan> {
+        self.reveal_target(RevealTarget::Node(node), options, transition, cx)
+    }
+
+    /// Applies a reveal without taking keyboard focus. Keep the plan to restore the view.
+    pub fn reveal_target(
+        &mut self,
+        target: RevealTarget,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+        cx: &mut Context<Self>,
+    ) -> Option<RevealPlan> {
+        self.sync_reduce_motion(cx);
+        let (plan, effects) = {
+            let source = self.source.read(cx);
+            let mut engine = self.engine.borrow_mut();
+            engine.sync(source);
+            let plan = engine.plan_reveal(source, target, self.viewport_size(), options)?;
+            let effects = engine.apply_reveal(source, &plan, transition);
+            (plan, effects)
+        };
+        self.publish_effects(effects, cx);
+        cx.notify();
+        Some(plan)
+    }
+
+    /// Restores the camera, folds and focus root recorded by a reveal.
+    pub fn restore_reveal(
+        &mut self,
+        restore: &RevealRestore,
+        transition: Option<ViewportTransition>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_reduce_motion(cx);
+        let effects = {
+            let source = self.source.read(cx);
+            let mut engine = self.engine.borrow_mut();
+            engine.sync(source);
+            engine.restore_reveal(source, restore, transition)
+        };
+        self.publish_effects(effects, cx);
+        cx.notify();
+    }
+
+    /// Keeps translated world content at its previous screen position.
+    pub fn compensate_world_shift(&mut self, world_delta: CanvasPoint, cx: &mut Context<Self>) {
+        if !world_delta.is_finite() || world_delta == CanvasPoint::default() {
+            return;
+        }
+        let effects = self.engine.borrow_mut().compensate_world_shift(world_delta);
+        self.publish_effects(effects, cx);
+    }
+
+    /// Overrides one node's presentation tier, returning whether the override changed.
+    pub fn set_node_lod_override(
+        &mut self,
+        node: NodeId,
+        lod: Option<NodeLod>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self.engine.borrow_mut().set_node_lod_override(node, lod);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Returns all nodes to the scene's normal level-of-detail policy.
+    pub fn clear_node_lod_overrides(&mut self, cx: &mut Context<Self>) {
+        self.engine.borrow_mut().clear_node_lod_overrides();
+        cx.notify();
     }
 
     /// Reveals folded ancestors and centers the card in the viewport.

@@ -13,11 +13,13 @@ use crate::backend::{prelude::FluentBuilder as _, *};
 use crate::shared::node::PortRecorder;
 use crate::shared::paint::{
     ResolvedEdgeStyles, edge_flags, paint_background_and_grid, paint_edges, paint_overlays,
+    view_to_window,
 };
 use crate::{
-    CanvasAppearance, DropPreviewRenderContext, DropPreviewRenderer, EdgeHoverActionContext,
-    EdgeHoverActionRenderer, EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyleResolver,
-    EdgeStyleTarget, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, MiniMapStyleResolver,
+    CanvasAppearance, CanvasLayerPainter, CanvasPaintContext, CanvasPaintLayer,
+    DropPreviewRenderContext, DropPreviewRenderer, EdgeHoverActionContext, EdgeHoverActionRenderer,
+    EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyleResolver, EdgeStyleTarget,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, MiniMapStyleResolver,
     NodeHoverChromeContext, NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer,
     SelectionOverlayContext, SelectionOverlayRenderer,
 };
@@ -71,6 +73,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             engine: self.engine.clone(),
             appearance: self.appearance,
             renderer: self.renderer.clone(),
+            layer_painter: self.layer_painter.clone(),
             edge_label_renderer: self.edge_label_renderer.clone(),
             selection_overlay_renderer: self.selection_overlay_renderer.clone(),
             node_hover_chrome_renderer: self.node_hover_chrome_renderer.clone(),
@@ -127,6 +130,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     engine: Rc<RefCell<CanvasEngine>>,
     appearance: CanvasAppearance,
     renderer: NodeRenderer<S>,
+    layer_painter: Option<CanvasLayerPainter<S>>,
     edge_label_renderer: Option<EdgeLabelRenderer<S>>,
     selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
     node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
@@ -401,11 +405,29 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let edge_styles = self.resolve_edge_styles(frame, cx);
         let minimap_styles = self.resolve_minimap_styles(frame, cx);
         let phase = self.edge_anim_phase.get();
+        let visible_canvas = self.layer_painter.as_ref().and_then(|_| {
+            ViewRect::new(ViewPoint::default(), frame.viewport_size).to_canvas_rect(frame.viewport)
+        });
+        let paint_layer = |layer, window: &mut Window, cx: &mut App| {
+            if let Some(paint) = &self.layer_painter {
+                let context = CanvasPaintContext {
+                    layer,
+                    bounds,
+                    viewport: frame.viewport,
+                    viewport_size: frame.viewport_size,
+                    lod: frame.lod,
+                    visible_canvas,
+                };
+                paint(&self.source, &context, window, cx);
+            }
+        };
         let animated = window.with_content_mask(Some(ContentMask { bounds }), |window| {
             paint_background_and_grid(bounds, frame.viewport, &self.appearance, window);
+            paint_layer(CanvasPaintLayer::BehindBackdrop, window, cx);
             for el in &mut state.backdrop {
                 el.paint(window, cx);
             }
+            paint_layer(CanvasPaintLayer::AboveBackdrop, window, cx);
             let edges_animated = paint_edges(
                 bounds,
                 self.engine.borrow().view(),
@@ -419,6 +441,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             for el in state.foreground.iter_mut().chain(&mut state.labels) {
                 el.paint(window, cx);
             }
+            paint_layer(CanvasPaintLayer::AboveForeground, window, cx);
             let preview_animated = paint_overlays(
                 bounds,
                 self.source.read(cx),
@@ -485,10 +508,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 window,
                 cx,
             );
-            let origin = point(
-                mask.bounds.origin.x + px(item.screen_pos.x) - measured.width * 0.5,
-                mask.bounds.origin.y + px(item.screen_pos.y) - measured.height * 0.5,
+            let w = measured.width.as_f32();
+            let h = measured.height.as_f32();
+            let label_rect = ViewRect::new(
+                ViewPoint::new(item.screen_pos.x - w * 0.5, item.screen_pos.y - h * 0.5),
+                ViewSize::new(w, h),
             );
+            self.engine
+                .borrow_mut()
+                .register_edge_label_bounds(item.edge, label_rect);
+            let origin = view_to_window(mask.bounds.origin, label_rect.origin);
             window.with_content_mask(Some(mask), |window| element.prepaint_at(origin, window, cx));
             labels.push(element);
         }

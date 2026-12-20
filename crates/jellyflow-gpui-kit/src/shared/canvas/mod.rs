@@ -21,9 +21,9 @@ use rustc_hash::FxHashMap;
 
 use crate::backend::*;
 use crate::{
-    CanvasAppearance, DropPreviewRenderer, EdgeHoverActionRenderer, EdgeLabelRenderer,
-    EdgeStyleResolver, ExternalDragPayload, GridStyle, MiniMapPlacement, MiniMapStyleResolver,
-    NodeHoverChromeRenderer, NodeRenderer, SelectionOverlayRenderer,
+    CanvasAppearance, CanvasLayerPainter, DropPreviewRenderer, EdgeHoverActionRenderer,
+    EdgeLabelRenderer, EdgeStyleResolver, ExternalDragPayload, GridStyle, MiniMapPlacement,
+    MiniMapStyleResolver, NodeHoverChromeRenderer, NodeRenderer, SelectionOverlayRenderer,
 };
 
 /// Commits a validated drop synchronously. Only Unhandled permits fallback.
@@ -83,6 +83,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     engine: Rc<RefCell<CanvasEngine>>,
     appearance: CanvasAppearance,
     renderer: NodeRenderer<S>,
+    layer_painter: Option<CanvasLayerPainter<S>>,
     edge_label_renderer: Option<EdgeLabelRenderer<S>>,
     selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
     node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
@@ -142,6 +143,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             engine: Rc::new(RefCell::new(engine)),
             appearance: CanvasAppearance::default(),
             renderer,
+            layer_painter: None,
             edge_label_renderer: None,
             selection_overlay_renderer: None,
             node_hover_chrome_renderer: None,
@@ -261,6 +263,23 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let mut profile = self.profile();
         profile.bindings = bindings;
         self.set_profile(profile, cx);
+    }
+
+    /// Adds custom drawing at each of the three clipped canvas layers.
+    #[must_use]
+    pub fn with_layer_painter(mut self, painter: CanvasLayerPainter<S>) -> Self {
+        self.layer_painter = Some(painter);
+        self
+    }
+
+    /// Replaces or removes the custom drawing callback.
+    pub fn set_layer_painter(
+        &mut self,
+        painter: Option<CanvasLayerPainter<S>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.layer_painter = painter;
+        cx.notify();
     }
 
     #[must_use]

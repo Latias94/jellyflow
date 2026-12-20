@@ -350,6 +350,123 @@ fn kit_native_frame_callbacks_settle_a_layout_animation(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn paint_layers_labels_and_reveal_work_on_both_kit_backends(cx: &mut TestAppContext) {
+    use jellyflow::NodeLod;
+    use jellyflow_gpui_kit::{
+        CanvasLayerPainter, CanvasPaintLayer, RevealOptions, RevealPlan, RevealRestore,
+        RevealTarget, RevealZoomPolicy, canvas_layer_painter,
+    };
+    let mut graph = Graph::new();
+    let a = graph.add_node(Node::new("a", CanvasPoint::new(40., 100.), ()));
+    let b = graph.add_node(Node::new("b", CanvasPoint::new(600., 100.), ()));
+    let edge = graph.add_edge(Edge::between_nodes(a, b).with_label("Measured label"));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let layers = Rc::new(RefCell::new(Vec::new()));
+    let seen = layers.clone();
+    let painter: CanvasLayerPainter<Store> = canvas_layer_painter(move |_, ctx, _, _| {
+        let visible = ctx.visible_canvas.unwrap();
+        assert_eq!(
+            ctx.canvas_to_window(visible.origin),
+            Some(ctx.bounds.origin)
+        );
+        assert_eq!(ctx.canvas_rect_to_window(visible), Some(ctx.bounds));
+        assert_eq!(ctx.zoom(), 1.);
+        seen.borrow_mut().push(ctx.layer());
+    });
+    let (_, mut vcx, canvas) = mount(cx, false, move |cx| {
+        FlowCanvas::new(
+            "layers",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_layer_painter(painter)
+    });
+    assert!(layers.borrow().ends_with(&[
+        CanvasPaintLayer::BehindBackdrop,
+        CanvasPaintLayer::AboveBackdrop,
+        CanvasPaintLayer::AboveForeground
+    ]));
+    vcx.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            assert!(
+                c.engine()
+                    .hit_plan()
+                    .unwrap()
+                    .edge_label_bounds(edge)
+                    .is_some()
+            );
+            c.set_layer_painter(None, cx);
+            let opts = RevealOptions::default().with_zoom_policy(RevealZoomPolicy::MinZoom(1.5));
+            let plan: RevealPlan = c.reveal_node(a, opts, None, cx).unwrap();
+            assert_eq!(c.viewport(), plan.target_viewport);
+            let restore: RevealRestore = plan.restore;
+            c.restore_reveal(&restore, None, cx);
+            assert_eq!(c.viewport(), restore.viewport);
+            assert!(
+                c.reveal_target(RevealTarget::Node(b), RevealOptions::default(), None, cx)
+                    .is_some()
+            );
+            let pan = c.viewport().pan;
+            let delta = CanvasPoint::new(32., -8.);
+            c.compensate_world_shift(delta, cx);
+            assert_eq!(c.viewport().pan, pan - delta);
+            assert!(c.set_node_lod_override(a, Some(NodeLod::Overview), cx));
+            c.clear_node_lod_overrides(cx);
+            assert_eq!(c.engine().view().node_lod_override(a), None);
+            assert!(!c.engine().needs_tick());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn endpoint_marker_styles_paint_on_both_kit_backends(cx: &mut TestAppContext) {
+    use jellyflow::EdgeMarkerKind;
+    use jellyflow_gpui_kit::{EdgeStyle, edge_style_resolver};
+    let mut graph = Graph::new();
+    let a = graph.add_node(Node::new("a", CanvasPoint::new(40., 100.), ()));
+    let b = graph.add_node(Node::new("b", CanvasPoint::new(600., 100.), ()));
+    let first = graph.add_edge(Edge::between_nodes(a, b));
+    graph.add_edge(Edge::between_nodes(b, a));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let source = gpui::hsla(0.05, 0.9, 0.5, 1.);
+    let target = gpui::hsla(0.75, 0.9, 0.5, 1.);
+    let (_, mut vcx, canvas) = mount(cx, false, move |cx| {
+        FlowCanvas::new(
+            "markers",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_edge_style_resolver(edge_style_resolver(move |_, item, _| {
+            let style = EdgeStyle::default()
+                .with_source_marker_color(source)
+                .with_target_marker_color(target);
+            if item.authored_edge() == Some(first) {
+                style
+                    .with_source_marker(EdgeMarkerKind::CircleOpen)
+                    .with_target_marker(EdgeMarkerKind::DiamondOpen)
+            } else {
+                style
+                    .with_source_marker(EdgeMarkerKind::Bar)
+                    .with_target_marker(EdgeMarkerKind::CircleOpen)
+            }
+        }))
+    });
+    vcx.update(|window, _| {
+        let quads = window.painted_quads();
+        for color in [source, target] {
+            assert!(
+                quads
+                    .iter()
+                    .any(|q| q.border_color == color && q.border_widths.top.as_f32() > 0.)
+            );
+        }
+    });
+    assert!(!vcx.read(|cx| canvas.read(cx).engine().needs_tick()));
+}
+
+#[gpui_kit::test]
 fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContext) {
     use jellyflow::{EdgeMarkerKind, ViewInsets, ViewPoint, ViewRect, ViewSize};
     use jellyflow_gpui_kit::{

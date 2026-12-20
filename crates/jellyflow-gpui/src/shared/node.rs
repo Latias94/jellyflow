@@ -8,14 +8,84 @@ use std::rc::Rc;
 
 use crate::backend::{
     AnyElement, App, Bounds, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Styled as _, Window, canvas, div,
+    ParentElement as _, Pixels, Point, Styled as _, Window, canvas, div, px, size,
 };
 use jellyflow::{
     CanvasPoint, CanvasRect, ConnectionPreview, DropIntent, DropPreview, DropSideBadge, EdgeId,
     EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, NodeEmphasis, NodeId, NodeLayoutItem,
-    PortId, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    NodeLod, PortId, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Z-order layer for host-supplied world-space custom canvas drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CanvasPaintLayer {
+    /// After the built-in background and grid, before backdrop containers (`z_index < 0`).
+    BehindBackdrop,
+    /// After backdrop containers, before edges and foreground nodes.
+    AboveBackdrop,
+    /// After foreground nodes and edge labels, before interaction overlays and minimap.
+    AboveForeground,
+}
+
+/// Frame context passed to a [`CanvasLayerPainter`] during painting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CanvasPaintContext {
+    pub layer: CanvasPaintLayer,
+    /// Canvas bounds in window-local logical pixels.
+    pub bounds: Bounds<Pixels>,
+    pub viewport: ViewportTransform,
+    pub viewport_size: ViewSize,
+    pub lod: NodeLod,
+    /// World-space bounds of the viewport, for culling custom content.
+    pub visible_canvas: Option<CanvasRect>,
+}
+
+impl CanvasPaintContext {
+    #[must_use]
+    pub const fn layer(&self) -> CanvasPaintLayer {
+        self.layer
+    }
+
+    #[must_use]
+    pub const fn zoom(&self) -> f32 {
+        self.viewport.zoom
+    }
+
+    /// Projects a world point into window-local logical pixels.
+    #[must_use]
+    pub fn canvas_to_window(&self, point: CanvasPoint) -> Option<Point<Pixels>> {
+        super::paint::canvas_to_window(self.bounds.origin, self.viewport, point)
+    }
+
+    /// Projects a positive world rectangle without clipping it to the viewport.
+    #[must_use]
+    pub fn canvas_rect_to_window(&self, rect: CanvasRect) -> Option<Bounds<Pixels>> {
+        let origin = self.canvas_to_window(rect.origin)?;
+        let scaled = ViewSize::new(
+            rect.size.width * self.zoom(),
+            rect.size.height * self.zoom(),
+        );
+        scaled
+            .is_positive_finite()
+            .then(|| Bounds::new(origin, size(px(scaled.width), px(scaled.height))))
+    }
+}
+
+/// Paints each layer inside the canvas clip using the current frame's transform.
+pub type CanvasLayerPainter<S> = Rc<dyn Fn(&Entity<S>, &CanvasPaintContext, &mut Window, &mut App)>;
+
+/// Wraps a closure as a [`CanvasLayerPainter`].
+#[must_use]
+pub fn canvas_layer_painter<S, F>(paint: F) -> CanvasLayerPainter<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &CanvasPaintContext, &mut Window, &mut App) + 'static,
+{
+    Rc::new(paint)
+}
 
 pub(crate) type RecordedPortBounds = (PortId, HandlePosition, Bounds<Pixels>);
 
@@ -517,6 +587,10 @@ pub struct EdgeStyle {
     pub target_marker: Option<EdgeMarkerKind>,
     pub marker_scale: Option<f32>,
     pub marker_color: Option<Hsla>,
+    /// Overrides the shared marker color at the source end.
+    pub source_marker_color: Option<Hsla>,
+    /// Overrides the shared marker color at the target end.
+    pub target_marker_color: Option<Hsla>,
     /// Distance to trim along the path from its source, in logical pixels.
     pub source_backoff_px: f32,
     /// Distance to trim along the path from its target, in logical pixels.
@@ -542,6 +616,8 @@ impl Default for EdgeStyle {
             target_marker: None,
             marker_scale: None,
             marker_color: None,
+            source_marker_color: None,
+            target_marker_color: None,
             source_backoff_px: 0.0,
             target_backoff_px: 0.0,
             dash: None,
@@ -605,6 +681,18 @@ impl EdgeStyle {
     #[must_use]
     pub const fn with_marker_color(mut self, value: Hsla) -> Self {
         self.marker_color = Some(value);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_source_marker_color(mut self, color: Hsla) -> Self {
+        self.source_marker_color = Some(color);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_target_marker_color(mut self, color: Hsla) -> Self {
+        self.target_marker_color = Some(color);
         self
     }
 

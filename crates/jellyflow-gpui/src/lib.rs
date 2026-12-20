@@ -11,4 +11,5 @@ mod shared;
 
 pub use gpui;
 pub use jellyflow;
+pub use jellyflow::{RevealOptions, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy};
 pub use shared::*;
