@@ -2,7 +2,7 @@ use super::*;
 use jellyflow_mindmap::{ColorPalette, ResolvedNodeTheme, ThemeColor, ThemeGridKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Preset {
+pub(crate) enum Preset {
     Study,
     Organic,
     Balanced,
@@ -12,16 +12,16 @@ pub(super) enum Preset {
 }
 
 impl Preset {
-    pub(super) const ALL: [Self; 6] = [
-        Self::Study,
+    pub(crate) const ALL: [Self; 6] = [
         Self::Organic,
         Self::Balanced,
+        Self::Radial,
         Self::OrgChart,
         Self::Midnight,
-        Self::Radial,
+        Self::Study,
     ];
 
-    pub(super) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Study => "Study Cards",
             Self::Organic => "Organic Underline",
@@ -69,6 +69,26 @@ pub(super) fn apply_palette(appearance: &mut CanvasAppearance, palette: &ColorPa
     theme.reference = color(palette.reference_edge);
     theme.accent = color(palette.accent);
     appearance.theme = theme;
+}
+
+/// Measure title-only topics in canvas units, independent of camera zoom.
+pub(crate) fn topic_size(
+    painter: &egui::Painter,
+    title: &str,
+    style: ResolvedNodeTheme,
+    has_children: bool,
+) -> CanvasSize {
+    let text = painter.layout(
+        title.to_owned(),
+        FontId::proportional(style.font_size_px),
+        Color32::WHITE,
+        230.0,
+    );
+    let badge = if has_children { 20.0 } else { 0.0 };
+    CanvasSize::new(
+        (text.size().x + badge + 2.0 * style.padding_x_px + 8.0).ceil(),
+        (text.size().y + 2.0 * style.padding_y_px).ceil(),
+    )
 }
 
 /// Predict the resting full-size text layout before committing a document edit.
@@ -165,7 +185,7 @@ pub(super) fn paint_flat_card(
     }
 }
 
-pub(super) fn node_style(
+pub(crate) fn node_style(
     cache: &shared::PaletteCache,
     theme: &MindmapTheme,
     store: &StudyStore,

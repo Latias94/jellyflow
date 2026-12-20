@@ -4,10 +4,31 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#141522">
-  <meta name="description" content="Explore the Jellyflow Study Mindmap, PBR Shader Graph, and 5,000-node stress test in WebAssembly.">
+  <meta name="description" content="Explore Jellyflow Mindmap Studio, Study Workspace, PBR Shader Graph, and 5,000-node stress test in WebAssembly.">
   <title>Jellyflow Live Demo</title>
   <link rel="icon" href="../assets/jellyflow.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../styles.css">
+  <style>
+    .shortcuts-panel h3 { margin-block: 12px 4px; font-size: .85rem; color: var(--cyan); }
+    .shortcut-list dd { margin: 0; text-align: right; }
+    @media (max-width: 1360px) {
+      .runtime-badge { display: none; }
+    }
+    @media (max-width: 1110px) {
+      .studio-brand-text { display: none; }
+    }
+    @media (max-width: 930px) {
+      .scene-full { display: none; }
+      .scene-short { display: inline; }
+    }
+    @media (max-width: 490px) {
+      .studio-brand, .studio-back-text { display: none; }
+      .studio-scenes a, .studio-action { padding-inline: 4px; }
+    }
+    @media (max-width: 380px) {
+      .studio-scenes a, .studio-action { padding-inline: 3px; font-size: .72rem; }
+    }
+  </style>
   <script type="module" src="./demo.js"></script>
 </head>
 <body class="demo-page">
@@ -21,7 +42,8 @@
       </div>
     </div>
     <nav class="studio-scenes" aria-label="Demo scenes">
-      <a href="#study" aria-label="Study Mindmap" aria-current="location"><span class="scene-full">Study Mindmap</span><span class="scene-short">Study</span></a>
+      <a href="#mindmap" aria-label="Mindmap Studio" aria-current="location"><span class="scene-full">Mindmap Studio</span><span class="scene-short">Mindmap</span></a>
+      <a href="#study" aria-label="Study Workspace"><span class="scene-full">Study Workspace</span><span class="scene-short">Study</span></a>
       <a href="#shader" aria-label="PBR Shader Graph"><span class="scene-full">PBR Shader Graph</span><span class="scene-short">Shader</span></a>
       <a href="#stress" aria-label="5,000-Node Stress"><span class="scene-full">5,000-Node Stress</span><span class="scene-short">5K</span></a>
     </nav>
@@ -38,12 +60,24 @@
   </header>
   <aside class="shortcuts-panel" id="shortcuts" popover aria-labelledby="shortcuts-title">
     <h2 id="shortcuts-title">Studio shortcuts</h2>
+    <h3>Mindmap</h3>
     <dl class="shortcut-list">
+      <div><dt>Add Child</dt><dd><kbd>Tab</kbd></dd></div>
+      <div><dt>Add Sibling</dt><dd><kbd>Enter</kbd></dd></div>
+      <div><dt>Outdent</dt><dd><kbd>Shift + Tab</kbd></dd></div>
+      <div><dt>Navigate</dt><dd><kbd>Arrows</kbd></dd></div>
+      <div><dt>Reorder</dt><dd><kbd>Alt + ↑/↓</kbd></dd></div>
+      <div><dt>Fold Branch</dt><dd><kbd>F</kbd></dd></div>
+      <div><dt>Rename</dt><dd><kbd>F2</kbd></dd></div>
+      <div><dt>Summary Bracket</dt><dd><kbd>Cmd/Ctrl + Shift + S</kbd><br><kbd>Shift + S</kbd></dd></div>
+      <div><dt>Subtree Connector</dt><dd><kbd>Cmd/Ctrl + Shift + B</kbd><br><kbd>Shift + C</kbd></dd></div>
+    </dl>
+    <h3>Canvas</h3>
+    <dl class="shortcut-list">
+      <div><dt>Merge / Free Snap</dt><dd><kbd>Alt + Drag</kbd></dd></div>
+      <div><dt>Lock Axis</dt><dd><kbd>Shift + Drag</kbd></dd></div>
       <div><dt>Pan</dt><dd><kbd>Space + Drag</kbd></dd></div>
       <div><dt>Zoom</dt><dd><kbd>Ctrl + Wheel</kbd></dd></div>
-      <div><dt>Lock Axis</dt><dd><kbd>Shift + Drag</kbd></dd></div>
-      <div><dt>Free Snap</dt><dd><kbd>Alt + Drag</kbd></dd></div>
-      <div><dt>Rename</dt><dd><kbd>F2</kbd></dd></div>
       <div><dt>Search</dt><dd><kbd>Cmd/Ctrl + F</kbd></dd></div>
       <div><dt>Camera History</dt><dd><kbd>Alt + ←/→</kbd></dd></div>
       <div><dt>Knife Cut</dt><dd><kbd>Ctrl + Right Drag</kbd></dd></div>

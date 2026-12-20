@@ -14,6 +14,9 @@ use super::{StudyCard, StudyScene};
 
 impl StudyScene {
     pub(super) fn note_size(&self) -> CanvasSize {
+        if self.topics {
+            return CanvasSize::new(132.0, 46.0);
+        }
         let style = self.theme.resolve_node_style(0, None);
         let height = if style.shape == jellyflow_mindmap::NodeShape::Card {
             96.0
@@ -25,17 +28,22 @@ impl StudyScene {
 
     fn pending_card(&self) -> PendingNodeSpec {
         let mut spec = PendingNodeSpec::new(NodeId::new(), self.note_size());
-        spec.sizing = NodeSizing::fixed_width(spec.size_hint.width);
+        spec.sizing = if self.topics {
+            NodeSizing::fixed_size(spec.size_hint)
+        } else {
+            NodeSizing::fixed_width(spec.size_hint.width)
+        };
         spec
     }
 
-    pub(super) fn toggle_fold(&mut self, node: NodeId) {
+    pub(crate) fn toggle_fold(&mut self, node: NodeId) {
         if self.canvas.toggle_view_collapsed(&self.store, node) {
             self.refresh_fold_layout();
         }
     }
 
-    pub(super) fn refresh_fold_layout(&mut self) {
+    pub(crate) fn refresh_fold_layout(&mut self) {
+        let policy = self.policy();
         let engine = &mut self.canvas.engine;
         if self.layout_mode == super::StudyLayoutMode::Shoal {
             engine.clear_view_layout_overrides(None, false);
@@ -68,7 +76,6 @@ impl StudyScene {
         for root in stale {
             engine.clear_view_layout_overrides(Some(root), true);
         }
-        let policy = self.layout_mode.policy();
         for root in roots {
             match compact_view_for_fold(
                 &self.store,
@@ -121,8 +128,7 @@ impl StudyScene {
         collector.fallback_root = fallback;
         let spec = self.pending_card();
         let id = spec.id;
-        let Some(command) = collector.next_command(&self.store, &self.layout_mode.policy(), spec)
-        else {
+        let Some(command) = collector.next_command(&self.store, &self.policy(), spec) else {
             return;
         };
         if self.apply_edit(command) {
@@ -134,7 +140,7 @@ impl StudyScene {
         }
     }
 
-    pub(super) fn add_summary(&mut self) {
+    pub(crate) fn add_summary(&mut self) {
         let nodes = &self.store.graph().nodes;
         let mut targets: Vec<_> = self
             .canvas
@@ -167,7 +173,7 @@ impl StudyScene {
         }
     }
 
-    pub(super) fn cycle_connector(&mut self) {
+    pub(crate) fn cycle_connector(&mut self) {
         let selection = &self.canvas.engine.view().selection().nodes;
         let Some(&node) = selection
             .first()
@@ -196,13 +202,21 @@ impl StudyScene {
         };
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         let geometry = LayoutGeometry::sizes_from_view(self.canvas.engine.view());
+        let policy = self.policy();
         let result = apply_mindmap_command(
             &mut self.store,
-            &self.layout_mode.policy(),
+            &policy,
             &geometry,
             &mut self.layout_scratch,
             &command,
             |spec| {
+                if self.topics {
+                    return StudyCard::topic(if spec.branch_summary.is_some() {
+                        "Summary"
+                    } else {
+                        "New topic"
+                    });
+                }
                 let mut node = StudyCard::excerpt(self.spawn_counter + 1);
                 if spec.branch_summary.is_some() {
                     node.data.title = "Summary".into();
@@ -224,6 +238,9 @@ impl StudyScene {
                             .set_view_collapsed(&self.store, parent, Some(false));
                     }
                     self.canvas.select_node(&self.store, Some(id));
+                    if self.topics {
+                        self.reveal_node(id, false);
+                    }
                 }
                 self.canvas
                     .animate_layout_from_rect_snapshot(&before, &self.store);
@@ -329,24 +346,18 @@ impl StudyScene {
                 Action::Connector => self.cycle_connector(),
                 Action::Mindmap(intent) => self.apply_key(intent),
             }
-            ctx.request_repaint();
         }
         composing
     }
 
-    fn apply_key(&mut self, intent: MindmapKeyIntent) {
+    pub(crate) fn apply_key(&mut self, intent: MindmapKeyIntent) {
         let view = self.canvas.engine.view();
         let Some(&node) = view.selection().nodes.first() else {
             return;
         };
         if let MindmapKeyIntent::Navigate(direction) = intent {
-            if let Some(next) = navigate_branch(
-                &self.store,
-                view,
-                &self.layout_mode.policy(),
-                node,
-                direction,
-            ) {
+            if let Some(next) = navigate_branch(&self.store, view, &self.policy(), node, direction)
+            {
                 self.canvas.select_node(&self.store, Some(next));
                 self.reveal_node(next, false);
             }

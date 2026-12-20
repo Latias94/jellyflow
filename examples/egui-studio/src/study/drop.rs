@@ -51,10 +51,17 @@ pub(super) fn commit_drop(
                 "Select one study card to merge into another.".into(),
             ));
         };
-        merge_card(&mut node.data, incoming);
+        let topic = node.kind == "topic";
+        if topic {
+            node.data.title.push_str(" · ");
+            node.data.title.push_str(&incoming.title);
+        } else {
+            merge_card(&mut node.data, incoming);
+        }
+        let size = measure(store, &node);
         measured = geometry.clone();
-        measured.node_sizes.insert(target, measure(store, &node));
-        merged = Some((target, node.data));
+        measured.node_sizes.insert(target, size);
+        merged = Some((target, node.data, topic.then_some(size)));
         &measured
     } else {
         geometry
@@ -103,13 +110,17 @@ pub(super) fn commit_drop(
         &mut LayoutScratch::default(),
         request,
         |tx, request| {
-            let (target, data) = merged.ok_or(MindmapError::Invalid("Expected a merge target."))?;
+            let (target, data, resize) =
+                merged.ok_or(MindmapError::Invalid("Expected a merge target."))?;
             if request.external_payload_id.is_none() {
                 tx.merge_node_topology(
                     request.drag_roots[0],
                     target,
                     MergeTopologyOptions::default(),
                 )?;
+            }
+            if let Some(size) = resize {
+                tx.resize_node(target, NodeSizing::fixed_size(size))?;
             }
             tx.update_node_data(target, |card| *card = data)?;
             Ok(())

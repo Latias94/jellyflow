@@ -1,19 +1,22 @@
 //! Dual-target Native Desktop + WebAssembly studio showcasing `jellyflow` + `jellyflow-egui`
-//! across three live tabs (`#study`, `#shader`, `#stress`).
+//! across mindmap, study, shader and stress scenes.
 
 #![forbid(unsafe_code)]
 
+mod mindmap;
 mod shader;
 mod stress;
 mod study;
 
 use egui::{CentralPanel, Context, Key, Panel, RichText, Ui, Visuals};
+use mindmap::MindmapScene;
 use shader::ShaderScene;
 use stress::StressScene;
 use study::StudyScene;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudioTab {
+    Mindmap,
     Study,
     Shader,
     Stress,
@@ -27,14 +30,16 @@ impl StudioTab {
             .to_ascii_lowercase()
             .as_str()
         {
+            "study" => Self::Study,
             "shader" => Self::Shader,
             "stress" => Self::Stress,
-            _ => Self::Study,
+            _ => Self::Mindmap,
         }
     }
 
     pub const fn hash(self) -> &'static str {
         match self {
+            Self::Mindmap => "#mindmap",
             Self::Study => "#study",
             Self::Shader => "#shader",
             Self::Stress => "#stress",
@@ -43,7 +48,8 @@ impl StudioTab {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Study => "Study Mindmap",
+            Self::Mindmap => "Mindmap Studio",
+            Self::Study => "Study Workspace",
             Self::Shader => "PBR Shader Graph",
             Self::Stress => "5,000-Node Stress",
         }
@@ -53,6 +59,7 @@ impl StudioTab {
 pub struct StudioApp {
     pub active_tab: StudioTab,
     pub dark_mode: bool,
+    pub mindmap: MindmapScene,
     pub study: StudyScene,
     pub shader: ShaderScene,
     pub stress: StressScene,
@@ -64,13 +71,14 @@ impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let initial_hash = read_location_hash();
         let active_tab = StudioTab::from_hash(&initial_hash);
-        let dark_mode = active_tab != StudioTab::Study;
+        let dark_mode = matches!(active_tab, StudioTab::Shader | StudioTab::Stress);
         apply_visuals(&cc.egui_ctx, dark_mode);
         let embed_mode = cfg!(target_arch = "wasm32");
 
         Self {
             active_tab,
             dark_mode,
+            mindmap: MindmapScene::new(),
             study: StudyScene::new(false),
             shader: ShaderScene::new(),
             stress: StressScene::new(2_000),
@@ -84,14 +92,21 @@ impl StudioApp {
             return;
         }
         self.active_tab = tab;
-        self.dark_mode = match tab {
-            StudioTab::Study => self.study.dark,
-            StudioTab::Shader | StudioTab::Stress => true,
-        };
-        apply_visuals(ctx, self.dark_mode);
+        self.sync_visuals(ctx);
         if sync_browser_hash {
             write_location_hash(tab.hash());
             self.last_hash = tab.hash().to_owned();
+        }
+    }
+
+    fn sync_visuals(&mut self, ctx: &Context) {
+        self.dark_mode = match self.active_tab {
+            StudioTab::Mindmap => self.mindmap.editor.dark,
+            StudioTab::Study => self.study.dark,
+            StudioTab::Shader | StudioTab::Stress => true,
+        };
+        if ctx.global_style().visuals.dark_mode != self.dark_mode {
+            apply_visuals(ctx, self.dark_mode);
         }
     }
 }
@@ -111,32 +126,13 @@ impl eframe::App for StudioApp {
             }
         }
 
-        // Enforce active scene visuals so browser `prefers-color-scheme: light` never overrides
-        // dark-studio `#shader` or `#stress` when opened directly via deep link.
-        let want_dark = match self.active_tab {
-            StudioTab::Study => self.study.dark,
-            StudioTab::Shader | StudioTab::Stress => true,
-        };
-        self.dark_mode = want_dark;
-        if ctx.global_style().visuals.dark_mode != want_dark {
-            apply_visuals(&ctx, want_dark);
-        }
+        self.sync_visuals(&ctx);
 
-        // Ctrl/Cmd+F focuses search hint in Study or Shader scenes.
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
-            match self.active_tab {
-                StudioTab::Study => {
-                    self.study.status =
-                        "Tip: type in the Search box in the toolbar to filter cards live."
-                            .to_owned();
-                }
-                StudioTab::Shader => {
-                    self.shader.status =
-                        "Tip: type in the Find box in the toolbar to emphasize shader nodes."
-                            .to_owned();
-                }
-                StudioTab::Stress => {}
-            }
+        if self.active_tab == StudioTab::Shader
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F))
+        {
+            self.shader.status =
+                "Tip: type in the Find box in the toolbar to emphasize shader nodes.".to_owned();
         }
 
         Panel::top("jellyflow-studio-top").show(ui, |ui| {
@@ -145,7 +141,12 @@ impl eframe::App for StudioApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(RichText::new("Jellyflow Studio").size(15.0));
                     ui.separator();
-                    for tab in [StudioTab::Study, StudioTab::Shader, StudioTab::Stress] {
+                    for tab in [
+                        StudioTab::Mindmap,
+                        StudioTab::Study,
+                        StudioTab::Shader,
+                        StudioTab::Stress,
+                    ] {
                         if ui
                             .selectable_label(self.active_tab == tab, tab.label())
                             .clicked()
@@ -186,6 +187,7 @@ impl eframe::App for StudioApp {
             }
 
             match self.active_tab {
+                StudioTab::Mindmap => self.mindmap.ui_toolbar(ui),
                 StudioTab::Study => self.study.ui_toolbar(ui),
                 StudioTab::Shader => self.shader.ui_toolbar(ui),
                 StudioTab::Stress => self.stress.ui_toolbar(ui),
@@ -193,9 +195,11 @@ impl eframe::App for StudioApp {
             ui.add_space(2.0);
         });
 
+        self.sync_visuals(&ctx);
         Panel::bottom("jellyflow-studio-status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let status = match self.active_tab {
+                    StudioTab::Mindmap => &self.mindmap.editor.status,
                     StudioTab::Study => &self.study.status,
                     StudioTab::Shader => &self.shader.status,
                     StudioTab::Stress => &self.stress.status,
@@ -217,6 +221,7 @@ impl eframe::App for StudioApp {
         CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| match self.active_tab {
+                StudioTab::Mindmap => self.mindmap.ui_canvas(&ctx, ui),
                 StudioTab::Study => self.study.ui_canvas(&ctx, ui),
                 StudioTab::Shader => self.shader.ui_canvas(&ctx, ui),
                 StudioTab::Stress => self.stress.ui_canvas(ui),
@@ -288,11 +293,12 @@ mod tests {
 
     #[test]
     fn hash_routing_maps_all_demo_scenes() {
-        assert_eq!(StudioTab::from_hash(""), StudioTab::Study);
+        assert_eq!(StudioTab::from_hash(""), StudioTab::Mindmap);
+        assert_eq!(StudioTab::from_hash("#mindmap"), StudioTab::Mindmap);
         assert_eq!(StudioTab::from_hash("#study"), StudioTab::Study);
         assert_eq!(StudioTab::from_hash("#shader"), StudioTab::Shader);
         assert_eq!(StudioTab::from_hash("#stress"), StudioTab::Stress);
-        assert_eq!(StudioTab::from_hash("#UNKNOWN"), StudioTab::Study);
+        assert_eq!(StudioTab::from_hash("#unknown"), StudioTab::Mindmap);
     }
 
     #[test]
