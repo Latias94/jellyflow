@@ -6,8 +6,8 @@ use egui::{
 };
 use jellyflow::{
     AxisSize, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize,
-    ContextMenuRequest, DropIntent, DropPreview, EmphasisMode, FramePlan, GraphCommandTarget,
-    GraphId, GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset,
+    ContextMenuRequest, DocumentKey, DropIntent, DropPreview, EmphasisMode, FramePlan,
+    GraphCommandTarget, GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset,
     InteractionPresentation, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
     PortMeasurement, RevealOptions, RevealPlan, RevealRestore, RevealTarget, SceneSettings,
     ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark, ViewportTransform,
@@ -149,7 +149,7 @@ pub struct FlowCanvasState {
     pub reduce_motion: bool,
     input: NativeInput,
     pending_motion_events: Vec<CanvasEvent>,
-    last_document: Option<(GraphId, Option<u64>)>,
+    last_document: Option<DocumentKey>,
     last_viewport_rect: Option<Rect>,
     minimap_bounds: Option<ViewRect>,
     viewport_settle_delay: Duration,
@@ -724,7 +724,8 @@ impl FlowCanvasState {
             .last_viewport_rect
             .map(|prev| ViewSize::new(prev.width(), prev.height()));
         self.last_viewport_rect = Some(rect);
-        let document = (target.source_id(), target.instance_id());
+        let document = target.document_key();
+        let canvas_id = response.id.with((ui.ctx().viewport_id(), document));
         self.engine.sync(target);
         if self
             .last_document
@@ -768,7 +769,7 @@ impl FlowCanvasState {
             projection,
             is_viewport_moving: viewport_moving,
             suppress_text: input.suppress_text,
-            canvas_id: response.id,
+            canvas_id,
         };
         // Measure intrinsic anchored cards before mounting their widgets at the final top-left.
         // Offscreen measurements can also bring a card into the viewport on this pass.
@@ -804,7 +805,7 @@ impl FlowCanvasState {
             projection,
             is_viewport_moving: viewport_moving,
             suppress_text: input.suppress_text,
-            canvas_id: response.id,
+            canvas_id,
         };
         let mut widgets = WidgetRegions::default();
         let mut measurements = Vec::new();
@@ -878,6 +879,7 @@ impl FlowCanvasState {
                     zoom: frame.viewport.zoom,
                     viewport: frame.viewport,
                     node_rect: projection.screen_rect(item.screen_rect()),
+                    hovered_slot: frame.hovered_adornment_slot(item.id),
                     hull_top_right: frame
                         .container_hull(item.id)
                         .and_then(|hull| projection.canvas(hull.top_right_anchor())),
@@ -896,11 +898,11 @@ impl FlowCanvasState {
             }
         }
         painter.extend(backdrop);
-        let edge_slot = insert_backdrop_art(&painter, backdrop_art_slot, edge_slot, first_art);
+        insert_backdrop_art(&painter, backdrop_art_slot, first_art);
         painter.extend(foreground);
         let mut overlays = OverlayPainter {
             ui,
-            canvas_id: response.id,
+            canvas_id,
             projection,
             engine: &mut self.engine,
             widgets: &mut widgets,
@@ -987,7 +989,7 @@ impl FlowCanvasState {
                 {
                     let bounds = Rect::from_center_size(center, Vec2::splat(12.0));
                     let branch =
-                        ui.interact(bounds, response.id.with(item.view_edge), Sense::hover());
+                        ui.interact(bounds, canvas_id.with(item.view_edge), Sense::hover());
                     branch.widget_info(|| {
                         WidgetInfo::labeled(
                             Role::Group,
@@ -1136,57 +1138,84 @@ impl FlowCanvasState {
     }
 }
 
-// Move late backdrop drawing into its reserved position. Moving whole entries
-// preserves nested clips and post-tessellation transforms from the host painter.
+// Only FullOutput is free of live ShapeIdx references. Move multi-clip art
+// there, after egui has finished updating foreground widgets and text ranges.
+#[derive(Default)]
+struct BackdropOrder;
+
+struct BackdropRange {
+    offset: usize,
+    count: usize,
+}
+
+impl egui::Plugin for BackdropOrder {
+    fn debug_name(&self) -> &'static str {
+        "Jellyflow backdrop order"
+    }
+
+    fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
+        let shapes = &mut output.shapes;
+        for i in 0..shapes.len() {
+            if let Shape::Callback(marker) = &shapes[i].shape
+                && let Some(&BackdropRange { offset, count }) = marker.callback.downcast_ref()
+            {
+                shapes[i].shape = Shape::Noop;
+                shapes[i..i + offset + count].rotate_right(count);
+            }
+        }
+    }
+}
+
 fn insert_backdrop_art(
     painter: &egui::Painter,
     slot: egui::layers::ShapeIdx,
-    edge: egui::layers::ShapeIdx,
     first: egui::layers::ShapeIdx,
-) -> egui::layers::ShapeIdx {
+) {
     use egui::layers::ShapeIdx;
-    painter.ctx().graphics_mut(|graphics| {
+    let range = painter.ctx().graphics_mut(|graphics| {
         let list = graphics.entry(painter.layer_id());
         let end = list.next_idx().0;
-        let count = end - first.0;
-        if count == 0 {
-            return edge;
+        {
+            let mut entries = list.all_entries().skip(first.0);
+            let first_entry = entries.next()?;
+            if entries.any(|entry| {
+                entry.clip_rect != first_entry.clip_rect
+                    || entry.transform_after_tessellation
+                        != first_entry.transform_after_tessellation
+            }) {
+                return Some(BackdropRange {
+                    offset: first.0 - slot.0,
+                    count: end - first.0,
+                });
+            }
         }
-        let mut art = Vec::with_capacity(count);
+        // A single clip fits in the reserved slot, without a post-pass move.
+        let mut art = Vec::with_capacity(end - first.0);
         for i in first.0..end {
             list.mutate_shape(ShapeIdx(i), |entry| {
-                art.push(std::mem::replace(
-                    entry,
-                    egui::epaint::ClippedShape::new(Rect::NOTHING, Shape::Noop),
-                ));
+                art.push(std::mem::replace(&mut entry.shape, Shape::Noop));
             });
         }
-        // A single clip can occupy the reserved slot without moving any native
-        // widget's ShapeIdx (egui may still update selected text at end of pass).
-        if art.iter().all(|entry| {
-            entry.clip_rect == art[0].clip_rect
-                && entry.transform_after_tessellation == art[0].transform_after_tessellation
-        }) {
-            let mut entry = art.remove(0);
-            if !art.is_empty() {
-                entry.shape = Shape::Vec(
-                    std::iter::once(entry.shape)
-                        .chain(art.into_iter().map(|e| e.shape))
-                        .collect(),
-                );
-            }
-            list.mutate_shape(slot, |reserved| *reserved = entry);
-            return edge;
-        }
-        // Shape::Vec cannot represent distinct clips. Retain the complete entries
-        // in that case, moving the edge slot along with the foreground.
-        for i in slot.0..end {
-            list.mutate_shape(ShapeIdx(i), |entry| {
-                std::mem::swap(entry, &mut art[(i - slot.0) % count])
-            });
-        }
-        ShapeIdx(edge.0 + count)
-    })
+        let mut entry = egui::epaint::ClippedShape::new(Rect::NOTHING, Shape::Noop);
+        list.mutate_shape(first, |source| std::mem::swap(source, &mut entry));
+        entry.shape = if art.len() == 1 {
+            art.pop().unwrap()
+        } else {
+            Shape::Vec(art)
+        };
+        list.mutate_shape(slot, |reserved| *reserved = entry);
+        None
+    });
+    if let Some(range) = range {
+        painter.ctx().plugin_or_default::<BackdropOrder>();
+        painter.set(
+            slot,
+            Shape::Callback(egui::PaintCallback {
+                rect: painter.clip_rect(),
+                callback: std::sync::Arc::new(range),
+            }),
+        );
+    }
 }
 
 impl OverlayPainter<'_> {
@@ -1236,26 +1265,29 @@ impl OverlayPainter<'_> {
             }
             let rect = clamp_overlay(Rect::from_center_size(center, size), projection.rect, 4.0);
             context.rect = rect;
-            let id = self.canvas_id.with((
-                "edge-label",
-                source.source_id(),
-                item.edge,
-                item.label_index,
-            ));
+            let id = self
+                .canvas_id
+                .with(("edge-label", item.edge, item.label_index));
             let Some(mut child) = self.overlay_ui(id, rect) else {
                 hits.push_label(item.edge, item.label_index, None);
                 continue;
             };
             // An observer alone must not claim the overlay rectangle.
             let layer = child.layer_id();
-            let paint_position = || {
-                self.ui
-                    .ctx()
-                    .graphics(|g| g.get(layer).map(|list| list.next_idx()))
-            };
-            let before = paint_position();
+            child.style_mut().interaction.selectable_labels = false;
+            let before = child
+                .ctx()
+                .graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0));
             (overlay.render)(&mut child, source, context);
-            let painted = before != paint_position();
+            let painted = child.ctx().graphics(|g| {
+                g.get(layer).is_some_and(|list| {
+                    list.all_entries().skip(before).any(|entry| {
+                        entry
+                            .clip_rect
+                            .intersects(entry.shape.visual_bounding_rect())
+                    })
+                })
+            });
             let interactive = self.track_label_widgets(&child);
             let raw = (painted || interactive).then(|| projection.local_rect(rect));
             hits.push_label(item.edge, item.label_index, raw);
@@ -1282,7 +1314,7 @@ impl OverlayPainter<'_> {
                 let rect = widget.interact_rect.intersect(clip);
                 if widget.enabled && widget.sense.interactive() && rect.is_positive() {
                     interactive = true;
-                    self.widgets.push(rect, Some(widget.id), false);
+                    self.widgets.push(rect, Some(widget.id), None);
                 }
             }
             interactive
@@ -1439,12 +1471,6 @@ impl CardRenderer<'_> {
         let zoom = projection.viewport.zoom.max(0.001);
         let compatibility = |port| self.engine.port_compatibility(source, port);
         let mut ctx = NodeRenderContext {
-            text_scope: self.canvas_id.with((
-                "selectable",
-                ui.ctx().viewport_id(),
-                source.source_id(),
-                source.instance_id(),
-            )),
             item: *item,
             zoom,
             viewport: projection.viewport,
@@ -1468,7 +1494,8 @@ impl CardRenderer<'_> {
             widgets: WidgetRegions::default(),
             accessible_label: None,
             port_enabled: &|port| {
-                !source.policy().is_read_only()
+                item.lod != NodeLod::Overview
+                    && !source.policy().is_read_only()
                     && matches!(
                         self.engine.tool_mode(),
                         ToolMode::Select | ToolMode::Connect
@@ -1493,10 +1520,7 @@ impl CardRenderer<'_> {
             ),
         );
         let mut builder = UiBuilder::new()
-            .id_salt(
-                self.canvas_id
-                    .with(("node", source.source_id(), item.id, sizing_pass)),
-            )
+            .id_salt(self.canvas_id.with(("node", item.id, sizing_pass)))
             .max_rect(child_rect);
         if sizing_pass {
             builder = builder.sizing_pass().invisible();
@@ -1591,7 +1615,7 @@ impl OverlayPainter<'_> {
                 self.projection.local_rect(clip),
                 owner,
             ),
-            OverlayInput::Child => self.widgets.push(clip, None, false),
+            OverlayInput::Child => self.widgets.push(clip, None, None),
         }
         (overlay.render)(&mut child, source, context);
     }

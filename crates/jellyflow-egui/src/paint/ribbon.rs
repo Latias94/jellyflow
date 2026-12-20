@@ -1,6 +1,6 @@
 //! Screen-space stroke tessellation. Measure before clipping so panning does
 //! not change dash phase, taper, or gradient stops.
-use super::{Ink, blend, clip_segment, segment_point};
+use super::{Ink, MAX_VISIBLE_DASHES, blend, clip_segment, segment_point};
 use crate::StrokeCap;
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2};
 
@@ -182,7 +182,6 @@ pub(super) fn paint(
 
 const AA: f32 = 0.65;
 const MAX_HALO_WIDTH_PX: f32 = 64.;
-const MAX_VISIBLE_DASHES: usize = 8192;
 
 // A side of a cross-section, from the solid boundary to the transparent fringe.
 #[derive(Clone, Copy)]

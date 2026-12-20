@@ -479,6 +479,7 @@ fn empty_label_does_not_claim_background_or_card_but_widget_only_label_registers
             raw_frame(if interactive { 0.1 } else { 0. }, vec![]),
             |ui| {
                 let mut label = |ui: &mut egui::Ui, _: &GraphStore, label: EdgeLabelContext| {
+                    ui.painter().add(Shape::Noop);
                     if interactive {
                         ui.interact(label.rect, ui.scope_id().with("hit"), Sense::click());
                     }
@@ -703,6 +704,7 @@ fn final_adornments_and_container_path_use_measured_geometry_without_resizing_th
         let mut clicks = Vec::new();
         let mut calls = Vec::new();
         let mut center = Pos2::ZERO;
+        let mut hovered = false;
         let mut anchor = None;
         let mut expected = None;
         let out = run_frame(&ctx, raw_frame(time, events), |ui| {
@@ -726,6 +728,8 @@ fn final_adornments_and_container_path_use_measured_geometry_without_resizing_th
                         anchor = c.hull_top_right;
                         return;
                     }
+                    hovered = c.is_slot_hovered(42);
+                    assert!(!c.is_slot_hovered(43));
                     assert_eq!(c.node_rect.size(), vec2(140., 80.));
                     art.passive(
                         NodeLayer::Backdrop,
@@ -756,6 +760,7 @@ fn final_adornments_and_container_path_use_measured_geometry_without_resizing_th
             cb.on_paint_layer(&mut paint);
             clicks = canvas.show(ui, &mut store, &mut cb).events;
         });
+        assert_eq!(hovered, time > 0.);
         assert!(anchor.is_some());
         assert_eq!(anchor, expected);
         assert_eq!(calls, [group, node]);
@@ -776,6 +781,7 @@ fn final_adornments_and_container_path_use_measured_geometry_without_resizing_th
         (center, clicks)
     };
     let (pos, _) = step(0., vec![]);
+    step(0.05, vec![Event::PointerMoved(pos)]);
     step(0.1, vec![Event::PointerMoved(pos), button(pos, true)]);
     let (_, events) = step(0.2, vec![button(pos, false)]);
     assert!(
@@ -785,4 +791,79 @@ fn final_adornments_and_container_path_use_measured_geometry_without_resizing_th
     assert_eq!(store.graph().nodes[&node].pos, CanvasPoint::new(180., 130.));
     assert!(canvas.engine.view().selection().is_empty());
     assert!(canvas.set_container_hull(group, None));
+}
+
+#[test]
+fn passive_native_label_selects_edge_without_starting_a_range() {
+    let (mut store, _, edge) = scene(EdgeLabelPlacement::Auto);
+    let mut canvas = FlowCanvasState::default();
+    let ctx = egui::Context::default();
+    let mut step = |time, events| {
+        let mut pos = Pos2::ZERO;
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            ui.style_mut().interaction.selectable_labels = true;
+            let mut label = |ui: &mut egui::Ui, _: &GraphStore, _: EdgeLabelContext| {
+                let r = ui.label("Connection");
+                assert!(!r.sense.interactive());
+                pos = r.rect.center();
+            };
+            let mut draw = card;
+            let mut cb = FlowCanvasCallbacks::new(&mut draw);
+            cb.edge_label = Some(ScreenOverlay::new(vec2(130., 36.), &mut label));
+            canvas.show(ui, &mut store, &mut cb);
+        });
+        pos
+    };
+    let p = step(0., vec![]);
+    step(
+        0.1,
+        vec![Event::PointerMoved(p), button(p, true), button(p, false)],
+    );
+    assert!(canvas.engine.view().selection().edges.contains(&edge));
+}
+
+#[test]
+fn multi_clip_backdrop_preserves_late_foreground_shape_updates() {
+    let mut store = store_with_graph_clipboard();
+    let mut canvas = FlowCanvasState::default();
+    let ctx = egui::Context::default();
+    let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
+        let mut slot = None;
+        let mut draw = |ui: &mut egui::Ui, _: &GraphStore, _: &mut NodeRenderContext<'_>| {
+            slot = Some(ui.painter().add(Shape::Noop));
+            ui.label("foreground");
+        };
+        let mut paint = |p: &egui::Painter, _: &GraphStore, c: &CanvasPaintContext| {
+            if c.layer == CanvasPaintLayer::AboveBackdrop {
+                for (x, color) in [(10., Color32::RED), (50., Color32::GREEN)] {
+                    let rect = Rect::from_min_size(pos2(x, 30.), Vec2::splat(30.));
+                    p.with_clip_rect(rect).rect_filled(rect, 0, color);
+                }
+            }
+        };
+        let mut cb = FlowCanvasCallbacks::new(&mut draw);
+        cb.on_paint_layer(&mut paint);
+        canvas.show(ui, &mut store, &mut cb);
+        ui.painter().set(
+            slot.unwrap(),
+            Shape::circle_filled(pos2(80., 100.), 5., Color32::BLUE),
+        );
+    });
+    let paints: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Rect(r) if [Color32::RED, Color32::GREEN].contains(&r.fill) => {
+                assert_eq!(s.clip_rect, r.rect);
+                Some(r.fill)
+            }
+            Shape::Circle(c) if c.fill == Color32::BLUE => Some(c.fill),
+            Shape::Text(t) if t.galley.text() == "foreground" => Some(Color32::WHITE),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        paints,
+        [Color32::RED, Color32::GREEN, Color32::BLUE, Color32::WHITE]
+    );
 }

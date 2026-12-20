@@ -95,7 +95,6 @@ pub struct NodeRenderContext<'a> {
     pub(crate) is_dragged: bool,
     pub(crate) is_drag_root: bool,
     pub(crate) is_viewport_moving: bool,
-    pub(crate) text_scope: egui::Id,
     pub(crate) suppress_text: bool,
     pub(crate) ports: PortMeasurement,
     pub(crate) widgets: WidgetRegions,
@@ -169,7 +168,7 @@ impl NodeRenderContext<'_> {
     /// sliders, inline editors) so primary clicks/drags inside it interact with the child widget
     /// without selecting or dragging the enclosing node card.
     pub fn nodrag(&mut self, rect: Rect) {
-        self.widgets.push(rect, None, false);
+        self.widgets.push(rect, None, None);
     }
 
     /// Marks the full interactive hit area (`rect | interact_rect`) and widget ID of an egui
@@ -177,7 +176,7 @@ impl NodeRenderContext<'_> {
     /// (`style.interaction.interact_radius`) never leak through to card selection or dragging.
     pub fn nodrag_response(&mut self, response: &Response) {
         self.widgets
-            .push(response.interact_rect, Some(response.id), false);
+            .push(response.interact_rect, Some(response.id), None);
     }
 
     /// Renders a non-selectable label inside a node card so drag-handle regions keep a normal
@@ -189,20 +188,17 @@ impl NodeRenderContext<'_> {
     /// Renders a text region governed by the canvas profile's `TextDragPolicy`. When the engine
     /// grants the gesture to egui, the user can select and copy characters from the label.
     pub fn selectable_text(&mut self, ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
-        // egui extends selection across all labels on the same layer. Keep
-        // the canvas capture widget and the card itself on their original layer.
-        let parent = ui.layer_id();
-        let layer = egui::LayerId::new(parent.order, self.text_scope);
-        ui.ctx().set_sublayer(parent, layer);
         let resp = ui
-            .scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| {
+            .scope(|ui| {
+                ui.style_mut().interaction.multi_widget_text_select = false;
                 ui.add(egui::Label::new(text).selectable(!self.suppress_text))
             })
             .inner;
         if !self.suppress_text && !ui.is_sizing_pass() {
             crate::input::track_selection(&resp);
         }
-        self.widgets.push(resp.interact_rect, Some(resp.id), true);
+        self.widgets
+            .push(resp.interact_rect, Some(resp.id), Some(self.item.id));
         resp
     }
 
@@ -620,6 +616,15 @@ pub struct NodeAdornmentContext {
     pub viewport: ViewportTransform,
     pub node_rect: Rect,
     pub hull_top_right: Option<Pos2>,
+    /// Interactive slot under the pointer on this node, if any.
+    pub hovered_slot: Option<u32>,
+}
+
+impl NodeAdornmentContext {
+    #[must_use]
+    pub const fn is_slot_hovered(&self, slot: u32) -> bool {
+        matches!(self.hovered_slot, Some(hovered) if hovered == slot)
+    }
 }
 
 /// Collects shapes outside native card layout. Slots are local to the node.
