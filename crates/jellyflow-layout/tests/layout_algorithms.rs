@@ -1,3 +1,6 @@
+#[path = "layout_algorithms/timeline.rs"]
+mod timeline;
+
 use std::collections::BTreeMap;
 
 use jellyflow::{

@@ -141,6 +141,8 @@ pub struct LayoutResult {
     pub nodes: Vec<LayoutNodePosition>,
     pub edge_routes: Vec<LayoutEdgeRoute>,
     pub bounds: Option<CanvasRect>,
+    /// Solved bands and ticks for a timeline, in the same canvas frame as the nodes.
+    pub timeline: Option<crate::TimelineGeometry>,
     /// Concrete wing assignments for direct children of each bilateral root.
     pub resolved_sides: BTreeMap<NodeId, BranchSide>,
     /// Containers whose dimensions were computed by the backend.

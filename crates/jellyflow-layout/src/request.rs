@@ -16,6 +16,8 @@ pub enum LayoutAlgorithm {
     Tree(TreeOptions),
     Radial(RadialOptions),
     Freeform(FreeformOptions),
+    /// Shared time axis with measured cards packed into swimlanes.
+    Timeline(TimelineOptions),
     /// Compound layered layout. Requires the `shoal` feature.
     Shoal(ShoalOptions),
     /// Measured card grid. Requires the `shoal` feature.
@@ -247,6 +249,200 @@ impl Default for FreeformOptions {
             node_gap: LayoutSpacing::default().nodesep,
             include_containers: false,
         }
+    }
+}
+
+/// Placement along a shared numeric axis. Non-finite times and reversed spans
+/// on participating nodes return [`crate::LayoutError::InvalidOptions`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TimelinePosition {
+    /// Instantaneous event at a timestamp, year, sequence index, or other coordinate.
+    Point(f64),
+    /// Reserve the track through the inclusive end, keeping the measured card at the start.
+    Span { start: f64, end: f64 },
+    /// Place after the dated range, ordered within the lane without adding a time tick.
+    Undated { relative_order: i64 },
+}
+
+/// Placement metadata for one timeline card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TimelineItemSpec {
+    pub node: NodeId,
+    /// Zero-based swimlane index, independent of document containers.
+    pub lane: usize,
+    pub position: TimelinePosition,
+    /// Lower values sort first for identical intervals or undated orders, then node ID.
+    #[serde(default)]
+    pub tie_break: i64,
+}
+
+impl TimelineItemSpec {
+    #[must_use]
+    pub const fn new(node: NodeId, lane: usize, position: TimelinePosition) -> Self {
+        Self {
+            node,
+            lane,
+            position,
+            tie_break: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_tie_break(mut self, tie_break: i64) -> Self {
+        self.tie_break = tie_break;
+        self
+    }
+}
+
+/// Direction of time and lane stacking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TimelineAxis {
+    /// Time flows rightward and lanes stack downward.
+    #[default]
+    Horizontal,
+    /// Time flows downward and lanes stack rightward.
+    Vertical,
+}
+
+/// Mapping from distinct point and span endpoint values to canvas coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TimelineScale {
+    /// Scale consecutive time differences, then clamp each step to the supplied bounds.
+    Linear {
+        pixels_per_unit: f32,
+        min_step_px: f32,
+        max_gap_px: Option<f32>,
+    },
+    /// Ignore elapsed duration and advance by each column's widest card plus clearance.
+    #[default]
+    Compressed,
+}
+
+/// Timeline placement settings. All distances are in canvas units.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct TimelineOptions {
+    pub axis: TimelineAxis,
+    pub scale: TimelineScale,
+    /// Last entry per node wins. Omitted cards are undated in lane zero, ordered
+    /// by their index in the visible layout input.
+    pub items: Vec<TimelineItemSpec>,
+    /// Minimum lane count, including empty lanes before, between and after cards.
+    pub lane_count: Option<usize>,
+    /// Minimum separation along a track.
+    pub item_gap: f32,
+    /// Separation between parallel tracks in the same lane.
+    pub track_gap: f32,
+    pub lane_gap: f32,
+    /// Horizontal and vertical inset on each side of a lane.
+    pub lane_padding: CanvasSize,
+    pub min_lane_breadth: f32,
+    /// Clearance after the last dated card or span endpoint, at least the item gap.
+    pub undated_gap: f32,
+    /// Offset of the first band for an unscoped, unanchored request.
+    pub margin: CanvasSize,
+    /// Minimum clearance between compressed columns.
+    pub column_gap: f32,
+}
+
+impl Default for TimelineOptions {
+    fn default() -> Self {
+        Self {
+            axis: TimelineAxis::default(),
+            scale: TimelineScale::default(),
+            items: Vec::new(),
+            lane_count: None,
+            item_gap: 28.0,
+            track_gap: 18.0,
+            lane_gap: 32.0,
+            lane_padding: CanvasSize::new(20.0, 20.0),
+            min_lane_breadth: 96.0,
+            undated_gap: 56.0,
+            margin: DEFAULT_MARGIN,
+            column_gap: 48.0,
+        }
+    }
+}
+
+impl TimelineOptions {
+    #[must_use]
+    pub fn with_items(mut self, items: impl IntoIterator<Item = TimelineItemSpec>) -> Self {
+        self.items = items.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_lane_count(mut self, count: usize) -> Self {
+        self.lane_count = Some(count);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_axis(mut self, axis: TimelineAxis) -> Self {
+        self.axis = axis;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_scale(mut self, scale: TimelineScale) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_item_gap(mut self, item_gap: f32) -> Self {
+        self.item_gap = item_gap;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_track_gap(mut self, track_gap: f32) -> Self {
+        self.track_gap = track_gap;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_lane_gap(mut self, lane_gap: f32) -> Self {
+        self.lane_gap = lane_gap;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_lane_padding(mut self, lane_padding: CanvasSize) -> Self {
+        self.lane_padding = lane_padding;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_min_lane_breadth(mut self, min_lane_breadth: f32) -> Self {
+        self.min_lane_breadth = min_lane_breadth;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_undated_gap(mut self, undated_gap: f32) -> Self {
+        self.undated_gap = undated_gap;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_margin(mut self, margin: CanvasSize) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_column_gap(mut self, column_gap: f32) -> Self {
+        self.column_gap = column_gap;
+        self
     }
 }
 
@@ -507,6 +703,11 @@ impl LayoutRequest {
     #[must_use]
     pub fn freeform() -> Self {
         Self::new(LayoutAlgorithm::Freeform(FreeformOptions::default()))
+    }
+
+    #[must_use]
+    pub fn timeline(options: TimelineOptions) -> Self {
+        Self::new(LayoutAlgorithm::Timeline(options))
     }
 
     #[must_use]

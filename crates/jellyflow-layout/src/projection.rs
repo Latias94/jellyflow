@@ -131,6 +131,7 @@ pub(crate) struct Route64 {
 }
 
 pub(crate) struct Placements {
+    pub timeline: Option<crate::timeline::TimelinePlan>,
     pub nodes: Centers,
     pub sizes: HashMap<NodeId, CanvasSize>,
     pub edge_routes: Vec<Route64>,
@@ -141,6 +142,7 @@ pub(crate) struct Placements {
 impl Placements {
     pub fn new(nodes: Centers, frame: CoordinateFrame) -> Self {
         Self {
+            timeline: None,
             nodes,
             sizes: HashMap::new(),
             edge_routes: Vec::new(),
@@ -383,6 +385,7 @@ impl PreparedRun {
             || match &request.algorithm {
                 LayoutAlgorithm::Tree(options) => options.source != TreeSource::BranchHierarchy,
                 LayoutAlgorithm::Radial(options) => options.source != TreeSource::BranchHierarchy,
+                LayoutAlgorithm::Timeline(_) => false,
                 _ => true,
             };
         if need_edges && scoped && source.index_capabilities().node_edges {
@@ -465,6 +468,15 @@ impl PreparedRun {
         }
 
         let shift = anchor.unwrap_or_else(|| match placements.frame {
+            // The first band starts at zero, including padding and leading empty lanes.
+            CoordinateFrame::NormalizeToMargin
+                if placements.timeline.is_some() && (!self.input.scoped || nodes.is_empty()) =>
+            {
+                Point64::new(
+                    f64::from(self.input.margin.width),
+                    f64::from(self.input.margin.height),
+                )
+            }
             CoordinateFrame::NormalizeToMargin if !nodes.is_empty() => {
                 let (x, y) = if self.input.scoped {
                     old_origin
@@ -542,6 +554,10 @@ impl PreparedRun {
             }
         }
         Ok(LayoutResult {
+            timeline: placements
+                .timeline
+                .map(|plan| plan.finish(shift))
+                .transpose()?,
             nodes: nodes_out,
             edge_routes,
             bounds,
@@ -578,6 +594,15 @@ fn placement_options(
             gaps(options.node_gap, 0.0, 0.0),
             CanvasSize::default(),
             options.include_containers,
+        ),
+        LayoutAlgorithm::Timeline(options) => (
+            match options.axis {
+                crate::TimelineAxis::Horizontal => LayoutDirection::LeftToRight,
+                crate::TimelineAxis::Vertical => LayoutDirection::TopToBottom,
+            },
+            gaps(options.item_gap, options.track_gap, options.lane_gap),
+            options.margin,
+            false,
         ),
         LayoutAlgorithm::Shoal(options) => (
             options.direction,

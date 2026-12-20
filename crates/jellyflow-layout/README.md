@@ -6,7 +6,7 @@ geometry that callers can turn into a batch of graph edits.
 
 | Layout request | Cargo feature |
 | --- | --- |
-| `Tree`, `Radial`, `Freeform` | Available in every build |
+| `Tree`, `Radial`, `Freeform`, `Timeline` | Available in every build |
 | `Shoal`, `Grid`, obstacle routing | `shoal` (default) |
 | `Dagre` | `dagre` |
 | `Force` | `force` |
@@ -39,6 +39,13 @@ components without authored branch links. `LayoutScope::Nodes` reflows an
 explicit subset. `LayoutScope::Branches` expands roots through authored branch
 parents. Both keep the subset in its authored coordinate frame. Reuse a
 `LayoutScratch` with `layout_with_scratch` for repeated solves.
+
+Use `LayoutRequest::timeline` with `TimelineOptions::default().with_items(...)` to
+align each card's leading edge to a shared axis. Linear placement scales time
+differences, while compressed placement sizes each column to its widest card.
+Overlapping intervals share a lane on separate tracks. Undated cards follow
+the dated range in relative order. Read `LayoutResult::timeline` for lane
+rectangles, dated ticks, and the optional start of the undated region.
 
 Use `LayoutGeometry::from_view` with a synchronized view to capture canonical
 sizes, exact measured port contacts, and effective fold and focus visibility.

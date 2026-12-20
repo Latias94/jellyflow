@@ -36,6 +36,7 @@ mod result;
 mod routing;
 #[cfg(feature = "shoal")]
 mod shoal;
+mod timeline;
 mod work;
 
 pub use align::{
@@ -47,11 +48,12 @@ pub use geometry::LayoutGeometry;
 pub use request::{
     BilateralBalancePolicy, DagreOptions, ForceOptions, FreeformOptions, GridOptions,
     LayoutAlgorithm, LayoutBudget, LayoutConstraints, LayoutDirection, LayoutRequest, LayoutScope,
-    LayoutSpacing, RadialOptions, ShoalOptions, TreeForestPolicy, TreeMode, TreeOptions,
-    TreeSource,
+    LayoutSpacing, RadialOptions, ShoalOptions, TimelineAxis, TimelineItemSpec, TimelineOptions,
+    TimelinePosition, TimelineScale, TreeForestPolicy, TreeMode, TreeOptions, TreeSource,
 };
 pub use result::{LayoutApplyOptions, LayoutEdgeRoute, LayoutNodePosition, LayoutResult};
 pub use routing::{EdgeRouteRequest, EdgeRouteResult, route_edges};
+pub use timeline::{TimelineBand, TimelineGeometry, TimelineLaneBand, compute_timeline_bands};
 
 use jellyflow::{GraphSource, NodeId};
 
@@ -120,6 +122,9 @@ pub fn layout_with_scratch<S: GraphSource + ?Sized>(
             )
         }),
         LayoutAlgorithm::Freeform(_) => solve_layout(source, request, freeform::run),
+        LayoutAlgorithm::Timeline(options) => solve_layout(source, request, |input, work| {
+            timeline::run(input, options, work)
+        }),
         #[cfg(feature = "shoal")]
         LayoutAlgorithm::Shoal(options) => solve_layout(source, request, |input, work| {
             scratch.shoal.solve(input, options, work)
