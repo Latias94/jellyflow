@@ -30,9 +30,10 @@ pub enum CanvasPaintLayer {
 }
 
 /// Frame context passed to a [`CanvasLayerPainter`] during painting.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasPaintContext {
+    pub(crate) frame: Rc<jellyflow::FramePlan>,
     pub layer: CanvasPaintLayer,
     /// Canvas bounds in window-local logical pixels.
     pub bounds: Bounds<Pixels>,
@@ -44,6 +45,12 @@ pub struct CanvasPaintContext {
 }
 
 impl CanvasPaintContext {
+    /// Live hull including this frame's drag, resize and layout previews.
+    #[must_use]
+    pub fn container_hull(&self, node: NodeId) -> Option<&jellyflow::RoundedHull> {
+        self.frame.container_hull(node)
+    }
+
     #[must_use]
     pub const fn layer(&self) -> CanvasPaintLayer {
         self.layer
@@ -327,6 +334,37 @@ where
     Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())
 }
 
+/// A separately measured element mounted on the final card border.
+/// Only foreground elements participate in canvas hit testing.
+pub struct NodeAdornment {
+    pub slot: u32,
+    pub placement: jellyflow::AdornmentPlacement,
+    pub layer: jellyflow::NodeLayer,
+    pub interactive: bool,
+    pub element: AnyElement,
+}
+
+/// Final geometry of a visible card. Check item.lod to omit details at low zoom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct NodeAdornmentContext {
+    pub item: NodeLayoutItem,
+    pub zoom: f32,
+    pub viewport: ViewportTransform,
+    pub hull_top_right: Option<ViewPoint>,
+}
+
+pub type NodeAdornmentRenderer<S> =
+    Rc<dyn Fn(&Entity<S>, &NodeAdornmentContext, &mut Window, &mut App) -> Vec<NodeAdornment>>;
+
+#[must_use]
+pub fn node_adornment_renderer<S: 'static>(
+    render: impl Fn(&Entity<S>, &NodeAdornmentContext, &mut Window, &mut App) -> Vec<NodeAdornment>
+    + 'static,
+) -> NodeAdornmentRenderer<S> {
+    Rc::new(render)
+}
+
 /// Per-frame context passed to an optional [`EdgeLabelRenderer`] for every visible edge label
 /// anchor resolved after Phase B post-flush routing.
 #[derive(Debug, Clone, PartialEq)]
@@ -597,6 +635,8 @@ pub struct EdgeStyle {
     pub target_backoff_px: f32,
     /// `Some(Some((dash_px, gap_px)))` forces dashed, `Some(None)` forces solid, `None` keeps default.
     pub dash: Option<Option<(f32, f32)>>,
+    /// Clear the stroke under measured labels, with extra space in logical pixels.
+    pub label_knockout_padding_px: Option<f32>,
     /// Enables smooth marching-dash flow animation along the wire.
     pub animated: bool,
     /// Flow animation speed in screen pixels per second (default `36.0`).
@@ -621,6 +661,7 @@ impl Default for EdgeStyle {
             source_backoff_px: 0.0,
             target_backoff_px: 0.0,
             dash: None,
+            label_knockout_padding_px: None,
             animated: false,
             animation_speed_px_per_sec: 36.0,
         }
@@ -628,6 +669,14 @@ impl Default for EdgeStyle {
 }
 
 impl EdgeStyle {
+    /// Negative or non-finite padding disables knockout.
+    #[must_use]
+    pub fn with_label_knockout(mut self, padding_px: f32) -> Self {
+        self.label_knockout_padding_px =
+            (padding_px.is_finite() && padding_px >= 0.).then_some(padding_px);
+        self
+    }
+
     #[must_use]
     pub const fn with_taper(mut self, start_width_px: f32, end_width_px: f32) -> Self {
         self.stroke_width = Some(start_width_px);

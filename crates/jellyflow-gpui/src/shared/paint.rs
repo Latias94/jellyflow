@@ -8,10 +8,10 @@ use crate::backend::{
 };
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, BranchSide, CanvasPoint, CanvasRect, CanvasView, DropIntent,
-    DropPreview, EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgePaintPlan,
-    EdgePath, EdgePathAnchor, ForkTrunkPaintItem, FramePlan, GraphSource, HitTarget,
+    DropPreview, EdgeFlattenOptions, EdgeId, EdgeKind, EdgeMarkerKind, EdgePaintItem,
+    EdgePaintPlan, EdgePath, EdgePathAnchor, ForkTrunkPaintItem, FramePlan, GraphSource, HitTarget,
     InteractionPresentation, MiniMapOptions, MiniMapProjection, NodeEmphasis, NodeId, PathCommand,
-    SummaryBracketPaintItem, ViewEdgeId, ViewPoint, ViewSize, ViewportTransform,
+    SummaryBracketPaintItem, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
     build_minimap_scene, flatten_edge_path,
 };
 use rustc_hash::FxHashMap;
@@ -393,7 +393,7 @@ fn fork_path(
             continue;
         };
         let length = screen_length(a, b);
-        visible_runs(&[(a, b, length)], clip, None, 0., |run| {
+        visible_runs(&[(a, b, length)], clip, None, 0., 0., |run| {
             ribbon_runs(
                 run,
                 StrokeCap::Round,
@@ -426,6 +426,7 @@ pub(super) fn paint_edges(
     presentation: &InteractionPresentation,
     appearance: &CanvasAppearance,
     resolved_styles: &ResolvedEdgeStyles,
+    label_rects: &FxHashMap<EdgeId, Vec<ViewRect>>,
     edge_anim_phase: f32,
     window: &mut Window,
 ) -> bool {
@@ -455,7 +456,7 @@ pub(super) fn paint_edges(
             }
         },
     );
-    let mut paint = |path: &EdgePath, state, style| {
+    let mut paint = |path: &EdgePath, state, style, labels: &[ViewRect]| {
         let (wire, animated) = styled_wire(
             state,
             style,
@@ -464,12 +465,23 @@ pub(super) fn paint_edges(
             base_width,
             edge_anim_phase,
         );
-        any_animated |= wire.paint(bounds, viewport, path, window) && animated;
+        any_animated |= wire.paint(bounds, viewport, path, labels, window) && animated;
     };
     for (elevated, edges) in [(false, &plan.resting_edges), (true, &plan.elevated_edges)] {
         for item in edges {
             if let Some(path) = item.path.path(view) {
-                paint(path, StrokeState::edge(item, presentation), style(item));
+                let labels = match item.view_edge {
+                    ViewEdgeId::Authored(id) => {
+                        label_rects.get(&id).map(Vec::as_slice).unwrap_or_default()
+                    }
+                    ViewEdgeId::Structural(_) => &[],
+                };
+                paint(
+                    path,
+                    StrokeState::edge(item, presentation),
+                    style(item),
+                    labels,
+                );
             }
         }
         for item in &plan.summary_brackets {
@@ -481,7 +493,7 @@ pub(super) fn paint_edges(
                     .get(&item.summary_node)
                     .copied()
                     .unwrap_or_default();
-                paint(&item.path, StrokeState::bracket(item), style);
+                paint(&item.path, StrokeState::bracket(item), style, &[]);
             }
         }
     }
@@ -693,6 +705,75 @@ fn edge_intersects_bounds(
     screen_bounds.intersects(&bounds)
 }
 
+impl crate::CanvasPaintContext {
+    /// Paint world-space commands with stroke width and dash lengths in logical pixels.
+    pub fn paint_path_commands(
+        &self,
+        commands: &[PathCommand],
+        fill: Option<Hsla>,
+        stroke: Option<(Hsla, f32)>,
+        dash: Option<(f32, f32)>,
+        window: &mut Window,
+    ) {
+        let paint = |mut builder: PathBuilder, color, window: &mut Window| {
+            append_commands(&mut builder, commands, |p| self.canvas_to_window(p));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        };
+        if let Some(color) = fill {
+            paint(PathBuilder::fill(), color, window);
+        }
+        if let Some((color, width)) = stroke
+            && width.is_finite()
+            && width > 0.
+        {
+            let mut builder = stroke_builder(width, StrokeCap::Round);
+            if let Some((d, g)) = dash
+                && d.is_finite()
+                && g.is_finite()
+                && d > 0.
+                && g > 0.
+            {
+                builder = builder.dash_array(&[px(d), px(g)]);
+            }
+            paint(builder, color, window);
+        }
+    }
+}
+
+fn append_commands(
+    builder: &mut PathBuilder,
+    commands: &[PathCommand],
+    project: impl Fn(CanvasPoint) -> Option<ScreenPoint>,
+) {
+    for cmd in commands {
+        match *cmd {
+            PathCommand::MoveTo(p) => {
+                if let Some(p) = project(p) {
+                    builder.move_to(p)
+                }
+            }
+            PathCommand::LineTo(p) => {
+                if let Some(p) = project(p) {
+                    builder.line_to(p)
+                }
+            }
+            PathCommand::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                if let (Some(a), Some(b), Some(c)) =
+                    (project(control1), project(control2), project(to))
+                {
+                    builder.cubic_bezier_to(c, a, b)
+                }
+            }
+        }
+    }
+}
+
 fn stroke_builder(width: f32, cap: StrokeCap) -> PathBuilder {
     PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
         line_width: width,
@@ -748,6 +829,55 @@ fn screen_segments(
     Some(segments)
 }
 
+// Keep distances relative to the entire wire. Holes must not restart taper, color or dash phase.
+struct KnockoutStroke {
+    total: f64,
+    spans: Vec<(f64, Vec<ScreenSegment>)>,
+}
+
+impl KnockoutStroke {
+    fn new(origin: ScreenPoint, segments: &[ScreenSegment], rects: &[ViewRect]) -> Self {
+        let local = |p: ScreenPoint| ViewPoint::new(p.x.as_f32(), p.y.as_f32());
+        let mut total = 0.;
+        let mut spans = Vec::new();
+        // A MoveTo discontinuity must never acquire a connecting segment.
+        for chain in segments.chunk_by(|a, b| a.1 == b.0) {
+            let mut points = vec![local(chain[0].0)];
+            let mut distances = vec![total as f32];
+            for &(_, end, len) in chain {
+                total += len;
+                points.push(local(end));
+                distances.push(total as f32);
+            }
+            for (points, distances) in
+                jellyflow::knockout_polyline_spans(&points, &distances, rects)
+            {
+                let span = points
+                    .windows(2)
+                    .zip(distances.windows(2))
+                    .map(|(p, d)| {
+                        (
+                            view_to_window(origin, p[0]),
+                            view_to_window(origin, p[1]),
+                            f64::from(d[1]) - f64::from(d[0]),
+                        )
+                    })
+                    .collect();
+                spans.push((f64::from(distances[0]), span));
+            }
+        }
+        Self { total, spans }
+    }
+
+    fn intersects(&self, clip: Bounds<Pixels>) -> bool {
+        self.spans.iter().any(|(_, segments)| {
+            segments
+                .iter()
+                .any(|&(a, b, _)| clip_segment_to_bounds(a, b, clip).is_some())
+        })
+    }
+}
+
 impl Wire {
     fn radius_at(&self, distance: f64, total: f64, extra: f32) -> f32 {
         let end = self.end_width.unwrap_or(self.width);
@@ -767,6 +897,7 @@ impl Wire {
         bounds: Bounds<Pixels>,
         viewport: ViewportTransform,
         path: &EdgePath,
+        labels: &[ViewRect],
         window: &mut Window,
     ) -> bool {
         let cap = self.style.line_cap.unwrap_or_default();
@@ -786,7 +917,36 @@ impl Wire {
             path
         };
         let max_width = self.width.max(self.end_width.unwrap_or_default());
-        let visible = edge_intersects_bounds(bounds, viewport, path, max_width);
+        let halo_width = self.halo().map_or(0., |halo| halo.width_px);
+        let half_width = max_width * 0.5;
+        let allowance = if cap == StrokeCap::Butt {
+            0.
+        } else {
+            half_width
+        };
+        let knockout = self
+            .style
+            .label_knockout_padding_px
+            .filter(|pad| !labels.is_empty() && pad.is_finite() && *pad >= 0.)
+            .map(|pad| {
+                let margin = pad + half_width + halo_width + allowance + 1.;
+                let rects: Vec<_> = labels
+                    .iter()
+                    .map(|r| {
+                        ViewRect::new(
+                            ViewPoint::new(r.origin.x - margin, r.origin.y - margin),
+                            ViewSize::new(r.size.width + 2. * margin, r.size.height + 2. * margin),
+                        )
+                    })
+                    .collect();
+                let segments =
+                    screen_segments(Point::default(), viewport, path).unwrap_or_default();
+                KnockoutStroke::new(bounds.origin, &segments, &rects)
+            });
+        let visible = knockout.as_ref().map_or_else(
+            || edge_intersects_bounds(bounds, viewport, path, max_width),
+            |stroke| stroke.intersects(bounds.dilate(px((max_width + halo_width) * 0.5))),
+        );
         let source = self.style.source_marker.unwrap_or(self.source_marker);
         let target = self.style.target_marker.unwrap_or(self.target_marker);
         let endpoint = |anchor| {
@@ -814,7 +974,8 @@ impl Wire {
                 canvas_to_window(bounds.origin, viewport, p).is_some_and(|pt| safe.contains(&pt))
             };
             let ribbon = self.end_width.is_some() || gradient.is_some();
-            let native = !ribbon
+            let native = knockout.is_none()
+                && !ribbon
                 && (dash.is_none()
                     || (phase == 0.0
                         && path.commands.iter().all(|cmd| match *cmd {
@@ -834,55 +995,37 @@ impl Wire {
                 if let Some((d, g)) = dash {
                     builder = builder.dash_array(&[px(d), px(g)]);
                 }
-                let project = |p| canvas_to_window(bounds.origin, viewport, p);
-                for cmd in &path.commands {
-                    match *cmd {
-                        PathCommand::MoveTo(p) => {
-                            if let Some(p) = project(p) {
-                                builder.move_to(p)
-                            }
-                        }
-                        PathCommand::LineTo(p) => {
-                            if let Some(p) = project(p) {
-                                builder.line_to(p)
-                            }
-                        }
-                        PathCommand::CubicTo {
-                            control1,
-                            control2,
-                            to,
-                        } => {
-                            if let (Some(a), Some(b), Some(c)) =
-                                (project(control1), project(control2), project(to))
-                            {
-                                builder.cubic_bezier_to(c, a, b)
-                            }
-                        }
-                    }
-                }
-            } else {
-                let Some(segments) = screen_segments(bounds.origin, viewport, path) else {
-                    return;
-                };
-                let clip = bounds.dilate(px((max_width + extra).clamp(64., MAX_STROKE_WIDTH_PX)));
-                let total: f64 = segments.iter().map(|s| s.2).sum();
-                visible_runs(&segments, clip, dash, phase, |run| {
-                    if ribbon {
-                        let radius = |d| self.radius_at(d, total, extra);
-                        ribbon_runs(run, cap, radius, |sections| {
-                            if let Some(dst) = gradient {
-                                paint_gradient(sections, total, color, dst, window);
-                            } else {
-                                builder.add_polygon(&ribbon_outline(sections), true);
-                            }
-                        });
-                    } else {
-                        builder.move_to(run[0].0);
-                        for &(p, _) in &run[1..] {
-                            builder.line_to(p);
-                        }
-                    }
+                append_commands(&mut builder, &path.commands, |p| {
+                    canvas_to_window(bounds.origin, viewport, p)
                 });
+            } else {
+                let clip = bounds.dilate(px((max_width + extra).clamp(64., MAX_STROKE_WIDTH_PX)));
+                let mut draw = |segments: &[ScreenSegment], offset, total| {
+                    visible_runs(segments, clip, dash, phase, offset, |run| {
+                        if ribbon {
+                            let radius = |d| self.radius_at(d, total, extra);
+                            ribbon_runs(run, cap, radius, |sections| {
+                                if let Some(dst) = gradient {
+                                    paint_gradient(sections, total, color, dst, window);
+                                } else {
+                                    builder.add_polygon(&ribbon_outline(sections), true);
+                                }
+                            });
+                        } else {
+                            builder.move_to(run[0].0);
+                            for &(p, _) in &run[1..] {
+                                builder.line_to(p);
+                            }
+                        }
+                    });
+                };
+                if let Some(knockout) = &knockout {
+                    for (offset, span) in &knockout.spans {
+                        draw(span, *offset, knockout.total);
+                    }
+                } else if let Some(segments) = screen_segments(bounds.origin, viewport, path) {
+                    draw(&segments, 0., segments.iter().map(|s| s.2).sum());
+                }
             }
             if gradient.is_none()
                 && let Ok(built) = builder.build()
@@ -998,10 +1141,10 @@ fn visible_runs(
     clip: Bounds<Pixels>,
     dash: Option<(f32, f32)>,
     phase: f64,
+    mut dist: f64,
     mut emit: impl FnMut(&[(ScreenPoint, f64)]),
 ) {
     let mut run = Vec::new();
-    let mut dist = 0.0;
     let mut remaining_dashes = MAX_VISIBLE_DASHES;
     for &(a, b, len) in segments {
         if let Some((t0, t1)) = clip_segment_to_bounds(a, b, clip) {
@@ -1538,18 +1681,14 @@ fn paint_marker(
 }
 
 /// Paints interactive overlays on top of cards: handles, connection wire, guides, marquee, lasso,
-/// knife cut stroke, semantic drop preview, and the minimap.
+/// knife cut stroke and semantic drop preview.
 ///
 /// Returns `true` when an active visible connection preview wire requested flow animation.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
+pub(crate) fn paint_overlays(
     bounds: Bounds<Pixels>,
-    source: &S,
-    view: &CanvasView,
     frame: &FramePlan,
     appearance: &CanvasAppearance,
     preview_style: Option<EdgeStyle>,
-    minimap_styles: &FxHashMap<NodeId, MiniMapNodeStyle>,
     edge_anim_phase: f32,
     show_drop_preview: bool,
     window: &mut Window,
@@ -1638,7 +1777,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
             target_marker: EdgeMarkerKind::None,
             target_marker_backoff: 0.0,
         }
-        .paint(bounds, viewport, path, window)
+        .paint(bounds, viewport, path, &[], window)
             && animated;
     }
 
@@ -1840,19 +1979,6 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         );
     }
 
-    if let Some(projection) = frame.minimap_projection {
-        paint_minimap(
-            bounds,
-            source,
-            view,
-            presentation,
-            frame.viewport_size,
-            projection,
-            appearance,
-            minimap_styles,
-            window,
-        );
-    }
     preview_animated
 }
 
@@ -2218,7 +2344,7 @@ fn paint_canvas_box(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_minimap<S: GraphSource + ?Sized>(
+pub(super) fn paint_minimap<S: GraphSource + ?Sized>(
     bounds: Bounds<Pixels>,
     source: &S,
     view: &CanvasView,
