@@ -7,7 +7,7 @@ use jellyflow_layout::{
 pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
     let mut g = Document::new();
     let mut add = |stage: &str, card: Card, group: Option<NodeId>| {
-        let mut node = card.at(rect(0., 0., 206., 202.));
+        let mut node = card.at(rect(0., 0., 180., 168.));
         node.kind = stage.into();
         node.container = group;
         g.add_node(node)
@@ -16,7 +16,7 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
         "premise",
         Card::new(
             "Premise A",
-            "Students benefit from timely feedback while a problem is still fresh.",
+            "Timely feedback helps while a problem is still fresh.",
             BLUE,
         )
         .tags(&["Learning science"]),
@@ -36,7 +36,7 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
         "thesis",
         Card::new(
             "CENTRAL THESIS",
-            "AI tutors can extend formative feedback under teacher supervision.",
+            "Teachers can use AI tutors to extend formative feedback.",
             GOLD,
         )
         .face(Face::Gold),
@@ -56,7 +56,7 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
         "evidence",
         Card::new(
             "Guided practice",
-            "A short hint lets learners attempt a second solution.",
+            "A short hint lets learners try again.",
             TEAL,
         )
         .tags(&["Mechanism"]),
@@ -115,11 +115,11 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
     for (source, target, label, c) in [
         (a, thesis, "leads to", BLUE),
         (b, thesis, "motivates", BLUE),
-        (thesis, practice, "supported by", TEAL),
+        (thesis, practice, "supports", TEAL),
         (practice, evidence, "predicts", TEAL),
-        (thesis, risk, "opposed by / counter", ROSE),
-        (risk, rebuttal, "rebutted by", ROSE),
-        (evidence, synthesis, "synthesised into", TEAL),
+        (thesis, risk, "challenges", ROSE),
+        (risk, rebuttal, "rebuts", ROSE),
+        (evidence, synthesis, "informs", TEAL),
         (rebuttal, synthesis, "qualifies", ROSE),
         (synthesis, outlook, "informs", PURPLE),
     ] {
@@ -132,22 +132,37 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
     let geometry = LayoutGeometry::default().with_edge_label_sizes(sizes);
     let mut options = ShoalOptions::default();
     options.spacing = LayoutSpacing {
-        nodesep: 115.,
-        ranksep: 32.,
-        edgesep: 20.,
+        nodesep: 28.,
+        ranksep: 10.,
+        edgesep: 12.,
     };
     let request = LayoutRequest::new(LayoutAlgorithm::Shoal(options))
         .with_geometry(geometry)
         .with_constraints(
             LayoutConstraints::default().with_group_padding(GroupPadding {
-                top: 60.,
-                bottom: 24.,
-                left: 22.,
-                right: 22.,
+                top: 46.,
+                bottom: 46.,
+                left: 14.,
+                right: 14.,
             }),
         );
+    let mut result = layout(&g, &request).expect("valid argument map");
+    // Shoal can choose either vertical orientation. Mirror the entire solution,
+    // including bends and label centers, to preserve every clearance.
+    let y = |id| result.nodes.iter().find(|n| n.node == id).unwrap().pos.y;
+    if y(pro) > y(con) {
+        for n in &mut result.nodes {
+            n.pos.y = -n.pos.y - n.size.height;
+            n.center.y = -n.center.y;
+        }
+        for route in &mut result.edge_routes {
+            for point in route.points.iter_mut().chain(route.label_center.iter_mut()) {
+                point.y = -point.y;
+            }
+        }
+    }
     let mut scene = Scene::new(
-        solve(g, request, true),
+        apply_layout(g, result, true),
         "Argument map    /    Green   Supporting evidence       Rose   Counterargument       Violet   Synthesis",
     );
     scene.paint = header;
@@ -180,8 +195,46 @@ fn header(graph: &Document, p: &mut Painter<'_>) {
         if left >= right {
             continue;
         }
-        let r = rect(left - 24., y, right - left + 48., 40.);
+        let r = rect(left - 8., y, right - left + 16., 40.);
         p.chevron(r, color);
-        p.text(label, r, 16., color);
+        p.text(label, r, 12., color);
     }
+}
+
+pub(super) fn hud() -> [Div; 2] {
+    [
+        (
+            "Source Excerpt Stream",
+            "“A short hint lets learners try again.”",
+            BLUE,
+        ),
+        (
+            "Dialectical Scorecard",
+            "2 premises   ·   1 risk   ·   1 safeguard",
+            TEAL,
+        ),
+    ]
+    .map(|(name, detail, c)| {
+        div()
+            .absolute()
+            .bottom(px(14.))
+            .when_else(c == BLUE, |d| d.left(px(16.)), |d| d.right(px(16.)))
+            .w(px(288.))
+            .h(px(60.))
+            .occlude()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px(px(14.))
+            .rounded(px(11.))
+            .border_1()
+            .border_color(tint(c, 60))
+            .bg(rgb(0xffffff))
+            .shadow_sm()
+            .text_size(px(13.))
+            .line_height(px(19.))
+            .text_color(rgb(c))
+            .child(div().font_weight(FontWeight::BOLD).child(name))
+            .child(div().text_color(rgb(MUTED)).child(detail))
+    })
 }

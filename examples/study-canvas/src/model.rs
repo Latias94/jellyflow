@@ -50,6 +50,7 @@ impl CanvasMode {
                 profile
             }
         };
+        profile.text = jellyflow::TextDragPolicy::SelectWhenSelected;
         profile.bindings.context_menu = true;
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
         profile.scene.structural_connectors = theme.structural_connector_mode();
@@ -560,7 +561,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         "III. LAYOUT ENGINE",
         AccentColor::Teal,
         BranchSide::Left,
-        20,
+        30,
     );
     let card_flextree = add_member(
         &mut graph,
@@ -618,7 +619,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         "II. WORKFLOW & ARBITRATION",
         AccentColor::Rose,
         BranchSide::Right,
-        10,
+        20,
     );
     let card_drop = add_member(
         &mut graph,
@@ -676,7 +677,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         "IV. SYNTHESIS & GRAPH",
         AccentColor::Violet,
         BranchSide::Right,
-        20,
+        40,
     );
     let card_core = add_member(
         &mut graph,

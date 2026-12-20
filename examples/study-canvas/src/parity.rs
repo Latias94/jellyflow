@@ -1003,3 +1003,40 @@ fn subtree_connector_override_inherits_and_undo_restores_each_step() {
     }
     assert!(!store.document().can_undo());
 }
+
+#[test]
+fn cluster_projection_and_outline_layout_follow_chapter_numbers() {
+    let seed = model::build_initial_study_workspace();
+    let mut store = seed.store;
+    let mut layout = StudyLayout::new(seed.root_id);
+    layout.mode = ActiveLayout::Outline;
+    let changes = layout.layout_changes(store.graph(), None, None).unwrap();
+    store.document_mut().apply_changes(&changes).unwrap();
+    let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile(&layout.preset.theme));
+    engine.sync(&store);
+    let chapters: Vec<_> = engine
+        .view()
+        .build_outline_projection()
+        .into_iter()
+        .map(|r| &store.graph().nodes[&r.node])
+        .filter(|n| n.is_container)
+        .collect();
+    assert_eq!(
+        chapters.iter().map(|n| n.sibling_order).collect::<Vec<_>>(),
+        [10, 20, 30, 40]
+    );
+    assert_eq!(
+        chapters
+            .iter()
+            .map(|n| n.data.title.split('.').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["I", "II", "III", "IV"]
+    );
+    assert!(chapters.windows(2).all(|p| p[0].pos.y < p[1].pos.y));
+    for mode in [CanvasMode::Mindmap, CanvasMode::SpatialHypertext] {
+        assert_eq!(
+            mode.measurement_profile(&layout.preset.theme).text,
+            jellyflow::TextDragPolicy::SelectWhenSelected
+        );
+    }
+}

@@ -6,9 +6,9 @@ pub(super) fn build() -> Scene {
     let mut g = Document::new();
     let columns = [
         ("SOURCE PAPERS", 0., 238., BLUE),
-        ("CORE METHODOLOGY & ARCHITECTURE", 302., 318., PURPLE),
-        ("SYNTHESIS THEMES & CROSS-PAPER MATRIX", 706., 356., TEAL),
-        ("RESEARCH GAPS & VERDICT", 1150., 266., GOLD),
+        ("CORE METHODOLOGY & ARCHITECTURE", 292., 312., PURPLE),
+        ("SYNTHESIS THEMES & CROSS-PAPER MATRIX", 690., 524., TEAL),
+        ("RESEARCH GAPS & VERDICT", 1290., 266., GOLD),
     ]
     .map(|(title, x, w, color)| {
         g.add_node(
@@ -20,42 +20,54 @@ pub(super) fn build() -> Scene {
     let mut add = |col: usize, row: usize, card: Card| {
         let id = columns[col];
         let r = bounds(&g.nodes[&id]);
-        g.add_node(
-            card.at(rect(
-                r.left() + 18.,
-                62. + row as f32 * STEP,
-                r.size.width - 36.,
-                118.,
-            ))
-            .with_container(id),
-        )
+        let r = match col {
+            2 => rect(
+                r.left() + 16. + (row / 3) as f32 * 272.,
+                82. + (row % 3) as f32 * 194.,
+                220.,
+                146.,
+            ),
+            3 => rect(
+                r.left() + 16.,
+                82. + row as f32 * 194.,
+                r.size.width - 32.,
+                146.,
+            ),
+            _ => rect(
+                r.left() + 14.,
+                55. + row as f32 * STEP,
+                r.size.width - 28.,
+                132.,
+            ),
+        };
+        g.add_node(card.at(r).with_container(id))
     };
     let mut methods = vec![];
     let mut sources = vec![];
-    for (i, (title, body, color, method, note)) in [
+    for (i, (citation, title, color, method, note)) in [
         (
-            "Vaswani 2017",
+            &["[1] Vaswani · 2017"],
             "Attention Is All You Need",
             BLUE,
             "Self-attention",
             "Replace recurrent steps with parallel token interactions.",
         ),
         (
-            "Devlin 2019",
+            &["[2] Devlin · 2019"],
             "BERT and bidirectional representations",
             TEAL,
             "Masked language modeling",
             "Recover hidden tokens using both sides of the context.",
         ),
         (
-            "Brown 2020",
+            &["[3] Brown · 2020"],
             "Language Models are Few-Shot Learners",
             PURPLE,
             "Autoregressive scaling",
             "Supply demonstrations through the prompt at inference time.",
         ),
         (
-            "Bubeck 2023",
+            &["[4] Bubeck · 2023"],
             "Exploratory studies of GPT-4",
             ROSE,
             "Capability probes",
@@ -65,68 +77,77 @@ pub(super) fn build() -> Scene {
     .into_iter()
     .enumerate()
     {
-        sources.push(add(0, i, Card::new(title, body, color).face(Face::Paper)));
-        methods.push(add(1, i, Card::new(method, note, color)));
+        sources.push(add(
+            0,
+            i,
+            Card::new(title, "", color).face(Face::Paper).tags(citation),
+        ));
+        methods.push(add(1, i, Card::new(method, note, color).tags(citation)));
     }
-    let themes = [
+    let cells: Vec<_> = [
         Card::new(
-            "Context carries information",
-            "Every architecture relies on relations among tokens.",
+            "Token context",
+            "How does each token gather evidence from its neighbors?",
+            BLUE,
+        )
+        .tags(&["[1]", "[2]"]),
+        Card::new(
+            "Training objectives",
+            "Which tokens may a model see while it learns?",
+            PURPLE,
+        )
+        .tags(&["[2]", "[3]"]),
+        Card::new(
+            "Transfer to new tasks",
+            "Does performance reflect reasoning or recall?",
+            ROSE,
+        )
+        .tags(&["[3]", "[4]"]),
+        Card::new(
+            "Shared mechanism",
+            "Attention connects distant words in both architectures.",
             TEAL,
         )
         .tags(&["Consensus"]),
         Card::new(
-            "Which direction matters?",
-            "Bidirectional encoding and causal prediction optimize different tasks.",
+            "Direction matters",
+            "Masked models use both sides. Causal models can only look back.",
             ROSE,
         )
         .tags(&["Contradiction"]),
         Card::new(
-            "Transfer without updates",
-            "Prompt examples can replace some task-specific tuning.",
-            TEAL,
-        )
-        .tags(&["Consensus"]),
-        Card::new(
-            "Reasoning or recall?",
-            "Task novelty and training exposure remain difficult to separate.",
+            "Unknown exposure",
+            "Prompt success alone cannot rule out memorization.",
             GOLD,
         )
         .tags(&["Unresolved Gap"]),
-    ];
-    let themes: Vec<_> = themes
-        .into_iter()
-        .enumerate()
-        .map(|(i, c)| add(2, i, c))
-        .collect();
-    let verdict = [
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, c)| add(2, i, c))
+    .collect();
+    let verdict: Vec<_> = [
         Card::new(
-            "Shared foundation",
-            "Control model size and context length.",
-            BLUE,
+            "Synthesized findings",
+            "Attention is shared. Objectives determine which context can guide prediction.",
+            TEAL,
+        ),
+        Card::new(
+            "Research Gaps",
+            "Match training data and compute. Test on newly written tasks.",
+            ROSE,
         ),
         Card::new(
             "Target Research Hypothesis (H1)",
-            "Objective choice predicts transfer under equal compute.",
+            "At equal compute, training objective predicts transfer to unseen tasks.",
             GOLD,
         )
         .face(Face::Gold),
-        Card::new(
-            "Proposed comparison",
-            "Match data and compute, then vary training objectives.",
-            PURPLE,
-        ),
-        Card::new(
-            "Open question",
-            "Can held-out tasks rule out memorization?",
-            ROSE,
-        ),
-    ];
-    let verdict: Vec<_> = verdict
-        .into_iter()
-        .enumerate()
-        .map(|(i, c)| add(3, i, c))
-        .collect();
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, c)| add(3, i, c))
+    .collect();
     use EdgeMarkerKind::{Bar, Circle, CircleOpen};
     let mut join = |a, b, end| {
         let c = g.nodes[&a].data.color;
@@ -147,40 +168,50 @@ pub(super) fn build() -> Scene {
     };
     for i in 0..4 {
         join(sources[i], methods[i], CircleOpen);
-        join(methods[i], themes[i], Circle);
-        join(themes[i], verdict[i], if i == 3 { Bar } else { CircleOpen });
     }
-    join(methods[1], themes[0], CircleOpen);
-    join(methods[2], themes[1], Bar);
-    join(methods[3], themes[2], CircleOpen);
-    join(themes[2], verdict[1], Circle);
-    let mut scene = Scene::new(
+    for i in 0..3 {
+        join(methods[i], cells[i], Circle);
+        join(methods[i + 1], cells[i], CircleOpen);
+        join(cells[i], cells[i + 3], CircleOpen);
+        join(cells[i + 3], verdict[i], if i == 1 { Bar } else { Circle });
+    }
+    join(cells[4], verdict[0], CircleOpen);
+    join(cells[5], verdict[1], Bar);
+    for col in cells.as_chunks::<3>().0 {
+        for pair in col.windows(2) {
+            let mut e = wire(pair[0], pair[1], g.nodes[&pair[0]].data.color)
+                .with_source_marker(Circle)
+                .with_target_marker(Circle);
+            e.source_anchor = jellyflow::EdgeAnchor::side(jellyflow::HandlePosition::Bottom);
+            e.target_anchor = jellyflow::EdgeAnchor::side(jellyflow::HandlePosition::Top);
+            g.add_edge(e);
+        }
+    }
+    Scene::new(
         g,
         "Evidence matrix    /    ●   Direct support       ○   Comparison       ┃   Limitation",
-    );
-    scene.paint = |graph, p| {
-        if p.frame.layer != CanvasPaintLayer::AboveBackdrop {
-            return;
-        }
-        for r in graph
-            .nodes
-            .values()
-            .filter(|n| n.is_container && n.data.color == TEAL)
-            .map(bounds)
-        {
-            for row in 1..4 {
-                let y = r.top() + 46. + row as f32 * STEP;
-                p.line(
-                    (r.left() + 1., y),
-                    (r.right() - 1., y),
-                    tint(TEAL, 65),
-                    false,
-                );
+    )
+}
+
+pub(super) fn ribbon(color: u32, z: f32) -> impl IntoElement {
+    gpui_kit::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let point =
+                |x, y| gpui_kit::point(bounds.origin.x + px(x * z), bounds.origin.y + px(y * z));
+            let mut path = PathBuilder::fill();
+            path.move_to(point(0., 0.));
+            path.line_to(point(16., 0.));
+            path.line_to(point(42., 26.));
+            path.line_to(point(42., 42.));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(color));
             }
-            for x in [r.left() + 9., r.right() - 9.] {
-                p.line((x, r.top() + 36.), (x, r.bottom()), tint(TEAL, 40), false);
-            }
-        }
-    };
-    scene
+        },
+    )
+    .absolute()
+    .top_0()
+    .right_0()
+    .size(px(42. * z))
 }

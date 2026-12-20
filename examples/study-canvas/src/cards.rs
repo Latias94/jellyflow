@@ -35,7 +35,6 @@ pub struct CardInteractions {
     pub on_tag_click: StringAction,
     pub on_toggle_fold: NodeAction,
     pub on_citation_click: StringAction,
-    pub on_copied: StringAction,
 }
 
 /// Shapes newly written text at canvas scale so a merge or excerpt can lay out before it renders.
@@ -489,8 +488,6 @@ fn render_full_card(
         || item.is_focus_root
         || show_fold;
 
-    let _ = &interactions.on_copied;
-
     shell
         .flex()
         .flex_col()
@@ -565,7 +562,6 @@ fn render_full_card(
                     col.child(
                         div()
                             .min_w_0()
-                            .cursor_text()
                             .text_size(px((11.0 * zoom).max(3.5)))
                             .line_height(px((15.5 * zoom).max(5.0)))
                             .text_color(body_color)
@@ -588,7 +584,6 @@ fn render_full_card(
                 .when(editors.is_none() && !card.note.is_empty(), |col| {
                     col.child(
                         div()
-                            .cursor_text()
                             .text_size(px((10.5 * zoom).max(3.5)))
                             .line_height(px((14.5 * zoom).max(4.5)))
                             .text_color(muted_color)

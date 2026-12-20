@@ -1,14 +1,14 @@
 //! A variable-height extraction tree. Only branch_parent defines the teaching order.
 use super::*;
-use jellyflow::{
-    BranchAttachment, BranchConnectorStyle, BranchLayoutMode, StructuralConnectorMode,
-};
-use jellyflow_layout::{LayoutAlgorithm, LayoutGeometry, LayoutScratch, TreeMode, TreeOptions};
-use jellyflow_mindmap::{MindmapCommand, MindmapPolicy, apply_mindmap_command};
+use gpui_kit::base::input::{Textarea, TextareaState};
+use jellyflow::{BranchAttachment, BranchLayoutMode, StructuralConnectorMode};
+use jellyflow_layout::{LayoutAlgorithm, LayoutScratch, TreeMode, TreeOptions};
+use jellyflow_mindmap::{MindmapPolicy, compact_view_for_fold};
 
 pub(super) fn profile() -> CanvasProfile {
     let mut p = CanvasProfile::mindmap();
     p.drop.orientation = BranchLayoutMode::Right;
+    p.scene.include_unmeasured_offscreen = true;
     p.scene.structural_connectors = StructuralConnectorMode::derived_with_attachment(
         EdgeRoute::MindmapBranch {
             curvature: 0.45,
@@ -20,7 +20,12 @@ pub(super) fn profile() -> CanvasProfile {
 }
 pub(super) fn build() -> Scene {
     let mut graph = Document::new();
-    let root=graph.add_node(Card::new("Chapter 4: Memory Architecture & Systems","Trace how a fleeting signal becomes a memory. Compare storage limits and explain retrieval failure.",BLUE).tags(&["Summary"]).face(Face::Chapter).at(rect(0.,0.,252.,222.)));
+    let chapter = Card::new(
+        "Chapter 4: Memory Architecture & Systems",
+        "Chapter Goals\n• Trace a signal into memory.\n• Compare storage limits.\n• Explain retrieval failure.",
+        BLUE,
+    ).tags(&["Summary"]).face(Face::Chapter);
+    let root = graph.add_node(chapter.at(rect(0., 0., 252., 222.)));
     let topics = [
         ("1. Sensory Memory", BLUE),
         ("2. Working Memory", TEAL),
@@ -44,7 +49,7 @@ pub(super) fn build() -> Scene {
             0,
             "Iconic traces fade rapidly",
             "p. 108: Sperling's Partial Report Paradigm",
-            "A tone cues one row after the display disappears.",
+            "• A tone cues a row after the flash.\n• Delays erase the iconic trace.",
             &["Experiment", "Iconic trace"][..],
         ),
         (
@@ -88,36 +93,31 @@ pub(super) fn build() -> Scene {
     {
         let parent = topics[parent];
         let color = graph.nodes[&parent].data.color;
-        let connector = |attachment| BranchConnectorStyle::new().with_attachment(attachment);
         let claim = graph.add_node(
             Card::new(claim, "", color)
                 .face(Face::Claim)
                 .at(rect(0., 0., 246., 46.))
-                .with_branch_parent(parent, i as i64)
-                .with_branch_connector(connector(BranchAttachment::bottom_underline(2))),
+                .with_branch_parent(parent, i as i64),
         );
-        let (face, h) = if i == 0 {
-            (Face::Letters, 186.)
+        let detail = Card::new(title, body, color).tags(tags);
+        let detail = if i == 0 {
+            Node::new(
+                "excerpt",
+                CanvasPoint::default(),
+                detail.face(Face::Letters),
+            )
+            .with_fixed_width(340.)
         } else {
-            (Face::Card, 122.)
+            detail.at(rect(0., 0., 310., 122.))
         };
-        graph.add_node(
-            Card::new(title, body, color)
-                .face(face)
-                .tags(tags)
-                .at(rect(0., 0., 310., h))
-                .with_branch_parent(claim, 0)
-                .with_branch_connector(connector(BranchAttachment::SideCenter)),
-        );
+        graph.add_node(detail.with_branch_parent(claim, 0));
     }
     let options = TreeOptions::new(TreeMode::Right).with_gaps(16., 64.);
+    let result =
+        layout(&graph, &LayoutRequest::new(LayoutAlgorithm::Tree(options))).expect("valid tree");
     Scene::new(
-        solve(
-            graph,
-            LayoutRequest::new(LayoutAlgorithm::Tree(options)),
-            false,
-        ),
-        "Select a claim to review it   ·   + / −   Fold branch   ·   Esc   Return to previous view",
+        apply_layout(graph, result, false),
+        "F2   Edit p. 108    ·    + / −   Fold branch    ·    Esc   Return",
     )
 }
 
@@ -129,7 +129,7 @@ pub(super) fn letter_grid(z: f32) -> Div {
         .children(["QTRM", "BKPS", "HFZX"].map(|row| {
             div().flex().gap(px(3. * z)).children(row.chars().map(|c| {
                 div()
-                    .w(px(28. * z))
+                    .w(px(23. * z))
                     .rounded(px(3. * z))
                     .text_center()
                     .text_size(px(12. * z))
@@ -139,40 +139,105 @@ pub(super) fn letter_grid(z: f32) -> Div {
             }))
         }))
 }
-pub(super) fn toggle(this: &mut Research, id: NodeId, _: &mut Window, cx: &mut Context<Research>) {
-    // A reveal may temporarily override a stored fold. An explicit toggle first
-    // returns that branch to its document state without adding a redundant undo.
-    let overridden = this.canvas.update(cx, |canvas, cx| {
-        let changed = canvas
-            .engine_mut()
-            .set_view_collapsed(this.store.read(cx), id, None);
-        if changed {
-            cx.notify();
-        }
-        changed
-    });
-    if overridden {
-        cx.notify();
+pub(super) struct Editor {
+    pub node: NodeId,
+    pub input: Entity<TextareaState>,
+}
+
+pub(super) fn edit(
+    this: &mut Research,
+    id: NodeId,
+    window: &mut Window,
+    cx: &mut Context<Research>,
+) {
+    let Some(card) = this.store.read(cx).graph().nodes.get(&id) else {
+        return;
+    };
+    if card.data.face != Face::Letters || this.editor.is_some() {
         return;
     }
+    let value = card.data.body.clone();
+    if !this.canvas.read(cx).visible_node_ids().contains(&id) {
+        this.reveal(id, window, cx);
+    }
+    this.review = Some(id);
+    let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 8));
+    input.update(cx, |input, cx| {
+        input.set_value(value, window, cx);
+        input.focus(window, cx);
+    });
+    this.canvas
+        .update(cx, |canvas, cx| canvas.set_editing_node(Some(id), cx));
+    this.editor = Some(Editor { node: id, input });
+    cx.notify();
+}
+pub(super) fn finish(
+    this: &mut Research,
+    save: bool,
+    window: &mut Window,
+    cx: &mut Context<Research>,
+) {
+    let Some(Editor { node, input }) = this.editor.take() else {
+        return;
+    };
+    if save {
+        let value = input.read(cx).value().to_string();
+        this.store.update(cx, |store, cx| {
+            if store.graph().nodes[&node].data.body != value
+                && store
+                    .update_node_data(node, |card| card.body = value)
+                    .is_ok()
+            {
+                cx.notify();
+            }
+        });
+    }
+    this.canvas
+        .update(cx, |canvas, cx| canvas.end_edit(window, cx));
+    cx.notify();
+}
+pub(super) fn positions(
+    store: &Store,
+    engine: &jellyflow::CanvasEngine,
+) -> Option<(NodeId, rustc_hash::FxHashMap<NodeId, CanvasPoint>)> {
+    let root = store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.data.face == Face::Chapter)?
+        .id;
     let mut policy = MindmapPolicy::default();
     policy.default_layout = BranchLayoutMode::Right;
     policy.spacing.nodesep = 16.;
     policy.spacing.ranksep = 64.;
-    this.store.update(cx, |store, cx| {
-        if let Ok(jellyflow::ApplyOutcome::Applied(_)) = apply_mindmap_command(
-            store,
-            &policy,
-            &LayoutGeometry::default(),
-            &mut LayoutScratch::default(),
-            &MindmapCommand::ToggleFold { node: id },
-            |_| unreachable!(),
-        ) {
-            cx.notify();
+    let map = compact_view_for_fold(
+        store,
+        engine.view(),
+        &policy,
+        root,
+        &mut LayoutScratch::default(),
+    )
+    .ok()?;
+    Some((root, map))
+}
+pub(super) fn reflow(this: &Research, window: &mut Window, cx: &mut Context<Research>) {
+    this.canvas.update(cx, |canvas, cx| {
+        let layout = positions(this.store.read(cx), &canvas.engine());
+        if let Some((root, map)) = layout {
+            canvas.set_view_layout_overrides(root, map, false, window, cx);
         }
     });
-    this.canvas.update(cx, |c, cx| c.sync_now(cx));
-    cx.notify();
+}
+pub(super) fn measured(this: &mut Research, window: &mut Window, cx: &mut Context<Research>) {
+    let sizes = this.canvas.read(cx).engine().view().measured_node_sizes();
+    if sizes != this.sizes {
+        let first = this.sizes.is_empty();
+        this.sizes = sizes;
+        reflow(this, window, cx);
+        if first {
+            this.fit(window, cx);
+        }
+    }
 }
 pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
     let graph = this.store.read(cx).graph();
@@ -234,13 +299,40 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
                         .cursor_pointer()
                         .hover(|s| s.bg(tint(BLUE, 15)))
                         .child(card.title)
-                        .on_click(cx.listener(move |this, _, _, cx| this.reveal(id, cx)))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.reveal(id, window, cx)),
+                        )
                 })),
         )
         .child(heading("ACTIVE REVIEW"))
-        .when_some(review, |d, n| {
-            d.child(
+        .when_some(this.editor.as_ref(), |d, editor| {
+            d.child(Textarea::new(&editor.input)).child(
                 div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(
+                        button("Save", true)
+                            .on_click(cx.listener(|this, _, w, cx| finish(this, true, w, cx))),
+                    )
+                    .child(
+                        button("Cancel", false)
+                            .on_click(cx.listener(|this, _, w, cx| finish(this, false, w, cx))),
+                    ),
+            )
+        })
+        .when_some(review.filter(|_| this.editor.is_none()), |d, n| {
+            d.when(n.data.face == Face::Letters, |d| {
+                let id = n.id;
+                d.child(
+                    button("Edit excerpt", true)
+                        .on_click(cx.listener(move |this, _, w, cx| edit(this, id, w, cx))),
+                )
+            })
+            .child(
+                div()
+                    .id("active-review")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
                     .p(px(12.))
                     .rounded_lg()
                     .bg(tint(n.data.color, 15))
@@ -253,9 +345,9 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
                             .child(if n.data.body.is_empty() {
-                                "Which experiment supports this idea?"
+                                "Which experiment supports this idea?".to_owned()
                             } else {
-                                n.data.body
+                                n.data.body.clone()
                             }),
                     ),
             )

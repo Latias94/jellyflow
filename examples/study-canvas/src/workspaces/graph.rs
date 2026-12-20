@@ -1,12 +1,18 @@
 //! Only reference links connect these concepts. The dashed regions group papers visually.
 use super::*;
 
+pub(super) fn cluster_c(g: &Document) -> Option<NodeId> {
+    g.nodes
+        .values()
+        .find(|n| n.data.face == Face::Zone && n.data.color == ROSE)
+        .map(|n| n.id)
+}
 pub(super) fn build() -> Scene {
     let mut graph = Document::new();
     let mut hubs = vec![];
     for (i, (zone, color, title, citation, satellites)) in [
         (
-            "CLUSTER A: NEURAL REPRESENTATIONS",
+            "Neural Reps",
             BLUE,
             "Distributed Neural Coding",
             &["Hinton · 1986"][..],
@@ -16,7 +22,7 @@ pub(super) fn build() -> Scene {
             ],
         ),
         (
-            "CLUSTER B: SEMANTIC MEMORY & KNOWLEDGE",
+            "Semantic Nets",
             TEAL,
             "Semantic Network Theory",
             &["Collins & Loftus · 1975"][..],
@@ -26,7 +32,7 @@ pub(super) fn build() -> Scene {
             ],
         ),
         (
-            "CLUSTER C: LANGUAGE & SYMBOLIC COGNITION",
+            "Language & Grounding",
             ROSE,
             "Symbol Grounding Problem",
             &["Harnad · 1990"][..],
@@ -36,7 +42,7 @@ pub(super) fn build() -> Scene {
             ],
         ),
         (
-            "CLUSTER D: COMPUTATIONAL MODELS & BENCHMARKS",
+            "Computational Models",
             PURPLE,
             "Connectionist Models",
             &["Rumelhart · 1986"][..],
@@ -50,11 +56,12 @@ pub(super) fn build() -> Scene {
     .enumerate()
     {
         let (x, y) = ((i % 2) as f32 * 762., (i / 2) as f32 * 400.);
-        let group = graph.add_node(
-            Card::new(zone, "3 concepts", color)
-                .face(Face::Zone)
-                .at(rect(x, y, 552., 290.)),
-        );
+        let group = graph.add_node(Card::new(zone, "", color).face(Face::Zone).at(rect(
+            x,
+            y,
+            552.,
+            if i == 2 { 370. } else { 290. },
+        )));
         let (hx, sx) = if i % 2 == 0 { (304., 20.) } else { (20., 322.) };
         let hub = graph.add_node(
             Card::new(title, "", color)
@@ -64,10 +71,23 @@ pub(super) fn build() -> Scene {
                 .with_container(group),
         );
         hubs.push(hub);
+        if i == 2 {
+            let sat = graph.add_node(
+                Card::new("Perceptual symbols", "Grounding in experience", color)
+                    .at(rect(x + 340., y + 266., 210., 78.))
+                    .with_container(group),
+            );
+            graph.add_edge(reference(hub, sat, color));
+        }
         for (j, (name, body)) in satellites.into_iter().enumerate() {
+            let (dx, dy) = match (i, j) {
+                (2, 0) => (18., 25.),
+                (2, 1) => (85., 220.),
+                _ => (sx, 62. + j as f32 * 124.),
+            };
             let sat = graph.add_node(
                 Card::new(name, body, color)
-                    .at(rect(x + sx, y + 62. + j as f32 * 124., 210., 78.))
+                    .at(rect(x + dx, y + dy, 210., 78.))
                     .with_container(group),
             );
             graph.add_edge(reference(hub, sat, color));
@@ -86,7 +106,16 @@ pub(super) fn build() -> Scene {
             EdgeAnchor,
             HandlePosition::{Bottom, Left, Right, Top},
         };
-        let mut link = reference(hubs[a], hubs[b], color).with_label(label);
+        let curvature = match label {
+            "contradicts" => -0.16,
+            "supports" => 0.16,
+            "extends" => -0.09,
+            "challenges pure connectionism" => 0.09,
+            _ => 0.08,
+        };
+        let mut link = reference(hubs[a], hubs[b], color)
+            .with_label(label)
+            .with_route(EdgeRoute::Arc { curvature });
         // Diagonal links enter the central gutter before turning, clear of zone headings.
         match (a, b) {
             (0, 3) | (2, 1) => {
@@ -94,7 +123,7 @@ pub(super) fn build() -> Scene {
                 link.source_anchor = EdgeAnchor::side_at(Right, ratio);
                 link.target_anchor = EdgeAnchor::side_at(Left, 1. - ratio);
                 link.label_placement = if a == 0 {
-                    EdgeLabelPlacement::along_path(0.25).with_normal_offset(-12.)
+                    EdgeLabelPlacement::along_path(0.25)
                 } else {
                     EdgeLabelPlacement::along_path(0.5)
                 };
@@ -103,8 +132,7 @@ pub(super) fn build() -> Scene {
             (1, 3) => {
                 link.source_anchor = EdgeAnchor::side_at(Bottom, 0.06);
                 link.target_anchor = EdgeAnchor::side_at(Top, 0.06);
-                link.label_placement =
-                    EdgeLabelPlacement::along_path(0.32).with_normal_offset(-48.);
+                link.label_placement = EdgeLabelPlacement::along_path(0.32);
             }
             _ => {}
         }
@@ -126,16 +154,17 @@ pub(super) fn build() -> Scene {
         for node in graph.nodes.values().filter(|n| n.is_container) {
             let r = bounds(node);
             let color = node.data.color;
-            p.dashed_rect(r, color);
-            p.text(
-                node.data.title,
-                rect(r.left() + 48., r.top() + 12., 382., 24.),
-                13.,
-                color,
-            );
-            let pill = rect(r.right() - 111., r.top() + 12., 94., 24.);
-            p.panel(pill, tint(color, 32), 12.);
-            p.text(node.data.body, pill, 12., color);
+            if let Some(hull) = p.frame.container_hull(node.id) {
+                p.frame.paint_path_commands(
+                    hull.path(),
+                    Some(tint(color, 16)),
+                    Some((tint(color, 180), 1.4)),
+                    Some((6., 5.)),
+                    p.window,
+                );
+            } else {
+                p.dashed_rect(r, color);
+            }
         }
     };
     scene
