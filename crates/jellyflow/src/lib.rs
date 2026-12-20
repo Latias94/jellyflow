@@ -42,10 +42,10 @@ pub use grid::{
 pub use hull::{HullOptions, RoundedHull, compute_rounded_hull};
 pub use ids::{DocumentKey, EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
 pub use input::{
-    CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput, FocusEffect, HostShortcut,
-    InputBindings, InputContext, InputPreset, KeyBinding, KeySample, LogicalKey, ModifiersState,
-    PanButtons, PasteRequest, PinchSample, PointerButton, PointerCaptureEffect, PointerSample,
-    WheelMode, WheelSample,
+    AxisInputPolicy, CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput,
+    FocusEffect, GesturePhase, HostShortcut, InputBindings, InputContext, InputPreset, KeyBinding,
+    KeySample, LogicalKey, ModifiersState, PanButtons, PasteRequest, PinchSample, PointerButton,
+    PointerCaptureEffect, PointerSample, WheelMode, WheelSample, WheelSource,
 };
 pub use interaction::ExternalDragSession;
 pub use interaction::{
@@ -82,12 +82,12 @@ pub use routing::{
     smoothstep_edge_path, straight_edge_path,
 };
 pub use scene::{
-    AdornmentPlacement, BendHandleItem, CanvasHitTarget, EdgeLabelItem, EdgePaintItem,
-    EdgePaintPlan, EdgePathRef, ForkTrunkPaintItem, FrameHits, FramePlan, HitPlan, HitTarget,
-    MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene, MountPlan,
-    NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
-    PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
-    SummaryBracketPaintItem, build_minimap_scene,
+    AdornmentPlacement, BendHandleItem, CanvasHitTarget, CanvasPart, EdgeLabelItem, EdgePaintItem,
+    EdgePaintPlan, EdgePathRef, ForkTrunkPaintItem, FrameHits, FramePlan, HitDetail, HitPlan,
+    HitTarget, HostPartId, MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene,
+    MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement,
+    OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan,
+    ResizeHandleItem, SummaryBracketPaintItem, build_minimap_scene,
 };
 pub use scene::{CanvasPaintLayer, MiniMapPlacement, resolve_minimap_panel_rect};
 pub use spatial::HierarchicalSpatialIndex;
@@ -113,7 +113,7 @@ pub use view::{
     SubgraphReach, ViewState,
 };
 pub use viewport::{
-    CameraCurve, PanInertia, RevealOptions, RevealPlan, RevealRestore, RevealTarget,
+    CameraCurve, PanInertia, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget,
     RevealZoomPolicy, TranslateExtent, ViewportAnimator, ViewportBookmark, ViewportConstraints,
     ViewportHistory, ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport,
     fit_viewport, fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport,

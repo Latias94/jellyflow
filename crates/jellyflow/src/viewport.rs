@@ -254,13 +254,36 @@ pub struct RevealRestore {
     pub previous_selection: Option<Selection>,
 }
 
+/// Visibility at the planned destination, or the result of a freshness check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RevealOutcome {
+    #[default]
+    Unchanged,
+    Revealed,
+    Partial,
+    Blocked,
+    Stale,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct RevealPlan {
     pub source_id: GraphId,
     pub source_instance_id: Option<u64>,
     pub target_viewport: ViewportTransform,
+    /// Requested translation after anchored zoom, retained for existing callers.
     pub pan_delta_view: ViewPoint,
+    pub requested_delta_view: ViewPoint,
+    /// Translation from the zoomed camera to the constrained destination in view pixels.
+    pub applied_delta_view: ViewPoint,
+    /// Target pixels outside the chosen unobstructed rectangle on each axis.
+    pub remaining_clip_px: ViewSize,
+    pub outcome: RevealOutcome,
+    pub(crate) revisions: Option<crate::GraphRevisions>,
+    pub(crate) scene_rev: u64,
+    pub(crate) occluder_rev: u64,
+    pub(crate) start_viewport: ViewportTransform,
     pub moved: bool,
     pub oversized: bool,
     pub unfolded_ancestors: Vec<NodeId>,
@@ -327,6 +350,26 @@ impl RevealRestore {
 }
 
 impl RevealPlan {
+    #[must_use]
+    pub const fn revisions(&self) -> Option<crate::GraphRevisions> {
+        self.revisions
+    }
+
+    #[must_use]
+    pub const fn scene_rev(&self) -> u64 {
+        self.scene_rev
+    }
+
+    #[must_use]
+    pub const fn occluder_rev(&self) -> u64 {
+        self.occluder_rev
+    }
+
+    #[must_use]
+    pub const fn start_viewport(&self) -> ViewportTransform {
+        self.start_viewport
+    }
+
     #[must_use]
     pub const fn document_key(&self) -> crate::DocumentKey {
         crate::DocumentKey::new(self.source_id, self.source_instance_id)

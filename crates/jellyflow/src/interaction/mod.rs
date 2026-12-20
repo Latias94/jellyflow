@@ -222,6 +222,7 @@ pub(crate) struct CanvasController {
     pan_residual: [f64; 2],
     last_sample: Option<(PointerSample, ViewportTransform, u64)>,
     hovered_target: HitTarget,
+    hovered_part: Option<crate::CanvasPart>,
     hover_changed: bool,
     hovered_node: Option<NodeId>,
     hovered_backdrop_interior: bool,
@@ -252,6 +253,7 @@ impl CanvasController {
             pan_residual: [0.; 2],
             last_sample: None,
             hovered_target: HitTarget::Background,
+            hovered_part: None,
             hover_changed: false,
             hovered_node: None,
             hovered_backdrop_interior: false,
@@ -365,7 +367,7 @@ impl CanvasController {
         &mut self,
         source: &S,
         view: &CanvasView,
-        target: HitTarget,
+        part: crate::CanvasPart,
         pos: ViewPoint,
         hover_bridge: Option<NodeId>,
         hulls: Option<&crate::view::FrameHulls>,
@@ -373,7 +375,11 @@ impl CanvasController {
         if !self.is_idle() {
             return self.idle_output();
         }
+        let target = part.target();
         let (node, edge, port, chrome_cursor) = match target {
+            HitTarget::Background if matches!(part, crate::CanvasPart::Host(_)) => {
+                (None, None, None, Some(CursorHint::Pointer))
+            }
             HitTarget::Node(node) => (hover_bridge.or(Some(node)), None, None, None),
             HitTarget::NodeAdornment(node, _) => {
                 (Some(node), None, None, Some(CursorHint::Pointer))
@@ -408,10 +414,12 @@ impl CanvasController {
                             .hits_container_drag_handle(rect, pos, view.viewport)
                     })
             });
-        let chrome_changed = self.hovered_target != target
+        let chrome_changed = self.hovered_part != Some(part)
+            || self.hovered_target != target
             || self.hovered_backdrop_interior != interior
             || self.hovered_chrome_cursor != chrome_cursor;
         let changed = self.set_hover(target, node, edge, port);
+        self.hovered_part = Some(part);
         self.hovered_backdrop_interior = interior;
         self.hovered_chrome_cursor = chrome_cursor;
         CanvasEffects {
@@ -440,6 +448,7 @@ impl CanvasController {
     ) -> bool {
         let previous_branch = self.hovered_structural_branch();
         self.hovered_target = target;
+        self.hovered_part = None;
         let changed = self.hovered_node != node
             || self.hovered_edge != edge
             || self.hovered_port != port
@@ -509,7 +518,8 @@ impl CanvasController {
     }
 
     pub fn on_pointer_leave(&mut self) -> CanvasEffects {
-        let target_changed = self.hovered_target != HitTarget::Background;
+        let target_changed =
+            self.hovered_target != HitTarget::Background || self.hovered_part.is_some();
         let changed = self.clear_hover();
         CanvasEffects {
             redraw: changed || target_changed,
@@ -730,6 +740,7 @@ impl CanvasController {
                     }
                 ),
             hovered_target: self.hovered_target,
+            hovered_part: self.hovered_part,
             hovered_node,
             hovered_edge,
             hovered_structural_branch: self

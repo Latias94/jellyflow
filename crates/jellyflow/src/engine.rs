@@ -13,15 +13,21 @@ use rustc_hash::FxHashMap;
 use crate::interaction::CanvasController;
 use crate::view::LiveGeometry;
 use crate::{
-    CanvasEffects, CanvasPoint, CanvasProfile, CanvasView, EdgeId, EmphasisMode,
-    GraphCommandTarget, GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan,
-    InteractionPresentation, LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId, NodeLod,
-    PointerButton, PointerSample, PortId, SceneSettings, Selection, SelectionMode, ToolMode,
-    ViewRect, ViewSize, ViewState, ViewportAnimator, ViewportHistory,
+    CanvasEffects, CanvasPoint, CanvasProfile, CanvasView, EmphasisMode, GraphCommandTarget,
+    GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan, InteractionPresentation,
+    LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId, NodeLod, PointerButton,
+    PointerSample, PortId, SceneSettings, Selection, SelectionMode, ToolMode, ViewRect, ViewSize,
+    ViewState, ViewportAnimator, ViewportHistory,
 };
 
 use self::clicks::ClickTracker;
 use self::frame::OverlayRegistration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CameraGestureOwner {
+    Canvas,
+    Blocked,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum HeldPointer {
@@ -32,7 +38,11 @@ enum HeldPointer {
         rect: ViewRect,
     },
     RightClickOrPan(PointerSample),
-    EdgeClick(EdgeId, SelectionMode),
+    Click {
+        part: crate::CanvasPart,
+        start: crate::ViewPoint,
+        mode: SelectionMode,
+    },
     Branch {
         child: NodeId,
         start: crate::ViewPoint,
@@ -49,7 +59,7 @@ impl HeldPointer {
             Self::RightClickOrPan(_) => PointerButton::Right,
             Self::Adornment { .. }
             | Self::Branch { .. }
-            | Self::EdgeClick(..)
+            | Self::Click { .. }
             | Self::MiniMap(_) => PointerButton::Left,
         }
     }
@@ -124,6 +134,8 @@ pub struct CanvasEngine {
     space_held: bool,
     edit: Option<EditState>,
     clicks: ClickTracker,
+    // The coarse tracker handles timing and thresholds. These parts also require exact identity.
+    last_click_part: Option<crate::CanvasPart>,
     animator: ViewportAnimator,
     motion_origin: crate::ChangeOrigin,
     viewport_history: ViewportHistory,
@@ -142,6 +154,8 @@ pub struct CanvasEngine {
     last_frame_rev: Option<u64>,
     text_surface: Option<TextSurface>,
     last_lod: Option<NodeLod>,
+    camera_gesture_owner: Option<CameraGestureOwner>,
+    occluder_rev: u64,
     occluders: Vec<ViewRect>,
     minimap_override: Option<Option<ViewRect>>,
     minimap_padding_px: f32,
@@ -185,6 +199,7 @@ impl CanvasEngine {
             space_held: false,
             edit: None,
             clicks: ClickTracker::default(),
+            last_click_part: None,
             animator: ViewportAnimator::default(),
             motion_origin: crate::ChangeOrigin::Programmatic,
             viewport_history: ViewportHistory::default(),
@@ -202,6 +217,8 @@ impl CanvasEngine {
             last_frame_rev: None,
             text_surface: None,
             last_lod: None,
+            camera_gesture_owner: None,
+            occluder_rev: 0,
             occluders: Vec::new(),
             minimap_override: None,
             minimap_padding_px: 8.0,
@@ -243,6 +260,7 @@ impl CanvasEngine {
         fresh.document = self.document;
         fresh.viewport_size = self.viewport_size;
         fresh.frame_rev = self.frame_rev;
+        fresh.occluder_rev = self.occluder_rev.wrapping_add(1);
         fresh.controller.tool_mode = self.tool_mode();
         fresh.view.inherit_state(&mut self.view);
         fresh.view.viewport = profile
@@ -413,6 +431,7 @@ impl CanvasEngine {
     pub fn sync<S: GraphSource + ?Sized>(&mut self, source: &S) {
         let stamp = DocumentStamp::from_source(source);
         if self.document != Some(stamp.key) {
+            self.camera_gesture_owner = None;
             self.spatial_stamp = None;
             self.cancel_gesture();
             self.controller.on_pointer_leave();
@@ -431,6 +450,18 @@ impl CanvasEngine {
                 self.view.clear_node_lod_overrides();
             }
             self.document = Some(stamp.key);
+        }
+        if self.synced_revisions != stamp.revisions
+            && matches!(
+                self.pointer,
+                Some(HeldPointer::Click {
+                    part: crate::CanvasPart::EdgeLabel { .. },
+                    ..
+                })
+            )
+        {
+            // A label slot can be reused by a different label after an edit.
+            self.cancel_gesture();
         }
         let before = self.view.scene_rev();
         let policy = source.policy();

@@ -128,6 +128,17 @@ impl DropCommitOutcome {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CanvasEvent {
+    /// A measured label or a host part with identity beyond the coarse hit target.
+    PartClicked {
+        part: crate::CanvasPart,
+        canvas_pos: CanvasPoint,
+        modifiers: crate::ModifiersState,
+    },
+    PartDoubleClicked {
+        part: crate::CanvasPart,
+        canvas_pos: CanvasPoint,
+        modifiers: crate::ModifiersState,
+    },
     NodeAdornmentClicked {
         node: NodeId,
         slot: u32,
@@ -419,6 +430,7 @@ pub struct InteractionPresentation {
     /// Identifier of the active external drag payload while hovering over the canvas.
     pub external_payload_id: Option<String>,
     pub hovered_target: crate::HitTarget,
+    pub hovered_part: Option<crate::CanvasPart>,
     pub hovered_node: Option<NodeId>,
     pub hovered_edge: Option<EdgeId>,
     pub hovered_structural_branch: Option<NodeId>,

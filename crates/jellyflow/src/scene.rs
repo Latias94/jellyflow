@@ -49,8 +49,18 @@ pub enum MiniMapPlacement {
 }
 pub(crate) use self::hit::project_rect;
 pub use self::hit::{
-    AdornmentPlacement, FrameHits, HitPlan, HitTarget, NodeConnectHandleItem, OverlayId,
+    AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
+    NodeConnectHandleItem, OverlayId,
 };
+
+/// Read interaction fields such as `hovered_part` directly from the frame's presentation.
+impl std::ops::Deref for FramePlan {
+    type Target = InteractionPresentation;
+
+    fn deref(&self) -> &Self::Target {
+        &self.presentation
+    }
+}
 
 /// The topmost canvas target, in visual layer order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -7,7 +7,8 @@ use crate::{
 use crate::{CanvasPoint, CanvasView, DropCommitOutcome, DropPreview, DropRequest, NodeId};
 use rustc_hash::FxHashMap;
 
-use super::{CanvasEngine, DocumentStamp, HeldPointer};
+use super::{CameraGestureOwner, CanvasEngine, DocumentStamp, HeldPointer};
+use crate::GesturePhase;
 
 impl CanvasEngine {
     /// Routes a native input sample and applies any resulting graph command synchronously.
@@ -108,15 +109,12 @@ impl CanvasEngine {
         let hover = matches!(input, CanvasInput::PointerMove(_))
             && self.pointer.is_none()
             && self.controller.is_idle();
-        let camera_input = |pos, size| {
-            self.tool_mode() != ToolMode::Passthrough
-                && !self.pointer_occluded(pos, size, context.minimap_rect)
-        };
         let mut effects = match input {
             CanvasInput::PointerDown(sample) => self.pointer_down(target, sample, context, current),
             CanvasInput::PointerMove(sample) => self.pointer_move(target, sample, context),
             CanvasInput::PointerUp(sample) => self.pointer_up(target, sample, context),
-            CanvasInput::PointerCancel | CanvasInput::FocusLost => {
+            CanvasInput::PointerCancel | CanvasInput::FocusLost | CanvasInput::WindowBlur => {
+                self.camera_gesture_owner = None;
                 self.text_surface = None;
                 self.space_held = false;
                 self.cancel_gesture()
@@ -132,10 +130,26 @@ impl CanvasEngine {
             }
             CanvasInput::Key(sample) => self.key(target, sample, context),
             CanvasInput::ModifiersChanged(modifiers) => self.modifiers_changed(target, modifiers),
-            CanvasInput::Wheel(sample) if camera_input(sample.view_pos, sample.viewport_size) => {
+            CanvasInput::Wheel(sample)
+                if self.owns_camera_gesture(
+                    sample.phase,
+                    sample.view_pos,
+                    sample.viewport_size,
+                    context,
+                    context.accepts_wheel(),
+                ) =>
+            {
                 self.on_wheel(sample)
             }
-            CanvasInput::Pinch(sample) if camera_input(sample.view_pos, sample.viewport_size) => {
+            CanvasInput::Pinch(sample)
+                if self.owns_camera_gesture(
+                    sample.phase,
+                    sample.view_pos,
+                    sample.viewport_size,
+                    context,
+                    context.accepts_pinch(),
+                ) =>
+            {
                 self.on_pinch(sample)
             }
             CanvasInput::ExternalDrag(input) => self.external_drag(target, input, current, context),
@@ -208,6 +222,36 @@ impl CanvasEngine {
         // geometry available to hosts registering overlays between pointer samples.
         let paint_only = hover && effects.events.is_empty();
         self.complete_effects(effects, paint_only)
+    }
+
+    fn owns_camera_gesture(
+        &mut self,
+        phase: GesturePhase,
+        pos: crate::ViewPoint,
+        size: crate::ViewSize,
+        context: InputContext,
+        allowed: bool,
+    ) -> bool {
+        let owner = self
+            .camera_gesture_owner
+            .filter(|_| !matches!(phase, GesturePhase::Start | GesturePhase::None))
+            .unwrap_or_else(|| {
+                if allowed
+                    && !context.over_occluder
+                    && self.tool_mode() != ToolMode::Passthrough
+                    && !self.pointer_occluded(pos, size, context.minimap_rect)
+                {
+                    CameraGestureOwner::Canvas
+                } else {
+                    CameraGestureOwner::Blocked
+                }
+            });
+        match phase {
+            GesturePhase::None => {}
+            GesturePhase::End => self.camera_gesture_owner = None,
+            _ => self.camera_gesture_owner = Some(owner),
+        }
+        owner == CameraGestureOwner::Canvas
     }
 
     pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
