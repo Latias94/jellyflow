@@ -258,7 +258,10 @@ pub(super) fn before_canvas(d: &mut Diagram, ui: &Ui) -> bool {
         }
     }
     let editing = excerpt.edit.is_some();
-    if editing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if editing
+        && !crate::input::ime(ctx).blocked
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         excerpt.close();
         ctx.request_repaint();
     }
@@ -318,7 +321,9 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
                 ui.horizontal(|ui| {
                     save = ui
                         .add_enabled(
-                            !unavailable && !session.draft().trim().is_empty(),
+                            !crate::input::ime(ctx).active
+                                && !unavailable
+                                && !session.draft().trim().is_empty(),
                             egui::Button::new(if conflict {
                                 "Overwrite excerpt"
                             } else {
@@ -519,6 +524,8 @@ fn fold_button(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut Nod
 pub(super) struct Review {
     pub open: bool,
     restore: RevealReturnStack,
+    preview: Option<NodeId>,
+    hovered: Option<NodeId>,
 }
 
 impl Default for Review {
@@ -526,6 +533,8 @@ impl Default for Review {
         Self {
             open: true,
             restore: RevealReturnStack::default(),
+            preview: None,
+            hovered: None,
         }
     }
 }
@@ -537,7 +546,37 @@ impl Review {
         }
     }
 
+    fn peek(&mut self, d: &mut Diagram, id: NodeId) {
+        if self.preview == Some(id) {
+            return;
+        }
+        let options = RevealOptions::default().with_restore_selection(true);
+        let target = jellyflow::RevealTarget::Node(id);
+        if d.canvas
+            .begin_peek_reveal(&d.store, target, options, None)
+            .is_some()
+        {
+            reflow(d);
+            let _ = d.canvas.begin_peek_reveal(&d.store, target, options, None);
+            d.canvas.select_node(&d.store, Some(id));
+            self.preview = Some(id);
+        }
+    }
+    pub(super) fn cancel(&mut self, d: &mut Diagram) {
+        self.preview = None;
+        if d.canvas.end_peek_reveal(&d.store, None) {
+            restore_report_layout(d);
+        }
+    }
     pub(super) fn reveal(&mut self, d: &mut Diagram, id: NodeId) {
+        if self.preview.is_some() {
+            self.peek(d, id);
+            if let Some(restore) = d.canvas.commit_peek_reveal() {
+                self.restore.push_merged(restore);
+            }
+            self.preview = None;
+            return;
+        }
         let Some(excerpt) = &mut d.excerpt else {
             return;
         };
@@ -560,13 +599,32 @@ impl Review {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, d: &mut Diagram) {
-        let Some(excerpt) = &mut d.excerpt else {
+        let Some(excerpt) = &d.excerpt else {
             return;
         };
+        let editing = excerpt.edit.is_some();
         self.restore.sync_document(d.store.document_key());
-        if !d.canvas.engine.has_active_gesture()
+        let blocked = crate::input::ime(ui.ctx()).blocked;
+        if !self.open || ui.available_width() < 550. || editing {
+            self.hovered = None;
+            if self.preview.is_some() {
+                self.cancel(d);
+            }
+        } else if let Some(id) = self.preview
+            && !blocked
+        {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.cancel(d);
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                self.reveal(d, id);
+            }
+        }
+        if !blocked
+            && !d.canvas.engine.has_active_gesture()
             && !d.canvas.has_text_selection(ui.ctx())
-            && excerpt.edit.is_none()
+            && !editing
+            && let Some(excerpt) = &mut d.excerpt
             && !self.restore.is_empty()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             && let Ok(Some(_)) = self.restore.pop_and_restore(
@@ -588,23 +646,25 @@ impl Review {
             .show(ui, |ui| {
                 ui.add_space(10.);
                 ui.heading("Outline & Review");
-                ui.small("Select a topic · Esc to return");
+                ui.small("Hover to preview · Enter to open · Esc to return");
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut clicked = None;
+                    let mut hovered = None;
                     let mut rows: Vec<_> = d.store.graph().nodes.values().collect();
                     rows.sort_by_key(|n| n.sibling_order);
                     for theme in rows.iter().filter(|n| n.kind == "theme") {
                         ui.add_space(9.);
-                        if ui
-                            .selectable_label(
-                                false,
-                                RichText::new(theme.data.title)
-                                    .color(theme.data.accent)
-                                    .strong(),
-                            )
-                            .clicked()
-                        {
+                        let response = ui.selectable_label(
+                            false,
+                            RichText::new(theme.data.title)
+                                .color(theme.data.accent)
+                                .strong(),
+                        );
+                        if response.hovered() {
+                            hovered = Some(theme.id);
+                        }
+                        if response.clicked() {
                             clicked = Some(theme.id);
                         }
                         for claim in rows.iter().filter(|n| n.branch_parent == Some(theme.id)) {
@@ -617,13 +677,29 @@ impl Review {
                                     .selection()
                                     .nodes
                                     .contains(&excerpt.id);
-                                if ui.selectable_label(selected, excerpt.data.title).clicked() {
+                                let response = ui.selectable_label(selected, excerpt.data.title);
+                                if response.hovered() {
+                                    hovered = Some(excerpt.id);
+                                }
+                                if response.clicked() {
                                     clicked = Some(excerpt.id);
                                 }
                             }
                         }
                     }
-                    if let Some(id) = clicked {
+                    if !editing
+                        && !blocked
+                        && hovered != self.hovered
+                        && let Some(id) = hovered
+                    {
+                        self.peek(d, id);
+                    }
+                    self.hovered = hovered;
+                    if !editing
+                        && !blocked
+                        && let Some(id) = clicked
+                    {
+                        self.peek(d, id);
                         self.reveal(d, id);
                     }
                 });

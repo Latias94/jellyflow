@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod input;
 mod mindmap;
 pub mod research;
 mod shader;
@@ -15,6 +16,14 @@ use research::{ResearchArchetype, ResearchScene};
 use shader::ShaderScene;
 use stress::StressScene;
 use study::StudyScene;
+
+fn canvas_appearance() -> jellyflow_egui::CanvasAppearance {
+    let hit = egui::Vec2::splat(28.);
+    jellyflow_egui::CanvasAppearance::default()
+        .with_adornment_min_hit_size(hit)
+        .with_edge_label_min_hit_size(hit)
+        .with_host_part_min_hit_size(hit)
+}
 
 fn fold_tooltip(ui: &Ui, view: &jellyflow::CanvasView, id: jellyflow::NodeId, rect: egui::Rect) {
     let label = if view.is_collapsed(id) {
@@ -88,7 +97,9 @@ impl CanvasMenu {
     }
 
     fn should_close(&self, ctx: &Context, source: &impl jellyflow::GraphSource) -> bool {
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) || !self.valid(source)
+        (!input::ime(ctx).blocked
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
+            || !self.valid(source)
     }
 }
 
@@ -182,6 +193,12 @@ impl StudioApp {
         if self.active_tab == tab {
             return;
         }
+        match self.active_tab {
+            StudioTab::Research => self.research.cancel_review(),
+            StudioTab::Study => self.study.leave_scene(),
+            StudioTab::Mindmap => self.mindmap.editor.leave_scene(),
+            _ => {}
+        }
         self.active_tab = tab;
         self.sync_visuals(ctx);
         if sync_browser_hash {
@@ -207,6 +224,7 @@ impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        let ime = input::ime(&ctx);
         // Sync with outer GitHub Pages `/demo/` scene switcher via `window.location.hash`.
         #[cfg(target_arch = "wasm32")]
         {
@@ -224,6 +242,7 @@ impl eframe::App for StudioApp {
         self.sync_visuals(&ctx);
 
         if self.active_tab == StudioTab::Shader
+            && !ime.blocked
             && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F))
         {
             self.shader.status =

@@ -1,7 +1,11 @@
-//! Fixed era columns and track containers give each milestone two coordinates.
+//! The solved timeline owns milestone, backdrop, heading and navigation geometry.
 //! Citation labels follow the arc, even when a milestone is dragged.
 use super::*;
 use jellyflow::EdgeLabelPlacement;
+use jellyflow_layout::{
+    LayoutAlgorithm, LayoutRequest, LayoutScope, TimelineAxis, TimelineGeometry, TimelineItemSpec,
+    TimelineOptions, TimelinePosition, layout,
+};
 
 const ERAS: [&str; 4] = [
     "[2012–2014: Word Vectors]",
@@ -15,65 +19,153 @@ const TRACKS: [(&str, Color32); 4] = [
     ("TRACK 3: Pre-training & Scale", GREEN),
     ("TRACK 4: Reasoning & Cognitive Synthesis", ORANGE),
 ];
-const ERA: f32 = 410.;
-const LANE: f32 = 188.;
-const WIDTH: f32 = 4. * ERA;
+pub(super) struct Axis {
+    geometry: TimelineGeometry,
+    stops: Vec<f32>,
+    dividers: [f32; 5],
+}
+
+impl Axis {
+    fn new(geometry: TimelineGeometry, graph: &Document) -> Self {
+        // Timeline ticks are leading edges. Navigate to column centers and put
+        // dividers halfway through the actual clearance between adjacent cards.
+        let ticks: Vec<_> = geometry
+            .ticks
+            .iter()
+            .map(|&(year, x)| {
+                let width = graph
+                    .nodes
+                    .values()
+                    .filter(|n| !n.is_container && n.pos.x == x)
+                    .map(|n| bounds(n).size.width)
+                    .fold(0., f32::max);
+                (year, x + width * 0.5)
+            })
+            .collect();
+        let (left, right) = geometry.axis_bounds;
+        let year_x = |year: f64| {
+            let i = ticks.partition_point(|(t, _)| *t < year);
+            if i == 0 {
+                return if year < ticks[0].0 { left } else { ticks[0].1 };
+            }
+            if i == ticks.len() {
+                return right;
+            }
+            let (a, x) = ticks[i - 1];
+            let (b, y) = ticks[i];
+            x + (y - x) * ((year - a) / (b - a)) as f32
+        };
+        let stops = (2012..=2025).map(|year| year_x(year as f64)).collect();
+        let band = geometry.lanes[0].rect;
+        let gap = |year| {
+            let i = ticks.partition_point(|(t, _)| *t < year);
+            ticks[i - 1].1 + (geometry.ticks[i].1 - geometry.ticks[i - 1].1) * 0.5
+        };
+        let dividers = [
+            band.left(),
+            gap(2015.),
+            gap(2018.),
+            gap(2022.),
+            band.right(),
+        ];
+        Self {
+            geometry,
+            stops,
+            dividers,
+        }
+    }
+}
 
 fn track<const N: usize>(
     g: &mut Document,
     track: usize,
-    entries: [(&'static str, &'static str, f32, f32); N],
+    entries: [(&'static str, &'static str); N],
 ) -> [NodeId; N] {
     let (title, color) = TRACKS[track];
-    let y = LANE * track as f32;
-    let frame = g.add_node(container(title, color, [0., y, WIDTH, LANE - 12.]));
-    entries.map(|(name, year, x, offset)| {
+    let mut backdrop = container(title, color, [0., 0., 1., 1.]);
+    backdrop.sibling_order = track as i64;
+    let frame = g.add_node(backdrop);
+    entries.map(|(name, year)| {
         let featured = year == "2017";
         let (kind, c, w) = if featured {
             ("breakthrough", VIOLET, 194.)
         } else {
             ("milestone", color, 158.)
         };
-        g.add_node(card(kind, name, year, c, [x, y + offset, w, 60.]).with_container(frame))
+        let mut node = card(kind, name, year, c, [0., 0., w, 60.]).with_container(frame);
+        node.sibling_order = g.nodes.len() as i64;
+        g.add_node(node)
     })
 }
 
 pub(super) fn build() -> Diagram {
     let mut g = Document::new();
-    let [word, glove] = track(
-        &mut g,
-        0,
-        [("Word2Vec", "2013", 48., 64.), ("GloVe", "2014", 226., 64.)],
-    );
+    let [word, glove] = track(&mut g, 0, [("Word2Vec", "2013"), ("GloVe", "2014")]);
     let [seq, attention, transformer] = track(
         &mut g,
         1,
         [
-            ("Seq2Seq", "2014", 224., 66.),
-            ("Attention", "2015", 430., 24.),
-            ("Transformer", "2017", 590., 106.),
+            ("Seq2Seq", "2014"),
+            ("Attention", "2015"),
+            ("Transformer", "2017"),
         ],
     );
     let [elmo, bert, gpt1, gpt3, instruct] = track(
         &mut g,
         2,
         [
-            ("ELMo", "2018", 838., 36.),
-            ("BERT", "2018", 1046., 36.),
-            ("GPT-1", "2018", 838., 106.),
-            ("GPT-3", "2020", 1046., 106.),
-            ("InstructGPT", "2022", 1260., 76.),
+            ("ELMo", "2018"),
+            ("BERT", "2018"),
+            ("GPT-1", "2018"),
+            ("GPT-3", "2020"),
+            ("InstructGPT", "2022"),
         ],
     );
     let [chain, tree, models] = track(
         &mut g,
         3,
         [
-            ("Chain-of-Thought", "2022", 1244., 36.),
-            ("Tree of Thoughts", "2023", 1462., 36.),
-            ("Reasoning Models", "2025", 1462., 106.),
+            ("Chain-of-Thought", "2022"),
+            ("Tree of Thoughts", "2023"),
+            ("Reasoning Models", "2025"),
         ],
     );
+    let items: Vec<_> = g
+        .nodes
+        .values()
+        .filter_map(|n| {
+            let lane = g.nodes[&n.container?].sibling_order as usize;
+            let year = n.data.detail.parse().expect("milestone year");
+            Some(
+                TimelineItemSpec::new(n.id, lane, TimelinePosition::Point(year))
+                    .with_tie_break(n.sibling_order),
+            )
+        })
+        .collect();
+    let scope = LayoutScope::nodes(items.iter().map(|item| item.node));
+    let options = TimelineOptions::default()
+        .with_axis(TimelineAxis::Horizontal)
+        .with_lane_count(TRACKS.len())
+        .with_items(items)
+        .with_column_gap(56.)
+        .with_track_gap(22.)
+        .with_lane_gap(14.)
+        .with_lane_padding(CanvasSize::new(56., 48.))
+        .with_min_lane_breadth(172.);
+    let result = layout(
+        &g,
+        &LayoutRequest::new(LayoutAlgorithm::Timeline(options)).with_scope(scope),
+    )
+    .expect("dated milestones");
+    for n in g.nodes.values_mut().filter(|n| n.is_container) {
+        let band = result.timeline_bands()[n.sibling_order as usize].rect;
+        n.pos = band.origin;
+        n.sizing = jellyflow::NodeSizing::fixed_size(band.size);
+    }
+    for p in result.nodes {
+        g.nodes.get_mut(&p.node).unwrap().pos = p.pos;
+    }
+    let axis = Axis::new(result.timeline.unwrap(), &g);
     // The label offsets leave the diagonal corridor between tracks clear.
     for (from, to, text, progress, offset) in [
         (word, glove, "", 0.5, 0.),
@@ -98,14 +190,15 @@ pub(super) fn build() -> Diagram {
             };
             link.data = link.data.with_dash(7., 4.).with_label_knockout(5.);
         }
-        if [word, attention, instruct, tree].contains(&from) && to != glove {
+        if (from == word && to == seq)
+            || (from == instruct && to == chain)
+            || (from == elmo && to == bert)
+        {
             link.source_anchor = EdgeAnchor::side(HandlePosition::Bottom);
             link.target_anchor = EdgeAnchor::side(HandlePosition::Top);
         } else if from == gpt3 {
             let ratio = if to == instruct { 0.38 } else { 0.68 };
             link.source_anchor = EdgeAnchor::side_at(HandlePosition::Right, ratio);
-        } else if from == glove {
-            link.target_anchor = EdgeAnchor::side(HandlePosition::Top);
         } else if from == transformer && to == gpt1 {
             link.source_anchor = EdgeAnchor::side(HandlePosition::Bottom);
         }
@@ -121,12 +214,13 @@ pub(super) fn build() -> Diagram {
         g.add_edge(link);
     }
     let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
-    d.layer = epochs;
+    let first = axis.geometry.lanes[0].rect;
+    d.timeline = Some(axis);
     d.hud = Some(Hud::Scrubber);
     d.adorn = Some(star);
     d.decoration = Some(CanvasRect::new(
-        CanvasPoint::new(0., -68.),
-        CanvasSize::new(WIDTH, 68.),
+        CanvasPoint::new(first.left(), first.top() - 68.),
+        CanvasSize::new(first.size.width, 68.),
     ));
     d.filters = vec![
         ("All Eras", EmphasisMode::None),
@@ -148,15 +242,20 @@ pub(super) fn build() -> Diagram {
     d
 }
 
-fn epochs(p: &Painter, _: &Store, f: &CanvasPaintContext) {
+pub(super) fn epochs(p: &Painter, axis: &Axis, f: &CanvasPaintContext) {
     if f.layer != CanvasPaintLayer::AboveBackdrop {
         return;
     }
     let z = f.zoom();
     for (i, text) in ERAS.iter().enumerate() {
         let era = CanvasRect::new(
-            CanvasPoint::new(i as f32 * ERA, -66.),
-            CanvasSize::new(ERA, 4. * LANE + 54.),
+            CanvasPoint::new(axis.dividers[i], axis.geometry.lanes[0].rect.top() - 66.),
+            CanvasSize::new(
+                axis.dividers[i + 1] - axis.dividers[i],
+                axis.geometry.lanes.last().unwrap().rect.bottom()
+                    - axis.geometry.lanes[0].rect.top()
+                    + 66.,
+            ),
         );
         let Some(r) = f.canvas_rect_to_screen(era) else {
             continue;
@@ -171,7 +270,7 @@ fn epochs(p: &Painter, _: &Store, f: &CanvasPaintContext) {
         }
         if i > 0 {
             let pill = Rect::from_center_size(
-                r.min + vec2(0., if i == 1 { 105. } else { 180. }) * z,
+                r.min + vec2(0., if i == 1 { 90. } else { 154. }) * z,
                 vec2(132., 28.) * z,
             );
             p.rect_filled(pill, 40, TRACKS[i].1);
@@ -206,10 +305,7 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
             egui::epaint::TextShape::new(origin, text, WHITE)
                 .with_angle(-std::f32::consts::FRAC_PI_2),
         );
-        let label = Rect::from_min_size(
-            r.min + vec2(48., if c == VIOLET { 142. } else { 9. }) * z,
-            vec2(310., 25.) * z,
-        );
+        let label = Rect::from_min_size(r.min + vec2(48., 9.) * z, vec2(310., 25.) * z);
         line(p, label, name, 17. * z, c);
     } else {
         surface(p, r, z, c, n.kind == "breakthrough");
@@ -256,7 +352,13 @@ fn star(_: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornm
     );
 }
 
-pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size: ViewSize) {
+pub(super) fn scrubber(
+    ui: &mut Ui,
+    r: Rect,
+    canvas: &mut FlowCanvasState,
+    size: ViewSize,
+    axis: &Axis,
+) {
     let response = ui.interact(
         r,
         ui.scope_id().with("timeline-scrubber"),
@@ -274,7 +376,9 @@ pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size:
         return;
     };
     let track = r.shrink2(vec2(54_f32.min(r.width() * 0.22), 0.));
-    let mut t = (center.x / WIDTH).clamp(0., 1.);
+    let (start, end) = axis.geometry.axis_bounds;
+    let fraction = |x: f32| ((x - start) / (end - start)).clamp(0., 1.);
+    let mut t = fraction(center.x);
     let mut target = t;
     let preview = canvas.is_camera_preview_active();
     if (response.clicked() || (preview && (response.dragged() || response.drag_stopped())))
@@ -282,11 +386,24 @@ pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size:
     {
         target = ((pos.x - track.left()) / track.width()).clamp(0., 1.);
     }
-    if response.has_focus() {
+    if response.has_focus() && !crate::input::ime(ui.ctx()).blocked {
         ui.input_mut(|input| {
             for (key, step) in [(egui::Key::ArrowLeft, -1.), (egui::Key::ArrowRight, 1.)] {
                 if input.consume_key(egui::Modifiers::NONE, key) {
-                    target = (target + step / 13.).clamp(0., 1.);
+                    target = if step < 0. {
+                        axis.stops
+                            .iter()
+                            .rev()
+                            .map(|x| fraction(*x))
+                            .find(|x| *x < target - 0.0001)
+                            .unwrap_or(0.)
+                    } else {
+                        axis.stops
+                            .iter()
+                            .map(|x| fraction(*x))
+                            .find(|x| *x > target + 0.0001)
+                            .unwrap_or(1.)
+                    };
                 }
             }
         });
@@ -294,7 +411,7 @@ pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size:
     if (t - target).abs() * track.width() > 0.01 {
         t = target;
         let mut next = viewport;
-        next.pan.x = middle.x / viewport.zoom - t * WIDTH;
+        next.pan.x = middle.x / viewport.zoom - (start + t * (end - start));
         if preview {
             canvas.preview_viewport(next);
         } else {
@@ -322,9 +439,9 @@ pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size:
     p.hline(track.x_range(), y, Stroke::new(4., tint(VIOLET, 0.2)));
     let thumb = egui::pos2(track.left() + t * track.width(), y);
     p.hline(track.left()..=thumb.x, y, Stroke::new(4., VIOLET));
-    for i in 0..=13 {
+    for &stop in &axis.stops {
         p.circle_filled(
-            egui::pos2(track.left() + track.width() * i as f32 / 13., y),
+            egui::pos2(track.left() + track.width() * fraction(stop), y),
             3.,
             VIOLET,
         );
@@ -336,4 +453,36 @@ pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size:
         Stroke::new(3., VIOLET),
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+#[test]
+fn milestones_share_solved_ticks_and_only_cards_participate() {
+    let d = build();
+    let axis = d.timeline.as_ref().unwrap();
+    assert_eq!(axis.geometry.lanes.len(), 4);
+    assert_eq!(axis.geometry.undated_start, None);
+    assert!(axis.stops.windows(2).all(|pair| pair[0] < pair[1]));
+    let graph = d.store.graph();
+    for n in graph.nodes.values() {
+        if let Some(parent) = n.container {
+            assert!(bounds(&graph.nodes[&parent]).contains_rect(bounds(n)));
+            let year = n.data.detail.parse::<usize>().unwrap();
+            assert!((axis.stops[year - 2012] - bounds(n).center().unwrap().x).abs() < 0.01);
+        } else {
+            assert_eq!(
+                bounds(n),
+                axis.geometry.lanes[n.sibling_order as usize].rect
+            );
+        }
+    }
+    let cards: Vec<_> = graph
+        .nodes
+        .values()
+        .filter(|n| n.data.detail == "2018")
+        .map(bounds)
+        .collect();
+    assert_eq!(cards.len(), 3);
+    for (i, rect) in cards.iter().enumerate() {
+        assert!(cards[i + 1..].iter().all(|other| !rect.intersects(*other)));
+    }
 }

@@ -6,9 +6,8 @@ use jellyflow::{
     GraphStore, Node, NodeEmphasis, NodeLod, ViewSize, ViewportTransition, ZoomRange,
 };
 use jellyflow_egui::{
-    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
-    FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
-    NodeRenderContext,
+    CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext,
 };
 use jellyflow_layout::{
     GridOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutRequest, LayoutSpacing, layout,
@@ -50,7 +49,7 @@ pub struct StressScene {
 impl StressScene {
     pub fn new(count: usize) -> Self {
         let store = build_stress_graph(count);
-        let appearance = CanvasAppearance::default()
+        let appearance = crate::canvas_appearance()
             .with_theme(CanvasTheme::dark())
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)

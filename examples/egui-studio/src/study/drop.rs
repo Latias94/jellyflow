@@ -29,6 +29,52 @@ pub(super) fn commit_drop(
     if let Err(error) = request.default_batch.validate(store) {
         return DropCommitOutcome::Rejected(error);
     }
+    if let DropIntent::AttachToEdge {
+        edge,
+        label_slot,
+        position,
+    } = request.preview.intent
+    {
+        let reject = || {
+            DropCommitOutcome::Rejected(CommitError::Validation(
+                "Choose one card and a live relation.".into(),
+            ))
+        };
+        let Some(relation) = store.graph().edges.get(&edge) else {
+            return reject();
+        };
+        if label_slot.is_some_and(|slot| {
+            slot >= usize::from(relation.label.is_some()) + relation.extra_labels.len()
+        }) {
+            return reject();
+        }
+        let source = relation.source;
+        let (card, title) = if request.external_payload_id.is_some() {
+            (None, StudyCard::excerpt(note_number).data.title)
+        } else if let [id] = request.drag_roots.as_slice()
+            && let Some(n) = store.graph().nodes.get(id)
+            && !n.is_container
+            && !n.data.is_frame
+        {
+            (Some(*id), n.data.title.clone())
+        } else {
+            return reject();
+        };
+        let attachment = super::Attachment {
+            edge,
+            slot: label_slot,
+            position,
+            card,
+            title,
+        };
+        return match store.try_transaction_receipt::<jellyflow::StoreError>(|tx| {
+            tx.update_node_data(source, |n| n.attachments.push(attachment))?;
+            Ok(())
+        }) {
+            Ok(outcome) => DropCommitOutcome::from_apply(outcome, true),
+            Err(error) => DropCommitOutcome::Rejected(error.into()),
+        };
+    }
     let mut measured;
     let mut merged = None;
     let geometry = if let DropIntent::MergeInto { target } = request.preview.intent {
