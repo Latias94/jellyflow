@@ -58,6 +58,7 @@ pub struct MountPlan {
     pub measure_only_nodes: Vec<NodeLayoutItem>,
     pub visible_edges: Vec<EdgeId>,
     pub presentation: InteractionPresentation,
+    pub(crate) token: std::sync::Arc<()>,
     pub(crate) frame_rev: u64,
     pub(crate) document: crate::DocumentKey,
     pub(crate) revisions: Option<GraphRevisions>,
@@ -249,6 +250,7 @@ impl CanvasView {
             measure_only_nodes: nodes.measure_only_nodes,
             visible_edges,
             presentation,
+            token: std::sync::Arc::new(()),
             frame_rev,
             document: source.document_key(),
             revisions: source.revisions(),
@@ -330,7 +332,7 @@ impl CanvasView {
         } else {
             self.scene_edges(source, viewport_rect(options.viewport_size), &presentation)
         };
-        self.refresh_dirty_routes(source);
+        self.resolve_dirty_edge_ids(source, layout.visible_edges.iter().copied());
         let live = self.live_geometry(source, &presentation);
         self.fill_edge_chrome(
             source,
@@ -403,7 +405,7 @@ impl CanvasView {
         minimap: Option<ViewRect>,
     ) -> HitPlan {
         let viewport_size = options.viewport_size;
-        self.refresh_dirty_routes(source);
+        self.resolve_viewport_edges(source, viewport_rect(viewport_size));
         let viewport = self.viewport();
         let lod = options.resolve_lod(viewport.zoom);
         let layout = super::RenderLayoutPlan {

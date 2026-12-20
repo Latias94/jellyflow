@@ -1,0 +1,217 @@
+use rustc_hash::FxHashSet;
+
+use crate::model::{NodeSizing, normalized_origin};
+use crate::view::{NodeEmphasis, has_visual_override, visual_node_ids, visual_position_size};
+use crate::{CanvasView, GraphPolicy, GraphSource, InteractionPresentation, NodeId, ViewSize};
+
+use super::chrome::{push_resize_handles, shows_resize_handles};
+use super::{
+    NodeLayer, NodeLayoutItem, NodeLod, RenderLayoutOptions, RenderLayoutPlan, viewport_rect,
+};
+
+impl CanvasView {
+    /// Plans node mounting and element-level chrome from the latest known geometry.
+    pub fn build_render_layout_plan<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        policy: &GraphPolicy,
+        options: RenderLayoutOptions,
+    ) -> RenderLayoutPlan {
+        let mut plan = self.build_node_layout(source, presentation, policy, options);
+        plan.visible_edges =
+            self.scene_edges(source, viewport_rect(options.viewport_size), presentation);
+        self.fill_edge_chrome(source, presentation, policy, options, &mut plan, true, None);
+        plan
+    }
+
+    pub(super) fn build_node_layout<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        policy: &GraphPolicy,
+        options: RenderLayoutOptions,
+    ) -> RenderLayoutPlan {
+        let viewport = self.viewport;
+        let view_rect = viewport_rect(options.viewport_size);
+        let lod = options.resolve_lod(viewport.zoom);
+        let overview_mode = lod == NodeLod::Overview;
+        let show_chrome = viewport.is_valid()
+            && view_rect.is_positive_finite()
+            && !presentation.has_active_gesture();
+
+        let mut plan = RenderLayoutPlan {
+            viewport,
+            viewport_size: options.viewport_size,
+            lod,
+            overview_mode,
+            ..RenderLayoutPlan::default()
+        };
+
+        let mut ids = if let Some(bounds) = view_rect.to_canvas_rect(viewport) {
+            let margin = options.cull_margin_px.max(0.0);
+            let mut ids = self.visible_nodes(source, view_rect, margin);
+            let expanded = bounds.expand(margin / viewport.zoom).unwrap_or(bounds);
+            ids.retain(|&id| !has_visual_override(presentation, id));
+            let mut seen: FxHashSet<NodeId> = ids.iter().copied().collect();
+            let visible_count = ids.len();
+            if self.has_container_hulls() {
+                let hulls = self.frame_hulls(&self.live_node_overrides(presentation));
+                for id in self.hull_candidates(expanded, Some(&hulls)) {
+                    if seen.insert(id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            for id in visual_node_ids(presentation) {
+                if seen.insert(id)
+                    && self
+                        .effective_node_rect(id, presentation)
+                        .is_some_and(|rect| rect.intersects(expanded))
+                {
+                    ids.push(id);
+                }
+            }
+            if ids.len() != visible_count {
+                self.sort_nodes_for_paint(&mut ids);
+            }
+            ids
+        } else {
+            let mut ids: Vec<NodeId> = self
+                .draw_order
+                .iter()
+                .copied()
+                .filter(|&id| self.is_node_effectively_visible(id))
+                .collect();
+            self.sort_nodes_for_paint(&mut ids);
+            ids
+        };
+
+        let visible_count = ids.len();
+        if options.include_unmeasured_offscreen && view_rect.is_positive_finite() {
+            let visible: FxHashSet<_> = ids.iter().copied().collect();
+            ids.extend(self.draw_order.iter().copied().filter(|id| {
+                !visible.contains(id)
+                    && self.is_node_effectively_visible(*id)
+                    && self.node_size(*id).is_none()
+            }));
+        }
+
+        let emphasis_reach = self.cached_emphasis(source);
+        for (index, id) in ids.into_iter().enumerate() {
+            let measure_only = index >= visible_count;
+            if !self.is_node_effectively_visible(id) {
+                continue;
+            }
+            let Some(node) = source
+                .node(id)
+                .filter(|n| !measure_only || n.sizing.explicit_size().is_none())
+            else {
+                continue;
+            };
+            let resize = presentation.resizing_node.filter(|r| r.node == id);
+            let canonical_pos =
+                resize.map_or(self.view_resting_pos(id).unwrap_or(node.pos), |r| r.pos);
+            let animated_size = if resize.is_none() {
+                presentation.node_size_overrides.get(&id).copied()
+            } else {
+                None
+            };
+            let effective_sizing = if let Some(sz) = animated_size {
+                NodeSizing::fixed_size(sz)
+            } else {
+                resize.map_or(node.sizing, |r| r.sizing)
+            };
+            let explicit_size = resize
+                .map(|r| r.rect.size)
+                .or(animated_size)
+                .or_else(|| effective_sizing.explicit_size());
+            let Some(rect) = self.effective_node_rect(id, presentation) else {
+                continue;
+            };
+            let pos = resize.map_or_else(
+                || visual_position_size(presentation, id, canonical_pos, rect.size).0,
+                |resize| resize.pos,
+            );
+            let known_size = rect.size;
+            let origin = normalized_origin(node.origin);
+            let layer = if measure_only {
+                NodeLayer::MeasureOnly
+            } else if node.z_index < 0 {
+                NodeLayer::Backdrop
+            } else {
+                NodeLayer::Foreground
+            };
+            let selected = self.selection.nodes.contains(&id);
+            let item_lod = if measure_only {
+                NodeLod::Full
+            } else {
+                options.item_lod(self, id, lod, selected)
+            };
+            let item = NodeLayoutItem {
+                id,
+                layer,
+                lod: item_lod,
+                pos,
+                canonical_pos,
+                origin,
+                sizing: effective_sizing,
+                explicit_size,
+                known_size,
+                screen_top_left: viewport
+                    .screen_point_for_canvas(rect.origin)
+                    .unwrap_or_default(),
+                screen_size: ViewSize::new(
+                    known_size.width * viewport.zoom,
+                    known_size.height * viewport.zoom,
+                ),
+                z_index: node.z_index,
+                selected,
+                hovered: presentation.hovered_node == Some(id),
+                resizable: policy.node_resizable(&node),
+                resizing: resize.is_some(),
+                animating_size: animated_size.is_some(),
+                moving: presentation.dragging_nodes.contains(&id)
+                    || presentation.node_visual_overrides.contains_key(&id),
+                is_container: node.is_container,
+                collapsed: self.is_collapsed(id),
+                collapsed_descendant_count: self.collapsed_descendant_count(id),
+                has_branch_children: self.has_branch_children(id),
+                locked: !policy.node_draggable(&node),
+                muted: node.muted,
+                is_focus_root: self.focus_root() == Some(id),
+                emphasis: emphasis_reach
+                    .as_ref()
+                    .map_or(NodeEmphasis::Normal, |r| r.node_emphasis(id)),
+            };
+            match layer {
+                NodeLayer::Backdrop => plan.backdrop_nodes.push(item),
+                NodeLayer::Foreground => plan.foreground_nodes.push(item),
+                NodeLayer::MeasureOnly => plan.measure_only_nodes.push(item),
+            }
+            if show_chrome && !measure_only && item.selected {
+                let rect = item.screen_rect();
+                if rect.intersects(view_rect) {
+                    plan.selection_screen_bounds = Some(
+                        plan.selection_screen_bounds
+                            .map_or(rect, |bounds| bounds.union(rect).unwrap_or(bounds)),
+                    );
+                }
+            }
+            if !measure_only
+                && item_lod == NodeLod::Full
+                && item.selected
+                && item.resizable
+                && shows_resize_handles(item.screen_rect(), options)
+            {
+                push_resize_handles(&mut plan.resize_handles, id, item.screen_rect());
+            }
+        }
+
+        if !presentation.dragging_nodes.is_empty() && plan.foreground_nodes.len() > 1 {
+            plan.foreground_nodes
+                .sort_by_key(|item| presentation.dragging_nodes.contains(&item.id));
+        }
+        plan
+    }
+}

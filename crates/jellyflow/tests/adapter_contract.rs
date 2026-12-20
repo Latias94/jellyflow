@@ -611,5 +611,11 @@ fn legacy_cut_copies_only_deletable_nodes_before_applying_the_batch() {
         ApplyOutcome::Applied(_)
     ));
     assert_eq!(target.clipboard, [first]);
+    let stale = delete(vec![second]).with_source_id(GraphId::new());
+    assert!(matches!(
+        target.cut_selection(&stale),
+        ApplyOutcome::Rejected(_)
+    ));
+    assert_eq!(target.clipboard, [first]);
     assert!(target.node(first).is_none() && target.node(second).is_some());
 }

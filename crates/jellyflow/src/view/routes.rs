@@ -7,8 +7,8 @@ use crate::geometry::{CanvasPoint, CanvasRect};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{EdgeAnchor, EdgeLabelPlacement, EdgeRoute, FloatingStrategy, HandlePosition};
 use crate::routing::{
-    DEFAULT_EDGE_INTERACTION_WIDTH, EdgeFlattenOptions, EdgePathSample, EdgePosition, PathLengths,
-    flatten_edge_path, resolve_anchor_position, resolve_edge_path_ex,
+    DEFAULT_EDGE_INTERACTION_WIDTH, EdgePathSample, EdgePosition, PathLengths,
+    resolve_anchor_position, resolve_edge_path_ex,
 };
 use crate::store::{EdgeFacts, GraphSource};
 
@@ -322,7 +322,8 @@ impl CanvasView {
                 None,
             )
         };
-        let flattened = flatten_edge_path(&path, EdgeFlattenOptions::default()).unwrap_or_default();
+        let (flattened, curves) =
+            crate::routing::flatten_for_queries(&path.commands, Default::default()).ok()?;
         let geometry_midpoint = path.label.point;
         let tangent = if matches!(route, EdgeRoute::Arc { .. }) && waypoints.is_empty() {
             crate::routing::unit_tangent(src_ep.point, dst_ep.point)
@@ -398,6 +399,7 @@ impl CanvasView {
             endpoints,
             path,
             flattened,
+            curves,
             bounds,
             interaction_width: edge
                 .interaction_width
@@ -594,24 +596,6 @@ impl CanvasView {
         }
     }
 
-    // The legacy paint entry point accepts precomputed Phase A IDs and can
-    // run after a measurement flush. Rehydrate those IDs even if they moved
-    // outside the viewport. Standalone paint without Phase A has no query box.
-    pub(crate) fn refresh_dirty_routes<S: GraphSource + ?Sized>(&mut self, source: &S) {
-        let Some(mut query) = self.last_edge_query.take() else {
-            self.refresh_routes(source);
-            return;
-        };
-        if query.scene_rev != self.scene_rev {
-            // A hit plan can be rebuilt between frames after a pan. Its
-            // deferred label and handle lookups need the new viewport too.
-            self.resolve_viewport_edges(source, query.viewport);
-            self.resolve_dirty_edge_ids(source, query.ids.iter().copied());
-            query.scene_rev = self.scene_rev;
-        }
-        self.last_edge_query = Some(query);
-    }
-
     pub(crate) fn resolve_effective_edge_endpoints(
         &self,
         edge: &EdgeFacts<'_>,
@@ -655,6 +639,7 @@ impl CanvasView {
             target_anchor: edge.target_anchor,
             route: edge.route,
             label_placement: edge.label_placement,
+            primary_label: edge.label.as_deref().is_some_and(|label| !label.is_empty()),
             extra_placements: edge.extra_labels.iter().map(|l| l.placement).collect(),
             waypoints: edge.waypoints.to_vec(),
             interaction_width: edge.interaction_width,

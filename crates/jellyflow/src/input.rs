@@ -610,20 +610,46 @@ pub struct ContextMenuRequest {
     pub revisions: Option<crate::GraphRevisions>,
     pub target: HitTarget,
     pub part: crate::CanvasPart,
+    pub(crate) label_identity: Option<(u64, crate::EdgeLabelPlacement)>,
     pub canvas_pos: CanvasPoint,
     pub view_pos: ViewPoint,
 }
 
 impl ContextMenuRequest {
+    // Slots are positional. Keep a compact identity for the label that occupied
+    // the slot when this Copy request was issued. An absent primary can be valid.
+    pub(crate) fn label_identity<S: crate::GraphSource + ?Sized>(
+        source: &S,
+        part: crate::CanvasPart,
+    ) -> Option<(u64, crate::EdgeLabelPlacement)> {
+        use std::hash::{Hash, Hasher};
+        let crate::CanvasPart::EdgeLabel { edge, slot } = part else {
+            return None;
+        };
+        let edge = source.edge(edge)?;
+        let (text, placement) = edge.label_at(slot)?;
+        let mut hash = std::hash::DefaultHasher::new();
+        text.hash(&mut hash);
+        Some((hash.finish(), placement))
+    }
+
     /// Unrelated revisions are allowed while the original target still exists.
     #[must_use]
     pub fn is_valid_for<S: crate::GraphSource + ?Sized>(&self, source: &S) -> bool {
         self.document.is_none_or(|key| key == source.document_key())
             && self.target.exists_in(source)
             && match self.part {
-                crate::CanvasPart::EdgeLabel { edge, slot } => source
-                    .edge(edge)
-                    .is_some_and(|facts| facts.label_at(slot).is_some()),
+                crate::CanvasPart::SummaryBracket(owner) => source
+                    .node(owner)
+                    .is_some_and(|n| n.branch_summary.is_some()),
+                crate::CanvasPart::Port { node, port } => {
+                    source.port(port).is_some_and(|p| p.node == node)
+                }
+                crate::CanvasPart::EdgeLabel { edge, slot } => {
+                    self.target == HitTarget::Edge(edge)
+                        && (slot == 0 || self.label_identity.is_some())
+                        && Self::label_identity(source, self.part) == self.label_identity
+                }
                 _ => true,
             }
     }

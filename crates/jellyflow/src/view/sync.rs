@@ -125,6 +125,7 @@ impl CanvasView {
             }) {
                 return true;
             }
+            self.port_index.remove(id);
             invalidated_ports.insert(id);
             false
         });
@@ -316,6 +317,13 @@ impl CanvasView {
             return;
         }
         if delta.ports_changed
+            && spatial_key.is_some()
+            && self.last_sync == Some((document, spatial_key))
+        {
+            // Port payload changes are reported to hosts without invalidating anchors.
+            return;
+        }
+        if delta.ports_changed
             || !self.outline_cycle_roots.is_empty()
             || self
                 .focus_root
@@ -387,6 +395,9 @@ impl CanvasView {
         let mut added = Vec::new();
         for node in &dirty_nodes {
             if self.nodes.contains_key(&node.id) {
+                if self.nodes[&node.id].doc_hidden != node.hidden {
+                    changed.insert(node.id);
+                }
                 if self.update_synced_node(node) {
                     geometry.insert(node.id);
                 }
@@ -640,6 +651,9 @@ impl CanvasView {
             let node = &self.nodes[&id];
             let old = (node.effectively_visible, node.visibility_block);
             let (visible, next_proxy, child_block) = self.branch_visibility(id, in_scope, proxy);
+            if node.in_focus_scope != in_scope {
+                changed.insert(id);
+            }
             if old != (visible, next_proxy) {
                 self.decrement_proxy(old.1.and_then(VisibilityBlock::folded));
                 if let Some(parent) = next_proxy
@@ -675,6 +689,7 @@ impl CanvasView {
 
     fn reset_document_caches(&mut self) {
         self.nodes.clear();
+        self.resting_roots.clear();
         self.view_layout_overrides.clear();
         self.drag_preview_overrides.clear();
         self.structural_routes.clear();
@@ -708,7 +723,7 @@ impl CanvasView {
         self.edge_index.clear();
         self.dirty_edges = Default::default();
         self.unbounded_dirty_edges.clear();
-        self.last_edge_query = None;
+        self.port_index.clear();
         self.cached_content_bounds = None;
         self.max_edge_interaction_width = DEFAULT_EDGE_INTERACTION_WIDTH;
     }

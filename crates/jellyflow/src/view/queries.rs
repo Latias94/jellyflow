@@ -6,9 +6,7 @@ use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint, ViewRect};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::interaction::InteractionPresentation;
 use crate::policy::GraphPolicy;
-use crate::routing::{
-    EdgeEndpointPosition, FlattenedEdgePath, flattened_edge_distance, handle_anchor_position,
-};
+use crate::routing::{EdgeEndpointPosition, FlattenedEdgePath, handle_anchor_position};
 use crate::scene::CanvasHitTarget;
 use crate::store::{GraphSource, PortFacts};
 use crate::viewport::ViewportTransform;
@@ -201,14 +199,10 @@ impl CanvasView {
         }
         ids.sort_unstable();
         ids.dedup();
-        let query = self.last_edge_query.get_or_insert_default();
-        query.viewport = viewport;
-        query.scene_rev = self.scene_rev;
-        query.ids.clone_from(&ids);
         ids
     }
 
-    pub(super) fn resolve_viewport_edges<S: GraphSource + ?Sized>(
+    pub(crate) fn resolve_viewport_edges<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         viewport: ViewRect,
@@ -519,7 +513,14 @@ impl CanvasView {
                 }
             });
         };
-        for id in self.node_index.query_rect(query) {
+        let mut owners: FxHashSet<_> = self.node_index.query_rect(query).into_iter().collect();
+        owners.extend(
+            self.port_index
+                .query_rect(query)
+                .into_iter()
+                .filter_map(|pid| self.port_geometry(pid).map(|g| g.node)),
+        );
+        for id in owners {
             if self.is_node_effectively_visible(id)
                 && overrides.is_none_or(|items| !items.contains_key(&id))
             {
@@ -654,7 +655,7 @@ impl CanvasView {
                     (near.x.min(end.x)..=near.x.max(end.x)).contains(&point.x)
                         && (point.y - near.y).abs() <= pad
                 })
-                && let Ok(Some(distance)) = flattened_edge_distance(&route.flattened, point)
+                && let Ok(Some(distance)) = route.curves.distance(&route.flattened, point, pad)
                 && distance <= pad
                 && best.is_none_or(|(_, d)| distance < d)
             {
@@ -679,10 +680,9 @@ impl CanvasView {
                 live.and_then(|routes| routes.get(&id))
                     .map_or_else(|| self.structural_route(id), Option::as_ref)
                     .is_some_and(|r| {
-                        r.flattened
-                            .segments
-                            .iter()
-                            .any(|s| segments_intersect(a, b, s.from, s.to))
+                        r.curves.intersects(&r.flattened, rect, |s| {
+                            segments_intersect(a, b, s.from, s.to)
+                        })
                     })
             })
             .collect()
@@ -724,7 +724,10 @@ impl CanvasView {
                 return;
             }
             // Zero-allocation hit test directly against pre-flattened segments!
-            if let Ok(Some(dist)) = flattened_edge_distance(&route.flattened, canvas_pt)
+            if let Ok(Some(dist)) =
+                route
+                    .curves
+                    .distance(&route.flattened, canvas_pt, hit_radius_canvas)
                 && dist <= hit_radius_canvas
                 && best.is_none_or(|(best_id, best_dist)| {
                     dist < best_dist || (dist == best_dist && edge_id < best_id)
@@ -782,11 +785,9 @@ impl CanvasView {
         let mut crossed = Vec::new();
         self.visit_edge_routes(source, query, overrides, |edge, route| {
             if !route.proxied
-                && route
-                    .flattened
-                    .segments
-                    .iter()
-                    .any(|seg| segments_intersect(a, b, seg.from, seg.to))
+                && route.curves.intersects(&route.flattened, query, |s| {
+                    segments_intersect(a, b, s.from, s.to)
+                })
             {
                 crossed.push(edge);
             }
@@ -934,7 +935,7 @@ impl CanvasView {
             if ((route.trunk_segment.is_none()
                 && rect.contains_point(route.endpoints.source.point))
                 || rect.contains_point(route.endpoints.target.point)
-                || flattened_touches_rect(&route.flattened, rect))
+                || flattened_touches_rect(&route.flattened, &route.curves, rect))
                 && label_filter.is_none_or(|accept| accept(route.path.label.point))
             {
                 out.push(id);
@@ -1094,57 +1095,23 @@ impl CanvasView {
     }
 }
 
-pub(crate) fn flattened_touches_rect(flattened: &FlattenedEdgePath, rect: CanvasRect) -> bool {
-    let Some(rmax) = rect.checked_max() else {
-        return false;
-    };
-    for seg in &flattened.segments {
-        if rect.contains_point(seg.from) || rect.contains_point(seg.to) {
-            return true;
-        }
-        if segment_intersects_rect(seg.from, seg.to, rect.origin, rmax) {
-            return true;
-        }
-    }
-    false
+pub(crate) fn flattened_touches_rect(
+    flattened: &FlattenedEdgePath,
+    curves: &crate::routing::QueryCurves,
+    rect: CanvasRect,
+) -> bool {
+    rect.is_finite()
+        && curves.intersects(flattened, rect, |s| {
+            segment_intersects_rect(s.from, s.to, rect)
+        })
 }
 
-fn segment_intersects_rect(
-    a: CanvasPoint,
-    b: CanvasPoint,
-    min: CanvasPoint,
-    max: CanvasPoint,
-) -> bool {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let mut t0 = 0.0_f32;
-    let mut t1 = 1.0_f32;
-    for (p, q) in [
-        (-dx, a.x - min.x),
-        (dx, max.x - a.x),
-        (-dy, a.y - min.y),
-        (dy, max.y - a.y),
-    ] {
-        if p == 0.0 {
-            if q < 0.0 {
-                return false;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                if r > t1 {
-                    return false;
-                }
-                t0 = t0.max(r);
-            } else {
-                if r < t0 {
-                    return false;
-                }
-                t1 = t1.min(r);
-            }
-        }
-    }
-    t0 <= t1
+fn segment_intersects_rect(a: CanvasPoint, b: CanvasPoint, rect: CanvasRect) -> bool {
+    crate::stroke::clip_axes([
+        (a.x, b.x, rect.origin.x, rect.size.width),
+        (a.y, b.y, rect.origin.y, rect.size.height),
+    ])
+    .is_some()
 }
 
 fn node_hit_contains(rect: CanvasRect, pt: CanvasPoint, min_size: f32) -> bool {

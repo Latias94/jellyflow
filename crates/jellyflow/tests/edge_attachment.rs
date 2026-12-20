@@ -399,3 +399,218 @@ fn drop_probes_reject_incident_edges_disabled_excerpts_and_stale_measurements() 
         None
     );
 }
+
+#[test]
+fn dynamic_occluder_blocks_captured_and_external_drop_reprobes() {
+    for external in [true, false] {
+        let (mut engine, mut store, _, _) = scene(EdgeDropMode::Attach);
+        let blocked = InputContext::default().with_over_occluder(true);
+        let start = if external {
+            CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+                payload_id: "x".into(),
+                sample: pointer(CARD, 1.),
+            })
+        } else {
+            CanvasInput::PointerDown(pointer(CARD, 1.))
+        };
+        engine.dispatch(&mut store, start, Default::default());
+        let movement = |time| {
+            if external {
+                CanvasInput::ExternalDrag(ExternalDragInput::Move(pointer(LABELS[1], time)))
+            } else {
+                CanvasInput::PointerMove(pointer(LABELS[1], time))
+            }
+        };
+        engine.dispatch(&mut store, movement(1.1), Default::default());
+        assert!(engine.presentation(&store).edge_attach_target().is_some());
+        engine.dispatch(&mut store, movement(1.2), blocked);
+        for event in [
+            CanvasInput::Tick { dt_secs: 0.05 },
+            CanvasInput::ModifiersChanged(ModifiersState::new(true, false, false, false, false)),
+        ] {
+            engine.dispatch(&mut store, event, Default::default());
+            assert!(engine.presentation(&store).edge_attach_target().is_none());
+        }
+        let release = if external {
+            CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(LABELS[1], 1.3)))
+        } else {
+            CanvasInput::PointerUp(pointer(LABELS[1], 1.3))
+        };
+        engine.dispatch_with_drop_handler(&mut store, release, blocked, |_, _| {
+            panic!("occluded drop")
+        });
+    }
+}
+
+#[test]
+fn explicit_registration_and_host_foreground_validate_relation_slots() {
+    let (mut engine, mut store, _, edge) = scene(EdgeDropMode::AttachOnLabelSpliceOnWire);
+    engine.register_edge_label_bounds_at(edge, 999, badge(WIRE));
+    assert_eq!(engine.edge_label_bounds_at(edge, 999), None);
+    let mount = engine.begin_frame(&store, SIZE);
+    let mut frame = engine.finish_frame(&store, mount, []);
+    frame
+        .hit_plan
+        .register_edge_label_bounds_at(edge, 999, badge(WIRE));
+    assert_eq!(frame.hit_plan.edge_label_bounds_at(edge, 999), None);
+    let mut hits = FrameHits::default();
+    hits.push_label(edge, 0, Some(badge(WIRE)));
+    hits.push_host_part(
+        HostPartId(42),
+        badge(WIRE),
+        CanvasPaintLayer::AboveForeground,
+    );
+    assert!(engine.publish_frame_hits(&mut frame, hits));
+    engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            payload_id: "x".into(),
+            sample: pointer(WIRE, 1.),
+        }),
+        Default::default(),
+    );
+    let state = engine.presentation(&store);
+    assert!(state.edge_attach_target().is_none());
+    assert!(!state.is_edge_splice_target(ViewEdgeId::Authored(edge)));
+}
+
+#[test]
+fn preview_reflow_preserves_attachment_and_publication_reprobes_stationary_drag() {
+    let (mut engine, mut store, card, edge) = scene(EdgeDropMode::AttachOnLabelSpliceOnWire);
+    let enter = || {
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            payload_id: "x".into(),
+            sample: pointer(LABELS[0], 1.),
+        })
+    };
+    engine.dispatch_with_handlers(
+        &mut store,
+        enter(),
+        Default::default(),
+        |_, _, _, _| Some([(card, CanvasPoint::new(270., 410.))].into_iter().collect()),
+        |_, _| unreachable!(),
+    );
+    let state = engine.presentation(&store);
+    let mut view = engine.view().clone();
+    let plan = view.build_edge_paint_plan(&store, SIZE, &state);
+    let mut item = plan.resting_edges[0].clone();
+    item.selected = true;
+    let role = resolve_edge_visual_state(&item, &state);
+    assert!(role.highlights_label(0) && !role.highlights_label(1));
+    let mut cut = state.clone();
+    cut.cut_edges.insert(edge);
+    assert_eq!(
+        resolve_edge_visual_state(&item, &cut),
+        EdgeVisualRole::KnifeCut
+    );
+    assert!(!EdgeVisualRole::KnifeCut.allows_dash_animation());
+    let mut called = false;
+    engine.dispatch_with_drop_handler(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(LABELS[0], 1.2))),
+        Default::default(),
+        |_, request| {
+            called = true;
+            assert!(matches!(
+                request.preview.intent,
+                DropIntent::AttachToEdge {
+                    label_slot: Some(0),
+                    ..
+                }
+            ));
+            DropCommitOutcome::Noop
+        },
+    );
+    assert!(called);
+    engine.dispatch(&mut store, enter(), Default::default());
+    let mount = engine.begin_frame(&store, SIZE);
+    let mut frame = engine.finish_frame(&store, mount, []);
+    let mut hits = FrameHits::default();
+    hits.push_label(edge, 1, Some(badge(LABELS[0])));
+    assert!(engine.publish_frame_hits(&mut frame, hits));
+    engine.dispatch(
+        &mut store,
+        CanvasInput::Tick { dt_secs: 0.01 },
+        Default::default(),
+    );
+    assert_eq!(
+        engine.presentation(&store).edge_attach_target(),
+        Some((edge, Some(1)))
+    );
+}
+
+#[test]
+fn unversioned_native_and_drop_regions_expire_together() {
+    let (mut engine, store, _, edge) = scene(EdgeDropMode::Attach);
+    let mut raw = ReadOnly::new(store.graph().clone());
+    let mount = engine.begin_frame(&raw, SIZE);
+    let mut frame = engine.finish_frame(&raw, mount, []);
+    let mut hits = FrameHits::default();
+    hits.push_label(edge, 1, Some(badge(LABELS[1])));
+    assert!(engine.publish_frame_hits(&mut frame, hits));
+    let probe = |engine: &CanvasEngine, raw: &ReadOnly<Graph>| {
+        evaluate_drop_zone(
+            raw,
+            engine.view(),
+            LABELS[1].to_canvas_point(engine.viewport()).unwrap(),
+            DragSubject::External("x"),
+            &Default::default(),
+            &Default::default(),
+            engine.profile().drop,
+            Default::default(),
+            1.,
+        )
+        .target_edge
+    };
+    engine.dispatch(
+        &mut raw,
+        CanvasInput::PointerMove(pointer(LABELS[1], 1.)),
+        Default::default(),
+    );
+    assert_eq!(engine.presentation(&raw).hovered_edge, Some(edge));
+    assert_eq!(probe(&engine, &raw), Some(edge));
+    raw.0.edges.get_mut(&edge).unwrap().extra_labels.clear();
+    engine.sync(&raw);
+    assert!(engine.edge_label_bounds_at(edge, 1).is_none());
+    assert_eq!(probe(&engine, &raw), None);
+}
+
+#[test]
+fn release_during_native_publication_gap_cannot_splice() {
+    let (mut engine, mut store, _, _) = scene(EdgeDropMode::AttachOnLabelSpliceOnWire);
+    let enter = ExternalDragInput::Enter {
+        payload_id: "x".into(),
+        sample: pointer(LABELS[0], 1.),
+    };
+    engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(enter),
+        Default::default(),
+    );
+    assert!(engine.presentation(&store).edge_attach_target().is_some());
+    let mount = engine.begin_frame(&store, SIZE);
+    engine.finish_frame(&store, mount, []);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::Tick { dt_secs: 0.016 },
+        Default::default(),
+    );
+    engine.dispatch_with_drop_handler(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(LABELS[0], 1.1))),
+        Default::default(),
+        |_, _| panic!("must wait for publication"),
+    );
+    assert!(!store.can_undo());
+}
+
+#[test]
+fn disabling_workflow_splicing_does_not_revive_a_legacy_flag() {
+    let mut rules = CanvasProfile::workflow().drop;
+    assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Splice);
+    rules.edge_drop_mode = EdgeDropMode::Disabled;
+    assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Disabled);
+    rules.enable_edge_splice = true;
+    rules.set_edge_drop_mode(EdgeDropMode::Disabled);
+    assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Disabled);
+}

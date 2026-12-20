@@ -55,13 +55,15 @@ pub use interaction::{
     InteractionPresentation, NodeResizePreview, ResizeHandle, ToolMode, WireDrop,
     evaluate_drop_zone, fit_container_rect,
 };
-pub use knockout::{knockout_polyline_spans, visible_segment_intervals_outside_rects};
+pub use knockout::{
+    knockout_polyline_spans, knockout_polyline_spans_f64, visible_segment_intervals_outside_rects,
+};
 pub use model::{
     AxisSize, BranchAttachment, BranchAxes, BranchAxis, BranchConnectorStyle, BranchLayoutMode,
     BranchSide, BranchSummary, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeLabel,
     EdgeLabelPlacement, EdgeMarkerKind, EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph,
     GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
-    PortDirection, StructuralConnectorMode,
+    PortDirection, StructuralConnectorMode, node_bounds_checked,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
@@ -100,12 +102,13 @@ pub use store::{
     TransactionSource,
 };
 pub use stroke::{
-    DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, ForkWingAccumulator, ForkWingStyle,
-    MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, RibbonJoin, RibbonJoinGroup,
-    RibbonSection, StrokeCap, StrokeSample, clip_segment_to_rect_f64, expand_knockout_rects,
-    knockout_margin_px, ribbon_outer_arc_steps, ribbon_outline_polygon, sanitize_dash_pattern,
-    sanitize_dash_pattern_min, segments_intersect_rect, solve_ribbon_inner_joins,
-    solve_ribbon_joins_with_fringe, solve_ribbon_sections,
+    DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, EdgeStrokeInterval, EdgeVisualRole,
+    ForkWingAccumulator, ForkWingStyle, MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES,
+    RibbonJoin, RibbonJoinGroup, RibbonSection, StrokeCap, StrokeSample, clip_segment_to_rect_f64,
+    expand_knockout_rects, knockout_margin_px, resolve_edge_stroke_interval,
+    resolve_edge_visual_state, ribbon_outer_arc_steps, ribbon_outline_polygon,
+    sanitize_dash_pattern, sanitize_dash_pattern_min, segments_intersect_rect,
+    solve_ribbon_inner_joins, solve_ribbon_joins_with_fringe, solve_ribbon_sections,
     visible_segment_intervals_outside_rects_f64, walk_visible_stroke_runs,
 };
 pub use view::{

@@ -3328,3 +3328,49 @@ fn node_focus_traverses_reading_order_and_cardinal_neighbors() {
     let groups = GraphStore::new(graph);
     assert_eq!(view.focus_next_node(&groups, &policy, false), Some(group));
 }
+
+#[test]
+fn captured_connection_cannot_commit_through_a_transient_occluder() {
+    let (mut store, ..) = two_node_store();
+    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        (200., 50.),
+    );
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove,
+        (320., 90.),
+    );
+    assert!(
+        engine
+            .presentation(&store)
+            .connection_preview
+            .unwrap()
+            .target
+            .is_some()
+    );
+    let sample = PointerSample::new(
+        ViewPoint::new(320., 90.),
+        PointerButton::Left,
+        Default::default(),
+        VIEWPORT,
+        1.,
+        1,
+    );
+    let blocked = InputContext::default().with_over_occluder(true);
+    engine.dispatch(&mut store, CanvasInput::PointerMove(sample), blocked);
+    assert!(
+        engine
+            .presentation(&store)
+            .connection_preview
+            .unwrap()
+            .target
+            .is_none()
+    );
+    engine.dispatch(&mut store, CanvasInput::PointerUp(sample), blocked);
+    assert!(store.graph().edges.is_empty());
+}

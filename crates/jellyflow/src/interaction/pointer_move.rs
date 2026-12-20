@@ -606,8 +606,7 @@ impl NodeDrag {
             rules.merge_mode = DropMergeMode::Disabled;
             rules.child_zone = ChildDropZoneMode::Disabled;
             rules.enable_sibling_reorder = false;
-            rules.enable_edge_splice = false;
-            rules.edge_drop_mode = super::EdgeDropMode::Disabled;
+            rules.set_edge_drop_mode(super::EdgeDropMode::Disabled);
         }
         let subject = DragSubject::Nodes(&self.primary_nodes);
         let (mut preview, container) = evaluate_drop_with_container(

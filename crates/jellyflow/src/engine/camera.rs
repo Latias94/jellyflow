@@ -116,6 +116,9 @@ impl CanvasEngine {
         viewport_size: ViewSize,
         options: RevealOptions,
     ) -> Option<RevealPlan> {
+        if !matches!(target, RevealTarget::CanvasRect(_)) && !self.reveal_geometry_current(source) {
+            return None;
+        }
         let camera = self.profile().camera;
         let safe = options
             .insets
@@ -126,6 +129,8 @@ impl CanvasEngine {
         let mut restore = RevealRestore {
             source_id: source.source_id(),
             source_instance_id: source.instance_id(),
+            layout_focus: None,
+            previous_layout: None,
             previous_fold_overrides: Vec::new(),
             viewport: current,
             unfolded_ancestors: Vec::new(),
@@ -222,6 +227,24 @@ impl CanvasEngine {
             revisions: source.revisions(),
             scene_rev: self.view.scene_rev(),
             occluder_rev: self.occluder_rev,
+            engine_size: self.viewport_size,
+            planned_size: viewport_size,
+            minimap: self.resolve_minimap_panel(viewport_size, None),
+            constraints: camera.constraints,
+            zoom_range: range,
+            safe_insets: options.insets.is_none().then_some(camera.safe_insets),
+            layout_generation: self.layout_generation,
+            // A reduced-motion snapshot can plan at rest for an animating canvas.
+            // Both share a generation until the next layout sample.
+            live_target: match target {
+                RevealTarget::Node(id) | RevealTarget::NodeSubRect { node: id, .. }
+                    if self.document == Some(source.document_key())
+                        && (!self.reduce_motion() || self.controller.has_live_node_geometry()) =>
+                {
+                    self.live_node_rect(id).map(|r| (id, r))
+                }
+                _ => None,
+            },
             start_viewport: current,
             target_viewport: best.viewport,
             pan_delta_view: best.requested,
@@ -253,6 +276,7 @@ impl CanvasEngine {
         let focus = self.view.focus_root().filter(|_| same_document);
         let mut visited = FxHashSet::default();
         let authored = (!same_document).then(|| self.view.authored_node_rect(&node));
+        let (doc_pos, origin) = (node.pos, node.origin);
         let mut current = node;
         loop {
             if !visited.insert(current.id) {
@@ -298,9 +322,11 @@ impl CanvasEngine {
         let rect = if let Some(rect) = authored {
             // A new document can reuse an ID that is still mounted in the old view.
             rect
-        } else if restore.unfolded_ancestors.is_empty()
-            && restore.previous_focus_root.is_none()
-            && self.view.is_node_effectively_visible(id)
+        } else if restore.previous_focus_root.is_some() {
+            restore.layout_focus = focus;
+            restore.previous_layout = Some(self.view.view_layout_overrides().clone());
+            crate::node_bounds_checked(doc_pos, self.view.node_rect(source, id)?.size, origin)?
+        } else if restore.unfolded_ancestors.is_empty() && self.view.is_node_effectively_visible(id)
         {
             self.live_node_rect(id)?
         } else {
@@ -325,6 +351,20 @@ impl CanvasEngine {
         self.apply_reveal_checked(source, plan, transition).1
     }
 
+    fn reveal_geometry_current<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        if self.document != Some(source.document_key()) {
+            return true;
+        }
+        if source.revisions().is_some() {
+            return self.spatial_stamp
+                == Some(super::DocumentStamp::from_source(source).spatial_key());
+        }
+        // Unversioned sources require the same full spatial diff as sync, without mutating the view.
+        let mut probe = self.view.clone();
+        probe.sync_graph(source);
+        probe.scene_rev() == self.view.scene_rev()
+    }
+
     /// The starting camera is the flight destination, so advancing a flight is safe.
     #[must_use]
     pub fn is_reveal_plan_fresh<S: GraphSource + ?Sized>(
@@ -336,6 +376,18 @@ impl CanvasEngine {
             && source.revisions() == plan.revisions
             && self.view.scene_rev() == plan.scene_rev
             && self.occluder_rev == plan.occluder_rev
+            && self.layout_generation == plan.layout_generation
+            && self.viewport_size == plan.engine_size
+            && self.resolve_minimap_panel(plan.planned_size, None) == plan.minimap
+            && self.profile().camera.constraints == plan.constraints
+            && self.profile().camera.zoom_range == plan.zoom_range
+            && plan
+                .safe_insets
+                .is_none_or(|v| v == self.profile().camera.safe_insets)
+            && plan
+                .live_target
+                .is_none_or(|(id, rect)| self.live_node_rect(id) == Some(rect))
+            && (plan.revisions.is_some() || self.reveal_geometry_current(source))
             && self.viewport_destination() == plan.start_viewport
     }
 
@@ -346,7 +398,7 @@ impl CanvasEngine {
         plan: &RevealPlan,
         transition: Option<ViewportTransition>,
     ) -> (RevealOutcome, CanvasEffects) {
-        if !self.is_reveal_plan_fresh(source, plan) {
+        if plan.outcome == RevealOutcome::Stale || !self.is_reveal_plan_fresh(source, plan) {
             return (RevealOutcome::Stale, CanvasEffects::default());
         }
         self.sync(source);
@@ -376,7 +428,14 @@ impl CanvasEngine {
         transition: Option<ViewportTransition>,
     ) -> Option<(RevealPlan, CanvasEffects)> {
         self.sync(source);
-        let plan = self.plan_reveal(source, target, self.viewport_size, options)?;
+        if self.is_camera_preview_active() {
+            return None;
+        }
+        let mut plan = self.plan_reveal(source, target, self.viewport_size, options)?;
+        if self.peek_restore.is_none() && plan.restore.previous_layout.is_none() {
+            plan.restore.layout_focus = self.view.focus_root();
+            plan.restore.previous_layout = Some(self.view.view_layout_overrides().clone());
+        }
         let (outcome, effects) = self.apply_reveal_checked(source, &plan, transition);
         if outcome == RevealOutcome::Stale {
             return None;
@@ -395,10 +454,10 @@ impl CanvasEngine {
         source: &S,
         transition: Option<ViewportTransition>,
     ) -> Option<CanvasEffects> {
-        let restore = self.peek_restore.take()?;
-        if restore.document_key() != source.document_key() {
+        if self.peek_restore.as_ref()?.document_key() != source.document_key() {
             return None;
         }
+        let restore = self.peek_restore.take()?;
         Some(self.restore_reveal(source, &restore, transition))
     }
 
@@ -421,6 +480,7 @@ impl CanvasEngine {
         options: RevealOptions,
         transition: Option<ViewportTransition>,
     ) -> Option<(RevealPlan, CanvasEffects)> {
+        self.sync(source);
         let plan = self.plan_reveal(
             source,
             RevealTarget::Node(node),
@@ -464,6 +524,12 @@ impl CanvasEngine {
             && source.node(previous).is_some()
         {
             changed |= self.set_focus_root(source, Some(previous));
+        }
+        if let Some(layout) = &restore.previous_layout
+            && self.view.focus_root() == restore.layout_focus
+            && layout != self.view.view_layout_overrides()
+        {
+            changed |= self.replace_all_resting_overrides(layout.clone(), false);
         }
         let mut effects =
             self.move_viewport(restore.viewport, transition, ChangeOrigin::Programmatic);
@@ -510,7 +576,7 @@ impl CanvasEngine {
 
     /// Start a scrub from the currently displayed camera, interrupting any flight.
     pub fn begin_camera_preview(&mut self) -> bool {
-        if self.is_camera_preview_active() {
+        if self.is_camera_preview_active() || self.is_peek_reveal_active() {
             return false;
         }
         self.animator.cancel();
@@ -1233,15 +1299,7 @@ impl CanvasEngine {
     pub(super) fn live_node_rect(&self, id: NodeId) -> Option<CanvasRect> {
         let (position, origin, rect) = self.view.visible_node_geometry(id)?;
         let size = self.layout_animator.visual_size(id, rect.size);
-        let rect_at = |pos: CanvasPoint| {
-            CanvasRect::new(
-                CanvasPoint::new(
-                    pos.x - size.width * origin.0,
-                    pos.y - size.height * origin.1,
-                ),
-                size,
-            )
-        };
+        let rect_at = |pos| crate::model::node_bounds(pos, origin, size);
         let rect = self
             .controller
             .visual_rect(id, rect_at(position))

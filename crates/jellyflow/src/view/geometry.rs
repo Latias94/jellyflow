@@ -179,6 +179,7 @@ impl CanvasView {
                 {
                     prev.graph_side_at_measurement = graph_side_at_measurement;
                 } else {
+                    self.port_index.upsert(measured.id, abs_bounds);
                     let previous = self.port_geometry.insert(
                         measured.id,
                         CachedPortGeometry {
@@ -200,6 +201,7 @@ impl CanvasView {
             if let Some(prev_ids) = self.node_ports.insert(node, next_port_ids) {
                 for old_pid in prev_ids {
                     if !next_set.contains(&old_pid) {
+                        self.port_index.remove(old_pid);
                         self.port_geometry.remove(&old_pid);
                         changed = true;
                     }
@@ -407,6 +409,7 @@ impl CanvasView {
     pub(super) fn invalidate_node_ports(&mut self, node: NodeId) {
         if let Some(port_ids) = self.node_ports.remove(&node) {
             for id in port_ids {
+                self.port_index.remove(id);
                 self.port_geometry.remove(&id);
             }
         }
@@ -434,6 +437,10 @@ impl CanvasView {
                         geom.rect_in_node.size,
                     );
                     geom.anchor = anchor;
+                    self.port_index.upsert(*pid, geom.bounds);
+                } else {
+                    self.port_index.remove(*pid);
+                    self.port_geometry.remove(pid);
                 }
             }
         }

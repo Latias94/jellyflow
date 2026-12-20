@@ -371,6 +371,24 @@ fn menu_requests_are_document_bound_but_survive_unrelated_edits() {
     assert_eq!(request.target, HitTarget::Node(node));
     assert_eq!(request.document, Some(store.document_key()));
     assert_eq!(request.revisions, Some(store.revisions()));
+    let mut port_request = request;
+    port_request.document = Some(graph.document_key());
+    port_request.target = HitTarget::Port(port);
+    port_request.part = CanvasPart::Port { node, port };
+    assert!(port_request.is_valid_for(&graph));
+    let mut changed = graph.clone();
+    changed.ports.get_mut(&port).unwrap().node = child;
+    assert!(!port_request.is_valid_for(&changed));
+    let summary = changed.add_node(
+        Node::new("summary", CanvasPoint::default(), ())
+            .with_branch_summary(BranchSummary::new(node, [child])),
+    );
+    let mut bracket = port_request;
+    bracket.part = CanvasPart::SummaryBracket(summary);
+    bracket.target = HitTarget::Background;
+    assert!(bracket.is_valid_for(&changed));
+    changed.remove_node(summary);
+    assert!(!bracket.is_valid_for(&changed));
     store
         .move_nodes([(child, CanvasPoint::new(600., 100.))])
         .unwrap();
@@ -400,5 +418,75 @@ fn menu_requests_are_document_bound_but_survive_unrelated_edits() {
         assert!(target.exists_in(&graph));
     }
     store.delete([node], []);
+    assert!(!request.is_valid_for(&store));
+}
+
+#[test]
+fn wrapper_document_identity_and_unindexed_shortest_path_use_wrapper_facts() {
+    struct Counted(Graph, std::cell::Cell<usize>);
+    delegate_graph_source!(impl for Counted => |this| &this.0;
+        overrides {
+            fn instance_id(&self)->Option<u64>{Some(27)}
+            fn for_each_edge(&self,f:&mut dyn FnMut(EdgeFacts<'_>)) {
+                self.1.set(self.1.get()+1);
+                self.0.for_each_edge(f);
+            }
+        }
+    );
+    let mut graph: Graph = Graph::new();
+    let nodes: Vec<_> = (0..40)
+        .map(|_| graph.add_node(Node::new("card", CanvasPoint::default(), ())))
+        .collect();
+    for pair in nodes.windows(2) {
+        graph.add_edge(Edge::between_nodes(pair[0], pair[1]));
+    }
+    let counted = Counted(graph, Default::default());
+    assert_eq!(
+        counted.document_key(),
+        DocumentKey::new(counted.source_id(), Some(27))
+    );
+    let view = CanvasView::new();
+    assert_eq!(
+        view.shortest_path(&counted, nodes[0], nodes[39]),
+        Some(nodes)
+    );
+    assert_eq!(counted.1.get(), 1);
+}
+
+#[test]
+fn menu_accepts_published_empty_primary_and_rejects_reused_slot() {
+    let (graph, _, _, _, edge) = fixture();
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.bindings.context_menu = true;
+    profile.scene.include_unlabeled_edge_labels = true;
+    let mut engine = CanvasEngine::new(profile);
+    let mount = engine.begin_frame(&store, SIZE);
+    let mut frame = engine.finish_frame(&store, mount, []);
+    let mut hits = FrameHits::default();
+    let p = ViewPoint::new(340., 400.);
+    hits.push_label(edge, 0, Some(ViewRect::new(p, ViewSize::new(30., 30.))));
+    assert!(engine.publish_frame_hits(&mut frame, hits));
+    let sample = PointerSample::new(p, PointerButton::Right, Default::default(), SIZE, 1., 1);
+    let request = [
+        CanvasInput::PointerDown(sample),
+        CanvasInput::PointerUp(sample),
+    ]
+    .into_iter()
+    .flat_map(|input| {
+        engine
+            .dispatch(&mut store, input, Default::default())
+            .events
+    })
+    .find_map(|event| match event {
+        CanvasEvent::ContextMenuRequested(req) => Some(req),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(request.part, CanvasPart::EdgeLabel { edge, slot: 0 });
+    assert!(request.is_valid_for(&store));
+    store
+        .mutate(|g| g.edges.get_mut(&edge).unwrap().label = Some("replacement".into()))
+        .unwrap();
     assert!(!request.is_valid_for(&store));
 }

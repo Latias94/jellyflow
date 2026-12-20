@@ -394,7 +394,7 @@ impl CanvasProfile {
         let mut profile = Self::spatial_hypertext();
         profile.bindings.branch_shortcuts = false;
         profile.drop.child_zone = ChildDropZoneMode::Disabled;
-        profile.drop.enable_edge_splice = true;
+        profile.drop.set_edge_drop_mode(crate::EdgeDropMode::Splice);
         profile.drop.edge_splice_radius_px = 22.0;
         profile.connection = ConnectionPolicy::default();
         profile.text = TextDragPolicy::SelectText;

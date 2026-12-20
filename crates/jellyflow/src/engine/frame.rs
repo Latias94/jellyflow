@@ -24,9 +24,10 @@ impl CanvasEngine {
         self.sync(source);
         self.set_viewport_size(viewport_size);
         self.frame_rev = self.frame_rev.wrapping_add(1);
-        self.pending_frame = Some(self.frame_rev);
         self.last_frame_rev = None;
-        self.mount(source, viewport_size)
+        let mount = self.mount(source, viewport_size);
+        self.pending_frame.0 = Some(mount.token.clone());
+        mount
     }
 
     fn mount<S: GraphSource + ?Sized>(&mut self, source: &S, viewport_size: ViewSize) -> MountPlan {
@@ -52,19 +53,25 @@ impl CanvasEngine {
         measurements: impl IntoIterator<Item = NodeMeasurement>,
     ) -> FramePlan {
         // A late completion must not sync an older source into the published scene.
-        if self.pending_frame != Some(mount.frame_rev()) && self.last_frame_rev.is_some() {
+        if !self
+            .pending_frame
+            .0
+            .as_ref()
+            .is_some_and(|token| Arc::ptr_eq(token, &mount.token))
+            || mount.document != source.document_key()
+            || self.document != Some(mount.document)
+            || mount.revisions() != source.revisions()
+        {
             let mut detached = self.clone();
             detached.sync(source);
             let mount = detached.mount(source, detached.viewport_size);
             return detached.assemble_frame(source, mount);
         }
         self.sync(source);
-        let current = self.pending_frame == Some(mount.frame_rev())
-            && mount.document == source.document_key()
-            && mount.revisions() == source.revisions();
+        let current = self.pending_frame.0.is_some();
         let mut geometry_measured = false;
         let mount = if current {
-            self.pending_frame = None;
+            self.pending_frame.0 = None;
             geometry_measured = self.view.flush_measurements(source, &mount, measurements);
             if geometry_measured {
                 self.text_surface = None;
@@ -123,7 +130,21 @@ impl CanvasEngine {
         frame
     }
 
+    pub(super) fn awaiting_drop_label<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        self.view.drop_label_hits(source).is_none()
+            && self.controller.active_drop().is_some_and(|(p, _)| {
+                matches!(
+                    p.intent,
+                    crate::DropIntent::AttachToEdge {
+                        label_slot: Some(_),
+                        ..
+                    }
+                )
+            })
+    }
+
     pub(super) fn refresh_drop_preview<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.probed_labels = self.view.label_generation;
         let probe_dirty = std::mem::take(&mut self.drop_probe_dirty);
         // Measuring or advancing layout can change the slot with a stationary pointer.
         // Probe the layout animation only, even when a preview spring is in flight.
@@ -131,13 +152,18 @@ impl CanvasEngine {
             .last_sample
             .filter(|_| self.controller.has_drop_preview())
         {
-            let layout = self.animated_hit_geometry(source);
             let pointer_occluded =
                 self.pointer_occluded(sample.view_pos, sample.viewport_size, panel);
             if pointer_occluded && self.controller.is_external_dragging() {
                 self.refresh_occlusion();
                 return;
             }
+            // Keep a measured attachment pending while the next native publication
+            // is outstanding. A release in this gap is rejected by dispatch.
+            if !pointer_occluded && self.awaiting_drop_label(source) {
+                return;
+            }
+            let layout = self.animated_hit_geometry(source);
             self.controller.on_pointer_move(
                 source,
                 &mut self.view,
@@ -254,6 +280,7 @@ impl CanvasEngine {
         panel: Option<ViewRect>,
     ) -> bool {
         self.occluded(pos)
+            || self.over_occluder
             || self.over_overlay
             || self
                 .overlays
@@ -336,8 +363,11 @@ impl CanvasEngine {
         };
         plan.hits = Arc::new(hits);
         frame.hit_plan = plan.clone();
-        self.view
-            .set_drop_labels(&frame.hit_plan.hits, self.synced_revisions);
+        self.view.set_drop_labels(
+            &frame.hit_plan.hits,
+            self.synced_revisions,
+            self.profile().scene.include_unlabeled_edge_labels,
+        );
         if lost_hover {
             self.controller.on_pointer_leave();
             frame.presentation.hovered_part = None;
@@ -384,7 +414,19 @@ impl CanvasEngine {
     }
 
     fn record_label_hit(&mut self, edge: EdgeId, index: usize, bounds: Option<ViewRect>) {
+        let include_empty = self.profile().scene.include_unlabeled_edge_labels;
         let stamp = self.frame_hit_stamp();
+        if self
+            .hit_plan
+            .as_ref()
+            .filter(|_| self.hit_stamp == Some(stamp))
+            .map_or_else(
+                || !self.view.has_label_slot(edge, index, include_empty),
+                |plan| !plan.has_label_slot(edge, index),
+            )
+        {
+            return;
+        }
         self.view.clear_drop_labels();
         let hits = self
             .hit_plan
@@ -395,7 +437,8 @@ impl CanvasEngine {
             self.hit_stamp = Some(stamp);
         }
         Arc::make_mut(hits).push_label(edge, index, bounds);
-        self.view.set_drop_labels(hits, self.synced_revisions);
+        self.view
+            .set_drop_labels(hits, self.synced_revisions, include_empty);
     }
 
     /// The latest hit plan, if the scene has not been invalidated since it was built.
