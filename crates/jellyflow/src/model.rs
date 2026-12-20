@@ -438,6 +438,7 @@ pub enum EdgeKind {
 /// Built-in semantic marker shape for an edge endpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum EdgeMarkerKind {
     #[default]
     None,
@@ -445,6 +446,93 @@ pub enum EdgeMarkerKind {
     ArrowClosed,
     Circle,
     Diamond,
+    /// Hollow circle.
+    CircleOpen,
+    /// Hollow diamond.
+    DiamondOpen,
+    /// Stop bar perpendicular to the path.
+    Bar,
+}
+
+/// Controls where an edge's label anchor is resolved along or near its routed path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EdgeLabelPlacement {
+    /// Route-default midpoint anchor computed by the edge path resolver.
+    #[default]
+    Auto,
+    /// Samples the route at normalized arc-length `progress` in `0.0..=1.0`.
+    /// Offsets are in canvas units along the left normal and source-to-target tangent.
+    AlongPath {
+        progress: f32,
+        #[serde(default)]
+        normal_offset: f32,
+        #[serde(default)]
+        tangent_offset: f32,
+    },
+    /// Explicit canvas-space anchor, such as a label center returned by Shoal.
+    /// Translates with shared endpoint drags.
+    CanvasPoint(CanvasPoint),
+}
+
+impl EdgeLabelPlacement {
+    #[must_use]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    #[must_use]
+    pub const fn along_path(progress: f32) -> Self {
+        Self::AlongPath {
+            progress,
+            normal_offset: 0.0,
+            tangent_offset: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_normal_offset(mut self, offset: f32) -> Self {
+        if let Self::AlongPath { normal_offset, .. } = &mut self {
+            *normal_offset = offset;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn with_tangent_offset(mut self, offset: f32) -> Self {
+        if let Self::AlongPath { tangent_offset, .. } = &mut self {
+            *tangent_offset = offset;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn canvas_point(point: CanvasPoint) -> Self {
+        Self::CanvasPoint(point)
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::AlongPath {
+                progress,
+                normal_offset,
+                tangent_offset,
+            } => {
+                progress.is_finite()
+                    && (0.0..=1.0).contains(&progress)
+                    && normal_offset.is_finite()
+                    && tangent_offset.is_finite()
+            }
+            Self::CanvasPoint(point) => point.is_finite(),
+        }
+    }
+}
+
+fn is_auto_label(placement: &EdgeLabelPlacement) -> bool {
+    placement.is_auto()
 }
 
 /// Visual routing style for an edge.
@@ -1188,6 +1276,8 @@ pub struct Edge<E = ()> {
     pub target_marker: EdgeMarkerKind,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "is_auto_label")]
+    pub label_placement: EdgeLabelPlacement,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -1263,6 +1353,7 @@ impl<E> Edge<E> {
             source_marker: EdgeMarkerKind::None,
             target_marker: EdgeMarkerKind::Arrow,
             label: None,
+            label_placement: EdgeLabelPlacement::Auto,
             hidden: false,
             selectable: None,
             deletable: None,
@@ -1307,6 +1398,17 @@ impl<E> Edge<E> {
     pub const fn with_target_marker(mut self, marker: EdgeMarkerKind) -> Self {
         self.target_marker = marker;
         self
+    }
+
+    #[must_use]
+    pub const fn with_label_placement(mut self, placement: EdgeLabelPlacement) -> Self {
+        self.label_placement = placement;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_label_progress(self, progress: f32) -> Self {
+        self.with_label_placement(EdgeLabelPlacement::along_path(progress))
     }
 
     #[must_use]
@@ -1605,6 +1707,9 @@ impl<N, E, P> Graph<N, E, P> {
             if !edge.route.is_valid() || edge.waypoints.iter().any(|p| !p.is_finite()) {
                 errors.push(GraphValidationError::InvalidEdgeRoute(id));
             }
+            if !edge.label_placement.is_valid() {
+                errors.push(GraphValidationError::InvalidEdgeLabelPlacement(id));
+            }
         }
 
         if errors.is_empty() {
@@ -1686,6 +1791,8 @@ pub enum GraphValidationError {
     InvalidEdgeInteractionWidth(EdgeId),
     #[error("edge {0} has invalid route or waypoint parameters")]
     InvalidEdgeRoute(EdgeId),
+    #[error("edge {0} has invalid label placement")]
+    InvalidEdgeLabelPlacement(EdgeId),
 }
 
 #[must_use]

@@ -198,6 +198,11 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 self.restore_edges(removed);
             }
             UndoOp::RemoveEdge(edge) => self.restore_edges(std::slice::from_ref(edge)),
+            UndoOp::SetEdgeLabelPlacement { edge, before, .. } => {
+                if let Some(facts) = self.edge(*edge) {
+                    facts.label_placement = *before;
+                }
+            }
             UndoOp::SetEdgeRoute {
                 edge,
                 before_route,
@@ -350,8 +355,10 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 (Some(_), None) => delta.removed_edges.push(id),
                 (Some(mut before), Some(after)) if before != after => {
                     delta.dirty_edges.push(id);
-                    revisions.geometry |=
-                        before.route != after.route || before.waypoints != after.waypoints;
+                    revisions.geometry |= before.route != after.route
+                        || before.waypoints != after.waypoints
+                        || before.label_placement != after.label_placement;
+                    before.label_placement = after.label_placement;
                     before.route = after.route;
                     before.waypoints = after.waypoints.clone();
                     revisions.topology |= before != after;

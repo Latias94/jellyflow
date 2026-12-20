@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use jellyflow::{
-    CanvasSize, CanvasView, EdgeEndpointPosition, Graph, GraphSource, GraphStore, HandlePosition,
-    NodeFacts, NodeId, PortId,
+    CanvasSize, CanvasView, EdgeEndpointPosition, EdgeId, Graph, GraphSource, GraphStore,
+    HandlePosition, NodeFacts, NodeId, PortId,
 };
 
 /// Bulk port enumeration for [`LayoutGeometry::from_view`].
@@ -43,6 +43,8 @@ impl<N, E, P> LayoutPortSource for jellyflow::TransactionSource<'_, N, E, P> {
 pub struct LayoutGeometry {
     pub default_node_size: CanvasSize,
     pub node_sizes: BTreeMap<NodeId, CanvasSize>,
+    /// Measured canvas sizes for labels that Shoal should reserve space for.
+    pub edge_label_sizes: HashMap<EdgeId, CanvasSize>,
     /// Exact measured canvas contacts and outward sides.
     pub port_anchors: HashMap<PortId, EdgeEndpointPosition>,
     /// Measured offsets along port faces, normalized to `0.0..=1.0`.
@@ -56,6 +58,7 @@ impl Default for LayoutGeometry {
         Self {
             default_node_size: CanvasSize::new(220.0, 120.0),
             node_sizes: BTreeMap::new(),
+            edge_label_sizes: HashMap::new(),
             port_anchors: HashMap::new(),
             port_ratios: HashMap::new(),
             visible_nodes: None,
@@ -151,6 +154,15 @@ impl LayoutGeometry {
     #[must_use]
     pub fn with_node_sizes(mut self, sizes: BTreeMap<NodeId, CanvasSize>) -> Self {
         self.node_sizes = sizes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_edge_label_sizes(
+        mut self,
+        sizes: impl IntoIterator<Item = (EdgeId, CanvasSize)>,
+    ) -> Self {
+        self.edge_label_sizes = sizes.into_iter().collect();
         self
     }
 

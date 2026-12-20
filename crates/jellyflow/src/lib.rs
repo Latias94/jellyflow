@@ -45,9 +45,10 @@ pub use interaction::{
 };
 pub use model::{
     AxisSize, BranchAttachment, BranchAxes, BranchAxis, BranchConnectorStyle, BranchLayoutMode,
-    BranchSide, BranchSummary, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeMarkerKind,
-    EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph, GraphValidationError, HandlePosition,
-    Node, NodeExtent, NodeSizing, Port, PortCapacity, PortDirection, StructuralConnectorMode,
+    BranchSide, BranchSummary, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeLabelPlacement,
+    EdgeMarkerKind, EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph, GraphValidationError,
+    HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity, PortDirection,
+    StructuralConnectorMode,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,

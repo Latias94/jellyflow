@@ -1,8 +1,8 @@
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{
-    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeAnchor, EdgeRoute,
-    Graph, Node, NodeSizing, Port,
+    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeAnchor,
+    EdgeLabelPlacement, EdgeRoute, Graph, Node, NodeSizing, Port,
 };
 
 use super::GraphStore;
@@ -147,6 +147,11 @@ pub(super) enum UndoOp<N, E, P> {
         removed: Vec<Edge<E>>,
     },
     RemoveEdge(Edge<E>),
+    SetEdgeLabelPlacement {
+        edge: EdgeId,
+        before: EdgeLabelPlacement,
+        after: EdgeLabelPlacement,
+    },
     SetEdgeRoute {
         edge: EdgeId,
         before_route: EdgeRoute,
@@ -179,6 +184,7 @@ impl<N, E, P> UndoOp<N, E, P> {
             | Self::MoveNodes(_)
             | Self::ResizeNode { .. }
             | Self::SetBranchConnector { .. }
+            | Self::SetEdgeLabelPlacement { .. }
             | Self::SetEdgeRoute { .. } => bump == RevisionBump::Geometry,
             Self::Batch { revisions, .. } => revisions.includes(bump),
             // Trusted snapshot edits can change topology, geometry, and payloads together.
@@ -530,6 +536,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 );
             }
             UndoOp::RemoveEdge(edge) => self.remove_edge_raw(edge.id),
+            UndoOp::SetEdgeLabelPlacement { edge, after, .. } => {
+                if let Some(e) = self.graph.edges.get_mut(edge) {
+                    e.label_placement = *after;
+                }
+            }
             UndoOp::SetEdgeRoute {
                 edge,
                 after_route,
@@ -742,6 +753,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 }
             }
             UndoOp::RemoveEdge(edge) => self.insert_edge_raw(edge.clone()),
+            UndoOp::SetEdgeLabelPlacement { edge, before, .. } => {
+                if let Some(e) = self.graph.edges.get_mut(edge) {
+                    e.label_placement = *before;
+                }
+            }
             UndoOp::SetEdgeRoute {
                 edge,
                 before_route,

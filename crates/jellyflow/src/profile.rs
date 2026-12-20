@@ -248,6 +248,8 @@ pub struct SceneSettings {
     pub min_measured_port_hit_size_px: Option<f32>,
     pub handle_hit_radius_px: f32,
     pub edge_pick_radius_px: f32,
+    /// Separation between parallel routes in canvas units.
+    pub parallel_edge_spacing: f32,
     pub minimap_min_viewport: ViewSize,
     pub minimap_size: ViewSize,
     pub minimap_insets: Option<ViewInsets>,
@@ -270,6 +272,7 @@ impl Default for SceneSettings {
             min_measured_port_hit_size_px: None,
             handle_hit_radius_px: 9.0,
             edge_pick_radius_px: 12.0,
+            parallel_edge_spacing: crate::routing::DEFAULT_PARALLEL_EDGE_SPACING,
             minimap_min_viewport: ViewSize::new(420.0, 260.0),
             minimap_size: ViewSize::new(196.0, 126.0),
             minimap_insets: None,

@@ -217,6 +217,10 @@ impl<'a> CompoundGraph<'a> {
             let mut spec = kernel::EdgeSpec::new(endpoints[&edge.source], endpoints[&edge.target]);
             spec.source_port = port_hint(edge.ports.0, size_of(spec.source));
             spec.target_port = port_hint(edge.ports.1, size_of(spec.target));
+            spec.label = edge.label_size.map(|size| kernel::Size {
+                width: f64::from(size.width),
+                height: f64::from(size.height),
+            });
             graph.edges.push(spec);
         }
         // Keep authored edges as a prefix. Virtual links have no document ID or route.
@@ -292,7 +296,15 @@ impl<'a> CompoundGraph<'a> {
         let mut obstacles = None;
         for (index, edge) in self.edges.iter().enumerate() {
             let route = self.route(index, &solved, &mut obstacles, separation, work)?;
+            // A replacement polyline no longer has Shoal's label clearance guarantees.
+            let label_center = match &route {
+                Cow::Borrowed(_) => solved.edges[index]
+                    .label_center
+                    .map(|p| Point64::new(p.x, p.y)),
+                Cow::Owned(_) => None,
+            };
             placements.edge_routes.push(Route64 {
+                label_center,
                 edge: edge.id,
                 points: route
                     .iter()
@@ -559,10 +571,7 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
         if canvas.len() < 2 {
             return Err(unroutable(id));
         }
-        routes.push(LayoutEdgeRoute {
-            edge: id,
-            points: canvas,
-        });
+        routes.push(LayoutEdgeRoute::new(id, canvas));
         trails.push(points);
     }
     Ok(EdgeRouteResult { routes })

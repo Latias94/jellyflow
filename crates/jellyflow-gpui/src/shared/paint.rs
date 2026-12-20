@@ -1428,7 +1428,6 @@ fn paint_marker(
     let ny = ux;
 
     match kind {
-        EdgeMarkerKind::None => {}
         EdgeMarkerKind::Circle => {
             let radius = 3.8 * scale;
             window.paint_quad(
@@ -1499,6 +1498,7 @@ fn paint_marker(
                 window.paint_path(path, color);
             }
         }
+        _ => {}
     }
 }
 

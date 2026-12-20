@@ -340,14 +340,14 @@ impl EdgePath {
         }
 
         let flattened = flatten_edge_path(self, options)?;
-        sample_flattened(self, &flattened, first_point, progress)
+        sample_flattened(self, &flattened, progress)
     }
 }
 
-fn sample_flattened(
+/// Samples a validated progress value using the route's existing segments.
+pub(crate) fn sample_flattened(
     path: &EdgePath,
     flattened: &FlattenedEdgePath,
-    first_point: CanvasPoint,
     progress: f32,
 ) -> Result<EdgePathSample, EdgePathSampleError> {
     let total_length: f64 = flattened
@@ -356,6 +356,11 @@ fn sample_flattened(
         .map(|seg| segment_length(*seg))
         .sum();
     if total_length <= f64::EPSILON {
+        let first_point = command_endpoint(
+            path.commands
+                .first()
+                .ok_or(EdgePathSampleError::EmptyPath)?,
+        );
         return Ok(EdgePathSample {
             point: first_point,
             tangent: endpoint_tangent(path, progress).unwrap_or(DEFAULT_TANGENT),

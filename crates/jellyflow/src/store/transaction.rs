@@ -2,7 +2,8 @@ use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{
     BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeAnchor,
-    EdgeEndpoint, EdgeKind, EdgeRoute, Graph, Node, NodeSizing, Port, PortCapacity,
+    EdgeEndpoint, EdgeKind, EdgeLabelPlacement, EdgeRoute, Graph, Node, NodeSizing, Port,
+    PortCapacity,
 };
 use crate::policy::{ConnectionEndpoint, ConnectionRejection};
 
@@ -717,6 +718,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(removed)
     }
 
+    pub fn set_edge_label_placement(
+        &mut self,
+        edge: EdgeId,
+        placement: EdgeLabelPlacement,
+    ) -> Result<bool, StoreError> {
+        let Some(op) = self.store.exec_set_edge_label_placement(edge, placement)? else {
+            return Ok(false);
+        };
+        self.ops.push(op);
+        Ok(true)
+    }
+
     pub fn set_edge_route(
         &mut self,
         edge_id: EdgeId,
@@ -1278,6 +1291,9 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
             }
             GraphChange::DissolveNode { node } => {
                 self.dissolve_node(*node)?;
+            }
+            GraphChange::SetEdgeLabelPlacement { edge, placement } => {
+                self.set_edge_label_placement(*edge, *placement)?;
             }
             GraphChange::SetEdgeRoute {
                 edge,

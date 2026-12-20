@@ -5,10 +5,10 @@ use rustc_hash::FxHashSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect};
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{EdgeAnchor, EdgeRoute, FloatingStrategy, HandlePosition};
+use crate::model::{EdgeAnchor, EdgeLabelPlacement, EdgeRoute, FloatingStrategy, HandlePosition};
 use crate::routing::{
-    DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeFlattenOptions,
-    EdgePosition, flatten_edge_path, resolve_anchor_position, resolve_edge_path_ex,
+    DEFAULT_EDGE_INTERACTION_WIDTH, EdgeFlattenOptions, EdgePosition, flatten_edge_path,
+    resolve_anchor_position, resolve_edge_path_ex, sample_flattened,
 };
 use crate::store::{EdgeFacts, GraphSource};
 
@@ -177,7 +177,7 @@ impl CanvasView {
         );
         let waypoints = translated_waypoints(&edge.waypoints, translation);
 
-        let (path, trunk_segment) = if let EdgeRoute::ForkSpine {
+        let (mut path, trunk_segment) = if let EdgeRoute::ForkSpine {
             spine_offset,
             border_radius,
         } = route
@@ -193,6 +193,35 @@ impl CanvasView {
             )
         };
         let flattened = flatten_edge_path(&path, EdgeFlattenOptions::default()).unwrap_or_default();
+        match edge.label_placement {
+            EdgeLabelPlacement::AlongPath {
+                progress,
+                normal_offset,
+                tangent_offset,
+            } if edge.label_placement.is_valid() => {
+                if let Ok(sample) = sample_flattened(&path, &flattened, progress) {
+                    let tangent = sample.tangent;
+                    let normal = CanvasPoint::new(-tangent.y, tangent.x);
+                    let point = CanvasPoint::new(
+                        sample.point.x + tangent.x * tangent_offset + normal.x * normal_offset,
+                        sample.point.y + tangent.y * tangent_offset + normal.y * normal_offset,
+                    );
+                    if point.is_finite() {
+                        path.label.point = point;
+                    }
+                }
+            }
+            EdgeLabelPlacement::CanvasPoint(point) => {
+                let shifted = match (route_override, translation) {
+                    (None, Some(delta)) => point + delta,
+                    _ => point,
+                };
+                if shifted.is_finite() {
+                    path.label.point = shifted;
+                }
+            }
+            _ => {}
+        }
         let mut bounds = flattened
             .conservative_bounds
             .or_else(|| path.conservative_bounds())?;
@@ -220,7 +249,7 @@ impl CanvasView {
     }
 
     /// Computes a live edge route when a nonzero `delta` translates an effective endpoint
-    /// or translates both document endpoints of an edge with persisted bends.
+    /// or translates both document endpoints of an edge with persisted bends or a canvas label.
     #[must_use]
     pub fn resolve_edge_if_moved<S: GraphSource + ?Sized>(
         &self,
@@ -335,6 +364,7 @@ impl CanvasView {
             source_anchor: edge.source_anchor,
             target_anchor: edge.target_anchor,
             route: edge.route,
+            label_placement: edge.label_placement,
             waypoints: edge.waypoints.to_vec(),
             interaction_width: edge.interaction_width,
             hidden,
@@ -374,7 +404,7 @@ impl CanvasView {
         let next_nodes = projection_nodes(
             endpoints,
             [edge.source, edge.target],
-            edge.route.center().is_some() || !edge.waypoints.is_empty(),
+            has_bends_or_canvas_label(edge.route, &edge.waypoints, edge.label_placement),
         );
         self.update_edge_pair(edge.id, pair, changed);
         self.update_route_nodes(edge.id, next_nodes);
@@ -385,7 +415,7 @@ impl CanvasView {
             projection_nodes(
                 fp.effective_source.zip(fp.effective_target),
                 [fp.source, fp.target],
-                fp.route.center().is_some() || !fp.waypoints.is_empty(),
+                has_bends_or_canvas_label(fp.route, &fp.waypoints, fp.label_placement),
             )
         });
         if previous == next_nodes {
@@ -504,21 +534,31 @@ impl CanvasView {
         };
         let centered = index as f32 - (group.len() - 1) as f32 * 0.5;
         let sign = if source == pair.0 { 1.0 } else { -1.0 };
-        centered * DEFAULT_PARALLEL_EDGE_SPACING * sign
+        centered * self.parallel_edge_spacing * sign
     }
+}
+
+fn has_bends_or_canvas_label(
+    route: EdgeRoute,
+    waypoints: &[CanvasPoint],
+    placement: EdgeLabelPlacement,
+) -> bool {
+    route.center().is_some()
+        || !waypoints.is_empty()
+        || matches!(placement, EdgeLabelPlacement::CanvasPoint(_))
 }
 
 fn projection_nodes(
     endpoints: Option<(NodeId, NodeId)>,
     [source, target]: [NodeId; 2],
-    has_bends: bool,
+    include_document_nodes: bool,
 ) -> [Option<NodeId>; 4] {
     match endpoints {
         Some((src, dst)) => [
             Some(src),
             Some(dst),
-            has_bends.then_some(source),
-            has_bends.then_some(target),
+            include_document_nodes.then_some(source),
+            include_document_nodes.then_some(target),
         ],
         None => [None; 4],
     }
@@ -528,7 +568,7 @@ pub(crate) fn shared_edge_translation(
     edge: &EdgeFacts<'_>,
     translation: impl Fn(NodeId) -> Option<CanvasPoint>,
 ) -> Option<CanvasPoint> {
-    if edge.waypoints.is_empty() && edge.route.center().is_none() {
+    if !has_bends_or_canvas_label(edge.route, &edge.waypoints, edge.label_placement) {
         return None;
     }
     let delta = translation(edge.source)?;

@@ -1,6 +1,6 @@
 use jellyflow::{EdgeId, GraphChange, GraphSource};
 
-use crate::result::route_changes;
+use crate::result::unique_routes;
 use crate::{LayoutBudget, LayoutEdgeRoute, LayoutError, LayoutGeometry, LayoutSpacing};
 
 /// Obstacle routing for selected edges on an already placed canvas.
@@ -64,7 +64,9 @@ impl EdgeRouteResult {
     /// Converts routes into polyline edits with their interior waypoints.
     #[must_use]
     pub fn into_changes(self) -> Vec<GraphChange> {
-        route_changes(self.routes, |_, _| true).collect()
+        unique_routes(self.routes)
+            .filter_map(|route| Some(route.polyline_change(route.waypoints()?)))
+            .collect()
     }
 }
 

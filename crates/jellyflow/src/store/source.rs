@@ -6,8 +6,8 @@ use rustc_hash::FxHashMap;
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{
-    BranchSide, Edge, EdgeAnchor, EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, HandlePosition, Node,
-    NodeExtent, NodeSizing, Port, PortCapacity, PortDirection,
+    BranchSide, Edge, EdgeAnchor, EdgeKind, EdgeLabelPlacement, EdgeMarkerKind, EdgeRoute, Graph,
+    HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity, PortDirection,
 };
 use crate::policy::GraphPolicy;
 
@@ -112,6 +112,7 @@ impl<'a> EdgeFacts<'a> {
             kind: EdgeKind::Flow,
             route: EdgeRoute::default(),
             waypoints: Cow::Borrowed(&[]),
+            label_placement: EdgeLabelPlacement::Auto,
             source_marker: EdgeMarkerKind::None,
             target_marker: EdgeMarkerKind::Arrow,
             label: None,
@@ -176,6 +177,7 @@ pub(super) fn edge_to_facts<E>(edge: &Edge<E>) -> EdgeFacts<'_> {
         kind: edge.kind,
         route: edge.route,
         waypoints: Cow::Borrowed(&edge.waypoints),
+        label_placement: edge.label_placement,
         source_marker: edge.source_marker,
         target_marker: edge.target_marker,
         label: edge.label.as_deref().map(Cow::Borrowed),

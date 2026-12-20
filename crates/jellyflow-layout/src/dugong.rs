@@ -94,7 +94,11 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
                 .iter()
                 .map(|point| Point64::new(point.x, point.y))
                 .collect();
-            placements.edge_routes.push(Route64 { edge: id, points });
+            placements.edge_routes.push(Route64 {
+                edge: id,
+                points,
+                label_center: None,
+            });
         }
     }
 

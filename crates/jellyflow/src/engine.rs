@@ -130,6 +130,7 @@ impl CanvasEngine {
             .camera
             .constrain(view.viewport)
             .unwrap_or(view.viewport);
+        view.set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         Self {
             view,
@@ -183,6 +184,8 @@ impl CanvasEngine {
                 self.controller.profile.drop.orientation,
             );
             self.view
+                .set_parallel_edge_spacing(scene.parallel_edge_spacing);
+            self.view
                 .set_min_measured_port_hit_size(scene.min_measured_port_hit_size_px);
             self.invalidate_frame();
         }
@@ -197,6 +200,8 @@ impl CanvasEngine {
             profile.scene.structural_connectors,
             profile.drop.orientation,
         );
+        self.view
+            .set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
         self.view
             .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         self.animator.cancel();

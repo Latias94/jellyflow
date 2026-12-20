@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
-    BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeId, EdgeRoute, GraphChange, GraphSource,
-    NodeId, NodeSizing,
+    BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeId, EdgeLabelPlacement, EdgeRoute,
+    GraphChange, GraphSource, NodeId, NodeSizing,
 };
 
 use crate::containers::{ProposedNode, ProposedNodes, fit_frames};
@@ -41,12 +41,24 @@ impl LayoutNodePosition {
 pub struct LayoutEdgeRoute {
     pub edge: EdgeId,
     pub points: Vec<CanvasPoint>,
+    /// Solved label center in the same canvas coordinates as the route.
+    pub label_center: Option<CanvasPoint>,
 }
 
 impl LayoutEdgeRoute {
     #[must_use]
     pub fn new(edge: EdgeId, points: Vec<CanvasPoint>) -> Self {
-        Self { edge, points }
+        Self {
+            edge,
+            points,
+            label_center: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_label_center(mut self, center: Option<CanvasPoint>) -> Self {
+        self.label_center = center;
+        self
     }
 }
 
@@ -261,11 +273,25 @@ impl LayoutResult {
             }
         }
         if options.include_edge_routes {
-            changes.extend(route_changes(self.edge_routes, |id, waypoints| {
-                source.edge(id).is_some_and(|edge| {
-                    edge.route != EdgeRoute::Polyline || edge.waypoints.as_ref() != waypoints
-                })
-            }));
+            for route in unique_routes(self.edge_routes) {
+                let Some(edge) = source.edge(route.edge) else {
+                    continue;
+                };
+                if let Some(waypoints) = route.waypoints()
+                    && (edge.route != EdgeRoute::Polyline || edge.waypoints.as_ref() != waypoints)
+                {
+                    changes.push(route.polyline_change(waypoints));
+                }
+                if let Some(center) = route.label_center.filter(|point| point.is_finite()) {
+                    let placement = EdgeLabelPlacement::CanvasPoint(center);
+                    if edge.label_placement != placement {
+                        changes.push(GraphChange::SetEdgeLabelPlacement {
+                            edge: route.edge,
+                            placement,
+                        });
+                    }
+                }
+            }
         }
         changes
     }
@@ -291,24 +317,30 @@ impl LayoutResult {
     }
 }
 
-pub(crate) fn route_changes(
-    routes: Vec<LayoutEdgeRoute>,
-    mut changed: impl FnMut(EdgeId, &[CanvasPoint]) -> bool,
-) -> impl Iterator<Item = GraphChange> {
-    let routes: BTreeMap<_, _> = routes
+pub(crate) fn unique_routes(routes: Vec<LayoutEdgeRoute>) -> impl Iterator<Item = LayoutEdgeRoute> {
+    routes
         .into_iter()
-        .map(|route| (route.edge, route.points))
-        .collect();
-    routes.into_iter().filter_map(move |(edge, points)| {
-        let [_, waypoints @ .., _] = points.as_slice() else {
+        .map(|route| (route.edge, route))
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+}
+
+impl LayoutEdgeRoute {
+    pub(crate) fn waypoints(&self) -> Option<&[CanvasPoint]> {
+        let [_, waypoints @ .., _] = self.points.as_slice() else {
             return None;
         };
-        (points.iter().all(|point| point.is_finite()) && changed(edge, waypoints)).then(|| {
-            GraphChange::SetEdgeRoute {
-                edge,
-                route: EdgeRoute::Polyline,
-                waypoints: Some(waypoints.to_vec()),
-            }
-        })
-    })
+        self.points
+            .iter()
+            .all(|point| point.is_finite())
+            .then_some(waypoints)
+    }
+
+    pub(crate) fn polyline_change(&self, waypoints: &[CanvasPoint]) -> GraphChange {
+        GraphChange::SetEdgeRoute {
+            edge: self.edge,
+            route: EdgeRoute::Polyline,
+            waypoints: Some(waypoints.to_vec()),
+        }
+    }
 }

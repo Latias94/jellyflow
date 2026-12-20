@@ -475,6 +475,181 @@ fn shoal_dag_solves_nested_frames_routes_and_applies_container_sizes() {
     );
 }
 
+#[test]
+fn layout_label_changes_are_opt_in_finite_and_independent_of_polyline_changes() {
+    use jellyflow::{EdgeLabelPlacement, EdgeRoute, GraphChange};
+    use jellyflow_layout::LayoutEdgeRoute;
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(node(1, 100.0, 50.0));
+    let b = graph.add_node(node(2, 100.0, 50.0));
+    let edge = graph.add_edge(
+        Edge::between_nodes(a, b)
+            .with_route(EdgeRoute::Polyline)
+            .with_label_progress(0.3),
+    );
+    let route = LayoutEdgeRoute::new(
+        edge,
+        vec![CanvasPoint::default(), CanvasPoint::new(500.0, 80.0)],
+    );
+    assert_eq!(route.label_center, None);
+    let center = CanvasPoint::new(150.0, 60.0);
+    let placed = route.clone().with_label_center(Some(center));
+    let result = |route| LayoutResult::default().with_edge_routes([route]);
+    let options = LayoutApplyOptions::geometry().with_edge_routes(true);
+    assert!(
+        result(placed.clone())
+            .into_changes(&graph, &LayoutApplyOptions::default())
+            .is_empty()
+    );
+    for absent in [
+        None,
+        Some(CanvasPoint::new(f32::NAN, 12.0)),
+        Some(CanvasPoint::new(1.0, f32::INFINITY)),
+    ] {
+        assert!(
+            result(route.clone().with_label_center(absent))
+                .into_changes(&graph, &options)
+                .is_empty()
+        );
+    }
+    let edits = result(placed.clone()).into_changes(&graph, &options);
+    assert_eq!(
+        edits,
+        [GraphChange::SetEdgeLabelPlacement {
+            edge,
+            placement: EdgeLabelPlacement::canvas_point(center)
+        }]
+    );
+    let mut store = GraphStore::new(graph);
+    store.apply_changes(&edits).unwrap();
+    assert!(
+        result(placed.clone())
+            .into_changes(&store, &options)
+            .is_empty()
+    );
+    assert!(result(route).into_changes(&store, &options).is_empty());
+    store.disconnect(edge).unwrap();
+    assert!(result(placed).into_changes(&store, &options).is_empty());
+}
+
+#[cfg(feature = "shoal")]
+#[test]
+fn shoal_reserves_label_space_and_translates_and_persists_the_solved_center() {
+    use jellyflow::{EdgeLabelPlacement, EdgeRoute, GraphChange};
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(node(1, 100.0, 60.0));
+    let b = graph.add_node(node(2, 100.0, 60.0));
+    let edge = graph.add_edge(Edge::between_nodes(a, b).with_label("transition"));
+    let request = |size| {
+        LayoutRequest::shoal()
+            .with_geometry(LayoutGeometry::default().with_edge_label_sizes([(edge, size)]))
+    };
+    let plain = layout(&graph, &LayoutRequest::shoal()).unwrap();
+    assert!(LayoutGeometry::default().edge_label_sizes.is_empty());
+    assert_eq!(plain.edge_routes[0].label_center, None);
+    for invalid in [
+        CanvasSize::new(0.0, 80.0),
+        CanvasSize::new(80.0, -1.0),
+        CanvasSize::new(f32::INFINITY, 80.0),
+        CanvasSize::new(80.0, f32::NAN),
+    ] {
+        assert_eq!(layout(&graph, &request(invalid)).unwrap(), plain);
+    }
+
+    let size = CanvasSize::new(260.0, 160.0);
+    let measured = layout(&graph, &request(size)).unwrap();
+    let route = &measured.edge_routes[0];
+    let center = route
+        .label_center
+        .expect("Shoal must place a measured label");
+    assert!(center.is_finite());
+    let label = CanvasRect::new(
+        CanvasPoint::new(center.x - size.width * 0.5, center.y - size.height * 0.5),
+        size,
+    );
+    for id in [a, b] {
+        let card = rect(&measured, id);
+        assert!(
+            card.right() <= label.left()
+                || label.right() <= card.left()
+                || card.bottom() <= label.top()
+                || label.bottom() <= card.top(),
+            "label {label:?} overlaps {card:?}"
+        );
+    }
+    let anchored = layout(
+        &graph,
+        &request(size).with_constraints(LayoutConstraints::default().with_anchor_node(a)),
+    )
+    .unwrap();
+    let shift = placed(&anchored, a).pos - placed(&measured, a).pos;
+    assert_ne!(shift, CanvasPoint::default());
+    assert_eq!(anchored.edge_routes[0].label_center, Some(center + shift));
+    assert_eq!(
+        anchored.edge_routes[0].points,
+        route
+            .points
+            .iter()
+            .map(|&point| point + shift)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        layout(&graph, &request(size).with_edge_routes(false))
+            .unwrap()
+            .edge_routes
+            .is_empty()
+    );
+
+    let options = LayoutApplyOptions::geometry().with_edge_routes(true);
+    let edits = measured.clone().into_changes(&graph, &options);
+    let placement = EdgeLabelPlacement::canvas_point(center);
+    assert!(edits.contains(&GraphChange::SetEdgeLabelPlacement { edge, placement }));
+    let mut store = GraphStore::new(graph);
+    store.apply_changes(&edits).unwrap();
+    assert_eq!(store.graph().edges[&edge].route, EdgeRoute::Polyline);
+    assert_eq!(store.graph().edges[&edge].label_placement, placement);
+    assert!(measured.into_changes(&store, &options).is_empty());
+    assert!(store.undo());
+    assert!(store.graph().edges[&edge].label_placement.is_auto());
+    assert!(store.redo());
+    assert_eq!(store.graph().edges[&edge].label_placement, placement);
+}
+
+#[cfg(feature = "shoal")]
+#[test]
+fn shoal_discards_the_label_center_when_rerouting_a_resized_group_port() {
+    use jellyflow::{EdgeAnchor, HandlePosition};
+
+    let mut graph: Graph = Graph::new();
+    let group = graph.add_node(frame(1));
+    graph.add_node(node(2, 128.0, 144.0).with_container(group));
+    let target = graph.add_node(node(3, 160.0, 120.0));
+    let edge = graph.add_edge(Edge::with_anchors(
+        group,
+        EdgeAnchor::NodeSide {
+            side: HandlePosition::Right,
+            ratio: 0.25,
+        },
+        target,
+        EdgeAnchor::NodeSide {
+            side: HandlePosition::Left,
+            ratio: 0.75,
+        },
+        (),
+    ));
+    let geometry =
+        LayoutGeometry::default().with_edge_label_sizes([(edge, CanvasSize::new(80.0, 24.0))]);
+    let result = layout(&graph, &LayoutRequest::shoal().with_geometry(geometry)).unwrap();
+    let route = &result.edge_routes[0];
+    assert_eq!(
+        route.points.first().copied(),
+        rect(&result, group).side_anchor(HandlePosition::Right, 0.25)
+    );
+    assert_eq!(route.label_center, None);
+}
+
 #[cfg(feature = "shoal")]
 #[test]
 fn shoal_card_grid_packs_measured_cards() {

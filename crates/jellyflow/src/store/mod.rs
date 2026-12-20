@@ -14,8 +14,8 @@ use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{
     BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeAnchor,
-    EdgeEndpoint, EdgeKind, EdgeMarkerKind, EdgeReconnectable, EdgeRoute, Graph,
-    GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
+    EdgeEndpoint, EdgeKind, EdgeLabelPlacement, EdgeMarkerKind, EdgeReconnectable, EdgeRoute,
+    Graph, GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
     PortDirection,
 };
 use crate::policy::{
@@ -116,6 +116,7 @@ pub struct EdgeFacts<'a> {
     pub source_marker: EdgeMarkerKind,
     pub target_marker: EdgeMarkerKind,
     pub label: Option<Cow<'a, str>>,
+    pub label_placement: EdgeLabelPlacement,
     pub hidden: bool,
     pub selectable: Option<bool>,
     pub deletable: Option<bool>,
@@ -340,6 +341,10 @@ pub enum GraphChange {
     /// and container members to the dissolved node's parent/container).
     DissolveNode {
         node: NodeId,
+    },
+    SetEdgeLabelPlacement {
+        edge: EdgeId,
+        placement: EdgeLabelPlacement,
     },
     SetEdgeRoute {
         edge: EdgeId,

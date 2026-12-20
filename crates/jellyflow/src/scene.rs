@@ -202,6 +202,7 @@ pub struct ResizeHandleItem {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeLabelItem {
+    pub canvas_pos: CanvasPoint,
     pub tangent: CanvasPoint,
     pub kind: EdgeKind,
     pub edge: EdgeId,
@@ -614,6 +615,7 @@ impl CanvasView {
                 }
                 if has_label {
                     plan.edge_labels.push(EdgeLabelItem {
+                        canvas_pos: route.path.label.point,
                         tangent: crate::routing::label_tangent(
                             &route.flattened,
                             route.path.label.point,

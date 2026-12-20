@@ -235,6 +235,7 @@ struct EdgeRouteFingerprint {
     source_anchor: EdgeAnchor,
     target_anchor: EdgeAnchor,
     route: EdgeRoute,
+    label_placement: crate::EdgeLabelPlacement,
     waypoints: Vec<CanvasPoint>,
     interaction_width: Option<f32>,
     hidden: bool,
@@ -253,6 +254,7 @@ pub struct CanvasView {
     pub(crate) emphasis_mode: EmphasisMode,
     pub(crate) draw_order: Vec<NodeId>,
     default_node_size: CanvasSize,
+    parallel_edge_spacing: f32,
     nodes: FxHashMap<NodeId, InternalNode>,
     view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     pub(crate) drag_preview_overrides: FxHashMap<NodeId, CanvasPoint>,
@@ -306,6 +308,7 @@ impl CanvasView {
             emphasis_mode: EmphasisMode::None,
             draw_order: Vec::new(),
             default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
+            parallel_edge_spacing: crate::routing::DEFAULT_PARALLEL_EDGE_SPACING,
             nodes: FxHashMap::default(),
             view_layout_overrides: BTreeMap::new(),
             drag_preview_overrides: FxHashMap::default(),
@@ -385,6 +388,26 @@ impl CanvasView {
         self.draw_order = order;
         self.sync_draw_order();
         self.touch_scene();
+    }
+
+    #[must_use]
+    pub const fn parallel_edge_spacing(&self) -> f32 {
+        self.parallel_edge_spacing
+    }
+
+    /// Updates parallel route separation in canvas units. Zero allows overlapping routes.
+    pub fn set_parallel_edge_spacing(&mut self, spacing: f32) -> bool {
+        if !spacing.is_finite() || spacing < 0.0 || spacing == self.parallel_edge_spacing {
+            return false;
+        }
+        self.parallel_edge_spacing = spacing;
+        for group in self.edge_pairs.values() {
+            if group.len() > 1 {
+                self.dirty_edges.extend(group.iter().copied());
+            }
+        }
+        self.touch_scene();
+        true
     }
 
     #[must_use]
@@ -518,6 +541,54 @@ impl CanvasView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spacing_invalidates_only_parallel_groups_and_placement_only_its_edge() {
+        use crate::{Edge, EdgeLabelPlacement, Graph, Node};
+
+        let mut graph: Graph = Graph::new();
+        let mut card = |x| graph.add_node(Node::new("card", CanvasPoint::new(x, 0.0), ()));
+        let a = card(0.0);
+        let b = card(400.0);
+        let c = card(800.0);
+        let first = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
+        let reverse = graph.add_edge(Edge::between_nodes(b, a).with_route(EdgeRoute::Straight));
+        let single = graph.add_edge(Edge::between_nodes(b, c));
+        let mut view = CanvasView::new();
+        view.sync_graph(&graph);
+        view.refresh_routes(&graph);
+        let original = view.edge_route(first).unwrap().path.clone();
+        let revision = view.scene_rev();
+        assert_eq!(view.parallel_edge_spacing(), 22.0);
+        for spacing in [22.0, -0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!view.set_parallel_edge_spacing(spacing));
+        }
+        assert_eq!(view.scene_rev(), revision);
+        assert!(view.dirty_edges.is_empty());
+        assert!(view.set_parallel_edge_spacing(0.0));
+        assert_ne!(view.scene_rev(), revision);
+        assert_eq!(view.dirty_edges.len(), 2);
+        assert!(view.dirty_edges.contains(&first));
+        assert!(view.dirty_edges.contains(&reverse));
+        assert!(!view.dirty_edges.contains(&single));
+        view.refresh_routes(&graph);
+        let straight = &view.edge_route(first).unwrap().path;
+        assert_ne!(straight.commands, original.commands);
+        assert_eq!(
+            straight.label.point,
+            view.edge_route(reverse).unwrap().path.label.point
+        );
+        assert!(view.set_parallel_edge_spacing(44.0));
+        view.refresh_routes(&graph);
+        assert_ne!(
+            view.edge_route(first).unwrap().path.commands,
+            original.commands
+        );
+
+        graph.edges.get_mut(&first).unwrap().label_placement = EdgeLabelPlacement::along_path(0.2);
+        view.sync_graph(&graph);
+        assert_eq!(view.dirty_edges.into_iter().collect::<Vec<_>>(), [first]);
+    }
 
     #[test]
     fn unshifted_waypoints_borrow_the_document_slice() {

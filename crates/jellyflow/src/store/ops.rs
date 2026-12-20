@@ -6,7 +6,8 @@ use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{
     BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeEndpoint,
-    EdgeKind, EdgeRoute, GraphValidationError, Node, NodeSizing, Port, valid_origin,
+    EdgeKind, EdgeLabelPlacement, EdgeRoute, GraphValidationError, Node, NodeSizing, Port,
+    valid_origin,
 };
 use crate::policy::{ConnectionDecision, ConnectionEndpoint};
 
@@ -221,6 +222,19 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         self.push_undo_op(op, None);
         self.bump_revision(RevisionBump::Topology);
         Ok(removed)
+    }
+
+    pub fn set_edge_label_placement(
+        &mut self,
+        edge: EdgeId,
+        placement: EdgeLabelPlacement,
+    ) -> Result<bool, StoreError> {
+        let Some(op) = self.exec_set_edge_label_placement(edge, placement)? else {
+            return Ok(false);
+        };
+        self.push_undo_op(op, None);
+        self.bump_revision(RevisionBump::Geometry);
+        Ok(true)
     }
 
     pub fn set_edge_route(
@@ -813,7 +827,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         added: Edge<E>,
         replaced: &[EdgeId],
     ) -> Result<UndoOp<N, E, P>, StoreError> {
-        if !added.route.is_valid() {
+        if !added.route.is_valid() || !added.label_placement.is_valid() {
             return Err(StoreError::InvalidGeometry);
         }
         let removed = replaced
@@ -892,6 +906,32 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         let op = UndoOp::RemoveEdge(edge.clone());
         self.apply_redo_op(&op);
         Ok((edge, op))
+    }
+
+    pub(super) fn exec_set_edge_label_placement(
+        &mut self,
+        edge: EdgeId,
+        placement: EdgeLabelPlacement,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        if !placement.is_valid() {
+            return Err(StoreError::InvalidGeometry);
+        }
+        let before = self
+            .graph
+            .edges
+            .get(&edge)
+            .ok_or(StoreError::MissingEdge(edge))?
+            .label_placement;
+        if before == placement {
+            return Ok(None);
+        }
+        let op = UndoOp::SetEdgeLabelPlacement {
+            edge,
+            before,
+            after: placement,
+        };
+        self.apply_redo_op(&op);
+        Ok(Some(op))
     }
 
     pub(super) fn exec_set_edge_route(

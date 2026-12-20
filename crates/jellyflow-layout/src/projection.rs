@@ -49,6 +49,8 @@ pub(crate) struct PreparedEdge {
     pub target: NodeId,
     pub kind: EdgeKind,
     #[cfg(feature = "shoal")]
+    pub label_size: Option<CanvasSize>,
+    #[cfg(feature = "shoal")]
     pub ports: (Option<PortConstraint>, Option<PortConstraint>),
 }
 
@@ -125,6 +127,7 @@ pub(crate) type Centers = HashMap<NodeId, Point64>;
 pub(crate) struct Route64 {
     pub edge: EdgeId,
     pub points: Vec<Point64>,
+    pub label_center: Option<Point64>,
 }
 
 pub(crate) struct Placements {
@@ -363,6 +366,12 @@ impl PreparedRun {
                     target: edge.target,
                     kind: edge.kind,
                     #[cfg(feature = "shoal")]
+                    label_size: geometry
+                        .edge_label_sizes
+                        .get(&edge.id)
+                        .copied()
+                        .filter(|size| size.is_positive_finite()),
+                    #[cfg(feature = "shoal")]
                     ports: (
                         port_constraint(source, edge.source_anchor, geometry),
                         port_constraint(source, edge.target_anchor, geometry),
@@ -503,18 +512,17 @@ impl PreparedRun {
             .edge_routes
             .into_iter()
             .map(|route| {
+                let to_canvas = |point: Point64| {
+                    let point = point.offset(shift);
+                    checked_point(point.x, point.y).ok_or(LayoutError::InvalidBounds)
+                };
                 let points = route
                     .points
                     .into_iter()
-                    .map(|point| {
-                        let point = point.offset(shift);
-                        checked_point(point.x, point.y).ok_or(LayoutError::InvalidBounds)
-                    })
+                    .map(to_canvas)
                     .collect::<Result<_, _>>()?;
-                Ok(LayoutEdgeRoute {
-                    edge: route.edge,
-                    points,
-                })
+                let label_center = route.label_center.map(to_canvas).transpose()?;
+                Ok(LayoutEdgeRoute::new(route.edge, points).with_label_center(label_center))
             })
             .collect::<Result<_, LayoutError>>()?;
         if self.tree_routes {
@@ -977,6 +985,7 @@ pub(crate) fn placements_from_centers<'a>(
         placements.edge_routes.push(Route64 {
             edge: edge.id,
             points: vec![source, target],
+            label_center: None,
         });
     }
     Ok(placements)

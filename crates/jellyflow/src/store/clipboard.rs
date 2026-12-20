@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{Edge, EdgeAnchor, valid_origin};
+use crate::model::{Edge, EdgeAnchor, EdgeLabelPlacement, valid_origin};
 
 use super::history::{RevisionBump, UndoOp};
 use super::{CommitError, GraphClipboard, GraphStore, PasteOutcome, StoreError};
@@ -213,6 +213,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     return Err(StoreError::InvalidGeometry);
                 }
                 cloned.route = cloned.route.with_center(Some(next_center));
+            }
+            if let EdgeLabelPlacement::CanvasPoint(point) = &mut cloned.label_placement {
+                *point = point.offset(offset);
+            }
+            if !cloned.label_placement.is_valid() {
+                return Err(StoreError::InvalidGeometry);
             }
             for wp in &mut cloned.waypoints {
                 let next = wp.offset(offset);

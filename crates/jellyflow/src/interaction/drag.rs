@@ -5,7 +5,7 @@ use rustc_hash::FxHashSet;
 use crate::geometry::CanvasPoint;
 use crate::ids::NodeId;
 use crate::input::{CanvasEffects, PointerSample};
-use crate::model::{BranchSide, NodeExtent};
+use crate::model::{BranchSide, EdgeLabelPlacement, NodeExtent};
 use crate::policy::GraphPolicy;
 use crate::profile::GestureSettings;
 use crate::store::{GraphChange, GraphSource};
@@ -559,6 +559,15 @@ pub(super) fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
                 route: next_route,
                 waypoints: next_waypoints,
             });
+        }
+        if let EdgeLabelPlacement::CanvasPoint(point) = edge.label_placement {
+            let shifted = point + delta;
+            if shifted.is_finite() && shifted != point {
+                changes.push(GraphChange::SetEdgeLabelPlacement {
+                    edge: eid,
+                    placement: EdgeLabelPlacement::CanvasPoint(shifted),
+                });
+            }
         }
     }
     changes

@@ -1018,6 +1018,68 @@ fn active_proxy_recovers_without_a_valid_resting_path() {
 }
 
 #[test]
+fn canvas_label_drag_commits_only_when_both_endpoints_move() {
+    use jellyflow::EdgeLabelPlacement;
+
+    for both in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let first = graph.add_node(card(1, 100.0, 100.0));
+        let second = graph.add_node(card(2, 600.0, 100.0));
+        let center = CanvasPoint::new(360.0, 175.0);
+        let edge = graph.add_edge(
+            Edge::between_nodes(first, second)
+                .with_label_placement(EdgeLabelPlacement::canvas_point(center)),
+        );
+        let mut store = GraphStore::new(graph);
+        let mut profile = CanvasProfile::workflow();
+        profile.gestures.alignment_snap_px = None;
+        let mut engine = CanvasEngine::new(profile);
+        let selected = if both {
+            vec![first, second]
+        } else {
+            vec![first]
+        };
+        select_nodes(&mut engine, &store, selected);
+        start_drag(&mut engine, &mut store, ViewPoint::new(140.0, 120.0));
+        let destination = ViewPoint::new(200.0, 205.0);
+        drag_move(&mut engine, &mut store, destination);
+        let live = engine.presentation(&store);
+        let preview = engine
+            .view()
+            .resolve_edge_if_moved(
+                &store,
+                &store.edge(edge).unwrap(),
+                &live.dragging_nodes,
+                live.drag_delta,
+            )
+            .unwrap();
+        let expected = if both {
+            center + live.drag_delta
+        } else {
+            center
+        };
+        assert_eq!(preview.path.label.point, expected);
+        let receipt = applied(
+            release(&mut engine, &mut store, destination)
+                .apply_outcome
+                .unwrap(),
+        );
+        assert_eq!(receipt.delta.dirty_edges.contains(&edge), both);
+        assert_eq!(
+            store.edge(edge).unwrap().label_placement,
+            EdgeLabelPlacement::canvas_point(expected)
+        );
+        let offset = CanvasPoint::new(12.0, 28.0);
+        let mut clipboard = store.copy_subgraph([first, second]);
+        let (_, pasted) = store.paste_subgraph(&mut clipboard, offset).unwrap();
+        assert_eq!(
+            store.edge(pasted[0]).unwrap().label_placement,
+            EdgeLabelPlacement::canvas_point(expected + offset)
+        );
+    }
+}
+
+#[test]
 fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
     for (carry_descendant, waypointed) in
         [(false, false), (false, true), (true, false), (true, true)]
@@ -1083,6 +1145,42 @@ fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
             assert_eq!(persisted.route.center(), Some(actual_bend));
         }
     }
+}
+
+#[test]
+fn canvas_label_follows_hidden_document_endpoints_without_moving_proxy_nodes() {
+    use jellyflow::EdgeLabelPlacement;
+
+    let mut graph: Graph = Graph::new();
+    let left = graph.add_node(card(1, 100.0, 100.0).with_collapsed(true));
+    let right = graph.add_node(card(2, 600.0, 100.0).with_collapsed(true));
+    let first = graph.add_node(card(3, 200.0, 240.0).with_branch_parent(left, 0));
+    let second = graph.add_node(card(4, 560.0, 240.0).with_branch_parent(right, 0));
+    let center = CanvasPoint::new(320.0, 175.0);
+    let edge = graph.add_edge(Edge::reference(first, second).with_label("reference"));
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    view.refresh_routes(&graph);
+    graph.edges.get_mut(&edge).unwrap().label_placement = EdgeLabelPlacement::canvas_point(center);
+    view.sync_graph(&graph);
+    let mut presentation = InteractionPresentation::default();
+    presentation.dragging_nodes.extend([first, second]);
+    presentation.drag_delta = CanvasPoint::new(24.0, -18.0);
+    let plan = view.build_edge_paint_plan(&graph, VIEWPORT, &presentation);
+    let item = &plan.resting_edges[0];
+    assert!(item.proxied);
+    let EdgePathRef::Dynamic(path) = &item.path else {
+        panic!("Expected a translated canvas label");
+    };
+    assert_eq!(path.label.point, center + presentation.drag_delta);
+    assert_eq!(view.edge_route(edge).unwrap().path.label.point, center);
+    graph.edges.get_mut(&edge).unwrap().label_placement = EdgeLabelPlacement::Auto;
+    view.sync_graph(&graph);
+    let plan = view.build_edge_paint_plan(&graph, VIEWPORT, &presentation);
+    assert!(!matches!(
+        plan.resting_edges[0].path,
+        EdgePathRef::Dynamic(_)
+    ));
 }
 
 #[test]
