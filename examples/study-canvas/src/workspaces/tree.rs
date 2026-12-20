@@ -3,10 +3,11 @@ use super::*;
 use gpui_kit::Focusable as _;
 use gpui_kit::base::input::{Textarea, TextareaState};
 use jellyflow::{
-    BranchAttachment, BranchLayoutMode, DocumentKey, GraphSource, StructuralConnectorMode,
+    BranchAttachment, BranchLayoutMode, EditReconcile, EditSession, GraphSource,
+    StructuralConnectorMode,
 };
 use jellyflow_layout::{LayoutAlgorithm, LayoutScratch, TreeMode, TreeOptions};
-use jellyflow_mindmap::{MindmapPolicy, compact_view_for_fold};
+use jellyflow_mindmap::{MindmapPolicy, compact_view_for_fold, sync_fold_compaction};
 
 pub(super) fn profile() -> CanvasProfile {
     let mut p = CanvasProfile::mindmap();
@@ -143,41 +144,51 @@ pub(super) fn letter_grid(z: f32) -> Div {
         }))
 }
 pub(super) struct Editor<T = Entity<TextareaState>> {
-    pub node: NodeId,
     pub input: T,
-    document: DocumentKey,
-    baseline: String,
+    session: EditSession<String>,
 }
 
 impl<T> Editor<T> {
     fn new(store: &Store, node: NodeId, input: T) -> Self {
         Self {
-            node,
             input,
-            document: store.document_key(),
-            baseline: store.graph().nodes[&node].data.body.clone(),
+            session: EditSession::new_active(
+                store.document_key(),
+                node,
+                store.graph().nodes[&node].data.body.clone(),
+            ),
         }
     }
 
-    fn conflicted(&self, store: &Store) -> bool {
-        self.document != store.document_key()
-            || store
-                .graph()
-                .nodes
-                .get(&self.node)
-                .is_none_or(|n| n.data.body != self.baseline)
+    fn reconcile(&mut self, store: &Store) -> EditReconcile {
+        let body = store
+            .graph()
+            .nodes
+            .get(&self.session.target())
+            .map(|n| &n.data.body);
+        self.session.reconcile(store.document_key(), body)
     }
 
-    fn save(&self, store: &mut Store, value: String, overwrite: bool) -> bool {
-        if self.document != store.document_key() || (!overwrite && self.conflicted(store)) {
-            return false;
+    fn save(&mut self, store: &mut Store, value: String, overwrite: bool) -> bool {
+        *self.session.draft_mut() = value;
+        let confirmed = overwrite
+            && self.session.conflict()
+                == store
+                    .graph()
+                    .nodes
+                    .get(&self.session.target())
+                    .map(|n| &n.data.body);
+        match self.reconcile(store) {
+            EditReconcile::Clean => return true,
+            EditReconcile::Dirty => {}
+            EditReconcile::Conflicted if confirmed => {}
+            _ => return false,
         }
-        let Some(node) = store.graph().nodes.get(&self.node) else {
-            return false;
-        };
-        node.data.body == value
+        let id = self.session.target();
+        let value = self.session.draft();
+        store.graph().nodes[&id].data.body == *value
             || store
-                .update_node_data(self.node, |card| card.body = value)
+                .update_node_data(id, |card| card.body.clone_from(value))
                 .is_ok()
     }
 }
@@ -205,7 +216,10 @@ pub(super) fn edit_target(
 fn discard_missing<T>(editor: &mut Option<Editor<T>>, store: &Store) -> bool {
     editor
         .take_if(|e| {
-            e.document != store.document_key() || !store.graph().nodes.contains_key(&e.node)
+            matches!(
+                e.reconcile(store),
+                EditReconcile::Missing | EditReconcile::WrongDocument
+            )
         })
         .is_some()
 }
@@ -215,8 +229,18 @@ pub(super) fn reconcile_editor(
     window: &mut Window,
     cx: &mut Context<Research>,
 ) {
+    let Some(editor) = &mut this.editor else {
+        return;
+    };
+    *editor.session.draft_mut() = editor.input.read(cx).value().to_string();
     if discard_missing(&mut this.editor, this.store.read(cx)) {
         window.focus(&this.canvas.read(cx).focus_handle(cx), cx);
+    } else if let Some(editor) = &this.editor
+        && editor.input.read(cx).value().as_ref() != editor.session.draft()
+    {
+        editor.input.update(cx, |input, cx| {
+            input.set_value(editor.session.draft().clone(), window, cx)
+        });
     }
     cx.notify();
 }
@@ -235,7 +259,7 @@ pub(super) fn edit(
     }
     let value = card.data.body.clone();
     if !this.canvas.read(cx).visible_node_ids().contains(&id) {
-        this.reveal(id, window, cx);
+        this.reveal(id, cx);
     }
     this.review = Some(id);
     let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 8));
@@ -259,7 +283,9 @@ pub(super) fn save_draft(
     window: &mut Window,
     cx: &mut Context<Research>,
 ) {
-    let Some(editor) = &this.editor else { return };
+    let Some(editor) = &mut this.editor else {
+        return;
+    };
     let value = editor.input.read(cx).value().to_string();
     if this.store.update(cx, |store, cx| {
         let saved = editor.save(store, value, overwrite);
@@ -287,9 +313,9 @@ fn draft_detects_undo_redo_and_document_replacement() {
     store
         .update_node_data(id, |c| c.body = "changed".into())
         .unwrap();
-    let draft = Editor::new(&store, id, "draft");
+    let mut draft = Editor::new(&store, id, "draft");
     assert!(store.undo());
-    let undone = Editor::new(&store, id, "another draft");
+    let mut undone = Editor::new(&store, id, "another draft");
     assert!(!draft.save(&mut store, draft.input.into(), false));
     assert!(store.redo());
     assert!(!undone.save(&mut store, undone.input.into(), false));
@@ -333,7 +359,7 @@ fn f2_targets_selected_duplicate_and_undo_discards_its_editor() {
         edit_target(store.graph(), &Default::default(), None, Some(original)),
         Some(original)
     );
-    let late = Editor::new(&store, node, "late save");
+    let mut late = Editor::new(&store, node, "late save");
     let mut editor = Some(Editor::new(&store, node, "draft"));
     assert!(!discard_missing(&mut editor, &store));
     assert!(store.undo());
@@ -343,35 +369,56 @@ fn f2_targets_selected_duplicate_and_undo_discards_its_editor() {
     assert!(store.can_redo());
 }
 
-pub(super) fn positions(
-    store: &Store,
-    engine: &jellyflow::CanvasEngine,
-) -> Option<(NodeId, rustc_hash::FxHashMap<NodeId, CanvasPoint>)> {
-    let root = store
-        .graph()
-        .nodes
-        .values()
-        .find(|n| n.data.face == Face::Chapter)?
-        .id;
+pub(super) fn policy() -> MindmapPolicy {
     let mut policy = MindmapPolicy::default();
     policy.default_layout = BranchLayoutMode::Right;
     policy.spacing.nodesep = 16.;
     policy.spacing.ranksep = 64.;
-    let map = compact_view_for_fold(
+    policy
+}
+
+// With no folds, compaction returns to authored positions. The auto-height
+// excerpt still needs its measured layout even when the whole tree is visible.
+pub(super) fn layout_expanded(store: &Store, engine: &mut jellyflow::CanvasEngine) {
+    if !engine.view().view_layout_overrides().is_empty() {
+        return;
+    }
+    let Some(root) = engine.view().focus_root().or_else(|| {
+        store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.data.face == Face::Chapter)
+            .map(|n| n.id)
+    }) else {
+        return;
+    };
+    if let Ok(map) = compact_view_for_fold(
         store,
         engine.view(),
-        &policy,
+        &policy(),
         root,
         &mut LayoutScratch::default(),
-    )
-    .ok()?;
-    Some((root, map))
+    ) {
+        engine.set_view_layout_overrides(root, map, false);
+    }
 }
-pub(super) fn reflow(this: &Research, window: &mut Window, cx: &mut Context<Research>) {
+
+pub(super) fn reflow(this: &Research, cx: &mut Context<Research>) {
     this.canvas.update(cx, |canvas, cx| {
-        let layout = positions(this.store.read(cx), &canvas.engine());
-        if let Some((root, map)) = layout {
-            canvas.set_view_layout_overrides(root, map, false, window, cx);
+        let store = this.store.read(cx);
+        let mut engine = canvas.engine_mut();
+        if sync_fold_compaction(
+            store,
+            &mut engine,
+            &policy(),
+            &mut LayoutScratch::default(),
+            false,
+        )
+        .is_ok()
+        {
+            layout_expanded(store, &mut engine);
+            cx.notify();
         }
     });
 }
@@ -380,7 +427,7 @@ pub(super) fn measured(this: &mut Research, window: &mut Window, cx: &mut Contex
     if sizes != this.sizes {
         let first = this.sizes.is_empty();
         this.sizes = sizes;
-        reflow(this, window, cx);
+        reflow(this, cx);
         if first {
             this.fit(window, cx);
         }
@@ -447,13 +494,13 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
                         .hover(|s| s.bg(tint(BLUE, 15)))
                         .child(card.title)
                         .on_click(
-                            cx.listener(move |this, _, window, cx| this.reveal(id, window, cx)),
+                            cx.listener(move |this, _, _, cx| this.reveal(id, cx)),
                         )
                 })),
         )
         .child(heading("ACTIVE REVIEW"))
         .when_some(this.editor.as_ref(), |d, editor| {
-            let conflict = editor.conflicted(this.store.read(cx));
+            let conflict = editor.session.conflict().is_some();
             let save = button(if conflict { "Overwrite" } else { "Save" }, true)
                 .on_click(cx.listener(move |this, _, w, cx| save_draft(this, conflict, w, cx)));
             let cancel = button("Cancel", false)

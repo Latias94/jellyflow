@@ -15,7 +15,7 @@ use gpui_kit::{
 use jellyflow::{CanvasSize, DropIntent, Node, NodeId, NodeLod};
 use jellyflow_gpui_kit::{ExternalDragPayload, NodeRenderContext, NodeRenderer, node_renderer};
 
-use crate::model::{AccentColor, StudyCard, StudyLayout, StudyStore, color, shared::card_style};
+use crate::model::{AccentColor, StudyCard, StudyLayout, StudyStore, color};
 use jellyflow_mindmap::{NodeShape, ResolvedNodeTheme};
 
 /// Shared active tag filter highlighted across cards when the user clicks a `#tag` pill.
@@ -215,7 +215,8 @@ pub fn build_study_card_renderer(
                 && node.container.is_none()
                 && node.branch_summary.is_none()
                 && !node.is_container;
-            let (mut style, underline) = card_style(&store.palette, store, theme, item.id);
+            let (mut style, underline) =
+                theme.resolve_node_style_for_node(store, &mut store.palette.borrow_mut(), item.id);
             let is_study_cards = style.shape == NodeShape::Card
                 && theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth;
             if is_study_cards {

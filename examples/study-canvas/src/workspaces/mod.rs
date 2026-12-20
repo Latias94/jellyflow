@@ -14,8 +14,7 @@ use gpui_kit::{
 use jellyflow::{
     AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
     EdgeLabelPlacement, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node,
-    NodeEmphasis, NodeId, NodeLayer, RevealOptions, RevealRestore, ViewEdgeId, ViewPoint, ViewRect,
-    ViewSize,
+    NodeEmphasis, NodeId, NodeLayer, RevealOptions, ViewEdgeId, ViewPoint, ViewRect, ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasPaintContext, CanvasPaintLayer, EdgeStyle, EdgeStyleTarget, FlowCanvas,
@@ -23,7 +22,9 @@ use jellyflow_gpui_kit::{
     canvas_layer_painter, edge_label_renderer, edge_style_resolver, node_adornment_renderer,
     node_hover_chrome_renderer, node_renderer,
 };
-use jellyflow_layout::{LayoutApplyOptions, LayoutRequest, layout};
+use jellyflow_layout::{LayoutApplyOptions, LayoutRequest, LayoutScratch, layout};
+use jellyflow_mindmap::{MindmapPolicy, RevealReturnStack, reveal_node_compacted};
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WorkspaceKind {
@@ -450,9 +451,9 @@ fn render_card(kind: WorkspaceKind, card: &Card, ctx: &NodeRenderContext) -> Div
             d.child(
                 div()
                     .absolute()
-                    .inset(u(-5.))
-                    .rounded(u(16.))
-                    .border(u(1.5))
+                    .inset(u(3.))
+                    .rounded(u(8.))
+                    .border(u(1.))
                     .border_color(tint(edge, 195)),
             )
         })
@@ -843,6 +844,81 @@ fn escape_target(
     }
 }
 
+/// Keep the revealed card in place when a workspace uses measured or DAG
+/// positions instead of the default expanded positions.
+pub(crate) fn reveal_with_layout<S: jellyflow::GraphSource>(
+    source: &S,
+    engine: &mut jellyflow::CanvasEngine,
+    policy: &MindmapPolicy,
+    node: NodeId,
+    options: RevealOptions,
+    layout: impl FnOnce(&mut jellyflow::CanvasEngine),
+) -> Option<jellyflow::RevealRestore> {
+    let (plan, _) = reveal_node_compacted(
+        source,
+        engine,
+        policy,
+        &mut LayoutScratch::default(),
+        node,
+        options.with_restore_selection(true),
+        None,
+    )
+    .ok()??;
+    if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
+        let before = engine.view().view_resting_pos(node);
+        layout(engine);
+        if let (Some(before), Some(after)) = (before, engine.view().view_resting_pos(node)) {
+            engine.compensate_world_shift(after - before);
+        }
+    }
+    Some(plan.restore)
+}
+
+/// Pair each core return point with the reader or sidebar state it belongs to.
+#[derive(Default)]
+pub(crate) struct RevealHistory<T> {
+    stack: RevealReturnStack,
+    sidebar: VecDeque<T>,
+}
+
+impl<T> RevealHistory<T> {
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    pub fn sidebar_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.sidebar.iter_mut()
+    }
+
+    pub fn push(&mut self, restore: jellyflow::RevealRestore, state: T) {
+        self.stack.push(restore);
+        self.sidebar.push_back(state);
+        self.sidebar.drain(..self.sidebar.len() - self.stack.len());
+    }
+
+    pub fn restore<S: jellyflow::GraphSource>(
+        &mut self,
+        source: &S,
+        engine: &mut jellyflow::CanvasEngine,
+        policy: &MindmapPolicy,
+    ) -> Option<T> {
+        match self.stack.pop_and_restore(
+            source,
+            engine,
+            policy,
+            &mut LayoutScratch::default(),
+            None,
+        ) {
+            Ok(Some(_)) => self.sidebar.pop_back(),
+            Ok(None) => {
+                self.sidebar.clear();
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 pub(crate) struct Research {
     kind: WorkspaceKind,
     store: Entity<Store>,
@@ -850,11 +926,10 @@ pub(crate) struct Research {
     filters: Vec<(&'static str, Vec<NodeId>)>,
     active: usize,
     legend: &'static str,
-    returns: Vec<(RevealRestore, Option<NodeId>)>,
+    returns: RevealHistory<Option<NodeId>>,
     review: Option<NodeId>,
     editor: Option<tree::Editor>,
     report: Option<NodeId>,
-    scrub_start: Option<jellyflow::ViewportTransform>,
     last_viewport_size: ViewSize,
     sizes: std::collections::BTreeMap<NodeId, CanvasSize>,
 }
@@ -1080,7 +1155,7 @@ impl Research {
             FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled { .. })
                 if this.kind == ExtractionTree =>
             {
-                tree::reflow(this, window, cx);
+                tree::reflow(this, cx);
                 cx.notify();
             }
             FlowCanvasEvent::GraphMutated => cx.notify(),
@@ -1095,9 +1170,8 @@ impl Research {
             legend,
             filters,
             active: 0,
-            returns: vec![],
+            returns: RevealHistory::default(),
             review: None,
-            scrub_start: None,
             last_viewport_size: ViewSize::default(),
             editor: None,
             report,
@@ -1143,19 +1217,21 @@ impl Research {
         });
         cx.notify();
     }
-    fn reveal(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(mut plan) = self.canvas.update(cx, |canvas, cx| {
-            canvas.reveal_node(id, RevealOptions::default(), None, cx)
-        }) {
-            if !plan.unfolded_ancestors.is_empty() {
-                tree::reflow(self, window, cx);
-                if let Some(next) = self.canvas.update(cx, |canvas, cx| {
-                    canvas.reveal_node(id, RevealOptions::default(), None, cx)
-                }) {
-                    plan.restore.merge(&next.restore);
-                }
-            }
-            self.returns.push((plan.restore, self.review));
+    fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let restore = self.canvas.update(cx, |canvas, cx| {
+            canvas.sync_now(cx);
+            let store = self.store.read(cx);
+            reveal_with_layout(
+                store,
+                &mut canvas.engine_mut(),
+                &tree::policy(),
+                id,
+                RevealOptions::default(),
+                |engine| tree::layout_expanded(store, engine),
+            )
+        });
+        if let Some(restore) = restore {
+            self.returns.push(restore, self.review);
             self.review = Some(id);
             cx.notify();
         }
@@ -1172,6 +1248,9 @@ impl Research {
             .is_some_and(|editor| editor.input.read(cx).is_composing())
         {
             return false;
+        }
+        if self.kind == GenealogyTimeline && timeline::step(self, key, window, cx) {
+            return true;
         }
         if key.key == "escape" {
             match escape_target(
@@ -1210,13 +1289,18 @@ impl Research {
             tree::edit(self, id, window, cx);
             return true;
         }
-        if self.kind == GenealogyTimeline && timeline::step(self, key, window, cx) {
-            return true;
-        }
         if key.key != "escape" {
             return false;
         }
-        let Some((stop, previous)) = self.returns.pop() else {
+        let previous = self.canvas.update(cx, |canvas, cx| {
+            canvas.sync_now(cx);
+            let store = self.store.read(cx);
+            let mut engine = canvas.engine_mut();
+            let previous = self.returns.restore(store, &mut engine, &tree::policy())?;
+            tree::layout_expanded(store, &mut engine);
+            Some(previous.filter(|id| store.graph().nodes.contains_key(id)))
+        });
+        let Some(previous) = previous else {
             if self.active != 0 {
                 self.filter(0, cx);
                 return true;
@@ -1224,11 +1308,6 @@ impl Research {
             return escape_focus_or_selection(&self.canvas, window, cx);
         };
         self.review = previous;
-        self.canvas
-            .update(cx, |canvas, cx| canvas.restore_reveal(&stop, None, cx));
-        if self.kind == ExtractionTree {
-            tree::reflow(self, window, cx);
-        }
         cx.notify();
         true
     }
@@ -1432,7 +1511,8 @@ pub(crate) fn assert_drag_before_return(
         )
         .unwrap();
     engine.apply_reveal(store, &plan, None);
-    let mut stops = vec![plan.restore];
+    let mut stops = RevealReturnStack::default();
+    stops.push(plan.restore);
     assert_ne!(engine.viewport(), before);
     let frame = engine.begin_frame(store, size);
     engine.finish_frame(store, frame, []);
@@ -1460,20 +1540,20 @@ pub(crate) fn assert_drag_before_return(
     assert!(engine.has_active_gesture());
     assert!(engine.presentation(store).dragging_nodes.contains(&node));
     let editor_open = sidebar_open;
-    let mut escape = |engine: &mut CanvasEngine, stops: &mut Vec<RevealRestore>| match escape_target(
+    let mut escape = |engine: &CanvasEngine| match escape_target(
         engine.has_active_gesture(),
         false,
         || false,
         sidebar_open,
     ) {
-        EscapeTarget::Canvas => None,
+        EscapeTarget::Canvas => false,
         EscapeTarget::Sidebar => {
             sidebar_open = false;
-            None
+            false
         }
-        EscapeTarget::Workspace => stops.pop(),
+        EscapeTarget::Workspace => true,
     };
-    assert!(escape(&mut engine, &mut stops).is_none());
+    assert!(!escape(&engine));
     assert_eq!(stops.len(), 1);
     engine.dispatch(
         store,
@@ -1487,11 +1567,20 @@ pub(crate) fn assert_drag_before_return(
     assert_eq!(store.revisions(), revisions);
     if editor_open {
         // The drag consumed the first Escape. Only the next one closes the sidebar.
-        assert!(escape(&mut engine, &mut stops).is_none());
+        assert!(!escape(&engine));
         assert_eq!(stops.len(), 1);
     }
-    let stop = escape(&mut engine, &mut stops).unwrap();
-    engine.restore_reveal(store, &stop, None);
+    assert!(escape(&engine));
+    stops
+        .pop_and_restore(
+            store,
+            &mut engine,
+            &tree::policy(),
+            &mut LayoutScratch::default(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
     assert!(stops.is_empty());
     assert_eq!(engine.viewport(), before);
 }
@@ -1603,22 +1692,45 @@ mod tests {
         let branch = graph.nodes[&leaf].branch_parent.unwrap();
         let mut engine = jellyflow::CanvasEngine::new(ExtractionTree.profile());
         let store = Store::new(graph);
+        let size = ViewSize::new(480., 400.);
+        let frame = engine.begin_frame(&store, size);
+        engine.finish_frame(
+            &store,
+            frame,
+            [NodeMeasurement::new(
+                leaf,
+                CanvasSize::new(340., 260.),
+                PortMeasurement::Unreported,
+            )],
+        );
         engine.set_view_collapsed(&store, branch, Some(true));
         engine.select_node(&store, Some(branch));
         let before = engine.viewport();
-        let plan = engine
-            .plan_reveal(
-                &store,
-                jellyflow::RevealTarget::Node(leaf),
-                jellyflow::ViewSize::new(480., 400.),
-                RevealOptions::default(),
-            )
+        let restore = reveal_with_layout(
+            &store,
+            &mut engine,
+            &tree::policy(),
+            leaf,
+            RevealOptions::default(),
+            |engine| tree::layout_expanded(&store, engine),
+        )
+        .unwrap();
+        let mut history = RevealHistory::default();
+        history.push(restore, Some(branch));
+        let safe = engine
+            .safe_viewport_rect(size)
+            .to_canvas_rect(engine.viewport())
             .unwrap();
-        engine.apply_reveal(&store, &plan, None);
+        assert!(safe.contains_rect(engine.view().node_rect(&store, leaf).unwrap()));
         assert!(!engine.view().is_collapsed(branch));
         assert_eq!(engine.viewport().zoom, before.zoom);
         assert!(engine.view().selection().nodes.contains(&branch));
-        engine.restore_reveal(&store, &plan.restore, None);
+        engine.select_node(&store, Some(leaf));
+        assert_eq!(
+            history.restore(&store, &mut engine, &tree::policy()),
+            Some(Some(branch))
+        );
+        assert!(engine.view().selection().nodes.contains(&branch));
         assert_eq!(engine.viewport(), before);
         assert!(engine.view().is_collapsed(branch));
         assert!(!store.can_undo());
@@ -1904,11 +2016,17 @@ mod tests {
                 )],
             );
             assert_eq!(engine.view().node_size(leaf).unwrap().height, height);
-            let (root, map) = tree::positions(&store, &engine).unwrap();
+            engine.clear_view_layout_overrides(None, false);
+            tree::layout_expanded(&store, &mut engine);
+            let map = engine
+                .view()
+                .view_layout_overrides()
+                .values()
+                .next()
+                .unwrap();
             let gap = map[&sibling].y - map[&leaf].y;
             assert!(gap >= height);
             gaps.push(gap);
-            engine.set_view_layout_overrides(root, map, false);
         }
         assert!(gaps[1] > gaps[0]);
         assert_eq!(gaps[0], gaps[2]);
@@ -1992,6 +2110,19 @@ mod tests {
     #[test]
     fn six_synthesis_cells_form_two_vertical_dot_chains() {
         let g = matrix::build().graph;
+        let mut sockets = Vec::new();
+        for edge in g.edges.values() {
+            for endpoint in [
+                (edge.source, edge.source_anchor),
+                (edge.target, edge.target_anchor),
+            ] {
+                assert!(
+                    !sockets.contains(&endpoint),
+                    "Overlapping markers at {endpoint:?}"
+                );
+                sockets.push(endpoint);
+            }
+        }
         let panel = g
             .nodes
             .values()

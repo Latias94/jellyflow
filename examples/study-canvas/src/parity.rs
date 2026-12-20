@@ -550,7 +550,7 @@ fn reset_theme_discards_old_heights_and_preserves_focus_and_selection() {
     assert_eq!(engine.view().node_size(id(3)), Some(SIZE));
     engine.set_focus_root(&store, Some(id(3)));
     engine.select_node(&store, Some(id(3)));
-    model::shared::reset_theme(&mut engine, &store, profile);
+    engine.reset_profile_preserving_view(profile);
     assert!(engine.view().node_size(id(3)).is_none());
     assert_eq!(engine.view().focus_root(), Some(id(3)));
     assert!(engine.view().selection().nodes.contains(&id(3)));
@@ -709,9 +709,12 @@ fn summary_spec() -> PendingNodeSpec {
 #[test]
 fn presets_drive_layout_surface_and_document_ordered_styles() {
     let (mut store, mut layout) = theme_fixture();
-    let add = store
-        .summary_command(vec![id(5), id(4)], summary_spec())
-        .unwrap();
+    let add = MindmapCommand::add_summary_from_selection_with_spec(
+        &store,
+        vec![id(5), id(4)],
+        summary_spec(),
+    )
+    .unwrap();
     command(&mut store, &layout, add);
     let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile(&layout.preset.theme));
     let expected = [
@@ -864,7 +867,8 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         assert_eq!(style.stroke_width, Some(expected.stroke_width_px));
         assert_eq!(style.end_width, None);
         assert_eq!(model::node_style(&store, active, id(7)), expected.node);
-        let (_, underline) = model::shared::card_style(&store.palette, &store, active, id(7));
+        let (_, underline) =
+            active.resolve_node_style_for_node(&store, &mut store.palette.borrow_mut(), id(7));
         assert_eq!(
             underline,
             expected.node.underlined.then_some(expected.stroke_width_px)
@@ -879,9 +883,12 @@ fn summary_packs_and_paints_then_undo_restores_the_document() {
             let (mut store, mut layout) = theme_fixture();
             layout.set_preset(preset);
             let before = store.graph().clone();
-            let add = store
-                .summary_command(targets.iter().rev().copied().collect(), summary_spec())
-                .unwrap();
+            let add = MindmapCommand::add_summary_from_selection_with_spec(
+                &store,
+                targets.iter().rev().copied(),
+                summary_spec(),
+            )
+            .unwrap();
             command(&mut store, &layout, add);
             let summary = store.card(id(7)).unwrap().branch_summary.as_ref().unwrap();
             assert_eq!(summary.targets, targets);
@@ -921,10 +928,15 @@ fn invalid_summary_selections_leave_history_empty() {
     let (mut store, layout) = theme_fixture();
     let before = store.graph().clone();
     for targets in [vec![], vec![id(1)], vec![id(3), id(6)]] {
-        assert!(store.summary_command(targets, summary_spec()).is_err());
+        assert!(
+            MindmapCommand::add_summary_from_selection_with_spec(&store, targets, summary_spec())
+                .is_none()
+        );
     }
     for targets in [vec![id(3), id(5)], vec![id(3), id(8)]] {
-        let add = store.summary_command(targets, summary_spec()).unwrap();
+        let add =
+            MindmapCommand::add_summary_from_selection_with_spec(&store, targets, summary_spec())
+                .unwrap();
         assert!(
             apply_mindmap_command(
                 store.document_mut(),

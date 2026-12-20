@@ -15,9 +15,9 @@ use gpui_kit::{
     px,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DropIntent, EdgeId, EdgeKind,
-    EdgeRoute, EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, ToolMode,
-    ViewportTransition, fit_viewport_avoiding_panel,
+    ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentKey, DropIntent, EdgeId,
+    EdgeKind, EdgeRoute, EditSession, EmphasisMode, Graph, GraphChange, GraphSource, Node, NodeId,
+    NodeLod, ToolMode, ViewportTransition,
 };
 use jellyflow_gpui_kit::{
     ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle,
@@ -26,8 +26,8 @@ use jellyflow_gpui_kit::{
 };
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
 use jellyflow_mindmap::{
-    CollectorTarget, MindmapCommand, PendingNodeSpec, SiblingPosition, compact_view_for_fold,
-    plan_ghost_slot, plan_mindmap_command,
+    CollectorTarget, MindmapCommand, PendingNodeSpec, SiblingPosition, plan_ghost_slot,
+    plan_mindmap_command, sync_fold_compaction,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -39,9 +39,9 @@ use crate::model::{
     StudyStore, build_initial_study_workspace, color, edge_style, node_style,
 };
 use crate::model::{Occurrences, PendingExcerpt};
-use crate::workspaces::{Research, WorkspaceKind, tabular};
+use crate::workspaces::{Research, RevealHistory, WorkspaceKind, reveal_with_layout, tabular};
 use chrome::CardSearch;
-use jellyflow::{RevealOptions, RevealRestore};
+use jellyflow::RevealOptions;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,162 +66,141 @@ impl CardBaseline {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
+// Editing one field must not turn an incoming change to the other into a conflict.
 struct CardDraft {
-    baseline: CardBaseline,
-    title: Option<String>,
-    note: Option<String>,
-    generation: u64,
+    title: EditSession<String>,
+    note: EditSession<String>,
 }
 
-#[derive(Default)]
-struct EditSession {
-    active: Option<NodeId>,
-    baseline: CardBaseline,
-    generation: u64,
-    unsaved_drafts: BTreeMap<NodeId, CardDraft>,
-}
-
-impl EditSession {
-    fn begin(&mut self, id: NodeId, title: &str, note: &str) -> (CardBaseline, bool) {
-        self.active = Some(id);
-        self.generation += 1;
-        self.baseline = CardBaseline::new(title, note);
-        let mut values = self.baseline.clone();
-        let mut conflict = false;
-        if let Some(draft) = self.unsaved_drafts.get(&id) {
-            for (edit, original, live, input) in [
-                (
-                    &draft.title,
-                    &draft.baseline.title,
-                    &mut self.baseline.title,
-                    &mut values.title,
-                ),
-                (
-                    &draft.note,
-                    &draft.baseline.note,
-                    &mut self.baseline.note,
-                    &mut values.note,
-                ),
-            ] {
-                if let Some(value) = edit {
-                    input.clone_from(value);
-                    if live != original && live != value {
-                        live.clone_from(original);
-                        conflict = true;
-                    }
-                }
+impl CardDraft {
+    fn reconcile(
+        &mut self,
+        document: DocumentKey,
+        title: &str,
+        note: &str,
+    ) -> (CardBaseline, bool) {
+        for (field, live) in [(&mut self.title, title), (&mut self.note, note)] {
+            if field.draft() == live {
+                field.accept_live_as_baseline(live.to_owned());
+            } else {
+                field.reconcile(document, Some(&live.to_owned()));
             }
         }
-        (values, conflict)
-    }
-
-    fn changes<'a>(&self, values: &'a CardBaseline) -> (Option<&'a str>, Option<&'a str>) {
+        let values = CardBaseline::new(self.title.draft(), self.note.draft());
         (
-            (values.title != self.baseline.title).then_some(&values.title),
-            (values.note != self.baseline.note).then_some(&values.note),
+            values,
+            self.title.conflict().is_some() || self.note.conflict().is_some(),
         )
     }
 
-    fn remember(&mut self, values: &CardBaseline) {
-        let Some(id) = self.active else { return };
-        let (title, note) = self.changes(values);
-        if title.is_none() && note.is_none() {
-            self.unsaved_drafts.remove(&id);
-            return;
+    fn is_dirty(&self) -> bool {
+        self.title.is_dirty() || self.note.is_dirty()
+    }
+}
+
+#[derive(Default)]
+struct CardEditor {
+    active: Option<NodeId>,
+    drafts: BTreeMap<NodeId, CardDraft>,
+}
+
+impl CardEditor {
+    fn sync_document(&mut self, document: DocumentKey) {
+        if self
+            .drafts
+            .values()
+            .next()
+            .is_some_and(|draft| draft.title.document() != document)
+        {
+            self.drafts.clear();
+            self.active = None;
         }
-        self.unsaved_drafts.insert(
-            id,
-            CardDraft {
-                baseline: self.baseline.clone(),
-                title: title.map(str::to_owned),
-                note: note.map(str::to_owned),
-                generation: self.generation,
-            },
-        );
     }
 
-    // Rebase untouched inputs too, or a retry would turn stale text into an edit.
+    fn begin(
+        &mut self,
+        document: DocumentKey,
+        id: NodeId,
+        title: &str,
+        note: &str,
+    ) -> (CardBaseline, bool) {
+        self.sync_document(document);
+        self.active = Some(id);
+        let draft = self.drafts.entry(id).or_insert_with(|| CardDraft {
+            title: EditSession::new_active(document, id, title.to_owned()),
+            note: EditSession::new_active(document, id, note.to_owned()),
+        });
+        draft.title.promote_active();
+        draft.note.promote_active();
+        draft.reconcile(document, title, note)
+    }
+
+    fn changes<'a>(&self, values: &'a CardBaseline) -> (Option<&'a str>, Option<&'a str>) {
+        let draft = &self.drafts[&self.active.expect("active card")];
+        (
+            (&values.title != draft.title.baseline()).then_some(&values.title),
+            (&values.note != draft.note.baseline()).then_some(&values.note),
+        )
+    }
+
+    fn remember(&mut self, values: &CardBaseline) -> &mut CardDraft {
+        let draft = self
+            .drafts
+            .get_mut(&self.active.expect("active card"))
+            .expect("active draft");
+        draft.title.draft_mut().clone_from(&values.title);
+        draft.note.draft_mut().clone_from(&values.note);
+        draft
+    }
+
     fn prepare_commit(&mut self, current: &StudyCard, values: &mut CardBaseline) -> bool {
-        let (title, note) = self.changes(values);
-        let conflict = title
-            .is_some_and(|v| current.title != self.baseline.title && current.title != v)
-            || note.is_some_and(|v| current.note != self.baseline.note && current.note != v);
+        let draft = self.remember(values);
+        let (reconciled, conflict) =
+            draft.reconcile(draft.title.document(), &current.title, &current.note);
+        *values = reconciled;
         if conflict {
-            if values.note == self.baseline.note {
-                values.note.clone_from(&current.note);
-            }
-            if values.title == self.baseline.title {
-                values.title.clone_from(&current.title);
-            }
-            self.baseline = CardBaseline::new(&current.title, &current.note);
-            self.remember(values);
+            // The next Enter confirms this version only. Recheck both fields on retry.
+            draft.title.accept_live_as_baseline(current.title.clone());
+            draft.note.accept_live_as_baseline(current.note.clone());
         }
         !conflict
     }
 
     fn finish(&mut self, mode: EditExitMode, values: &CardBaseline) {
         let Some(id) = self.active else { return };
-        match mode {
-            EditExitMode::Suspend => self.remember(values),
-            EditExitMode::Commit | EditExitMode::Discard => {
-                self.unsaved_drafts.remove(&id);
-            }
+        let draft = self.remember(values);
+        if mode == EditExitMode::Suspend && draft.is_dirty() {
+            draft.title.suspend();
+            draft.note.suspend();
+        } else {
+            self.drafts.remove(&id);
         }
         self.active = None;
     }
 }
 
-struct ReturnStop {
-    reveal: RevealRestore,
+#[derive(Default)]
+struct ReaderState {
     previous_passage_id: Option<usize>,
     previous_reveal: Option<NodeId>,
-    previous_selection: Option<jellyflow::Selection>,
     previous_active_node: Option<NodeId>,
     activated_node: Option<NodeId>,
 }
 
-impl ReturnStop {
-    fn activate(
-        &mut self,
-        node: NodeId,
-        previous: jellyflow::Selection,
-        active: &mut Option<NodeId>,
-    ) {
-        self.previous_selection = Some(previous);
-        self.previous_active_node = active.replace(node);
-        self.activated_node = Some(node);
-    }
-
-    fn selection_to_restore(
+impl ReaderState {
+    fn restore_visible_selection(
         &self,
-        current: &jellyflow::Selection,
+        engine: &mut jellyflow::CanvasEngine,
         store: &StudyStore,
-    ) -> Option<jellyflow::Selection> {
-        let node = self.activated_node?;
-        if outline_target(Some(node), current).is_none() || !store.graph().nodes.contains_key(&node)
-        {
-            return None;
-        }
-        let mut restored = self.previous_selection.clone()?;
-        let graph = store.graph();
-        restored.nodes.retain(|id| graph.nodes.contains_key(id));
-        restored.edges.retain(|id| graph.edges.contains_key(id));
-        restored.structural_branches.retain(|id| {
-            graph
-                .nodes
-                .get(id)
-                .is_some_and(|n| n.branch_parent.is_some())
-        });
-        Some(restored)
-    }
-
-    fn restore_selection(
-        &self,
-        view: &jellyflow::CanvasView,
-        store: &StudyStore,
-        mut selection: jellyflow::Selection,
-    ) -> (jellyflow::Selection, Option<NodeId>) {
+        before: jellyflow::Selection,
+    ) -> Option<NodeId> {
+        let view = engine.view();
+        // A manual selection made after navigation takes precedence.
+        let mut selection = if outline_target(self.activated_node, &before).is_some() {
+            view.selection().clone()
+        } else {
+            before
+        };
         selection
             .nodes
             .retain(|&id| view.is_node_effectively_visible(id));
@@ -241,7 +220,10 @@ impl ReturnStop {
             .previous_active_node
             .filter(|id| selection.nodes.contains(id))
             .or_else(|| selection.nodes.first().copied());
-        (selection, active)
+        if &selection != view.selection() {
+            engine.set_selection(store, selection);
+        }
+        active
     }
 }
 
@@ -252,55 +234,6 @@ fn outline_target(active: Option<NodeId>, selection: &jellyflow::Selection) -> O
             && selection.edges.is_empty()
             && selection.structural_branches.is_empty()
     })
-}
-
-fn apply_fold_layout(
-    store: &StudyStore,
-    engine: &mut jellyflow::CanvasEngine,
-    layout: &StudyLayout,
-    animate: bool,
-) -> bool {
-    engine.sync(store);
-    if layout.mode == ActiveLayout::ShoalDag {
-        return engine.clear_view_layout_overrides(None, false);
-    }
-    let (mut old_roots, folded_roots) = {
-        let view = engine.view();
-        let old = view
-            .view_layout_overrides()
-            .keys()
-            .copied()
-            .collect::<FxHashSet<_>>();
-        let mut folded = FxHashSet::default();
-        let mut root = None;
-        for row in view.build_outline_projection() {
-            if row.depth == 0 {
-                root = Some(row.node);
-            }
-            if row.collapsed
-                && row.has_children
-                && let Some(root) = root
-            {
-                folded.insert(root);
-            }
-        }
-        (old, folded)
-    };
-    let mut policy = layout.mode.policy();
-    policy.container_fit = None;
-    let mut scratch = LayoutScratch::default();
-    let mut changed = false;
-    for root in folded_roots {
-        let positions = compact_view_for_fold(store, engine.view(), &policy, root, &mut scratch);
-        if let Ok(map) = positions {
-            old_roots.remove(&root);
-            changed |= engine.set_view_layout_overrides(root, map, animate);
-        }
-    }
-    for root in old_roots {
-        changed |= engine.clear_view_layout_overrides(Some(root), animate);
-    }
-    changed
 }
 
 /// Startup showcase mode (used interactively and for automated multi-state visual verification).
@@ -327,10 +260,10 @@ pub struct StudyCanvasWorkspace {
     passage: Option<usize>,
     chooser: Option<usize>,
     reader_scroll: gpui_kit::ScrollHandle,
-    return_stack: Vec<ReturnStop>,
+    returns: RevealHistory<ReaderState>,
     reveal_selection: Option<jellyflow::Selection>,
     revealed: Rc<std::cell::Cell<Option<NodeId>>>,
-    edit: EditSession,
+    edit: CardEditor,
     root_id: NodeId,
     foldable_branch_id: NodeId,
     focus_demo_id: NodeId,
@@ -588,15 +521,11 @@ impl StudyCanvasWorkspace {
 
         cx.subscribe_in(&canvas, window, Self::on_canvas_event)
             .detach();
-        cx.subscribe_in(
-            &search_input,
-            window,
-            |this, _, event, window, cx| match event {
-                InputEvent::Change => this.refresh_search(cx),
-                InputEvent::PressEnter { .. } => this.jump_to_search_hit(window, cx),
-                _ => {}
-            },
-        )
+        cx.subscribe(&search_input, |this, _, event, cx| match event {
+            InputEvent::Change => this.refresh_search(cx),
+            InputEvent::PressEnter { .. } => this.jump_to_search_hit(cx),
+            _ => {}
+        })
         .detach();
         for editor in [&title_input, &note_input] {
             cx.subscribe_in(
@@ -621,9 +550,11 @@ impl StudyCanvasWorkspace {
         })
         .detach();
         cx.observe_in(&store, window, |this, _, window, cx| {
+            this.edit.sync_document(this.store.read(cx).document_key());
             this.occurrences = Occurrences::index(this.store.read(cx).graph(), &this.passages);
             this.refresh_fold_layout(window, cx);
-            this.context_menu = None;
+            this.context_menu
+                .take_if(|(req, _)| !req.is_valid_for(this.store.read(cx)));
             this.chooser = this.chooser.filter(|ix| {
                 this.occurrences
                     .cards
@@ -668,10 +599,10 @@ impl StudyCanvasWorkspace {
             passage: None,
             chooser: None,
             reader_scroll: Default::default(),
-            return_stack: vec![],
+            returns: RevealHistory::default(),
             reveal_selection: None,
             revealed,
-            edit: EditSession::default(),
+            edit: CardEditor::default(),
             root_id: seed.root_id,
             foldable_branch_id: seed.foldable_branch_id,
             focus_demo_id: seed.focus_demo_id,
@@ -842,7 +773,9 @@ impl StudyCanvasWorkspace {
                 } else {
                     String::new()
                 };
-                self.context_menu = Some((*req, text));
+                self.context_menu = req
+                    .is_valid_for(self.store.read(cx))
+                    .then_some((*req, text));
                 cx.notify();
             }
             FlowCanvasEvent::Engine(
@@ -869,8 +802,8 @@ impl StudyCanvasWorkspace {
                     return;
                 }
                 // A later manual selection supersedes earlier reveal targets.
-                for stop in &mut self.return_stack {
-                    stop.previous_selection = None;
+                for stop in self.returns.sidebar_mut() {
+                    stop.activated_node = None;
                 }
                 self.active_node = selection.nodes.iter().next().copied();
                 self.revealed.set(None);
@@ -1000,25 +933,22 @@ impl StudyCanvasWorkspace {
     }
 
     fn refresh_fold_layout(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_fold_layout_with_motion(true, window, cx);
-    }
-
-    fn refresh_fold_layout_with_motion(
-        &self,
-        animate: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         self.canvas.update(cx, |canvas, cx| {
             canvas.sync_now(cx);
             let mut engine = canvas.engine_mut();
             engine.set_reduce_motion(cx.reduce_motion());
-            if apply_fold_layout(
+            let mode = self.layout.borrow().mode;
+            if mode == ActiveLayout::ShoalDag {
+                engine.clear_view_layout_overrides(None, false);
+            } else if sync_fold_compaction(
                 self.store.read(cx),
                 &mut engine,
-                &self.layout.borrow(),
-                animate,
-            ) {
+                &mode.policy(),
+                &mut LayoutScratch::default(),
+                true,
+            )
+            .unwrap_or(false)
+            {
                 if engine.needs_tick() {
                     window.request_animation_frame();
                 }
@@ -1028,7 +958,7 @@ impl StudyCanvasWorkspace {
     }
 
     fn clear_reveals(&mut self) {
-        self.return_stack.clear();
+        self.returns = RevealHistory::default();
         self.reveal_selection = None;
         self.revealed.set(None);
     }
@@ -1106,66 +1036,13 @@ impl StudyCanvasWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.canvas.update(cx, |canvas, cx| {
-            let bounds = canvas
-                .engine()
-                .view()
-                .content_bounds(self.store.read(cx), false);
-            let Some(bounds) = bounds else { return };
-            let size = canvas.viewport_size();
-            let camera = canvas.profile().camera;
-            let panel = canvas.minimap_bounds();
-            let fit = |rect| {
-                fit_viewport_avoiding_panel(
-                    rect,
-                    size,
-                    camera.safe_insets,
-                    panel,
-                    padding,
-                    camera.zoom_range.min(),
-                    camera.zoom_range.max(),
-                    camera.constraints,
-                )
-            };
-            let Some(mut target) = fit(bounds) else {
-                return;
-            };
-            let safe = canvas.engine().safe_viewport_rect(size);
-            // A minimum zoom can leave a sparse document centered over empty space.
-            if let Some(area) = safe.to_canvas_rect(target)
-                && let Some(center) = area.center()
-            {
-                let engine = canvas.engine();
-                let view = engine.view();
-                let store = self.store.read(cx);
-                let cards = view
-                    .draw_order()
-                    .iter()
-                    .filter_map(|&id| view.node_rect(store, id));
-                if !cards.clone().any(|r| r.intersects(area))
-                    && let Some(nearest) = cards.min_by(|a, b| {
-                        let distance = |r: &jellyflow::CanvasRect| {
-                            r.center().map_or(f32::INFINITY, |p| p.distance_to(center))
-                        };
-                        distance(a).total_cmp(&distance(b))
-                    })
-                    && let Some(fallback) = fit(nearest)
-                {
-                    target = fallback;
-                }
-            }
-            if let Some(world) = safe
-                .center()
-                .and_then(|point| point.to_canvas_point(target))
-            {
-                canvas.center_on_with_insets(
-                    world,
-                    target.zoom,
-                    camera.safe_insets,
-                    transition,
-                    window,
-                    cx,
-                );
-            }
+            canvas.fit_content_avoiding_panel(
+                canvas.minimap_bounds(),
+                padding,
+                transition,
+                window,
+                cx,
+            );
         });
     }
 
@@ -1305,11 +1182,11 @@ impl StudyCanvasWorkspace {
         };
         self.canvas.update(cx, |canvas, cx| {
             canvas.set_appearance(preset.appearance(), cx);
+            let profile = self.canvas_mode.measurement_profile(&preset.theme);
+            canvas.reset_profile_preserving_view(profile, cx);
             let store = self.store.read(cx);
             let size = canvas.viewport_size();
-            let profile = self.canvas_mode.measurement_profile(&preset.theme);
             let mut engine = canvas.engine_mut();
-            crate::model::shared::reset_theme(&mut engine, store, profile);
             let mount = engine.begin_frame(store, size);
             let layout = self.layout.borrow();
             let measured = layout.sizes.iter().map(|(&id, &size)| {
@@ -1367,19 +1244,14 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let previous = self.canvas.read(cx).selection();
         if passage.is_none() {
             window.focus(&self.outline_focus, cx);
         } else {
             use gpui_kit::Focusable as _;
             window.focus(&self.canvas.read(cx).focus_handle(cx), cx);
         }
-        if self.reveal(node, passage, window, cx) {
-            let stop = self
-                .return_stack
-                .last_mut()
-                .expect("successful reveal pushed a stop");
-            stop.activate(node, previous, &mut self.active_node);
+        if self.reveal(node, passage, true, cx) {
+            self.active_node = Some(node);
             if self
                 .canvas
                 .update(cx, |canvas, cx| canvas.select_node(Some(node), cx))
@@ -1393,32 +1265,35 @@ impl StudyCanvasWorkspace {
         &mut self,
         node: NodeId,
         passage: Option<usize>,
-        window: &mut Window,
+        activate: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let options = RevealOptions::default().with_allow_exit_focus_root(true);
-        let plan = self
-            .canvas
-            .update(cx, |canvas, cx| canvas.reveal_node(node, options, None, cx));
-        if let Some(plan) = plan {
-            let mut original_restore = plan.restore;
-            if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
-                self.refresh_fold_layout_with_motion(false, window, cx);
-                if let Some(next) = self
-                    .canvas
-                    .update(cx, |canvas, cx| canvas.reveal_node(node, options, None, cx))
-                {
-                    original_restore.merge(&next.restore);
-                }
-            }
-            self.return_stack.push(ReturnStop {
-                reveal: original_restore,
-                previous_passage_id: self.passage,
-                previous_reveal: self.revealed.replace(Some(node)),
-                previous_selection: None,
-                previous_active_node: None,
-                activated_node: None,
-            });
+        let restore = self.canvas.update(cx, |canvas, cx| {
+            canvas.sync_now(cx);
+            let mode = self.layout.borrow().mode;
+            reveal_with_layout(
+                self.store.read(cx),
+                &mut canvas.engine_mut(),
+                &mode.policy(),
+                node,
+                RevealOptions::default().with_allow_exit_focus_root(true),
+                |engine| {
+                    if mode == ActiveLayout::ShoalDag {
+                        engine.clear_view_layout_overrides(None, false);
+                    }
+                },
+            )
+        });
+        if let Some(restore) = restore {
+            self.returns.push(
+                restore,
+                ReaderState {
+                    previous_passage_id: self.passage,
+                    previous_reveal: self.revealed.replace(Some(node)),
+                    previous_active_node: self.active_node,
+                    activated_node: activate.then_some(node),
+                },
+            );
             self.show_passage(
                 passage.or_else(|| self.occurrences.passages.get(&node)?.first().copied()),
             );
@@ -1431,6 +1306,31 @@ impl StudyCanvasWorkspace {
             return true;
         }
         false
+    }
+
+    fn return_from_reveal(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.returns.is_empty() {
+            return false;
+        }
+        let restored = self.canvas.update(cx, |canvas, cx| {
+            canvas.sync_now(cx);
+            let store = self.store.read(cx);
+            let mut engine = canvas.engine_mut();
+            let before = engine.view().selection().clone();
+            let mode = self.layout.borrow().mode;
+            let state = self.returns.restore(store, &mut engine, &mode.policy())?;
+            if mode == ActiveLayout::ShoalDag {
+                engine.clear_view_layout_overrides(None, false);
+            }
+            self.active_node = state.restore_visible_selection(&mut engine, store, before);
+            Some(state)
+        });
+        let Some(state) = restored else { return false };
+        self.revealed.set(state.previous_reveal);
+        self.show_passage(state.previous_passage_id);
+        self.status_banner = "Returned to previous view.".into();
+        cx.notify();
+        true
     }
 
     fn view_excerpt(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2840,6 +2740,14 @@ mod tests {
         let mut store = StudyStore::new(graph);
         assert!(store.instance_id().is_some());
         assert_eq!(store.instance_id(), store.document().instance_id());
+        assert_eq!(store.document_key(), store.document().document_key());
+        assert_eq!(
+            store.index_capabilities(),
+            store.document().index_capabilities()
+        );
+        let mut owners = Vec::new();
+        store.for_each_port(&mut |port| owners.push(port.node));
+        assert_eq!(owners, [ported]);
         assert!(!store.has_graph_clipboard());
         assert!(store.copy_selection(&[id]));
         assert!(store.has_graph_clipboard());
@@ -2891,36 +2799,25 @@ mod tests {
                 &store,
                 jellyflow::RevealTarget::Node(target),
                 ViewSize::new(600., 400.),
-                RevealOptions::default(),
+                RevealOptions::default().with_restore_selection(true),
             )
             .unwrap();
         engine.apply_reveal(&store, &plan, None);
-        let mut stop = ReturnStop {
-            reveal: plan.restore,
-            previous_passage_id: Some(0),
-            previous_reveal: None,
-            previous_selection: None,
-            previous_active_node: None,
-            activated_node: None,
+        let state = ReaderState {
+            activated_node: Some(target),
+            ..Default::default()
         };
-        let mut active = None;
-        stop.activate(target, engine.view().selection().clone(), &mut active);
-        engine.select_node(&store, active);
-        let saved = stop
-            .selection_to_restore(engine.view().selection(), &store)
-            .unwrap();
-        engine.restore_reveal(&store, &stop.reveal, None);
+        engine.select_node(&store, Some(target));
+        let before = engine.view().selection().clone();
+        engine.restore_reveal(&store, &plan.restore, None);
         assert_eq!(
-            stop.restore_selection(engine.view(), &store, saved.clone()),
-            (previous, None)
+            state.restore_visible_selection(&mut engine, &store, before.clone()),
+            None
         );
+        assert_eq!(engine.view().selection(), &previous);
         engine.set_focus_root(&store, Some(root));
-        assert!(
-            stop.restore_selection(engine.view(), &store, saved)
-                .0
-                .edges
-                .is_empty()
-        );
+        state.restore_visible_selection(&mut engine, &store, before);
+        assert!(engine.view().selection().edges.is_empty());
     }
 
     fn estimated_size(node: &Node<StudyCard>) -> CanvasSize {
@@ -2990,27 +2887,22 @@ mod tests {
         let mut engine =
             CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
         engine.select_node(&store, Some(a));
-        let mut active = Some(a);
-        let previous = engine.view().selection().clone();
+        let active = Some(b);
         let plan = engine
             .plan_reveal(
                 &store,
                 RevealTarget::Node(b),
                 ViewSize::new(600., 400.),
-                RevealOptions::default(),
+                RevealOptions::default().with_restore_selection(true),
             )
             .unwrap();
         engine.apply_reveal(&store, &plan, None);
         assert_eq!(engine.view().selection().nodes, [a].into());
-        let mut stop = ReturnStop {
-            reveal: plan.restore,
-            previous_passage_id: None,
-            previous_reveal: None,
-            previous_selection: None,
-            previous_active_node: None,
-            activated_node: None,
+        let state = ReaderState {
+            activated_node: Some(b),
+            previous_active_node: Some(a),
+            ..Default::default()
         };
-        stop.activate(b, previous, &mut active);
         engine.select_node(&store, active);
         assert_eq!(active, Some(b));
         let screen = ViewSize::new(600., 400.);
@@ -3055,22 +2947,22 @@ mod tests {
             );
             assert_eq!(outline_target(active, selection), Some(b));
         }
-        let mut deleted = store.graph().clone();
-        deleted.remove_node(a);
+        let replaced = StudyStore::new(store.graph().clone());
+        assert!(plan.restore.pruned_previous_selection(&replaced).is_none());
         assert_eq!(
-            stop.selection_to_restore(selection, &StudyStore::new(deleted)),
-            Some(Selection::default())
+            plan.restore
+                .pruned_previous_selection(&store)
+                .unwrap()
+                .nodes,
+            [a].into()
         );
-        let previous = stop.selection_to_restore(selection, &store).unwrap();
-        assert_eq!(previous.nodes, [a].into());
-        engine.restore_reveal(&store, &stop.reveal, None);
-        engine.set_selection(&store, previous);
+        let before = selection.clone();
+        engine.restore_reveal(&store, &plan.restore, None);
+        assert_eq!(
+            state.restore_visible_selection(&mut engine, &store, before),
+            Some(a)
+        );
         assert_eq!(engine.view().selection().nodes, [a].into());
-        assert_eq!(stop.previous_active_node, Some(a));
-        assert!(
-            stop.selection_to_restore(engine.view().selection(), &store)
-                .is_none()
-        );
         engine.select_node(&store, Some(b));
         let mut context = InputContext::default();
         context.has_keyboard_focus = true;
@@ -3081,9 +2973,11 @@ mod tests {
         );
         assert!(store.card(a).is_ok());
         assert!(store.card(b).is_err());
-        assert!(
-            stop.selection_to_restore(engine.view().selection(), &store)
-                .is_none()
+        let before = engine.view().selection().clone();
+        engine.restore_reveal(&store, &plan.restore, None);
+        assert_eq!(
+            state.restore_visible_selection(&mut engine, &store, before),
+            None
         );
     }
 
@@ -3121,7 +3015,11 @@ mod tests {
             }
         };
         assert!(engine.set_view_collapsed(&store, branch, Some(true)));
-        assert!(apply_fold_layout(&store, &mut engine, &layout, false));
+        let policy = layout.mode.policy();
+        let mut scratch = LayoutScratch::default();
+        let frame = engine.begin_frame(&store, size);
+        engine.finish_frame(&store, frame, []);
+        assert!(sync_fold_compaction(&store, &mut engine, &policy, &mut scratch, false).unwrap());
         let compact = engine.view().view_layout_overrides().clone();
         assert!(!compact.is_empty());
         assert_ne!(compact[&root][&sibling], store.card(sibling).unwrap().pos);
@@ -3137,20 +3035,20 @@ mod tests {
         engine.apply_reveal(&store, &initial, None);
         let before = engine.viewport();
         check_bounds(&engine);
-        let reveal = |engine: &mut CanvasEngine| {
-            let plan = engine
-                .plan_reveal(&store, jellyflow::RevealTarget::Node(target), size, options)
-                .unwrap();
-            engine.apply_reveal(&store, &plan, None);
-            plan
-        };
-        let plan = reveal(&mut engine);
+        let (plan, _) = jellyflow_mindmap::reveal_node_compacted(
+            &store,
+            &mut engine,
+            &policy,
+            &mut scratch,
+            target,
+            options,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(plan.unfolded_ancestors, [branch]);
-        // The stale compacted neighbor occupies the newly visible leaf's space.
         let rect = |id| engine.view().node_rect(&store, id).unwrap();
-        assert!(rect(neighbor).intersects(rect(target)));
-        assert!(apply_fold_layout(&store, &mut engine, &layout, false));
-        reveal(&mut engine);
+        assert!(!rect(neighbor).intersects(rect(target)));
         assert!(!engine.view().is_collapsed(branch));
         assert!(engine.view().is_node_effectively_visible(target));
         assert!(engine.view().view_layout_overrides().is_empty());
@@ -3160,8 +3058,12 @@ mod tests {
             .to_canvas_rect(engine.viewport())
             .unwrap();
         assert!(safe.contains_rect(engine.view().node_rect(&store, target).unwrap()));
-        engine.restore_reveal(&store, &plan.restore, None);
-        assert!(apply_fold_layout(&store, &mut engine, &layout, true));
+        let mut returns = jellyflow_mindmap::RevealReturnStack::default();
+        returns.push(plan.restore);
+        returns
+            .pop_and_restore(&store, &mut engine, &policy, &mut scratch, None)
+            .unwrap()
+            .unwrap();
         assert!(engine.view().is_collapsed(branch));
         assert!(!engine.view().is_node_effectively_visible(target));
         assert_eq!(engine.view().view_layout_overrides(), &compact);
@@ -3546,32 +3448,47 @@ mod interaction_tests {
         let seed = build_initial_study_workspace();
         let a = seed.root_id;
         let b = seed.focus_demo_id;
-        let mut edit = EditSession::default();
+        let mut edit = CardEditor::default();
         let original = CardBaseline::new("A", "");
-        assert_eq!(edit.begin(a, "A", ""), (original.clone(), false));
+        assert_eq!(
+            edit.begin(seed.store.document_key(), a, "A", ""),
+            (original.clone(), false)
+        );
         edit.finish(
             EditExitMode::Suspend,
             &CardBaseline::new("  草稿 ", "first note"),
         );
-        assert_eq!(edit.begin(b, "B", ""), (CardBaseline::new("B", ""), false));
+        assert_eq!(
+            edit.begin(seed.store.document_key(), b, "B", ""),
+            (CardBaseline::new("B", ""), false)
+        );
         edit.finish(EditExitMode::Suspend, &CardBaseline::new("second", ""));
-        let (draft, conflict) = edit.begin(a, "A", "");
+        let (draft, conflict) = edit.begin(seed.store.document_key(), a, "A", "");
         assert!(!conflict);
         assert_eq!(draft.title, "  草稿 ");
         assert_eq!(draft.note, "first note");
-        assert_eq!(edit.unsaved_drafts[&a].generation, 1);
+        assert_eq!(edit.drafts[&a].title.phase(), jellyflow::EditPhase::Active);
         edit.finish(EditExitMode::Discard, &draft);
-        assert!(!edit.unsaved_drafts.contains_key(&a));
-        assert_eq!(edit.begin(a, "A", ""), (original, false));
-        assert_eq!(edit.unsaved_drafts[&b].title.as_deref(), Some("second"));
+        assert!(!edit.drafts.contains_key(&a));
+        assert_eq!(
+            edit.begin(seed.store.document_key(), a, "A", ""),
+            (original, false)
+        );
+        assert_eq!(edit.drafts[&b].title.draft(), "second");
         assert!(!seed.store.document().can_undo());
+
+        let replacement = StudyStore::new(seed.store.graph().clone());
+        assert_eq!(
+            edit.begin(replacement.document_key(), b, "Reloaded", ""),
+            (CardBaseline::new("Reloaded", ""), false)
+        );
     }
     #[test]
     fn rejected_edit_keeps_inputs_for_retry_without_creating_history() {
         let mut seed = build_initial_study_workspace();
         let id = NodeId::new();
-        let mut edit = EditSession::default();
-        edit.begin(id, "", "");
+        let mut edit = CardEditor::default();
+        edit.begin(seed.store.document_key(), id, "", "");
         let result = chrome::edit_card(
             &mut seed.store,
             id,
@@ -3583,14 +3500,11 @@ mod interaction_tests {
         assert!(result.is_err());
         edit.remember(&CardBaseline::new("Unpublished", "note"));
         assert_eq!(edit.active, Some(id));
-        assert_eq!(
-            edit.unsaved_drafts[&id].title.as_deref(),
-            Some("Unpublished")
-        );
+        assert_eq!(edit.drafts[&id].title.draft(), "Unpublished");
         assert!(!seed.store.document().can_undo());
     }
 
-    fn suspend_then_merge(values: CardBaseline) -> (StudyStore, NodeId, EditSession) {
+    fn suspend_then_merge(values: CardBaseline) -> (StudyStore, NodeId, CardEditor) {
         let mut graph = Graph::new();
         let mut target = chrome::new_topic(CanvasPoint::default());
         target.data = StudyCard::topic("A", "Original", AccentColor::Indigo);
@@ -3599,9 +3513,9 @@ mod interaction_tests {
         source.data = StudyCard::topic("B", "Comment", AccentColor::Teal);
         let b = graph.add_node(source);
         let mut store = StudyStore::new(graph);
-        let mut edit = EditSession::default();
+        let mut edit = CardEditor::default();
         let card = &store.card(a).unwrap().data;
-        edit.begin(a, &card.title, &card.note);
+        edit.begin(store.document_key(), a, &card.title, &card.note);
         edit.finish(EditExitMode::Suspend, &values);
         let request = DropRequest::new(
             DropPreview::new(DropIntent::MergeInto { target: a }, Some(a), None),
@@ -3624,7 +3538,7 @@ mod interaction_tests {
 
     fn commit_inputs(
         store: &mut StudyStore,
-        edit: &mut EditSession,
+        edit: &mut CardEditor,
         values: &mut CardBaseline,
     ) -> bool {
         let id = edit.active.unwrap();
@@ -3643,9 +3557,9 @@ mod interaction_tests {
     #[test]
     fn untouched_suspend_keeps_the_entire_merged_note() {
         let (mut store, id, mut edit) = suspend_then_merge(CardBaseline::new("A", "Original"));
-        assert!(edit.unsaved_drafts.is_empty());
+        assert!(edit.drafts.is_empty());
         let card = &store.card(id).unwrap().data;
-        let (mut values, conflict) = edit.begin(id, &card.title, &card.note);
+        let (mut values, conflict) = edit.begin(store.document_key(), id, &card.title, &card.note);
         assert!(!conflict);
         assert_eq!(values.note, "Original · B: Comment");
         let revisions = store.document().revisions();
@@ -3658,9 +3572,9 @@ mod interaction_tests {
     fn title_only_draft_adopts_merged_note_and_patches_only_title() {
         let (mut store, id, mut edit) =
             suspend_then_merge(CardBaseline::new("Revised", "Original"));
-        assert_eq!(edit.unsaved_drafts[&id].note, None);
+        assert!(!edit.drafts[&id].note.is_dirty());
         let card = &store.card(id).unwrap().data;
-        let (mut values, conflict) = edit.begin(id, &card.title, &card.note);
+        let (mut values, conflict) = edit.begin(store.document_key(), id, &card.title, &card.note);
         assert!(!conflict);
         assert_eq!(values.note, "Original · B: Comment");
         assert_eq!(edit.changes(&values), (Some("Revised"), None));
@@ -3675,7 +3589,8 @@ mod interaction_tests {
         for discard in [false, true] {
             let (mut store, id, mut edit) = suspend_then_merge(CardBaseline::new("A", "My note"));
             let card = &store.card(id).unwrap().data;
-            let (mut values, conflict) = edit.begin(id, &card.title, &card.note);
+            let (mut values, conflict) =
+                edit.begin(store.document_key(), id, &card.title, &card.note);
             assert!(conflict);
             assert_eq!(values.note, "My note");
             let revisions = store.document().revisions();
@@ -3683,11 +3598,8 @@ mod interaction_tests {
             assert_eq!(store.document().revisions(), revisions);
             assert_eq!(store.card(id).unwrap().data.note, "Original · B: Comment");
             assert_eq!(edit.active, Some(id));
-            assert_eq!(
-                edit.unsaved_drafts[&id].baseline.note,
-                "Original · B: Comment"
-            );
-            assert_eq!(edit.unsaved_drafts[&id].note.as_deref(), Some("My note"));
+            assert_eq!(edit.drafts[&id].note.baseline(), "Original · B: Comment");
+            assert_eq!(edit.drafts[&id].note.draft(), "My note");
             if discard {
                 edit.finish(EditExitMode::Discard, &values);
                 assert_eq!(store.card(id).unwrap().data.note, "Original · B: Comment");
@@ -3695,7 +3607,7 @@ mod interaction_tests {
                 assert!(commit_inputs(&mut store, &mut edit, &mut values));
                 assert_eq!(store.card(id).unwrap().data.note, "My note");
             }
-            assert!(edit.unsaved_drafts.is_empty());
+            assert!(edit.drafts.is_empty());
         }
     }
 
@@ -3704,7 +3616,7 @@ mod interaction_tests {
         let (mut store, id, mut edit) =
             suspend_then_merge(CardBaseline::new("Revised", "Original"));
         let card = &store.card(id).unwrap().data;
-        let (mut values, conflict) = edit.begin(id, &card.title, &card.note);
+        let (mut values, conflict) = edit.begin(store.document_key(), id, &card.title, &card.note);
         assert!(!conflict);
         store
             .document_mut()
@@ -3719,8 +3631,9 @@ mod interaction_tests {
     #[test]
     fn live_conflict_rebases_untouched_input_and_rechecks_each_retry() {
         let id = NodeId::new();
-        let mut edit = EditSession::default();
-        let (mut values, _) = edit.begin(id, "A", "Original");
+        let document = StudyStore::new(Graph::new()).document_key();
+        let mut edit = CardEditor::default();
+        let (mut values, _) = edit.begin(document, id, "A", "Original");
         values.title = "My title".into();
         let mut current = StudyCard::topic("Other title", "New note", AccentColor::Teal);
         assert!(!edit.prepare_commit(&current, &mut values));
@@ -3729,11 +3642,11 @@ mod interaction_tests {
         current.title = "Third title".into();
         assert!(!edit.prepare_commit(&current, &mut values));
         edit.finish(EditExitMode::Suspend, &values);
-        let (values, conflict) = edit.begin(id, "My title", "Newest note");
+        let (values, conflict) = edit.begin(document, id, "My title", "Newest note");
         assert!(!conflict);
         assert_eq!(edit.changes(&values), (None, None));
         edit.finish(EditExitMode::Suspend, &values);
-        assert!(edit.unsaved_drafts.is_empty());
+        assert!(edit.drafts.is_empty());
     }
 
     #[test]
@@ -3953,7 +3866,7 @@ mod interaction_tests {
                 CanvasPoint::new(-55., 80.),
                 jellyflow::CanvasSize::new(w, h),
             );
-            let transform = fit_viewport_avoiding_panel(
+            let transform = jellyflow::fit_viewport_avoiding_panel(
                 bounds,
                 viewport,
                 base,

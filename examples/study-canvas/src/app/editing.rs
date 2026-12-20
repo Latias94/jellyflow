@@ -70,39 +70,8 @@ impl StudyCanvasWorkspace {
             self.toggle_search(window, cx);
         } else if key.key == "escape" && self.chooser.take().is_some() {
             cx.notify();
-        } else if key.key == "escape"
-            && self.search.is_none()
-            && let Some(stop) = self.return_stack.pop()
-        {
-            let restore =
-                stop.selection_to_restore(&self.canvas.read(cx).selection(), self.store.read(cx));
-            self.canvas.update(cx, |canvas, cx| {
-                canvas.restore_reveal(&stop.reveal, None, cx)
-            });
-            if !stop.reveal.previous_fold_overrides.is_empty()
-                || stop.reveal.previous_focus_root.is_some()
-            {
-                self.refresh_fold_layout(window, cx);
-            }
-            if let Some(previous) = restore {
-                let (changed, active) = self.canvas.update(cx, |canvas, cx| {
-                    let (selection, active) = stop.restore_selection(
-                        canvas.engine().view(),
-                        self.store.read(cx),
-                        previous,
-                    );
-                    let changed = canvas
-                        .set_selection(selection, cx)
-                        .then(|| canvas.selection());
-                    (changed, active)
-                });
-                self.active_node = active;
-                self.reveal_selection = changed;
-            }
-            self.revealed.set(stop.previous_reveal);
-            self.show_passage(stop.previous_passage_id);
-            self.status_banner = "Returned to previous view.".into();
-            cx.notify();
+        } else if key.key == "escape" && self.search.is_none() && self.return_from_reveal(cx) {
+            window.prevent_default();
         } else if key.key == "escape" {
             let tag = self.active_tag.borrow().clone();
             if let Some(tag) = tag {

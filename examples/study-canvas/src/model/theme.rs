@@ -89,13 +89,14 @@ pub fn color(value: ThemeColor) -> Hsla {
 }
 
 pub fn node_style(store: &StudyStore, theme: &MindmapTheme, id: NodeId) -> ResolvedNodeTheme {
-    super::shared::card_style(&store.palette, store, theme, id).0
+    theme
+        .resolve_node_style_for_node(store, &mut store.palette.borrow_mut(), id)
+        .0
 }
 
 pub fn edge_style(store: &StudyStore, theme: &MindmapTheme, target: &EdgeStyleTarget) -> EdgeStyle {
-    let index = |branch: Option<NodeId>| {
-        branch.and_then(|id| super::shared::palette_index(&store.palette, store, id))
-    };
+    let index =
+        |branch: Option<NodeId>| branch.and_then(|id| store.palette.borrow_mut().index(store, id));
     let dark = theme.palette.surface.dark;
     let style = EdgeStyle::default();
     match *target {
