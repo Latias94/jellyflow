@@ -9,6 +9,10 @@ use std::cell::Cell;
 
 #[path = "oracle_regressions/audit.rs"]
 mod audit;
+#[path = "oracle_regressions/folds.rs"]
+mod folds;
+#[path = "oracle_regressions/study.rs"]
+mod study;
 #[path = "oracle_regressions/summaries.rs"]
 mod summaries;
 #[path = "oracle_regressions/theme.rs"]

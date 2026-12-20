@@ -5,17 +5,18 @@ use crate::{
     planner::{finish, prepare},
 };
 use jellyflow::{
-    BranchLayoutMode as Mode, CanvasPoint, CanvasView, ChangeBatch, DropIntent, DropPreview,
-    DropRequest, GraphSource, NodeId,
+    BranchLayoutMode as Mode, CanvasEngine, CanvasPoint, CanvasSize, CanvasView, ChangeBatch,
+    DropIntent, DropPreview, DropRequest, GraphSource, NodeId,
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutResult,
     LayoutScope, LayoutScratch, TreeForestPolicy, TreeMode, TreeOptions, layout_with_scratch,
 };
 use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 
-pub(crate) fn solve(
-    source: &dyn GraphSource,
+pub(crate) fn solve<S: GraphSource + ?Sized>(
+    source: &S,
     policy: &MindmapPolicy,
     geometry: LayoutGeometry,
     roots: &[NodeId],
@@ -131,9 +132,64 @@ pub fn plan_ghost_slot(
     Some(plan.preview_positions)
 }
 
+/// Synchronize the view's resting layouts with the currently visible folds.
+/// This owns all resting layout roots. After graph synchronization, all solves
+/// are staged before replacing or clearing any map, so a failed solve leaves
+/// the last successful layouts intact. The return value includes map changes
+/// even when every affected card already rests at its document position.
+pub fn sync_fold_compaction<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    animate: bool,
+) -> Result<bool, MindmapError> {
+    let old_count = engine.view().view_layout_overrides().len();
+    engine.sync(source);
+    let view = engine.view();
+    let mut roots = BTreeSet::new();
+    source.for_each_node(&mut |node| {
+        let id = node.id;
+        if view.is_node_effectively_visible(id)
+            && view.is_collapsed(id)
+            && view.has_branch_children(id)
+        {
+            // Outline depth skips hidden parents. A hoist alone changes the layout root.
+            roots.insert(
+                view.focus_root()
+                    .or_else(|| view.ancestors(id).last().copied())
+                    .unwrap_or(id),
+            );
+        }
+    });
+    let existing = view.view_layout_overrides();
+    let stale: Vec<_> = existing
+        .keys()
+        .copied()
+        .filter(|root| !roots.contains(root))
+        .collect();
+    let mut updates = Vec::new();
+    let mut local = policy.clone();
+    local.container_fit = None;
+    for root in roots {
+        let map = compact_view_for_fold(source, view, &local, root, scratch)?;
+        if existing.get(&root) != (!map.is_empty()).then_some(&map) {
+            updates.push((root, map));
+        }
+    }
+    let changed = old_count != existing.len() || !stale.is_empty() || !updates.is_empty();
+    for root in stale {
+        engine.clear_view_layout_overrides(Some(root), animate);
+    }
+    for (root, map) in updates {
+        engine.set_view_layout_overrides(root, map, animate);
+    }
+    Ok(changed)
+}
+
 /// Compact a synchronized view's visible subtree without changing any document coordinates.
-pub fn compact_view_for_fold(
-    source: &dyn GraphSource,
+pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
+    source: &S,
     view: &CanvasView,
     policy: &MindmapPolicy,
     root: NodeId,
@@ -171,8 +227,8 @@ pub fn compact_view_for_fold(
     Ok(positions)
 }
 
-fn visible_geometry(
-    source: &dyn GraphSource,
+fn visible_geometry<S: GraphSource + ?Sized>(
+    source: &S,
     view: &CanvasView,
     roots: &[NodeId],
 ) -> LayoutGeometry {
@@ -186,4 +242,68 @@ fn visible_geometry(
         }
     }
     geometry
+}
+
+/// Walk occupied intervals outward from the insertion band on the sibling axis.
+pub fn root_drop_position<S: GraphSource + ?Sized>(
+    source: &S,
+    preview: &DropPreview,
+    geometry: &LayoutGeometry,
+    fallback: CanvasSize,
+    size: CanvasSize,
+    gap: f32,
+) -> Option<CanvasPoint> {
+    let DropIntent::InsertSibling {
+        parent: None,
+        after_node,
+        indicator_start,
+        indicator_end,
+        ..
+    } = preview.intent
+    else {
+        return None;
+    };
+    let horizontal = indicator_start.x == indicator_end.x && indicator_start.y != indicator_end.y;
+    let axes = |x, y| if horizontal { (y, x) } else { (x, y) };
+    let (cross, line) = axes(indicator_start.x, indicator_start.y);
+    let (width, height) = axes(size.width, size.height);
+    let before = after_node.is_some()
+        && (preview.target_node.is_none() || preview.target_node == after_node);
+    let mut intervals = Vec::new();
+    source.for_each_node(&mut |node| {
+        if node.hidden {
+            return;
+        }
+        let bounds = node
+            .sizing
+            .resolve(geometry.node_sizes.get(&node.id).copied(), fallback);
+        let (left, top) = axes(node.pos.x, node.pos.y);
+        let (w, h) = axes(bounds.width, bounds.height);
+        if left < cross + width + gap && left + w + gap > cross {
+            intervals.push((top, top + h));
+        }
+    });
+    intervals.sort_by(|a, b| {
+        if before {
+            b.1.total_cmp(&a.1)
+        } else {
+            a.0.total_cmp(&b.0)
+        }
+    });
+    let mut pos = if before {
+        line - height - gap
+    } else {
+        line + gap
+    };
+    for (start, end) in intervals {
+        if pos < end + gap && pos + height + gap > start {
+            pos = if before {
+                start - gap - height
+            } else {
+                end + gap
+            };
+        }
+    }
+    let (x, y) = axes(cross, pos);
+    Some(CanvasPoint::new(x, y))
 }
