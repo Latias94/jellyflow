@@ -2,11 +2,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::geometry::include_canvas_rect;
 use crate::{
-    CanvasEffects, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphSource, NodeId,
-    PinchSample, RevealOptions, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy,
-    ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark, ViewportConstraints,
-    ViewportTransform, ViewportTransition, WheelMode, WheelSample, fit_viewport_with_insets,
-    pan_viewport, reveal_delta, zoom_viewport,
+    CanvasEffects, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GesturePhase, GraphSource,
+    NodeId, PinchSample, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget,
+    RevealZoomPolicy, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
+    ViewportConstraints, ViewportTransform, ViewportTransition, WheelMode, WheelSample,
+    WheelSource, fit_viewport_with_insets, pan_viewport, reveal_delta, zoom_viewport,
 };
 
 use super::CanvasEngine;
@@ -20,11 +20,7 @@ fn contains_rect(outer: ViewRect, inner: ViewRect) -> bool {
 }
 
 /// Split around each panel, discarding duplicates and contained strips after every split.
-fn reveal_area(
-    screen: ViewRect,
-    safe: ViewRect,
-    panels: impl Iterator<Item = ViewRect>,
-) -> ViewRect {
+fn reveal_areas(safe: ViewRect, panels: impl Iterator<Item = ViewRect>) -> Vec<ViewRect> {
     let mut areas = vec![safe];
     for panel in panels.filter(|panel| panel.intersects(safe)) {
         let mut next = Vec::new();
@@ -45,21 +41,59 @@ fn reveal_area(
         }
         areas = next;
     }
-    // A narrow strip that still clips the target is a last resort, even if nearer.
-    let score = |area: &ViewRect| {
-        let oversized =
-            screen.size.width > area.size.width || screen.size.height > area.size.height;
-        let delta = reveal_delta(screen, *area).unwrap_or_default();
-        (oversized, delta.x.hypot(delta.y))
-    };
     areas
-        .into_iter()
-        .min_by(|a, b| {
-            let (a_clip, a_dist) = score(a);
-            let (b_clip, b_dist) = score(b);
-            a_clip.cmp(&b_clip).then_with(|| a_dist.total_cmp(&b_dist))
-        })
-        .unwrap_or(safe)
+}
+
+/// Count clipped pixels, ignoring subpixel round-off from the camera round trip.
+fn remaining_clip(screen: ViewRect, area: ViewRect) -> ViewSize {
+    fn axis(start: f32, len: f32, origin: f32, size: f32) -> f32 {
+        let overflow = (origin - start).max(0.) + (start + len - (origin + size)).max(0.);
+        if overflow <= 4. * f32::EPSILON * size && overflow < len {
+            0.
+        } else {
+            overflow.min(len)
+        }
+    }
+    ViewSize::new(
+        axis(
+            screen.origin.x,
+            screen.size.width,
+            area.origin.x,
+            area.size.width,
+        ),
+        axis(
+            screen.origin.y,
+            screen.size.height,
+            area.origin.y,
+            area.size.height,
+        ),
+    )
+}
+
+struct RevealCandidate {
+    viewport: ViewportTransform,
+    requested: ViewPoint,
+    applied: ViewPoint,
+    clip: ViewSize,
+    oversized: bool,
+    visible: bool,
+}
+
+impl RevealCandidate {
+    fn compare(&self, other: &Self, current_zoom: f32) -> std::cmp::Ordering {
+        let zoom_change = |c: &Self| (c.viewport.zoom - current_zoom).abs();
+        let distance = |c: &Self| c.applied.x.hypot(c.applied.y);
+        (self.clip != ViewSize::default())
+            .cmp(&(other.clip != ViewSize::default()))
+            .then_with(|| zoom_change(self).total_cmp(&zoom_change(other)))
+            .then_with(|| distance(self).total_cmp(&distance(other)))
+            .then_with(|| {
+                self.requested
+                    .x
+                    .hypot(self.requested.y)
+                    .total_cmp(&other.requested.x.hypot(other.requested.y))
+            })
+    }
 }
 
 impl CanvasEngine {
@@ -108,57 +142,98 @@ impl CanvasEngine {
         if !rect.is_positive_finite() {
             return None;
         }
-        let zoom = match options.zoom_policy {
-            RevealZoomPolicy::Preserve => current.zoom,
-            RevealZoomPolicy::MinZoom(min) => current.zoom.max(min),
-            RevealZoomPolicy::FitIfOversized => current
-                .zoom
-                .min(safe.size.width / rect.size.width)
-                .min(safe.size.height / rect.size.height),
-        };
-        let range = camera.zoom_range;
-        let zoomed = zoom_viewport(
-            current,
-            safe.center()?,
-            range.clamp(zoom),
-            range.min(),
-            range.max(),
-            ViewportConstraints::unconstrained(),
-        )?;
-        let screen = crate::scene::project_rect(zoomed, rect)?;
-        let plan = RevealPlan {
-            source_id: source.source_id(),
-            source_instance_id: source.instance_id(),
-            target_viewport: zoomed,
-            pan_delta_view: ViewPoint::default(),
-            moved: !current.nearly_equals(zoomed),
-            oversized: false,
-            unfolded_ancestors: restore.unfolded_ancestors.clone(),
-            exit_focus_root: restore.previous_focus_root.is_some(),
-            restore,
-        };
         let panels = self
             .occluders
             .iter()
             .copied()
             .chain(self.resolve_minimap_panel(viewport_size, None))
             .filter(|_| options.respect_occluders);
-        if contains_rect(safe, screen) && !panels.clone().any(|panel| panel.intersects(screen)) {
-            return Some(plan);
-        }
-        let safe = reveal_area(screen, safe, panels);
-        let delta = reveal_delta(screen, safe)?;
-        let target_viewport = camera.constrain(pan_viewport(
-            zoomed,
-            ViewDelta::new(delta.x, delta.y),
-            ViewportConstraints::unconstrained(),
-        )?)?;
+        let areas = reveal_areas(safe, panels);
+        let range = camera.zoom_range;
+        let anchor = safe.center()?;
+        // Even a completely covered canvas has a useful fallback destination.
+        let candidates = if areas.is_empty() {
+            std::slice::from_ref(&safe)
+        } else {
+            &areas
+        };
+        let best = candidates
+            .iter()
+            .filter_map(|&area| {
+                let zoom = match options.zoom_policy {
+                    RevealZoomPolicy::Preserve => current.zoom,
+                    RevealZoomPolicy::MinZoom(min) => current.zoom.max(min),
+                    RevealZoomPolicy::FitIfOversized => current
+                        .zoom
+                        .min(area.size.width / rect.size.width)
+                        .min(area.size.height / rect.size.height),
+                };
+                let zoomed = zoom_viewport(
+                    current,
+                    anchor,
+                    range.clamp(zoom),
+                    range.min(),
+                    range.max(),
+                    ViewportConstraints::unconstrained(),
+                )?;
+                let requested = reveal_delta(crate::scene::project_rect(zoomed, rect)?, area)?;
+                let viewport = pan_viewport(
+                    zoomed,
+                    ViewDelta::new(requested.x, requested.y),
+                    camera.constraints,
+                )?;
+                let applied = ViewPoint::new(
+                    (viewport.pan.x - zoomed.pan.x) * viewport.zoom,
+                    (viewport.pan.y - zoomed.pan.y) * viewport.zoom,
+                );
+                let screen = crate::scene::project_rect(viewport, rect)?;
+                let clip = if areas.is_empty() {
+                    screen.size
+                } else {
+                    remaining_clip(screen, area)
+                };
+                Some(RevealCandidate {
+                    viewport,
+                    requested,
+                    applied,
+                    clip,
+                    oversized: screen.size.width > area.size.width
+                        || screen.size.height > area.size.height,
+                    visible: areas.iter().any(|free| free.intersects(screen)),
+                })
+            })
+            .min_by(|a, b| a.compare(b, current.zoom))?;
+        let moved = best.viewport != current;
+        let exit_focus_root = restore.previous_focus_root.is_some();
+        let outcome = if best.clip == ViewSize::default() {
+            if moved || exit_focus_root || !restore.unfolded_ancestors.is_empty() {
+                RevealOutcome::Revealed
+            } else {
+                RevealOutcome::Unchanged
+            }
+        } else if !best.visible || best.applied == ViewPoint::default() {
+            RevealOutcome::Blocked
+        } else {
+            RevealOutcome::Partial
+        };
         Some(RevealPlan {
-            target_viewport,
-            pan_delta_view: delta,
-            moved: !current.nearly_equals(target_viewport),
-            oversized: screen.size.width > safe.size.width || screen.size.height > safe.size.height,
-            ..plan
+            source_id: source.source_id(),
+            source_instance_id: source.instance_id(),
+            revisions: source.revisions(),
+            scene_rev: self.view.scene_rev(),
+            occluder_rev: self.occluder_rev,
+            start_viewport: current,
+            target_viewport: best.viewport,
+            pan_delta_view: best.requested,
+            requested_delta_view: best.requested,
+            applied_delta_view: best.applied,
+            remaining_clip_px: best.clip,
+            outcome,
+            moved,
+            oversized: best.oversized,
+            unfolded_ancestors: restore.unfolded_ancestors.clone(),
+            exit_focus_root,
+            restore,
         })
     }
 
@@ -247,8 +322,32 @@ impl CanvasEngine {
         plan: &RevealPlan,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        if source.document_key() != plan.document_key() {
-            return CanvasEffects::default();
+        self.apply_reveal_checked(source, plan, transition).1
+    }
+
+    /// The starting camera is the flight destination, so advancing a flight is safe.
+    #[must_use]
+    pub fn is_reveal_plan_fresh<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        plan: &RevealPlan,
+    ) -> bool {
+        source.document_key() == plan.document_key()
+            && source.revisions() == plan.revisions
+            && self.view.scene_rev() == plan.scene_rev
+            && self.occluder_rev == plan.occluder_rev
+            && self.viewport_destination() == plan.start_viewport
+    }
+
+    /// Reject stale plans before syncing, unfolding or changing the camera.
+    pub fn apply_reveal_checked<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        plan: &RevealPlan,
+        transition: Option<ViewportTransition>,
+    ) -> (RevealOutcome, CanvasEffects) {
+        if !self.is_reveal_plan_fresh(source, plan) {
+            return (RevealOutcome::Stale, CanvasEffects::default());
         }
         self.sync(source);
         let mut changed = self.set_reveal_folds(
@@ -264,7 +363,7 @@ impl CanvasEngine {
             CanvasEffects::default()
         };
         effects.redraw |= changed || plan.moved;
-        self.finish_effects(effects)
+        (plan.outcome, self.finish_effects(effects))
     }
 
     /// Plan and apply a reveal for a single node in one step.
@@ -949,7 +1048,12 @@ impl CanvasEngine {
         }
         self.set_viewport_size(sample.viewport_size);
         let bindings = self.profile().bindings;
-        let zoom = match bindings.wheel_mode {
+        let mode = match sample.source {
+            WheelSource::Unknown => bindings.wheel_mode,
+            WheelSource::MouseWheel => WheelMode::Zoom,
+            WheelSource::Precision | WheelSource::Touch => WheelMode::Pan,
+        };
+        let zoom = match mode {
             WheelMode::Zoom => !sample.modifiers.shift,
             WheelMode::Pan => sample.modifiers.secondary || sample.modifiers.control,
         };
@@ -960,11 +1064,16 @@ impl CanvasEngine {
             let exponent =
                 f64::from(sample.delta_px.y) * f64::from(bindings.wheel_zoom_sensitivity);
             let smoothing = self.profile().camera.wheel_zoom_smoothing_secs;
-            let transition = (smoothing.is_finite() && smoothing > 0.0 && !self.reduce_motion())
-                .then(|| ViewportTransition::seconds(smoothing));
+            let transition = (sample.phase != GesturePhase::Momentum
+                && smoothing.is_finite()
+                && smoothing > 0.0
+                && !self.reduce_motion())
+            .then(|| ViewportTransition::seconds(smoothing));
             return self.zoom_from_input(
                 sample.view_pos,
                 exponent.clamp(-4.0, 4.0).exp(),
+                self.animator.wheel_smoothing_target(),
+                ViewDelta::default(),
                 transition,
             );
         }
@@ -984,13 +1093,18 @@ impl CanvasEngine {
     }
 
     pub(super) fn on_pinch(&mut self, sample: PinchSample) -> CanvasEffects {
-        if !sample.scale_factor.is_finite() || sample.scale_factor <= 0.0 {
+        if !sample.scale_factor.is_finite()
+            || sample.scale_factor <= 0.0
+            || !sample.pan_delta.is_finite()
+        {
             return CanvasEffects::default();
         }
         self.set_viewport_size(sample.viewport_size);
         self.zoom_from_input(
             sample.view_pos,
             f64::from(sample.scale_factor.clamp(0.25, 4.0)),
+            None,
+            sample.pan_delta,
             None,
         )
     }
@@ -999,17 +1113,28 @@ impl CanvasEngine {
         &mut self,
         anchor: ViewPoint,
         factor: f64,
+        wheel_target: Option<ViewportTransform>,
+        pan_delta: ViewDelta,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        if factor == 1.0 {
+        if factor == 1.0 && pan_delta.is_zero() {
             return CanvasEffects::default();
         }
         let range = self.profile().camera.zoom_range;
-        let wheel_target = transition.and_then(|_| self.animator.wheel_smoothing_target());
         let base = wheel_target.unwrap_or(self.viewport());
         let zoom = (f64::from(base.zoom) * factor)
             .clamp(f64::from(range.min()), f64::from(range.max())) as f32;
-        let Some(target) = self.anchored_zoom(anchor, zoom) else {
+        // Constrain the composed transform once. Clamping the intermediate zoom
+        // would lose part of the pan when pinching at a translate extent.
+        let Some(target) = zoom_viewport(
+            self.viewport(),
+            anchor,
+            zoom,
+            range.min(),
+            range.max(),
+            ViewportConstraints::unconstrained(),
+        )
+        .and_then(|zoomed| pan_viewport(zoomed, pan_delta, ViewportConstraints::unconstrained())) else {
             return CanvasEffects::default();
         };
         // Validate the anchor before interrupting an unrelated transition.

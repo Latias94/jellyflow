@@ -13,9 +13,94 @@ use crate::view::{CanvasView, LiveEdgeRoutes, LiveNodeRects};
 use crate::viewport::ViewportTransform;
 
 use super::{
-    BendHandleItem, EdgeLabelItem, NodeLod, ReconnectKnobItem, RenderLayoutOptions,
-    RenderLayoutPlan, ResizeHandleItem, push_resize_handles, shows_resize_handles, viewport_rect,
+    BendHandleItem, CanvasPaintLayer, EdgeLabelItem, NodeLod, ReconnectKnobItem,
+    RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem, push_resize_handles,
+    shows_resize_handles, viewport_rect,
 };
+
+/// Stable host identity across frame publications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HostPartId(pub u64);
+
+/// Identity of the precise interactive part under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CanvasPart {
+    Canvas,
+    Occluder,
+    MiniMap,
+    Overlay(OverlayId),
+    Node(NodeId),
+    Port {
+        node: NodeId,
+        port: PortId,
+    },
+    NodeResizeHandle {
+        node: NodeId,
+        handle: ResizeHandle,
+    },
+    NodeConnectHandle {
+        node: NodeId,
+        side: HandlePosition,
+    },
+    NodeAdornment {
+        node: NodeId,
+        slot: u32,
+    },
+    DropBadge {
+        node: NodeId,
+        side: BranchSide,
+    },
+    Edge(crate::ViewEdgeId),
+    EdgeLabel {
+        edge: EdgeId,
+        slot: usize,
+    },
+    /// The current center handle occupies slot zero.
+    EdgeBendHandle {
+        edge: EdgeId,
+        waypoint: usize,
+    },
+    EdgeReconnectKnob {
+        edge: EdgeId,
+        end: EdgeEndpoint,
+    },
+    SummaryBracket(NodeId),
+    Host(HostPartId),
+}
+
+impl CanvasPart {
+    #[must_use]
+    pub const fn target(self) -> HitTarget {
+        match self {
+            Self::Canvas | Self::Host(_) | Self::SummaryBracket(_) => HitTarget::Background,
+            Self::Occluder => HitTarget::Occluder,
+            Self::MiniMap => HitTarget::MiniMap,
+            Self::Overlay(id) => HitTarget::Overlay(id),
+            Self::Node(node) => HitTarget::Node(node),
+            Self::Port { port, .. } => HitTarget::Port(port),
+            Self::NodeResizeHandle { node, handle } => HitTarget::Resize(node, handle),
+            Self::NodeConnectHandle { node, side } => HitTarget::Connect(node, side),
+            Self::NodeAdornment { node, slot } => HitTarget::NodeAdornment(node, slot),
+            Self::DropBadge { node, side } => HitTarget::DropBadge(node, side),
+            Self::Edge(crate::ViewEdgeId::Authored(edge)) | Self::EdgeLabel { edge, .. } => {
+                HitTarget::Edge(edge)
+            }
+            Self::Edge(crate::ViewEdgeId::Structural(child)) => HitTarget::StructuralBranch(child),
+            Self::EdgeBendHandle { edge, .. } => HitTarget::Bend(edge),
+            Self::EdgeReconnectKnob { edge, end } => HitTarget::Reconnect(edge, end),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct HitDetail {
+    pub target: HitTarget,
+    pub part: CanvasPart,
+    pub bounds: Option<ViewRect>,
+    pub frame_rev: u64,
+}
 
 /// A host-supplied identifier for interactive overlay geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,6 +269,7 @@ pub struct FrameHits {
     index: FxHashMap<LabelKey, (usize, u64)>,
     suppressed: FxHashSet<LabelKey>,
     order: u64,
+    host_parts: FxHashMap<HostPartId, (ViewRect, CanvasPaintLayer, u64)>,
     adornments: FxHashMap<(NodeId, u32), (ViewRect, u64)>,
 }
 
@@ -214,6 +300,51 @@ impl FrameHits {
             self.index.insert(key, (self.entries.len(), self.order));
             self.entries.push((edge, bounds));
             self.slots.push(label_index);
+        }
+    }
+
+    /// Replace a part's bounds. The last registration wins within its paint layer.
+    pub fn push_host_part(&mut self, id: HostPartId, rect: ViewRect, layer: CanvasPaintLayer) {
+        if rect.is_positive_finite() {
+            self.order += 1;
+            self.host_parts.insert(id, (rect, layer, self.order));
+        } else {
+            self.host_parts.remove(&id);
+        }
+    }
+
+    fn pick_host(
+        &self,
+        point: ViewPoint,
+        layer: CanvasPaintLayer,
+    ) -> Option<(HostPartId, ViewRect)> {
+        self.host_parts
+            .iter()
+            .filter(|(_, (rect, paint, _))| *paint == layer && rect.contains_point(point))
+            .max_by_key(|(_, (_, _, order))| *order)
+            .map(|(&id, &(rect, _, _))| (id, rect))
+    }
+
+    pub(crate) fn retains_part(&self, part: CanvasPart, point: ViewPoint) -> bool {
+        match part {
+            CanvasPart::Host(id) => {
+                let host = |layer| self.pick_host(point, layer).map(|(id, _)| id);
+                host(CanvasPaintLayer::AboveForeground)
+                    .or_else(|| host(CanvasPaintLayer::AboveBackdrop))
+                    .or_else(|| host(CanvasPaintLayer::BehindBackdrop))
+                    == Some(id)
+            }
+            CanvasPart::NodeAdornment { node, slot } => self
+                .adornment_rect(node, slot)
+                .is_some_and(|rect| rect.contains_point(point)),
+            CanvasPart::EdgeLabel { edge, slot } => {
+                self.pick_host(point, CanvasPaintLayer::AboveForeground)
+                    .is_none()
+                    && self
+                        .pick_label(point)
+                        .is_some_and(|(key, _)| key == (edge, slot))
+            }
+            _ => true,
         }
     }
 
@@ -264,12 +395,12 @@ impl FrameHits {
         self.adornments.contains_key(&(node, slot))
     }
 
-    fn pick_label(&self, point: ViewPoint) -> Option<EdgeId> {
+    fn pick_label(&self, point: ViewPoint) -> Option<(LabelKey, ViewRect)> {
         self.index
             .iter()
             .filter(|(_, (index, _))| self.entries[*index].1.contains_point(point))
             .max_by_key(|(_, (_, order))| *order)
-            .map(|(&(edge, _), _)| edge)
+            .map(|(&key, &(index, _))| (key, self.entries[index].1))
     }
 
     pub(crate) fn bounds(&self, edge: EdgeId, index: usize) -> Option<ViewRect> {
@@ -283,6 +414,8 @@ impl FrameHits {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct HitPlan {
+    pub(crate) frame_rev: u64,
+    brackets: Arc<[(NodeId, crate::FlattenedEdgePath)]>,
     geometry: Arc<HitGeometry>,
     deferred: Option<Arc<DeferredChrome>>,
     overlays: Vec<OverlayHit>,
@@ -373,6 +506,8 @@ impl HitPlan {
             }
         });
         Self {
+            frame_rev: 0,
+            brackets: Arc::default(),
             geometry: Arc::new(HitGeometry {
                 document: source.document_key(),
                 source_revision: source.revisions(),
@@ -523,7 +658,59 @@ impl HitPlan {
         source: &S,
         point: ViewPoint,
     ) -> HitTarget {
+        self.pick_detail(view, source, point).target
+    }
+
+    #[must_use]
+    pub fn pick_detail<S: GraphSource + ?Sized>(
+        &self,
+        view: &CanvasView,
+        source: &S,
+        point: ViewPoint,
+    ) -> HitDetail {
         self.pick_with_minimap(view, source, point, true)
+    }
+
+    pub(crate) fn set_brackets(&mut self, items: &[super::SummaryBracketPaintItem]) {
+        self.brackets = items
+            .iter()
+            .filter_map(|item| {
+                let path =
+                    crate::flatten_edge_path(&item.path, crate::EdgeFlattenOptions::default())
+                        .ok()?;
+                Some((item.summary_node, path))
+            })
+            .collect();
+    }
+
+    fn detail(&self, part: CanvasPart, bounds: Option<ViewRect>) -> HitDetail {
+        HitDetail {
+            target: part.target(),
+            part,
+            bounds,
+            frame_rev: self.frame_rev,
+        }
+    }
+
+    fn host_detail(&self, point: ViewPoint, layer: CanvasPaintLayer) -> Option<HitDetail> {
+        let (id, rect) = self.hits.pick_host(point, layer)?;
+        Some(self.detail(CanvasPart::Host(id), Some(rect)))
+    }
+
+    fn node_detail(&self, view: &CanvasView, node: NodeId) -> HitDetail {
+        let geometry = &self.geometry;
+        let bounds = geometry
+            .node_overrides
+            .get(&node)
+            .copied()
+            .unwrap_or_else(|| view.visible_node_geometry(node).map(|(_, _, rect)| rect))
+            .and_then(|rect| {
+                project_rect(
+                    geometry.viewport,
+                    view.active_bounds(node, Some(&geometry.hulls), rect),
+                )
+            });
+        self.detail(CanvasPart::Node(node), bounds)
     }
 
     pub(crate) fn pick_with_minimap<S: GraphSource + ?Sized>(
@@ -532,14 +719,14 @@ impl HitPlan {
         source: &S,
         point: ViewPoint,
         include_minimap: bool,
-    ) -> HitTarget {
+    ) -> HitDetail {
         let geometry = &self.geometry;
         if view.viewport() != geometry.viewport
             || view.scene_rev() != geometry.scene_rev
             || !self.matches_source(source)
             || !point.is_finite()
         {
-            return HitTarget::Background;
+            return self.detail(CanvasPart::Canvas, None);
         }
         if let Some(chrome) = self.pick_chrome(view, source, point, include_minimap) {
             return chrome;
@@ -553,20 +740,38 @@ impl HitPlan {
                 Some(&geometry.structural),
             )
         {
-            return match edge {
-                crate::ViewEdgeId::Authored(id) => HitTarget::Edge(id),
-                crate::ViewEdgeId::Structural(id) => HitTarget::StructuralBranch(id),
-            };
+            return self.detail(CanvasPart::Edge(edge), None);
         }
-        view.pick_live_node(
+        if !self.brackets.is_empty()
+            && let Some(canvas) = point.to_canvas_point(geometry.viewport)
+        {
+            let radius = geometry.edge_radius / geometry.viewport.zoom;
+            for (node, path) in self.brackets.iter().rev() {
+                if let Ok(Some(distance)) = crate::flattened_edge_distance(path, canvas)
+                    && distance <= radius
+                {
+                    let bounds = path
+                        .conservative_bounds
+                        .and_then(|rect| project_rect(geometry.viewport, rect));
+                    return self.detail(CanvasPart::SummaryBracket(*node), bounds);
+                }
+            }
+        }
+        if let Some(host) = self.host_detail(point, CanvasPaintLayer::AboveBackdrop) {
+            return host;
+        }
+        if let Some(node) = view.pick_live_node(
             point,
             geometry.min_node_hit_size_px,
             &geometry.node_overrides,
             &geometry.dragging_nodes,
             &geometry.hulls,
             Some(false),
-        )
-        .map_or(HitTarget::Background, HitTarget::Node)
+        ) {
+            return self.node_detail(view, node);
+        }
+        self.host_detail(point, CanvasPaintLayer::BehindBackdrop)
+            .unwrap_or_else(|| self.detail(CanvasPart::Canvas, None))
     }
 
     fn pick_chrome<S: GraphSource + ?Sized>(
@@ -575,17 +780,21 @@ impl HitPlan {
         source: &S,
         point: ViewPoint,
         include_minimap: bool,
-    ) -> Option<HitTarget> {
+    ) -> Option<HitDetail> {
         let geometry = &self.geometry;
-        if self.occluders.iter().any(|rect| rect.contains_point(point)) {
-            return Some(HitTarget::Occluder);
+        if let Some(&rect) = self
+            .occluders
+            .iter()
+            .find(|rect| rect.contains_point(point))
+        {
+            return Some(self.detail(CanvasPart::Occluder, Some(rect)));
         }
         if include_minimap
             && geometry
                 .minimap
                 .is_some_and(|rect| rect.contains_point(point))
         {
-            return Some(HitTarget::MiniMap);
+            return Some(self.detail(CanvasPart::MiniMap, geometry.minimap));
         }
         if let Some(overlay) = self
             .overlays
@@ -593,7 +802,7 @@ impl HitPlan {
             .rev()
             .find(|overlay| overlay.bounds.contains_point(point))
         {
-            return Some(HitTarget::Overlay(overlay.id));
+            return Some(self.detail(CanvasPart::Overlay(overlay.id), Some(overlay.bounds)));
         }
         let deferred = self
             .deferred
@@ -616,31 +825,58 @@ impl HitPlan {
         };
         let radius = geometry.handle_radius;
         if let Some(handle) = closest(resize, point, |handle| (handle.screen_pos, radius)) {
-            return Some(HitTarget::Resize(handle.node, handle.handle));
+            return Some(self.detail(
+                CanvasPart::NodeResizeHandle {
+                    node: handle.node,
+                    handle: handle.handle,
+                },
+                Some(circle_bounds(handle.screen_pos, radius)),
+            ));
         }
         if let Some(handle) = closest(bends, point, |handle| (handle.screen_pos, radius)) {
-            return Some(HitTarget::Bend(handle.edge));
+            return Some(self.detail(
+                CanvasPart::EdgeBendHandle {
+                    edge: handle.edge,
+                    waypoint: 0,
+                },
+                Some(circle_bounds(handle.screen_pos, radius)),
+            ));
         }
         if let Some(knob) = closest(reconnect, point, |knob| (knob.screen_pos, radius)) {
-            return Some(HitTarget::Reconnect(knob.edge, knob.endpoint));
+            return Some(self.detail(
+                CanvasPart::EdgeReconnectKnob {
+                    edge: knob.edge,
+                    end: knob.endpoint,
+                },
+                Some(circle_bounds(knob.screen_pos, radius)),
+            ));
         }
         if let Some(&(child, _)) =
             closest(&geometry.branch_handles, point, |(_, pos)| (*pos, radius))
         {
-            return Some(HitTarget::StructuralBranch(child));
+            return Some(self.detail(CanvasPart::Edge(crate::ViewEdgeId::Structural(child)), None));
         }
         if let Some(handle) = closest(&geometry.connects, point, |handle| {
             (handle.screen_pos, handle.hit_radius_px)
         }) {
-            return Some(HitTarget::Connect(handle.node, handle.side));
+            return Some(self.detail(
+                CanvasPart::NodeConnectHandle {
+                    node: handle.node,
+                    side: handle.side,
+                },
+                Some(circle_bounds(handle.screen_pos, handle.hit_radius_px)),
+            ));
         }
         if let Some((node, side, rect)) = geometry.drop_badge
             && rect.contains_point(point)
         {
-            return Some(HitTarget::DropBadge(node, side));
+            return Some(self.detail(CanvasPart::DropBadge { node, side }, Some(rect)));
         }
-        if let Some(edge) = self.hits.pick_label(point) {
-            return Some(HitTarget::Edge(edge));
+        if let Some(host) = self.host_detail(point, CanvasPaintLayer::AboveForeground) {
+            return Some(host);
+        }
+        if let Some(((edge, slot), rect)) = self.hits.pick_label(point) {
+            return Some(self.detail(CanvasPart::EdgeLabel { edge, slot }, Some(rect)));
         }
         if let Some(&(port, _)) = view
             .live_ports_near(
@@ -652,16 +888,17 @@ impl HitPlan {
             )
             .first()
         {
-            return Some(HitTarget::Port(port));
+            let node = source.port(port)?.node;
+            return Some(self.detail(CanvasPart::Port { node, port }, None));
         }
-        if let Some((&(node, slot), _)) = self
+        if let Some((&(node, slot), &(rect, _))) = self
             .hits
             .adornments
             .iter()
             .filter(|(_, (rect, _))| rect.contains_point(point))
             .max_by_key(|(_, (_, order))| *order)
         {
-            return Some(HitTarget::NodeAdornment(node, slot));
+            return Some(self.detail(CanvasPart::NodeAdornment { node, slot }, Some(rect)));
         }
         if let Some(node) = view.pick_live_node(
             point,
@@ -671,7 +908,7 @@ impl HitPlan {
             &geometry.hulls,
             Some(true),
         ) {
-            return Some(HitTarget::Node(node));
+            return Some(self.node_detail(view, node));
         }
         let unmeasured = labels.iter().filter(|label| {
             (label.screen_pos.x - point.x).abs() <= radius
@@ -685,8 +922,12 @@ impl HitPlan {
                     .suppressed
                     .contains(&(label.edge, label.label_index))
         });
-        closest(unmeasured, point, |label| (label.screen_pos, radius))
-            .map(|label| HitTarget::Edge(label.edge))
+        closest(unmeasured, point, |label| (label.screen_pos, radius)).map(|label| {
+            self.detail(
+                CanvasPart::Edge(crate::ViewEdgeId::Authored(label.edge)),
+                None,
+            )
+        })
     }
 
     fn resolve_chrome<S: GraphSource + ?Sized>(

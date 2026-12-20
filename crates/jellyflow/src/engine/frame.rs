@@ -1,6 +1,7 @@
 use crate::{
-    EdgeId, FrameHits, FramePlan, GraphSource, HitPlan, HitTarget, InputContext, MiniMapProjection,
-    MountPlan, NodeId, NodeMeasurement, OverlayId, ViewPoint, ViewRect, ViewSize,
+    CanvasPart, EdgeId, FrameHits, FramePlan, GraphSource, HitPlan, InputContext,
+    MiniMapProjection, MountPlan, NodeId, NodeMeasurement, OverlayId, ViewPoint, ViewRect,
+    ViewSize,
 };
 use std::sync::Arc;
 
@@ -113,6 +114,10 @@ impl CanvasEngine {
             presentation,
             minimap,
         );
+        frame.hit_plan.frame_rev = frame.frame_rev;
+        frame
+            .hit_plan
+            .set_brackets(&frame.edge_plan.summary_brackets);
         frame.hit_plan.occluders.clone_from(&self.occluders);
         frame
     }
@@ -161,6 +166,7 @@ impl CanvasEngine {
         if self.occluders == rects {
             return;
         }
+        self.occluder_rev = self.occluder_rev.wrapping_add(1);
         self.occluders = rects;
         if let Some(plan) = &mut self.hit_plan {
             plan.occluders.clone_from(&self.occluders);
@@ -208,6 +214,7 @@ impl CanvasEngine {
         if (self.minimap_override, self.minimap_padding_px) == (panel, padding) {
             return;
         }
+        self.occluder_rev = self.occluder_rev.wrapping_add(1);
         self.minimap_override = panel;
         self.minimap_padding_px = padding;
         // A changed panel invalidates a captured projection, but not pending node measurements.
@@ -305,12 +312,22 @@ impl CanvasEngine {
     /// Atomically replace the native hit regions of the most recent completed frame.
     pub fn publish_frame_hits(&mut self, frame: &mut FramePlan, mut hits: FrameHits) -> bool {
         hits.validate_owners(frame);
-        if let Some(HeldPointer::Adornment { node, slot, .. }) = self.pointer
-            && !hits.has_adornment(node, slot)
-        {
+        let lost_press = match self.pointer {
+            Some(HeldPointer::Adornment { node, slot, .. }) => !hits.has_adornment(node, slot),
+            Some(HeldPointer::Click { part, start, .. }) => !hits.retains_part(part, start),
+            _ => false,
+        };
+        let lost_hover = self.last_sample.is_some_and(|(sample, _)| {
+            frame
+                .presentation
+                .hovered_part
+                .is_some_and(|part| !hits.retains_part(part, sample.view_pos))
+        });
+        if lost_press {
             if self.publication_plan(frame).is_none() {
                 return false;
             }
+            // Cancelling a preview can invalidate the frame. Recheck before publishing.
             self.cancel_gesture();
         }
         let Some(plan) = self.publication_plan(frame) else {
@@ -318,6 +335,16 @@ impl CanvasEngine {
         };
         plan.hits = Arc::new(hits);
         frame.hit_plan = plan.clone();
+        if lost_hover {
+            self.controller.on_pointer_leave();
+            frame.presentation.hovered_part = None;
+            frame.presentation.hovered_target = crate::HitTarget::Background;
+            frame.presentation.hovered_node = None;
+            frame.presentation.hovered_edge = None;
+            frame.presentation.hovered_adornment = None;
+            frame.hovered_node_rect = None;
+            frame.hovered_edge_midpoint = None;
+        }
         true
     }
 
@@ -385,6 +412,13 @@ impl CanvasEngine {
                 &presentation,
                 minimap,
             );
+            plan.frame_rev = self.frame_rev;
+            if let Some(nodes) = plan.live_node_overrides(source.document_key()) {
+                let area = ViewRect::new(ViewPoint::default(), self.viewport_size)
+                    .to_canvas_rect(self.viewport());
+                let brackets = self.view.summary_brackets(nodes, area);
+                plan.set_brackets(&brackets);
+            }
             plan.occluders.clone_from(&self.occluders);
             if self.hit_stamp == Some(self.frame_hit_stamp()) {
                 plan.hits = std::mem::take(&mut self.saved_hits);
@@ -410,22 +444,22 @@ impl CanvasEngine {
         source: &S,
         pos: ViewPoint,
         ctx: InputContext,
-    ) -> (HitTarget, Option<NodeId>) {
+    ) -> (CanvasPart, Option<NodeId>) {
         self.ensure_hit_plan(source);
         let Some(plan) = &self.hit_plan else {
-            return (HitTarget::Background, None);
+            return (CanvasPart::Canvas, None);
         };
         let minimap = self.resolve_minimap_panel(self.viewport_size, ctx.minimap_rect);
-        let hit = if self.occluded(pos) {
-            HitTarget::Occluder
+        let part = if ctx.over_occluder || self.occluded(pos) {
+            CanvasPart::Occluder
         } else if minimap.is_some_and(|rect| rect.contains_point(pos)) {
-            HitTarget::MiniMap
+            CanvasPart::MiniMap
         } else if let Some(overlay) = ctx.over_overlay {
-            HitTarget::Overlay(overlay)
+            CanvasPart::Overlay(overlay)
         } else {
-            plan.pick_with_minimap(&self.view, source, pos, false)
+            plan.pick_with_minimap(&self.view, source, pos, false).part
         };
-        (hit, plan.hover_owner(source, pos, hit))
+        (part, plan.hover_owner(source, pos, part.target()))
     }
 
     fn frozen_minimap(&self) -> Option<MiniMapProjection> {

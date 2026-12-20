@@ -1,8 +1,8 @@
 use crate::input::ContextMenuRequest;
 use crate::interaction::{CanvasPressAction, GestureHits};
 use crate::{
-    CanvasEffects, CanvasEvent, ChangeBatch, ChangeOrigin, ConnectTriggerMode, EdgeAnchor,
-    FocusEffect, GraphChange, GraphCommandTarget, GraphSource, HitTarget, InputContext,
+    CanvasEffects, CanvasEvent, CanvasPart, ChangeBatch, ChangeOrigin, ConnectTriggerMode,
+    EdgeAnchor, FocusEffect, GraphChange, GraphCommandTarget, GraphSource, HitTarget, InputContext,
     MiniMapProjection, NodeId, PointerButton, PointerSample, SelectionMode, TextDragPolicy,
     ToolMode, ViewPoint, ViewRect, ViewportTransform,
 };
@@ -38,7 +38,7 @@ impl CanvasEngine {
         if is_pan || canvas_tool {
             return PressOwner::Canvas;
         }
-        if ctx.over_interactive_child {
+        if ctx.child_owns_press() {
             return PressOwner::Child;
         }
         if self.tool_mode() != ToolMode::Select {
@@ -96,7 +96,9 @@ impl CanvasEngine {
         ctx: InputContext,
         stamp: DocumentStamp,
     ) -> CanvasEffects {
-        if self.occluded(sample.view_pos)
+        if ctx.over_occluder
+            || !ctx.allow_drag
+            || self.occluded(sample.view_pos)
             || self.pointer.is_some()
             || self.controller.is_external_dragging()
             || !sample.view_pos.is_finite()
@@ -106,7 +108,8 @@ impl CanvasEngine {
         }
         self.animator.cancel();
         self.set_viewport_size(sample.viewport_size);
-        let (hit, hover_owner) = self.input_hit(target, sample.view_pos, ctx);
+        let (part, hover_owner) = self.input_hit(target, sample.view_pos, ctx);
+        let hit = part.target();
         // Closing an inline editor can immediately invalidate native hit regions.
         let adornment = match hit {
             HitTarget::NodeAdornment(node, slot) => self
@@ -140,7 +143,7 @@ impl CanvasEngine {
         self.record_text_surface(hit, sample, ctx);
         let owner = if primary {
             self.primary_owner(hit, sample.modifiers, ctx)
-        } else if ctx.over_interactive_child && !is_pan {
+        } else if ctx.child_owns_press() && !is_pan {
             PressOwner::Child
         } else {
             PressOwner::Canvas
@@ -175,7 +178,7 @@ impl CanvasEngine {
                     ..CanvasEffects::default()
                 }
             } else {
-                self.context_menu(target, hit, sample.view_pos)
+                self.context_menu(target, part, sample.view_pos)
             }
         } else if is_pan || (primary && tool == ToolMode::Lasso) {
             self.cancel_gesture();
@@ -202,7 +205,13 @@ impl CanvasEngine {
             self.pointer = Some(press);
             CanvasEffects::default()
         } else if primary {
-            self.primary_press(target, sample, hit, editing_here)
+            let specific =
+                matches!(part, CanvasPart::Host(_) | CanvasPart::EdgeLabel { .. }).then_some(part);
+            if self.last_click_part != specific {
+                self.clicks.clear();
+            }
+            self.last_click_part = specific;
+            self.primary_press(target, sample, part, editing_here)
         } else {
             self.clicks.clear();
             CanvasEffects::default()
@@ -218,7 +227,7 @@ impl CanvasEngine {
             effects.consumed = true;
             effects.redraw = true;
         }
-        if (effects.consumed || (owner == PressOwner::Text && !ctx.over_interactive_child))
+        if (effects.consumed || (owner == PressOwner::Text && !ctx.child_owns_press()))
             && primary
             && !ctx.has_keyboard_focus
         {
@@ -234,117 +243,122 @@ impl CanvasEngine {
         &mut self,
         target: &T,
         sample: PointerSample,
-        hit: HitTarget,
+        part: CanvasPart,
         editing_here: bool,
     ) -> CanvasEffects {
+        let hit = part.target();
         let profile = *self.profile();
         let policy = target.policy();
         let connect_tool = self.tool_mode() == ToolMode::Connect;
         let selection = profile.bindings.selection_mode(sample.modifiers);
         let connection_active = self.controller.is_connecting();
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
-        let mut effects =
-            match hit {
-                HitTarget::Port(port) if !policy.is_read_only() => {
-                    self.controller.on_port_pointer_down(
-                        target,
-                        &mut self.view,
-                        port,
-                        sample,
-                        &policy,
-                        Some(&validator),
-                    )
-                }
-                HitTarget::Connect(node, side) => self.controller.on_node_connect_down(
+        let mut effects = match hit {
+            HitTarget::Port(port) if !policy.is_read_only() => {
+                self.controller.on_port_pointer_down(
                     target,
-                    &self.view,
-                    node,
-                    EdgeAnchor::side(side),
-                    profile.connection.default_node_edge_kind,
-                    profile.connection.node_handle_trigger,
+                    &mut self.view,
+                    port,
                     sample,
                     &policy,
                     Some(&validator),
-                ),
-                HitTarget::Node(node) if connect_tool || connection_active => {
-                    self.controller.on_node_connect_down(
-                        target,
-                        &self.view,
-                        node,
-                        EdgeAnchor::default(),
-                        profile.connection.default_node_edge_kind,
-                        ConnectTriggerMode::ClickOrDrag,
-                        sample,
-                        &policy,
-                        Some(&validator),
-                    )
-                }
-                HitTarget::Reconnect(edge, endpoint) if !connect_tool => self
-                    .controller
-                    .begin_edge_reconnect(target, &self.view, edge, endpoint, sample, &policy),
-                HitTarget::Bend(edge) if !connect_tool => self
-                    .controller
-                    .on_edge_bend_pointer_down(target, &mut self.view, edge, sample, &policy),
-                HitTarget::Resize(node, handle) if !connect_tool => {
-                    self.controller.on_resize_handle_pointer_down(
-                        target,
-                        &mut self.view,
-                        node,
-                        handle,
-                        sample,
-                        &policy,
-                    )
-                }
-                HitTarget::Node(node) => {
-                    self.node_press(target, node, sample, selection, editing_here)
-                }
-                HitTarget::Port(port) => target
-                    .port(port)
-                    .map_or_else(CanvasEffects::default, |port| {
-                        self.node_press(target, port.node, sample, selection, editing_here)
-                    }),
-                HitTarget::StructuralBranch(child) if !connect_tool && !connection_active => {
-                    // Only the start of the interactive path is a reconnect handle.
-                    // For fork routes this is the fork, never the shared trunk.
-                    let can_reparent = target
-                        .node(child)
-                        .is_some_and(|n| policy.node_draggable(&n))
-                        && self
-                            .hit_plan
-                            .as_ref()
-                            .and_then(|plan| plan.branch_parent_handle(&self.view, child))
-                            .is_some_and(|handle| {
-                                sample.view_pos.distance_to(handle)
-                                    <= profile.scene.handle_hit_radius_px
-                            });
-                    self.pointer = Some(HeldPointer::Branch {
-                        child,
-                        start: sample.view_pos,
-                        can_reparent,
-                        mode: selection,
-                    });
-                    CanvasEffects::default()
-                }
-                HitTarget::Edge(edge)
-                    if !connect_tool
-                        && !connection_active
-                        && target
-                            .edge(edge)
-                            .is_some_and(|edge| policy.edge_selectable(&edge)) =>
-                {
-                    self.pointer = Some(HeldPointer::EdgeClick(edge, selection));
-                    CanvasEffects::default()
-                }
-                _ => self.controller.on_canvas_pointer_down(
+                )
+            }
+            HitTarget::Connect(node, side) => self.controller.on_node_connect_down(
+                target,
+                &self.view,
+                node,
+                EdgeAnchor::side(side),
+                profile.connection.default_node_edge_kind,
+                profile.connection.node_handle_trigger,
+                sample,
+                &policy,
+                Some(&validator),
+            ),
+            HitTarget::Node(node) if connect_tool || connection_active => {
+                self.controller.on_node_connect_down(
+                    target,
+                    &self.view,
+                    node,
+                    EdgeAnchor::default(),
+                    profile.connection.default_node_edge_kind,
+                    ConnectTriggerMode::ClickOrDrag,
+                    sample,
+                    &policy,
+                    Some(&validator),
+                )
+            }
+            HitTarget::Reconnect(edge, endpoint) if !connect_tool => self
+                .controller
+                .begin_edge_reconnect(target, &self.view, edge, endpoint, sample, &policy),
+            HitTarget::Bend(edge) if !connect_tool => self.controller.on_edge_bend_pointer_down(
+                target,
+                &mut self.view,
+                edge,
+                sample,
+                &policy,
+            ),
+            HitTarget::Resize(node, handle) if !connect_tool => {
+                self.controller.on_resize_handle_pointer_down(
                     target,
                     &mut self.view,
+                    node,
+                    handle,
                     sample,
-                    CanvasPressAction::SelectOrMarquee,
-                    selection,
                     &policy,
-                    hit,
-                ),
-            };
+                )
+            }
+            HitTarget::Node(node) => self.node_press(target, node, sample, selection, editing_here),
+            HitTarget::Port(port) => target
+                .port(port)
+                .map_or_else(CanvasEffects::default, |port| {
+                    self.node_press(target, port.node, sample, selection, editing_here)
+                }),
+            HitTarget::StructuralBranch(child) if !connect_tool && !connection_active => {
+                // Only the start of the interactive path is a reconnect handle.
+                // For fork routes this is the fork, never the shared trunk.
+                let can_reparent = target
+                    .node(child)
+                    .is_some_and(|n| policy.node_draggable(&n))
+                    && self
+                        .hit_plan
+                        .as_ref()
+                        .and_then(|plan| plan.branch_parent_handle(&self.view, child))
+                        .is_some_and(|handle| {
+                            sample.view_pos.distance_to(handle)
+                                <= profile.scene.handle_hit_radius_px
+                        });
+                self.pointer = Some(HeldPointer::Branch {
+                    child,
+                    start: sample.view_pos,
+                    can_reparent,
+                    mode: selection,
+                });
+                CanvasEffects::default()
+            }
+            HitTarget::Edge(_) | HitTarget::Background
+                if !connect_tool
+                    && !connection_active
+                    && (matches!(part, CanvasPart::Host(_) | CanvasPart::EdgeLabel { .. })
+                        || matches!(hit, HitTarget::Edge(id) if target.edge(id).is_some_and(|facts| policy.edge_selectable(&facts)))) =>
+            {
+                self.pointer = Some(HeldPointer::Click {
+                    part,
+                    start: sample.view_pos,
+                    mode: selection,
+                });
+                CanvasEffects::default()
+            }
+            _ => self.controller.on_canvas_pointer_down(
+                target,
+                &mut self.view,
+                sample,
+                CanvasPressAction::SelectOrMarquee,
+                selection,
+                &policy,
+                hit,
+            ),
+        };
         let track = !connect_tool
             && !connection_active
             && !self.controller.is_connecting()
@@ -461,7 +475,7 @@ impl CanvasEngine {
                     ..CanvasEffects::default()
                 };
             }
-            Some(HeldPointer::Adornment { .. } | HeldPointer::EdgeClick(..)) => {
+            Some(HeldPointer::Adornment { .. } | HeldPointer::Click { .. }) => {
                 return CanvasEffects {
                     consumed: true,
                     ..CanvasEffects::default()
@@ -473,12 +487,12 @@ impl CanvasEngine {
             self.animator.cancel();
         }
         if self.controller.is_idle() {
-            let (hit, bridge) = self.input_hit(target, sample.view_pos, ctx);
-            self.record_text_surface(hit, sample, ctx);
+            let (part, bridge) = self.input_hit(target, sample.view_pos, ctx);
+            self.record_text_surface(part.target(), sample, ctx);
             return self.controller.on_hover(
                 target,
                 &self.view,
-                hit,
+                part,
                 sample.view_pos,
                 bridge,
                 self.hit_plan.as_ref().map(crate::HitPlan::hulls),
@@ -524,7 +538,7 @@ impl CanvasEngine {
         }
         self.set_viewport_size(sample.viewport_size);
         self.clicks.moved(sample);
-        let (hit, bridge) = if self.clicks.is_pressed()
+        let (part, bridge) = if self.clicks.is_pressed()
             || ctx.over_selectable_text
             || matches!(
                 pointer,
@@ -532,8 +546,9 @@ impl CanvasEngine {
             ) {
             self.input_hit(target, sample.view_pos, ctx)
         } else {
-            (HitTarget::Background, None)
+            (CanvasPart::Canvas, None)
         };
+        let hit = part.target();
         self.record_text_surface(hit, sample, ctx);
         let (mut effects, confirmed) = match pointer {
             HeldPointer::Adornment { node, slot, rect } => {
@@ -564,8 +579,8 @@ impl CanvasEngine {
                 if self.promote_right_pan(target, start, sample) {
                     self.release_machine(target, sample, ctx)
                 } else {
-                    let hit = self.input_hit(target, start.view_pos, ctx).0;
-                    (self.context_menu(target, hit, start.view_pos), false)
+                    let part = self.input_hit(target, start.view_pos, ctx).0;
+                    (self.context_menu(target, part, start.view_pos), false)
                 }
             }
             HeldPointer::Branch {
@@ -577,7 +592,7 @@ impl CanvasEngine {
                 let mut effects = self.controller.on_hover(
                     target,
                     &self.view,
-                    hit,
+                    part,
                     sample.view_pos,
                     bridge,
                     self.hit_plan.as_ref().map(crate::HitPlan::hulls),
@@ -613,7 +628,7 @@ impl CanvasEngine {
                 }
                 (effects, false)
             }
-            HeldPointer::EdgeClick(..) => (CanvasEffects::default(), true),
+            HeldPointer::Click { part: pressed, .. } => (CanvasEffects::default(), pressed == part),
             HeldPointer::Gesture(_) => self.release_machine(target, sample, ctx),
         };
         let click = if confirmed {
@@ -622,14 +637,35 @@ impl CanvasEngine {
             self.clicks.clear();
             None
         };
-        if let (Some(_), HeldPointer::EdgeClick(edge, mode)) = (click, pointer) {
-            effects = self.select_edge(target, edge, sample, mode);
+        if let (Some((_, double)), HeldPointer::Click { mode, .. }) = (click, pointer) {
+            if let HitTarget::Edge(edge) = hit {
+                effects = self.select_edge(target, edge, sample, mode);
+            }
+            if matches!(part, CanvasPart::Host(_) | CanvasPart::EdgeLabel { .. })
+                && let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport())
+            {
+                let modifiers = sample.modifiers;
+                effects.events.push(CanvasEvent::PartClicked {
+                    part,
+                    canvas_pos,
+                    modifiers,
+                });
+                if double {
+                    effects.events.push(CanvasEvent::PartDoubleClicked {
+                        part,
+                        canvas_pos,
+                        modifiers,
+                    });
+                }
+            }
         }
         self.pointer = None;
         self.last_sample = Some((sample, ctx.minimap_rect));
         effects.redraw = true;
         effects.consumed = true;
-        if let Some((hit, true)) = click {
+        if let Some((hit, true)) = click
+            && !matches!(part, CanvasPart::Host(_))
+        {
             self.double_click(target, hit, sample.view_pos, &mut effects);
         }
         effects
@@ -742,7 +778,7 @@ impl CanvasEngine {
     fn context_menu<S: GraphSource + ?Sized>(
         &self,
         source: &S,
-        target: HitTarget,
+        part: CanvasPart,
         view_pos: ViewPoint,
     ) -> CanvasEffects {
         let Some(canvas_pos) = view_pos.to_canvas_point(self.viewport()) else {
@@ -753,7 +789,8 @@ impl CanvasEngine {
             events: vec![CanvasEvent::ContextMenuRequested(ContextMenuRequest {
                 document: Some(source.document_key()),
                 revisions: source.revisions(),
-                target,
+                target: part.target(),
+                part,
                 canvas_pos,
                 view_pos,
             })],

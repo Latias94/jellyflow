@@ -82,11 +82,35 @@ impl PointerSample {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WheelSource {
+    #[default]
+    Unknown,
+    MouseWheel,
+    Precision,
+    Touch,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GesturePhase {
+    /// A standalone sample with per-event ownership.
+    #[default]
+    None,
+    Start,
+    Update,
+    Momentum,
+    End,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct WheelSample {
     pub view_pos: ViewPoint,
     pub delta_px: ViewDelta,
+    pub source: WheelSource,
+    pub phase: GesturePhase,
     pub modifiers: ModifiersState,
     pub viewport_size: ViewSize,
 }
@@ -104,7 +128,21 @@ impl WheelSample {
             delta_px,
             modifiers,
             viewport_size,
+            source: WheelSource::Unknown,
+            phase: GesturePhase::None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_source(mut self, source: WheelSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_phase(mut self, phase: GesturePhase) -> Self {
+        self.phase = phase;
+        self
     }
 }
 
@@ -113,6 +151,9 @@ impl WheelSample {
 pub struct PinchSample {
     pub view_pos: ViewPoint,
     pub scale_factor: f32,
+    /// View pixels to translate after scaling around `view_pos`.
+    pub pan_delta: ViewDelta,
+    pub phase: GesturePhase,
     pub viewport_size: ViewSize,
 }
 
@@ -123,7 +164,21 @@ impl PinchSample {
             view_pos,
             scale_factor,
             viewport_size,
+            pan_delta: ViewDelta::new(0., 0.),
+            phase: GesturePhase::None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_pan_delta(mut self, delta: ViewDelta) -> Self {
+        self.pan_delta = delta;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_phase(mut self, phase: GesturePhase) -> Self {
+        self.phase = phase;
+        self
     }
 }
 
@@ -156,13 +211,24 @@ pub enum CanvasInput {
     Pinch(PinchSample),
     ExternalDrag(ExternalDragInput),
     FocusLost,
+    WindowBlur,
     Tick {
         dt_secs: f32,
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AxisInputPolicy {
+    #[default]
+    AllowCanvas,
+    BlockCanvas,
+}
+
 /// Native hit and focus facts that a renderer-neutral engine cannot infer.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// An interactive widget owns input by default. The allow builders opt individual
+/// gestures back into the canvas even over a widget.
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct InputContext {
     pub has_keyboard_focus: bool,
@@ -171,6 +237,76 @@ pub struct InputContext {
     pub has_text_selection: bool,
     pub over_overlay: Option<OverlayId>,
     pub minimap_rect: Option<ViewRect>,
+    pub over_interactive_widget: bool,
+    pub over_occluder: bool,
+    pub allow_wheel: bool,
+    pub allow_pinch: bool,
+    pub allow_drag: bool,
+    wheel_override: bool,
+    pinch_override: bool,
+    drag_override: bool,
+}
+
+impl Default for InputContext {
+    fn default() -> Self {
+        Self {
+            has_keyboard_focus: false,
+            over_interactive_child: false,
+            over_selectable_text: false,
+            has_text_selection: false,
+            over_overlay: None,
+            minimap_rect: None,
+            over_interactive_widget: false,
+            over_occluder: false,
+            allow_wheel: true,
+            allow_pinch: true,
+            allow_drag: true,
+            wheel_override: false,
+            pinch_override: false,
+            drag_override: false,
+        }
+    }
+}
+
+impl InputContext {
+    #[must_use]
+    pub const fn with_allow_wheel(mut self, allow: bool) -> Self {
+        self.allow_wheel = allow;
+        self.wheel_override = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_allow_pinch(mut self, allow: bool) -> Self {
+        self.allow_pinch = allow;
+        self.pinch_override = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_allow_drag(mut self, allow: bool) -> Self {
+        self.allow_drag = allow;
+        self.drag_override = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_over_occluder(mut self, over: bool) -> Self {
+        self.over_occluder = over;
+        self
+    }
+
+    pub(crate) fn accepts_wheel(self) -> bool {
+        self.allow_wheel && (!self.over_interactive_widget || self.wheel_override)
+    }
+
+    pub(crate) fn accepts_pinch(self) -> bool {
+        self.allow_pinch && (!self.over_interactive_widget || self.pinch_override)
+    }
+
+    pub(crate) fn child_owns_press(self) -> bool {
+        (self.over_interactive_child || self.over_interactive_widget) && !self.drag_override
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -473,6 +609,7 @@ pub struct ContextMenuRequest {
     pub document: Option<crate::DocumentKey>,
     pub revisions: Option<crate::GraphRevisions>,
     pub target: HitTarget,
+    pub part: crate::CanvasPart,
     pub canvas_pos: CanvasPoint,
     pub view_pos: ViewPoint,
 }
@@ -483,6 +620,12 @@ impl ContextMenuRequest {
     pub fn is_valid_for<S: crate::GraphSource + ?Sized>(&self, source: &S) -> bool {
         self.document.is_none_or(|key| key == source.document_key())
             && self.target.exists_in(source)
+            && match self.part {
+                crate::CanvasPart::EdgeLabel { edge, slot } => source
+                    .edge(edge)
+                    .is_some_and(|facts| facts.label_at(slot).is_some()),
+                _ => true,
+            }
     }
 }
 
