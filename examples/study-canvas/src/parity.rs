@@ -160,7 +160,7 @@ fn study_mindmap_parity() {
         &mut store,
         CanvasInput::PointerUp(end),
         context,
-        |store, request| store.handle_drop(request, &layout, &[], |_| SIZE),
+        |store, request| store.handle_drop(request, &layout, None, |_| SIZE),
     );
     assert!(matches!(
         result.apply_outcome,
@@ -243,7 +243,7 @@ fn study_mindmap_parity() {
         ChangeBatch::default(),
     );
     assert!(matches!(
-        store.handle_drop(request, &layout, &[], |_| SIZE),
+        store.handle_drop(request, &layout, None, |_| SIZE),
         DropCommitOutcome::Committed {
             semantic_completed: true,
             ..
@@ -372,7 +372,9 @@ fn external_root_insert_clears_the_target_and_nearby_cards() {
     let result = store.handle_drop(
         request,
         &StudyLayout::new(root),
-        std::slice::from_ref(passage),
+        Some(model::PendingExcerpt::new(passage, |_| {
+            CanvasSize::new(256., 120.)
+        })),
         |_| CanvasSize::new(256., 120.),
     );
     assert!(
@@ -587,7 +589,12 @@ fn external_excerpt_is_created_or_merged_exactly_once() {
             CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
             context,
             |store, request| {
-                store.handle_drop(request, &layout, std::slice::from_ref(&passage), |_| SIZE)
+                store.handle_drop(
+                    request,
+                    &layout,
+                    Some(model::PendingExcerpt::new(&passage, |_| SIZE)),
+                    |_| SIZE,
+                )
             },
         );
         assert!(result.drop_handled);

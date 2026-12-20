@@ -9,14 +9,14 @@ use std::rc::Rc;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, FontWeight, Hsla, InputPreference,
+    App, AppContext as _, Context, Entity, FontWeight, Hsla, InputPreference,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla, prelude::FluentBuilder as _,
     px,
 };
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DropIntent, EdgeId, EdgeKind,
-    EdgeRoute, EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, NodeSizing, ToolMode,
+    EdgeRoute, EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, ToolMode,
     ViewportTransition,
 };
 use jellyflow_gpui_kit::{
@@ -37,7 +37,68 @@ use crate::model::{
     AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyLayout, StudyPreset,
     StudyStore, build_initial_study_workspace, color, edge_style, node_style,
 };
+use crate::model::{Occurrences, PendingExcerpt};
+use crate::workspaces::{Research, WorkspaceKind, tabular};
 use chrome::CardSearch;
+use jellyflow::{RevealOptions, RevealRestore};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq)]
+enum EditExitMode {
+    Suspend,
+    Commit,
+    Discard,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct CardDraft {
+    title: String,
+    note: String,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct EditSession {
+    active: Option<NodeId>,
+    generation: u64,
+    unsaved_drafts: BTreeMap<NodeId, CardDraft>,
+}
+impl EditSession {
+    fn begin(&mut self, id: NodeId) -> Option<CardDraft> {
+        self.active = Some(id);
+        self.generation += 1;
+        self.unsaved_drafts.get(&id).cloned()
+    }
+    fn remember(&mut self, title: String, note: String) {
+        if let Some(id) = self.active {
+            self.unsaved_drafts.insert(
+                id,
+                CardDraft {
+                    title,
+                    note,
+                    generation: self.generation,
+                },
+            );
+        }
+    }
+
+    fn finish(&mut self, mode: EditExitMode, title: String, note: String) {
+        let Some(id) = self.active else { return };
+        match mode {
+            EditExitMode::Suspend => self.remember(title, note),
+            EditExitMode::Commit | EditExitMode::Discard => {
+                self.unsaved_drafts.remove(&id);
+            }
+        }
+        self.active = None;
+    }
+}
+
+struct ReturnStop {
+    reveal: RevealRestore,
+    previous_passage_id: Option<usize>,
+    previous_reveal: Option<NodeId>,
+}
 
 /// Startup showcase mode (used interactively and for automated multi-state visual verification).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,11 +113,20 @@ pub enum DemoState {
 }
 
 pub struct StudyCanvasWorkspace {
+    kind: WorkspaceKind,
+    research: BTreeMap<WorkspaceKind, Entity<Research>>,
     store: Entity<StudyStore>,
     canvas: Entity<FlowCanvas<StudyStore>>,
     passages: Rc<[ReaderPassage]>,
-    collector: Option<CollectorTarget>,
-    recent_excerpts: FxHashMap<String, NodeId>,
+    pinned_collector: Option<CollectorTarget>,
+    pending_drag: Rc<RefCell<Option<PendingExcerpt>>>,
+    occurrences: Occurrences<usize>,
+    passage: Option<usize>,
+    chooser: Option<usize>,
+    reader_scroll: gpui_kit::ScrollHandle,
+    return_stack: Vec<ReturnStop>,
+    revealed: Rc<std::cell::Cell<Option<NodeId>>>,
+    edit: EditSession,
     root_id: NodeId,
     foldable_branch_id: NodeId,
     focus_demo_id: NodeId,
@@ -79,6 +149,7 @@ pub struct StudyCanvasWorkspace {
 
 impl StudyCanvasWorkspace {
     pub fn new(
+        kind: WorkspaceKind,
         demo_state: DemoState,
         preset: &'static StudyPreset,
         window: &mut Window,
@@ -105,7 +176,9 @@ impl StudyCanvasWorkspace {
 
         let store = cx.new(|_| seed.store);
         let weak_self = cx.entity().downgrade();
+        let revealed = Rc::default();
         let interactions = CardInteractions {
+            revealed: Rc::clone(&revealed),
             active_tag: active_tag.clone(),
             on_tag_click: Rc::new({
                 let weak = weak_self.clone();
@@ -129,15 +202,13 @@ impl StudyCanvasWorkspace {
             }),
             on_citation_click: Rc::new({
                 let weak = weak_self.clone();
-                move |node_id, _window, cx| {
+                move |passage_id, _window, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.canvas.update(cx, |c, cx| {
-                            c.select_node(Some(node_id), cx);
-                        });
-                        this.active_node = Some(node_id);
-                        this.status_banner =
-                            "Highlighted linked source passage in the left Document Reader.".into();
-                        cx.notify();
+                        if let Some(ix) = this.passages.iter().position(|p| p.id == passage_id) {
+                            this.show_passage(Some(ix));
+                            this.status_banner = format!("Source · {}", this.passages[ix].title);
+                            cx.notify();
+                        }
                     });
                 }
             }),
@@ -198,7 +269,9 @@ impl StudyCanvasWorkspace {
         let edge_label_layout = layout.clone();
         let drop_layout = layout.clone();
         let preview_layout = layout.clone();
-        let drop_passages = passages.clone();
+        let pending_drag: Rc<RefCell<Option<PendingExcerpt>>> = Rc::default();
+        let preview_drag = pending_drag.clone();
+        let drop_drag = pending_drag.clone();
         let measure_drop = card_measurer.clone();
         let canvas = cx.new(|cx| {
             let mut canvas = FlowCanvas::new("study-flow-canvas", store.clone(), renderer, cx)
@@ -262,20 +335,19 @@ impl StudyCanvasWorkspace {
                     DropIntent::MergeInto { target } => node_style(store, theme, target),
                     _ => theme.resolve_node_style(1, None),
                 };
-                store.handle_drop(request, &layout, &drop_passages, |node| {
+                store.handle_drop(request, &layout, drop_drag.borrow_mut().take(), |node| {
                     measure_drop.measure(node, style)
                 })
             });
             canvas.on_drag_preview(move |store, view, preview, roots| {
                 let mut policy = preview_layout.borrow().mode.policy();
-                policy.container_fit = None;
+
                 let mut scratch = LayoutScratch::default();
                 if !roots.is_empty() {
+                    policy.container_fit = None;
                     return plan_ghost_slot(store, view, &policy, preview, roots, &mut scratch);
                 }
-                // Reader drags have no graph node yet. Preview a pending card only.
-                let mut new_node = PendingNodeSpec::new(NodeId::new(), policy.default_card_size);
-                new_node.sizing = NodeSizing::fixed_width(policy.default_card_size.width);
+                let new_node = preview_drag.borrow().as_ref()?.spec.clone();
                 let command = match preview.intent {
                     DropIntent::AsChild { parent, side } => MindmapCommand::InsertChild {
                         parent,
@@ -303,7 +375,7 @@ impl StudyCanvasWorkspace {
                 let plan = plan_mindmap_command(
                     store,
                     &policy,
-                    &LayoutGeometry::sizes_from_view(view),
+                    &preview_layout.borrow().geometry(),
                     &mut scratch,
                     &command,
                 )
@@ -331,17 +403,24 @@ impl StudyCanvasWorkspace {
                 window,
                 |this, input, event, window, cx| match event {
                     InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
-                        this.finish_title_edit(true, window, cx)
+                        this.finish_title_edit(EditExitMode::Commit, window, cx)
                     }
                     InputEvent::Blur if !this.editor_focused(window, cx) => {
-                        this.finish_title_edit(false, window, cx)
+                        this.finish_title_edit(EditExitMode::Suspend, window, cx)
                     }
                     _ => {}
                 },
             )
             .detach();
         }
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.finish_title_edit(EditExitMode::Suspend, window, cx);
+            }
+        })
+        .detach();
         cx.observe_in(&store, window, |this, _, window, cx| {
+            this.occurrences = Occurrences::index(this.store.read(cx).graph(), &this.passages);
             this.refresh_fold_layout(window, cx);
             this.refresh_search(cx);
             cx.notify();
@@ -359,12 +438,25 @@ impl StudyCanvasWorkspace {
         })
         .detach();
 
+        let mut research = BTreeMap::new();
+        if kind != WorkspaceKind::Clusters {
+            research.insert(kind, cx.new(|cx| Research::new(kind, window, cx)));
+        }
         Self {
+            kind,
+            research,
+            occurrences: Occurrences::index(store.read(cx).graph(), &passages),
             store,
             canvas,
             passages,
-            collector: None,
-            recent_excerpts: FxHashMap::default(),
+            pinned_collector: None,
+            pending_drag,
+            passage: None,
+            chooser: None,
+            reader_scroll: Default::default(),
+            return_stack: vec![],
+            revealed,
+            edit: EditSession::default(),
             root_id: seed.root_id,
             foldable_branch_id: seed.foldable_branch_id,
             focus_demo_id: seed.focus_demo_id,
@@ -386,6 +478,92 @@ impl StudyCanvasWorkspace {
             initial_layout_pending: true,
             demo_state,
         }
+    }
+
+    fn switcher(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let dark = self.kind == WorkspaceKind::Clusters && self.dark();
+        div()
+            .flex_none()
+            .h(px(48.))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .px(px(16.))
+            .bg(gpui_kit::rgb(if dark { 0x1b2030 } else { 0xffffff }))
+            .border_b_1()
+            .border_color(gpui_kit::rgba(0x8692ae38))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(gpui_kit::rgb(if dark { 0xd5d9ff } else { 0x364273 }))
+                    .child("Study Studio"),
+            )
+            .child(
+                segmented_track(dark)
+                    .flex_none()
+                    .children(WorkspaceKind::all().map(|kind| {
+                        segmented_btn(kind.slug(), kind.label(), self.kind == kind, dark)
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .px(px(12.))
+                            .hover(|s| s.bg(gpui_kit::rgba(0x94a4dc36)))
+                            .active(|s| s.bg(gpui_kit::rgba(0x94a4dc58)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.kind == kind {
+                                    return;
+                                }
+                                this.finish_title_edit(EditExitMode::Suspend, window, cx);
+                                this.context_menu = None;
+                                this.chooser = None;
+                                if this.search.is_some() {
+                                    this.toggle_search(window, cx);
+                                }
+                                if kind != WorkspaceKind::Clusters {
+                                    this.research.entry(kind).or_insert_with(|| {
+                                        cx.new(|cx| Research::new(kind, window, cx))
+                                    });
+                                }
+                                this.kind = kind;
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(gpui_kit::rgb(if dark { 0xa1adc2 } else { 0x687586 }))
+                    .child(self.kind.subtitle()),
+            )
+            .when(self.kind == WorkspaceKind::Clusters, |bar| {
+                bar.child(
+                    toolbar_btn(
+                        "palette",
+                        if dark {
+                            "Light palette"
+                        } else {
+                            "Dark palette"
+                        },
+                        false,
+                        dark,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.swap_palette(
+                            if dark {
+                                StudyPreset::study_cards()
+                            } else {
+                                StudyPreset::midnight_dark()
+                            },
+                            cx,
+                        )
+                    })),
+                )
+            })
     }
 
     fn toggle_tag_filter(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,7 +619,7 @@ impl StudyCanvasWorkspace {
     ) {
         match event {
             FlowCanvasEvent::ContextMenu(req) => {
-                self.finish_title_edit(false, window, cx);
+                self.finish_title_edit(EditExitMode::Suspend, window, cx);
                 self.context_menu = Some(*req);
                 cx.notify();
             }
@@ -461,6 +639,8 @@ impl StudyCanvasWorkspace {
             }
             FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged { selection, .. }) => {
                 self.active_node = selection.nodes.iter().next().copied();
+                self.revealed.set(None);
+                self.passage = None;
                 cx.notify();
             }
             FlowCanvasEvent::Engine(
@@ -484,6 +664,7 @@ impl StudyCanvasWorkspace {
                 cx.notify();
             }
             FlowCanvasEvent::GraphMutated => {
+                self.occurrences = Occurrences::index(self.store.read(cx).graph(), &self.passages);
                 self.reconcile_selection_after_mutation(cx);
                 cx.notify();
             }
@@ -510,7 +691,7 @@ impl StudyCanvasWorkspace {
         match self.demo_state {
             DemoState::Full | DemoState::Dark => {
                 self.canvas.update(cx, |c, cx| {
-                    c.fit_view(48.0, None, window, cx);
+                    c.fit_view(36.0, None, window, cx);
                 });
             }
             DemoState::Folded => {
@@ -825,6 +1006,15 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.layout.borrow().preset.theme.skeleton == preset.theme.skeleton {
+            {
+                let mut layout = self.layout.borrow_mut();
+                layout.preset.slug = preset.slug;
+                layout.preset.label = preset.label;
+            }
+            self.swap_palette(preset, cx);
+            return;
+        }
         let mode = {
             let store = self.store.read(cx);
             let mut layout = self.layout.borrow_mut();
@@ -870,6 +1060,17 @@ impl StudyCanvasWorkspace {
         self.apply_mindmap_layout(mode, true, window, cx);
     }
 
+    fn swap_palette(&mut self, preset: &StudyPreset, cx: &mut Context<Self>) {
+        self.layout.borrow_mut().swap_palette(preset);
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.update_appearance(
+                |appearance| appearance.theme = preset.appearance().theme,
+                cx,
+            )
+        });
+        cx.notify();
+    }
+
     fn cycle_grid(&mut self, cx: &mut Context<Self>) {
         self.canvas.update(cx, |c, cx| {
             let next = match c.appearance().grid {
@@ -883,36 +1084,103 @@ impl StudyCanvasWorkspace {
         cx.notify();
     }
 
-    fn linked_passage_map(&self, cx: &App) -> FxHashMap<String, NodeId> {
-        let mut map = FxHashMap::default();
-        for (&id, node) in &self.store.read(cx).graph().nodes {
-            for pid in node.data.passage_ids() {
-                map.entry(pid.to_owned()).or_insert(id);
-            }
+    fn show_passage(&mut self, ix: Option<usize>) {
+        self.passage = ix;
+        if let Some(ix) = ix {
+            self.reader_scroll.scroll_to_item(ix);
         }
-        for (passage, &node) in &self.recent_excerpts {
-            if self
-                .store
-                .read(cx)
-                .card(node)
-                .is_ok_and(|card| card.data.passage_ids().any(|id| id == passage))
-            {
-                map.insert(passage.clone(), node);
-            }
-        }
-        map
     }
 
-    fn active_passage_ids(&self, cx: &App) -> FxHashSet<String> {
-        let mut set = FxHashSet::default();
-        if let Some(nid) = self.active_node
-            && let Some(node) = self.store.read(cx).graph().nodes.get(&nid)
-        {
-            for pid in node.data.passage_ids() {
-                set.insert(pid.to_owned());
+    fn reveal(&mut self, node: NodeId, passage: Option<usize>, cx: &mut Context<Self>) {
+        let plan = self.canvas.update(cx, |canvas, cx| {
+            let options = RevealOptions::default().with_allow_exit_focus_root(true);
+            canvas.reveal_node(node, options, None, cx)
+        });
+        if let Some(plan) = plan {
+            self.return_stack.push(ReturnStop {
+                reveal: plan.restore,
+                previous_passage_id: self.passage,
+                previous_reveal: self.revealed.replace(Some(node)),
+            });
+            self.show_passage(
+                passage.or_else(|| self.occurrences.passages.get(&node)?.first().copied()),
+            );
+            self.chooser = None;
+            self.status_banner = format!(
+                "{}  ·  Esc to return",
+                self.store.read(cx).graph().nodes[&node].data.title
+            );
+            cx.notify();
+        }
+    }
+
+    fn view_excerpt(&mut self, ix: usize, cx: &mut Context<Self>) {
+        match self.occurrences.cards.get(&ix) {
+            Some(ids) if ids.len() == 1 => self.reveal(*ids.first().unwrap(), Some(ix), cx),
+            Some(_) => {
+                self.chooser = (self.chooser != Some(ix)).then_some(ix);
+                cx.notify();
+            }
+            None => {
+                self.show_passage(Some(ix));
+                cx.notify();
             }
         }
-        set
+    }
+
+    fn placements(&self, ix: usize, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let graph = self.store.read(cx).graph();
+        let engine = self.canvas.read(cx).engine();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(5.))
+            .rounded_md()
+            .bg(AccentColor::Indigo.tint(self.dark()))
+            .children(
+                self.occurrences
+                    .cards
+                    .get(&ix)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(n, &id)| {
+                        let card = graph.nodes.get(&id)?;
+                        let mut path = vec![];
+                        let mut parent = card.hierarchy_parent().or(card.container);
+                        let mut folded = engine.view().is_collapsed(id);
+                        while let Some(p) = parent.and_then(|key| graph.nodes.get(&key)) {
+                            folded |= engine.view().is_collapsed(p.id);
+                            path.push(p.data.title.as_str());
+                            parent = p.hierarchy_parent();
+                        }
+                        path.reverse();
+                        Some(
+                            div()
+                                .id(("placement", n))
+                                .p(px(5.))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(gpui_kit::rgba(0x8086bb20)))
+                                .text_size(px(11.))
+                                .child(card.data.title.clone())
+                                .child(div().text_size(px(10.)).child(format!(
+                                    "{}{}",
+                                    if folded { "Folded · " } else { "" },
+                                    if path.is_empty() {
+                                        "Root".into()
+                                    } else {
+                                        path.join(" › ")
+                                    }
+                                )))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.reveal(id, Some(ix), cx)
+                                })),
+                        )
+                    }),
+            )
     }
 
     fn render_toolbar(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -941,7 +1209,7 @@ impl StudyCanvasWorkspace {
             (
                 eng.tool_mode(),
                 zoom,
-                c.render_options().resolve_lod(zoom),
+                eng.lod(),
                 eng.view().focus_root(),
                 store.document().can_undo(),
                 store.document().can_redo(),
@@ -1015,7 +1283,7 @@ impl StudyCanvasWorkspace {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(text)
-                                            .child("Jellyflow Study Studio"),
+                                            .child("Reading tools"),
                                     ),
                             )
                             .when_some(active_tag, |row, tag| {
@@ -1409,9 +1677,6 @@ impl StudyCanvasWorkspace {
             hsla(0.62, 0.12, 0.44, 1.0)
         };
 
-        let linked = self.linked_passage_map(cx);
-        let active_pids = self.active_passage_ids(cx);
-
         let desk_bg = if dark {
             hsla(0.62, 0.18, 0.115, 1.0)
         } else {
@@ -1550,6 +1815,7 @@ impl StudyCanvasWorkspace {
                             ),
                     ),
             )
+            .child(self.collector_controls(title_col, cx))
             // Lower section: Clipped Excerpts tray ready to drag onto canvas
             .child(
                 div()
@@ -1578,6 +1844,7 @@ impl StudyCanvasWorkspace {
             .child(
                 div()
                     .id("reader-scroll")
+                    .track_scroll(&self.reader_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1585,128 +1852,197 @@ impl StudyCanvasWorkspace {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .children(self.passages.iter().enumerate().map(|(ix, passage)| {
-                        let linked_node = linked.get(&passage.id).copied();
-                        let is_active = active_pids.contains(&passage.id);
-                        let stripe = passage.accent.stripe(dark);
-                        let p_drag = ExternalDragPayload::new(
-                            passage.id.clone(),
-                            passage.title.clone(),
-                            passage.quote.clone(),
-                        )
-                        .with_source_ref(passage.page_ref.clone());
-                        let accent = passage.accent;
-
-                        div()
-                            .id(("passage", ix))
-                            .p(px(9.0))
-                            .rounded(px(8.0))
-                            .bg(if is_active {
-                                passage.accent.frame_fill(dark)
-                            } else {
-                                sheet_bg
-                            })
-                            .border_1()
-                            .border_color(if is_active {
-                                stripe
-                            } else {
-                                passage.accent.frame_border(dark)
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .cursor_grab()
-                            .on_drag(p_drag, move |payload, _, _, cx| {
-                                cx.new(|_| DragPassageGhost::new(payload.clone(), accent, dark))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(stripe)
-                                            .child(format!(
-                                                "{} · {}",
-                                                passage.page_ref, passage.title
-                                            )),
-                                    )
-                                    .when_some(linked_node, |row, node| {
-                                        row.child(
-                                            div()
-                                                .id(("view-excerpt", ix))
-                                                .flex_none()
-                                                .px(px(5.0))
-                                                .py(px(1.5))
-                                                .rounded(px(4.5))
-                                                .text_size(px(9.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .bg(passage.accent.pill_bg(dark))
-                                                .text_color(stripe)
-                                                .child("View")
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.canvas.update(cx, |canvas, cx| {
-                                                        if canvas
-                                                            .engine()
-                                                            .view()
-                                                            .visible_endpoint_or_proxy(node)
-                                                            .is_none()
-                                                        {
-                                                            canvas.set_focus_root(
-                                                                None, false, window, cx,
-                                                            );
-                                                        }
-                                                        canvas.focus_node(
-                                                            node,
-                                                            true,
-                                                            Some(ViewportTransition::FAST),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                        window.focus(&canvas.focus_handle(cx), cx);
-                                                    });
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(("excerpt-btn", ix))
-                                            .flex_none()
-                                            .px(px(5.5))
-                                            .py(px(1.5))
-                                            .rounded(px(4.5))
-                                            .bg(passage.accent.tint(dark))
-                                            .border_1()
-                                            .border_color(Hsla { a: 0.32, ..stripe })
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(stripe)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.quick_add_excerpt(ix, window, cx);
-                                            }))
-                                            .child("+ Map"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(14.0))
-                                    .text_color(muted)
-                                    .child(passage.quote.clone()),
-                            )
-                    })),
+                    .children((0..self.passages.len()).map(|ix| self.reader_item(ix, sheet_bg, muted, cx))),
             )
+    }
+
+    fn collector_controls(&self, ink: Hsla, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let graph = self.store.read(cx).graph();
+        let dark = self.dark();
+        let pin = self.pinned_collector.map(|target| target.parent);
+        let destination = pin.map_or("Inbox", |id| {
+            graph
+                .nodes
+                .get(&id)
+                .map_or("Deleted branch", |n| n.data.title.as_str())
+        });
+        let candidate = self
+            .active_node
+            .filter(|id| Some(*id) != pin && graph.nodes.get(id).is_some_and(|n| !n.hidden));
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .px(px(10.))
+            .py(px(4.))
+            .gap(px(4.))
+            .text_color(ink)
+            .text_size(px(11.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("Collect to: {destination}")),
+            )
+            .when_some(candidate, |row, id| {
+                row.child(
+                    toolbar_btn("pin-collector", "Pin selected", true, dark)
+                        .flex_none()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pinned_collector = Some(CollectorTarget::new(id));
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(pin.is_some(), |row| {
+                row.child(
+                    toolbar_btn("clear-collector", "Clear", false, dark)
+                        .flex_none()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pinned_collector = None;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn reader_item(
+        &self,
+        ix: usize,
+        sheet_bg: Hsla,
+        muted: Hsla,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let passage = &self.passages[ix];
+        let dark = self.dark();
+        let linked = self.occurrences.cards.get(&ix).map(|ids| ids.len());
+        let is_active = self.passage.map_or_else(
+            || {
+                self.active_node
+                    .and_then(|id| self.occurrences.passages.get(&id))
+                    .is_some_and(|ids| ids.contains(&ix))
+            },
+            |p| p == ix,
+        );
+        let weak = cx.weak_entity();
+        let stripe = passage.accent.stripe(dark);
+        let p_drag = ExternalDragPayload::new(
+            passage.id.clone(),
+            passage.title.clone(),
+            passage.quote.clone(),
+        )
+        .with_source_ref(passage.page_ref.clone());
+        let accent = passage.accent;
+
+        div()
+            .id(("passage", ix))
+            .flex_none()
+            .p(px(9.0))
+            .rounded(px(8.0))
+            .bg(if is_active {
+                passage.accent.frame_fill(dark)
+            } else {
+                sheet_bg
+            })
+            .border_1()
+            .border_color(if is_active {
+                stripe
+            } else {
+                passage.accent.frame_border(dark)
+            })
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .cursor_grab()
+            .on_click(cx.listener(move |this, _, _, cx| this.view_excerpt(ix, cx)))
+            .on_drag(p_drag, move |payload, _, _, cx| {
+                let _ = weak.update(cx, |this, _| {
+                    let style = this
+                        .layout
+                        .borrow()
+                        .preset
+                        .theme
+                        .resolve_node_style(1, None);
+                    *this.pending_drag.borrow_mut() =
+                        Some(PendingExcerpt::new(&this.passages[ix], |n| {
+                            this.card_measurer.measure_excerpt(n, style)
+                        }));
+                });
+                cx.new(|_| DragPassageGhost::new(payload.clone(), accent, dark))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(stripe)
+                            .child(format!("{} · {}", passage.page_ref, passage.title)),
+                    )
+                    .when_some(linked, |row, count| {
+                        row.child(
+                            div()
+                                .id(("view-excerpt", ix))
+                                .flex_none()
+                                .px(px(5.0))
+                                .min_h(px(24.))
+                                .rounded(px(4.5))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(passage.accent.pill_bg(dark))
+                                .text_color(stripe)
+                                .flex()
+                                .items_center()
+                                .child("View")
+                                .when(count > 1, |pill| pill.child(format!(" · {count}")))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.view_excerpt(ix, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("excerpt-btn", ix))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .px(px(5.5))
+                            .min_h(px(24.))
+                            .rounded(px(4.5))
+                            .bg(passage.accent.tint(dark))
+                            .border_1()
+                            .border_color(Hsla { a: 0.32, ..stripe })
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(stripe)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.quick_add_excerpt(ix, window, cx);
+                            }))
+                            .child("+ Map"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .text_color(muted)
+                    .child(passage.quote.clone()),
+            )
+            .when(self.chooser == Some(ix), |col| {
+                col.child(self.placements(ix, cx))
+            })
     }
 
     fn render_outline_pane(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -1881,7 +2217,8 @@ impl StudyCanvasWorkspace {
                             } else {
                                 color(node_style(store, theme, node_id).accent)
                             };
-                            let is_selected = selected_nodes.contains(&node_id);
+                            let is_selected = selected_nodes.contains(&node_id)
+                                || self.revealed.get() == Some(node_id);
                             let indent = (depth as f32 * 12.0).min(60.0);
 
                             Some(
@@ -1903,17 +2240,8 @@ impl StudyCanvasWorkspace {
                                     .items_center()
                                     .gap(px(5.0))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        window.focus(&this.outline_focus, cx);
-                                        this.canvas.update(cx, |c, cx| {
-                                            c.focus_node(
-                                                node_id,
-                                                true,
-                                                Some(ViewportTransition::FAST),
-                                                window,
-                                                cx,
-                                            );
-                                        });
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.reveal(node_id, None, cx);
                                         cx.notify();
                                     }))
                                     .child(
@@ -2047,10 +2375,10 @@ impl StudyCanvasWorkspace {
             })
     }
 
-    fn render_status_bar(&self, _cx: &App) -> gpui_kit::Div {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let dark = self.dark();
         div()
-            .h(px(26.0))
+            .h(px(if self.edit.active.is_some() { 36. } else { 26. }))
             .w_full()
             .flex_none()
             .px(px(14.0))
@@ -2076,23 +2404,53 @@ impl StudyCanvasWorkspace {
                     } else {
                         hsla(0.62, 0.14, 0.42, 1.0)
                     })
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .child(self.status_banner.clone()),
             )
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(if dark {
-                        hsla(0.60, 0.10, 0.58, 1.0)
-                    } else {
-                        hsla(0.62, 0.12, 0.52, 1.0)
-                    })
-                    .child("F Fold · Enter Sibling · Tab Child · Shift+Tab Outdent · Esc Cancel"),
-            )
+            .when(self.edit.active.is_some(), |row| {
+                row.children(
+                    [
+                        ("draft-discard", "Discard Draft", EditExitMode::Discard),
+                        ("draft-save", "Save", EditExitMode::Commit),
+                    ]
+                    .into_iter()
+                    .map(|(id, label, mode)| {
+                        toolbar_btn(id, label, mode == EditExitMode::Commit, dark).on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                this.finish_title_edit(mode, window, cx);
+                            }),
+                        )
+                    }),
+                )
+            })
+            .when(self.edit.active.is_none(), |row| {
+                row.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(AccentColor::Teal.stripe(dark))
+                        .child("F Fold · Enter Sibling · Tab Child · Esc Return"),
+                )
+            })
     }
 }
 
 impl Render for StudyCanvasWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .font_features(tabular())
+            .child(self.switcher(cx));
+        if let Some(view) = self.research.get(&self.kind) {
+            return shell.child(div().flex_1().min_h_0().child(view.clone()));
+        }
         let toolbar = self.render_toolbar(window, cx);
         let reader = self.render_reader_pane(window, cx);
         let outline = self.render_outline_pane(window, cx);
@@ -2100,11 +2458,7 @@ impl Render for StudyCanvasWorkspace {
         let offscreen = self.canvas.read(cx).is_content_offscreen();
         let dark = self.dark();
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
+        shell
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
                     this.canvas.update(cx, |canvas, cx| {
@@ -2325,8 +2679,9 @@ mod tests {
         let note = seed.store.graph().nodes[&card].data.note.clone();
         let layout = StudyLayout::new(card);
         assert!(
-            !chrome::edit_card(&mut seed.store, card, "   ", &note, &layout, estimated_size)
+            chrome::edit_card(&mut seed.store, card, "   ", &note, &layout, estimated_size)
                 .unwrap()
+                .is_none()
         );
         assert!(!seed.store.document().can_undo());
 
@@ -2340,6 +2695,7 @@ mod tests {
                 estimated_size
             )
             .unwrap()
+            .is_some()
         );
         seed.store
             .document_mut()
@@ -2401,7 +2757,7 @@ mod tests {
             CanvasPoint::new(x, y),
             StudyCard::topic(title, "", AccentColor::Indigo),
         )
-        .with_sizing(NodeSizing::fixed(120.0, 80.0))
+        .with_sizing(jellyflow::NodeSizing::fixed(120.0, 80.0))
     }
 
     fn estimated_size(node: &Node<StudyCard>) -> CanvasSize {
@@ -2444,7 +2800,7 @@ mod tests {
             store,
             CanvasInput::PointerUp(sample(end, 0.2, alt)),
             context,
-            |source, request| source.handle_drop(request, layout, &[], estimated_size),
+            |source, request| source.handle_drop(request, layout, None, estimated_size),
         )
     }
 
@@ -2614,7 +2970,7 @@ mod tests {
                 ChangeBatch::default(),
             );
             assert!(matches!(
-                store.handle_drop(request, &layout, &[], estimated_size),
+                store.handle_drop(request, &layout, None, estimated_size),
                 DropCommitOutcome::Rejected(_)
             ));
             assert_eq!(store.graph(), &original);
@@ -2661,7 +3017,7 @@ mod tests {
         let mut frame_node = card("Frame", 365.0, 50.0);
         frame_node.is_container = true;
         frame_node.z_index = -10;
-        frame_node.sizing = NodeSizing::fixed(230.0, 185.0);
+        frame_node.sizing = jellyflow::NodeSizing::fixed(230.0, 185.0);
         let frame = graph.add_node(frame_node);
         let mut target_node = card("New parent", 405.0, 115.0);
         target_node.container = Some(frame);
@@ -2777,7 +3133,7 @@ mod tests {
             ChangeBatch::default(),
         );
         assert!(matches!(
-            store.handle_drop(request, &StudyLayout::new(parent), &[], estimated_size),
+            store.handle_drop(request, &StudyLayout::new(parent), None, estimated_size),
             DropCommitOutcome::Committed { .. }
         ));
         let graph = store.graph();
@@ -2809,5 +3165,250 @@ mod tests {
             graph.nodes[&seed.root_id].pos,
             before.nodes[&seed.root_id].pos
         );
+    }
+}
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use jellyflow::{
+        BranchLayoutMode, BranchSide, CanvasSize, ChangeBatch, DropCommitOutcome, DropPreview,
+        DropRequest,
+    };
+    #[test]
+    fn suspended_inputs_are_isolated_and_discard_is_explicit() {
+        let seed = build_initial_study_workspace();
+        let a = seed.root_id;
+        let b = seed.focus_demo_id;
+        let mut edit = EditSession::default();
+        assert!(edit.begin(a).is_none());
+        edit.finish(EditExitMode::Suspend, "  草稿 ".into(), "first note".into());
+        assert!(edit.begin(b).is_none());
+        edit.finish(EditExitMode::Suspend, "second".into(), "".into());
+        let draft = edit.begin(a).unwrap();
+        assert_eq!(draft.title, "  草稿 ");
+        assert_eq!(draft.note, "first note");
+        assert_eq!(draft.generation, 1);
+        edit.finish(EditExitMode::Discard, draft.title, draft.note);
+        assert!(edit.begin(a).is_none());
+        assert_eq!(edit.unsaved_drafts[&b].title, "second");
+        assert!(!seed.store.document().can_undo());
+    }
+    #[test]
+    fn rejected_edit_keeps_inputs_for_retry_without_creating_history() {
+        let mut seed = build_initial_study_workspace();
+        let id = NodeId::new();
+        let mut edit = EditSession::default();
+        edit.begin(id);
+        let result = chrome::edit_card(
+            &mut seed.store,
+            id,
+            "Unpublished",
+            "note",
+            &StudyLayout::new(seed.root_id),
+            |_| unreachable!(),
+        );
+        assert!(result.is_err());
+        edit.remember("Unpublished".into(), "note".into());
+        assert_eq!(edit.active, Some(id));
+        assert_eq!(edit.unsaved_drafts[&id].title, "Unpublished");
+        assert!(!seed.store.document().can_undo());
+    }
+
+    #[test]
+    fn demo_lod_thresholds_allow_hysteresis_and_a_full_selected_card() {
+        let p = CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme);
+        assert!(p.scene.keep_selected_full_lod);
+        assert_eq!(p.scene.lod_hysteresis, 0.04);
+        let mut options = p.scene.layout_options(jellyflow::ViewSize::new(980., 700.));
+        options.previous_lod = Some(NodeLod::Full);
+        assert_eq!(options.resolve_lod(0.34), NodeLod::Compact);
+        assert_eq!(options.resolve_lod(0.18), NodeLod::Overview);
+        options.previous_lod = Some(NodeLod::Compact);
+        assert_eq!(options.resolve_lod(0.40), NodeLod::Compact);
+    }
+
+    #[test]
+    fn collector_keeps_cursor_across_selection_and_falls_back_only_to_root() {
+        let seed = build_initial_study_workspace();
+        let root = seed.root_id;
+        let mut graph = seed.store.graph().clone();
+        let parent = graph.add_node(seed.passages[0].excerpt_node(CanvasPoint::default()));
+        let child = graph.add_node(
+            seed.passages[1]
+                .excerpt_node(CanvasPoint::default())
+                .with_branch_parent(parent, 0),
+        );
+        let mut pin = CollectorTarget::new(parent);
+        pin.after_sibling = Some(child);
+        let store = StudyStore::new(graph.clone());
+        let mut engine = jellyflow::CanvasEngine::new(jellyflow::CanvasProfile::mindmap());
+        engine.select_node(&store, Some(root));
+        let cursor = editing::collector_for(&store, Some(pin), root).unwrap();
+        assert_eq!(cursor, pin);
+        assert_eq!(
+            cursor
+                .resolve(&store, &ActiveLayout::Right.policy())
+                .unwrap()
+                .index,
+            1
+        );
+        graph.remove_node(parent);
+        let store = StudyStore::new(graph.clone());
+        assert_eq!(
+            editing::collector_for(&store, Some(pin), root)
+                .unwrap()
+                .parent,
+            root
+        );
+        graph.remove_node(root);
+        assert!(editing::collector_for(&StudyStore::new(graph), Some(pin), root).is_none());
+    }
+    #[test]
+    fn merged_sources_support_multiple_placements_in_both_directions() {
+        let p = build_initial_study_workspace().passages;
+        let mut g = Graph::new();
+        let mut a = p[0].excerpt_node(CanvasPoint::default());
+        let b = p[1].excerpt_node(CanvasPoint::default());
+        a.data.merge_source_card(&b.data);
+        let a = g.add_node(a);
+        let b = g.add_node(b);
+        let index = Occurrences::index(&g, &p);
+        assert_eq!(index.cards[&1], [a, b].into());
+        assert_eq!(index.passages[&a], [0, 1].into());
+        g.remove_node(a);
+        let index = Occurrences::index(&g, &p);
+        assert!(!index.cards.contains_key(&0));
+        assert_eq!(index.cards[&1], [b].into());
+    }
+    #[test]
+    fn premeasured_drag_commits_the_preview_identity_and_position() {
+        let p = &build_initial_study_workspace().passages[0];
+        let mut g = Graph::new();
+        let parent = g.add_node(chrome::new_topic(CanvasPoint::new(50., 60.)));
+        let mut store = StudyStore::new(g);
+        let layout = StudyLayout::new(parent);
+        let pending = PendingExcerpt::new(p, |n| {
+            assert!(!n.data.note.is_empty());
+            CanvasSize::new(256., 213.)
+        });
+        let spec = pending.spec.clone();
+        assert_eq!(spec.sizing, jellyflow::NodeSizing::fixed_width(256.));
+        let side = BranchSide::Right;
+        let plan = plan_mindmap_command(
+            &store,
+            &layout.mode.policy(),
+            &layout.geometry(),
+            &mut LayoutScratch::default(),
+            &MindmapCommand::InsertChild {
+                parent,
+                new_node: spec.clone(),
+                side: Some(side),
+            },
+        )
+        .unwrap();
+        let preview = DropPreview::new(DropIntent::AsChild { parent, side }, Some(parent), None);
+        let request = DropRequest::new(
+            preview,
+            vec![],
+            vec![],
+            CanvasPoint::default(),
+            CanvasPoint::default(),
+            Some(p.id.clone()),
+            ChangeBatch::default(),
+        );
+        assert!(matches!(
+            store.handle_drop(request, &layout, Some(pending), |_| panic!(
+                "measured twice"
+            )),
+            DropCommitOutcome::Committed { .. }
+        ));
+        let node = store.card(spec.id).unwrap();
+        assert_eq!(node.pos, plan.preview_positions[&spec.id]);
+        assert_eq!(node.sizing, spec.sizing);
+    }
+    #[test]
+    fn growing_an_edited_child_preserves_its_screen_anchor_and_undo_is_atomic() {
+        let mut graph = Graph::new();
+        let root = graph.add_node(chrome::new_topic(CanvasPoint::default()));
+        let mut children = vec![];
+        let mut layout = StudyLayout::new(root);
+        layout.mode = ActiveLayout::Right;
+        for i in 0..3 {
+            let id = graph
+                .add_node(chrome::new_topic(CanvasPoint::default()).with_branch_parent(root, i));
+            layout.sizes.insert(id, CanvasSize::new(192., 64.));
+            children.push(id);
+        }
+        let changes = layout.layout_changes(&graph, None, None).unwrap();
+        crate::model::apply_geometry_changes(&mut graph, changes);
+        let mut store = StudyStore::new(graph.clone());
+        let id = children[0];
+        let mut engine =
+            jellyflow::CanvasEngine::new(CanvasMode::Mindmap.profile(&layout.preset.theme));
+        engine.fit_view(&store, jellyflow::ViewSize::new(760., 520.), 36., None);
+        let before = engine
+            .viewport()
+            .screen_point_for_canvas(graph.nodes[&id].pos)
+            .unwrap();
+        let delta = chrome::edit_card(&mut store, id, "Revised", "Long note", &layout, |_| {
+            CanvasSize::new(192., 240.)
+        })
+        .unwrap()
+        .unwrap();
+        engine.sync(&store);
+        engine.compensate_world_shift(delta);
+        assert_eq!(
+            engine
+                .viewport()
+                .screen_point_for_canvas(store.graph().nodes[&id].pos)
+                .unwrap(),
+            before
+        );
+        assert!(store.document_mut().undo());
+        assert_eq!(store.graph(), &graph);
+        assert!(!store.document().can_undo());
+    }
+
+    #[test]
+    fn skeleton_directions_and_palette_change_are_independent() {
+        let seed = build_initial_study_workspace();
+        let mut layout = StudyLayout::new(seed.root_id);
+        let mut preset = StudyPreset::study_cards().clone();
+        for (mode, expected) in [
+            (BranchLayoutMode::Right, ActiveLayout::Right),
+            (BranchLayoutMode::Left, ActiveLayout::Left),
+            (BranchLayoutMode::Bilateral, ActiveLayout::Bilateral),
+            (BranchLayoutMode::TopDown, ActiveLayout::TopDown),
+        ] {
+            preset.theme.skeleton.default_layout = mode;
+            layout.set_preset(&preset);
+            assert_eq!(layout.mode, expected);
+            assert_eq!(
+                CanvasMode::Mindmap.profile(&preset.theme).drop.orientation,
+                mode
+            );
+        }
+        layout.set_preset(&StudyPreset::all()[5]);
+        assert!(matches!(layout.mode, ActiveLayout::Radial(_)));
+        let skeleton = layout.preset.theme.skeleton.clone();
+        let mut graph = seed.store.graph().clone();
+        let offset = CanvasPoint::new(15., 27.);
+        graph
+            .nodes
+            .get_mut(&seed.focus_demo_id)
+            .unwrap()
+            .branch_offset = offset;
+        let store = StudyStore::new(graph);
+        layout
+            .sizes
+            .insert(seed.root_id, CanvasSize::new(252., 104.));
+        layout.swap_palette(StudyPreset::study_cards());
+        assert_eq!(layout.preset.theme.skeleton, skeleton);
+        assert_eq!(layout.sizes.len(), 1);
+        assert_eq!(
+            store.graph().nodes[&seed.focus_demo_id].branch_offset,
+            offset
+        );
+        assert!(!store.document().can_undo());
     }
 }

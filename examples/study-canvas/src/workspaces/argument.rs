@@ -1,0 +1,187 @@
+//! Compound Shoal layout. Labels reserve the same space the renderer will use.
+use super::*;
+use jellyflow_layout::{
+    GroupPadding, LayoutAlgorithm, LayoutConstraints, LayoutGeometry, LayoutSpacing, ShoalOptions,
+};
+
+pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
+    let mut g = Document::new();
+    let mut add = |stage: &str, card: Card, group: Option<NodeId>| {
+        let mut node = card.at(rect(0., 0., 206., 202.));
+        node.kind = stage.into();
+        node.container = group;
+        g.add_node(node)
+    };
+    let a = add(
+        "premise",
+        Card::new(
+            "Premise A",
+            "Students benefit from timely feedback while a problem is still fresh.",
+            BLUE,
+        )
+        .tags(&["Learning science"]),
+        None,
+    );
+    let b = add(
+        "premise",
+        Card::new(
+            "Premise B",
+            "Large classes limit how often a tutor can respond individually.",
+            BLUE,
+        )
+        .tags(&["Capacity"]),
+        None,
+    );
+    let thesis = add(
+        "thesis",
+        Card::new(
+            "CENTRAL THESIS",
+            "AI tutors can extend formative feedback under teacher supervision.",
+            GOLD,
+        )
+        .face(Face::Gold),
+        None,
+    );
+    let pro = add(
+        "evidence",
+        Card::new("Supporting Arguments & Evidence", "", TEAL).face(Face::Panel),
+        None,
+    );
+    let con = add(
+        "evidence",
+        Card::new("Counterarguments, Risks & Rebuttals", "", ROSE).face(Face::Panel),
+        None,
+    );
+    let practice = add(
+        "evidence",
+        Card::new(
+            "Guided practice",
+            "A short hint lets learners attempt a second solution.",
+            TEAL,
+        )
+        .tags(&["Mechanism"]),
+        Some(pro),
+    );
+    let evidence = add(
+        "evidence",
+        Card::new(
+            "Retrieval gains",
+            "Compare unaided recall after a delay across both groups.",
+            TEAL,
+        )
+        .tags(&["Evidence test"]),
+        Some(pro),
+    );
+    let risk = add(
+        "evidence",
+        Card::new(
+            "Overreliance",
+            "Immediate answers can replace productive struggle.",
+            ROSE,
+        )
+        .tags(&["Risk"]),
+        Some(con),
+    );
+    let rebuttal = add(
+        "evidence",
+        Card::new(
+            "Hint before answer",
+            "Require a first attempt and let teachers audit the hints.",
+            ROSE,
+        )
+        .tags(&["Safeguard"]),
+        Some(con),
+    );
+    let synthesis = add(
+        "synthesis",
+        Card::new(
+            "Key Synthesis",
+            "Prioritize supervised hints and measure independent learning.",
+            PURPLE,
+        )
+        .tags(&["Conditional claim"]),
+        None,
+    );
+    let outlook = add(
+        "synthesis",
+        Card::new(
+            "Future Outlook",
+            "Run a classroom trial with delayed tests and an equity audit.",
+            PURPLE,
+        )
+        .tags(&["Next study"]),
+        None,
+    );
+    for (source, target, label, c) in [
+        (a, thesis, "leads to", BLUE),
+        (b, thesis, "motivates", BLUE),
+        (thesis, practice, "supported by", TEAL),
+        (practice, evidence, "predicts", TEAL),
+        (thesis, risk, "opposed by / counter", ROSE),
+        (risk, rebuttal, "rebutted by", ROSE),
+        (evidence, synthesis, "synthesised into", TEAL),
+        (rebuttal, synthesis, "qualifies", ROSE),
+        (synthesis, outlook, "informs", PURPLE),
+    ] {
+        g.add_edge(wire(source, target, c).with_label(label));
+    }
+    let sizes = g
+        .edges
+        .iter()
+        .map(|(&id, e)| (id, measure(e.label.as_deref().unwrap())));
+    let geometry = LayoutGeometry::default().with_edge_label_sizes(sizes);
+    let mut options = ShoalOptions::default();
+    options.spacing = LayoutSpacing {
+        nodesep: 115.,
+        ranksep: 32.,
+        edgesep: 20.,
+    };
+    let request = LayoutRequest::new(LayoutAlgorithm::Shoal(options))
+        .with_geometry(geometry)
+        .with_constraints(
+            LayoutConstraints::default().with_group_padding(GroupPadding {
+                top: 60.,
+                bottom: 24.,
+                left: 22.,
+                right: 22.,
+            }),
+        );
+    let mut scene = Scene::new(
+        solve(g, request, true),
+        "Argument map    /    Green   Supporting evidence       Rose   Counterargument       Violet   Synthesis",
+    );
+    scene.paint = header;
+    scene
+}
+fn header(graph: &Document, p: &mut Painter<'_>) {
+    if p.frame.layer != CanvasPaintLayer::BehindBackdrop {
+        return;
+    }
+    let y = graph
+        .nodes
+        .values()
+        .map(|n| n.pos.y)
+        .fold(f32::INFINITY, f32::min)
+        - 62.;
+    for (key, label, color) in [
+        ("premise", "BACKGROUND & PREMISES", BLUE),
+        ("thesis", "CORE THESIS", GOLD),
+        ("evidence", "ARGUMENT BRANCHES & EVIDENCE", TEAL),
+        ("synthesis", "SYNTHESIS & CONCLUSIONS", PURPLE),
+    ] {
+        let (left, right) = graph
+            .nodes
+            .values()
+            .filter(|n| n.kind == key)
+            .map(bounds)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), b| {
+                (l.min(b.left()), r.max(b.right()))
+            });
+        if left >= right {
+            continue;
+        }
+        let r = rect(left - 24., y, right - left + 48., 40.);
+        p.chevron(r, color);
+        p.text(label, r, 16., color);
+    }
+}

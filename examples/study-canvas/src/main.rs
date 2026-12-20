@@ -3,6 +3,8 @@
 mod app;
 mod cards;
 mod model;
+mod workspaces;
+use workspaces::WorkspaceKind;
 
 use std::time::Duration;
 
@@ -12,6 +14,7 @@ use crate::app::{DemoState, StudyCanvasWorkspace};
 use crate::model::StudyPreset;
 
 struct CliArgs {
+    workspace: WorkspaceKind,
     state: DemoState,
     preset: &'static StudyPreset,
     auto_exit_ms: Option<u64>,
@@ -21,12 +24,20 @@ struct CliArgs {
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, &'static str> {
     let mut state = DemoState::Full;
+    let mut workspace = WorkspaceKind::Clusters;
     let mut preset = None;
     let mut auto_exit_ms = None;
     let mut width = 1480.0_f32;
     let mut height = 900.0_f32;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--workspace" => {
+                workspace = args
+                    .next()
+                    .as_deref()
+                    .and_then(WorkspaceKind::from_slug)
+                    .ok_or("expected --workspace <clusters|tree|graph|argument|matrix|timeline>")?;
+            }
             "--preset" => {
                 let name = args.next();
                 let selected = StudyPreset::all()
@@ -70,6 +81,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, &'stati
         }
     }
     Ok(CliArgs {
+        workspace,
         state,
         preset: preset.unwrap_or_else(|| {
             if state == DemoState::Dark {
@@ -104,7 +116,7 @@ fn main() {
             let state = cli.state;
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Jellyflow Study Studio — Reading & Mindmap Showcase");
-                cx.new(|cx| StudyCanvasWorkspace::new(state, cli.preset, window, cx))
+                cx.new(|cx| StudyCanvasWorkspace::new(cli.workspace, state, cli.preset, window, cx))
             });
             cx.spawn(async move |cx| {
                 let (window, _) = open_task
@@ -159,4 +171,22 @@ fn preset_selection_is_independent_of_state_order() {
     }
     assert!(parse("--preset").is_err());
     assert!(parse("--preset unknown").is_err());
+}
+
+#[test]
+fn workspace_cli_is_orthogonal_to_presets_and_state() {
+    let parse = |s: &str| parse_args(s.split_whitespace().map(String::from));
+    assert_eq!(parse("").unwrap().workspace, WorkspaceKind::Clusters);
+    for kind in WorkspaceKind::all() {
+        let args = parse(&format!(
+            "--state compact --workspace {} --preset radial",
+            kind.slug()
+        ))
+        .unwrap();
+        assert_eq!(args.workspace, kind);
+        assert_eq!(args.state, DemoState::Compact);
+        assert_eq!(args.preset.slug, "radial");
+    }
+    assert!(parse("--workspace").is_err());
+    assert!(parse("--workspace unknown").is_err());
 }

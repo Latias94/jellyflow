@@ -47,7 +47,7 @@ impl StudyCanvasWorkspace {
                 window.focus(&canvas.focus_handle(cx), cx);
             });
         } else {
-            self.finish_title_edit(false, window, cx);
+            self.finish_title_edit(EditExitMode::Suspend, window, cx);
             self.active_tag.borrow_mut().take();
             self.search = Some(CardSearch::default());
             self.search_input.update(cx, |input, cx| {
@@ -79,7 +79,7 @@ impl StudyCanvasWorkspace {
         cx.notify();
     }
 
-    pub(super) fn jump_to_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_search_hit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(search) = self.search.as_mut() else {
             return;
         };
@@ -87,17 +87,7 @@ impl StudyCanvasWorkspace {
             return;
         };
         search.next = (search.next + 1) % search.hits.len();
-        self.canvas.update(cx, |canvas, cx| {
-            let outside_focus = {
-                let engine = canvas.engine();
-                engine.view().focus_root().is_some()
-                    && engine.view().visible_endpoint_or_proxy(node).is_none()
-            };
-            if outside_focus {
-                canvas.set_focus_root(None, false, window, cx);
-            }
-            canvas.focus_node(node, true, Some(ViewportTransition::FAST), window, cx);
-        });
+        self.reveal(node, None, cx);
     }
 
     pub(super) fn begin_title_edit(
@@ -106,6 +96,10 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.edit.active == Some(node) {
+            return;
+        }
+        self.finish_title_edit(EditExitMode::Suspend, window, cx);
         let Some(card) = self.store.read(cx).graph().nodes.get(&node) else {
             return;
         };
@@ -122,6 +116,16 @@ impl StudyCanvasWorkspace {
             canvas.editing_node() == Some(node)
         });
         if started {
+            let (title, note) = match self.edit.begin(node) {
+                Some(draft) => {
+                    self.status_banner = "Draft restored".into();
+                    (draft.title, draft.note)
+                }
+                None => {
+                    self.status_banner = "Editing · Enter to save".into();
+                    (title, note)
+                }
+            };
             self.note_input
                 .update(cx, |input, cx| input.set_value(note, window, cx));
             self.title_input.update(cx, |input, cx| {
@@ -135,35 +139,54 @@ impl StudyCanvasWorkspace {
 
     pub(super) fn finish_title_edit(
         &mut self,
-        commit: bool,
+        mode: EditExitMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(node) = self.canvas.read(cx).editing_node() else {
-            return;
-        };
-        if commit {
-            let draft = self.title_input.read(cx).value();
-            let note = self.note_input.read(cx).value();
+        let Some(node) = self.edit.active else { return };
+        let title = self.title_input.read(cx).value().to_string();
+        let note = self.note_input.read(cx).value().to_string();
+        if mode == EditExitMode::Commit {
             let result = self.store.update(cx, |store, cx| {
                 let layout = self.layout.borrow();
                 let style = node_style(store, &layout.preset.theme, node);
-                let result = edit_card(store, node, &draft, &note, &layout, |n| {
+                let result = edit_card(store, node, &title, &note, &layout, |n| {
                     self.card_measurer.measure(n, style)
                 });
-                if matches!(result, Ok(true)) {
+                if matches!(result, Ok(Some(_))) {
                     cx.notify();
                 }
                 result
             });
-            self.status_banner = match result {
-                Ok(true) => "Saved card.".into(),
-                Ok(false) => "Kept the original card.".into(),
-                Err(err) => format!("Could not save card. {err}"),
-            };
+            match result {
+                Ok(Some(delta)) => {
+                    self.canvas.update(cx, |canvas, cx| {
+                        canvas.sync_now(cx);
+                        canvas.compensate_world_shift(delta, cx)
+                    });
+                    self.status_banner = "Saved card.".into();
+                }
+                Ok(None) => self.status_banner = "Kept the original card.".into(),
+                Err(error) => {
+                    self.edit.remember(title, note);
+                    self.status_banner = format!("Could not save card. {error} · Draft kept");
+                    cx.notify();
+                    return;
+                }
+            }
+        } else if mode == EditExitMode::Discard {
+            self.status_banner = "Draft discarded.".into();
+        } else {
+            self.status_banner = "Draft suspended · Reopen the card to continue".into();
         }
-        self.canvas
-            .update(cx, |canvas, cx| canvas.end_edit(window, cx));
+        self.edit.finish(mode, title, note);
+        self.canvas.update(cx, |canvas, cx| {
+            if mode == EditExitMode::Suspend {
+                canvas.set_editing_node(None, cx)
+            } else {
+                canvas.end_edit(window, cx)
+            }
+        });
         cx.notify();
     }
 
@@ -215,7 +238,7 @@ impl StudyCanvasWorkspace {
                 }
             }
             StudyAction::ChangeConnector => {
-                let preset = self.layout.borrow().preset;
+                let preset = self.layout.borrow().preset.clone();
                 match self.store.read(cx).connector_command(nodes, &preset.theme) {
                     Ok(command) => {
                         if self.run_command(command, None, cx) {
@@ -421,22 +444,17 @@ impl StudyCanvasWorkspace {
     }
 
     pub(super) fn render_theme_tools(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let active = self.layout.borrow().preset;
+        let active = self.layout.borrow().preset.label;
         div()
             .flex()
             .items_center()
             .gap(px(8.0))
             .child(
                 segmented_track(dark).children(StudyPreset::all().iter().map(|preset| {
-                    segmented_btn(
-                        preset.label,
-                        preset.label,
-                        preset.label == active.label,
-                        dark,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_preset(preset, window, cx)
-                    }))
+                    segmented_btn(preset.label, preset.label, preset.label == active, dark)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_preset(preset, window, cx)
+                        }))
                 })),
             )
             .child(
@@ -761,7 +779,7 @@ pub(super) fn edit_card(
     note: &str,
     layout: &StudyLayout,
     measure: impl FnOnce(&Node<StudyCard>) -> jellyflow::CanvasSize,
-) -> Result<bool, MindmapError> {
+) -> Result<Option<CanvasPoint>, MindmapError> {
     let title = draft.trim();
     let current = store
         .graph()
@@ -769,9 +787,9 @@ pub(super) fn edit_card(
         .get(&node)
         .ok_or(StoreError::MissingNode(node))?;
     if (title.is_empty() || current.data.title == title) && current.data.note == note {
-        return Ok(false);
+        return Ok(None);
     }
-    store
+    let delta = store
         .document_mut()
         .try_transaction::<_, MindmapError>(|tx| {
             tx.update_node_data(node, |card| {
@@ -784,11 +802,11 @@ pub(super) fn edit_card(
             if !card.is_container {
                 let mut geometry = layout.geometry();
                 geometry.node_sizes.insert(node, measure(card));
-                reflow_card(tx, node, layout, &geometry)?;
+                return reflow_card(tx, node, layout, &geometry);
             }
-            Ok(())
+            Ok(CanvasPoint::default())
         })?;
-    Ok(true)
+    Ok(Some(delta))
 }
 
 fn reflow_card(
@@ -796,7 +814,7 @@ fn reflow_card(
     node: NodeId,
     layout: &StudyLayout,
     geometry: &LayoutGeometry,
-) -> Result<(), MindmapError> {
+) -> Result<CanvasPoint, MindmapError> {
     let plan = plan_mindmap_command(
         &tx.as_source(),
         &layout.mode.policy(),
@@ -804,11 +822,11 @@ fn reflow_card(
         &mut LayoutScratch::default(),
         &MindmapCommand::ReflowOnSizeChange {
             changed_nodes: vec![node],
-            anchor: None,
+            anchor: Some(node),
         },
     )?;
     tx.apply_changes(&plan.changes)?;
-    Ok(())
+    Ok(plan.anchor_world_delta)
 }
 
 pub(super) fn new_topic(pos: CanvasPoint) -> Node<StudyCard> {
@@ -817,7 +835,7 @@ pub(super) fn new_topic(pos: CanvasPoint) -> Node<StudyCard> {
         pos,
         StudyCard::topic("New topic", "", AccentColor::Indigo),
     )
-    .with_sizing(NodeSizing::fixed_width(TOPIC_WIDTH))
+    .with_sizing(jellyflow::NodeSizing::fixed_width(TOPIC_WIDTH))
 }
 
 pub(super) fn insert_topic_on_link(
