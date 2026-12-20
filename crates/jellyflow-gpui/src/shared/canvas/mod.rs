@@ -22,8 +22,9 @@ use rustc_hash::FxHashMap;
 use crate::backend::*;
 use crate::{
     CanvasAppearance, CanvasLayerPainter, DropPreviewRenderer, EdgeHoverActionRenderer,
-    EdgeLabelRenderer, EdgeStyleResolver, ExternalDragPayload, GridStyle, MiniMapPlacement,
-    MiniMapStyleResolver, NodeHoverChromeRenderer, NodeRenderer, SelectionOverlayRenderer,
+    EdgeLabelRenderer, EdgeStyleResolver, EdgeVisualStyleResolver, ExternalDragPayload, GridStyle,
+    MiniMapPlacement, MiniMapStyleResolver, NodeHoverChromeRenderer, NodeRenderer,
+    SelectionOverlayRenderer,
 };
 
 /// Native selectable text integration. Each instance serves one canvas.
@@ -152,7 +153,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
     edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
     drop_preview_renderer: Option<DropPreviewRenderer<S>>,
-    edge_style_resolver: Option<EdgeStyleResolver<S>>,
+    edge_style_resolver: Option<EdgeVisualStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     drop_handler: Option<Box<DropHandler<S>>>,
     drag_preview: Option<Box<DragPreviewHandler<S>>>,
@@ -175,6 +176,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     viewport_settle_task: Option<Task<()>>,
     viewport_settle_generation: u64,
     external_drag: jellyflow::ExternalDragSession<String>,
+    scroll_streams: rustc_hash::FxHashSet<jellyflow::WheelSource>,
     drag_host: DragHost,
     hovered_payload: Option<String>,
     cursor: CursorHint,
@@ -239,6 +241,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             viewport_settle_task: None,
             viewport_settle_generation: 0,
             external_drag: jellyflow::ExternalDragSession::new(),
+            scroll_streams: Default::default(),
             drag_host: DragHost::Idle,
             hovered_payload: None,
             cursor: CursorHint::Default,
@@ -262,7 +265,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_reduce_motion(cx);
         let effects = self.engine.borrow_mut().set_profile(profile);
         self.sync_minimap();
-        self.suppress_external_drag();
+        self.reset_input_streams();
         self.publish_effects(effects, cx);
     }
 
@@ -449,14 +452,33 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     #[must_use]
-    pub fn with_edge_style_resolver(mut self, resolver: EdgeStyleResolver<S>) -> Self {
-        self.edge_style_resolver = Some(resolver);
-        self
+    pub fn with_edge_style_resolver(self, resolver: EdgeStyleResolver<S>) -> Self {
+        self.with_edge_visual_style_resolver(Self::adapt_edge_resolver(resolver))
+    }
+
+    fn adapt_edge_resolver(resolve: EdgeStyleResolver<S>) -> EdgeVisualStyleResolver<S> {
+        Rc::new(move |source, target, _, cx| resolve(source, target, cx))
     }
 
     pub fn set_edge_style_resolver(
         &mut self,
         resolver: Option<EdgeStyleResolver<S>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_edge_visual_style_resolver(resolver.map(Self::adapt_edge_resolver), cx);
+    }
+
+    /// Install a style resolver that also receives the resolved edge interaction role.
+    #[must_use]
+    pub fn with_edge_visual_style_resolver(mut self, resolver: EdgeVisualStyleResolver<S>) -> Self {
+        self.edge_style_resolver = Some(resolver);
+        self
+    }
+
+    /// Replace the current resolver, including one installed with [Self::with_edge_style_resolver].
+    pub fn set_edge_visual_style_resolver(
+        &mut self,
+        resolver: Option<EdgeVisualStyleResolver<S>>,
         cx: &mut Context<Self>,
     ) {
         self.edge_style_resolver = resolver;
@@ -616,7 +638,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let previous = self.tool_mode();
         let effects = self.engine.borrow_mut().set_tool_mode(mode);
         if previous != mode {
-            self.suppress_external_drag();
+            self.reset_input_streams();
         }
         self.publish_effects(effects, cx);
     }
@@ -692,6 +714,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let document = self.source.read(cx).document_key();
         if self.last_document.replace(document) != Some(document) {
             // Engine sync cancels the old document's preview, including during prepaint.
+            self.scroll_streams.clear();
             let _ = self.external_drag.sync_document(document);
             self.hovered_payload = None;
             self.engine.borrow_mut().sync(self.source.read(cx));

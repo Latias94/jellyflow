@@ -501,6 +501,61 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx.notify();
     }
 
+    /// Temporarily reveal a target without taking keyboard focus. Further peeks
+    /// retain the original return point until the peek ends or is committed.
+    pub fn begin_peek_reveal(
+        &mut self,
+        target: RevealTarget,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+        cx: &mut Context<Self>,
+    ) -> Option<RevealPlan> {
+        self.sync_document(cx);
+        self.sync_reduce_motion(cx);
+        let (plan, effects) = self.engine.borrow_mut().begin_peek_reveal(
+            self.source.read(cx),
+            target,
+            options,
+            transition,
+        )?;
+        self.publish_effects(effects, cx);
+        cx.notify();
+        Some(plan)
+    }
+
+    /// Restore the camera, folds and selection from the first peek.
+    pub fn end_peek_reveal(
+        &mut self,
+        transition: Option<ViewportTransition>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_document(cx);
+        self.sync_reduce_motion(cx);
+        let effects = self
+            .engine
+            .borrow_mut()
+            .end_peek_reveal(self.source.read(cx), transition);
+        let Some(effects) = effects else { return false };
+        self.publish_effects(effects, cx);
+        cx.notify();
+        true
+    }
+
+    /// Keep the destination and transfer the return point to the host's navigation stack.
+    pub fn commit_peek_reveal(&mut self, cx: &mut Context<Self>) -> Option<RevealRestore> {
+        self.sync_document(cx);
+        self.sync_reduce_motion(cx);
+        let restore = self.engine.borrow_mut().commit_peek_reveal()?;
+        cx.notify();
+        Some(restore)
+    }
+
+    /// Remains true after the camera settles until the peek ends or is committed.
+    #[must_use]
+    pub fn is_peek_reveal_active(&self) -> bool {
+        self.engine.borrow().is_peek_reveal_active()
+    }
+
     /// Start a camera scrub that can be recorded as a single navigation.
     pub fn begin_camera_preview(&mut self, cx: &mut Context<Self>) -> bool {
         self.sync_document(cx);
@@ -561,7 +616,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         self.sync_document(cx);
-        self.suppress_external_drag();
+        self.reset_input_streams();
         self.capture_focus = None;
         self.cursor = jellyflow::CursorHint::Default;
         let before = self.viewport();
@@ -662,7 +717,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
         let changed = self.engine.borrow_mut().set_focus_root(source, root);
         if changed {
-            self.suppress_external_drag();
+            self.reset_input_streams();
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::FocusRootChanged {
                 root,
                 origin: ChangeOrigin::Programmatic,

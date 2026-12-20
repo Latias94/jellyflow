@@ -1,0 +1,69 @@
+//! Vector painting primitives for background grids, Phase B edges, semantic overlays, and
+//! interactive minimaps.
+
+use crate::backend::{Hsla, Pixels, Point, point, px};
+use crate::{EdgeHalo, EdgeStyle};
+use jellyflow::{CanvasPoint, EdgeMarkerKind, ViewPoint, ViewportTransform};
+
+#[cfg(test)]
+mod tests;
+
+/// Converts a canvas-space point into window-space pixels using `viewport` and `origin`.
+#[inline]
+pub(crate) fn canvas_to_window(
+    origin: Point<Pixels>,
+    viewport: ViewportTransform,
+    pt: CanvasPoint,
+) -> Option<Point<Pixels>> {
+    let view = viewport.screen_point_for_canvas(pt)?;
+    Some(point(origin.x + px(view.x), origin.y + px(view.y)))
+}
+
+/// Converts a view-local point (relative to the canvas element top-left) into window-space pixels.
+#[inline]
+pub(crate) fn view_to_window(origin: Point<Pixels>, pt: ViewPoint) -> Point<Pixels> {
+    point(origin.x + px(pt.x), origin.y + px(pt.y))
+}
+
+pub(super) fn opacity(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+struct Wire {
+    style: EdgeStyle,
+    bg_fill: Hsla,
+    color: Hsla,
+    target: Option<Hsla>,
+    width: f32,
+    end_width: Option<f32>,
+    halo: Option<EdgeHalo>,
+    dash: Option<(f32, f32)>,
+    phase: f64,
+    source_marker: EdgeMarkerKind,
+    target_marker: EdgeMarkerKind,
+    target_marker_backoff: f32,
+}
+
+type ScreenPoint = Point<Pixels>;
+type ScreenSegment = (ViewPoint, ViewPoint, f64);
+
+fn positive(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+mod drop_preview;
+mod edges;
+mod grid;
+mod interaction;
+mod markers;
+mod minimap;
+mod stroke;
+
+pub(super) use edges::{ResolvedEdgeStyles, paint_edges};
+pub(super) use grid::paint_background_and_grid;
+pub(super) use interaction::paint_overlays;
+pub(super) use minimap::paint_minimap;

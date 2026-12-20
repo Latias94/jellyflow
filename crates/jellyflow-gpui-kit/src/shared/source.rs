@@ -196,6 +196,15 @@ pub struct CanvasAppearance {
     pub grid_spacing: f32,
     /// Base edge stroke width in screen pixels at zoom 1.0.
     pub edge_stroke_width: f32,
+    /// Minimum logical size for labels, foreground adornments and host parts.
+    /// Defaults to zero. Expansion affects picking only, including drop targeting.
+    pub min_hit_size: ViewSize,
+    /// Safe-area margin for selection and node hover chrome in logical pixels.
+    /// Chrome paints in selection, node, edge order, with the last overlay on top.
+    pub overlay_margin_px: f32,
+    /// Placement is controlled by the adapter and defaults to the bottom right.
+    /// Hidden or undersized panels cancel minimap drags immediately. Changes
+    /// between visible panels wait for the captured projection to be released.
     pub minimap: MiniMapPlacement,
     /// Maximum number of edges drawn inside the minimap panel.
     pub minimap_max_edges: Option<usize>,
@@ -211,6 +220,8 @@ impl Default for CanvasAppearance {
             grid: GridStyle::Dots,
             grid_spacing: 28.0,
             edge_stroke_width: 2.0,
+            min_hit_size: ViewSize::default(),
+            overlay_margin_px: 6.,
             minimap: MiniMapPlacement::BottomRight,
             minimap_max_edges: Some(300),
         }
@@ -218,6 +229,18 @@ impl Default for CanvasAppearance {
 }
 
 impl CanvasAppearance {
+    #[must_use]
+    pub const fn with_min_hit_size(mut self, size: ViewSize) -> Self {
+        self.min_hit_size = size;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_overlay_margin_px(mut self, margin: f32) -> Self {
+        self.overlay_margin_px = margin;
+        self
+    }
+
     #[must_use]
     pub const fn with_background(mut self, background: CanvasBackground) -> Self {
         self.background = Some(background);
@@ -354,7 +377,9 @@ impl MiniMapShadow {
     }
 }
 
-/// Minimap geometry and decoration. Unset layout fields inherit the scene settings.
+/// Explicit size, minimum viewport and insets override scene settings. Scene
+/// insets take priority over the uniform scene margin. Containers paint below
+/// edges, then nodes and a lens inset by two logical pixels. Selection overrides dimming.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct MiniMapStyle {

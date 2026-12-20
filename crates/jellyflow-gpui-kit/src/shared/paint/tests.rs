@@ -1,9 +1,39 @@
-use super::*;
+use super::edges::{StrokeState, default_edge_width, fork_path, paint_fork_trunks, styled_wire};
+use super::grid::vignette_panels;
+use super::stroke::{
+    add_outline, gradient_bands, joint_backing, ribbon_builder, screen_length, screen_segments,
+    stroke_clip,
+};
+use super::{ScreenPoint, opacity, positive, view_to_window};
 use crate::BackgroundVignette;
+use crate::backend::{
+    Bounds, ContentMask, Hsla, linear_color_stop, linear_gradient, point, px, size,
+};
 use crate::backend::{PaintedPath, hsla};
+use crate::{CanvasAppearance, EdgeStyle, StrokeCap};
+use jellyflow::{
+    CanvasPoint, CanvasView, DropIntent, DropPreview, EdgeMarkerKind, EdgePaintPlan,
+    EdgeStrokeInterval, InteractionPresentation, MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX,
+    MAX_VISIBLE_DASHES, NodeEmphasis, NodeId, PathCommand, StrokeSample, SummaryBracketPaintItem,
+    ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform, resolve_edge_stroke_interval,
+    ribbon_outline_polygon, sanitize_dash_pattern, solve_ribbon_sections, walk_visible_stroke_runs,
+};
 
 fn pt(x: f32, y: f32) -> ScreenPoint {
     point(px(x), px(y))
+}
+
+fn untrimmed(total: f64) -> EdgeStrokeInterval {
+    resolve_edge_stroke_interval(
+        total,
+        0.,
+        0.,
+        1.,
+        1.,
+        EdgeMarkerKind::None,
+        EdgeMarkerKind::None,
+    )
+    .unwrap()
 }
 
 fn sample((point, distance_px): (ViewPoint, f64)) -> StrokeSample {
@@ -55,7 +85,7 @@ fn foldbacks_and_short_bends_keep_round_outer_edges_at_the_joint_color() {
             assert!(signed_area(&ribbon_outline_polygon(sections)) < 0.);
             gradient_bands(
                 sections,
-                total,
+                &untrimmed(total),
                 gray(0.),
                 gray(1.),
                 |points, angle, from, to, _| {
@@ -138,7 +168,7 @@ fn u_turn_gradient_uses_arc_distance_and_identical_join_vertices() {
                 let mut bands = vec![];
                 gradient_bands(
                     sections,
-                    300.,
+                    &untrimmed(300.),
                     gray(0.),
                     gray(1.),
                     |points, angle, from, to, join| {
@@ -505,7 +535,8 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
                     runs += 1;
                     assert_eq!(run.len(), segments.len() + 1);
                     assert_eq!(run.last().unwrap().distance_px, total);
-                    let radius = |d| wire.radius_at(d, total, 0.);
+                    let interval = untrimmed(total);
+                    let radius = |d| wire.radius_at(d, &interval, 0.);
                     let mut contours = 0;
                     solve_ribbon_sections(run, StrokeCap::Round, radius, |sections| {
                         contours += 1;
@@ -583,7 +614,7 @@ fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
             solve_ribbon_sections(
                 &run,
                 StrokeCap::Round,
-                |d| wire.radius_at(d, 800., 0.),
+                |d| wire.radius_at(d, &untrimmed(800.), 0.),
                 |sections| {
                     points.extend(ribbon_outline_polygon(sections));
                 },
@@ -655,7 +686,10 @@ fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
         assert_eq!(wire.width, 220.);
         let extra = wire.halo().unwrap().width_px;
         assert_eq!(extra, MAX_HALO_WIDTH_PX);
-        assert_eq!(wire.radius_at(1., 2., extra), MAX_STROKE_WIDTH_PX * 0.5);
+        assert_eq!(
+            wire.radius_at(1., &untrimmed(2.), extra),
+            MAX_STROKE_WIDTH_PX * 0.5
+        );
         let a = ViewPoint::new(-268_435_456., 50.);
         let b = ViewPoint::new(1_000_000., 50.);
         let mut count = 0;
@@ -701,6 +735,9 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
         StrokeState::default(),
         EdgeStyle::default()
             .with_taper(10., 2.)
+            .with_source_marker(EdgeMarkerKind::Circle)
+            .with_target_marker(EdgeMarkerKind::ArrowClosed)
+            .with_endpoint_backoff(6., 4.)
             .with_dash(6., 4.)
             .with_animated(2.),
         &CanvasAppearance::default(),
@@ -710,11 +747,13 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
     );
     assert!(animated);
     let total = 100.;
+    let interval = wire.stroke_interval(total, 1.).unwrap();
+    assert!(interval.shaft.start > 6. && interval.shaft.end < 96.);
     let mut runs = Vec::new();
     let clip = ViewRect::new(ViewPoint::new(0., -10.), ViewSize::new(120., 40.));
     walk_visible_stroke_runs(
         &[(ViewPoint::new(0., 0.), ViewPoint::new(100., 0.), total)],
-        0.0..total,
+        interval.shaft.clone(),
         clip,
         &[gap],
         wire.dash,
@@ -722,23 +761,27 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
         MAX_VISIBLE_DASHES,
         |run| runs.push(run.to_vec()),
     );
-    assert_eq!(runs[0][0].distance_px, 2.);
-    let tail = &runs[3];
+    assert!(runs[0][0].distance_px >= interval.shaft.start);
+    let tail = runs.iter().find(|run| run[0].distance_px == 45.).unwrap();
     assert_eq!(tail[0].distance_px, 45.);
     assert_eq!(tail[1].distance_px, 48.);
     assert_eq!(view_to_window(pt(12., 20.), tail[0].point), pt(57., 20.));
-    assert_eq!(runs[4][0].distance_px, 52.);
+    assert!(runs.iter().any(|run| run[0].distance_px == 52.));
     let gray = |l| hsla(0., 0., l, 1.);
     let mut colors = Vec::new();
     solve_ribbon_sections(
         tail,
         StrokeCap::Butt,
-        |d| wire.radius_at(d, total, 0.),
+        |d| wire.radius_at(d, &interval, 0.),
         |sections| {
             assert!((screen_length(sections[0].left, sections[0].right) - 6.4).abs() < 0.001);
-            gradient_bands(sections, total, gray(0.), gray(1.), |_, _, from, to, _| {
-                colors.push((from.color, to.color))
-            });
+            gradient_bands(
+                sections,
+                &interval,
+                gray(0.),
+                gray(1.),
+                |_, _, from, to, _| colors.push((from.color, to.color)),
+            );
         },
     );
     assert_eq!(colors, [(gray(0.45), gray(0.48))]);
@@ -821,4 +864,50 @@ fn tiny_dashes_only_expand_inside_the_viewport() {
         },
     );
     assert_eq!(count, 50);
+}
+
+#[test]
+fn marker_scale_and_port_backoff_apply_to_the_complete_shaft() {
+    for scale in [0., -1., f32::NAN, f32::INFINITY, 1.] {
+        let (mut wire, _) = styled_wire(
+            StrokeState::default(),
+            EdgeStyle::default()
+                .with_source_marker(EdgeMarkerKind::Circle)
+                .with_target_marker(EdgeMarkerKind::ArrowClosed)
+                .with_marker_scale(scale)
+                .with_endpoint_backoff(3., 5.),
+            &CanvasAppearance::default(),
+            1.,
+            2.,
+            0.,
+        );
+        wire.target_marker_backoff = 7.;
+        let interval = wire.stroke_interval(100., 1.).unwrap();
+        assert_eq!(interval.source_tip_px, 3.);
+        assert_eq!(interval.target_tip_px, 88.);
+        assert_eq!(interval.source_metrics.is_visible(), scale == 1.);
+        assert_eq!(interval.target_metrics.is_visible(), scale == 1.);
+        if scale == 1. {
+            assert!(interval.shaft.start > 3. && interval.shaft.end < 88.);
+        } else {
+            assert_eq!(interval.shaft, 3.0..88.0);
+        }
+        assert!(wire.stroke_interval(14., 1.).is_none());
+    }
+}
+
+#[test]
+fn minimap_lens_stays_inset_and_skips_empty_intersections() {
+    let rect = |x, y, w, h| ViewRect::new(ViewPoint::new(x, y), ViewSize::new(w, h));
+    let panel = rect(40., 30., 100., 80.);
+    let lens = |viewport| super::minimap::lens_rect(panel, viewport);
+    assert_eq!(
+        lens(rect(0., 0., 200., 200.)),
+        Some(rect(42., 32., 96., 76.))
+    );
+    assert_eq!(
+        lens(rect(90., 10., 80., 60.)),
+        Some(rect(90., 32., 48., 38.))
+    );
+    assert_eq!(lens(rect(139., 40., 20., 40.)), None);
 }

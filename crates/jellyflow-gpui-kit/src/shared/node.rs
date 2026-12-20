@@ -27,6 +27,7 @@ pub use jellyflow::{CanvasPaintLayer, StrokeCap};
 pub struct CanvasPaintContext {
     pub(crate) frame: Rc<jellyflow::FramePlan>,
     pub(crate) hits: Rc<RefCell<FrameHits>>,
+    pub(crate) min_hit_size: ViewSize,
     pub layer: CanvasPaintLayer,
     /// Canvas bounds in window-local logical pixels.
     pub bounds: Bounds<Pixels>,
@@ -46,7 +47,9 @@ impl CanvasPaintContext {
             ViewPoint::new(origin.x.as_f32(), origin.y.as_f32()),
             ViewSize::new(rect.size.width.as_f32(), rect.size.height.as_f32()),
         );
-        self.hits.borrow_mut().push_host_part(id, rect, self.layer);
+        self.hits
+            .borrow_mut()
+            .push_host_part_with_min_hit(id, rect, self.layer, self.min_hit_size);
     }
 
     /// Live hull including this frame's drag, resize and layout previews.
@@ -418,6 +421,8 @@ pub fn node_adornment_renderer<S: 'static>(
 #[non_exhaustive]
 pub struct EdgeLabelRenderContext {
     pub item: EdgeLabelItem,
+    /// True only for the exact label slot receiving an attachment.
+    pub attach_target: bool,
     pub tangent: CanvasPoint,
     pub kind: EdgeKind,
     pub label: Option<String>,
@@ -891,6 +896,12 @@ impl EdgeStyleTarget {
         )
     }
 }
+
+/// Like [EdgeStyleResolver], with the core's resolved visual role for each edge.
+/// Summary brackets and connection previews have no edge role. Attachment targets
+/// carry the exact label slot, or no slot when the pointer is over the wire.
+pub type EdgeVisualStyleResolver<S> =
+    Rc<dyn Fn(&Entity<S>, &EdgeStyleTarget, Option<jellyflow::EdgeVisualRole>, &App) -> EdgeStyle>;
 
 /// Optional callback customizing per-edge colors, gradients, widths, dashes, and flow animation
 /// (e.g. coloring Shader Graph wires by port data type).
