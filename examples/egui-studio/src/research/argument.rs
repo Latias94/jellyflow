@@ -165,7 +165,7 @@ fn solve(d: &mut Diagram, p: &Painter) {
     );
     d.store.apply_changes(&changes).unwrap();
     d.store.clear_history();
-    d.decoration = Some(header_bounds(&d.store).0);
+    d.live_decoration = Some(|store| header_bounds(store).0);
 }
 
 fn header_bounds(store: &Store) -> (CanvasRect, [f32; 5]) {

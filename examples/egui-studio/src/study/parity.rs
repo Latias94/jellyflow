@@ -1,5 +1,5 @@
 //! Exercise the Study contract through the same input path used by the native and web hosts.
-use egui::{Event, Modifiers, PointerButton, RawInput};
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
 use jellyflow::{ChangeBatch, GraphSource, ToolMode};
 use jellyflow_mindmap::apply_mindmap_command;
 
@@ -75,6 +75,10 @@ impl Studio {
     }
 
     fn step(&mut self, events: Vec<Event>) -> FlowCanvasResponse {
+        self.frame(events).0
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> (FlowCanvasResponse, egui::FullOutput) {
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050., 700.))),
             time: Some(self.time),
@@ -87,7 +91,7 @@ impl Studio {
             response = Some(self.scene.render_canvas(&self.ctx, ui));
         });
         output.textures_delta.clear();
-        response.unwrap()
+        (response.unwrap(), output)
     }
 
     fn press(&mut self, at: Pos2) {
@@ -793,7 +797,7 @@ fn rename_from_overview_zooms_to_full_and_reflows_a_wrapped_title_in_one_undo() 
     }
     assert_eq!(studio.scene.lod(), NodeLod::Full);
     assert_eq!(studio.scene.canvas.editing_node(), Some(RIGHT));
-    studio.scene.rename_draft = "A title that wraps across many lines ".repeat(9);
+    studio.scene.rename.as_mut().unwrap().draft = "A title that wraps across many lines ".repeat(9);
     studio.step(vec![key(Key::Enter, Modifiers::NONE)]);
     studio.step(vec![]);
     let scene = &studio.scene;
@@ -852,7 +856,7 @@ fn ime_commit_and_enter_keep_the_editor_live_until_the_next_confirm() {
     assert_eq!(studio.scene.canvas.editing_node(), Some(ROOT));
     assert!(studio.ctx.memory(|memory| memory.focused().is_some()));
     studio.step(vec![Event::Text("!".into())]);
-    assert!(studio.scene.rename_draft.contains('!'));
+    assert!(studio.scene.rename.as_ref().unwrap().draft.contains('!'));
     studio.step(vec![key(Key::Enter, Modifiers::NONE)]);
     assert_eq!(studio.scene.canvas.editing_node(), None);
     assert!(
@@ -1214,21 +1218,131 @@ fn study_escape_clears_excerpt_then_returns_then_deselects() {
 }
 
 #[test]
-fn fitting_reserves_the_more_spacious_side_of_the_minimap() {
-    let viewport = ViewSize::new(1000., 700.);
-    let panel = ViewRect::new(
-        jellyflow::ViewPoint::new(820., 580.),
-        ViewSize::new(160., 100.),
-    );
-    let fit = |w, h| {
-        fit_content_avoiding_panel(
-            CanvasRect::new(CanvasPoint::default(), CanvasSize::new(w, h)),
-            viewport,
-            ViewInsets::all(4.),
-            Some(panel),
-            20.,
-        )
-    };
-    assert_eq!(fit(1200., 500.), ViewInsets::new(24., 24., 140., 24.));
-    assert_eq!(fit(500., 1200.), ViewInsets::new(24., 200., 24., 24.));
+fn fitting_avoids_the_minimap_from_the_toolbar_and_keyboard() {
+    let mut studio = Studio::new();
+    studio.step(vec![]);
+    studio.scene.fit_layout(48., None);
+    let fitted = studio.scene.canvas.engine.viewport();
+    let panel = studio.scene.canvas.minimap_bounds().unwrap();
+    let bounds = studio
+        .scene
+        .canvas
+        .engine
+        .view()
+        .content_bounds(&studio.scene.store, false)
+        .unwrap();
+    assert!(!panel.to_canvas_rect(fitted).unwrap().intersects(bounds));
+    studio.scene.canvas.zoom_by(0.5, None);
+    let response = studio.step(vec![]);
+    response.response.request_focus();
+    studio.step(vec![key(Key::Num0, Modifiers::COMMAND | Modifiers::SHIFT)]);
+    assert_eq!(studio.scene.canvas.engine.viewport_destination(), fitted);
+}
+
+#[test]
+fn graph_clipboard_replaces_external_text_in_clusters() {
+    for cut in [false, true] {
+        let mut studio = Studio::new();
+        studio
+            .scene
+            .canvas
+            .select_node(&studio.scene.store, Some(LEFT));
+        studio.step(vec![]).response.request_focus();
+        let before = studio.scene.store.graph().nodes.clone();
+        crate::clipboard_round_trip(cut, |events| studio.frame(events).1);
+        let nodes = &studio.scene.store.graph().nodes;
+        assert_eq!(nodes.contains_key(&LEFT), !cut);
+        assert_eq!(nodes.len(), before.len() + usize::from(!cut));
+        assert!(
+            nodes
+                .values()
+                .any(|n| !before.contains_key(&n.id) && n.data == before[&LEFT].data)
+        );
+    }
+}
+
+#[test]
+fn clicking_away_commits_the_original_card_even_if_canvas_blurs_first() {
+    for at in [pos2(790., 280.), pos2(200., 500.)] {
+        let mut studio = Studio::new();
+        let before = studio.scene.store.graph().clone();
+        studio.scene.start_rename(ROOT);
+        studio.step(vec![]);
+        studio.step(vec![Event::Text("edited".into())]);
+        studio.press(at);
+        studio.step(vec![button(at, false)]);
+        assert!(studio.scene.rename.is_none());
+        assert!(
+            studio.scene.store.graph().nodes[&ROOT]
+                .data
+                .title
+                .contains("edited")
+        );
+        studio.undo_exactly_once(&before);
+    }
+}
+
+#[test]
+fn escape_cancels_pending_rename_then_filters_then_focus() {
+    let mut studio = Studio::new();
+    studio
+        .scene
+        .canvas
+        .set_focus_root(&studio.scene.store, Some(ROOT));
+    studio.scene.active_tag = Some("test".into());
+    studio.scene.canvas.zoom_by(0.1, None);
+    studio.scene.start_rename(RIGHT);
+    let escape = || key(Key::Escape, Modifiers::NONE);
+    studio.step(vec![escape()]);
+    assert!(studio.scene.rename.is_none());
+    assert!(studio.scene.active_tag.is_some());
+    studio.step(vec![escape()]);
+    assert!(studio.scene.active_tag.is_none());
+    assert_eq!(studio.scene.canvas.engine.view().focus_root(), Some(ROOT));
+    studio.step(vec![escape()]);
+    assert_eq!(studio.scene.canvas.engine.view().focus_root(), None);
+}
+
+#[test]
+fn menu_escape_keeps_selection_and_mutation_invalidates_the_popup() {
+    let mut studio = Studio::new();
+    let at = pos2(465., 285.);
+    for escape in [true, false] {
+        studio
+            .scene
+            .canvas
+            .select_node(&studio.scene.store, Some(ROOT));
+        studio.step(vec![]).response.request_focus();
+        studio.step(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            studio.step(vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert!(studio.scene.context_menu.is_some());
+        if escape {
+            studio.step(vec![key(Key::Escape, Modifiers::NONE)]);
+        } else {
+            studio
+                .scene
+                .store
+                .update_node_data(ROOT, |card| card.title.push('!'))
+                .unwrap();
+            studio.step(vec![]);
+        }
+        assert!(studio.scene.context_menu.is_none());
+        assert!(
+            studio
+                .scene
+                .canvas
+                .engine
+                .view()
+                .selection()
+                .nodes
+                .contains(&ROOT)
+        );
+    }
 }

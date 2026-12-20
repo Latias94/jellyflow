@@ -290,6 +290,7 @@ struct Diagram {
     layer: fn(&Painter, &Store, &CanvasPaintContext),
     // Include headings and painted zones outside the graph in Fit View.
     decoration: Option<CanvasRect>,
+    live_decoration: Option<fn(&Store) -> CanvasRect>,
     prepare: Option<fn(&mut Diagram, &Painter)>,
     adorn: Option<Ornament>,
     hud: Option<Hud>,
@@ -317,6 +318,7 @@ impl Diagram {
             render,
             layer: |_, _, _| {},
             decoration: None,
+            live_decoration: None,
             adorn: None,
             hud: None,
             excerpt: None,
@@ -337,6 +339,19 @@ impl Diagram {
         }
         if let Some(prepare) = self.prepare.take() {
             prepare(self, ui.painter());
+        }
+        let editing = tree::before_canvas(self, ui);
+        if !editing
+            && !self.canvas.engine.has_active_gesture()
+            && !self.canvas.has_text_selection(ui.ctx())
+            && (self.filter != 0 || self.canvas.engine.view().focus_root().is_some())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if self.filter != 0 {
+                self.set_filter(0);
+            } else {
+                self.canvas.set_focus_root(&self.store, None);
+            }
         }
         let hud = self.hud.as_mut().map(|kind| {
             let width: f32 = match kind {
@@ -360,7 +375,12 @@ impl Diagram {
             let engine = &mut self.canvas.engine;
             engine.sync(&self.store);
             if let Some(mut rect) = engine.view().content_bounds(&self.store, false) {
-                if let Some(extra) = self.decoration {
+                if let Some(extra) = self
+                    .live_decoration
+                    .filter(|_| self.guides)
+                    .map(|bounds| bounds(&self.store))
+                    .or(self.decoration)
+                {
                     rect = rect.union(extra).unwrap();
                 }
                 let pad = (size.width * 0.022).min(26.);
@@ -378,7 +398,21 @@ impl Diagram {
             nc.set_accessible_label(node.data.title);
             let z = nc.zoom;
             let mut extent = nc.rect.size();
-            if node.kind == "report" {
+            let report = node.kind == "report";
+            if report && !nc.item.accepts_canonical_measurement() {
+                ui.allocate_exact_size(extent, Sense::hover());
+                let p = ui.painter().with_clip_rect(nc.rect);
+                surface(&p, nc.rect, z, node.data.accent, false);
+                line(
+                    &p,
+                    nc.rect.shrink(3.),
+                    node.data.title,
+                    (16. * z).min(nc.rect.height() * 0.6),
+                    INK,
+                );
+                return;
+            }
+            if report {
                 extent.y = tree::report_height(ui.painter(), &node.data.detail, z);
             }
             let (rect, _) = ui.allocate_exact_size(extent, Sense::hover());
@@ -386,7 +420,7 @@ impl Diagram {
                 ui.set_opacity(0.32);
             }
             (self.render)(ui, nc, node, rect, z);
-            if node.kind == "report" && !ui.is_sizing_pass() && tree::edit_button(ui, nc, rect) {
+            if report && !editing && !ui.is_sizing_pass() && tree::edit_button(ui, nc, rect) {
                 edit = Some(nc.id());
             }
             let p = ui.painter();
@@ -446,9 +480,19 @@ impl Diagram {
             );
         };
         let painter = ui.painter().clone();
+        let mut hovered_fold = None;
         let mut adorn = |s: &Store, c: &NodeAdornmentContext, a: &mut NodeAdornments<'_>| {
             if let Some(draw) = self.adorn {
                 draw(&painter, s, c, a);
+                if c.is_slot_hovered(tree::FOLD) && c.item.accepts_canonical_measurement() {
+                    hovered_fold = Some((
+                        c.item.id,
+                        Rect::from_center_size(
+                            c.node_rect.right_center(),
+                            Vec2::splat((24. * c.zoom).max(22.)),
+                        ),
+                    ));
+                }
             }
         };
         let mut cb = FlowCanvasCallbacks::new(&mut draw);
@@ -462,6 +506,11 @@ impl Diagram {
         ));
         cb.node_adornments = Some(&mut adorn);
         let response = self.canvas.show(ui, &mut self.store, &mut cb);
+        if let Some((id, rect)) = hovered_fold
+            && !editing
+        {
+            crate::fold_tooltip(ui, self.canvas.engine.view(), id, rect);
+        }
         if let Some((kind, r)) = hud {
             surface(ui.painter(), r, 1., SLATE, false);
             match kind {
@@ -473,6 +522,9 @@ impl Diagram {
         }
         if self.excerpt.is_some() {
             tree::update(self, ui.ctx(), edit);
+            if editing {
+                return None;
+            }
         }
         response.events.into_iter().find_map(|event| match event {
             CanvasEvent::NodeAdornmentClicked {
@@ -505,12 +557,14 @@ fn body(
     size: f32,
     color: Color32,
 ) {
-    let galley = ui.painter().layout(
+    let mut job = egui::text::LayoutJob::simple(
         text.to_owned(),
         FontId::proportional(size),
         color,
         r.width(),
     );
+    job.halign = egui::Align::Center;
+    let galley = ui.painter().layout_job(job);
     let rect = Rect::from_center_size(r.center(), galley.size());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     nc.selectable_text(&mut child, galley);
@@ -625,7 +679,7 @@ mod tests {
             .unwrap()
             .id;
         scene.review.fold(tree, root);
-        assert!(tree.store.graph().nodes[&root].collapsed);
+        assert!(tree.canvas.engine.view().is_collapsed(root));
         let camera = jellyflow::ViewportTransform::new(CanvasPoint::new(43., 19.), 1.2).unwrap();
         tree.canvas.engine.set_viewport(camera);
         for (i, view) in ResearchArchetype::ALL
@@ -642,7 +696,7 @@ mod tests {
             frame(&mut scene, &ctx, i as f64 + 1.);
         }
         let tree = &scene.diagrams[ExtractionTree as usize];
-        assert!(tree.store.graph().nodes[&root].collapsed);
+        assert!(tree.canvas.engine.view().is_collapsed(root));
         assert_eq!(tree.canvas.engine.viewport(), camera);
     }
 

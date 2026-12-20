@@ -12,16 +12,15 @@ mod showcase;
 use std::collections::BTreeSet;
 
 use egui::{
-    Align2, Color32, Context, FontId, Key, Order, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Align2, Color32, Context, FontId, Key, Order, Rect, RichText, Sense, Stroke, StrokeKind,
     TextEdit, Ui, pos2, vec2,
 };
 use jellyflow::{
     ApplyOutcome, BranchLayoutMode, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile,
-    CanvasRect, CanvasSize, CanvasView, ContextMenuRequest, DropCommitOutcome, DropIntent,
-    DropMergeMode, DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
-    GraphChange, GraphPolicy, GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod,
-    NodeSizing, RevealOptions, RevealRestore, TextDragPolicy, ViewInsets, ViewRect, ViewSize,
-    ViewportBookmark, ViewportTransition,
+    CanvasSize, CanvasView, DropCommitOutcome, DropIntent, DropMergeMode, DropPreview, DropRequest,
+    Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, GraphPolicy, GraphSource,
+    GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, RevealOptions,
+    RevealRestore, TextDragPolicy, ViewSize, ViewportBookmark, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
@@ -187,35 +186,28 @@ impl StudyLayoutMode {
     }
 }
 
-// Reserve the cheaper strip around the bottom-right overview for this move only.
-fn fit_content_avoiding_panel(
-    bounds: CanvasRect,
-    viewport: ViewSize,
-    base: ViewInsets,
-    panel: Option<ViewRect>,
-    padding: f32,
-) -> ViewInsets {
-    let Some(panel) = panel else {
-        return base.expanded(padding);
-    };
-    let mut right = base;
-    right.right = right.right.max(viewport.width - panel.origin.x);
-    let mut bottom = base;
-    bottom.bottom = bottom.bottom.max(viewport.height - panel.origin.y);
-    let zoom = |insets: ViewInsets| {
-        insets
-            .expanded(padding)
-            .inset_rect(viewport)
-            .map_or(0., |safe| {
-                (safe.size.width / bounds.size.width).min(safe.size.height / bounds.size.height)
-            })
-    };
-    if zoom(right) > zoom(bottom) {
-        right
-    } else {
-        bottom
-    }
-    .expanded(padding)
+#[derive(PartialEq)]
+enum RenamePhase {
+    Pending,
+    Active,
+    Suspended,
+}
+
+struct Rename {
+    target: NodeId,
+    document: jellyflow::DocumentKey,
+    draft: String,
+    baseline: String,
+    phase: RenamePhase,
+    needs_focus: bool,
+}
+
+struct FilterKey {
+    query: String,
+    tag: Option<String>,
+    document: jellyflow::DocumentKey,
+    topology: u64,
+    content: u64,
 }
 
 pub struct StudyScene {
@@ -228,16 +220,16 @@ pub struct StudyScene {
     topics: bool,
     viewport_size: ViewSize,
     reveal_return: Option<RevealRestore>,
-    pending_rename: Option<NodeId>,
+    rename: Option<Rename>,
+    filter_key: Option<FilterKey>,
     theme_layout_pending: bool,
     pub layout_mode: StudyLayoutMode,
     pub search_query: String,
     pub active_tag: Option<String>,
     pub bookmarks: Vec<ViewportBookmark>,
     pub status: String,
-    rename_draft: String,
-    rename_needs_focus: bool,
-    context_menu: Option<(ContextMenuRequest, Pos2)>,
+
+    context_menu: Option<crate::CanvasMenu>,
     settle_pass: u8,
     spawn_counter: u32,
     collector: Option<CollectorTarget>,
@@ -295,14 +287,14 @@ impl StudyScene {
             palette: Default::default(),
             viewport_size: ViewSize::default(),
             reveal_return: None,
-            pending_rename: None,
+            rename: None,
+            filter_key: None,
             layout_mode: StudyLayoutMode::Bilateral,
             search_query: String::new(),
             active_tag: None,
             bookmarks: Vec::new(),
             status: "Enter adds a sibling, Tab adds a child, Shift+Tab outdents. F2 renames a card. Alt-drop to merge.".to_owned(),
-            rename_draft: String::new(),
-            rename_needs_focus: false,
+
             context_menu: None,
             settle_pass: if topics { 2 } else { 0 },
             spawn_counter: 0,
@@ -348,8 +340,8 @@ impl StudyScene {
         // Take a full measurement pass even when the previous theme fitted at compact zoom.
         profile.scene.compact_zoom = None;
         profile.scene.overview_zoom = None;
-        self.pending_rename = None;
-        self.rename_needs_focus = false;
+        self.cancel_rename();
+        self.reveal_return = None;
         shared::reset_theme(&mut self.canvas.engine, &self.store, profile);
         if self.topics {
             self.canvas.set_editing_node(None);
@@ -394,6 +386,24 @@ impl StudyScene {
     }
 
     fn refresh_emphasis(&mut self) {
+        let document = self.store.document_key();
+        let rev = self.store.revisions();
+        if self.filter_key.as_ref().is_some_and(|k| {
+            k.query == self.search_query
+                && k.tag == self.active_tag
+                && k.document == document
+                && k.topology == rev.topology
+                && k.content == rev.content
+        }) {
+            return;
+        }
+        self.filter_key = Some(FilterKey {
+            query: self.search_query.clone(),
+            tag: self.active_tag.clone(),
+            document,
+            topology: rev.topology,
+            content: rev.content,
+        });
         let q = self.search_query.trim().to_ascii_lowercase();
         if q.is_empty() && self.active_tag.is_none() {
             self.canvas.set_emphasis_mode(EmphasisMode::None);
@@ -422,6 +432,7 @@ impl StudyScene {
     }
 
     pub(crate) fn apply_layout(&mut self, mode: StudyLayoutMode) {
+        self.reveal_return = None;
         let switching_theme = std::mem::take(&mut self.theme_layout_pending);
         self.layout_mode = mode;
         let mut profile = *self.canvas.engine.profile();
@@ -446,18 +457,14 @@ impl StudyScene {
     }
 
     fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
+        self.reveal_return = None;
+        self.canvas.engine.sync(&self.store);
         if let Some(bounds) = self.canvas.engine.view().content_bounds(&self.store, false) {
-            let insets = fit_content_avoiding_panel(
+            self.canvas.engine.fit_bounds_avoiding_panel(
                 bounds,
                 self.viewport_size,
-                self.canvas.engine.profile().camera.safe_insets,
                 self.canvas.minimap_bounds(),
                 padding,
-            );
-            self.canvas.engine.fit_bounds_with_insets(
-                bounds,
-                self.viewport_size,
-                insets,
                 transition,
             );
         }
@@ -477,7 +484,22 @@ impl StudyScene {
                 Some(ViewportTransition::FAST),
             ) && (plan.moved || !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root)
             {
-                self.reveal_return = Some(plan.restore);
+                if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
+                    self.refresh_fold_layout();
+                    self.canvas.reveal_node(
+                        &self.store,
+                        node,
+                        RevealOptions::default(),
+                        Some(ViewportTransition::FAST),
+                    );
+                }
+                if !self
+                    .reveal_return
+                    .as_mut()
+                    .is_some_and(|previous| previous.merge(&plan.restore))
+                {
+                    self.reveal_return = Some(plan.restore);
+                }
             }
             return;
         }
@@ -500,36 +522,78 @@ impl StudyScene {
         }
     }
 
+    pub(crate) fn cancel_rename(&mut self) {
+        self.rename = None;
+        self.canvas.set_editing_node(None);
+    }
+
     fn start_rename(&mut self, node: NodeId) {
-        if let Some(n) = self.store.graph().nodes.get(&node)
-            && !n.data.is_frame
-            && !n.is_container
+        let Some(card) = self.store.graph().nodes.get(&node) else {
+            return;
+        };
+        if card.data.is_frame || card.is_container {
+            return;
+        }
+        if let Some(session) = &self.rename
+            && session.draft != session.baseline
         {
-            self.rename_draft = n.data.title.clone();
-            self.reveal_node(node, true);
-            if self.canvas.engine.is_viewport_moving() {
-                self.pending_rename = Some(node);
-                return;
-            }
-            self.pending_rename = None;
-            self.rename_needs_focus = true;
+            self.status = "Finish the current rename first.".into();
+            return;
+        }
+        self.rename = Some(Rename {
+            target: node,
+            document: self.store.document_key(),
+            draft: card.data.title.clone(),
+            baseline: card.data.title.clone(),
+            phase: RenamePhase::Pending,
+            needs_focus: true,
+        });
+        self.reveal_node(node, true);
+        self.promote_rename();
+    }
+
+    fn promote_rename(&mut self) {
+        if self.canvas.engine.is_viewport_moving() {
+            return;
+        }
+        let full = self.lod() == NodeLod::Full;
+        let Some(session) = &mut self.rename else {
+            return;
+        };
+        if session.phase != RenamePhase::Pending {
+            return;
+        }
+        let node = session.target;
+        if full
+            && session.document == self.store.document_key()
+            && self.canvas.engine.view().is_node_effectively_visible(node)
+            && let Some(card) = self.store.graph().nodes.get(&node)
+        {
+            session.draft.clone_from(&card.data.title);
+            session.baseline.clone_from(&session.draft);
+            session.phase = RenamePhase::Active;
             self.canvas.set_editing_node(Some(node));
+        } else {
+            self.cancel_rename();
         }
     }
 
     fn commit_rename(&mut self, commit: bool, painter: &egui::Painter) {
-        let Some(node) = self.canvas.editing_node() else {
+        let Some(session) = self.rename.take() else {
             return;
         };
         self.canvas.set_editing_node(None);
-        self.rename_needs_focus = false;
-        let Some(card) = self.store.graph().nodes.get(&node) else {
-            return;
-        };
-        let next = self.rename_draft.trim();
-        if !commit || next.is_empty() || next == card.data.title {
+        let node = session.target;
+        let next = session.draft.trim();
+        if !commit || next.is_empty() || next == session.baseline {
             return;
         }
+        let Some(card) = self.store.graph().nodes.get(&node).filter(|n| {
+            session.document == self.store.document_key() && n.data.title == session.baseline
+        }) else {
+            self.status = "The card changed during rename. Rename canceled.".into();
+            return;
+        };
 
         let style = styles::node_style(&self.palette, &self.theme, &self.store, node);
         let mut geometry = LayoutGeometry::sizes_from_view(self.canvas.engine.view());
@@ -646,15 +710,15 @@ impl StudyScene {
             {
                 self.cycle_connector();
             }
-            if ui.button("Undo").clicked() && self.store.undo() {
-                self.canvas.engine.sync(&self.store);
-                self.refresh_fold_layout();
-                self.status = "Undo".to_owned();
-            }
-            if ui.button("Redo").clicked() && self.store.redo() {
-                self.canvas.engine.sync(&self.store);
-                self.refresh_fold_layout();
-                self.status = "Redo".to_owned();
+            for (label, redo) in [("Undo", false), ("Redo", true)] {
+                if ui.button(label).clicked() {
+                    self.cancel_rename();
+                    if if redo { self.store.redo() } else { self.store.undo() } {
+                        self.canvas.engine.sync(&self.store);
+                        self.refresh_fold_layout();
+                        self.status = label.into();
+                    }
+                }
             }
             if ui.button("Fit").clicked() {
                 self.fit_layout(48.0, Some(ViewportTransition::millis(220)));
@@ -665,6 +729,7 @@ impl StudyScene {
                     .on_hover_text("Camera Back (Alt+Left)")
                     .clicked()
                 {
+                    self.reveal_return = None;
                     self.canvas
                         .navigate_back(Some(ViewportTransition::millis(220)));
                 }
@@ -675,6 +740,7 @@ impl StudyScene {
                     .on_hover_text("Camera Forward (Alt+Right)")
                     .clicked()
                 {
+                    self.reveal_return = None;
                     self.canvas
                         .navigate_forward(Some(ViewportTransition::millis(220)));
                 }
@@ -688,6 +754,7 @@ impl StudyScene {
             if let Some(bm) = self.bookmarks.last().cloned()
                 && ui.button(format!("Jump {}", bm.name)).clicked()
             {
+                self.reveal_return = None;
                 self.canvas.restore_bookmark(
                     &self.store,
                     &bm,
@@ -739,6 +806,7 @@ impl StudyScene {
     }
 
     pub(crate) fn render_canvas(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
+        crate::CanvasMenu::before_canvas(&mut self.context_menu, ctx, &self.store);
         let available = ui.available_size();
         let size = ViewSize::new(available.x, available.y);
         let resized = self.viewport_size != size;
@@ -746,26 +814,41 @@ impl StudyScene {
         if self.topics && resized && size.is_positive_finite() {
             self.fit_topics(None);
         }
-        if !self.canvas.engine.is_viewport_moving()
-            && let Some(node) = self.pending_rename.take()
-            && self.lod() == NodeLod::Full
-            && self.canvas.engine.view().is_node_effectively_visible(node)
+        self.refresh_emphasis();
+        let escape = || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|s| s.phase != RenamePhase::Active)
+            && escape()
         {
-            self.rename_needs_focus = true;
-            self.canvas.set_editing_node(Some(node));
+            self.cancel_rename();
         }
-        if !self.topics
-            && !self.canvas.engine.has_active_gesture()
+        self.promote_rename();
+        if !self.canvas.engine.has_active_gesture()
             && !self.canvas.has_text_selection(ctx)
-            && self.canvas.editing_node().is_none()
+            && self.rename.is_none()
             && self.context_menu.is_none()
             && self.canvas.active_external_drag().is_none()
-            && self.reveal_return.is_some()
             && ctx.memory(|m| m.focused().is_none() || m.has_focus(ui.next_auto_id()))
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-            && let Some(restore) = self.reveal_return.take()
         {
-            self.canvas.restore_reveal(&self.store, &restore, None);
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Num0)
+            }) {
+                self.fit_layout(48., Some(ViewportTransition::FAST));
+            }
+            if self.reveal_return.is_some() && escape() {
+                let restore = self.reveal_return.take().unwrap();
+                self.canvas.restore_reveal(&self.store, &restore, None);
+                self.refresh_fold_layout();
+            } else if (self.active_tag.is_some() || !self.search_query.is_empty()) && escape() {
+                self.active_tag = None;
+                self.search_query.clear();
+                self.refresh_emphasis();
+            } else if self.canvas.engine.view().focus_root().is_some() && escape() {
+                self.canvas.set_focus_root(&self.store, None);
+                self.refresh_fold_layout();
+            }
         }
         let composing = self.handle_keys(ctx, ui.next_auto_id());
         let drop_target = if self.canvas.engine.captured_button().is_some()
@@ -784,13 +867,12 @@ impl StudyScene {
         let dark = self.dark;
         let active_tag = self.active_tag.clone();
         let mut clicked_tag: Option<String> = None;
+        let mut hovered_fold = None;
         let mut clicked_fold: Option<NodeId> = None;
         let mut rename_commit: Option<bool> = None;
         let mut editor_mounted = false;
         let mut overlay_action: Option<StudyOverlayAction> = None;
-        let mut rename_draft = self.rename_draft.clone();
-        let mut rename_needs_focus = self.rename_needs_focus;
-
+        let mut rename = self.rename.take();
         let mut draw_node = |ui: &mut Ui, store: &StudyStore, nc: &mut NodeRenderContext<'_>| {
             let Some(node) = store.graph().nodes.get(&nc.item.id) else {
                 return;
@@ -859,21 +941,24 @@ impl StudyScene {
             .gamma_multiply(alpha);
             let title_size = (style.font_size_px * zoom).max(5.0);
             let mut edit_title = |ui: &mut Ui, nc: &mut NodeRenderContext<'_>, rect: Rect| {
+                let Some(session) = rename.as_mut().filter(|s| s.target == nc.id()) else {
+                    return;
+                };
                 let edit = ui.put(
                     rect,
-                    TextEdit::singleline(&mut rename_draft)
+                    TextEdit::singleline(&mut session.draft)
                         .font(FontId::proportional(title_size.max(10.0)))
                         .desired_width(rect.width()),
                 );
                 nc.nodrag_response(&edit);
                 if !ui.is_sizing_pass() {
                     editor_mounted = true;
-                    if rename_needs_focus {
+                    if session.needs_focus {
                         edit.request_focus();
-                        rename_needs_focus = false;
+                        session.needs_focus = false;
                     } else if edit.lost_focus() && composing {
                         edit.request_focus();
-                        rename_needs_focus = true;
+                        session.needs_focus = true;
                     } else if !edit.has_focus() && !composing {
                         rename_commit = Some(!ui.input(|i| i.key_pressed(Key::Escape)));
                     } else if !composing && ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -959,22 +1044,25 @@ impl StudyScene {
                         .galley(content.center() - title.size() * 0.5, title, text_col);
                 }
                 if fold {
+                    let hidden = nc
+                        .item
+                        .collapsed
+                        .then_some(nc.item.collapsed_descendant_count);
+                    let width = if hidden.is_some() { 26. } else { 17. };
                     let center = pos2(rect.right() - pad.x - 7.0 * zoom, rect.center().y);
-                    let hit = Rect::from_center_size(center, vec2(18., 18.) * zoom);
+                    let hit = Rect::from_center_size(center, vec2(width, 17.) * zoom);
                     let response = ui.interact(hit, ui.scope_id().with("fold"), Sense::click());
                     nc.nodrag_response(&response);
-                    ui.painter().circle_filled(
-                        center,
-                        7.0 * zoom,
-                        text_col.gamma_multiply(if response.hovered() { 0.25 } else { 0.10 }),
-                    );
-                    ui.painter().text(
-                        center,
-                        Align2::CENTER_CENTER,
-                        if nc.item.collapsed { "+" } else { "−" },
-                        FontId::proportional(12.0 * zoom),
-                        text_col,
-                    );
+                    if response.hovered() {
+                        hovered_fold = Some((nc.id(), hit));
+                    }
+                    ui.painter().add(crate::fold_mark(
+                        ui.painter(),
+                        hit,
+                        accent,
+                        hidden,
+                        response.hovered(),
+                    ));
                     if response.clicked() {
                         clicked_fold = Some(nc.id());
                     }
@@ -1005,13 +1093,6 @@ impl StudyScene {
                         Stroke::new(if nc.item.selected { 1.8 } else { 1.0 }, border_col),
                         StrokeKind::Inside,
                     );
-                    // Inset rounded pill stripe stays cleanly inside compact card rounded corners.
-                    let pill = Rect::from_min_size(
-                        rect.left_top() + vec2(4.0, rect.height() * 0.2),
-                        vec2(3.0, (rect.height() * 0.6).max(4.0)),
-                    );
-                    ui.painter()
-                        .rect_filled(pill, 2, accent.gamma_multiply(alpha));
                     ui.painter().text(
                         pos2(rect.left() + 11.0, rect.center().y),
                         Align2::LEFT_CENTER,
@@ -1133,30 +1214,26 @@ impl StudyScene {
                                 if nc.item.collapsed_descendant_count > 0
                                     || nc.has_branch_children()
                                 {
-                                    let collapsed = nc.item.collapsed_descendant_count > 0;
-                                    let label = if collapsed {
-                                        format!("+{} folded", nc.item.collapsed_descendant_count)
-                                    } else {
-                                        "− Fold".to_owned()
-                                    };
-                                    let fold_btn = egui::Button::new(
-                                        RichText::new(label).size((9.0 * zoom).max(5.0)).color(
-                                            if collapsed {
-                                                Color32::WHITE
-                                            } else {
-                                                color(theme.palette.text_secondary)
-                                            },
-                                        ),
-                                    )
-                                    .fill(if collapsed {
-                                        accent
-                                    } else if dark {
-                                        Color32::from_rgb(46, 52, 66)
-                                    } else {
-                                        Color32::from_rgb(236, 240, 248)
-                                    });
-                                    let fold_resp = ui.add(fold_btn);
+                                    let hidden = nc
+                                        .item
+                                        .collapsed
+                                        .then_some(nc.item.collapsed_descendant_count);
+                                    let width = if hidden.is_some() { 32. } else { 18. };
+                                    let (hit, fold_resp) = ui.allocate_exact_size(
+                                        vec2(width, 18.) * zoom,
+                                        Sense::click(),
+                                    );
                                     nc.nodrag_response(&fold_resp);
+                                    if fold_resp.hovered() {
+                                        hovered_fold = Some((nc.id(), hit));
+                                    }
+                                    ui.painter().add(crate::fold_mark(
+                                        ui.painter(),
+                                        hit,
+                                        accent,
+                                        hidden,
+                                        fold_resp.hovered(),
+                                    ));
                                     if fold_resp.clicked() {
                                         clicked_fold = Some(nc.item.id);
                                     }
@@ -1285,9 +1362,7 @@ impl StudyScene {
             self.canvas.select_node(&self.store, Some(id));
             self.status = "Added a reading note.".into();
         }
-        self.rename_draft = rename_draft;
-        self.rename_needs_focus = rename_needs_focus;
-
+        self.rename = rename;
         if self.theme_layout_pending {
             self.settle_pass = 2;
             self.apply_layout(self.layout_mode);
@@ -1315,14 +1390,26 @@ impl StudyScene {
             }
         }
 
-        if let Some(commit) = rename_commit {
-            self.commit_rename(commit, ui.painter());
-            if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
-                resp.response.request_focus();
+        // The adapter may clear editing_node before the old TextEdit gets a blur pass.
+        // Defer blur while the pointer is down so toolbar history wins on release.
+        if let Some(session) = &mut self.rename
+            && session.phase != RenamePhase::Pending
+        {
+            let blurred = !editor_mounted
+                || self.canvas.editing_node() != Some(session.target)
+                || session.phase == RenamePhase::Suspended;
+            if let Some(commit) = rename_commit.or_else(|| blurred.then_some(true)) {
+                if commit && ctx.input(|i| i.pointer.any_down()) {
+                    session.phase = RenamePhase::Suspended;
+                    self.canvas.set_editing_node(None);
+                } else {
+                    self.commit_rename(commit, ui.painter());
+                    if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
+                        resp.response.request_focus();
+                    }
+                    ctx.request_discard("Finish inline edit");
+                }
             }
-            ctx.request_discard("Finish inline edit");
-        } else if !editor_mounted && self.canvas.editing_node().is_some() {
-            self.commit_rename(false, ui.painter());
         }
         if let Some(tag) = clicked_tag {
             self.active_tag = if self.active_tag.as_deref() == Some(tag.as_str()) {
@@ -1331,6 +1418,9 @@ impl StudyScene {
                 Some(tag)
             };
             self.refresh_emphasis();
+        }
+        if let Some((id, rect)) = hovered_fold {
+            crate::fold_tooltip(ui, self.canvas.engine.view(), id, rect);
         }
         if let Some(nid) = clicked_fold {
             self.toggle_fold(nid);
@@ -1355,6 +1445,14 @@ impl StudyScene {
         }
         for event in &resp.events {
             match event {
+                CanvasEvent::ViewportChanged {
+                    origin: jellyflow::ChangeOrigin::User,
+                    ..
+                }
+                | CanvasEvent::SelectionChanged {
+                    origin: jellyflow::ChangeOrigin::User,
+                    ..
+                } => self.reveal_return = None,
                 CanvasEvent::EditRequested(node) | CanvasEvent::NodeDoubleClicked { node, .. } => {
                     self.start_rename(*node);
                     ctx.request_discard("Mount inline editor");
@@ -1404,17 +1502,20 @@ impl StudyScene {
                 })
                 .inner;
             if clicked {
-                self.canvas
-                    .back_to_content(&self.store, 46.0, Some(ViewportTransition::FAST));
+                self.fit_layout(46.0, Some(ViewportTransition::FAST));
             }
         }
         if let Some(menu) = resp.context_menu() {
             let pos = resp.response.rect.min + vec2(menu.view_pos.x, menu.view_pos.y);
-            self.context_menu = Some((menu, pos));
+            self.context_menu = Some(crate::CanvasMenu::open(&self.store, menu, pos));
         }
 
         // Right-click context menu popup.
-        if let Some((menu, pos)) = self.context_menu {
+        self.context_menu = self.context_menu.filter(|m| m.valid(&self.store));
+        if let Some(crate::CanvasMenu {
+            request: menu, pos, ..
+        }) = self.context_menu
+        {
             let mut close = false;
             egui::Area::new(ui.make_persistent_id("study-context-menu"))
                 .order(Order::Foreground)
@@ -1426,15 +1527,17 @@ impl StudyScene {
                             HitTarget::Node(nid)
                             | HitTarget::Resize(nid, _)
                             | HitTarget::Connect(nid, _) => {
-                                if ui.button("Rename (F2)").clicked() {
+                                let card = &self.store.graph().nodes[&nid];
+                                let editable = !card.is_container && !card.data.is_frame;
+                                if editable && ui.button("Rename (F2)").clicked() {
                                     self.start_rename(nid);
                                     close = true;
                                 }
-                                if ui.button("Toggle Fold (F)").clicked() {
+                                if editable && ui.button("Toggle Fold (F)").clicked() {
                                     self.toggle_fold(nid);
                                     close = true;
                                 }
-                                if ui.button("Focus Subtree").clicked() {
+                                if editable && ui.button("Focus Subtree").clicked() {
                                     self.canvas.set_focus_root(&self.store, Some(nid));
                                     self.refresh_fold_layout();
                                     self.fit_layout(48.0, Some(ViewportTransition::millis(220)));
@@ -1488,10 +1591,11 @@ impl StudyScene {
                         }
                     });
                 });
-            if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if close {
                 self.context_menu = None;
             }
         }
+        self.refresh_emphasis();
         if self.canvas.engine.needs_tick() {
             ctx.request_repaint();
         }

@@ -1,7 +1,7 @@
 //! Set JELLYFLOW_STYLES_PNG to export the four headless Study canvases.
 use super::*;
 use crate::mindmap::topic;
-use egui::{RawInput, TextureId, epaint::Primitive};
+use egui::{Pos2, RawInput, TextureId, epaint::Primitive};
 use jellyflow::{BranchConnectorStyle, BranchSummary, ViewportTransform};
 
 const WIDTH: usize = 1024;

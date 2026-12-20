@@ -1,7 +1,7 @@
 //! Compact topic editor built on the Study canvas and its mindmap commands.
 use std::collections::{BTreeSet, VecDeque};
 
-use egui::{Context, Key, Ui};
+use egui::{Context, Key, Modifiers, Ui};
 use jellyflow::{
     BranchConnectorStyle, BranchSide, BranchSummary, Edge, EdgeRoute, GraphRevisions, NodeId,
     ViewportTransition,
@@ -128,6 +128,7 @@ impl MindmapScene {
     }
 
     fn history(&mut self, redo: bool) {
+        self.editor.cancel_rename();
         let entry = if redo {
             self.redo.pop()
         } else {
@@ -348,8 +349,15 @@ impl MindmapScene {
         let toolbar_edit = self.record();
         if self.editor.canvas.editing_node().is_none()
             && ctx.memory(|m| m.has_focus(ui.next_auto_id()))
-            && let Some(redo) = ctx.input(|i| {
-                (i.modifiers.command && i.key_pressed(Key::Z)).then_some(i.modifiers.shift)
+            && let Some(redo) = ctx.input_mut(|i| {
+                // Match the more specific shortcut first. egui ignores extra Shift on Z.
+                if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                    || i.consume_key(Modifiers::COMMAND, Key::Y)
+                {
+                    Some(true)
+                } else {
+                    i.consume_key(Modifiers::COMMAND, Key::Z).then_some(false)
+                }
             })
         {
             self.history(redo);
@@ -407,6 +415,34 @@ mod tests {
             modifiers,
         });
         step(scene, ctx, events.into());
+    }
+
+    #[test]
+    fn history_keys_move_exactly_one_edit_between_stacks() {
+        let ctx = Context::default();
+        let mut scene = MindmapScene::new();
+        step(&mut scene, &ctx, vec![]);
+        let root = id(&scene, "Blue planet");
+        for title in ["First", "Second"] {
+            scene
+                .editor
+                .store
+                .update_node_data(root, |c| c.title = title.into())
+                .unwrap();
+            step(&mut scene, &ctx, vec![]);
+        }
+        for (key, modifiers) in [
+            (Key::Z, Modifiers::COMMAND | Modifiers::SHIFT),
+            (Key::Y, Modifiers::COMMAND),
+        ] {
+            press(&mut scene, &ctx, Key::Z, Modifiers::COMMAND);
+            assert_eq!(scene.editor.store.graph().nodes[&root].data.title, "First");
+            assert_eq!((scene.undo.len(), scene.redo.len()), (1, 1));
+            assert!(scene.editor.store.can_redo());
+            press(&mut scene, &ctx, key, modifiers);
+            assert_eq!(scene.editor.store.graph().nodes[&root].data.title, "Second");
+            assert_eq!((scene.undo.len(), scene.redo.len()), (2, 0));
+        }
     }
 
     #[test]
