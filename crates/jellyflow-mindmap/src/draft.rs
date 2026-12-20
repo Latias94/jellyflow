@@ -14,7 +14,6 @@ use std::collections::BTreeSet;
 type SummaryIndex = FxHashMap<NodeId, BTreeSet<NodeId>>;
 
 #[cfg(test)]
-#[path = "../tests/oracle_regressions/draft.rs"]
 mod tests;
 
 fn summary_owners(indexed: bool, visit: impl FnOnce(&mut dyn FnMut(NodeId))) -> BTreeSet<NodeId> {

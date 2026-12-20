@@ -16,6 +16,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 type Result<T> = std::result::Result<T, Error>;
 
+mod wrap;
+
 /// Prepare a replayable edit without creating payloads or changing the graph.
 pub fn plan_mindmap_command(
     source: &dyn GraphSource,
@@ -35,10 +37,10 @@ pub(crate) fn plan_with_factory<T>(
     command: &Command,
     mut make: impl FnMut(&PendingNodeSpec) -> T,
 ) -> Result<(MindmapPlan, Vec<T>)> {
-    let (draft, mut plan) = prepare(source, policy, geometry, scratch, command)?;
+    let (mut draft, mut plan) = prepare(source, policy, geometry, scratch, command)?;
     let nodes = plan.create_nodes.iter().map(|p| make(&p.spec)).collect();
     finish(
-        &draft,
+        &mut draft,
         policy,
         document_sizes(geometry),
         scratch,
@@ -231,6 +233,11 @@ pub(crate) fn prepare<'a>(
                 e.insert(new_node, *anchor, *side, Slot::First)?;
             }
         }
+        Command::WrapSelection {
+            targets,
+            parent,
+            side,
+        } => e.wrap(targets, parent, *side)?,
         Command::AddSummary {
             parent,
             targets,
@@ -1009,7 +1016,7 @@ pub(crate) fn document_sizes(geometry: &LayoutGeometry) -> LayoutGeometry {
 
 /// Convert the speculative edit into a complete, replayable transaction.
 pub(crate) fn finish(
-    source: &Draft<'_>,
+    source: &mut Draft<'_>,
     policy: &MindmapPolicy,
     sizes: LayoutGeometry,
     scratch: &mut LayoutScratch,
@@ -1047,21 +1054,22 @@ pub(crate) fn finish(
 }
 
 fn finish_layout(
-    source: &Draft<'_>,
+    source: &mut Draft<'_>,
     policy: &MindmapPolicy,
     mut sizes: LayoutGeometry,
     scratch: &mut LayoutScratch,
     command: &Command,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
+    for p in &plan.create_nodes {
+        sizes.node_sizes.insert(p.spec.id, p.spec.size_hint);
+    }
     if policy.reflow_anchor == ReflowAnchorPolicy::LocalSlackFirst
         && policy.reflow_scope == ReflowScopePolicy::Auto
-        && let Command::ReflowOnSizeChange { changed_nodes, .. } = command
-        && let [target] = changed_nodes.as_slice()
-        && plan.anchor_node == Some(*target)
         && let [root] = plan.affected_roots.as_slice()
+        && let Some(anchor) = plan.anchor_node
         && let Some(positions) =
-            crate::local_reflow::placements(source, policy, &sizes, *root, *target)
+            crate::local_reflow::placements(source, policy, &sizes, *root, anchor, command)
     {
         plan.used_local_slack = true;
         plan.preview_positions.extend(positions.iter().copied());
@@ -1085,9 +1093,6 @@ fn finish_layout(
             plan.anchor_node
         }
     };
-    for p in &plan.create_nodes {
-        sizes.node_sizes.insert(p.spec.id, p.spec.size_hint);
-    }
 
     let rebalance = matches!(
         command,
@@ -1104,15 +1109,26 @@ fn finish_layout(
     } else {
         BilateralBalancePolicy::KeepExistingSide
     };
-    let mut result = solve(
-        source,
-        policy,
-        sizes,
-        &plan.affected_roots,
-        anchor,
-        balance,
-        scratch,
-    )?;
+    let mut result = if let Command::WrapSelection { parent, .. } = command {
+        wrap::solve_at_selection(
+            source,
+            policy,
+            sizes,
+            &plan.affected_roots,
+            parent.id,
+            scratch,
+        )?
+    } else {
+        solve(
+            source,
+            policy,
+            sizes,
+            &plan.affected_roots,
+            anchor,
+            balance,
+            scratch,
+        )?
+    };
     let persist = policy.balance_on_first_attach || rebalance;
     if persist {
         for (&node, &side) in &result.resolved_sides {

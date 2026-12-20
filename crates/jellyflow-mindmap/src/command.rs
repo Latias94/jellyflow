@@ -183,9 +183,40 @@ pub enum MindmapCommand {
         node: NodeId,
         connector: Option<BranchConnectorStyle>,
     },
+    /// Create a parent for the selected branches in visual order, leaving
+    /// unselected freeform cards and independent trees in place.
+    WrapSelection {
+        targets: Vec<NodeId>,
+        parent: PendingNodeSpec,
+        side: Option<BranchSide>,
+    },
 }
 
 impl MindmapCommand {
+    /// Collect the topmost selected cards in default (top-to-bottom) reading order.
+    /// Planning revalidates the selection and uses the active layout's sibling axis.
+    /// An unspecified bilateral wing grows to the right to keep the group together.
+    /// Returns `None` for an empty or invalid selection, an existing parent ID, or a summary parent.
+    pub fn wrap_selection<S: GraphSource + ?Sized>(
+        source: &S,
+        targets: impl IntoIterator<Item = NodeId>,
+        parent: PendingNodeSpec,
+        side: Option<BranchSide>,
+    ) -> Option<Self> {
+        let targets = crate::ordering::wrap_roots(
+            source,
+            targets,
+            &parent,
+            MindmapPolicy::default().default_layout,
+        )
+        .ok()?;
+        Some(Self::WrapSelection {
+            targets,
+            parent,
+            side,
+        })
+    }
+
     /// Summarize ordinary siblings in document order with a fresh, default-sized card.
     /// The planner checks contiguity and wing membership against the full document.
     pub fn add_summary_from_selection<S: GraphSource + ?Sized>(
