@@ -6,7 +6,6 @@ mod input;
 mod viewport;
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,8 +13,8 @@ use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, ChangeOrigin,
     CommitError, ContextMenuRequest, CursorHint, DocumentKey, DropCommitOutcome, DropIntent,
     DropPreview, DropRequest, EmphasisMode, GraphCommandTarget, InputBindings, InputPreset,
-    InteractionPresentation, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewSize,
-    ViewportBookmark, ViewportTransform, WireDrop,
+    InteractionPresentation, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect,
+    ViewSize, ViewportSettleTracker, ViewportTransform, WireDrop,
 };
 use rustc_hash::FxHashMap;
 
@@ -96,21 +95,24 @@ pub enum FlowCanvasEvent {
     },
 }
 
-const DEFAULT_VIEWPORT_SETTLE_DELAY: Duration = Duration::from_millis(150);
-
-type MeasuredPorts = Rc<RefCell<FxHashMap<NodeId, Vec<jellyflow::PortId>>>>;
-
-struct CancelledImperativeDrag {
-    id: String,
-    awaiting_release: bool,
+// Native release runs after GPUI's drop callback. Imperative release can precede blur.
+#[derive(Default)]
+enum DragHost {
+    #[default]
+    Idle,
+    Native,
+    NativeCancelled,
+    Imperative {
+        id: String,
+        started_focused: bool,
+    },
+    ImperativeCancelled(String),
 }
 
-struct ActiveExternalDrag {
-    id: String,
-    document: DocumentKey,
-    inside_viewport: bool,
-    native_drag: bool,
-    started_focused: bool,
+impl DragHost {
+    fn native(&self) -> bool {
+        matches!(self, Self::Native | Self::NativeCancelled)
+    }
 }
 
 /// Unstyled, retained GPUI canvas wrapping [`CanvasEngine`].
@@ -140,23 +142,19 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     focus_before_press: Option<FocusHandle>,
     press_over_child: Rc<Cell<bool>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
-    last_viewport_size: Rc<Cell<ViewSize>>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
-    measured_ports: MeasuredPorts,
     tick_scheduled: Rc<Cell<bool>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
     input_started_at: Instant,
-    viewport_settle_delay: Duration,
+    viewport_settle: ViewportSettleTracker,
     viewport_settle_task: Option<Task<()>>,
-    viewport_dirty: bool,
-    was_viewport_moving: bool,
-    active_external_drag: Option<ActiveExternalDrag>,
-    suppressed_external_drag_id: Option<String>,
-    cancelled_imperative_drag: Option<CancelledImperativeDrag>,
+    viewport_settle_generation: u64,
+    external_drag: jellyflow::ExternalDragSession<String>,
+    drag_host: DragHost,
+    hovered_payload: Option<String>,
     cursor: CursorHint,
-    bookmarks: BTreeMap<String, ViewportBookmark>,
     _source_subscription: Subscription,
     window_subscriptions: Vec<Subscription>,
 }
@@ -207,23 +205,19 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             focus_before_press: None,
             press_over_child: Rc::new(Cell::new(false)),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
-            last_viewport_size: Rc::new(Cell::new(ViewSize::default())),
             mounted_nodes: Rc::new(RefCell::new(Vec::new())),
-            measured_ports: Rc::default(),
             tick_scheduled: Rc::new(Cell::new(false)),
             edge_anim_scheduled: Rc::new(Cell::new(false)),
             edge_anim_phase: Rc::new(Cell::new(0.0)),
             last_edge_anim_at: Rc::new(Cell::new(None)),
             input_started_at: cx.background_executor().now(),
-            viewport_settle_delay: DEFAULT_VIEWPORT_SETTLE_DELAY,
+            viewport_settle: ViewportSettleTracker::default(),
             viewport_settle_task: None,
-            viewport_dirty: false,
-            was_viewport_moving: false,
-            active_external_drag: None,
-            suppressed_external_drag_id: None,
-            cancelled_imperative_drag: None,
+            viewport_settle_generation: 0,
+            external_drag: jellyflow::ExternalDragSession::new(),
+            drag_host: DragHost::Idle,
+            hovered_payload: None,
             cursor: CursorHint::Default,
-            bookmarks: BTreeMap::new(),
             _source_subscription: source_subscription,
             window_subscriptions: Vec::new(),
         }
@@ -558,10 +552,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Returns the identifier of the active external drag hovering this canvas, if any.
     #[must_use]
     pub fn active_external_drag_id(&self) -> Option<&str> {
-        self.active_external_drag
-            .as_ref()
-            .filter(|active| active.inside_viewport)
-            .map(|active| active.id.as_str())
+        self.hovered_payload.as_deref()
     }
 
     #[must_use]
@@ -585,7 +576,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) {
         f(&mut self.appearance);
         self.sync_minimap();
-        self.reconcile_viewport_settle(false, false, cx);
+        self.reconcile_viewport_settle(false, cx);
         cx.notify();
     }
 
@@ -618,17 +609,17 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// immediately (`0ms`) on completion regardless of this delay.
     #[must_use]
     pub fn with_viewport_settle_delay(mut self, delay: Duration) -> Self {
-        self.viewport_settle_delay = delay;
+        self.set_viewport_settle_delay(delay);
         self
     }
 
     pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
-        self.viewport_settle_delay = delay;
+        self.viewport_settle.set_delay_secs(delay.as_secs_f32());
     }
 
     #[must_use]
     pub const fn viewport_settle_delay(&self) -> Duration {
-        self.viewport_settle_delay
+        Self::settle_duration(self.viewport_settle.delay_secs())
     }
 
     /// Whether the canvas owns a pointer or an active gesture.
@@ -641,7 +632,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// settle window.
     #[must_use]
     pub fn is_viewport_moving(&self) -> bool {
-        self.engine.borrow().is_viewport_moving() || self.viewport_settle_task.is_some()
+        self.engine.borrow().is_viewport_moving() || self.viewport_settle.is_pending()
     }
 
     /// `true` while `LayoutAnimator` is interpolating node positions or container sizes.
@@ -669,26 +660,18 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .engine
             .borrow()
             .safe_viewport_rect(self.viewport_size());
-        let clamp = |v: f32, start: f32, extent: f32, item: f32| {
-            let space = (extent - item).max(0.0);
-            let margin = margin_px.max(0.0).min(space * 0.5);
-            start + (v - start).clamp(margin, (space - margin).max(margin))
-        };
-        ViewPoint::new(
-            clamp(pos.x, safe.origin.x, safe.size.width, size.width),
-            clamp(pos.y, safe.origin.y, safe.size.height, size.height),
-        )
+        safe.clamp_child(ViewRect::new(pos, size), margin_px).origin
     }
 
     // A frame or command can sync the engine before the source observer runs.
     fn sync_document(&mut self, cx: &App) -> DocumentKey {
         let document = self.source.read(cx).document_key();
         if self.last_document.replace(document) != Some(document) {
-            self.sync_external_drag_document(document);
+            // Engine sync cancels the old document's preview, including during prepaint.
+            let _ = self.external_drag.sync_document(document);
+            self.hovered_payload = None;
             self.engine.borrow_mut().sync(self.source.read(cx));
             self.graph_clipboard_at = None;
-            self.bookmarks.clear();
-            self.measured_ports.borrow_mut().clear();
             self.reset_viewport_settle_state();
         }
         document

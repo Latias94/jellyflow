@@ -17,17 +17,7 @@ use jellyflow::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Z-order layer for host-supplied world-space custom canvas drawing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum CanvasPaintLayer {
-    /// After the built-in background and grid, before backdrop containers (`z_index < 0`).
-    BehindBackdrop,
-    /// After backdrop containers, before edges and foreground nodes.
-    AboveBackdrop,
-    /// After foreground nodes and edge labels, before interaction overlays and minimap.
-    AboveForeground,
-}
+pub use jellyflow::{CanvasPaintLayer, StrokeCap};
 
 /// Frame context passed to a [`CanvasLayerPainter`] during painting.
 #[derive(Debug, Clone, PartialEq)]
@@ -576,16 +566,6 @@ where
         + 'static,
 {
     Rc::new(render)
-}
-
-/// End treatment for strokes, dashes and open arrows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum StrokeCap {
-    #[default]
-    Round,
-    Butt,
-    Square,
 }
 
 /// Additional stroke behind an edge. Width is added to the full stroke width.

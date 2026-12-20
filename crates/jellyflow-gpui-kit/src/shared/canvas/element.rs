@@ -12,16 +12,16 @@ use rustc_hash::FxHashMap;
 use crate::backend::{prelude::FluentBuilder as _, *};
 use crate::shared::node::PortRecorder;
 use crate::shared::paint::{
-    ResolvedEdgeStyles, edge_flags, paint_background_and_grid, paint_edges, paint_minimap,
-    paint_overlays, view_to_window,
+    ResolvedEdgeStyles, paint_background_and_grid, paint_edges, paint_minimap, paint_overlays,
+    view_to_window,
 };
 use crate::{
     CanvasAppearance, CanvasLayerPainter, CanvasPaintContext, CanvasPaintLayer,
     DropPreviewRenderContext, DropPreviewRenderer, EdgeHoverActionContext, EdgeHoverActionRenderer,
     EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyleResolver, EdgeStyleTarget,
-    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, MiniMapStyleResolver,
-    NodeHoverChromeContext, NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer,
-    SelectionOverlayContext, SelectionOverlayRenderer,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapStyleResolver, NodeHoverChromeContext,
+    NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer, SelectionOverlayContext,
+    SelectionOverlayRenderer,
 };
 
 use super::{FlowCanvas, FlowCanvasEvent};
@@ -65,6 +65,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
         }
         self.sync_document(cx);
         self.sync_reduce_motion(cx);
+        self.reconcile_viewport_settle(false, cx);
         self.ensure_tick_scheduled(window, cx);
 
         let viewport = FlowCanvasViewport {
@@ -84,19 +85,13 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             edge_style_resolver: self.edge_style_resolver.clone(),
             minimap_style_resolver: self.minimap_style_resolver.clone(),
             viewport_bounds: self.viewport_bounds.clone(),
-            last_viewport_size: self.last_viewport_size.clone(),
             mounted_nodes: self.mounted_nodes.clone(),
-            measured_ports: self.measured_ports.clone(),
             edge_anim_scheduled: self.edge_anim_scheduled.clone(),
             edge_anim_phase: self.edge_anim_phase.clone(),
             last_edge_anim_at: self.last_edge_anim_at.clone(),
             press_over_child: self.press_over_child.clone(),
-            viewport_settle_pending: self.viewport_settle_task.is_some(),
-            has_native_external_drag: self
-                .active_external_drag
-                .as_ref()
-                .is_some_and(|active| active.native_drag)
-                || self.suppressed_external_drag_id.is_some(),
+            viewport_settle_pending: self.viewport_settle.is_pending(),
+            has_native_external_drag: self.drag_host.native(),
         };
         div()
             .size_full()
@@ -146,9 +141,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     edge_style_resolver: Option<EdgeStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
-    last_viewport_size: Rc<Cell<ViewSize>>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
-    measured_ports: super::MeasuredPorts,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
@@ -205,15 +198,19 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         window: &mut Window,
         cx: &mut App,
     ) -> ViewportPrepaintState {
-        self.viewport_bounds.set(bounds);
+        let previous_size = self.viewport_bounds.replace(bounds).size;
         let size = ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
         sync_minimap_override(&mut self.engine.borrow_mut(), size, &self.appearance);
         if !size.is_positive_finite() {
             self.mounted_nodes.borrow_mut().clear();
             return ViewportPrepaintState::default();
         }
-        let previous_size = self.last_viewport_size.replace(size);
-        let viewport_resized = previous_size.is_positive_finite() && previous_size != size;
+        if previous_size != bounds.size {
+            let _ = self.canvas.update(cx, |canvas, cx| {
+                canvas.reconcile_viewport_settle(false, cx);
+                self.viewport_settle_pending = canvas.viewport_settle.is_pending();
+            });
+        }
         let mask = ContentMask { bounds };
         let (mount, selected_count, editing_node, port_compat) = {
             let mut engine = self.engine.borrow_mut();
@@ -226,16 +223,18 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                         port_compat.insert(id, valid);
                     }
                 };
-                // Only the fully indexed store guarantees efficient per-node traversal in
-                // the built-in sources. Plain graphs use the last canonical port snapshot.
-                let indexed = source.index_capabilities() == jellyflow::GraphIndexCapabilities::ALL;
-                let measured = self.measured_ports.borrow();
-                for node in mount.backdrop_nodes.iter().chain(&mount.foreground_nodes) {
-                    if indexed {
+                let nodes = mount.backdrop_nodes.iter().chain(&mount.foreground_nodes);
+                if source.index_capabilities().node_ports {
+                    for node in nodes {
                         source.for_each_node_port(node.id, &mut |port| check(port.id));
-                    } else if let Some(ports) = measured.get(&node.id) {
-                        ports.iter().copied().for_each(&mut check);
                     }
+                } else {
+                    let mounted: rustc_hash::FxHashSet<_> = nodes.map(|item| item.id).collect();
+                    source.for_each_port(&mut |port| {
+                        if mounted.contains(&port.node) {
+                            check(port.id);
+                        }
+                    });
                 }
             }
             (
@@ -355,46 +354,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             prepaint_node(item);
         }
 
-        let (mut frame, measurement_changed) = {
-            let mut engine = self.engine.borrow_mut();
-            let source = self.source.read(cx);
-            // Probe both previous and incoming IDs so removing the last port is observable.
-            // GraphSource has no bulk port iterator and a plain Graph scans all ports per node.
-            let mut recorded = self.measured_ports.borrow_mut();
-            let mut sizes = Vec::new();
-            let mut ports = FxHashMap::default();
-            for measurement in &measurements {
-                let node = measurement.node;
-                if matches!(measurement.ports, PortMeasurement::Unreported) {
-                    continue;
-                }
-                sizes.push((node, engine.view().node_size(node)));
-                let mut probe = |id| {
-                    ports
-                        .entry(id)
-                        .or_insert_with(|| engine.view().port_geometry(id));
-                };
-                if let Some(previous) = recorded.remove(&node) {
-                    previous.into_iter().for_each(&mut probe);
-                }
-                if let PortMeasurement::Measured(current) = &measurement.ports {
-                    let ids = current
-                        .iter()
-                        .map(|port| port.id)
-                        .inspect(|&id| probe(id))
-                        .collect();
-                    recorded.insert(node, ids);
-                }
-            }
-            let frame = engine.finish_frame(source, mount, measurements);
-            let changed = sizes
-                .into_iter()
-                .any(|(node, before)| before != engine.view().node_size(node))
-                || ports
-                    .into_iter()
-                    .any(|(id, before)| before != engine.view().port_geometry(id));
-            (frame, changed)
-        };
+        let mut frame =
+            self.engine
+                .borrow_mut()
+                .finish_frame(self.source.read(cx), mount, measurements);
         {
             let mut nodes = self.mounted_nodes.borrow_mut();
             nodes.clear();
@@ -420,21 +383,16 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         self.engine
             .borrow_mut()
             .publish_frame_hits(&mut frame, hits);
-        state.frame = Some(Rc::new(frame));
-        if measurement_changed || viewport_resized {
+        if frame.geometry_measured {
             let weak = self.canvas.clone();
             window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |canvas, cx| {
-                    if viewport_resized {
-                        canvas.on_viewport_resized(cx);
-                    }
-                    if measurement_changed {
-                        cx.emit(FlowCanvasEvent::GeometryMeasured);
-                        cx.notify();
-                    }
+                let _ = weak.update(cx, |_, cx| {
+                    cx.emit(FlowCanvasEvent::GeometryMeasured);
+                    cx.notify();
                 });
             });
         }
+        state.frame = Some(Rc::new(frame));
         state
     }
 
@@ -473,11 +431,11 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         };
         let animated = window.with_content_mask(Some(ContentMask { bounds }), |window| {
             paint_background_and_grid(bounds, frame.viewport, &self.appearance, window);
-            paint_layer(CanvasPaintLayer::BehindBackdrop, window, cx);
+            paint_layer(CanvasPaintLayer::CanvasBackdrop, window, cx);
             for el in &mut state.backdrop {
                 el.paint(window, cx);
             }
-            paint_layer(CanvasPaintLayer::AboveBackdrop, window, cx);
+            paint_layer(CanvasPaintLayer::BelowNodes, window, cx);
             for el in &mut state.backdrop_adornments {
                 el.paint(window, cx);
             }
@@ -500,7 +458,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             {
                 el.paint(window, cx);
             }
-            paint_layer(CanvasPaintLayer::AboveForeground, window, cx);
+            paint_layer(CanvasPaintLayer::AboveNodes, window, cx);
             let preview_animated = paint_overlays(
                 bounds,
                 frame,
@@ -713,10 +671,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         mask: ContentMask<Pixels>,
         safe: ViewRect,
         preserve_edge_hover: bool,
-        placement: impl FnOnce(Size<Pixels>) -> Point<Pixels>,
+        placement: impl FnOnce(ViewSize) -> Option<ViewRect>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (AnyElement, ViewRect) {
+    ) -> Option<(AnyElement, ViewRect)> {
         let host = self.text_selection_host.clone();
         let bounds = mask.bounds;
         let mut element = div()
@@ -737,25 +695,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             window,
             cx,
         );
-        let desired = placement(measured);
-        let offset = point(
-            px(safe.origin.x)
-                + (desired.x - px(safe.origin.x))
-                    .min(px(safe.size.width) - measured.width)
-                    .max(px(0.0)),
-            px(safe.origin.y)
-                + (desired.y - px(safe.origin.y))
-                    .min(px(safe.size.height) - measured.height)
-                    .max(px(0.0)),
-        );
+        let rect = placement(ViewSize::new(
+            measured.width.as_f32(),
+            measured.height.as_f32(),
+        ))?;
         window.with_content_mask(Some(mask), |window| {
-            element.prepaint_at(bounds.origin + offset, window, cx)
+            element.prepaint_at(view_to_window(bounds.origin, rect.origin), window, cx)
         });
-        let rect = ViewRect::new(
-            ViewPoint::new(offset.x.as_f32(), offset.y.as_f32()),
-            ViewSize::new(measured.width.as_f32(), measured.height.as_f32()),
-        );
-        (element, rect)
+        Some((element, rect))
     }
 
     fn prepaint_screen_chrome(
@@ -780,26 +727,26 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 .find(|item| item.id == node)
         {
             let context = NodeHoverChromeContext { item: *item, zoom };
-            let (element, bounds) = self.prepaint_chrome(
+            if let Some((element, bounds)) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
                 safe,
                 false,
                 |size| {
-                    point(
-                        px(rect.origin.x + rect.size.width) - size.width,
-                        px(rect.origin.y - 4.0) - size.height,
-                    )
+                    frame
+                        .place_node_hover_chrome(safe, size, 0.)
+                        .map(|(_, _, rect)| rect)
                 },
                 window,
                 cx,
-            );
-            self.engine.borrow_mut().register_overlay(
-                OverlayId::new(0),
-                bounds,
-                Some((node, rect)),
-            );
-            elements.push(element);
+            ) {
+                self.engine.borrow_mut().register_overlay(
+                    OverlayId::new(0),
+                    bounds,
+                    Some((node, rect)),
+                );
+                elements.push(element);
+            }
         }
         if let Some(render) = &self.edge_hover_action_renderer
             && let Some((edge, screen_pos)) = frame.hovered_edge_midpoint
@@ -809,24 +756,24 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 screen_pos,
                 zoom,
             };
-            let (element, bounds) = self.prepaint_chrome(
+            if let Some((element, bounds)) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
                 safe,
                 true,
                 |size| {
-                    point(
-                        px(screen_pos.x) - size.width * 0.5,
-                        px(screen_pos.y) - size.height * 0.5,
-                    )
+                    frame
+                        .place_edge_hover_action(safe, size)
+                        .map(|(_, _, rect)| rect)
                 },
                 window,
                 cx,
-            );
-            self.engine
-                .borrow_mut()
-                .register_overlay(OverlayId::new(1), bounds, None);
-            elements.push(element);
+            ) {
+                self.engine
+                    .borrow_mut()
+                    .register_overlay(OverlayId::new(1), bounds, None);
+                elements.push(element);
+            }
         }
         if let Some(render) = &self.selection_overlay_renderer
             && let Some(bounds) = frame.selection_screen_bounds
@@ -845,24 +792,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 selected_nodes,
                 zoom,
             };
-            let (element, bounds) = self.prepaint_chrome(
+            if let Some((element, bounds)) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
                 safe,
                 false,
-                |size| {
-                    point(
-                        px(bounds.origin.x + bounds.size.width * 0.5) - size.width * 0.5,
-                        px(bounds.origin.y) - size.height,
-                    )
-                },
+                |size| frame.place_selection_overlay(safe, size, 0.),
                 window,
                 cx,
-            );
-            self.engine
-                .borrow_mut()
-                .register_overlay(OverlayId::new(2), bounds, None);
-            elements.push(element);
+            ) {
+                self.engine
+                    .borrow_mut()
+                    .register_overlay(OverlayId::new(2), bounds, None);
+                elements.push(element);
+            }
         }
         elements
     }
@@ -879,7 +822,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             .iter()
             .chain(&frame.edge_plan.elevated_edges)
         {
-            let (marked_for_cut, splice_target) = edge_flags(item.view_edge, presentation);
+            let marked_for_cut = presentation.is_edge_marked_for_cut(item.view_edge);
+            let splice_target = presentation.is_edge_splice_target(item.view_edge);
             let style = resolve(
                 &self.source,
                 &EdgeStyleTarget::Edge {
@@ -1036,7 +980,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
 fn sync_minimap_override(engine: &mut CanvasEngine, size: ViewSize, appearance: &CanvasAppearance) {
     let style = appearance.minimap_style;
-    let panel = resolve_minimap_rect(size, appearance.minimap, engine.profile().scene, style);
+    let scene = engine.profile().scene;
+    let insets = style.insets.or(scene.minimap_insets).or_else(|| {
+        scene
+            .minimap_margin_px
+            .is_finite()
+            .then(|| jellyflow::ViewInsets::all(scene.minimap_margin_px))
+    });
+    let panel = insets.and_then(|insets| {
+        jellyflow::resolve_minimap_panel_rect(
+            size,
+            appearance.minimap,
+            style.size.unwrap_or(scene.minimap_size),
+            style.min_viewport.unwrap_or(scene.minimap_min_viewport),
+            insets,
+        )
+    });
     // Replacing the override cancels a captured projection. Defer visible panel changes
     // during a left-button camera drag, but always honor a hidden or collapsed panel.
     if panel.is_some()
@@ -1047,51 +1006,6 @@ fn sync_minimap_override(engine: &mut CanvasEngine, size: ViewSize, appearance: 
         return;
     }
     engine.set_minimap_override(Some(panel), Some(style.inner_padding_px));
-}
-
-fn resolve_minimap_rect(
-    viewport: ViewSize,
-    placement: MiniMapPlacement,
-    scene: jellyflow::SceneSettings,
-    style: crate::MiniMapStyle,
-) -> Option<ViewRect> {
-    let minimum = style.min_viewport.unwrap_or(scene.minimap_min_viewport);
-    let requested = style.size.unwrap_or(scene.minimap_size);
-    if placement == MiniMapPlacement::Hidden
-        || !viewport.is_positive_finite()
-        || !requested.is_positive_finite()
-        || !minimum.width.is_finite()
-        || !minimum.height.is_finite()
-        || viewport.width < minimum.width
-        || viewport.height < minimum.height
-    {
-        return None;
-    }
-    let insets = style.insets.or(scene.minimap_insets).or_else(|| {
-        scene
-            .minimap_margin_px
-            .is_finite()
-            .then(|| jellyflow::ViewInsets::all(scene.minimap_margin_px))
-    })?;
-    let safe = insets.inset_rect(viewport)?;
-    let size = ViewSize::new(
-        requested.width.min(safe.size.width),
-        requested.height.min(safe.size.height),
-    );
-    let mut origin = safe.origin;
-    if matches!(
-        placement,
-        MiniMapPlacement::TopRight | MiniMapPlacement::BottomRight
-    ) {
-        origin.x += safe.size.width - size.width;
-    }
-    if matches!(
-        placement,
-        MiniMapPlacement::BottomLeft | MiniMapPlacement::BottomRight
-    ) {
-        origin.y += safe.size.height - size.height;
-    }
-    Some(ViewRect::new(origin, size))
 }
 
 fn render_default_edge_label(
