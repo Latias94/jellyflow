@@ -1,15 +1,17 @@
 mod clipboard;
 
 use egui::{
-    Context, CursorIcon, Event, EventFilter, Id, Key, Modifiers, PointerButton as EguiButton, Pos2,
-    Rect, Response, text_selection::LabelSelectionState,
+    Context, CursorIcon, Event, EventFilter, Id, Key, Modifiers, MouseWheelSource, MouseWheelUnit,
+    PointerButton as EguiButton, Pos2, Rect, Response, TouchPhase,
+    text_selection::LabelSelectionState,
 };
 use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
     DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput, ExternalDragSession,
-    FocusEffect, GraphChange, GraphCommandTarget, HostShortcut, InputContext, KeyBinding,
-    KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton, PointerCaptureEffect,
-    PointerSample, ToolMode, ViewDelta, ViewportTransform, WheelSample, pan_viewport,
+    FocusEffect, GesturePhase, GraphChange, GraphCommandTarget, HostShortcut, InputContext,
+    KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton,
+    PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewportTransform, WheelSample,
+    WheelSource,
 };
 
 use crate::{ExternalDragPayload, FlowCanvasCallbacks, paint::Projection};
@@ -140,7 +142,18 @@ fn consume(ctx: &Context, event: &Event) {
 struct WidgetRegion {
     rect: Rect,
     id: Option<Id>,
-    text_node: Option<jellyflow::NodeId>,
+    kind: WidgetKind,
+}
+
+#[derive(Clone, Copy)]
+enum WidgetKind {
+    Text(jellyflow::NodeId),
+    Child,
+    Region {
+        allow_drag: bool,
+        allow_wheel: bool,
+        allow_pinch: bool,
+    },
 }
 
 #[derive(Default)]
@@ -152,20 +165,47 @@ impl WidgetRegions {
             self.0.push(WidgetRegion {
                 rect,
                 id,
-                text_node,
+                kind: text_node.map_or(WidgetKind::Child, WidgetKind::Text),
+            });
+        }
+    }
+
+    pub fn interactive_region(
+        &mut self,
+        rect: Rect,
+        allow_drag: bool,
+        allow_wheel: bool,
+        allow_pinch: bool,
+    ) {
+        if rect.is_positive() {
+            self.0.push(WidgetRegion {
+                rect,
+                id: None,
+                kind: WidgetKind::Region {
+                    allow_drag,
+                    allow_wheel,
+                    allow_pinch,
+                },
             });
         }
     }
 
     pub fn extend_clipped(&mut self, other: Self, clip: Rect) {
-        for region in other.0 {
-            self.push(region.rect.intersect(clip), region.id, region.text_node);
+        for mut region in other.0 {
+            region.rect = region.rect.intersect(clip);
+            if region.rect.is_positive() {
+                self.0.push(region);
+            }
         }
     }
 
-    fn hit(&self, ctx: &Context, pos: Pos2) -> (bool, Option<jellyflow::NodeId>) {
+    fn hit(
+        &self,
+        ctx: &Context,
+        pos: Pos2,
+        context: &mut InputContext,
+    ) -> Option<jellyflow::NodeId> {
         ctx.interaction_snapshot(|snapshot| {
-            let mut interactive = false;
             let mut text = None;
             for region in &self.0 {
                 if region.rect.contains(pos)
@@ -176,14 +216,28 @@ impl WidgetRegions {
                             || snapshot.hovered.contains(&id)
                     })
                 {
-                    if let Some(node) = region.text_node {
-                        text = Some(node);
-                    } else {
-                        interactive = true;
+                    match region.kind {
+                        WidgetKind::Text(node) => text = Some(node),
+                        // Keep legacy child arbitration (including hand-tool and
+                        // secondary presses) while reserving wheel input for egui.
+                        WidgetKind::Child => {
+                            context.over_interactive_child = true;
+                            context.allow_wheel = false;
+                        }
+                        WidgetKind::Region {
+                            allow_drag,
+                            allow_wheel,
+                            allow_pinch,
+                        } => {
+                            context.allow_drag &= allow_drag;
+                            context.allow_wheel &= allow_wheel;
+                            context.allow_pinch &= allow_pinch;
+                        }
                     }
                 }
             }
-            (interactive, text)
+            context.over_interactive_child |= !context.allow_drag;
+            text
         })
     }
 
@@ -191,7 +245,9 @@ impl WidgetRegions {
         let key = selection_key(ctx);
         let owner = ctx.data(|data| data.get_temp::<Id>(key));
         self.0.iter().any(|region| {
-            region.text_node.is_some() && region.id == owner && region.rect.contains(pos)
+            matches!(region.kind, WidgetKind::Text(_))
+                && region.id == owner
+                && region.rect.contains(pos)
         })
     }
 
@@ -226,9 +282,52 @@ fn touch_owner(
     })
 }
 
+#[derive(Clone, Copy)]
+struct WheelGesture {
+    source: WheelSource,
+    modifiers: ModifiersState,
+    phase: GesturePhase,
+}
+
+impl WheelGesture {
+    fn from_event(event: &Event) -> Option<Self> {
+        let Event::MouseWheel {
+            unit,
+            source,
+            phase,
+            modifiers: mods,
+            ..
+        } = *event
+        else {
+            return None;
+        };
+        let phase = match phase {
+            TouchPhase::Start => GesturePhase::Start,
+            TouchPhase::End | TouchPhase::Cancel => GesturePhase::End,
+            TouchPhase::Move if source == MouseWheelSource::Momentum => GesturePhase::Momentum,
+            TouchPhase::Move => GesturePhase::Update,
+        };
+        // egui reports touchscreens through Event::Touch, never as a wheel source.
+        let source = match (unit, source) {
+            (MouseWheelUnit::Line | MouseWheelUnit::Page, _) | (_, MouseWheelSource::Wheel) => {
+                WheelSource::MouseWheel
+            }
+            (MouseWheelUnit::Point, _) => WheelSource::Precision,
+        };
+        Some(Self {
+            source,
+            modifiers: modifiers(mods),
+            phase,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NativeInput {
     widgets: WidgetRegions,
+    pinch_center: Option<Pos2>,
+    wheel: Option<WheelGesture>,
+    wheel_start: Option<Pos2>,
     pub captured_minimap: bool,
     external: Option<ExternalDragPayload>,
     drag_session: ExternalDragSession<String>,
@@ -322,7 +421,7 @@ impl NativeInput {
             self.widgets
                 .0
                 .iter()
-                .any(|region| region.text_node.is_some() && region.id == Some(id))
+                .any(|region| matches!(region.kind, WidgetKind::Text(_)) && region.id == Some(id))
         }) && ctx.plugin::<LabelSelectionState>().lock().has_selection()
     }
 
@@ -357,7 +456,14 @@ impl NativeInput {
         self.reset_window(response);
     }
 
+    fn reset_camera_input(&mut self) {
+        self.pinch_center = None;
+        self.wheel = None;
+        self.wheel_start = None;
+    }
+
     fn reset_window(&mut self, response: &Response) {
+        self.reset_camera_input();
         self.ime_active = false;
         self.had_focus = false;
         self.last_modifiers = None;
@@ -435,7 +541,7 @@ impl NativeInput {
             });
         }
         frame.effects.now = now;
-        frame.effects.hover_pos = hover_pos.filter(|&pos| !frame.occluded(projection.local(pos)));
+        frame.effects.hover_pos = hover_pos.filter(|&pos| frame.inside_layer(pos));
         frame.effects.focused = focused;
         let canvas = CanvasOwner {
             widget: response.id,
@@ -451,7 +557,7 @@ impl NativeInput {
         );
         if !frame.effects.focused {
             touch_owner(ctx, canvas, any_touches, false);
-            frame.send(CanvasInput::FocusLost, InputContext::default());
+            frame.send(CanvasInput::WindowBlur, InputContext::default());
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             self.reset_window(response);
             self.external = None;
@@ -524,7 +630,7 @@ impl NativeInput {
         let can_claim_touch = !touch_canceled
             && frame.engine.tool_mode() != ToolMode::Passthrough
             && touch.is_some_and(|touch| {
-                frame.engine.captured_button().is_some() || frame.contains(touch.start_pos)
+                frame.engine.captured_button().is_some() || frame.inside_layer(touch.start_pos)
             });
         let (touch_owner, touch_claimed) = touch_owner(ctx, canvas, any_touches, can_claim_touch);
         let mods_state = modifiers(mods);
@@ -535,60 +641,64 @@ impl NativeInput {
                 InputContext::default(),
             );
         }
+        let owned_touch = touch.filter(|touch| {
+            !touch_canceled
+                && touch_owner == Some(canvas)
+                && frame.engine.tool_mode() != ToolMode::Passthrough
+                // A focus loss cancels the pinch even if fingers remain down.
+                && (self.pinch_center.is_some() || touch.start_time == now)
+        });
+        if owned_touch.is_none()
+            && let Some(pos) = self.pinch_center.take()
+        {
+            frame.pan_and_zoom(
+                pos,
+                egui::Vec2::ZERO,
+                1.,
+                GesturePhase::End,
+                self.context(&frame, pos),
+            );
+        }
         if touch_canceled {
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             if self.external.take().is_some() {
                 frame.send_drag_cleanup(self.drag_session.cancel());
             }
             frame.effects.hover_pos = None;
-        } else if let Some(touch) = touch.filter(|_| {
-            touch_owner == Some(canvas) && frame.engine.tool_mode() != ToolMode::Passthrough
-        }) {
+        } else if let Some(touch) = owned_touch {
             if touch_claimed {
+                self.reset_camera_input();
                 frame.send(CanvasInput::PointerCancel, InputContext::default());
                 self.reset_capture(response);
                 if self.external.take().is_some() {
                     frame.send_drag_cleanup(self.drag_session.cancel());
                 }
+            }
+            let starting = self.pinch_center.replace(touch.center_pos).is_none();
+            let (anchor, phase) = if starting {
+                (touch.start_pos, GesturePhase::Start)
+            } else {
+                (
+                    touch.center_pos - touch.translation_delta,
+                    GesturePhase::Update,
+                )
+            };
+            let context = self.context(&frame, anchor);
+            if touch_claimed && context.allow_pinch && frame.contains(touch.start_pos) {
                 response.request_focus();
             }
-            frame.pan_and_zoom(touch.center_pos, touch.translation_delta, touch.zoom_delta);
+            frame.pan_and_zoom(
+                anchor,
+                touch.translation_delta,
+                touch.zoom_delta,
+                phase,
+                context,
+            );
         } else if touch_owner.is_none() && touch.is_none() && self.external.is_some() {
             self.handle_external(&mut frame, &events, pointer, mods_state);
         } else if touch_owner.is_none() && touch.is_none() {
             self.handle_events(&mut frame, &events, &paste, pointer, mods_state);
-            if let Some(pos) = hover_pos.filter(|&pos| frame.contains(pos)) {
-                let (interactive, _) = self.widgets.hit(ctx, pos);
-                // Text arbitration is shared with primary press in CanvasEngine.
-                frame.effects.yields_cursor = interactive;
-                if (zoom - 1.0).abs() > 1e-4 {
-                    let blocked = frame.engine.tool_mode() == ToolMode::Passthrough
-                        || frame.engine.hit_plan().is_some_and(|plan| {
-                            matches!(
-                                plan.pick(frame.engine.view(), frame.target, projection.local(pos)),
-                                jellyflow::HitTarget::MiniMap | jellyflow::HitTarget::Overlay(_)
-                            )
-                        });
-                    let delta = if interactive || blocked {
-                        egui::Vec2::ZERO
-                    } else {
-                        scroll
-                    };
-                    if frame.pan_and_zoom(pos, delta, zoom) {
-                        ctx.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
-                    }
-                } else if scroll.length_sq() > 1e-4 && !interactive {
-                    let sample = WheelSample::new(
-                        projection.local(pos),
-                        ViewDelta::new(scroll.x, scroll.y),
-                        modifiers(mods),
-                        projection.size(),
-                    );
-                    if frame.send(CanvasInput::Wheel(sample), InputContext::default()) {
-                        ctx.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
-                    }
-                }
-            }
+            self.handle_wheel(&mut frame, &events, hover_pos, scroll, zoom);
         }
         self.had_focus = response.has_focus();
         if self.had_focus && frame.engine.tool_mode() != ToolMode::Passthrough {
@@ -612,6 +722,79 @@ impl NativeInput {
             self.reset_capture(response);
         }
         frame.effects
+    }
+
+    fn handle_wheel<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        frame: &mut Dispatch<'_, '_, T>,
+        events: &[Event],
+        hover_pos: Option<Pos2>,
+        scroll: egui::Vec2,
+        zoom: f32,
+    ) {
+        let ctx = &frame.response.ctx;
+        let Some(pos) = hover_pos.or(self.wheel_start) else {
+            return;
+        };
+        let mut context = self.context(frame, pos);
+        context.over_occluder |= !frame.inside_layer(pos);
+        frame.effects.yields_cursor = context.over_interactive_child;
+
+        // egui normalizes and smooths the whole pass into one delta. Forward even
+        // zero-motion boundaries, but apply that delta only once, after the events.
+        for wheel in events.iter().filter_map(WheelGesture::from_event) {
+            self.wheel = Some(wheel);
+            match wheel.phase {
+                GesturePhase::Start => self.wheel_start = Some(pos),
+                GesturePhase::End => {
+                    self.wheel_start = None;
+                    self.wheel = None;
+                }
+                _ => continue,
+            }
+            frame.wheel(pos, egui::Vec2::ZERO, wheel, context);
+        }
+        if !ctx.input(|i| i.is_scrolling())
+            && let Some(mut wheel) = self.wheel.take()
+        {
+            // Some backends omit End. Follow egui's own scroll timeout.
+            if self.wheel_start.take().is_some() {
+                wheel.phase = GesturePhase::End;
+                frame.wheel(pos, egui::Vec2::ZERO, wheel, context);
+            }
+        }
+        if self.wheel_start.is_none() && context.over_occluder {
+            return;
+        }
+        let mut wheel = self.wheel.unwrap_or_else(|| WheelGesture {
+            source: WheelSource::Unknown,
+            modifiers: ctx.input(|i| modifiers(i.modifiers)),
+            phase: GesturePhase::None,
+        });
+        if wheel.phase == GesturePhase::Start {
+            wheel.phase = GesturePhase::Update;
+        }
+        let consumed = if (zoom - 1.).abs() > 1e-4 {
+            // A native zoom and simultaneous translation are one pinch. egui
+            // also converts modified wheels to zoom, retaining wheel ownership.
+            if self.wheel.is_some() && !events.iter().any(|e| matches!(e, Event::Zoom(_))) {
+                context.allow_pinch = context.allow_wheel;
+            }
+            frame.pan_and_zoom(pos - scroll, scroll, zoom, wheel.phase, context)
+        } else if scroll.length_sq() > 1e-4 {
+            frame.wheel(pos, scroll, wheel, context)
+        } else {
+            return;
+        };
+        if self.wheel_start.is_none() && wheel.phase != GesturePhase::None {
+            // Move-only devices provide no gesture boundary. Don't let an
+            // isolated notch decide ownership of the next one.
+            wheel.phase = GesturePhase::End;
+            frame.wheel(pos, egui::Vec2::ZERO, wheel, context);
+        }
+        if consumed && scroll != egui::Vec2::ZERO {
+            ctx.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
     }
 
     fn handle_events<T: GraphCommandTarget + ?Sized>(
@@ -747,6 +930,7 @@ impl NativeInput {
     }
 
     fn lose_focus<T: GraphCommandTarget + ?Sized>(&mut self, frame: &mut Dispatch<'_, '_, T>) {
+        self.reset_camera_input();
         frame.send(CanvasInput::FocusLost, InputContext::default());
         frame.send_drag_cleanup(self.drag_session.leave());
         self.reset_capture(frame.response);
@@ -934,8 +1118,8 @@ impl NativeInput {
         pos: Pos2,
     ) -> InputContext {
         let mut context = self.context_at_focus(frame);
-        let (interactive, text) = self.widgets.hit(&frame.response.ctx, pos);
-        context.over_interactive_child = interactive;
+        context.over_occluder = frame.occluded(frame.projection.local(pos));
+        let text = self.widgets.hit(&frame.response.ctx, pos, &mut context);
         // A higher card can be entirely painter-drawn, with no egui widget to
         // intercept presses on the label behind it. Respect the core's z-order.
         context.over_selectable_text = text.is_some_and(|node| {
@@ -959,44 +1143,37 @@ struct Dispatch<'a, 'b, T: ?Sized> {
 }
 
 impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
-    // Trackpad and touch translation and anchored zoom form one viewport change.
-    fn pan_and_zoom(&mut self, pos: Pos2, delta: egui::Vec2, zoom: f32) -> bool {
-        let start = self.effects.events.len();
-        let mut panned = false;
-        if delta.length_sq() > 1e-4
-            && let Some(viewport) = pan_viewport(
-                self.engine.viewport(),
-                ViewDelta::new(delta.x, delta.y),
-                self.engine.profile().camera.constraints,
-            )
-        {
-            let mut effects = self.engine.set_viewport(viewport);
-            for event in &mut effects.events {
-                if let CanvasEvent::ViewportChanged { origin, .. } = event {
-                    *origin = jellyflow::ChangeOrigin::User;
-                    panned = true;
-                }
-            }
-            self.collect_with_debounce(effects, true);
-        }
-        self.send(
-            CanvasInput::Pinch(PinchSample::new(
-                self.projection.local(pos),
-                zoom,
-                self.projection.size(),
-            )),
-            InputContext::default(),
-        );
-        if matches!(
-            &self.effects.events[start..],
-            [
-                CanvasEvent::ViewportChanged { .. },
-                CanvasEvent::ViewportChanged { .. }
-            ]
-        ) {
-            self.effects.events.remove(start);
-        }
-        panned
+    fn wheel(
+        &mut self,
+        pos: Pos2,
+        delta: egui::Vec2,
+        wheel: WheelGesture,
+        context: InputContext,
+    ) -> bool {
+        let sample = WheelSample::new(
+            self.projection.local(pos),
+            ViewDelta::new(delta.x, delta.y),
+            wheel.modifiers,
+            self.projection.size(),
+        )
+        .with_source(wheel.source)
+        .with_phase(wheel.phase);
+        self.send(CanvasInput::Wheel(sample), context)
+    }
+
+    // Core scales around the previous center, then translates to the current one.
+    fn pan_and_zoom(
+        &mut self,
+        anchor: Pos2,
+        delta: egui::Vec2,
+        zoom: f32,
+        phase: GesturePhase,
+        context: InputContext,
+    ) -> bool {
+        let sample = PinchSample::new(self.projection.local(anchor), zoom, self.projection.size())
+            .with_pan_delta(ViewDelta::new(delta.x, delta.y))
+            .with_phase(phase);
+        self.send(CanvasInput::Pinch(sample), context)
     }
 
     fn send_drag_cleanup(&mut self, input: Option<CanvasInput>) {
@@ -1168,6 +1345,46 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_units_sources_and_momentum_reach_core_independently() {
+        use MouseWheelSource::{Momentum, Trackpad, Unknown, Wheel};
+        use MouseWheelUnit::{Line, Page, Point};
+        let sample = |unit, source, phase| {
+            WheelGesture::from_event(&Event::MouseWheel {
+                unit,
+                source,
+                phase,
+                delta: egui::Vec2::ZERO,
+                modifiers: Modifiers::NONE,
+            })
+            .unwrap()
+        };
+        for (unit, source) in [(Line, Unknown), (Page, Unknown), (Point, Wheel)] {
+            assert_eq!(
+                sample(unit, source, TouchPhase::Move).source,
+                WheelSource::MouseWheel
+            );
+        }
+        for source in [Unknown, Trackpad, Momentum] {
+            assert_eq!(
+                sample(Point, source, TouchPhase::Move).source,
+                WheelSource::Precision
+            );
+        }
+        for (phase, expected) in [
+            (TouchPhase::Start, GesturePhase::Start),
+            (TouchPhase::Move, GesturePhase::Momentum),
+            (TouchPhase::End, GesturePhase::End),
+            (TouchPhase::Cancel, GesturePhase::End),
+        ] {
+            assert_eq!(sample(Point, Momentum, phase).phase, expected);
+        }
+        assert_eq!(
+            sample(Point, Trackpad, TouchPhase::Move).phase,
+            GesturePhase::Update
+        );
+    }
 
     #[test]
     fn key_repeat_is_preserved_only_for_native_key_events() {

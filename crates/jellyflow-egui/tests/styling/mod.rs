@@ -4,8 +4,8 @@ use jellyflow::{
     CanvasRect, EdgeId, EdgeLabelPlacement, EdgeMarkerKind, NodeId, ViewRect, ViewSize,
 };
 use jellyflow_egui::{
-    CanvasPaintContext, CanvasPaintLayer, EdgeLabelContext, RevealOptions, RevealPlan,
-    RevealRestore, RevealTarget, RevealZoomPolicy,
+    CanvasPaintContext, CanvasPaintLayer, CanvasPart, EdgeLabelContext, HostPartId, RevealOptions,
+    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy,
 };
 
 fn scene(placement: EdgeLabelPlacement) -> (GraphStore, NodeId, EdgeId) {
@@ -310,6 +310,144 @@ fn clamped_label_hits_both_wings_and_center_but_child_controls_keep_clicks() {
 }
 
 #[test]
+fn edge_label_clicks_and_context_menus_preserve_the_slot() {
+    let mut graph = Graph::new();
+    let [a, b] = [30., 450.].map(|x| {
+        graph.add_node(
+            Node::new("card", CanvasPoint::new(x, 120.), ())
+                .with_fixed_size(CanvasSize::new(60., 60.)),
+        )
+    });
+    let edge = graph.add_edge(
+        Edge::between_nodes(a, b)
+            .with_route(EdgeRoute::Straight)
+            .with_label("first")
+            .with_label_placement(EdgeLabelPlacement::along_path(0.25))
+            .with_extra_label(
+                jellyflow::EdgeLabel::new("second")
+                    .with_placement(EdgeLabelPlacement::along_path(0.75)),
+            ),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default().with_context_menu(true);
+    let ctx = egui::Context::default();
+    let mut step = |time, events| {
+        let mut response = None;
+        let mut centers = [Pos2::ZERO; 2];
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut label = |ui: &mut egui::Ui, _: &GraphStore, label: EdgeLabelContext| {
+                centers[label.item.label_index] = label.rect.center();
+                ui.painter().rect_filled(label.rect, 0, Color32::WHITE);
+            };
+            let mut render = card;
+            let mut cb = FlowCanvasCallbacks::new(&mut render);
+            cb.edge_label = Some(ScreenOverlay::new(vec2(60., 24.), &mut label));
+            response = Some(canvas.show(&mut inset_ui(ui), &mut store, &mut cb));
+        });
+        (response.unwrap(), centers)
+    };
+    let (_, centers) = step(0., vec![]);
+    assert_ne!(centers[0], centers[1]);
+    for (slot, pos) in centers.into_iter().enumerate() {
+        let part = CanvasPart::EdgeLabel { edge, slot };
+        let click = || {
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ]
+        };
+        let time = slot as f64 + 0.1;
+        let (r, _) = step(time, click());
+        assert_eq!(r.hovered_part(), Some(part));
+        assert_eq!(r.clicked_edge_label(), Some((edge, slot)));
+        assert_eq!(r.double_clicked_edge_label(), None);
+        assert!(
+            r.events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::PartClicked { part: p, .. } if *p == part))
+        );
+        let (r, _) = step(time + 0.1, click());
+        assert_eq!(r.double_clicked_edge_label(), Some((edge, slot)));
+        let secondary = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::NONE,
+        };
+        let (r, _) = step(time + 0.2, vec![secondary(true), secondary(false)]);
+        assert_eq!(r.context_menu().unwrap().part, part);
+    }
+}
+
+#[test]
+fn host_parts_follow_paint_layers_and_are_replaced_each_frame() {
+    use CanvasPaintLayer::{AboveBackdrop, AboveForeground, BehindBackdrop};
+    let (mut store, left, _) = scene(EdgeLabelPlacement::Auto);
+    let mut canvas = FlowCanvasState::default();
+    let ctx = egui::Context::default();
+    let pos = pos2(112., 164.);
+    let mut step = |time, layers: &[CanvasPaintLayer], events| {
+        let mut response = None;
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut paint = |_: &egui::Painter, _: &GraphStore, c: &CanvasPaintContext| {
+                if layers.contains(&c.layer) {
+                    let id = match c.layer {
+                        BehindBackdrop => 1,
+                        AboveBackdrop => 2,
+                        AboveForeground => 3,
+                        _ => unreachable!(),
+                    };
+                    c.register_host_part(
+                        HostPartId(id),
+                        Rect::from_min_size(c.rect.min, vec2(160., 200.)),
+                    );
+                }
+            };
+            let mut render = card;
+            let mut cb = FlowCanvasCallbacks::new(&mut render);
+            cb.on_paint_layer(&mut paint);
+            response = Some(canvas.show(&mut inset_ui(ui), &mut store, &mut cb));
+        });
+        let r = response.unwrap();
+        let detail = canvas.pick_detail(&store, pos).unwrap();
+        assert_eq!(canvas.hovered_part(), Some(detail.part));
+        assert_eq!(r.hovered_part(), Some(detail.part));
+        let background = canvas.pick_detail(&store, pos2(90., 80.)).unwrap();
+        let backdrop = canvas.pick_detail(&store, pos2(90., 132.)).unwrap();
+        (r, detail, background.part, backdrop.part)
+    };
+    let (_, card, background, backdrop) =
+        step(0., &[BehindBackdrop], vec![Event::PointerMoved(pos)]);
+    assert_eq!(background, CanvasPart::Host(HostPartId(1)));
+    assert!(matches!(backdrop, CanvasPart::Node(_)));
+    assert_eq!(card.part, CanvasPart::Node(left));
+    let (_, card, background, backdrop) = step(0.1, &[BehindBackdrop, AboveBackdrop], vec![]);
+    assert_eq!(background, CanvasPart::Host(HostPartId(2)));
+    assert_eq!(backdrop, background);
+    assert_eq!(card.part, CanvasPart::Node(left));
+    let all = &[BehindBackdrop, AboveBackdrop, AboveForeground];
+    let (_, top, _, _) = step(0.2, all, vec![]);
+    assert_eq!(top.part, CanvasPart::Host(HostPartId(3)));
+    assert_eq!(
+        top.bounds,
+        Some(ViewRect::new(
+            ViewPoint::default(),
+            ViewSize::new(160., 200.)
+        ))
+    );
+    let click = || vec![button(pos, true), button(pos, false)];
+    let (r, _, _, _) = step(0.3, all, click());
+    assert_eq!(r.clicked_host_part(), Some(HostPartId(3)));
+    assert_eq!(r.double_clicked_host_part(), None);
+    let (r, _, _, _) = step(0.4, all, click());
+    assert_eq!(r.double_clicked_host_part(), Some(HostPartId(3)));
+    let (_, detail, background, _) = step(0.5, &[], vec![]);
+    assert_eq!(detail.part, CanvasPart::Node(left));
+    assert_eq!(background, CanvasPart::Canvas);
+}
+
+#[test]
 fn reveal_and_restore_preserve_folds_and_forward_camera_events_once() {
     let mut graph = Graph::new();
     let root =
@@ -342,6 +480,10 @@ fn reveal_and_restore_preserve_folds_and_forward_camera_events_once() {
     assert_eq!(plan.target_viewport.zoom, 1.5);
     assert_eq!(canvas.engine.viewport(), plan.target_viewport);
     assert!(!canvas.engine.needs_tick());
+    assert_eq!(
+        canvas.apply_reveal_checked(&store, &plan, transition),
+        RevealOutcome::Stale
+    );
     let response = step_canvas(&ctx, &mut canvas, &mut store, 0.1, vec![]);
     assert_eq!(viewport_changes(&response), [plan.target_viewport]);
     let restore: &RevealRestore = &plan.restore;

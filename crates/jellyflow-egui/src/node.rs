@@ -1,9 +1,12 @@
+use std::cell::RefCell;
+
 use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
 use jellyflow::{
     CanvasPaintLayer, CanvasPoint, CanvasRect, CanvasSize, CanvasView, DropCommitOutcome,
     DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, EdgeMarkerKind,
-    HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod,
-    PortId, PortMeasurement, StrokeCap, ViewEdgeId, ViewSize, ViewportTransform,
+    HandlePosition, HostPartId, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId,
+    NodeLayoutItem, NodeLod, PortId, PortMeasurement, StrokeCap, ViewEdgeId, ViewSize,
+    ViewportTransform,
 };
 use rustc_hash::FxHashMap;
 
@@ -15,6 +18,8 @@ use crate::paint::Projection;
 #[non_exhaustive]
 pub struct CanvasPaintContext<'a> {
     pub(crate) frame: Option<&'a jellyflow::FramePlan>,
+    pub(crate) hits: &'a RefCell<jellyflow::FrameHits>,
+    pub(crate) clip: Rect,
     pub layer: CanvasPaintLayer,
     /// Canvas bounds in egui screen points.
     pub rect: Rect,
@@ -26,6 +31,20 @@ pub struct CanvasPaintContext<'a> {
 }
 
 impl CanvasPaintContext<'_> {
+    /// Register an interactive part in egui screen points for this frame and paint layer.
+    /// Reuse the same ID across frames. The last registration of an ID wins.
+    pub fn register_host_part(&self, id: HostPartId, rect: Rect) {
+        let clipped = if rect.is_finite() {
+            rect.intersect(self.clip)
+        } else {
+            Rect::NOTHING
+        };
+        let bounds = self.projection().local_rect(clipped);
+        self.hits
+            .borrow_mut()
+            .push_host_part(id, bounds, self.layer);
+    }
+
     /// Final hulls are available on both layers painted after measurement.
     pub fn container_hull(&self, node: NodeId) -> Option<&jellyflow::RoundedHull> {
         self.frame?.container_hull(node)
@@ -154,7 +173,8 @@ impl NodeRenderContext<'_> {
 
     /// Marks `rect` (in screen points) as an interactive child control region (buttons, tags,
     /// sliders, inline editors) so primary clicks/drags inside it interact with the child widget
-    /// without selecting or dragging the enclosing node card.
+    /// without selecting or dragging the enclosing node card. As with `nodrag_response`,
+    /// the widget owns wheel input and the canvas keeps pinch gestures.
     pub fn nodrag(&mut self, rect: Rect) {
         self.widgets.push(rect, None, None);
     }
@@ -165,6 +185,29 @@ impl NodeRenderContext<'_> {
     pub fn nodrag_response(&mut self, response: &Response) {
         self.widgets
             .push(response.interact_rect, Some(response.id), None);
+    }
+
+    /// Reserve wheel input for a widget without affecting drags or pinches.
+    pub fn nowheel(&mut self, rect: Rect) {
+        self.interactive_region(rect, true, false, true);
+    }
+
+    /// Reserve pinch gestures (including two-finger translation) for a widget.
+    pub fn nopinch(&mut self, rect: Rect) {
+        self.interactive_region(rect, true, true, false);
+    }
+
+    /// Choose which gestures the canvas may handle inside a screen-space rectangle.
+    /// A blocked gesture stays blocked where multiple regions overlap.
+    pub fn interactive_region(
+        &mut self,
+        rect: Rect,
+        allow_drag: bool,
+        allow_wheel: bool,
+        allow_pinch: bool,
+    ) {
+        self.widgets
+            .interactive_region(rect, allow_drag, allow_wheel, allow_pinch);
     }
 
     /// Renders a non-selectable label inside a node card so drag-handle regions keep a normal

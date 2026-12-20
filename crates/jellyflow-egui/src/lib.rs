@@ -10,10 +10,11 @@ mod theme;
 
 pub use canvas::{ExternalDragPayload, ExternalDrop, FlowCanvasResponse, FlowCanvasState};
 pub use jellyflow::{
-    self, CanvasPaintLayer, CanvasProfile, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome,
-    DropRequest, EmphasisMode, GridStyle, InputPreset, MiniMapPlacement, RevealOptions, RevealPlan,
-    RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, ToolMode, ViewEdgeId,
-    ViewportSettled,
+    self, AxisInputPolicy, CanvasPaintLayer, CanvasPart, CanvasProfile,
+    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropRequest, EmphasisMode, GesturePhase,
+    GridStyle, HitDetail, HostPartId, InputPreset, MiniMapPlacement, RevealOptions, RevealOutcome,
+    RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, ToolMode, ViewEdgeId,
+    ViewportSettled, WheelSource,
 };
 pub use node::{
     CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler, EdgeHalo,
