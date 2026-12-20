@@ -193,6 +193,7 @@ impl CanvasView {
             )
         };
         let flattened = flatten_edge_path(&path, EdgeFlattenOptions::default()).unwrap_or_default();
+        let geometry_midpoint = path.label.point;
         match edge.label_placement {
             EdgeLabelPlacement::AlongPath {
                 progress,
@@ -232,7 +233,15 @@ impl CanvasView {
             bounds = bounds.union(stem).unwrap_or(bounds);
         }
 
+        // Include displaced labels in broad-phase queries only. The segments stay unchanged.
+        if path.label.point != geometry_midpoint
+            && let Some(label) = CanvasRect::from_points(path.label.point, path.label.point)
+                .and_then(|rect| rect.expand(1.0))
+        {
+            bounds = bounds.union(label).unwrap_or(bounds);
+        }
         Some(CachedEdgeRoute {
+            geometry_midpoint,
             trunk_segment,
             edge: edge.id,
             effective_source: eff_src,

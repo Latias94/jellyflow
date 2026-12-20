@@ -115,7 +115,7 @@ impl CanvasController {
                     .and_then(|facts| {
                         view.resolve_edge_with_route(source, &facts, state.current_route)
                     })
-                    .map_or(snapped, |route| route.path.label.point);
+                    .map_or(snapped, |route| route.geometry_midpoint);
                 before != (state.current_route, state.handle_pos)
             }
             _ => false,
@@ -201,7 +201,7 @@ impl CanvasController {
                     .and_then(|facts| {
                         view.resolve_edge_with_route(source, &facts, state.current_route)
                     })
-                    .map_or(snapped, |route| route.path.label.point);
+                    .map_or(snapped, |route| route.geometry_midpoint);
             }
             InteractionMode::Panning { last_view, samples } => {
                 if !releasing {

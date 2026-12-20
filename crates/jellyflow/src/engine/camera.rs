@@ -1,4 +1,4 @@
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::geometry::include_canvas_rect;
 use crate::{
@@ -11,35 +11,72 @@ use crate::{
 
 use super::CanvasEngine;
 
-/// Keep the largest full-width or full-height strip beside an edge obstruction.
-fn trim_safe_rect(safe: ViewRect, panel: ViewRect) -> ViewRect {
-    if !safe.intersects(panel) {
-        return safe;
+fn contains_rect(outer: ViewRect, inner: ViewRect) -> bool {
+    outer.contains_point(inner.origin)
+        && outer.contains_point(ViewPoint::new(
+            inner.origin.x + inner.size.width,
+            inner.origin.y + inner.size.height,
+        ))
+}
+
+/// Split around each panel, discarding duplicates and contained strips after every split.
+fn reveal_area(
+    screen: ViewRect,
+    safe: ViewRect,
+    panels: impl Iterator<Item = ViewRect>,
+) -> ViewRect {
+    let mut areas = vec![safe];
+    for panel in panels.filter(|panel| panel.intersects(safe)) {
+        let mut next = Vec::new();
+        let mut insert = |rect: ViewRect| {
+            if rect.is_positive_finite() && !next.iter().any(|&other| contains_rect(other, rect)) {
+                next.retain(|&other| !contains_rect(rect, other));
+                next.push(rect);
+            }
+        };
+        for area in areas {
+            if !area.intersects(panel) {
+                insert(area);
+                continue;
+            }
+            let ViewPoint { x, y } = area.origin;
+            let ViewSize { width, height } = area.size;
+            let right = panel.origin.x + panel.size.width;
+            let bottom = panel.origin.y + panel.size.height;
+            insert(ViewRect::new(
+                area.origin,
+                ViewSize::new(panel.origin.x - x, height),
+            ));
+            insert(ViewRect::new(
+                ViewPoint::new(right, y),
+                ViewSize::new(x + width - right, height),
+            ));
+            insert(ViewRect::new(
+                area.origin,
+                ViewSize::new(width, panel.origin.y - y),
+            ));
+            insert(ViewRect::new(
+                ViewPoint::new(x, bottom),
+                ViewSize::new(width, y + height - bottom),
+            ));
+        }
+        areas = next;
     }
-    let ViewPoint { x, y } = safe.origin;
-    let ViewSize { width, height } = safe.size;
-    let right = panel.origin.x + panel.size.width;
-    let bottom = panel.origin.y + panel.size.height;
-    if panel.origin.x > x && panel.origin.y > y && right < x + width && bottom < y + height {
-        return safe;
-    }
-    let area = |rect: &ViewRect| f64::from(rect.size.width) * f64::from(rect.size.height);
-    [
-        ViewRect::new(safe.origin, ViewSize::new(panel.origin.x - x, height)),
-        ViewRect::new(
-            ViewPoint::new(right, y),
-            ViewSize::new(x + width - right, height),
-        ),
-        ViewRect::new(safe.origin, ViewSize::new(width, panel.origin.y - y)),
-        ViewRect::new(
-            ViewPoint::new(x, bottom),
-            ViewSize::new(width, y + height - bottom),
-        ),
-    ]
-    .into_iter()
-    .filter(|rect| rect.is_positive_finite())
-    .max_by(|a, b| area(a).total_cmp(&area(b)))
-    .unwrap_or(safe)
+    // A narrow strip that still clips the target is a last resort, even if nearer.
+    let score = |area: &ViewRect| {
+        let oversized =
+            screen.size.width > area.size.width || screen.size.height > area.size.height;
+        let delta = reveal_delta(screen, *area).unwrap_or_default();
+        (oversized, delta.x.hypot(delta.y))
+    };
+    areas
+        .into_iter()
+        .min_by(|a, b| {
+            let (a_clip, a_dist) = score(a);
+            let (b_clip, b_dist) = score(b);
+            a_clip.cmp(&b_clip).then_with(|| a_dist.total_cmp(&b_dist))
+        })
+        .unwrap_or(safe)
 }
 
 impl CanvasEngine {
@@ -63,22 +100,15 @@ impl CanvasEngine {
         options: RevealOptions,
     ) -> Option<RevealPlan> {
         let camera = self.profile().camera;
-        let mut safe = options
+        let safe = options
             .insets
             .unwrap_or(camera.safe_insets)
             .expanded(options.margin_px)
             .inset_rect(viewport_size)?;
-        if options.respect_occluders {
-            let minimap = self.resolve_minimap_panel(viewport_size, None);
-            safe = self
-                .occluders
-                .iter()
-                .copied()
-                .chain(minimap)
-                .fold(safe, trim_safe_rect);
-        }
         let current = self.viewport_destination();
         let mut restore = RevealRestore {
+            source_id: source.source_id(),
+            previous_fold_overrides: Vec::new(),
             viewport: current,
             unfolded_ancestors: Vec::new(),
             previous_focus_root: None,
@@ -105,6 +135,26 @@ impl CanvasEngine {
             ViewportConstraints::unconstrained(),
         )?;
         let screen = crate::scene::project_rect(zoomed, rect)?;
+        let plan = RevealPlan {
+            source_id: source.source_id(),
+            target_viewport: zoomed,
+            pan_delta_view: ViewPoint::default(),
+            moved: false,
+            oversized: false,
+            unfolded_ancestors: restore.unfolded_ancestors.clone(),
+            exit_focus_root: restore.previous_focus_root.is_some(),
+            restore,
+        };
+        let panels = self
+            .occluders
+            .iter()
+            .copied()
+            .chain(self.resolve_minimap_panel(viewport_size, None))
+            .filter(|_| options.respect_occluders);
+        if contains_rect(safe, screen) && !panels.clone().any(|panel| panel.intersects(screen)) {
+            return Some(plan);
+        }
+        let safe = reveal_area(screen, safe, panels);
         let delta = reveal_delta(screen, safe)?;
         let target_viewport = camera.constrain(pan_viewport(
             zoomed,
@@ -116,9 +166,7 @@ impl CanvasEngine {
             pan_delta_view: delta,
             moved: !current.nearly_equals(target_viewport),
             oversized: screen.size.width > safe.size.width || screen.size.height > safe.size.height,
-            unfolded_ancestors: restore.unfolded_ancestors.clone(),
-            exit_focus_root: restore.previous_focus_root.is_some(),
-            restore,
+            ..plan
         })
     }
 
@@ -135,40 +183,54 @@ impl CanvasEngine {
         };
         let node = source.node(id).filter(|node| !node.hidden)?;
         let same_document = self.document == Some(source.source_id());
+        let focus = self.view.focus_root().filter(|_| same_document);
         let mut visited = FxHashSet::default();
-        visited.insert(id);
-        let mut parent = node.hierarchy_parent();
-        while let Some(ancestor) = parent {
-            if !visited.insert(ancestor) {
+        let authored = (!same_document).then(|| self.view.authored_node_rect(&node));
+        let mut current = node;
+        loop {
+            if !visited.insert(current.id) {
                 return None;
             }
-            let facts = source.node(ancestor)?;
-            let collapsed = if same_document {
-                self.view.is_collapsed(ancestor)
-            } else {
-                facts.collapsed
-            };
-            if collapsed {
-                if !options.allow_unfold {
-                    return None;
+            if current.id != id && !current.hidden {
+                let prior = self
+                    .view
+                    .fold_override(current.id)
+                    .filter(|_| same_document);
+                if prior.unwrap_or(current.collapsed) {
+                    if !options.allow_unfold {
+                        return None;
+                    }
+                    restore.unfolded_ancestors.push(current.id);
+                    restore.previous_fold_overrides.push((current.id, prior));
                 }
-                restore.unfolded_ancestors.push(ancestor);
             }
-            parent = facts.hierarchy_parent();
+            if focus == Some(current.id) {
+                break;
+            }
+            // A fold may currently mask a hidden summary range. Unfolding cannot fix it.
+            if let Some(summary) = current.branch_summary
+                && crate::CanvasView::summary_range_hidden(summary, |target| {
+                    source.node(target).is_some_and(|n| !n.hidden)
+                })
+            {
+                return None;
+            }
+            let Some(parent) = current.hierarchy_parent() else {
+                if focus.is_some() {
+                    if !options.allow_exit_focus_root {
+                        return None;
+                    }
+                    restore.previous_focus_root = Some(focus);
+                }
+                break;
+            };
+            current = source.node(parent)?;
         }
         restore.unfolded_ancestors.reverse();
-        if same_document
-            && let Some(root) = self.view.focus_root()
-            && !visited.contains(&root)
-        {
-            if !options.allow_exit_focus_root {
-                return None;
-            }
-            restore.previous_focus_root = Some(Some(root));
-        }
-        let rect = if !same_document {
+        restore.previous_fold_overrides.reverse();
+        let rect = if let Some(rect) = authored {
             // A new document can reuse an ID that is still mounted in the old view.
-            self.view.authored_node_rect(&node)
+            rect
         } else if restore.unfolded_ancestors.is_empty()
             && restore.previous_focus_root.is_none()
             && self.view.is_node_effectively_visible(id)
@@ -193,7 +255,13 @@ impl CanvasEngine {
         plan: &RevealPlan,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        let mut changed = self.set_reveal_folds(source, &plan.unfolded_ancestors, false);
+        if source.source_id() != plan.source_id {
+            return CanvasEffects::default();
+        }
+        let mut changed = self.set_reveal_folds(
+            source,
+            plan.unfolded_ancestors.iter().map(|&id| (id, Some(false))),
+        );
         if plan.exit_focus_root {
             changed |= self.set_focus_root(source, None);
         }
@@ -213,9 +281,27 @@ impl CanvasEngine {
         restore: &RevealRestore,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        let mut changed = self.set_reveal_folds(source, &restore.unfolded_ancestors, true);
-        if let Some(previous) = restore.previous_focus_root {
-            changed |= self.set_focus_root(source, previous);
+        if source.source_id() != restore.source_id {
+            return CanvasEffects::default();
+        }
+        // Hosts can accumulate subsequent reveals by appending ancestor IDs. Missing
+        // entries inherit the document. For repeats the earliest override wins.
+        let prior: FxHashMap<_, _> = restore
+            .previous_fold_overrides
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let folds = restore
+            .unfolded_ancestors
+            .iter()
+            .map(|&id| (id, prior.get(&id).copied().flatten()));
+        let mut changed = self.set_reveal_folds(source, folds);
+        if let Some(Some(previous)) = restore.previous_focus_root
+            && self.view.focus_root().is_none()
+            && source.node(previous).is_some()
+        {
+            changed |= self.set_focus_root(source, Some(previous));
         }
         let mut effects =
             self.move_viewport(restore.viewport, transition, ChangeOrigin::Programmatic);
@@ -226,14 +312,13 @@ impl CanvasEngine {
     fn set_reveal_folds<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        ancestors: &[NodeId],
-        collapsed: bool,
+        ancestors: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
         self.sync(source);
         let mut changed = false;
-        for &id in ancestors {
+        for (id, collapsed) in ancestors {
             if source.node(id).is_some() {
-                changed |= self.view.set_view_collapsed(source, id, Some(collapsed));
+                changed |= self.view.set_view_collapsed(source, id, collapsed);
             }
         }
         if changed {

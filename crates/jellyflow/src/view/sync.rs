@@ -97,6 +97,8 @@ impl CanvasView {
             self.forget_overrides(&dead_nodes, lost_focus, &mut moved_or_changed_nodes);
         }
 
+        self.node_lod_overrides
+            .retain(|id, _| self.nodes.contains_key(id));
         self.sync_draw_order();
 
         // Rebuild branch/container hierarchy & visibility if anything structural changed.
@@ -346,6 +348,7 @@ impl CanvasView {
             }
         }
         for &id in &delta.removed_nodes {
+            self.node_lod_overrides.remove(&id);
             if let Some(old) = self.nodes.remove(&id) {
                 self.effectively_visible_nodes -= usize::from(old.effectively_visible);
                 self.decrement_proxy(old.visibility_block.and_then(VisibilityBlock::folded));
@@ -653,6 +656,7 @@ impl CanvasView {
         self.outline_cycle_roots.clear();
         self.container_children.clear();
         self.fold_overrides.clear();
+        self.node_lod_overrides.clear();
         self.focus_root = None;
         self.bookmarks.clear();
         self.draw_order.clear();

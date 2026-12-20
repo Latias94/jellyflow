@@ -44,7 +44,7 @@ impl CanvasController {
         }
         let handle_pos = view
             .resolve_edge_with_route(source, &edge, edge.route)
-            .map(|route| route.path.label.point)
+            .map(|route| route.geometry_midpoint)
             .or_else(|| edge.route.center())
             .unwrap_or(start_canvas);
         self.clear_hover();

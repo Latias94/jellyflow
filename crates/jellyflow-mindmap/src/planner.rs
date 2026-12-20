@@ -5,7 +5,7 @@ use crate::{
 };
 use jellyflow::{
     BranchSide as Side, BranchSummary, CanvasPoint, ChangeBatch, DropIntent, DropRequest,
-    GraphChange as Change, GraphSource, NodeId, StoreError,
+    EdgeLabelPlacement, GraphChange as Change, GraphSource, NodeId, StoreError,
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, ContainerFitGeometry, ContainerFitMode, ContainerFitOptions,
@@ -72,7 +72,9 @@ fn preserve_routes(
     };
     let mut routes = Vec::new();
     for change in &request.default_batch.changes {
-        let Change::SetEdgeRoute { edge, .. } = change else {
+        let (Change::SetEdgeRoute { edge, .. } | Change::SetEdgeLabelPlacement { edge, .. }) =
+            change
+        else {
             continue;
         };
         let Some(e) = source.edge(*edge) else {
@@ -82,6 +84,15 @@ fn preserve_routes(
             continue;
         };
         if shift == CanvasPoint::default() || delta(e.target) != Some(shift) {
+            continue;
+        }
+        if matches!(change, Change::SetEdgeLabelPlacement { .. }) {
+            if let EdgeLabelPlacement::CanvasPoint(point) = e.label_placement {
+                routes.push(Change::SetEdgeLabelPlacement {
+                    edge: *edge,
+                    placement: EdgeLabelPlacement::CanvasPoint(finite(point + shift)?),
+                });
+            }
             continue;
         }
         let route = match e.route.center() {

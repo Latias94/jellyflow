@@ -1,3 +1,4 @@
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -100,6 +101,63 @@ struct DeferredChrome {
     presentation: InteractionPresentation,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LabelBounds {
+    entries: Vec<(EdgeId, ViewRect)>,
+    // Registration order is independent of storage order for overlapping labels.
+    index: FxHashMap<EdgeId, (usize, u64)>,
+    // An explicitly empty renderer has no anchor hit either.
+    suppressed: FxHashSet<EdgeId>,
+    order: u64,
+}
+
+impl LabelBounds {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.suppressed.clear();
+        self.order = 0;
+    }
+
+    pub(crate) fn register(&mut self, edge: EdgeId, bounds: Option<ViewRect>) {
+        let Some(bounds) = bounds else {
+            self.remove(edge);
+            self.suppressed.insert(edge);
+            return;
+        };
+        self.suppressed.remove(&edge);
+        if !bounds.is_positive_finite() {
+            self.remove(edge);
+            return;
+        }
+        self.order += 1;
+        if let Some((slot, order)) = self.index.get_mut(&edge) {
+            self.entries[*slot].1 = bounds;
+            *order = self.order;
+        } else {
+            self.index.insert(edge, (self.entries.len(), self.order));
+            self.entries.push((edge, bounds));
+        }
+    }
+
+    fn remove(&mut self, edge: EdgeId) {
+        if let Some((slot, _)) = self.index.remove(&edge) {
+            self.entries.swap_remove(slot);
+            if let Some((moved, _)) = self.entries.get(slot) {
+                self.index.get_mut(moved).unwrap().0 = slot;
+            }
+        }
+    }
+
+    fn pick(&self, point: ViewPoint) -> Option<EdgeId> {
+        self.entries
+            .iter()
+            .filter(|(_, rect)| rect.contains_point(point))
+            .max_by_key(|(edge, _)| self.index[edge].1)
+            .map(|&(edge, _)| edge)
+    }
+}
+
 /// Hit geometry from a completed canvas frame. Stationary cards and wires reuse the view's
 /// spatial indexes. Live geometry masks the corresponding stationary entries.
 #[derive(Debug, Clone, PartialEq)]
@@ -108,7 +166,7 @@ pub struct HitPlan {
     geometry: Arc<HitGeometry>,
     deferred: Option<Arc<DeferredChrome>>,
     overlays: Vec<OverlayHit>,
-    pub(crate) edge_label_bounds: Vec<(EdgeId, ViewRect)>,
+    pub(crate) edge_label_bounds: LabelBounds,
     pub(crate) occluders: Vec<ViewRect>,
 }
 
@@ -193,7 +251,7 @@ impl HitPlan {
             }),
             deferred: None,
             overlays: Vec::new(),
-            edge_label_bounds: Vec::new(),
+            edge_label_bounds: LabelBounds::default(),
             occluders: Vec::new(),
         }
     }
@@ -248,31 +306,18 @@ impl HitPlan {
 
     /// Replace a label's measured screen bounds. Invalid bounds restore radius picking.
     pub fn register_edge_label_bounds(&mut self, edge: EdgeId, bounds: ViewRect) {
-        Self::replace_label_bounds(&mut self.edge_label_bounds, edge, bounds);
-    }
-
-    pub(crate) fn replace_label_bounds(
-        labels: &mut Vec<(EdgeId, ViewRect)>,
-        edge: EdgeId,
-        bounds: ViewRect,
-    ) {
-        labels.retain(|&(id, _)| id != edge);
-        if bounds.is_positive_finite() {
-            labels.push((edge, bounds));
-        }
+        self.edge_label_bounds.register(edge, Some(bounds));
     }
 
     #[must_use]
     pub fn edge_label_bounds(&self, edge: EdgeId) -> Option<ViewRect> {
-        self.edge_label_bounds
-            .iter()
-            .find(|(id, _)| *id == edge)
-            .map(|&(_, rect)| rect)
+        let &(slot, _) = self.edge_label_bounds.index.get(&edge)?;
+        Some(self.edge_label_bounds.entries[slot].1)
     }
 
     #[must_use]
     pub fn all_edge_label_bounds(&self) -> &[(EdgeId, ViewRect)] {
-        &self.edge_label_bounds
+        &self.edge_label_bounds.entries
     }
 
     /// Adds or replaces an overlay's hit rectangle. Supply the owner card and its screen rectangle
@@ -392,14 +437,6 @@ impl HitPlan {
         {
             return Some(HitTarget::Overlay(overlay.id));
         }
-        if let Some((edge, _)) = self
-            .edge_label_bounds
-            .iter()
-            .rev()
-            .find(|(_, rect)| rect.contains_point(point))
-        {
-            return Some(HitTarget::Edge(*edge));
-        }
         let deferred = self
             .deferred
             .as_ref()
@@ -444,11 +481,14 @@ impl HitPlan {
         {
             return Some(HitTarget::DropBadge(node, side));
         }
-        // Check distance first so distant labels never scan the measured bounds.
+        if let Some(edge) = self.edge_label_bounds.pick(point) {
+            return Some(HitTarget::Edge(edge));
+        }
         let unmeasured = labels.iter().filter(|label| {
             (label.screen_pos.x - point.x).abs() <= radius
                 && (label.screen_pos.y - point.y).abs() <= radius
-                && self.edge_label_bounds(label.edge).is_none()
+                && !self.edge_label_bounds.index.contains_key(&label.edge)
+                && !self.edge_label_bounds.suppressed.contains(&label.edge)
         });
         closest(unmeasured, point, |label| (label.screen_pos, radius))
             .map(|label| HitTarget::Edge(label.edge))

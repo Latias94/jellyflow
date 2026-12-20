@@ -75,6 +75,7 @@ impl CanvasEngine {
         frame.hit_plan.occluders.clone_from(&self.occluders);
         self.overlays.clear();
         self.edge_label_bounds.clear();
+        self.edge_label_bounds_stamp = self.label_bounds_stamp();
         self.hit_plan = Some(frame.hit_plan.clone());
         frame
     }
@@ -238,11 +239,35 @@ impl CanvasEngine {
         }
     }
 
+    fn label_bounds_stamp(&self) -> Option<super::LabelBoundsStamp> {
+        let (document, revisions) = self.spatial_stamp?;
+        Some((
+            document,
+            revisions,
+            self.view.scene_rev(),
+            self.view.viewport(),
+        ))
+    }
+
     /// Register a canvas label hit target until the next completed frame.
     pub fn register_edge_label_bounds(&mut self, edge: EdgeId, bounds: ViewRect) {
-        HitPlan::replace_label_bounds(&mut self.edge_label_bounds, edge, bounds);
+        self.record_label_hit(edge, Some(bounds));
+    }
+
+    /// Skip radius picking for a label the host deliberately left empty this frame.
+    pub fn suppress_edge_label_hit(&mut self, edge: EdgeId) {
+        self.record_label_hit(edge, None);
+    }
+
+    fn record_label_hit(&mut self, edge: EdgeId, bounds: Option<ViewRect>) {
+        let stamp = self.label_bounds_stamp();
+        if self.edge_label_bounds_stamp != stamp {
+            self.edge_label_bounds.clear();
+            self.edge_label_bounds_stamp = stamp;
+        }
+        self.edge_label_bounds.register(edge, bounds);
         if let Some(plan) = &mut self.hit_plan {
-            plan.register_edge_label_bounds(edge, bounds);
+            plan.edge_label_bounds.register(edge, bounds);
         }
     }
 
@@ -261,12 +286,14 @@ impl CanvasEngine {
                 source,
                 &source.policy(),
                 &profile,
-                self.viewport_size,
+                self.layout_options(self.viewport_size),
                 &presentation,
                 minimap,
             );
             plan.occluders.clone_from(&self.occluders);
-            plan.edge_label_bounds.clone_from(&self.edge_label_bounds);
+            if self.edge_label_bounds_stamp == self.label_bounds_stamp() {
+                plan.edge_label_bounds.clone_from(&self.edge_label_bounds);
+            }
             for overlay in &self.overlays {
                 let owner = overlay
                     .owner

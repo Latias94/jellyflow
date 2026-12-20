@@ -54,10 +54,9 @@ impl CanvasView {
     fn summary_block(&self, id: NodeId) -> Option<VisibilityBlock> {
         let summary = self.nodes.get(&id)?.branch_summary.as_ref()?;
         if self.focus_root == Some(id)
-            || summary
-                .targets
-                .iter()
-                .any(|target| self.nodes.get(target).is_some_and(|node| !node.doc_hidden))
+            || !Self::summary_range_hidden(summary, |target| {
+                self.nodes.get(&target).is_some_and(|node| !node.doc_hidden)
+            })
         {
             return None;
         }
@@ -66,6 +65,17 @@ impl CanvasView {
             .into_iter()
             .find(|&ancestor| self.is_node_effectively_visible(ancestor));
         Some(VisibilityBlock::HiddenRange(endpoint))
+    }
+
+    pub(crate) fn summary_range_hidden(
+        summary: &crate::BranchSummary,
+        visible: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        !summary.targets.iter().copied().any(visible)
+    }
+
+    pub(crate) fn fold_override(&self, node: NodeId) -> Option<bool> {
+        self.fold_overrides.get(&node).copied()
     }
 
     /// Children in outline order, with each summary after its last visible target.

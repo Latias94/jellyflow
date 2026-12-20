@@ -22,8 +22,8 @@ use crate::{
 
 pub(crate) use self::frame::minimap_panel;
 pub use self::frame::{FramePlan, MountPlan, NodeMeasurement, PortMeasurement};
-pub(crate) use self::hit::project_rect;
 pub use self::hit::{HitPlan, HitTarget, NodeConnectHandleItem, OverlayId};
+pub(crate) use self::hit::{LabelBounds, project_rect};
 
 /// The topmost canvas target, in visual layer order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -156,44 +156,30 @@ impl RenderLayoutOptions {
     pub fn resolve_lod(&self, zoom: f32) -> NodeLod {
         let active = |t: &f32| t.is_finite() && *t > 0.0;
         let overview = self.overview_zoom_threshold.filter(active);
-        let compact = self.compact_zoom_threshold.filter(active);
-        let previous = self
-            .previous_lod
-            .filter(|_| self.lod_hysteresis.is_finite() && self.lod_hysteresis > 0.0);
-        let h = self.lod_hysteresis.clamp(0.0, 0.25);
-        match previous {
-            Some(NodeLod::Overview) => {
-                if (overview.is_none() && compact.is_none())
-                    || compact.is_some_and(|cp| zoom >= cp + h)
-                {
-                    NodeLod::Full
-                } else if overview.is_none_or(|ov| zoom >= ov + h)
-                    && compact.is_some_and(|cp| zoom < cp + h)
-                {
-                    NodeLod::Compact
-                } else {
-                    NodeLod::Overview
-                }
-            }
-            Some(NodeLod::Compact) => {
-                if overview.is_some_and(|ov| zoom < ov - h) {
-                    NodeLod::Overview
-                } else if compact.is_none_or(|cp| zoom >= cp + h) {
-                    NodeLod::Full
-                } else {
-                    NodeLod::Compact
-                }
-            }
-            Some(NodeLod::Full) | None => {
-                let margin = if previous.is_some() { h } else { 0.0 };
-                if overview.is_some_and(|ov| zoom < ov - margin) {
-                    NodeLod::Overview
-                } else if compact.is_some_and(|cp| zoom < cp - margin) {
-                    NodeLod::Compact
-                } else {
-                    NodeLod::Full
-                }
-            }
+        let compact = self
+            .compact_zoom_threshold
+            .filter(active)
+            .filter(|&cp| overview.is_none_or(|ov| ov < cp));
+        // Each boundary has its own deadband. An absent tier contributes no boundary.
+        let h = if self.lod_hysteresis.is_finite() {
+            self.lod_hysteresis.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let below = |threshold: f32, was_below: bool| {
+            let margin = match self.previous_lod {
+                None => 0.0,
+                Some(_) if was_below => h,
+                Some(_) => -h,
+            };
+            zoom < threshold + margin
+        };
+        if overview.is_some_and(|ov| below(ov, self.previous_lod == Some(NodeLod::Overview))) {
+            NodeLod::Overview
+        } else if compact.is_some_and(|cp| below(cp, self.previous_lod != Some(NodeLod::Full))) {
+            NodeLod::Compact
+        } else {
+            NodeLod::Full
         }
     }
 
@@ -325,7 +311,7 @@ pub struct RenderLayoutPlan {
     pub reconnect_knobs: Vec<ReconnectKnobItem>,
     /// Screen-space union of selected cards intersecting the viewport at rest.
     pub selection_screen_bounds: Option<ViewRect>,
-    /// Screen-space label point of the hovered, visible, non-proxied edge at rest.
+    /// Screen-space geometric midpoint of the hovered, visible, non-proxied edge at rest.
     pub hovered_edge_midpoint: Option<(EdgeId, ViewPoint)>,
 }
 
@@ -686,30 +672,11 @@ impl CanvasView {
                 && selected
                 && !route.proxied
                 && effective_route.supports_bend_handle();
-            if let Some(screen_pos) = viewport.screen_point_for_canvas(route.path.label.point)
+            if let Some(screen_pos) = viewport.screen_point_for_canvas(route.geometry_midpoint)
                 && view_rect.contains_point(screen_pos)
             {
                 if show_chrome && hovered && !route.proxied {
                     plan.hovered_edge_midpoint = Some((edge, screen_pos));
-                }
-                if has_label {
-                    plan.edge_labels.push(EdgeLabelItem {
-                        canvas_pos: route.path.label.point,
-                        tangent: crate::routing::label_tangent(
-                            &route.flattened,
-                            route.path.label.point,
-                        ),
-                        kind: facts.kind,
-                        edge,
-                        screen_pos,
-                        selected,
-                        hovered,
-                        proxied: route.proxied,
-                        has_bend_handle,
-                        emphasis: emphasis_reach
-                            .as_ref()
-                            .map_or(NodeEmphasis::Normal, |r| r.edge_emphasis(edge)),
-                    });
                 }
                 if has_bend_handle {
                     plan.bend_handles.push(BendHandleItem {
@@ -718,6 +685,28 @@ impl CanvasView {
                         has_custom_center: effective_route.center().is_some(),
                     });
                 }
+            }
+            if has_label
+                && let Some(screen_pos) = viewport.screen_point_for_canvas(route.path.label.point)
+                && view_rect.contains_point(screen_pos)
+            {
+                plan.edge_labels.push(EdgeLabelItem {
+                    canvas_pos: route.path.label.point,
+                    tangent: crate::routing::label_tangent(
+                        &route.flattened,
+                        route.path.label.point,
+                    ),
+                    kind: facts.kind,
+                    edge,
+                    screen_pos,
+                    selected,
+                    hovered,
+                    proxied: route.proxied,
+                    has_bend_handle,
+                    emphasis: emphasis_reach
+                        .as_ref()
+                        .map_or(NodeEmphasis::Normal, |r| r.edge_emphasis(edge)),
+                });
             }
             if options.show_reconnect_knobs && selected && !route.proxied {
                 push_reconnect_knobs(

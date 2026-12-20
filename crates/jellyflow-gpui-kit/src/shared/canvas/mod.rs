@@ -532,6 +532,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.viewport_settle_delay
     }
 
+    /// Whether the canvas owns a pointer or an active gesture.
+    #[must_use]
+    pub fn has_active_gesture(&self) -> bool {
+        self.engine.borrow().has_active_gesture()
+    }
+
     /// `true` while the camera is actively panning, animating, or inside a wheel/pinch/resize
     /// settle window.
     #[must_use]

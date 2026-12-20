@@ -75,6 +75,8 @@ struct EditState {
     collapsed: bool,
 }
 
+type LabelBoundsStamp = (GraphId, Option<(u64, u64)>, u64, crate::ViewportTransform);
+
 /// A renderer-neutral canvas. Adapters supply native samples and measurements, then carry out
 /// returned effects; only this engine decides gesture ownership and when to submit a command.
 #[derive(Debug, Clone)]
@@ -106,7 +108,8 @@ pub struct CanvasEngine {
     pending_frame: Option<u64>,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
-    edge_label_bounds: Vec<(EdgeId, ViewRect)>,
+    edge_label_bounds: crate::scene::LabelBounds,
+    edge_label_bounds_stamp: Option<LabelBoundsStamp>,
     last_lod: Option<NodeLod>,
     occluders: Vec<ViewRect>,
     minimap_override: Option<Option<ViewRect>>,
@@ -161,7 +164,8 @@ impl CanvasEngine {
             pending_frame: None,
             hit_plan: None,
             overlays: Vec::new(),
-            edge_label_bounds: Vec::new(),
+            edge_label_bounds: Default::default(),
+            edge_label_bounds_stamp: None,
             last_lod: None,
             occluders: Vec::new(),
             minimap_override: None,
@@ -241,6 +245,12 @@ impl CanvasEngine {
     #[must_use]
     pub fn captured_button(&self) -> Option<PointerButton> {
         self.pointer.map(HeldPointer::button)
+    }
+
+    /// Whether a pointer is captured or a controller gesture is in progress.
+    #[must_use]
+    pub fn has_active_gesture(&self) -> bool {
+        self.captured_button().is_some() || !self.controller.is_idle()
     }
 
     fn auto_pan_active(&self, sample: PointerSample, panel: Option<ViewRect>) -> bool {
@@ -350,6 +360,7 @@ impl CanvasEngine {
             self.space_held = false;
             self.overlays.clear();
             self.edge_label_bounds.clear();
+            self.edge_label_bounds_stamp = None;
             self.last_lod = None;
             if self.document.is_some() {
                 self.view.clear_node_lod_overrides();

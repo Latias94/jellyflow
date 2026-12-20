@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{
     CanvasPoint, CanvasRect, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
-use crate::ids::NodeId;
+use crate::ids::{GraphId, NodeId};
 
 /// Geometry to bring into the visible part of a canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,6 +95,10 @@ impl RevealOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RevealRestore {
+    pub source_id: GraphId,
+    /// A missing entry or None inherits the document fold state, including undo and redo.
+    /// When combining reveals, append both ancestor IDs and overrides in reveal order.
+    pub previous_fold_overrides: Vec<(NodeId, Option<bool>)>,
     pub viewport: ViewportTransform,
     pub unfolded_ancestors: Vec<NodeId>,
     /// The outer option records whether the reveal changed focus.
@@ -104,6 +108,7 @@ pub struct RevealRestore {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct RevealPlan {
+    pub source_id: GraphId,
     pub target_viewport: ViewportTransform,
     pub pan_delta_view: ViewPoint,
     pub moved: bool,

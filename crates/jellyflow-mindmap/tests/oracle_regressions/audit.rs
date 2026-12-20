@@ -879,3 +879,59 @@ fn folded_as_child_ghost_excludes_the_incoming_expanded_tree() {
     let ghost = plan_ghost_slot(&store, &view, &policy, &preview, &[], &mut scratch).unwrap();
     assert_ne!(ghost[&id(3)], compact[&id(3)]);
 }
+
+#[test]
+fn semantic_drop_translates_canvas_labels_once_with_or_without_waypoints() {
+    for routed in [false, true] {
+        let mut g = graph([card(1, 0, Auto), card(2, 1, Right), card(3, 0, Auto)]);
+        let point = CanvasPoint::new(310., 205.);
+        let bend = CanvasPoint::new(360., 415.);
+        let shift = CanvasPoint::new(50., 25.);
+        let mut changes = Vec::new();
+        for i in [2, 3] {
+            let edge = EdgeId::from_u64(i);
+            let mut reference = Edge::between_nodes(id(1), id(i))
+                .with_kind(EdgeKind::Reference)
+                .with_id(edge)
+                .with_label_placement(EdgeLabelPlacement::CanvasPoint(point));
+            if routed {
+                reference = reference
+                    .with_route(EdgeRoute::Polyline)
+                    .with_waypoints(vec![bend]);
+                changes.push(GraphChange::SetEdgeRoute {
+                    edge,
+                    route: EdgeRoute::Polyline,
+                    waypoints: Some(vec![bend + shift]),
+                });
+            }
+            g.add_edge(reference);
+            changes.push(GraphChange::SetEdgeLabelPlacement {
+                edge,
+                placement: EdgeLabelPlacement::CanvasPoint(point + shift),
+            });
+        }
+        let mut store = GraphStore::new(g);
+        apply(&mut store, &tidy());
+        let before = store.graph().clone();
+        let mut r = request(
+            &[1],
+            DropIntent::Canvas {
+                pos: CanvasPoint::default(),
+            },
+        );
+        r.drag_delta = shift;
+        r.default_batch = ChangeBatch::new(changes);
+        check(&mut store, Cmd::Drop(r));
+        for (i, delta) in [(2, shift), (3, CanvasPoint::default())] {
+            let e = &store.graph().edges[&EdgeId::from_u64(i)];
+            assert_eq!(
+                e.label_placement,
+                EdgeLabelPlacement::CanvasPoint(point + delta)
+            );
+            if routed {
+                assert_eq!(e.waypoints, [bend + delta]);
+            }
+        }
+        undo(&mut store, &before);
+    }
+}

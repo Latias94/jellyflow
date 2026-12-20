@@ -388,6 +388,7 @@ impl FlowCanvasState {
         transition: Option<ViewportTransition>,
     ) -> Option<RevealPlan> {
         let size = self.camera_size()?;
+        self.engine.sync(source);
         let plan = self.engine.plan_reveal(source, target, size, options)?;
         let effects = self.engine.apply_reveal(source, &plan, transition);
         self.pending_motion_events.extend(effects.events);
@@ -1098,41 +1099,47 @@ impl OverlayPainter<'_> {
             let Some(mut child) = self.overlay_ui(id, rect) else {
                 continue;
             };
-            // A callback that just observes the anchor must leave its bend handle hittable.
+            // An observer alone must not claim the overlay rectangle.
             let layer = child.layer_id();
             let paint_position = || {
                 self.ui
                     .ctx()
                     .graphics(|g| g.get(layer).map(|list| list.next_idx()))
             };
-            let before = item.has_bend_handle.then(paint_position);
+            let before = paint_position();
             (overlay.render)(&mut child, source, EdgeLabelContext { item, rect, zoom });
-            if before.is_none_or(|start| start != paint_position()) {
+            let painted = before != paint_position();
+            let interactive = self.track_label_widgets(&child);
+            if painted || interactive {
                 self.engine
                     .register_edge_label_bounds(item.edge, projection.local_rect(rect));
+            } else {
+                self.engine.suppress_edge_label_hit(item.edge);
             }
-            self.track_label_widgets(&child);
         }
     }
 
     // Passive space selects the edge. Only interactive widgets added by the label own clicks.
-    fn track_label_widgets(&mut self, child: &Ui) {
+    fn track_label_widgets(&mut self, child: &Ui) -> bool {
         let clip = child.clip_rect();
         child.ctx().viewport(|viewport| {
             let widgets = &viewport.this_pass.widgets;
             let Some((layer, start)) = widgets.order(child.unique_id()) else {
-                return;
+                return false;
             };
             let Some((_, entries)) = widgets.layers().find(|(id, _)| **id == layer) else {
-                return;
+                return false;
             };
+            let mut interactive = false;
             for widget in &entries[start + 1..] {
-                if widget.enabled && widget.sense.interactive() {
-                    self.widgets
-                        .push(widget.interact_rect.intersect(clip), Some(widget.id), false);
+                let rect = widget.interact_rect.intersect(clip);
+                if widget.enabled && widget.sense.interactive() && rect.is_positive() {
+                    interactive = true;
+                    self.widgets.push(rect, Some(widget.id), false);
                 }
             }
-        });
+            interactive
+        })
     }
 
     fn paint_chrome<T: GraphSource + ?Sized>(

@@ -266,11 +266,11 @@ impl CanvasView {
         source: &S,
         policy: &GraphPolicy,
         profile: &CanvasProfile,
-        viewport_size: ViewSize,
+        options: RenderLayoutOptions,
         presentation: &InteractionPresentation,
         minimap: Option<ViewRect>,
     ) -> HitPlan {
-        let options = profile.scene.layout_options(viewport_size);
+        let viewport_size = options.viewport_size;
         self.refresh_dirty_routes(source);
         let viewport = self.viewport();
         let lod = options.resolve_lod(viewport.zoom);

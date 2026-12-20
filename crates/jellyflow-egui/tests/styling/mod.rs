@@ -430,3 +430,87 @@ fn node_lod_overrides_leave_canonical_measurements_and_other_cards_alone() {
     canvas.clear_node_lod_overrides();
     assert_eq!(render(&mut canvas, 0.3), [NodeLod::Full; 2]);
 }
+
+#[test]
+fn reveal_uses_moves_and_folds_before_next_show() {
+    let mut graph = Graph::new();
+    let root = graph.add_node(Node::new("root", CanvasPoint::new(50., 80.), ()));
+    let child = graph.add_node(
+        Node::new("child", CanvasPoint::new(220., 80.), ())
+            .with_branch_parent(root, 0)
+            .with_fixed_size(CanvasSize::new(100., 60.)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default();
+    step_canvas(
+        &egui::Context::default(),
+        &mut canvas,
+        &mut store,
+        0.,
+        vec![],
+    );
+    let options = RevealOptions::default();
+    store
+        .move_nodes([(child, CanvasPoint::new(3000., 80.))])
+        .unwrap();
+    let plan = canvas.reveal_node(&store, child, options, None).unwrap();
+    assert!(plan.pan_delta_view.x < -1000.);
+    store.set_collapsed(root, true).unwrap();
+    assert!(
+        canvas
+            .reveal_node(&store, child, options.with_allow_unfold(false), None)
+            .is_none()
+    );
+    let plan = canvas.reveal_node(&store, child, options, None).unwrap();
+    assert_eq!(plan.unfolded_ancestors, [root]);
+    assert!(canvas.engine.view().is_node_effectively_visible(child));
+}
+
+#[test]
+fn empty_label_does_not_claim_background_or_card_but_widget_only_label_registers() {
+    let (mut store, left, edge) = scene(EdgeLabelPlacement::canvas_point(CanvasPoint::new(
+        160., 90.,
+    )));
+    let mut canvas = FlowCanvasState::default();
+    let ctx = egui::Context::default();
+    for interactive in [false, true] {
+        run_frame(
+            &ctx,
+            raw_frame(if interactive { 0.1 } else { 0. }, vec![]),
+            |ui| {
+                let mut label = |ui: &mut egui::Ui, _: &GraphStore, label: EdgeLabelContext| {
+                    if interactive {
+                        ui.interact(label.rect, ui.scope_id().with("hit"), Sense::click());
+                    }
+                };
+                let mut render = card;
+                let mut cb = FlowCanvasCallbacks::new(&mut render);
+                cb.edge_label = Some(ScreenOverlay::new(vec2(240., 120.), &mut label));
+                canvas.show(&mut inset_ui(ui), &mut store, &mut cb);
+            },
+        );
+        assert_eq!(
+            canvas
+                .engine
+                .hit_plan()
+                .unwrap()
+                .edge_label_bounds(edge)
+                .is_some(),
+            interactive
+        );
+        for (point, under) in [
+            (pos2(160., 90.), HitTarget::Background),
+            (pos2(210., 60.), HitTarget::Background),
+            (pos2(80., 135.), HitTarget::Node(left)),
+        ] {
+            assert_eq!(
+                hit(&canvas, &store, point),
+                if interactive {
+                    HitTarget::Edge(edge)
+                } else {
+                    under
+                }
+            );
+        }
+    }
+}

@@ -1517,14 +1517,17 @@ fn backdrop_click_uses_release_position_and_only_raises_selected_group() {
 }
 
 #[test]
-fn edge_bend_preview_starts_at_the_resolved_same_side_label() {
+fn edge_bend_preview_tracks_same_side_geometry_with_a_displaced_label() {
     let (mut store, _n1, p1, _n2, p2) = two_node_store();
     let (edge, _) = store.connect_ports(p1, p2).unwrap();
     let route = EdgeRoute::orthogonal().with_center(Some(CanvasPoint::new(600.0, 200.0)));
     store
         .mutate(|graph| {
             graph.ports.get_mut(&p2).unwrap().side = Some(HandlePosition::Right);
-            graph.edges.get_mut(&edge).unwrap().route = route;
+            let edge = graph.edges.get_mut(&edge).unwrap();
+            edge.route = route;
+            edge.label_placement =
+                jellyflow::EdgeLabelPlacement::canvas_point(CanvasPoint::new(420., 320.));
         })
         .unwrap();
     let mut engine = CanvasEngine::default();

@@ -184,7 +184,10 @@ struct CachedPortGeometry {
 /// Cached resolved route for one visible edge, including pre-flattened segments for zero-alloc
 /// hover hit-testing and collapsed-branch proxy metadata.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct CachedEdgeRoute {
+    /// Bend and hover anchor before applying any label placement.
+    pub geometry_midpoint: CanvasPoint,
     pub edge: EdgeId,
     /// Effective source node (differs from `edge.source` when redirected to a collapsed ancestor).
     pub effective_source: NodeId,
