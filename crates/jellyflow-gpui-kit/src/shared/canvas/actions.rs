@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasInput, CanvasPoint, CanvasView, ChangeOrigin, EdgeId,
     GraphChange, GraphCommandTarget, HostShortcut, KeyBinding, KeySample, LogicalKey,
@@ -63,6 +65,17 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.engine
             .borrow_mut()
             .set_selection(self.source.read(cx), selection.clone());
+        if let Some((_, modifiers)) = self.last_pointer
+            && !self.has_active_gesture()
+        {
+            // Re-evaluate the cached text surface after a programmatic selection change.
+            let effects = self.dispatch_input(
+                CanvasInput::ModifiersChanged(convert_modifiers(modifiers, cx)),
+                jellyflow::InputContext::default(),
+                cx,
+            );
+            self.publish_effects(effects, cx);
+        }
         cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
             selection,
             origin: ChangeOrigin::Programmatic,
@@ -115,18 +128,31 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 .source
                 .update(cx, |source, _| source.copy_selection(&nodes));
         if copied {
+            self.record_graph_copy(cx);
             cx.emit(FlowCanvasEvent::ClipboardCopied);
         }
         copied
     }
 
+    pub(super) fn record_graph_copy(&mut self, cx: &App) {
+        // GPUI has no portable clipboard generation counter. Keep only a fingerprint,
+        // so a graph copy takes precedence until the system contents change.
+        let clipboard = cx.read_from_clipboard();
+        self.graph_clipboard_at = Some((
+            self.source.read(cx).source_id(),
+            clipboard_fingerprint(clipboard.as_ref()),
+        ));
+    }
+
+    /// Explicit graph paste uses the caller's offset, independently of native clipboard changes.
     pub fn paste_clipboard(
         &mut self,
         step: CanvasPoint,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.insert_from_clipboard(window, cx, |source| source.paste_clipboard(step))
+        self.insert_from_clipboard(window, cx, None, |source, _| source.paste_clipboard(step))
+            .0
     }
 
     pub fn duplicate_selection(
@@ -139,13 +165,38 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if nodes.is_empty() {
             return false;
         }
-        self.insert_from_clipboard(window, cx, |source| {
-            source
-                .duplicate_selection(&nodes, offset)
-                .map_or(PasteOutcome::Empty, |(nodes, edges)| {
-                    PasteOutcome::Inserted { nodes, edges }
-                })
+        self.insert_from_clipboard(window, cx, None, |source, _| {
+            source.duplicate_selection_outcome(&nodes, offset)
         })
+        .0
+    }
+
+    fn paste_native(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let clipboard = cx.read_from_clipboard();
+        let source = self.source.read(cx);
+        let prefer_graph = source.has_graph_clipboard()
+            && self.graph_clipboard_at
+                == Some((
+                    source.source_id(),
+                    clipboard_fingerprint(clipboard.as_ref()),
+                ));
+        let mut external = None;
+        let (_, consumed) =
+            self.insert_from_clipboard(window, cx, clipboard.as_ref(), |source, request| {
+                if prefer_graph
+                    || (request.has_graph_clipboard && request.text.is_none() && !request.has_image)
+                {
+                    source.paste_clipboard(CanvasPoint::new(24., 24.))
+                } else {
+                    external = Some(request);
+                    PasteOutcome::Unhandled
+                }
+            });
+        if let Some(request) = external {
+            cx.emit(FlowCanvasEvent::PasteRequested(request));
+            return true;
+        }
+        consumed
     }
 
     fn selected_visible_nodes(&self) -> Vec<NodeId> {
@@ -164,28 +215,31 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        insert: impl FnOnce(&mut S) -> PasteOutcome,
-    ) -> bool {
-        let outcome = self.source.update(cx, |source, cx| {
-            let outcome = insert(source);
-            if matches!(&outcome, PasteOutcome::Inserted { nodes, .. } if !nodes.is_empty()) {
+        clipboard: Option<&ClipboardItem>,
+        insert: impl FnOnce(&mut S, jellyflow::PasteRequest) -> PasteOutcome,
+    ) -> (bool, bool) {
+        self.sync_reduce_motion(cx);
+        self.sync_minimap();
+        let text = clipboard.and_then(ClipboardItem::text);
+        let has_image = clipboard.is_some_and(|item| {
+            item.entries()
+                .iter()
+                .any(|e| matches!(e, ClipboardEntry::Image(_)))
+        });
+        let effects = self.source.update(cx, |source, cx| {
+            let effects = self
+                .engine
+                .borrow_mut()
+                .handle_paste(source, text, has_image, insert);
+            if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
                 cx.notify();
             }
-            outcome
+            effects
         });
-        match outcome {
-            PasteOutcome::Inserted { nodes, .. } if !nodes.is_empty() => {
-                self.handle_focus_lost(window, cx);
-                self.select_nodes(nodes, cx);
-                cx.emit(FlowCanvasEvent::GraphMutated);
-                true
-            }
-            PasteOutcome::Rejected(error) => {
-                cx.emit(FlowCanvasEvent::MutationRejected(error));
-                false
-            }
-            _ => false,
-        }
+        let applied = matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+        let consumed = effects.consumed;
+        self.apply_effects(effects, window, cx);
+        (applied, consumed)
     }
 
     #[must_use]
@@ -331,6 +385,37 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         ))
     }
 
+    pub(super) fn handle_copy_action(
+        &mut self,
+        _: &(),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) || self.editing_node().is_some() {
+            cx.propagate();
+            return;
+        }
+        if self.has_text_selection(window, cx) {
+            self.copy_owned_text(window, cx);
+        } else {
+            self.dispatch_command_key(
+                KeySample::new(LogicalKey::Char('c'), command_modifiers()),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn copy_owned_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An active native selection owns Copy even if its projection is empty.
+        let text = self.text_selection_host.selected_text(window, cx);
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.graph_clipboard_at = None;
+        }
+        cx.stop_propagation();
+    }
+
     pub(super) fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -387,22 +472,32 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 }
                 return;
             }
+            context.has_text_selection = self.has_text_selection(window, cx);
             if logical == LogicalKey::Escape
-                && !self.current_presentation(cx).has_active_gesture()
+                && !self.has_active_gesture()
                 && !self.engine.borrow().is_viewport_moving()
-                && BackendTextSelection::has_selection(window, cx)
+                && context.has_text_selection
             {
-                BackendTextSelection::clear(window, cx);
+                self.text_selection_host.clear(window, cx);
                 cx.stop_propagation();
                 return;
             }
-            if matches!(
-                self.profile().bindings.resolve(sample),
-                Some(KeyBinding::Shortcut(HostShortcut::Copy))
-            ) && BackendTextSelection::copy(window, cx)
-            {
-                cx.stop_propagation();
-                return;
+            match self.profile().bindings.resolve(sample) {
+                Some(KeyBinding::Shortcut(HostShortcut::Copy)) if context.has_text_selection => {
+                    self.copy_owned_text(window, cx);
+                    return;
+                }
+                // A read-only text range must never turn Cut into a card deletion.
+                Some(KeyBinding::Shortcut(HostShortcut::Cut)) if context.has_text_selection => {
+                    return;
+                }
+                Some(KeyBinding::Shortcut(HostShortcut::Paste)) => {
+                    if self.paste_native(window, cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                _ => {}
             }
         }
         let effects = self.dispatch_input(CanvasInput::Key(sample), context, cx);
@@ -410,7 +505,27 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             cx.stop_propagation();
         }
         self.apply_effects(effects, window, cx);
+        if logical == LogicalKey::Space
+            && let Some((position, _)) = self.last_pointer
+        {
+            self.last_pointer = Some((position, key.modifiers));
+            let context = self.text_context(position, window, cx);
+            self.refresh_text_hover(context, window, cx);
+        }
     }
+}
+
+fn clipboard_fingerprint(item: Option<&ClipboardItem>) -> u64 {
+    let mut hash = DefaultHasher::new();
+    if let Some(item) = item {
+        item.text().hash(&mut hash);
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(image) = entry {
+                image.hash(&mut hash);
+            }
+        }
+    }
+    hash.finish()
 }
 
 fn command_modifiers() -> ModifiersState {

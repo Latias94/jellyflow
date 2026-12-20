@@ -3,42 +3,73 @@ pub(crate) use gpui_kit::base::{
 };
 pub(crate) use gpui_kit::*;
 
-pub(crate) struct BackendTextSelection;
+#[derive(Default)]
+pub(crate) struct BackendTextSelection {
+    anchor: std::rc::Rc<std::cell::Cell<Option<Point<Pixels>>>>,
+}
 
-impl BackendTextSelection {
-    pub(crate) fn standalone_layer(window: &Window) -> Option<AnyElement> {
-        if window.root::<Root>().flatten().is_some() {
-            None
-        } else {
-            Some(TextSelectionLayer.into_any_element())
-        }
+impl crate::TextSelectionHost for BackendTextSelection {
+    fn standalone_layer(&self, window: &Window) -> Option<AnyElement> {
+        window
+            .root::<Root>()
+            .flatten()
+            .is_none()
+            .then(|| TextSelectionLayer.into_any_element())
     }
 
-    pub(crate) fn is_selectable_at(position: Point<Pixels>, window: &Window, cx: &mut App) -> bool {
+    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        // The native layer is shared by all views in a window. Track the originating
+        // press in capture, even when another pane consumes its bubble event.
+        let anchor = self.anchor.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase.capture() && event.button == MouseButton::Left {
+                let p = event.position;
+                anchor.set(
+                    (bounds.contains(&p) && TextSelection::is_selectable_at(p, window, cx))
+                        .then_some(p),
+                );
+            }
+        });
+    }
+
+    fn is_selectable_at(&self, position: Point<Pixels>, window: &Window, cx: &mut App) -> bool {
         TextSelection::is_selectable_at(position, window, cx)
     }
 
-    pub(crate) fn has_selection(window: &mut Window, cx: &mut App) -> bool {
-        TextSelection::has_selection(window, cx)
+    fn has_owned_text_selection(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.anchor.get().is_some_and(|p| bounds.contains(&p))
+            && TextSelection::has_selection(window, cx)
     }
 
-    pub(crate) fn suppress(window: &mut Window, cx: &mut App) {
+    fn selected_text(&self, window: &mut Window, cx: &mut App) -> String {
+        TextSelection::selected_text(window, cx)
+    }
+
+    fn suppress(&self, window: &mut Window, cx: &mut App) {
         GlobalState::init(cx);
         GlobalState::suppress_text_selection(cx);
         // A canvas capture can consume the mouse-up before the text layer receives it.
-        TextSelection::end(window, cx);
+        if self.anchor.get().is_some() {
+            TextSelection::end(window, cx);
+        }
     }
 
-    pub(crate) fn clear(window: &mut Window, cx: &mut App) {
+    fn clear(&self, window: &mut Window, cx: &mut App) {
+        self.anchor.set(None);
         TextSelection::clear(window, cx);
     }
+}
 
-    pub(crate) fn copy(window: &mut Window, cx: &mut App) -> bool {
-        let text = TextSelection::selected_text(window, cx).trim().to_owned();
-        if text.is_empty() {
-            return false;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        true
-    }
+// Root binds Copy before raw key listeners and trims its own clipboard payload.
+// Resolve the action at the focused canvas before it bubbles up to Root.
+pub(crate) fn bind_copy_action(
+    element: Stateful<Div>,
+    copy: impl Fn(&(), &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    element.on_action(move |_: &gpui_kit::base::input::Copy, window, cx| copy(&(), window, cx))
 }

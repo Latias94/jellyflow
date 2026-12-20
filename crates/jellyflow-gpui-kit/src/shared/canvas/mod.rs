@@ -26,6 +26,33 @@ use crate::{
     MiniMapStyleResolver, NodeHoverChromeRenderer, NodeRenderer, SelectionOverlayRenderer,
 };
 
+/// Native selectable text integration. Each instance serves one canvas.
+/// All positions and bounds are in window-local logical pixels.
+pub trait TextSelectionHost: 'static {
+    fn standalone_layer(&self, _window: &Window) -> Option<AnyElement> {
+        None
+    }
+    /// Install any window-wide press tracking needed to distinguish neighboring canvases.
+    fn paint(&self, _bounds: Bounds<Pixels>, _window: &mut Window) {}
+    fn is_selectable_at(&self, _position: Point<Pixels>, _window: &Window, _cx: &mut App) -> bool {
+        false
+    }
+    /// Only return true for selections anchored in this canvas, including whitespace.
+    fn has_owned_text_selection(
+        &self,
+        _bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> bool {
+        false
+    }
+    fn selected_text(&self, _window: &mut Window, _cx: &mut App) -> String {
+        String::new()
+    }
+    fn suppress(&self, _window: &mut Window, _cx: &mut App) {}
+    fn clear(&self, _window: &mut Window, _cx: &mut App) {}
+}
+
 /// Commits a validated drop synchronously. Only Unhandled permits fallback.
 pub type DropHandler<S> = dyn Fn(&mut S, DropRequest) -> DropCommitOutcome;
 
@@ -58,6 +85,8 @@ pub enum FlowCanvasEvent {
     MutationRejected(CommitError),
     /// Selected nodes were copied to the command target's clipboard.
     ClipboardCopied,
+    /// Native data superseded the graph clipboard, or the graph clipboard is empty.
+    PasteRequested(jellyflow::PasteRequest),
     /// Emitted once the camera and viewport size settle after pan/minimap drags, camera
     /// animations, immediate programmatic camera moves, wheel/pinch bursts, or split-pane resizes.
     ViewportSettled {
@@ -83,6 +112,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     engine: Rc<RefCell<CanvasEngine>>,
     appearance: CanvasAppearance,
     renderer: NodeRenderer<S>,
+    node_adornment_renderer: Option<crate::NodeAdornmentRenderer<S>>,
     layer_painter: Option<CanvasLayerPainter<S>>,
     edge_label_renderer: Option<EdgeLabelRenderer<S>>,
     selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
@@ -93,6 +123,9 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     drop_handler: Option<Box<DropHandler<S>>>,
     drag_preview: Option<Box<DragPreviewHandler<S>>>,
+    graph_clipboard_at: Option<(GraphId, u64)>,
+    text_selection_host: Rc<dyn TextSelectionHost>,
+    last_pointer: Option<(Point<Pixels>, Modifiers)>,
     focus_handle: FocusHandle,
     capture_focus: Option<FocusHandle>,
     focus_before_press: Option<FocusHandle>,
@@ -143,6 +176,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             engine: Rc::new(RefCell::new(engine)),
             appearance: CanvasAppearance::default(),
             renderer,
+            node_adornment_renderer: None,
             layer_painter: None,
             edge_label_renderer: None,
             selection_overlay_renderer: None,
@@ -153,6 +187,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             minimap_style_resolver: None,
             drop_handler: None,
             drag_preview: None,
+            graph_clipboard_at: None,
+            text_selection_host: Rc::new(BackendTextSelection::default()),
+            last_pointer: None,
             focus_handle: cx.focus_handle(),
             capture_focus: None,
             focus_before_press: None,
@@ -263,6 +300,54 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let mut profile = self.profile();
         profile.bindings = bindings;
         self.set_profile(profile, cx);
+    }
+
+    /// Replaces the native text integration for this canvas.
+    #[must_use]
+    pub fn with_text_selection_host(mut self, host: impl TextSelectionHost) -> Self {
+        self.text_selection_host = Rc::new(host);
+        self
+    }
+
+    #[must_use]
+    pub fn has_text_selection(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.text_selection_host
+            .has_owned_text_selection(self.viewport_bounds.get(), window, cx)
+    }
+
+    /// Cursor requested by the current canvas interaction.
+    #[must_use]
+    pub fn cursor_style(&self) -> CursorStyle {
+        input::convert_cursor_hint(self.cursor)
+    }
+
+    /// Mount decorations after the body and ports have been measured.
+    #[must_use]
+    pub fn with_node_adornment_renderer(
+        mut self,
+        renderer: crate::NodeAdornmentRenderer<S>,
+    ) -> Self {
+        self.node_adornment_renderer = Some(renderer);
+        self
+    }
+
+    pub fn set_container_hull(
+        &mut self,
+        node: NodeId,
+        options: Option<jellyflow::HullOptions>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self.engine.borrow_mut().set_container_hull(node, options);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Resting hull. Layer painters can read live geometry from CanvasPaintContext.
+    #[must_use]
+    pub fn container_hull(&self, node: NodeId) -> Option<jellyflow::RoundedHull> {
+        self.engine.borrow().view().container_hull(node).cloned()
     }
 
     /// Adds custom drawing at each of the three clipped canvas layers.
@@ -587,6 +672,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_external_drag_document(document);
         let doc_changed = self.engine.borrow().document() != Some(document);
         if doc_changed {
+            self.graph_clipboard_at = None;
             self.bookmarks.clear();
             self.reset_viewport_settle_state();
         }

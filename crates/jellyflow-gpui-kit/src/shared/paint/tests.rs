@@ -75,6 +75,7 @@ fn overlapping_round_dashes_use_nonzero_winding_at_rest_and_in_motion() {
             bounds,
             Some((8., 4.)),
             phase,
+            0.,
             |run| {
                 ribbon_runs(
                     run,
@@ -473,7 +474,7 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
             assert!(total.is_finite() && total > 0.);
             let mut builder = ribbon_builder();
             let mut runs = 0;
-            visible_runs(&segments, bounds, None, 0., |run| {
+            visible_runs(&segments, bounds, None, 0., 0., |run| {
                 runs += 1;
                 assert_eq!(run.len(), segments.len() + 1);
                 assert_eq!(run.last().unwrap().1, total);
@@ -643,6 +644,7 @@ fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
             bounds.dilate(px(MAX_STROKE_WIDTH_PX)),
             wire.dash,
             wire.phase,
+            0.,
             |run| {
                 count += 1;
                 assert_eq!(run[1].0.x - run[0].0.x, px(1.));
@@ -674,4 +676,47 @@ fn splice_intent_identifies_target_without_preview_hint() {
         edge_flags(ViewEdgeId::Authored(EdgeId::new()), &presentation),
         (false, false)
     );
+}
+
+#[test]
+fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
+    let gap = ViewRect::new(ViewPoint::new(24., -5.), ViewSize::new(21., 10.));
+    let stroke = KnockoutStroke::new(pt(12., 20.), &[(pt(0., 0.), pt(100., 0.), 100.)], &[gap]);
+    assert_eq!(stroke.total, 100.);
+    assert_eq!(stroke.spans.len(), 2);
+    let (offset, tail) = &stroke.spans[1];
+    assert_eq!(*offset, 45.);
+    let clip = Bounds::new(pt(0., 0.), size(px(120.), px(40.)));
+    let mut runs = Vec::new();
+    visible_runs(tail, clip, Some((6., 4.)), -2., *offset, |run| {
+        runs.push(run.to_vec())
+    });
+    assert_eq!(runs[0], [(pt(57., 20.), 45.), (pt(60., 20.), 48.)]);
+    assert_eq!(runs[1][0], (pt(64., 20.), 52.));
+    let (wire, _) = styled_wire(
+        StrokeState::default(),
+        EdgeStyle::default().with_taper(10., 2.),
+        &CanvasAppearance::default(),
+        1.,
+        2.,
+        0.,
+    );
+    let gray = |l| hsla(0., 0., l, 1.);
+    let mut colors = Vec::new();
+    ribbon_runs(
+        &runs[0],
+        StrokeCap::Butt,
+        |d| wire.radius_at(d, stroke.total, 0.),
+        |sections| {
+            assert!((screen_length(sections[0].left, sections[0].right) - 6.4).abs() < 0.001);
+            gradient_bands(
+                sections,
+                stroke.total,
+                gray(0.),
+                gray(1.),
+                |_, _, from, to, _| colors.push((from.color, to.color)),
+            );
+        },
+    );
+    assert_eq!(colors, [(gray(0.45), gray(0.48))]);
 }

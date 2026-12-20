@@ -63,7 +63,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 CanvasEvent::WireDropped(wire) => FlowCanvasEvent::WireDropped(wire),
                 CanvasEvent::ContextMenuRequested(request) => FlowCanvasEvent::ContextMenu(request),
                 CanvasEvent::MutationRejected(error) => FlowCanvasEvent::MutationRejected(error),
-                CanvasEvent::ClipboardCopied => FlowCanvasEvent::ClipboardCopied,
+                CanvasEvent::ClipboardCopied => {
+                    self.record_graph_copy(cx);
+                    FlowCanvasEvent::ClipboardCopied
+                }
                 CanvasEvent::DropRequested {
                     external_payload_id: Some(_),
                     ..
@@ -98,10 +101,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         if effects.suppress_text_selection {
-            BackendTextSelection::suppress(window, cx);
+            self.text_selection_host.suppress(window, cx);
         }
-        if effects.clear_text_selection {
-            BackendTextSelection::clear(window, cx);
+        if effects.clear_text_selection && self.has_text_selection(window, cx) {
+            self.text_selection_host.clear(window, cx);
         }
         if matches!(effects.focus, FocusEffect::RequestCanvas)
             || matches!(
@@ -203,6 +206,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         )
     }
 
+    pub(super) fn text_context(
+        &self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> InputContext {
+        let mut context = InputContext::default();
+        context.has_keyboard_focus = self.focus_handle.is_focused(window);
+        context.over_selectable_text = self.viewport_bounds.get().contains(&pos)
+            && self.text_selection_host.is_selectable_at(pos, window, cx);
+        context.has_text_selection = self.has_text_selection(window, cx);
+        context
+    }
+
     pub(super) fn capture_mouse_down(
         &mut self,
         _: &MouseDownEvent,
@@ -233,16 +250,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             event.click_count,
             cx,
         );
-        let mut context = InputContext::default();
-        context.has_keyboard_focus = self.focus_handle.is_focused(window);
+        self.last_pointer = Some((event.position, event.modifiers));
+        let mut context = self.text_context(event.position, window, cx);
         context.over_interactive_child = self.press_over_child.get() || window.default_prevented();
         if button == PointerButton::Left {
             context.over_interactive_child |= !context.has_keyboard_focus
                 && window.focused(cx) != focus_before_press
                 && self.focus_handle.contains_focused(window, cx);
-            context.over_selectable_text =
-                BackendTextSelection::is_selectable_at(event.position, window, cx);
-            context.has_text_selection = BackendTextSelection::has_selection(window, cx);
         }
         self.forward(CanvasInput::PointerDown(sample), context, window, cx);
         if context.over_interactive_child || self.tool_mode() == jellyflow::ToolMode::Passthrough {
@@ -264,12 +278,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .and_then(convert_mouse_button)
             .unwrap_or(PointerButton::Left);
         let sample = self.pointer_sample(event.position, button, event.modifiers, 0, cx);
-        self.forward(
-            CanvasInput::PointerMove(sample),
-            InputContext::default(),
-            window,
-            cx,
-        );
+        self.last_pointer = Some((event.position, event.modifiers));
+        let context = if self.has_active_gesture() {
+            InputContext::default()
+        } else {
+            self.text_context(event.position, window, cx)
+        };
+        self.forward(CanvasInput::PointerMove(sample), context, window, cx);
     }
 
     pub(super) fn handle_captured_move(
@@ -332,12 +347,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             event.click_count,
             cx,
         );
-        self.forward(
-            CanvasInput::PointerUp(sample),
-            InputContext::default(),
-            window,
-            cx,
-        );
+        self.last_pointer = Some((event.position, event.modifiers));
+        let context = self.text_context(event.position, window, cx);
+        self.forward(CanvasInput::PointerUp(sample), context, window, cx);
         cx.stop_propagation();
     }
 
@@ -357,6 +369,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 cx,
             );
         }
+        self.last_pointer = None;
         self.pause_external_drag(window, cx);
     }
 
@@ -381,13 +394,34 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let converted = convert_modifiers(modifiers, cx);
+        let mut context = InputContext::default();
+        if let Some((position, _)) = self.last_pointer {
+            self.last_pointer = Some((position, modifiers));
+            context = self.text_context(position, window, cx);
+        }
         self.forward(
-            CanvasInput::ModifiersChanged(converted),
-            InputContext::default(),
+            CanvasInput::ModifiersChanged(convert_modifiers(modifiers, cx)),
+            context,
             window,
             cx,
         );
+        self.refresh_text_hover(context, window, cx);
+    }
+
+    // The core caches native text hits on pointer samples. A stationary pointer can
+    // acquire a new text surface when Space or a modifier changes the active tool.
+    pub(super) fn refresh_text_hover(
+        &mut self,
+        context: InputContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((position, modifiers)) = self.last_pointer
+            && !self.has_active_gesture()
+        {
+            let sample = self.pointer_sample(position, PointerButton::Left, modifiers, 0, cx);
+            self.forward(CanvasInput::PointerMove(sample), context, window, cx);
+        }
     }
 
     pub(super) fn handle_hover(
@@ -397,6 +431,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         if !*hover {
+            // GPUI can suspend hover during keyboard input without a pointer exit.
+            if !self
+                .viewport_bounds
+                .get()
+                .contains(&window.mouse_position())
+            {
+                self.last_pointer = None;
+            }
             self.forward(
                 CanvasInput::PointerLeave,
                 InputContext::default(),
@@ -699,6 +741,7 @@ pub(super) fn convert_modifiers(m: Modifiers, cx: &App) -> ModifiersState {
 
 pub(super) fn convert_cursor_hint(hint: CursorHint) -> CursorStyle {
     match hint {
+        CursorHint::Text => CursorStyle::IBeam,
         CursorHint::Pointer => CursorStyle::PointingHand,
         CursorHint::Grab => CursorStyle::OpenHand,
         CursorHint::Grabbing | CursorHint::Move => CursorStyle::ClosedHand,

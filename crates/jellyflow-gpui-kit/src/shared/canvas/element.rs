@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use jellyflow::{
-    AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, FramePlan,
-    GraphCommandTarget, MeasuredPort, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod,
+    AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeId, FrameHits,
+    FramePlan, GraphCommandTarget, MeasuredPort, NodeEmphasis, NodeId, NodeLayer, NodeLayoutItem,
     NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewPoint, ViewRect, ViewSize,
 };
 use rustc_hash::FxHashMap;
@@ -12,8 +12,8 @@ use rustc_hash::FxHashMap;
 use crate::backend::{prelude::FluentBuilder as _, *};
 use crate::shared::node::PortRecorder;
 use crate::shared::paint::{
-    ResolvedEdgeStyles, edge_flags, paint_background_and_grid, paint_edges, paint_overlays,
-    view_to_window,
+    ResolvedEdgeStyles, edge_flags, paint_background_and_grid, paint_edges, paint_minimap,
+    paint_overlays, view_to_window,
 };
 use crate::{
     CanvasAppearance, CanvasLayerPainter, CanvasPaintContext, CanvasPaintLayer,
@@ -24,7 +24,6 @@ use crate::{
     SelectionOverlayContext, SelectionOverlayRenderer,
 };
 
-use super::input::convert_cursor_hint;
 use super::{FlowCanvas, FlowCanvasEvent};
 
 impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
@@ -69,10 +68,12 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
 
         let viewport = FlowCanvasViewport {
             canvas: cx.entity().downgrade(),
+            text_selection_host: self.text_selection_host.clone(),
             source: self.source.clone(),
             engine: self.engine.clone(),
             appearance: self.appearance,
             renderer: self.renderer.clone(),
+            node_adornment_renderer: self.node_adornment_renderer.clone(),
             layer_painter: self.layer_painter.clone(),
             edge_label_renderer: self.edge_label_renderer.clone(),
             selection_overlay_renderer: self.selection_overlay_renderer.clone(),
@@ -99,37 +100,41 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             .size_full()
             // Selection layers paint before the input region so canvas-owned presses can
             // suppress the layer during bubble dispatch.
-            .children(BackendTextSelection::standalone_layer(window))
+            .children(self.text_selection_host.standalone_layer(window))
             .child(
-                div()
-                    .id(self.id.clone())
-                    .relative()
-                    .size_full()
-                    .overflow_hidden()
-                    .track_focus(&self.focus_handle)
-                    .cursor(convert_cursor_hint(self.cursor))
-                    .capture_any_mouse_down(cx.listener(Self::capture_mouse_down))
-                    .on_any_mouse_down(cx.listener(Self::handle_mouse_down))
-                    .on_hover(cx.listener(Self::handle_hover))
-                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
-                    .on_scroll(cx.listener(Self::handle_scroll))
-                    .on_pinch(cx.listener(Self::handle_pinch))
-                    .on_key_down(cx.listener(Self::handle_key_down))
-                    .on_key_up(cx.listener(Self::handle_key_up))
-                    .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
-                    .on_drag_move(cx.listener(Self::handle_external_drag_move))
-                    .on_drop(cx.listener(Self::handle_external_drop))
-                    .child(viewport),
+                bind_copy_action(
+                    div().id(self.id.clone()),
+                    cx.listener(Self::handle_copy_action),
+                )
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .track_focus(&self.focus_handle)
+                .cursor(self.cursor_style())
+                .capture_any_mouse_down(cx.listener(Self::capture_mouse_down))
+                .on_any_mouse_down(cx.listener(Self::handle_mouse_down))
+                .on_hover(cx.listener(Self::handle_hover))
+                .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                .on_scroll(cx.listener(Self::handle_scroll))
+                .on_pinch(cx.listener(Self::handle_pinch))
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .on_key_up(cx.listener(Self::handle_key_up))
+                .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
+                .on_drag_move(cx.listener(Self::handle_external_drag_move))
+                .on_drop(cx.listener(Self::handle_external_drop))
+                .child(viewport),
             )
     }
 }
 
 struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     canvas: WeakEntity<FlowCanvas<S>>,
+    text_selection_host: Rc<dyn crate::TextSelectionHost>,
     source: Entity<S>,
     engine: Rc<RefCell<CanvasEngine>>,
     appearance: CanvasAppearance,
     renderer: NodeRenderer<S>,
+    node_adornment_renderer: Option<crate::NodeAdornmentRenderer<S>>,
     layer_painter: Option<CanvasLayerPainter<S>>,
     edge_label_renderer: Option<EdgeLabelRenderer<S>>,
     selection_overlay_renderer: Option<SelectionOverlayRenderer<S>>,
@@ -153,11 +158,14 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
 struct ViewportPrepaintState {
     backdrop: Vec<AnyElement>,
     foreground: Vec<AnyElement>,
+    backdrop_adornments: Vec<AnyElement>,
+    foreground_adornments: Vec<AnyElement>,
+    label_rects: FxHashMap<EdgeId, Vec<ViewRect>>,
     labels: Vec<AnyElement>,
     drop_preview: Option<AnyElement>,
     show_default_drop_preview: bool,
     chrome: Vec<AnyElement>,
-    frame: Option<FramePlan>,
+    frame: Option<Rc<FramePlan>>,
 }
 
 impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
@@ -335,7 +343,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             prepaint_node(item);
         }
 
-        let (frame, measurement_changed) = {
+        let (mut frame, measurement_changed) = {
             let mut engine = self.engine.borrow_mut();
             let source = self.source.read(cx);
             let previous: Vec<_> = measurements
@@ -360,10 +368,21 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     .map(|item| item.id),
             );
         }
-        let labels = self.prepaint_labels(&frame, mask, window, cx);
-        let (drop_preview, show_default_drop_preview) =
+        let mut state = ViewportPrepaintState {
+            backdrop,
+            foreground,
+            ..Default::default()
+        };
+        let mut hits = FrameHits::default();
+        self.prepaint_adornments(&frame, mask, &mut state, &mut hits, window, cx);
+        self.prepaint_labels(&frame, mask, &mut state, &mut hits, window, cx);
+        (state.drop_preview, state.show_default_drop_preview) =
             self.prepaint_drop_preview(&frame, mask, window, cx);
-        let chrome = self.prepaint_screen_chrome(&frame, mask, window, cx);
+        state.chrome = self.prepaint_screen_chrome(&frame, mask, window, cx);
+        self.engine
+            .borrow_mut()
+            .publish_frame_hits(&mut frame, hits);
+        state.frame = Some(Rc::new(frame));
         if measurement_changed || viewport_resized {
             let weak = self.canvas.clone();
             window.on_next_frame(move |_, cx| {
@@ -378,15 +397,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 });
             });
         }
-        ViewportPrepaintState {
-            backdrop,
-            foreground,
-            labels,
-            drop_preview,
-            show_default_drop_preview,
-            chrome,
-            frame: Some(frame),
-        }
+        state
     }
 
     fn paint(
@@ -411,6 +422,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let paint_layer = |layer, window: &mut Window, cx: &mut App| {
             if let Some(paint) = &self.layer_painter {
                 let context = CanvasPaintContext {
+                    frame: frame.clone(),
                     layer,
                     bounds,
                     viewport: frame.viewport,
@@ -428,6 +440,9 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 el.paint(window, cx);
             }
             paint_layer(CanvasPaintLayer::AboveBackdrop, window, cx);
+            for el in &mut state.backdrop_adornments {
+                el.paint(window, cx);
+            }
             let edges_animated = paint_edges(
                 bounds,
                 self.engine.borrow().view(),
@@ -435,21 +450,24 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 &frame.presentation,
                 &self.appearance,
                 &edge_styles,
+                &state.label_rects,
                 phase,
                 window,
             );
-            for el in state.foreground.iter_mut().chain(&mut state.labels) {
+            for el in state
+                .foreground
+                .iter_mut()
+                .chain(&mut state.foreground_adornments)
+                .chain(&mut state.labels)
+            {
                 el.paint(window, cx);
             }
             paint_layer(CanvasPaintLayer::AboveForeground, window, cx);
             let preview_animated = paint_overlays(
                 bounds,
-                self.source.read(cx),
-                self.engine.borrow().view(),
                 frame,
                 &self.appearance,
                 edge_styles.preview,
-                &minimap_styles,
                 phase,
                 state.show_default_drop_preview,
                 window,
@@ -460,29 +478,98 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             for el in &mut state.chrome {
                 el.paint(window, cx);
             }
+            if let Some(projection) = frame.minimap_projection {
+                paint_minimap(
+                    bounds,
+                    self.source.read(cx),
+                    self.engine.borrow().view(),
+                    &frame.presentation,
+                    frame.viewport_size,
+                    projection,
+                    &self.appearance,
+                    &minimap_styles,
+                    window,
+                );
+            }
             edges_animated || preview_animated
         });
         self.schedule_edge_animation(animated, window, cx);
+        self.text_selection_host.paint(bounds, window);
         self.install_capture_listeners(window, cx);
     }
 }
 
 impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
+    fn prepaint_adornments(
+        &self,
+        frame: &FramePlan,
+        mask: ContentMask<Pixels>,
+        state: &mut ViewportPrepaintState,
+        hits: &mut FrameHits,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(render) = &self.node_adornment_renderer else {
+            return;
+        };
+        for &item in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
+            let context = crate::NodeAdornmentContext {
+                item,
+                viewport: frame.viewport,
+                zoom: frame.viewport.zoom,
+                hull_top_right: frame.container_hull(item.id).and_then(|hull| {
+                    frame
+                        .viewport
+                        .screen_point_for_canvas(hull.top_right_anchor())
+                }),
+            };
+            for mut adornment in render(&self.source, &context, window, cx) {
+                let layer = match adornment.layer {
+                    NodeLayer::Backdrop => &mut state.backdrop_adornments,
+                    NodeLayer::Foreground => &mut state.foreground_adornments,
+                    NodeLayer::MeasureOnly => continue,
+                };
+                let measured = adornment.element.layout_as_root(
+                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                    window,
+                    cx,
+                );
+                let size = ViewSize::new(measured.width.as_f32(), measured.height.as_f32());
+                let top_left = adornment
+                    .placement
+                    .resolve_top_left(item.screen_rect(), size);
+                let rect = ViewRect::new(top_left, size);
+                if !rect.is_positive_finite() {
+                    continue;
+                }
+                let origin = view_to_window(mask.bounds.origin, top_left);
+                window.with_content_mask(Some(mask), |window| {
+                    adornment.element.prepaint_at(origin, window, cx)
+                });
+                if adornment.interactive && adornment.layer == NodeLayer::Foreground {
+                    hits.push_adornment(item.id, adornment.slot, rect);
+                }
+                layer.push(adornment.element);
+            }
+        }
+    }
+
     fn prepaint_labels(
         &self,
         frame: &FramePlan,
         mask: ContentMask<Pixels>,
+        state: &mut ViewportPrepaintState,
+        hits: &mut FrameHits,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<AnyElement> {
+    ) {
         let zoom = frame.viewport.zoom;
-        let mut labels = Vec::with_capacity(frame.edge_labels.len());
+        state.labels.reserve(frame.edge_labels.len());
         for item in &frame.edge_labels {
-            let label = self
-                .source
-                .read(cx)
-                .edge(item.edge)
-                .and_then(|edge| edge.label.map(|label| label.into_owned()));
+            let label = self.source.read(cx).edge(item.edge).and_then(|edge| {
+                edge.label_at(item.label_index)
+                    .map(|(label, _)| label.to_owned())
+            });
             let mut element = if let Some(render) = &self.edge_label_renderer {
                 render(
                     &self.source,
@@ -496,11 +583,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                     window,
                     cx,
                 )
-            } else if (frame.lod != NodeLod::Overview || item.selected || item.hovered)
-                && let Some(text) = label.filter(|text| !text.is_empty())
-            {
+            } else if let Some(text) = label.filter(|text| !text.is_empty()) {
                 render_default_edge_label(text, *item, &self.appearance, zoom)
             } else {
+                hits.push_label(item.edge, item.label_index, None);
                 continue;
             };
             let measured = element.layout_as_root(
@@ -514,14 +600,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 ViewPoint::new(item.screen_pos.x - w * 0.5, item.screen_pos.y - h * 0.5),
                 ViewSize::new(w, h),
             );
-            self.engine
-                .borrow_mut()
-                .register_edge_label_bounds(item.edge, label_rect);
+            if !label_rect.is_positive_finite() {
+                hits.push_label(item.edge, item.label_index, None);
+                continue;
+            }
+            hits.push_label(item.edge, item.label_index, Some(label_rect));
+            state
+                .label_rects
+                .entry(item.edge)
+                .or_default()
+                .push(label_rect);
             let origin = view_to_window(mask.bounds.origin, label_rect.origin);
             window.with_content_mask(Some(mask), |window| element.prepaint_at(origin, window, cx));
-            labels.push(element);
+            state.labels.push(element);
         }
-        labels
     }
 
     fn prepaint_drop_preview(
@@ -575,6 +667,58 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         (Some(overlay.element), overlay.show_default_preview)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepaint_chrome(
+        &self,
+        content: AnyElement,
+        mask: ContentMask<Pixels>,
+        safe: ViewRect,
+        preserve_edge_hover: bool,
+        placement: impl FnOnce(Size<Pixels>) -> Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (AnyElement, ViewRect) {
+        let host = self.text_selection_host.clone();
+        let bounds = mask.bounds;
+        let mut element = div()
+            .max_w(px(safe.size.width))
+            .max_h(px(safe.size.height))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.prevent_default();
+                host.suppress(window, cx);
+            })
+            .when(preserve_edge_hover, |el| {
+                el.on_mouse_move(|_, _, cx| cx.stop_propagation())
+            })
+            .child(content)
+            .into_any_element();
+        let measured = element.layout_as_root(
+            size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+            window,
+            cx,
+        );
+        let desired = placement(measured);
+        let offset = point(
+            px(safe.origin.x)
+                + (desired.x - px(safe.origin.x))
+                    .min(px(safe.size.width) - measured.width)
+                    .max(px(0.0)),
+            px(safe.origin.y)
+                + (desired.y - px(safe.origin.y))
+                    .min(px(safe.size.height) - measured.height)
+                    .max(px(0.0)),
+        );
+        window.with_content_mask(Some(mask), |window| {
+            element.prepaint_at(bounds.origin + offset, window, cx)
+        });
+        let rect = ViewRect::new(
+            ViewPoint::new(offset.x.as_f32(), offset.y.as_f32()),
+            ViewSize::new(measured.width.as_f32(), measured.height.as_f32()),
+        );
+        (element, rect)
+    }
+
     fn prepaint_screen_chrome(
         &self,
         frame: &FramePlan,
@@ -597,7 +741,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 .find(|item| item.id == node)
         {
             let context = NodeHoverChromeContext { item: *item, zoom };
-            let (element, bounds) = prepaint_chrome(
+            let (element, bounds) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
                 safe,
@@ -626,7 +770,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 screen_pos,
                 zoom,
             };
-            let (element, bounds) = prepaint_chrome(
+            let (element, bounds) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
                 safe,
@@ -662,7 +806,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 selected_nodes,
                 zoom,
             };
-            let (element, bounds) = prepaint_chrome(
+            let (element, bounds) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 mask,
                 safe,
@@ -919,55 +1063,6 @@ fn resolve_minimap_rect(
         origin.y += safe.size.height - size.height;
     }
     Some(ViewRect::new(origin, size))
-}
-
-fn prepaint_chrome(
-    content: AnyElement,
-    mask: ContentMask<Pixels>,
-    safe: ViewRect,
-    preserve_edge_hover: bool,
-    placement: impl FnOnce(Size<Pixels>) -> Point<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) -> (AnyElement, ViewRect) {
-    let bounds = mask.bounds;
-    let mut element = div()
-        .max_w(px(safe.size.width))
-        .max_h(px(safe.size.height))
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            window.prevent_default();
-            BackendTextSelection::suppress(window, cx);
-        })
-        .when(preserve_edge_hover, |el| {
-            el.on_mouse_move(|_, _, cx| cx.stop_propagation())
-        })
-        .child(content)
-        .into_any_element();
-    let measured = element.layout_as_root(
-        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
-        window,
-        cx,
-    );
-    let desired = placement(measured);
-    let offset = point(
-        px(safe.origin.x)
-            + (desired.x - px(safe.origin.x))
-                .min(px(safe.size.width) - measured.width)
-                .max(px(0.0)),
-        px(safe.origin.y)
-            + (desired.y - px(safe.origin.y))
-                .min(px(safe.size.height) - measured.height)
-                .max(px(0.0)),
-    );
-    window.with_content_mask(Some(mask), |window| {
-        element.prepaint_at(bounds.origin + offset, window, cx)
-    });
-    let rect = ViewRect::new(
-        ViewPoint::new(offset.x.as_f32(), offset.y.as_f32()),
-        ViewSize::new(measured.width.as_f32(), measured.height.as_f32()),
-    );
-    (element, rect)
 }
 
 fn render_default_edge_label(
