@@ -1,0 +1,746 @@
+//! Independent documents and cameras share a small egui rendering layer.
+mod argument;
+mod graph;
+mod matrix;
+mod timeline;
+mod tree;
+
+use egui::{
+    Color32, FontId, Painter, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, vec2,
+};
+use jellyflow::{
+    CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge, EdgeAnchor, EdgeMarkerKind,
+    EdgeRoute, EmphasisMode, Graph, GraphStore, HandlePosition, Node, NodeEmphasis, NodeId,
+    ViewSize,
+};
+use jellyflow_egui::{
+    CanvasPaintContext, CanvasPaintLayer, CanvasTheme, EdgeLabelContext, EdgeStyle,
+    EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext, ScreenOverlay,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResearchArchetype {
+    ExtractionTree,
+    KnowledgeGraph,
+    ArgumentFlow,
+    SynthesisMatrix,
+    GenealogyTimeline,
+}
+
+impl ResearchArchetype {
+    const ALL: [Self; 5] = [
+        Self::ExtractionTree,
+        Self::KnowledgeGraph,
+        Self::ArgumentFlow,
+        Self::SynthesisMatrix,
+        Self::GenealogyTimeline,
+    ];
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ExtractionTree => "tree",
+            Self::KnowledgeGraph => "graph",
+            Self::ArgumentFlow => "argument",
+            Self::SynthesisMatrix => "matrix",
+            Self::GenealogyTimeline => "timeline",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ExtractionTree => "Extraction Tree",
+            Self::KnowledgeGraph => "Knowledge Graph",
+            Self::ArgumentFlow => "Argument Flow",
+            Self::SynthesisMatrix => "Synthesis Matrix",
+            Self::GenealogyTimeline => "Genealogy Timeline",
+        }
+    }
+
+    pub const fn tagline(self) -> &'static str {
+        match self {
+            Self::ExtractionTree => "Trace a chapter from learning goals to page excerpts.",
+            Self::KnowledgeGraph => "Compare competing accounts of how knowledge is represented.",
+            Self::ArgumentFlow => "Does retrieval practice improve long-term retention?",
+            Self::SynthesisMatrix => "Compare four papers on language model transfer.",
+            Self::GenealogyTimeline => "Follow the shift from word vectors to reasoning models.",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|a| a.slug().eq_ignore_ascii_case(slug))
+    }
+
+    fn build(self) -> Diagram {
+        match self {
+            Self::ExtractionTree => tree::build(),
+            Self::KnowledgeGraph => graph::build(),
+            Self::ArgumentFlow => argument::build(),
+            Self::SynthesisMatrix => matrix::build(),
+            Self::GenealogyTimeline => timeline::build(),
+        }
+    }
+}
+
+pub struct ResearchScene {
+    active: ResearchArchetype,
+    diagrams: [Diagram; 5],
+    review: tree::Review,
+}
+
+impl ResearchScene {
+    pub fn new(hash: &str) -> Self {
+        let mut scene = Self {
+            active: ResearchArchetype::ExtractionTree,
+            diagrams: ResearchArchetype::ALL.map(ResearchArchetype::build),
+            review: tree::Review::default(),
+        };
+        scene.follow_hash(hash);
+        scene
+    }
+
+    pub fn follow_hash(&mut self, hash: &str) {
+        let path = hash.trim().trim_start_matches('#');
+        if path.eq_ignore_ascii_case("research") {
+            self.active = ResearchArchetype::ExtractionTree;
+        } else if let Some((base, slug)) = path.split_once('/')
+            && base.eq_ignore_ascii_case("research")
+            && let Some(view) = ResearchArchetype::from_slug(slug)
+        {
+            self.active = view;
+        }
+    }
+
+    pub fn status(&self) -> &'static str {
+        match self.active {
+            ResearchArchetype::ExtractionTree => {
+                "Use + / − to fold a topic. Choose a review item to reveal it. Esc restores the previous view."
+            }
+            ResearchArchetype::KnowledgeGraph => {
+                "Select a relationship by clicking its label. Rose marks a contradiction and green marks support."
+            }
+            ResearchArchetype::ArgumentFlow => {
+                "Follow the green evidence and coral objections to the synthesis. Select a label to inspect its route."
+            }
+            ResearchArchetype::SynthesisMatrix => {
+                "Filled sockets mark sources, open rings mark connections and bars mark limits."
+            }
+            ResearchArchetype::GenealogyTimeline => {
+                "Solid arcs trace direct developments. Dashed arcs show influences across tracks."
+            }
+        }
+    }
+
+    pub fn ui_toolbar(&mut self, ui: &mut Ui) -> Option<String> {
+        let mut hash = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().button_padding = vec2(9., 5.);
+            for view in ResearchArchetype::ALL {
+                if ui
+                    .selectable_value(&mut self.active, view, RichText::new(view.label()).strong())
+                    .clicked()
+                {
+                    hash = Some(format!("#research/{}", view.slug()));
+                }
+            }
+            ui.separator();
+            let d = &mut self.diagrams[self.active as usize];
+            if ui.button("Fit View").clicked() {
+                d.fit = true;
+            }
+            if ui.button("Reset").clicked() {
+                *d = self.active.build();
+                if self.active == ResearchArchetype::ExtractionTree {
+                    self.review = tree::Review::default();
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(self.active.tagline()).color(SLATE));
+            ui.separator();
+            let d = &mut self.diagrams[self.active as usize];
+            match self.active {
+                ResearchArchetype::ExtractionTree => {
+                    ui.checkbox(&mut self.review.open, "Outline & Review");
+                }
+                ResearchArchetype::ArgumentFlow => {
+                    ui.checkbox(&mut d.guides, "Stage headers");
+                }
+                ResearchArchetype::SynthesisMatrix => {
+                    ui.checkbox(&mut d.guides, "Alignment guides");
+                }
+                _ => {
+                    for index in 0..d.filters.len() {
+                        if ui
+                            .selectable_label(index == d.filter, d.filters[index].0)
+                            .clicked()
+                        {
+                            d.set_filter(index);
+                        }
+                    }
+                }
+            }
+        });
+        hash
+    }
+
+    pub fn ui_canvas(&mut self, ui: &mut Ui) {
+        let d = &mut self.diagrams[self.active as usize];
+        if self.active == ResearchArchetype::ExtractionTree {
+            self.review.show(ui, d);
+        }
+        ui.push_id(self.active.slug(), |ui| {
+            if let Some(node) = d.show(ui) {
+                self.review.fold(d, node);
+            }
+        });
+    }
+}
+
+const INK: Color32 = Color32::from_rgb(30, 45, 65);
+const SLATE: Color32 = Color32::from_rgb(76, 93, 112);
+const BLUE: Color32 = Color32::from_rgb(36, 111, 171);
+const GREEN: Color32 = Color32::from_rgb(16, 126, 99);
+const VIOLET: Color32 = Color32::from_rgb(113, 83, 176);
+const ROSE: Color32 = Color32::from_rgb(191, 69, 88);
+const ORANGE: Color32 = Color32::from_rgb(192, 94, 39);
+const GOLD: Color32 = Color32::from_rgb(170, 112, 13);
+const WHITE: Color32 = Color32::WHITE;
+fn tint(c: Color32, f: f32) -> Color32 {
+    WHITE.lerp_to_gamma(c, f)
+}
+
+type Document = Graph<Card, EdgeStyle>;
+type Store = GraphStore<Card, EdgeStyle>;
+#[derive(Clone)]
+struct Card {
+    title: &'static str,
+    detail: &'static str,
+    accent: Color32,
+    tags: &'static [&'static str],
+}
+
+fn card(
+    kind: &str,
+    title: &'static str,
+    detail: &'static str,
+    accent: Color32,
+    [x, y, w, h]: [f32; 4],
+) -> Node<Card> {
+    let mut node = Node::new(
+        kind,
+        CanvasPoint::new(x, y),
+        Card {
+            title,
+            detail,
+            accent,
+            tags: &[],
+        },
+    )
+    .with_fixed_size(CanvasSize::new(w, h));
+    node.deletable = Some(false);
+    node
+}
+
+fn container(title: &'static str, accent: Color32, bounds: [f32; 4]) -> Node<Card> {
+    let mut node = card("frame", title, "", accent, bounds)
+        .with_is_container(true)
+        .with_z_index(-1);
+    node.draggable = Some(false);
+    node.selectable = Some(false);
+    node
+}
+
+fn wire(from: NodeId, to: NodeId, color: Color32) -> Edge<EdgeStyle> {
+    Edge::with_anchors(
+        from,
+        EdgeAnchor::side(HandlePosition::Right),
+        to,
+        EdgeAnchor::side(HandlePosition::Left),
+        EdgeStyle::default().with_color(color).with_width(1.8),
+    )
+    .with_route(EdgeRoute::bezier())
+    .with_target_marker(EdgeMarkerKind::ArrowClosed)
+}
+
+fn bounds(node: &Node<Card>) -> CanvasRect {
+    node.rect_with_fallback(None, CanvasSize::default())
+}
+
+struct Diagram {
+    store: Store,
+    canvas: FlowCanvasState,
+    fit: bool,
+    guides: bool,
+    filters: Vec<(&'static str, EmphasisMode)>,
+    filter: usize,
+    render: fn(&Painter, &Node<Card>, Rect, f32),
+    layer: fn(&Painter, &Store, &CanvasPaintContext),
+    // Include headings and painted zones outside the graph in Fit View.
+    decoration: Option<CanvasRect>,
+    label_size: Option<Vec2>,
+    prepare: Option<fn(&mut Diagram, Vec2)>,
+}
+
+impl Diagram {
+    fn new(
+        graph: Document,
+        mut profile: CanvasProfile,
+        render: fn(&Painter, &Node<Card>, Rect, f32),
+    ) -> Self {
+        profile.connection.show_node_connect_handles = false;
+        profile.drop.enable_edge_splice = false;
+        let mut canvas = FlowCanvasState::new(profile);
+        canvas.appearance.theme = CanvasTheme::light();
+        canvas.appearance.theme.grid = Color32::from_gray(219);
+        canvas.appearance.theme.grid_major = Color32::from_gray(202);
+        canvas.appearance.show_bend_handles = false;
+        canvas.appearance.show_reconnect_knobs = false;
+        Self {
+            store: Store::new(graph),
+            canvas,
+            fit: true,
+            guides: true,
+            filters: vec![],
+            filter: 0,
+            render,
+            layer: |_, _, _| {},
+            decoration: None,
+            label_size: None,
+            prepare: None,
+        }
+    }
+
+    fn set_filter(&mut self, index: usize) {
+        self.filter = index;
+        self.canvas.set_emphasis_mode(self.filters[index].1.clone());
+    }
+
+    fn show(&mut self, ui: &mut Ui) -> Option<NodeId> {
+        let available = ui.available_size();
+        let size = ViewSize::new(available.x, available.y);
+        if !size.is_positive_finite() {
+            return None;
+        }
+        // ScreenOverlay uses one extent for the canvas. Reserve the widest measured
+        // pill in the solver, then project that same footprint for painting and hits.
+        let label_size = *self.label_size.get_or_insert_with(|| {
+            let mut extent = Vec2::ZERO;
+            for text in self
+                .store
+                .graph()
+                .edges
+                .values()
+                .filter_map(|e| e.label.as_ref())
+            {
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(text.clone(), FontId::proportional(15.), WHITE);
+                extent = extent.max(g.size() + vec2(24., 9.));
+            }
+            extent
+        });
+        if let Some(prepare) = self.prepare.take() {
+            prepare(self, label_size);
+        }
+        if self.fit {
+            let engine = &mut self.canvas.engine;
+            engine.sync(&self.store);
+            if let Some(mut rect) = engine.view().content_bounds(&self.store, false) {
+                if let Some(extra) = self.decoration {
+                    rect = rect.union(extra).unwrap();
+                }
+                engine.fit_bounds(rect, size, (size.width * 0.025).min(28.), None);
+                self.fit = false;
+            }
+        }
+        let mut fold = None;
+        let mut draw = |ui: &mut Ui, store: &Store, nc: &mut NodeRenderContext<'_>| {
+            let node = &store.graph().nodes[&nc.id()];
+            nc.set_accessible_label(node.data.title);
+            let (rect, _) = ui.allocate_exact_size(nc.rect.size(), Sense::hover());
+            let mut p = ui.painter().clone();
+            if nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected && !node.is_container {
+                p.set_opacity(0.32);
+            }
+            (self.render)(&p, node, rect, nc.zoom);
+            if nc.item.selected || nc.item.hovered {
+                p.rect_stroke(
+                    rect.expand(2.),
+                    9,
+                    Stroke::new(if nc.item.selected { 2. } else { 1. }, node.data.accent),
+                    StrokeKind::Outside,
+                );
+            }
+            if nc.has_branch_children() && tree::fold_button(ui, nc, rect) {
+                fold = Some(nc.id());
+            }
+        };
+        let mut style = |s: &Store, target: EdgeStyleTarget| match target {
+            EdgeStyleTarget::Edge {
+                view_edge: jellyflow::ViewEdgeId::Structural(child),
+                ..
+            } => EdgeStyle::default()
+                .with_color(s.graph().nodes[&child].data.accent)
+                .with_width(2.),
+            _ => target
+                .authored_edge()
+                .map(|id| s.graph().edges[&id].data)
+                .unwrap_or_default(),
+        };
+        let zoom = self.canvas.engine.viewport().zoom.min(1.4);
+        let mut layer = self.layer;
+        let mut label = |ui: &mut Ui, s: &Store, ctx: EdgeLabelContext| {
+            let edge = &s.graph().edges[&ctx.item.edge];
+            let Some(text) = &edge.label else {
+                return;
+            };
+            let mut p = ui.painter().clone();
+            if ctx.item.emphasis == NodeEmphasis::Dimmed {
+                p.set_opacity(0.32);
+            }
+            let fill = if ctx.item.selected || ctx.item.hovered {
+                INK
+            } else {
+                edge.data.color.unwrap_or(SLATE)
+            };
+            p.rect_filled(ctx.rect, 40, fill);
+            line(&p, ctx.rect, text, 15. * zoom, WHITE);
+        };
+        let mut cb = FlowCanvasCallbacks::new(&mut draw);
+        cb.edge_style = Some(&mut style);
+        if self.guides {
+            cb.on_paint_layer(&mut layer);
+        }
+        if label_size != Vec2::ZERO {
+            cb.edge_label = Some(ScreenOverlay::new(label_size * zoom, &mut label));
+        }
+        self.canvas.show(ui, &mut self.store, &mut cb);
+        fold
+    }
+}
+
+// Shrink a single line only if the current font metrics exceed its box.
+fn line(p: &Painter, r: Rect, text: &str, size: f32, color: Color32) {
+    if text.is_empty() || !r.is_positive() {
+        return;
+    }
+    let mut g = p.layout_no_wrap(text.to_owned(), FontId::proportional(size), color);
+    if g.size().x > r.width() {
+        g = p.layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(size * r.width() / g.size().x),
+            color,
+        );
+    }
+    p.galley(r.center() - g.size() * 0.5, g, color);
+}
+
+fn surface(p: &Painter, r: Rect, z: f32, color: Color32, featured: bool) {
+    if featured {
+        for gap in [9., 5., 2.] {
+            p.rect_filled(
+                r.expand(gap * z),
+                (14. * z) as u8,
+                color.gamma_multiply(0.08),
+            );
+        }
+    } else {
+        p.rect_filled(
+            r.translate(vec2(0., 3. * z)),
+            (10. * z) as u8,
+            INK.gamma_multiply(0.07),
+        );
+    }
+    let (fill, border) = if featured {
+        (tint(color, 0.09), color)
+    } else {
+        (WHITE, tint(color, 0.38))
+    };
+    p.rect(
+        r,
+        (10. * z) as u8,
+        fill,
+        Stroke::new(if featured { 2. * z } else { 1. }, border),
+        StrokeKind::Inside,
+    );
+}
+
+fn caption(p: &Painter, r: Rect, z: f32, card: &Card) {
+    let row = |y: f32| {
+        Rect::from_center_size(
+            r.center() + vec2(0., y * z),
+            vec2(r.width() - 20. * z, 20. * z),
+        )
+    };
+    line(
+        p,
+        row(if card.detail.is_empty() { 0. } else { -10. }),
+        card.title,
+        17. * z,
+        INK,
+    );
+    line(p, row(12.), card.detail, 13. * z, SLATE);
+}
+
+fn badge(p: &Painter, r: Rect, z: f32, text: &str, accent: Color32) {
+    p.rect_filled(r, 40, tint(accent, 0.14));
+    line(p, r.shrink2(vec2(6. * z, 0.)), text, 12. * z, accent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StudioTab;
+    use ResearchArchetype::*;
+    use jellyflow::EdgeLabelPlacement;
+
+    fn frame(scene: &mut ResearchScene, ctx: &egui::Context, time: f64) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 900.))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::Panel::top("controls")
+                .default_size(62.)
+                .show(ui, |ui| {
+                    scene.ui_toolbar(ui);
+                });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| scene.ui_canvas(ui));
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn research_hashes_preserve_independent_edits_and_cameras() {
+        let ctx = egui::Context::default();
+        let mut scene = ResearchScene::new("#research");
+        assert_eq!(scene.active, ExtractionTree);
+        assert_eq!(StudioTab::from_hash("#research"), StudioTab::Research);
+        frame(&mut scene, &ctx, 0.);
+        let tree = &mut scene.diagrams[ExtractionTree as usize];
+        let root = tree
+            .store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.branch_parent.is_none())
+            .unwrap()
+            .id;
+        scene.review.fold(tree, root);
+        assert!(tree.store.graph().nodes[&root].collapsed);
+        let camera = jellyflow::ViewportTransform::new(CanvasPoint::new(43., 19.), 1.2).unwrap();
+        tree.canvas.engine.set_viewport(camera);
+        for (i, view) in ResearchArchetype::ALL
+            .into_iter()
+            .cycle()
+            .skip(1)
+            .take(5)
+            .enumerate()
+        {
+            let hash = format!("#research/{}", view.slug());
+            assert_eq!(StudioTab::from_hash(&hash), StudioTab::Research);
+            scene.follow_hash(&hash);
+            assert_eq!(scene.active, view);
+            frame(&mut scene, &ctx, i as f64 + 1.);
+        }
+        let tree = &scene.diagrams[ExtractionTree as usize];
+        assert!(tree.store.graph().nodes[&root].collapsed);
+        assert_eq!(tree.canvas.engine.viewport(), camera);
+    }
+
+    #[test]
+    fn all_research_documents_render_and_go_idle() {
+        for view in ResearchArchetype::ALL {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(egui::Visuals::light());
+            let mut scene = ResearchScene::new(&format!("#research/{}", view.slug()));
+            assert_eq!(scene.active, view);
+            for i in 0..5 {
+                let out = frame(&mut scene, &ctx, f64::from(i) * 0.25);
+                assert!(!out.shapes.is_empty());
+                if i == 4 {
+                    assert!(
+                        out.viewport_output[&egui::ViewportId::ROOT]
+                            .repaint_delay
+                            .as_secs_f32()
+                            > 1.,
+                        "{view:?}"
+                    );
+                }
+            }
+            let d = &scene.diagrams[view as usize];
+            let graph = d.store.graph();
+            graph.validate().unwrap();
+            assert!(graph.nodes.len() >= 10);
+            assert!(!d.fit && !d.canvas.engine.needs_tick());
+            assert!(d.canvas.engine.hit_plan().is_some());
+            for n in graph.nodes.values() {
+                if let Some(parent) = n.container {
+                    assert!(
+                        bounds(&graph.nodes[&parent]).contains_rect(bounds(n)),
+                        "{}",
+                        n.data.title
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shoal_places_pills_outside_argument_cards() {
+        let mut scene = ResearchScene::new("#research/argument");
+        frame(&mut scene, &egui::Context::default(), 0.);
+        let d = &scene.diagrams[ArgumentFlow as usize];
+        let graph = d.store.graph();
+        let size = d.label_size.unwrap();
+        let mut pills: Vec<CanvasRect> = vec![];
+        for e in graph.edges.values().filter(|e| e.label.is_some()) {
+            assert_eq!(e.route, EdgeRoute::Polyline);
+            let EdgeLabelPlacement::CanvasPoint(c) = e.label_placement else {
+                panic!("unsolved {:?}", e.label)
+            };
+            let pill = CanvasRect::new(
+                CanvasPoint::new(c.x - size.x / 2., c.y - size.y / 2.),
+                CanvasSize::new(size.x, size.y),
+            );
+            assert!(
+                graph
+                    .nodes
+                    .values()
+                    .filter(|n| !n.is_container)
+                    .all(|n| !bounds(n).intersects(pill)),
+                "{:?}",
+                e.label
+            );
+            assert!(pills.iter().all(|p| !p.intersects(pill)));
+            pills.push(pill);
+        }
+        assert_eq!(pills.len(), 5);
+    }
+
+    #[test]
+    fn projected_pills_clear_cards_and_hit_the_full_width() {
+        for view in [KnowledgeGraph, ArgumentFlow, GenealogyTimeline] {
+            let ctx = egui::Context::default();
+            let mut scene = ResearchScene::new(&format!("#research/{}", view.slug()));
+            frame(&mut scene, &ctx, 0.);
+            let d = &scene.diagrams[view as usize];
+            let hit = d.canvas.engine.hit_plan().unwrap();
+            let mut labels: Vec<jellyflow::ViewRect> = vec![];
+            for edge in d.store.graph().edges.values().filter(|e| e.label.is_some()) {
+                let rect = hit.edge_label_bounds(edge.id).unwrap();
+                let pill = rect.to_canvas_rect(d.canvas.engine.viewport()).unwrap();
+                assert!(
+                    labels.iter().all(|r| !r.intersects(rect)),
+                    "{:?}",
+                    edge.label
+                );
+                labels.push(rect);
+                for n in d.store.graph().nodes.values().filter(|n| !n.is_container) {
+                    assert!(
+                        !bounds(n).intersects(pill),
+                        "{:?} on {}",
+                        edge.label,
+                        n.data.title
+                    );
+                }
+                for x in [2., rect.size.width - 2.] {
+                    let point =
+                        jellyflow::ViewPoint::new(rect.origin.x + x, rect.center().unwrap().y);
+                    assert_eq!(
+                        hit.pick(d.canvas.engine.view(), &d.store, point),
+                        jellyflow::HitTarget::Edge(edge.id)
+                    );
+                }
+            }
+            assert!(!labels.is_empty());
+        }
+    }
+
+    #[test]
+    fn review_preserves_visible_camera_and_escape_restores_folds() {
+        let ctx = egui::Context::default();
+        let mut scene = ResearchScene::new("#research/tree");
+        frame(&mut scene, &ctx, 0.);
+        let d = &mut scene.diagrams[ExtractionTree as usize];
+        let ids: Vec<_> = d
+            .store
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| n.kind == "theme")
+            .take(2)
+            .map(|n| n.id)
+            .collect();
+        let start = d.canvas.engine.viewport();
+        scene.review.reveal(d, ids[0]);
+        assert_eq!(start, d.canvas.engine.viewport());
+        for &id in &ids {
+            scene.review.fold(d, id);
+            d.canvas.engine.sync(&d.store);
+            assert!(d.canvas.engine.view().is_collapsed(id));
+            let child = d
+                .store
+                .graph()
+                .nodes
+                .values()
+                .find(|n| n.branch_parent == Some(id))
+                .unwrap()
+                .id;
+            scene.review.reveal(d, child);
+            assert!(!d.canvas.engine.view().is_collapsed(id));
+            assert_eq!(start.zoom, d.canvas.engine.viewport().zoom);
+        }
+        let key = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events: vec![key],
+                ..Default::default()
+            },
+            |ui| scene.ui_canvas(ui),
+        );
+        out.textures_delta.clear();
+        let d = &scene.diagrams[ExtractionTree as usize];
+        assert_eq!(start, d.canvas.engine.viewport());
+        assert!(
+            ids.into_iter()
+                .all(|id| d.canvas.engine.view().is_collapsed(id))
+        );
+    }
+
+    #[test]
+    fn filters_emphasize_subgraphs_without_document_edits() {
+        for view in [KnowledgeGraph, GenealogyTimeline] {
+            let ctx = egui::Context::default();
+            let mut scene = ResearchScene::new(&format!("#research/{}", view.slug()));
+            frame(&mut scene, &ctx, 0.);
+            let rev = scene.diagrams[view as usize].store.revisions();
+            for (i, index) in [1, 2, 0].into_iter().enumerate() {
+                scene.diagrams[view as usize].set_filter(index);
+                frame(&mut scene, &ctx, i as f64 + 1.);
+                let d = &scene.diagrams[view as usize];
+                let v = d.canvas.engine.view();
+                assert_eq!(v.emphasis_mode(), &d.filters[index].1);
+                assert_eq!(d.store.revisions(), rev);
+                let reach = v.resolve_emphasis(&d.store);
+                assert_eq!(reach.is_some(), index != 0);
+                if let Some(reach) = reach {
+                    assert!(!reach.edges.is_empty());
+                    assert!(reach.nodes.len() < d.store.graph().nodes.len());
+                }
+            }
+        }
+    }
+}

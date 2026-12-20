@@ -1,15 +1,17 @@
 //! Dual-target Native Desktop + WebAssembly studio showcasing `jellyflow` + `jellyflow-egui`
-//! across mindmap, study, shader and stress scenes.
+//! across mindmap, study, research, shader and stress scenes.
 
 #![forbid(unsafe_code)]
 
 mod mindmap;
+pub mod research;
 mod shader;
 mod stress;
 mod study;
 
 use egui::{CentralPanel, Context, Key, Panel, RichText, Ui, Visuals};
 use mindmap::MindmapScene;
+use research::{ResearchArchetype, ResearchScene};
 use shader::ShaderScene;
 use stress::StressScene;
 use study::StudyScene;
@@ -18,6 +20,7 @@ use study::StudyScene;
 pub enum StudioTab {
     Mindmap,
     Study,
+    Research,
     Shader,
     Stress,
 }
@@ -31,6 +34,14 @@ impl StudioTab {
             .as_str()
         {
             "study" => Self::Study,
+            "research" => Self::Research,
+            path if path
+                .strip_prefix("research/")
+                .and_then(ResearchArchetype::from_slug)
+                .is_some() =>
+            {
+                Self::Research
+            }
             "shader" => Self::Shader,
             "stress" => Self::Stress,
             _ => Self::Mindmap,
@@ -41,6 +52,7 @@ impl StudioTab {
         match self {
             Self::Mindmap => "#mindmap",
             Self::Study => "#study",
+            Self::Research => "#research",
             Self::Shader => "#shader",
             Self::Stress => "#stress",
         }
@@ -50,6 +62,7 @@ impl StudioTab {
         match self {
             Self::Mindmap => "Mindmap Studio",
             Self::Study => "Study Workspace",
+            Self::Research => "Research",
             Self::Shader => "PBR Shader Graph",
             Self::Stress => "5,000-Node Stress",
         }
@@ -61,6 +74,7 @@ pub struct StudioApp {
     pub dark_mode: bool,
     pub mindmap: MindmapScene,
     pub study: StudyScene,
+    pub research: ResearchScene,
     pub shader: ShaderScene,
     pub stress: StressScene,
     last_hash: String,
@@ -80,6 +94,7 @@ impl StudioApp {
             dark_mode,
             mindmap: MindmapScene::new(),
             study: StudyScene::new(false),
+            research: ResearchScene::new(&initial_hash),
             shader: ShaderScene::new(),
             stress: StressScene::new(2_000),
             last_hash: initial_hash,
@@ -103,6 +118,7 @@ impl StudioApp {
         self.dark_mode = match self.active_tab {
             StudioTab::Mindmap => self.mindmap.editor.dark,
             StudioTab::Study => self.study.dark,
+            StudioTab::Research => false,
             StudioTab::Shader | StudioTab::Stress => true,
         };
         if ctx.global_style().visuals.dark_mode != self.dark_mode {
@@ -122,6 +138,9 @@ impl eframe::App for StudioApp {
             if current != self.last_hash {
                 self.last_hash = current.clone();
                 let target = StudioTab::from_hash(&current);
+                if target == StudioTab::Research {
+                    self.research.follow_hash(&current);
+                }
                 self.switch_tab(&ctx, target, false);
             }
         }
@@ -144,6 +163,7 @@ impl eframe::App for StudioApp {
                     for tab in [
                         StudioTab::Mindmap,
                         StudioTab::Study,
+                        StudioTab::Research,
                         StudioTab::Shader,
                         StudioTab::Stress,
                     ] {
@@ -189,6 +209,12 @@ impl eframe::App for StudioApp {
             match self.active_tab {
                 StudioTab::Mindmap => self.mindmap.ui_toolbar(ui),
                 StudioTab::Study => self.study.ui_toolbar(ui),
+                StudioTab::Research => {
+                    if let Some(hash) = self.research.ui_toolbar(ui) {
+                        write_location_hash(&hash);
+                        self.last_hash = hash;
+                    }
+                }
                 StudioTab::Shader => self.shader.ui_toolbar(ui),
                 StudioTab::Stress => self.stress.ui_toolbar(ui),
             }
@@ -201,6 +227,7 @@ impl eframe::App for StudioApp {
                 let status = match self.active_tab {
                     StudioTab::Mindmap => &self.mindmap.editor.status,
                     StudioTab::Study => &self.study.status,
+                    StudioTab::Research => self.research.status(),
                     StudioTab::Shader => &self.shader.status,
                     StudioTab::Stress => &self.stress.status,
                 };
@@ -223,6 +250,7 @@ impl eframe::App for StudioApp {
             .show(ui, |ui| match self.active_tab {
                 StudioTab::Mindmap => self.mindmap.ui_canvas(&ctx, ui),
                 StudioTab::Study => self.study.ui_canvas(&ctx, ui),
+                StudioTab::Research => self.research.ui_canvas(ui),
                 StudioTab::Shader => self.shader.ui_canvas(&ctx, ui),
                 StudioTab::Stress => self.stress.ui_canvas(ui),
             });

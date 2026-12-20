@@ -4,28 +4,29 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#141522">
-  <meta name="description" content="Explore Jellyflow Mindmap Studio, Study Workspace, PBR Shader Graph, and 5,000-node stress test in WebAssembly.">
+  <meta name="description" content="Explore Jellyflow Mindmap Studio, Study Workspace, Research, PBR Shader Graph, and 5,000-node stress test in WebAssembly.">
   <title>Jellyflow Live Demo</title>
   <link rel="icon" href="../assets/jellyflow.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../styles.css">
   <style>
     .shortcuts-panel h3 { margin-block: 12px 4px; font-size: .85rem; color: var(--cyan); }
     .shortcut-list dd { margin: 0; text-align: right; }
-    @media (max-width: 1360px) {
+    @media (max-width: 1500px) {
       .runtime-badge { display: none; }
     }
-    @media (max-width: 1110px) {
+    @media (max-width: 1220px) {
       .studio-brand-text { display: none; }
     }
-    @media (max-width: 930px) {
+    @media (max-width: 1060px) {
       .scene-full { display: none; }
       .scene-short { display: inline; }
     }
-    @media (max-width: 490px) {
+    @media (max-width: 590px) {
       .studio-brand, .studio-back-text { display: none; }
       .studio-scenes a, .studio-action { padding-inline: 4px; }
     }
-    @media (max-width: 380px) {
+    @media (max-width: 460px) {
+      .studio-end a { display: none; }
       .studio-scenes a, .studio-action { padding-inline: 3px; font-size: .72rem; }
     }
   </style>
@@ -44,6 +45,7 @@
     <nav class="studio-scenes" aria-label="Demo scenes">
       <a href="#mindmap" aria-label="Mindmap Studio" aria-current="location"><span class="scene-full">Mindmap Studio</span><span class="scene-short">Mindmap</span></a>
       <a href="#study" aria-label="Study Workspace"><span class="scene-full">Study Workspace</span><span class="scene-short">Study</span></a>
+      <a href="#research" aria-label="Research workspaces">Research</a>
       <a href="#shader" aria-label="PBR Shader Graph"><span class="scene-full">PBR Shader Graph</span><span class="scene-short">Shader</span></a>
       <a href="#stress" aria-label="5,000-Node Stress"><span class="scene-full">5,000-Node Stress</span><span class="scene-short">5K</span></a>
     </nav>
@@ -71,6 +73,14 @@
       <div><dt>Rename</dt><dd><kbd>F2</kbd></dd></div>
       <div><dt>Summary Bracket</dt><dd><kbd>Cmd/Ctrl + Shift + S</kbd><br><kbd>Shift + S</kbd></dd></div>
       <div><dt>Subtree Connector</dt><dd><kbd>Cmd/Ctrl + Shift + B</kbd><br><kbd>Shift + C</kbd></dd></div>
+    </dl>
+    <h3>Research</h3>
+    <dl class="shortcut-list">
+      <div><dt><a class="text-link" href="#research/tree">Extraction Tree</a></dt><dd>Restore review <kbd>Esc</kbd></dd></div>
+      <div><dt><a class="text-link" href="#research/graph">Knowledge Graph</a></dt><dd>Compare claims</dd></div>
+      <div><dt><a class="text-link" href="#research/argument">Argument Flow</a></dt><dd>Trace evidence</dd></div>
+      <div><dt><a class="text-link" href="#research/matrix">Synthesis Matrix</a></dt><dd>Compare papers</dd></div>
+      <div><dt><a class="text-link" href="#research/timeline">Genealogy Timeline</a></dt><dd>Trace citations</dd></div>
     </dl>
     <h3>Canvas</h3>
     <dl class="shortcut-list">

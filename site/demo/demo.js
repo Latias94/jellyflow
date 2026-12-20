@@ -1,7 +1,13 @@
 const scenes = [...document.querySelectorAll(".studio-scenes a")];
+const researchLinks = document.querySelectorAll('#shortcuts a[href^="#research/"]');
+const researchPaths = new Set(Array.from(researchLinks, (link) => link.hash));
+for (const link of researchLinks) {
+  link.addEventListener("click", () => link.closest("[popover]").hidePopover());
+}
 
 function syncScene() {
-  const hash = window.location.hash.toLowerCase();
+  const path = window.location.hash.toLowerCase();
+  const hash = researchPaths.has(path) ? "#research" : path;
   const active = scenes.find((link) => link.hash === hash) ?? scenes[0];
   for (const link of scenes) {
     if (link === active) {
