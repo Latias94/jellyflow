@@ -244,7 +244,8 @@ fn fold_hit_straddles_border_without_moving_or_resizing_parent() {
     f.step(vec![button(p, true)]);
     f.step(vec![button(p, false)]);
     let d = f.diagram();
-    assert!(d.store.graph().nodes[&id].collapsed);
+    assert!(d.canvas.engine.view().is_collapsed(id));
+    assert!(!d.store.can_undo());
     assert_eq!(d.canvas.engine.view().node_rect(&d.store, id), Some(rect));
     assert!(!d.canvas.engine.has_active_gesture());
 }
@@ -397,17 +398,6 @@ fn edit_duplicate_report_preserves_the_original_and_measures_the_copy() {
         .unwrap();
     f.click(pos2(edit.x, edit.y));
     let output = f.step(vec![]);
-    let text_center = |output: &egui::FullOutput, label: &str| {
-        output
-            .shapes
-            .iter()
-            .rev()
-            .find_map(|shape| match &shape.shape {
-                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing {label}"))
-    };
     f.click(text_center(&output, initial));
     let extra = "More evidence. ".repeat(30);
     f.step(vec![Event::Text(extra.clone())]);
@@ -447,11 +437,14 @@ fn edited_report_expands_and_reflows_the_next_branch() {
     let rect = |d: &Diagram, id| d.canvas.engine.view().node_rect(&d.store, id).unwrap();
     let old = rect(d, report);
     let first_gap = rect(d, next).top() - old.bottom();
-    d.store
-        .update_node_data(report, |card| {
-            card.detail = "The cue followed the flash. ".repeat(18)
-        })
-        .unwrap();
+    let before = d.store.graph().clone();
+    let output = f.step(vec![]);
+    f.click(text_center(&output, "Edit"));
+    f.step(vec![]);
+    let extra = "The cue followed the flash. ".repeat(15);
+    f.step(vec![Event::Text(extra.clone())]);
+    let output = f.step(vec![]);
+    f.click(text_center(&output, "Save excerpt"));
     for _ in 0..8 {
         f.step(vec![]);
     }
@@ -462,6 +455,32 @@ fn edited_report_expands_and_reflows_the_next_branch() {
     assert!(rect(d, next).top() - expanded.bottom() >= first_gap - 2.);
     assert!(!d.fit && !d.canvas.engine.needs_tick());
     assert!(!f.ctx.has_requested_repaint());
+    assert!(d.store.graph().nodes[&report].data.detail.contains(&extra));
+    f.step(vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+    for _ in 0..8 {
+        f.step(vec![]);
+    }
+    let d = f.diagram();
+    assert_eq!(
+        d.store.graph().nodes[&report].data.detail,
+        before.nodes[&report].data.detail
+    );
+    assert_eq!(d.store.graph(), &before);
+    assert!(d.store.can_redo() && !d.store.can_undo());
+    assert!((rect(d, report).size.height - old.size.height).abs() < 2.);
+    assert!(rect(d, next).top() - rect(d, report).bottom() >= first_gap - 2.);
+    f.step(vec![shortcut(
+        Key::Z,
+        Modifiers::COMMAND | Modifiers::SHIFT,
+    )]);
+    for _ in 0..8 {
+        f.step(vec![]);
+    }
+    let d = f.diagram();
+    assert!(d.store.graph().nodes[&report].data.detail.contains(&extra));
+    assert!((rect(d, report).size.height - expanded.size.height).abs() < 2.);
+    assert!(rect(d, next).top() - rect(d, report).bottom() >= first_gap - 2.);
+    assert!(!d.canvas.engine.needs_tick() && !f.ctx.has_requested_repaint());
 }
 
 #[test]
@@ -490,5 +509,121 @@ fn extra_labels_have_their_own_projected_width() {
         assert!(extra.size.width < primary.size.width * 0.2);
         assert!(!primary.intersects(extra));
         assert_eq!(f.pick(extra.center().unwrap()), HitTarget::Edge(id));
+    }
+}
+fn text_center(output: &egui::FullOutput, label: &str) -> Pos2 {
+    output
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {label}"))
+}
+
+fn shortcut(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        modifiers,
+        physical_key: None,
+        repeat: false,
+        pressed: true,
+    }
+}
+
+#[test]
+fn graph_clipboard_replaces_external_text_in_research() {
+    for cut in [false, true] {
+        let mut f = Fixture::new(ExtractionTree);
+        let d = &mut f.scene.diagrams[ExtractionTree as usize];
+        let mut node = d
+            .store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.kind == "report")
+            .unwrap()
+            .clone();
+        if cut {
+            // Seed cards are protected. Exercise Cut on an editable report.
+            node.id = NodeId::new();
+            node.branch_parent = None;
+            node.deletable = Some(true);
+            node.pos = CanvasPoint::new(1800., 50.);
+            d.store.add_node(node.clone()).unwrap();
+        }
+        let before = d.store.graph().nodes.clone();
+        d.canvas
+            .center_on(node.pos + CanvasPoint::new(6., 60.), 1., None);
+        f.step(vec![]);
+        f.click(pos2(720., 450.));
+        assert!(
+            f.diagram()
+                .canvas
+                .engine
+                .view()
+                .selection()
+                .nodes
+                .contains(&node.id)
+        );
+        crate::clipboard_round_trip(cut, |events| f.step(events));
+        let nodes = &f.diagram().store.graph().nodes;
+        assert_eq!(nodes.contains_key(&node.id), !cut);
+        assert_eq!(nodes.len(), before.len() + usize::from(!cut));
+        assert!(
+            nodes
+                .values()
+                .any(|n| !before.contains_key(&n.id) && n.data == node.data)
+        );
+    }
+}
+
+#[test]
+fn report_editor_owns_shortcuts_and_escape_only_dismisses_the_modal() {
+    let mut f = Fixture::new(ExtractionTree);
+    let output = f.step(vec![]);
+    f.click(text_center(&output, "Edit"));
+    f.step(vec![]);
+    let target = f.diagram().canvas.editing_node().unwrap();
+    let rev = f.diagram().store.revisions();
+    f.step(vec![
+        shortcut(Key::D, Modifiers::COMMAND),
+        shortcut(Key::Z, Modifiers::COMMAND),
+        key(Key::F),
+    ]);
+    assert_eq!(f.diagram().store.revisions(), rev);
+    assert_eq!(f.diagram().canvas.editing_node(), Some(target));
+    f.step(vec![key(Key::Escape)]);
+    let d = f.diagram();
+    assert_eq!(d.canvas.editing_node(), None);
+    assert!(d.canvas.engine.view().selection().nodes.contains(&target));
+}
+
+#[test]
+fn compact_report_hides_edit_and_keeps_canonical_size() {
+    let mut f = Fixture::new(ExtractionTree);
+    let d = f.diagram();
+    let id = d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.kind == "report")
+        .unwrap()
+        .id;
+    let size = d.canvas.engine.view().node_size(id).unwrap();
+    for lod in [jellyflow::NodeLod::Compact, jellyflow::NodeLod::Overview] {
+        f.scene.diagrams[ExtractionTree as usize]
+            .canvas
+            .set_node_lod_override(id, Some(lod));
+        let out = f.step(vec![]);
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Edit"))
+        );
+        assert_eq!(f.diagram().canvas.engine.view().node_size(id), Some(size));
     }
 }

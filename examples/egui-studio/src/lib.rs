@@ -16,6 +16,114 @@ use shader::ShaderScene;
 use stress::StressScene;
 use study::StudyScene;
 
+fn fold_tooltip(ui: &Ui, view: &jellyflow::CanvasView, id: jellyflow::NodeId, rect: egui::Rect) {
+    let label = if view.is_collapsed(id) {
+        format!(
+            "Expand branch · +{} hidden",
+            view.collapsed_descendant_count(id).max(1)
+        )
+    } else {
+        format!("Collapse branch · {} items", view.descendants(id).len())
+    };
+    egui::Tooltip::always_open(
+        ui.ctx().clone(),
+        ui.layer_id(),
+        ui.make_persistent_id(("fold-tip", id)),
+        rect,
+    )
+    .show(|ui| {
+        ui.label(label);
+    });
+}
+
+fn fold_mark(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    accent: egui::Color32,
+    hidden: Option<usize>,
+    hovered: bool,
+) -> egui::Shape {
+    use egui::{Color32, Shape, Stroke, vec2};
+    let center = rect.center();
+    let mut shapes = Vec::new();
+    if hovered {
+        shapes.push(Shape::rect_filled(
+            rect.expand(3.),
+            40,
+            accent.gamma_multiply(0.2),
+        ));
+    }
+    if let Some(count) = hidden {
+        shapes.push(Shape::rect_filled(rect, 40, accent));
+        let label = format!("+{}", count.max(1));
+        let size = (rect.height() * 0.63).min(rect.width() * 1.42 / label.len() as f32);
+        let g = p.layout_no_wrap(label, egui::FontId::proportional(size), Color32::WHITE);
+        shapes.push(Shape::galley(center - g.size() * 0.5, g, Color32::WHITE));
+    } else {
+        let radius = rect.height() * 0.45;
+        let arm = vec2(radius * 0.49, 0.);
+        shapes.push(Shape::circle_filled(center, radius, Color32::WHITE));
+        shapes.push(Shape::circle_stroke(
+            center,
+            radius,
+            Stroke::new(if hovered { 1.8 } else { 1.2 }, accent),
+        ));
+        shapes.push(Shape::line_segment(
+            [center - arm, center + arm],
+            Stroke::new(1.6, accent),
+        ));
+    }
+    Shape::Vec(shapes)
+}
+
+#[derive(Clone, Copy)]
+struct CanvasMenu {
+    request: jellyflow::ContextMenuRequest,
+    pos: egui::Pos2,
+    document: jellyflow::DocumentKey,
+    revisions: Option<jellyflow::GraphRevisions>,
+}
+
+impl CanvasMenu {
+    fn open(
+        source: &impl jellyflow::GraphSource,
+        request: jellyflow::ContextMenuRequest,
+        pos: egui::Pos2,
+    ) -> Self {
+        Self {
+            request,
+            pos,
+            document: source.document_key(),
+            revisions: source.revisions(),
+        }
+    }
+
+    fn valid(&self, source: &impl jellyflow::GraphSource) -> bool {
+        use jellyflow::HitTarget::*;
+        self.document == source.document_key()
+            && self.revisions == source.revisions()
+            && match self.request.target {
+                Node(id)
+                | Resize(id, _)
+                | Connect(id, _)
+                | NodeAdornment(id, _)
+                | StructuralBranch(id)
+                | DropBadge(id, _) => source.node(id).is_some(),
+                Edge(id) | Bend(id) | Reconnect(id, _) => source.edge(id).is_some(),
+                _ => true,
+            }
+    }
+
+    fn before_canvas(menu: &mut Option<Self>, ctx: &Context, source: &impl jellyflow::GraphSource) {
+        if let Some(open) = menu
+            && (ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                || !open.valid(source))
+        {
+            *menu = None;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudioTab {
     Mindmap,
@@ -313,6 +421,36 @@ pub async fn start_studio(canvas_id: &str) -> Result<(), wasm_bindgen::JsValue> 
             Box::new(|cc| Ok(Box::new(StudioApp::new(cc)))),
         )
         .await
+}
+
+#[cfg(test)]
+fn clipboard_round_trip(cut: bool, mut step: impl FnMut(Vec<egui::Event>) -> egui::FullOutput) {
+    use egui::{Event, Modifiers, OutputCommand};
+    let key = |key, pressed| Event::Key {
+        key,
+        pressed,
+        modifiers: Modifiers::COMMAND,
+        physical_key: None,
+        repeat: false,
+    };
+    let mut os = String::from("external");
+    let (shortcut, echo) = if cut {
+        (Key::X, Event::Cut)
+    } else {
+        (Key::C, Event::Copy)
+    };
+    let output = step(vec![key(shortcut, true), echo, key(shortcut, false)]);
+    for command in output.platform_output.commands {
+        if let OutputCommand::CopyText(text) = command {
+            os = text;
+        }
+    }
+    assert!(!os.is_empty() && os != "external");
+    step(vec![
+        key(Key::V, true),
+        Event::Paste(os),
+        key(Key::V, false),
+    ]);
 }
 
 #[cfg(test)]

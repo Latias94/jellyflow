@@ -257,13 +257,6 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
     }
     let hub = n.kind == "hub";
     surface(p, r, z, n.data.accent, hub);
-    if !hub {
-        p.rect_filled(
-            Rect::from_min_size(r.min + vec2(4., 8.) * z, vec2(4. * z, r.height() - 16. * z)),
-            3,
-            n.data.accent,
-        );
-    }
     body(
         ui,
         nc,

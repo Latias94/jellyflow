@@ -1,12 +1,12 @@
 //! A branch hierarchy owns the reading order. Excerpts have no authored edges.
 use super::*;
-use jellyflow::{BranchAttachment, BranchConnectorStyle, BranchLayoutMode, BranchSide};
+use jellyflow::{
+    BranchAttachment, BranchConnectorStyle, BranchLayoutMode, BranchSide, GraphSource,
+};
 use jellyflow_egui::{RevealOptions, RevealRestore};
 use jellyflow_layout::{
-    LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry, LayoutRequest, LayoutScratch, TreeMode,
-    layout,
+    LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutScope, TreeMode, layout,
 };
-use jellyflow_mindmap::{MindmapCommand, MindmapPolicy, plan_mindmap_command};
 
 const CHAPTER: &str = "Chapter 4: Memory Architecture & Systems";
 const REPORT_WIDTH: f32 = 392.;
@@ -103,13 +103,16 @@ pub(super) fn build() -> Diagram {
     profile.drop.orientation = BranchLayoutMode::Right;
     profile.scene.keep_selected_full_lod = true;
     profile.scene.lod_hysteresis = 0.04;
+    // Seed authored positions once, before the document acquires history.
+    for placement in positions(&g, root, LayoutGeometry::default()) {
+        g.nodes.get_mut(&placement.node).unwrap().pos = placement.pos;
+    }
     let mut d = Diagram::new(g, profile, render);
     d.canvas.appearance.theme.background = Color32::from_rgb(252, 249, 241);
     d.canvas.appearance.theme.grid = Color32::from_rgb(232, 225, 210);
     d.adorn = Some(fold_button);
     d.excerpt = Some(Excerpt::default());
-    reflow(&mut d);
-    d.store.clear_history();
+    d.canvas.engine.sync(&d.store);
     d
 }
 
@@ -117,19 +120,19 @@ pub(super) fn build() -> Diagram {
 pub(super) struct Excerpt {
     target: Option<NodeId>,
     draft: String,
+    baseline: String,
+    document: Option<jellyflow::DocumentKey>,
     heights: std::collections::BTreeMap<NodeId, f32>,
     fit_after_edit: bool,
+    return_focus: bool,
 }
 
-fn reflow(d: &mut Diagram) {
-    let mut geometry = LayoutGeometry::sizes_from_view(d.canvas.engine.view());
-    for n in d
-        .store
-        .graph()
-        .nodes
-        .values()
-        .filter(|n| n.kind == "report")
-    {
+fn positions(
+    graph: &Document,
+    root: NodeId,
+    mut geometry: LayoutGeometry,
+) -> Vec<jellyflow_layout::LayoutNodePosition> {
+    for n in graph.nodes.values().filter(|n| n.kind == "report") {
         geometry
             .node_sizes
             .entry(n.id)
@@ -140,11 +143,30 @@ fn reflow(d: &mut Diagram) {
         t.node_gap = 18.;
         t.rank_gap = 56.;
     }
-    let changes = layout(&d.store, &request.with_geometry(geometry))
-        .unwrap()
-        .into_changes(&d.store, &LayoutApplyOptions::geometry());
-    d.store.apply_changes(&changes).unwrap();
-    d.canvas.engine.sync(&d.store);
+    layout(
+        graph,
+        &request
+            .with_scope(LayoutScope::Branches(vec![root]))
+            .with_geometry(geometry),
+    )
+    .unwrap()
+    .nodes
+}
+
+fn reflow(d: &mut Diagram) {
+    let graph = d.store.graph();
+    let Some(root) = graph.nodes.values().find(|n| n.kind == "chapter") else {
+        return;
+    };
+    let geometry = LayoutGeometry::sizes_from_view(d.canvas.engine.view());
+    let map = positions(graph, root.id, geometry)
+        .into_iter()
+        .filter(|p| p.pos != graph.nodes[&p.node].pos)
+        .map(|p| (p.node, p.pos))
+        .collect();
+    d.canvas
+        .engine
+        .set_view_layout_overrides(root.id, map, false);
 }
 
 pub(super) fn report_height(p: &Painter, detail: &str, z: f32) -> f32 {
@@ -174,59 +196,119 @@ pub(super) fn edit_button(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, r: Rect) 
     response.clicked()
 }
 
+impl Excerpt {
+    fn close(&mut self) {
+        self.return_focus = true;
+        self.target = None;
+        self.document = None;
+        self.draft.clear();
+        self.baseline.clear();
+    }
+}
+
+pub(super) fn before_canvas(d: &mut Diagram, ui: &Ui) -> bool {
+    let Some(excerpt) = &mut d.excerpt else {
+        return false;
+    };
+    let ctx = ui.ctx();
+    // egui keeps the modal layer active until the end of the first pass without it.
+    if excerpt.return_focus {
+        if ui.memory(|m| m.is_above_modal_layer(ui.layer_id())) {
+            ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
+            excerpt.return_focus = false;
+        } else {
+            ctx.request_discard("Return focus after closing excerpt");
+        }
+    }
+    let editing = excerpt.target.is_some();
+    if editing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        excerpt.close();
+        ctx.request_repaint();
+    }
+    d.canvas.set_editing_node(excerpt.target);
+    editing
+}
+
 pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>) {
     let excerpt = d.excerpt.as_mut().unwrap();
+    let document = d.store.document_key();
+    let mut opening = false;
     if let Some(id) = edit
+        && excerpt.target.is_none()
         && let Some(node) = d.store.graph().nodes.get(&id)
     {
         excerpt.target = Some(id);
-        excerpt.draft.clone_from(&node.data.detail);
-    }
-    if excerpt
-        .target
-        .is_some_and(|id| !d.store.graph().nodes.contains_key(&id))
-    {
-        excerpt.target = None;
-        excerpt.draft.clear();
+        excerpt.document = Some(document);
+        excerpt.baseline.clone_from(&node.data.detail);
+        excerpt.draft.clone_from(&excerpt.baseline);
+        d.canvas.select_node(&d.store, Some(id));
+        d.canvas.set_editing_node(Some(id));
+        opening = true;
     }
     if let Some(id) = excerpt.target {
-        let mut open = true;
-        let mut save = false;
-        egui::Window::new("Edit Sperling excerpt")
-            .open(&mut open)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                let draft = &mut excerpt.draft;
-                ui.add(
-                    egui::TextEdit::multiline(draft)
+        let current = d
+            .store
+            .graph()
+            .nodes
+            .get(&id)
+            .filter(|_| excerpt.document == Some(document));
+        if current.is_none() && excerpt.draft == excerpt.baseline {
+            excerpt.close();
+        } else {
+            let conflict = current.is_none_or(|node| node.data.detail != excerpt.baseline);
+            let mut save = false;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::unique(("excerpt", excerpt.document, id))).show(ctx, |ui| {
+                ui.heading("Edit Sperling excerpt");
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut excerpt.draft)
                         .desired_width(350.)
                         .desired_rows(6),
                 );
-                save = ui
-                    .add_enabled(!draft.trim().is_empty(), egui::Button::new("Save excerpt"))
-                    .clicked();
+                if opening {
+                    response.request_focus();
+                }
+                if conflict {
+                    ui.colored_label(
+                        ROSE,
+                        if current.is_some() {
+                            "This excerpt changed. Review your draft before overwriting."
+                        } else {
+                            "Original report unavailable. Copy your draft before closing."
+                        },
+                    );
+                }
+                ui.horizontal(|ui| {
+                    save = ui
+                        .add_enabled(
+                            current.is_some() && !excerpt.draft.trim().is_empty(),
+                            egui::Button::new(if conflict {
+                                "Overwrite excerpt"
+                            } else {
+                                "Save excerpt"
+                            }),
+                        )
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
             });
-        if save
-            || !open
-            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            excerpt.target = None;
-            let text = std::mem::take(&mut excerpt.draft);
-            if save {
-                d.store
-                    .update_node_data(id, |card| card.detail = text)
-                    .unwrap();
-                excerpt.fit_after_edit = true;
+            if save || cancel {
+                if save && current.is_some_and(|node| node.data.detail != excerpt.draft) {
+                    let text = std::mem::take(&mut excerpt.draft);
+                    d.store
+                        .update_node_data(id, |card| card.detail = text)
+                        .unwrap();
+                    excerpt.fit_after_edit = true;
+                }
+                excerpt.close();
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
-    }
-    // Fit once after saving. Font rounding during manual zoom can also
-    // change the measured height and must never pull the camera back to Fit.
-    else if std::mem::take(&mut excerpt.fit_after_edit) {
+    } else if std::mem::take(&mut excerpt.fit_after_edit) {
         d.fit = true;
         ctx.request_discard("Fit edited excerpt");
     }
+    d.canvas.set_editing_node(excerpt.target);
     // Only resting full-detail passes publish a new canonical height.
     let nodes = &d.store.graph().nodes;
     excerpt.heights.retain(|id, _| nodes.contains_key(id));
@@ -378,32 +460,22 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
 }
 
 pub(super) const FOLD: u32 = 1;
-fn fold_button(_: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornments<'_>) {
+fn fold_button(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornments<'_>) {
     if !ctx.item.has_branch_children || !ctx.item.accepts_canonical_measurement() {
         return;
     }
     let c = s.graph().nodes[&ctx.item.id].data.accent;
     let side = (24. * ctx.zoom).max(22.);
+    let hidden = ctx
+        .item
+        .collapsed
+        .then_some(ctx.item.collapsed_descendant_count.max(1));
+    let width = if hidden.is_some() { side * 1.65 } else { side };
     art.interactive(
         FOLD,
         AdornmentPlacement::right_center(),
-        Vec2::splat(side),
-        |r| {
-            let center = r.center();
-            let stroke = Stroke::new(1.6, c);
-            let mut shapes = vec![
-                Shape::circle_filled(center, side * 0.45, WHITE),
-                Shape::circle_stroke(center, side * 0.45, Stroke::new(1.2, c)),
-            ];
-            for v in [vec2(1., 0.), vec2(0., 1.)]
-                .into_iter()
-                .take(if ctx.item.collapsed { 2 } else { 1 })
-            {
-                let arm = v * side * 0.22;
-                shapes.push(Shape::line_segment([center - arm, center + arm], stroke));
-            }
-            Shape::Vec(shapes)
-        },
+        vec2(width, side),
+        |r| crate::fold_mark(p, r, c, hidden, ctx.is_slot_hovered(FOLD)),
     );
 }
 
@@ -423,31 +495,7 @@ impl Default for Review {
 
 impl Review {
     pub(super) fn fold(&mut self, d: &mut Diagram, node: NodeId) {
-        // A reveal can temporarily override a persisted fold. Clicking minus in
-        // that state simply ends the override, leaving the document folded.
-        if d.canvas.engine.set_view_collapsed(&d.store, node, None) {
-            return;
-        }
-        let mut policy = MindmapPolicy::default();
-        policy.default_layout = BranchLayoutMode::Right;
-        policy.spacing.nodesep = 18.;
-        policy.spacing.ranksep = 56.;
-        if let Ok(plan) = plan_mindmap_command(
-            &d.store,
-            &policy,
-            &LayoutGeometry::default(),
-            &mut LayoutScratch::default(),
-            &MindmapCommand::ToggleFold { node },
-        ) {
-            // Leave room for a temporary outline reveal without shifting or
-            // overlapping neighboring branches. Only persist the fold itself.
-            let folds: Vec<_> = plan
-                .changes
-                .into_iter()
-                .filter(|change| matches!(change, jellyflow::GraphChange::SetCollapsed { .. }))
-                .collect();
-            d.store.apply_changes(&folds).unwrap();
-        }
+        d.canvas.toggle_view_collapsed(&d.store, node);
     }
 
     pub(super) fn reveal(&mut self, d: &mut Diagram, id: NodeId) {
@@ -455,9 +503,12 @@ impl Review {
             .canvas
             .reveal_node(&d.store, id, RevealOptions::default(), None)
         {
-            if let Some(previous) = &mut self.restore {
-                previous.unfolded_ancestors.extend(plan.unfolded_ancestors);
-            } else {
+            if (plan.moved || !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root)
+                && !self
+                    .restore
+                    .as_mut()
+                    .is_some_and(|previous| previous.merge(&plan.restore))
+            {
                 self.restore = Some(plan.restore);
             }
             d.canvas.select_node(&d.store, Some(id));

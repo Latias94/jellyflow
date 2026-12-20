@@ -1,16 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
 
 use egui::{
-    Align2, Color32, ColorImage, Context, FontId, Key, Order, Pos2, Rect, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    Align2, Color32, ColorImage, Context, FontId, Key, Order, Rect, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CommitError,
-    ConnectionEndpoint, ContextMenuRequest, DropCommitOutcome, DropIntent, DropRequest, Edge,
-    EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphChange,
-    GraphPolicy, GraphSource, GraphStore, HandlePosition, HitTarget, Node, NodeEmphasis, NodeId,
-    NodeLod, NodeSizing, Port, PortCapacity, PortDirection, PortId, ToolMode, ViewSize,
-    ViewportTransition,
+    ConnectionEndpoint, DropCommitOutcome, DropIntent, DropRequest, Edge, EdgeAnchor, EdgeId,
+    EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphChange, GraphPolicy,
+    GraphSource, GraphStore, HandlePosition, HitTarget, Node, NodeEmphasis, NodeId, NodeLod,
+    NodeSizing, Port, PortCapacity, PortDirection, PortId, ToolMode, ViewSize, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget,
@@ -208,7 +207,7 @@ pub struct ShaderScene {
     sphere_texture: Option<TextureHandle>,
     rename_draft: String,
     rename_needs_focus: bool,
-    context_menu: Option<(ContextMenuRequest, Pos2)>,
+    context_menu: Option<crate::CanvasMenu>,
     settle_pass: u8,
     spawn_counter: u32,
 }
@@ -788,6 +787,7 @@ impl ShaderScene {
     }
 
     pub fn ui_canvas(&mut self, ctx: &Context, ui: &mut Ui) {
+        crate::CanvasMenu::before_canvas(&mut self.context_menu, ctx, &self.store);
         self.refresh_outputs(ctx);
         let animate_flow = self.animate_flow;
         let mut rename_draft = self.rename_draft.clone();
@@ -1285,10 +1285,14 @@ impl ShaderScene {
         }
         if let Some(menu) = resp.context_menu() {
             let pos = resp.response.rect.min + vec2(menu.view_pos.x, menu.view_pos.y);
-            self.context_menu = Some((menu, pos));
+            self.context_menu = Some(crate::CanvasMenu::open(&self.store, menu, pos));
         }
 
-        if let Some((menu, pos)) = self.context_menu {
+        self.context_menu = self.context_menu.filter(|m| m.valid(&self.store));
+        if let Some(crate::CanvasMenu {
+            request: menu, pos, ..
+        }) = self.context_menu
+        {
             let mut close = false;
             egui::Area::new(ui.make_persistent_id("shader-context-menu"))
                 .order(Order::Foreground)
@@ -1353,7 +1357,7 @@ impl ShaderScene {
                         }
                     });
                 });
-            if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if close {
                 self.context_menu = None;
             }
         }
