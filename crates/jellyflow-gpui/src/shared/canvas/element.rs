@@ -10,7 +10,7 @@ use jellyflow::{
 use rustc_hash::FxHashMap;
 
 use crate::backend::{prelude::FluentBuilder as _, *};
-use crate::shared::node::{InputRegions, PortRecorder};
+use crate::shared::node::{InputRegions, PortRecorder, clipped_hit_rect, local_rect};
 use crate::shared::paint::{
     ResolvedEdgeStyles, paint_background_and_grid, paint_edges, paint_minimap, paint_overlays,
     view_to_window,
@@ -432,6 +432,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     frame: frame.clone(),
                     hits: hits.clone(),
                     min_hit_size: self.appearance.min_hit_size,
+                    hit_clip: local_rect(
+                        bounds.origin,
+                        window.content_mask().bounds.intersect(&bounds),
+                    ),
                     layer,
                     bounds,
                     viewport: frame.viewport,
@@ -554,6 +558,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         let Some(render) = &self.node_adornment_renderer else {
             return;
         };
+        let clip = local_rect(
+            mask.bounds.origin,
+            window.content_mask().bounds.intersect(&mask.bounds),
+        );
         for &item in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
             let context = crate::NodeAdornmentContext {
                 hovered_slot: frame.hovered_adornment_slot(item.id),
@@ -590,12 +598,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                     adornment.element.prepaint_at(origin, window, cx)
                 });
                 if adornment.interactive && adornment.layer == NodeLayer::Foreground {
-                    hits.push_adornment_with_min_hit(
-                        item.id,
-                        adornment.slot,
-                        rect,
-                        self.appearance.min_hit_size,
-                    );
+                    let hit = clipped_hit_rect(rect, clip, self.appearance.min_hit_size);
+                    hits.push_adornment(item.id, adornment.slot, hit);
                 }
                 layer.push(adornment.element);
             }

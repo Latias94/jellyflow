@@ -231,11 +231,25 @@ impl OverlayPainter<'_> {
         if frame.hovered_edge_midpoint.is_none()
             && !frame.presentation.has_active_gesture()
             && pointer.is_some_and(|p| rect.contains(p))
-            && let Some(route) = self.engine.view().edge_route(edge)
-            && !route.proxied
-            && let Some(midpoint) = frame
-                .viewport
-                .screen_point_for_canvas(route.geometry_midpoint)
+            && let Some(item) = frame
+                .edge_plan
+                .resting_edges
+                .iter()
+                .chain(&frame.edge_plan.elevated_edges)
+                .find(|item| item.authored_edge() == Some(edge) && !item.proxied)
+            && let Some(point) = match &item.path {
+                jellyflow::EdgePathRef::Dynamic(path) => path
+                    .sample(jellyflow::EdgePathAnchor::Center)
+                    .ok()
+                    .map(|sample| sample.point),
+                jellyflow::EdgePathRef::Cached(id) => self
+                    .engine
+                    .view()
+                    .edge_route(*id)
+                    .map(|route| route.geometry_midpoint),
+                jellyflow::EdgePathRef::Structural(_) => None,
+            }
+            && let Some(midpoint) = frame.viewport.screen_point_for_canvas(point)
         {
             frame.hovered_edge_midpoint = Some((edge, midpoint));
         }
@@ -251,6 +265,36 @@ impl OverlayPainter<'_> {
         let zoom = frame.viewport.zoom;
         let safe = self.engine.safe_viewport_rect(frame.viewport_size);
         let size = |v: Vec2| ViewSize::new(v.x, v.y);
+        if let Some(overlay) = callbacks.selection_overlay.as_mut()
+            && let Some(sel_bounds) = frame.selection_screen_bounds
+            && let Some(panel) = frame.place_selection_overlay(safe, size(overlay.size), 0.)
+        {
+            let selected_nodes: Vec<_> = self
+                .engine
+                .view()
+                .selection()
+                .nodes
+                .iter()
+                .copied()
+                .collect();
+            if !selected_nodes.is_empty() {
+                let bounds = projection.screen_rect(sel_bounds);
+                let rect = projection.screen_rect(panel);
+                self.paint(
+                    "selection-overlay",
+                    rect,
+                    OverlayInput::Canvas(None),
+                    source,
+                    overlay,
+                    SelectionOverlayContext {
+                        selected_nodes,
+                        bounds,
+                        rect,
+                        zoom,
+                    },
+                );
+            }
+        }
         if let Some(overlay) = callbacks.node_hover_chrome.as_mut()
             && let Some((node, owner_rect, panel)) =
                 frame.place_node_hover_chrome(safe, size(overlay.size), 0.)
@@ -293,36 +337,6 @@ impl OverlayPainter<'_> {
                     zoom,
                 },
             );
-        }
-        if let Some(overlay) = callbacks.selection_overlay.as_mut()
-            && let Some(sel_bounds) = frame.selection_screen_bounds
-            && let Some(panel) = frame.place_selection_overlay(safe, size(overlay.size), 0.)
-        {
-            let selected_nodes: Vec<_> = self
-                .engine
-                .view()
-                .selection()
-                .nodes
-                .iter()
-                .copied()
-                .collect();
-            if !selected_nodes.is_empty() {
-                let bounds = projection.screen_rect(sel_bounds);
-                let rect = projection.screen_rect(panel);
-                self.paint(
-                    "selection-overlay",
-                    rect,
-                    OverlayInput::Canvas(None),
-                    source,
-                    overlay,
-                    SelectionOverlayContext {
-                        selected_nodes,
-                        bounds,
-                        rect,
-                        zoom,
-                    },
-                );
-            }
         }
     }
 }

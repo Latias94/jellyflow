@@ -338,3 +338,37 @@ pub(super) fn styled_wire(
     };
     wire.resolve(item.role.allows_dash_animation(), edge_anim_phase)
 }
+
+#[test]
+fn implicit_dashes_require_motion_but_authored_and_reference_dashes_survive() {
+    let appearance = CanvasAppearance::default();
+    let resolve = |kind, role, style| {
+        let state = StrokeState {
+            kind,
+            role,
+            ..Default::default()
+        };
+        let (wire, animated) = styled_wire(state, style, &appearance, 1., 2., 1.);
+        (wire.dash, animated)
+    };
+    let moving = EdgeStyle::default().with_animated(20.);
+    assert_eq!(
+        resolve(EdgeKind::Flow, EdgeVisualRole::Default, moving),
+        (Some(jellyflow::DEFAULT_ANIMATED_DASH_PATTERN), true)
+    );
+    for (role, style) in [
+        (EdgeVisualRole::Default, moving.with_animated(0.)),
+        (EdgeVisualRole::Dimmed, moving),
+        (EdgeVisualRole::KnifeCut, moving),
+    ] {
+        assert_eq!(resolve(EdgeKind::Flow, role, style), (None, false));
+        assert_eq!(
+            resolve(EdgeKind::Flow, role, style.with_dash(6., 3.)),
+            (Some((6., 3.)), false)
+        );
+        assert_eq!(
+            resolve(EdgeKind::Reference, role, style),
+            (Some((7., 5.)), false)
+        );
+    }
+}

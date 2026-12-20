@@ -751,7 +751,14 @@ impl NativeInput {
 
         // egui normalizes and smooths the whole pass into one delta. Forward even
         // zero-motion boundaries, but apply that delta only once, after the events.
-        for wheel in events.iter().filter_map(WheelGesture::from_event) {
+        for mut wheel in events.iter().filter_map(WheelGesture::from_event) {
+            // Keep the initiating source even when the backend switches to momentum.
+            if self.wheel_start.is_some()
+                && wheel.phase != GesturePhase::Start
+                && let Some(active) = self.wheel
+            {
+                wheel.source = active.source;
+            }
             self.wheel = Some(wheel);
             match wheel.phase {
                 GesturePhase::Start => self.wheel_start = Some(pos),
@@ -784,12 +791,19 @@ impl NativeInput {
             wheel.phase = GesturePhase::Update;
         }
         let consumed = if (zoom - 1.).abs() > 1e-4 {
-            // A native zoom and simultaneous translation are one pinch. egui
-            // also converts modified wheels to zoom, retaining wheel ownership.
             if self.wheel.is_some() && !events.iter().any(|e| matches!(e, Event::Zoom(_))) {
-                context.allow_pinch = context.allow_wheel;
+                // egui reports a modified wheel as exp(speed * smoothed_delta).
+                // Recover the delta so the same wheel stream owns every phase.
+                let speed = ctx.options(|options| options.input_options.scroll_zoom_speed);
+                let delta = egui::vec2(0., zoom.ln() / speed);
+                // egui latches the zoom modifier until the gesture ends.
+                wheel.modifiers.control = true;
+                wheel.modifiers.shift = false;
+                frame.wheel(pos, delta, wheel, context)
+            } else {
+                // Native Zoom events have no wheel phases. Touch has its own lifecycle.
+                frame.pan_and_zoom(pos - scroll, scroll, zoom, GesturePhase::None, context)
             }
-            frame.pan_and_zoom(pos - scroll, scroll, zoom, wheel.phase, context)
         } else if scroll.length_sq() > 1e-4 {
             frame.wheel(pos, scroll, wheel, context)
         } else {

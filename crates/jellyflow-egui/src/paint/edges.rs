@@ -281,17 +281,12 @@ impl EdgePainter {
         let total: f64 = segments.iter().map(|segment| segment.2).sum();
         let source_kind = ink.style.source_marker.unwrap_or(ink.markers[0]);
         let target_kind = ink.style.target_marker.unwrap_or(ink.markers[1]);
-        let scale = ink
-            .style
-            .marker_scale
-            .filter(|s| s.is_finite() && *s > 0.)
-            .unwrap_or(1.);
         let Some(interval) = resolve_edge_stroke_interval(
             total,
             f64::from(ink.style.source_backoff_px.max(0.)),
             f64::from(ink.style.target_backoff_px.max(0.)) + f64::from(ink.target_backoff.max(0.)),
             self.projection.viewport.zoom,
-            scale,
+            ink.style.marker_scale.unwrap_or(1.),
             source_kind,
             target_kind,
         ) else {
