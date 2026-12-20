@@ -25,7 +25,8 @@ pub enum CanvasPaintLayer {
 /// Frame context passed to a [`CanvasLayerPainter`] during [`show`](crate::FlowCanvasState::show).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
-pub struct CanvasPaintContext {
+pub struct CanvasPaintContext<'a> {
+    pub(crate) frame: Option<&'a jellyflow::FramePlan>,
     pub layer: CanvasPaintLayer,
     /// Canvas bounds in egui screen points.
     pub rect: Rect,
@@ -36,7 +37,24 @@ pub struct CanvasPaintContext {
     pub visible_canvas: Option<CanvasRect>,
 }
 
-impl CanvasPaintContext {
+impl CanvasPaintContext<'_> {
+    /// Final hulls are available on both layers painted after measurement.
+    pub fn container_hull(&self, node: NodeId) -> Option<&jellyflow::RoundedHull> {
+        self.frame?.container_hull(node)
+    }
+
+    /// Project world paths. Fill applies to convex contours. Stroke and dash lengths use screen points.
+    pub fn paint_path_commands(
+        &self,
+        painter: &egui::Painter,
+        commands: &[jellyflow::PathCommand],
+        fill: Option<Color32>,
+        stroke: Option<egui::Stroke>,
+        dash: Option<(f32, f32)>,
+    ) {
+        crate::paint::path_commands(painter, self.projection(), commands, fill, stroke, dash);
+    }
+
     pub const fn layer(&self) -> CanvasPaintLayer {
         self.layer
     }
@@ -81,6 +99,7 @@ pub struct NodeRenderContext<'a> {
     pub(crate) ports: PortMeasurement,
     pub(crate) widgets: WidgetRegions,
     pub(crate) accessible_label: Option<String>,
+    pub(crate) port_enabled: &'a dyn Fn(PortId) -> bool,
     pub(crate) compatibility: &'a dyn Fn(PortId) -> Option<bool>,
 }
 
@@ -170,6 +189,9 @@ impl NodeRenderContext<'_> {
     /// grants the gesture to egui, the user can select and copy characters from the label.
     pub fn selectable_text(&mut self, ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
         let resp = ui.add(egui::Label::new(text).selectable(!self.suppress_text));
+        if !self.suppress_text && !ui.is_sizing_pass() {
+            crate::input::track_selection(&resp);
+        }
         self.widgets.push(resp.interact_rect, Some(resp.id), true);
         resp
     }
@@ -240,7 +262,7 @@ impl NodeRenderContext<'_> {
             None => format!("{side_name} port"),
         };
         resp.widget_info(|| {
-            WidgetInfo::labeled(Role::Button, !self.item.locked, a11y_label.clone())
+            WidgetInfo::labeled(Role::Group, (self.port_enabled)(port), a11y_label.clone())
         });
         resp
     }
@@ -280,6 +302,8 @@ impl EdgeHalo {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeStyle {
+    /// Extra screen-space clearance around each painted label.
+    pub label_knockout_padding_px: Option<f32>,
     pub color: Option<Color32>,
     pub target_color: Option<Color32>,
     pub width: Option<f32>,
@@ -304,6 +328,13 @@ pub struct EdgeStyle {
 }
 
 impl EdgeStyle {
+    /// Invalid padding disables label knockout.
+    pub fn with_label_knockout(mut self, padding_px: f32) -> Self {
+        self.label_knockout_padding_px =
+            (padding_px.is_finite() && padding_px >= 0.).then_some(padding_px);
+        self
+    }
+
     pub const fn with_taper(mut self, start_width: f32, end_width: f32) -> Self {
         self.width = Some(start_width);
         self.end_width = Some(end_width);
@@ -489,22 +520,47 @@ pub type DragPreviewHandler<'a, S> = dyn FnMut(&S, &CanvasView, &DropPreview, &[
     + 'a;
 type OverlayRenderer<'a, S, T> = dyn FnMut(&mut Ui, &S, T) + 'a;
 
+/// Resolves a label's screen extent without mounting widgets. The initial rect
+/// is a zero-size rectangle at the projected anchor, before viewport clamping.
+pub type LabelSizeResolver<'a, S> = dyn FnMut(&egui::Painter, &S, &EdgeLabelContext) -> Vec2 + 'a;
+
 /// An overlay's extent in unzoomed screen points and its renderer. The canvas
 /// positions and clips this box before invoking the renderer.
 pub struct ScreenOverlay<'a, S: ?Sized, T> {
     pub(crate) size: Vec2,
+    pub(crate) size_resolver: Option<&'a mut LabelSizeResolver<'a, S>>,
     pub(crate) render: &'a mut OverlayRenderer<'a, S, T>,
 }
 
 impl<'a, S: ?Sized, T> ScreenOverlay<'a, S, T> {
     pub fn new(size: Vec2, render: &'a mut OverlayRenderer<'a, S, T>) -> Self {
-        Self { size, render }
+        Self {
+            size,
+            size_resolver: None,
+            render,
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+impl<'a, S: ?Sized> ScreenOverlay<'a, S, EdgeLabelContext> {
+    /// Measure each label at the final zoom before running its UI exactly once.
+    pub fn with_size_resolver(
+        size_resolver: &'a mut LabelSizeResolver<'a, S>,
+        render: &'a mut OverlayRenderer<'a, S, EdgeLabelContext>,
+    ) -> Self {
+        Self {
+            size: Vec2::ZERO,
+            size_resolver: Some(size_resolver),
+            render,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct EdgeLabelContext {
+    /// Text of this slot, including independently anchored extra labels.
+    pub text: String,
     pub item: EdgeLabelItem,
     pub rect: Rect,
     pub zoom: f32,
@@ -545,11 +601,84 @@ pub struct EdgeHoverActionContext {
     pub zoom: f32,
 }
 
+/// Post-measurement geometry for one visible card, in egui screen points.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct NodeAdornmentContext {
+    pub item: NodeLayoutItem,
+    pub zoom: f32,
+    pub viewport: ViewportTransform,
+    pub node_rect: Rect,
+    pub hull_top_right: Option<Pos2>,
+}
+
+/// Collects shapes outside native card layout. Slots are local to the node.
+pub struct NodeAdornments<'a> {
+    pub(crate) item: NodeLayoutItem,
+    pub(crate) projection: Projection,
+    pub(crate) backdrop: &'a mut Vec<egui::Shape>,
+    pub(crate) foreground: &'a mut Vec<egui::Shape>,
+    pub(crate) hits: &'a mut jellyflow::FrameHits,
+}
+
+impl NodeAdornments<'_> {
+    fn bounds(
+        &self,
+        placement: jellyflow::AdornmentPlacement,
+        size: Vec2,
+    ) -> Option<jellyflow::ViewRect> {
+        let size = ViewSize::new(size.x, size.y);
+        let rect = jellyflow::ViewRect::new(
+            placement.resolve_top_left(self.item.screen_rect(), size),
+            size,
+        );
+        rect.is_positive_finite().then_some(rect)
+    }
+
+    /// Place a decorative shape behind edges or above foreground cards.
+    pub fn passive(
+        &mut self,
+        layer: jellyflow::NodeLayer,
+        placement: jellyflow::AdornmentPlacement,
+        size: Vec2,
+        draw: impl FnOnce(Rect) -> egui::Shape,
+    ) {
+        let Some(bounds) = self.bounds(placement, size) else {
+            return;
+        };
+        let shapes = match layer {
+            jellyflow::NodeLayer::Backdrop => &mut self.backdrop,
+            jellyflow::NodeLayer::Foreground => &mut self.foreground,
+            jellyflow::NodeLayer::MeasureOnly => return,
+        };
+        shapes.push(draw(self.projection.screen_rect(bounds)));
+    }
+
+    /// Paint above the cards and publish this slot for NodeAdornmentClicked.
+    pub fn interactive(
+        &mut self,
+        slot: u32,
+        placement: jellyflow::AdornmentPlacement,
+        size: Vec2,
+        draw: impl FnOnce(Rect) -> egui::Shape,
+    ) {
+        let Some(bounds) = self.bounds(placement, size) else {
+            return;
+        };
+        self.foreground
+            .push(draw(self.projection.screen_rect(bounds)));
+        self.hits.push_adornment(self.item.id, slot, bounds);
+    }
+}
+
+pub type NodeAdornment<'a, S> = dyn FnMut(&S, &NodeAdornmentContext, &mut NodeAdornments<'_>) + 'a;
+
 /// Borrowed callbacks for one `show` call. Drop handlers run synchronously before
 /// layout. Renderers see the resulting shared graph snapshot.
 #[non_exhaustive]
 pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub node: &'a mut NodeRenderer<'a, S>,
+    pub node_adornments: Option<&'a mut NodeAdornment<'a, S>>,
     pub paint_layer: Option<&'a mut CanvasLayerPainter<'a, S>>,
     pub edge_style: Option<&'a mut EdgeStyleResolver<'a, S>>,
     pub minimap_style: Option<&'a mut MiniMapStyleResolver<'a, S>>,
@@ -568,6 +697,7 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
     pub fn new(node: &'a mut NodeRenderer<'a, S>) -> Self {
         Self {
             node,
+            node_adornments: None,
             paint_layer: None,
             edge_style: None,
             minimap_style: None,

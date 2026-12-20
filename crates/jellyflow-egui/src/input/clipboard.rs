@@ -31,6 +31,7 @@ impl PasteGesture {
 struct PasteScope {
     pass: Option<u64>,
     gesture: Option<PasteGesture>,
+    orphaned_release: bool,
     // The outer option tracks the modifier chord. Its owner is absent for native widgets.
     command_owner: Option<Option<CanvasOwner>>,
     actions: Vec<Option<PasteAction>>,
@@ -50,14 +51,32 @@ impl PasteScope {
         self.actions.clear();
         if !window_focused {
             self.command_owner = None;
+            self.orphaned_release |= self.gesture.take().is_some();
+            for event in events.iter().filter(|event| is_paste_event(event)) {
+                if let Event::Key { pressed, .. } = event {
+                    self.orphaned_release = *pressed;
+                }
+                self.actions.push(None);
+            }
+            return;
         }
+        // Some backends report V-up before delivering the native clipboard in
+        // the same pass. Never fall back to graph data ahead of that content.
+        let has_external = events.iter().any(|event| {
+            matches!(event, Event::PasteImage(_))
+                || matches!(event, Event::Paste(text) if !text.is_empty())
+        });
+        let mut native_pending = events
+            .iter()
+            .filter(|e| matches!(e, Event::Paste(_) | Event::PasteImage(_)))
+            .count();
         for event in events {
             let key_paste = || {
                 key_sample(event).and_then(|sample| bindings.resolve(sample.with_pressed(true)))
                     == Some(KeyBinding::Shortcut(HostShortcut::Paste))
             };
             let action = match event {
-                Event::ModifiersChanged(mods) if mods.command && window_focused => {
+                Event::ModifiersChanged(mods) if mods.command => {
                     if self.command_owner.is_none()
                         && matches!(
                             self.gesture,
@@ -72,7 +91,7 @@ impl PasteScope {
                     self.command_owner.get_or_insert(focus);
                     continue;
                 }
-                Event::ModifiersChanged(_) | Event::WindowFocused(false) => {
+                Event::ModifiersChanged(_) => {
                     self.command_owner = None;
                     continue;
                 }
@@ -81,7 +100,8 @@ impl PasteScope {
                     pressed: false,
                     ..
                 } => {
-                    let observed = self.gesture.take().is_some();
+                    let gesture = self.gesture.take();
+                    let orphan = std::mem::take(&mut self.orphaned_release);
                     let owner = if let Some(owner) = &mut self.command_owner {
                         // A release bounds the next V press even if Command is still held.
                         std::mem::replace(owner, focus)
@@ -89,8 +109,18 @@ impl PasteScope {
                         focus.filter(|_| stable_focus)
                     };
                     // winit can omit the key-down entirely when the OS clipboard is empty.
-                    let fallback = cfg!(not(target_arch = "wasm32")) && !observed && key_paste();
-                    Some(PasteAction::Press(owner.filter(|_| fallback)))
+                    let owner = match gesture {
+                        Some(PasteGesture::Key(owner)) => owner,
+                        None if cfg!(not(target_arch = "wasm32")) && !orphan && key_paste() => {
+                            owner
+                        }
+                        _ => None,
+                    };
+                    if native_pending > 0 {
+                        Some(PasteAction::Echo(owner))
+                    } else {
+                        Some(PasteAction::Press(owner))
+                    }
                 }
                 Event::Key {
                     key: Key::V,
@@ -98,6 +128,9 @@ impl PasteScope {
                     repeat,
                     ..
                 } => {
+                    if !repeat {
+                        self.orphaned_release = false;
+                    }
                     if !key_paste() {
                         if !repeat && self.gesture.is_none() {
                             self.gesture = Some(PasteGesture::Key(None));
@@ -114,29 +147,34 @@ impl PasteScope {
                     }) = self.gesture
                         && (seen == pass || via_command)
                     {
-                        self.gesture = Some(PasteGesture::Key(owner));
                         Some(PasteAction::Echo(owner))
                     } else {
+                        // Native contents may follow on a later pass. Only fall back to
+                        // the graph on release if no clipboard event arrived.
                         self.gesture = Some(PasteGesture::Key(focus));
-                        Some(PasteAction::Press(focus))
+                        Some(PasteAction::Echo(focus))
                     }
                 }
                 Event::Paste(_) | Event::PasteImage(_) => {
-                    let echo = self.gesture.filter(|gesture| match gesture {
-                        PasteGesture::Key(_) => true,
-                        PasteGesture::Clipboard { via_command, .. } => {
-                            *via_command && self.command_owner.is_some()
-                        }
+                    native_pending -= 1;
+                    let owner = match self.gesture {
+                        Some(PasteGesture::Key(owner)) => owner,
+                        Some(PasteGesture::Clipboard {
+                            owner,
+                            via_command: true,
+                            ..
+                        }) if self.command_owner.is_some() => owner,
+                        _ => focus,
+                    };
+                    self.gesture = Some(PasteGesture::Clipboard {
+                        owner,
+                        pass,
+                        via_command: self.command_owner.is_some(),
                     });
-                    if let Some(gesture) = echo {
-                        Some(PasteAction::Echo(gesture.owner()))
+                    if has_external && matches!(event, Event::Paste(text) if text.is_empty()) {
+                        Some(PasteAction::Echo(owner))
                     } else {
-                        self.gesture = Some(PasteGesture::Clipboard {
-                            owner: focus,
-                            pass,
-                            via_command: self.command_owner.is_some(),
-                        });
-                        Some(PasteAction::Press(focus))
+                        Some(PasteAction::Press(owner))
                     }
                 }
                 _ => continue,

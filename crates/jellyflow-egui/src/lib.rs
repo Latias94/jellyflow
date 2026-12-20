@@ -18,8 +18,9 @@ pub use jellyflow::{
 pub use node::{
     CanvasLayerPainter, CanvasPaintContext, CanvasPaintLayer, DragPreviewHandler, DropHandler,
     EdgeHalo, EdgeHoverActionContext, EdgeLabelContext, EdgeSpliceResolver, EdgeStyle,
-    EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapStyleResolver, NodeHoverChromeContext, NodeRenderContext, NodeRenderer, ScreenOverlay,
+    EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks, LabelSizeResolver, MiniMapNodeStyle,
+    MiniMapNodeTarget, MiniMapStyleResolver, NodeAdornment, NodeAdornmentContext, NodeAdornments,
+    NodeHoverChromeContext, NodeRenderContext, NodeRenderer, ScreenOverlay,
     SelectionOverlayContext, StrokeCap,
 };
 pub use theme::{
