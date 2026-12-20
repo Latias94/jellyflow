@@ -143,7 +143,7 @@ impl CanvasView {
             live_edges.insert(edge.id);
             max_width = max_width.max(edge_query_width(edge.interaction_width));
             let fp = self.edge_fingerprint(source, &edge);
-            let (eff_src, eff_dst, hidden) = (fp.effective_source, fp.effective_target, fp.hidden);
+            let (eff_src, eff_dst) = (fp.effective_source, fp.effective_target);
 
             self.update_edge_projection(&edge, eff_src.zip(eff_dst), &mut pair_members_changed);
             let fp_changed = self.edge_fingerprints.get(&edge.id) != Some(&fp);
@@ -165,11 +165,7 @@ impl CanvasView {
                     .port_id()
                     .is_some_and(|p| invalidated_ports.contains(&p));
 
-            if fp_changed
-                || endpoint_moved
-                || port_invalidated
-                || (!hidden && !self.routes.contains_key(&edge.id))
-            {
+            if fp_changed || endpoint_moved || port_invalidated {
                 self.dirty_edges.insert(edge.id);
             }
         });
@@ -710,7 +706,9 @@ impl CanvasView {
         self.hulls = Default::default();
         self.node_index.clear();
         self.edge_index.clear();
-        self.dirty_edges.clear();
+        self.dirty_edges = Default::default();
+        self.unbounded_dirty_edges.clear();
+        self.last_edge_query = None;
         self.cached_content_bounds = None;
         self.max_edge_interaction_width = DEFAULT_EDGE_INTERACTION_WIDTH;
     }

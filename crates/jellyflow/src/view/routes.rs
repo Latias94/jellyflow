@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::geometry::{CanvasPoint, CanvasRect};
 use crate::ids::{EdgeId, NodeId, PortId};
@@ -35,6 +35,24 @@ impl ParallelAnchor {
 
 pub(super) type ParallelPair = (ParallelAnchor, ParallelAnchor);
 
+/// Geometry changes can invalidate an already coarse-indexed edge again. Only drain
+/// these new invalidations before a query, never scan the offscreen backlog.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DirtyEdges {
+    pub(super) pending: FxHashSet<EdgeId>,
+    pub(super) bounds: FxHashMap<EdgeId, CanvasRect>,
+}
+
+impl DirtyEdges {
+    pub(super) fn insert(&mut self, edge: EdgeId) {
+        self.pending.insert(edge);
+    }
+
+    pub(super) fn extend(&mut self, edges: impl IntoIterator<Item = EdgeId>) {
+        self.pending.extend(edges);
+    }
+}
+
 /// Pair membership is tracked separately. Only direction and effective curve class
 /// affect the ordering of peers within a pair.
 #[derive(Clone, Copy, PartialEq)]
@@ -65,6 +83,42 @@ impl ParallelRankKey {
 }
 
 impl EdgeRouteFingerprint {
+    /// Upper bound on the excursion beyond the endpoint/waypoint box. Self-edges
+    /// use the same two handle positions and route formulas as any other edge.
+    fn route_margin(&self, bounds: CanvasRect, lane: f32) -> f32 {
+        // offset_polyline caps the miter multiplier at 0.5 / 0.0625,
+        // applied to the sum of two unit normals scaled by at most one lane each.
+        if !self.waypoints.is_empty() {
+            return 16.0 * lane;
+        }
+        let span = bounds.size.width.max(bounds.size.height);
+        match self.route {
+            EdgeRoute::Straight | EdgeRoute::Polyline => lane,
+            EdgeRoute::Arc { curvature } => {
+                // The elevated quadratic controls lie inside the hull of the
+                // endpoints and mid + normal * (curvature * chord + 2 * lane).
+                curvature.abs() * bounds.size.width.hypot(bounds.size.height) + 2.0 * lane
+            }
+            EdgeRoute::Bezier { curvature } => {
+                // control_offset_2d: forward handles can spend the entire along
+                // distance inside the box. Backward handles start outside it.
+                let c = curvature.min(2.0);
+                let forward = (0.15 + 0.70 * c - 1.0).max(0.0) * span + 96.0 * c;
+                let backward = 28.0 * c * span.sqrt().max(1.0) + 0.22 * span * c;
+                forward.max(backward) + 1.35 * lane
+            }
+            // Both control factors are <= 1. The 16-unit underline fits in
+            // the minimum 24-unit reach even for coincident endpoints.
+            EdgeRoute::MindmapBranch { .. } => span.max(24.0) + lane,
+            // Rounded corners interpolate inside the adjacent legs. Step gaps
+            // only retract, and all split coordinates come from gaps or center.
+            EdgeRoute::Orthogonal { offset, .. } | EdgeRoute::SmoothStep { offset, .. } => {
+                offset + 16.0 * lane
+            }
+            EdgeRoute::ForkSpine { spine_offset, .. } => spine_offset,
+        }
+    }
+
     fn rank_key(&self, pair: ParallelPair) -> ParallelRankKey {
         let source = ParallelAnchor::effective(
             self.effective_source.unwrap_or(self.source),
@@ -91,21 +145,45 @@ impl CanvasView {
             .collect()
     }
 
-    /// Borrows a cached route for `edge`.
+    /// Borrows an exact route if it has been resolved since the last invalidation.
     #[must_use]
     pub fn edge_route(&self, edge: EdgeId) -> Option<&CachedEdgeRoute> {
-        self.routes.get(&edge)
+        self.cached_edge_route(edge)
+    }
+
+    /// Inspects the exact cache without resolving an offscreen edge.
+    #[must_use]
+    pub fn cached_edge_route(&self, edge: EdgeId) -> Option<&CachedEdgeRoute> {
+        self.routes
+            .get(&edge)
+            .filter(|_| !self.dirty_edges.pending.contains(&edge))
+    }
+
+    /// Resolves a single resting route, including edges outside the viewport.
+    pub fn resolve_edge_route<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        edge: EdgeId,
+    ) -> Option<&CachedEdgeRoute> {
+        self.resolve_dirty_edge_ids(source, [edge]);
+        self.edge_route(edge)
     }
 
     /// Flushes any pending dirty edge routes immediately.
     pub fn refresh_routes<S: GraphSource + ?Sized>(&mut self, source: &S) {
-        self.refresh_dirty_routes(source);
+        self.index_dirty_edges();
+        let ids: Vec<_> = self.dirty_edges.bounds.keys().copied().collect();
+        self.resolve_dirty_edge_ids(source, ids);
     }
 
     /// Returns `true` when `edge` is currently routed via a collapsed-ancestor proxy endpoint.
     #[must_use]
     pub fn is_edge_proxied(&self, edge: EdgeId) -> bool {
-        self.routes.get(&edge).is_some_and(|r| r.proxied)
+        self.edge_fingerprints.get(&edge).is_some_and(|fp| {
+            !fp.hidden
+                && (fp.effective_source != Some(fp.source)
+                    || fp.effective_target != Some(fp.target))
+        })
     }
 
     /// Resolves a live route for `edge` using an ephemeral `route_override` (e.g. while dragging
@@ -369,36 +447,169 @@ impl CanvasView {
         )
     }
 
-    pub(crate) fn refresh_dirty_routes<S: GraphSource + ?Sized>(&mut self, source: &S) {
-        if self.dirty_edges.is_empty() {
-            return;
+    fn coarse_edge_bounds(&self, id: EdgeId, fp: &EdgeRouteFingerprint) -> Option<CanvasRect> {
+        if !fp.route.is_valid()
+            || !fp.source_anchor.is_valid()
+            || !fp.target_anchor.is_valid()
+            || fp
+                .interaction_width
+                .is_some_and(|w| !w.is_finite() || w < 0.)
+        {
+            return None;
         }
-        self.scene_rev = self.scene_rev.wrapping_add(1);
-        let dirty: Vec<EdgeId> = std::mem::take(&mut self.dirty_edges).into_iter().collect();
-        for edge_id in dirty {
-            let Some(edge) = source.edge(edge_id) else {
-                self.routes.remove(&edge_id);
-                self.edge_index.remove(edge_id);
-                continue;
-            };
-            if let Some(route) = self.resolve_edge_live(
-                source,
-                &edge,
-                None,
-                |id| self.node_rect(source, id),
-                |_| None,
-            ) {
-                let padded = route
-                    .bounds
-                    .expand(route.interaction_width * 0.5)
-                    .unwrap_or(route.bounds);
-                self.edge_index.upsert(edge_id, padded);
-                self.routes.insert(edge_id, route);
-            } else {
-                self.routes.remove(&edge_id);
-                self.edge_index.remove(edge_id);
+        let src = fp.effective_source?;
+        let dst = fp.effective_target?;
+        let mut bounds = self
+            .nodes
+            .get(&src)?
+            .rect
+            .union(self.nodes.get(&dst)?.rect)?;
+        let point_rect = |point| CanvasRect::from_points(point, point);
+        // A measured port can be arbitrarily far outside the node. Proxy
+        // endpoints instead use a floating anchor on the proxy rectangle.
+        for (node, original, anchor) in [
+            (src, fp.source, fp.source_anchor),
+            (dst, fp.target, fp.target_anchor),
+        ] {
+            if node == original
+                && let Some(port) = anchor.port_id().and_then(|id| self.port_geometry(id))
+                && port.node == node
+            {
+                bounds = bounds.union(point_rect(port.anchor.point)?)?;
             }
         }
+        let rank = self.parallel_ranks.get(&id).copied().unwrap_or_default();
+        let lane = (rank.abs() * f64::from(self.parallel_edge_spacing)) as f32;
+        let reach = fp.route_margin(bounds, lane);
+        for point in fp.waypoints.iter().copied().chain(fp.route.center()) {
+            bounds = bounds.union(point_rect(point)?)?;
+        }
+        let mut displacement = 0.0_f32;
+        for &placement in std::iter::once(&fp.label_placement).chain(&fp.extra_placements) {
+            if !placement.is_valid() {
+                return None;
+            }
+            match placement {
+                EdgeLabelPlacement::Auto => {}
+                EdgeLabelPlacement::CanvasPoint(point) => {
+                    bounds = bounds.union(point_rect(point)?)?;
+                }
+                EdgeLabelPlacement::AlongPath {
+                    normal_offset,
+                    tangent_offset,
+                    ..
+                } => {
+                    displacement = displacement.max(normal_offset.abs() + tangent_offset.abs());
+                }
+            }
+        }
+        // Exact bounds include a one-unit box around each label. Leave room for
+        // f32 rounding in control interpolation, lane shifts and rectangle sums.
+        let margin = reach + displacement + 1.0 + edge_query_width(fp.interaction_width) * 0.5;
+        let scale = bounds
+            .left()
+            .abs()
+            .max(bounds.top().abs())
+            .max(bounds.size.width)
+            .max(bounds.size.height)
+            .max(margin);
+        bounds.expand(margin + scale * (64.0 * f32::EPSILON))
+    }
+
+    pub(super) fn index_dirty_edges(&mut self) {
+        if self.dirty_edges.pending.is_empty() {
+            return;
+        }
+        for id in std::mem::take(&mut self.dirty_edges.pending) {
+            self.routes.remove(&id);
+            self.unbounded_dirty_edges.remove(&id);
+            let fingerprint = self
+                .edge_fingerprints
+                .get(&id)
+                .filter(|_| !self.projection_dirty);
+            if let Some(bounds) = fingerprint.and_then(|fp| self.coarse_edge_bounds(id, fp)) {
+                self.edge_index.upsert(id, bounds);
+                self.dirty_edges.bounds.insert(id, bounds);
+            } else {
+                self.edge_index.remove(id);
+                self.dirty_edges.bounds.remove(&id);
+                if fingerprint.is_none_or(|fp| !fp.hidden) {
+                    self.unbounded_dirty_edges.insert(id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_dirty_edges_in_rect<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        query_rect: CanvasRect,
+    ) {
+        self.index_dirty_edges();
+        if self.dirty_edges.bounds.is_empty() && self.unbounded_dirty_edges.is_empty() {
+            return;
+        }
+        let mut ids = self.edge_index.query_rect(query_rect);
+        // The hierarchical index reports cells, not individual AABB intersections.
+        ids.retain(|id| {
+            self.dirty_edges
+                .bounds
+                .get(id)
+                .is_some_and(|b| b.intersects(query_rect))
+        });
+        self.resolve_dirty_edge_ids(source, ids);
+    }
+
+    pub(crate) fn resolve_dirty_edge_ids<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        ids: impl IntoIterator<Item = EdgeId>,
+    ) {
+        self.index_dirty_edges();
+        // Invalidation already stamped the scene. Cache fills must preserve
+        // both the Phase A candidate set and any outstanding hit plan.
+        for id in std::mem::take(&mut self.unbounded_dirty_edges) {
+            self.cache_exact_route(source, id);
+        }
+        for id in ids {
+            if self.dirty_edges.bounds.remove(&id).is_some() {
+                self.cache_exact_route(source, id);
+            }
+        }
+    }
+
+    fn cache_exact_route<S: GraphSource + ?Sized>(&mut self, source: &S, id: EdgeId) {
+        if let Some(edge) = source.edge(id)
+            && let Some(route) = self.resolve_edge_with_route(source, &edge, edge.route)
+        {
+            let padded = route
+                .bounds
+                .expand(route.interaction_width * 0.5)
+                .filter(|padded| padded.contains_rect(route.bounds))
+                .unwrap_or(route.bounds);
+            self.edge_index.upsert(id, padded);
+            self.routes.insert(id, route);
+        } else {
+            self.edge_index.remove(id);
+        }
+    }
+
+    // The legacy paint entry point accepts precomputed Phase A IDs and can
+    // run after a measurement flush. Rehydrate those IDs even if they moved
+    // outside the viewport. Standalone paint without Phase A has no query box.
+    pub(crate) fn refresh_dirty_routes<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        let Some(mut query) = self.last_edge_query.take() else {
+            self.refresh_routes(source);
+            return;
+        };
+        if query.scene_rev != self.scene_rev {
+            // A hit plan can be rebuilt between frames after a pan. Its
+            // deferred label and handle lookups need the new viewport too.
+            self.resolve_viewport_edges(source, query.viewport);
+            self.resolve_dirty_edge_ids(source, query.ids.iter().copied());
+            query.scene_rev = self.scene_rev;
+        }
+        self.last_edge_query = Some(query);
     }
 
     pub(crate) fn resolve_effective_edge_endpoints(
@@ -574,7 +785,9 @@ impl CanvasView {
         self.routes.remove(&id);
         self.edge_fingerprints.remove(&id);
         self.edge_index.remove(id);
-        self.dirty_edges.remove(&id);
+        self.dirty_edges.bounds.remove(&id);
+        self.dirty_edges.pending.remove(&id);
+        self.unbounded_dirty_edges.remove(&id);
         self.scene_rev = self.scene_rev.wrapping_add(1);
         self.selection.edges.remove(&id);
     }
@@ -584,7 +797,7 @@ impl CanvasView {
             let Some(group) = self.edge_pairs.get(&pair) else {
                 continue;
             };
-            self.dirty_edges.extend(group);
+            self.dirty_edges.extend(group.iter().copied());
             let mut arcs = Vec::new();
             let mut others = Vec::new();
             for &id in group {
@@ -604,6 +817,7 @@ impl CanvasView {
                 }
             }
         }
+        self.index_dirty_edges();
     }
 
     pub(super) fn prune_edge_selection(&mut self) {
