@@ -106,6 +106,8 @@ pub struct CanvasEngine {
     pending_frame: Option<u64>,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
+    edge_label_bounds: Vec<(EdgeId, ViewRect)>,
+    last_lod: Option<NodeLod>,
     occluders: Vec<ViewRect>,
     minimap_override: Option<Option<ViewRect>>,
     minimap_padding_px: f32,
@@ -159,6 +161,8 @@ impl CanvasEngine {
             pending_frame: None,
             hit_plan: None,
             overlays: Vec::new(),
+            edge_label_bounds: Vec::new(),
+            last_lod: None,
             occluders: Vec::new(),
             minimap_override: None,
             minimap_padding_px: 8.0,
@@ -275,10 +279,33 @@ impl CanvasEngine {
     /// Resolves the active semantic level-of-detail tier from the current zoom and scene profile.
     #[must_use]
     pub fn lod(&self) -> NodeLod {
+        self.layout_options(self.viewport_size)
+            .resolve_lod(self.view.viewport.zoom)
+    }
+
+    fn layout_options(&self, size: ViewSize) -> crate::RenderLayoutOptions {
         self.profile()
             .scene
-            .layout_options(self.viewport_size)
-            .resolve_lod(self.view.viewport.zoom)
+            .layout_options(size)
+            .with_previous_lod(self.last_lod)
+            .with_editing_node(self.editing_node())
+    }
+
+    /// Override a card's presentation independently of the scene's zoom tier.
+    pub fn set_node_lod_override(&mut self, node: NodeId, lod: Option<NodeLod>) -> bool {
+        let changed = self.view.set_node_lod_override(node, lod);
+        if changed {
+            self.invalidate_frame();
+        }
+        changed
+    }
+
+    pub fn clear_node_lod_overrides(&mut self) {
+        let before = self.view.scene_rev();
+        self.view.clear_node_lod_overrides();
+        if self.view.scene_rev() != before {
+            self.invalidate_frame();
+        }
     }
 
     #[must_use]
@@ -302,6 +329,9 @@ impl CanvasEngine {
         if self.edit != next {
             self.edit = next;
             self.clicks.clear();
+            if self.profile().scene.keep_selected_full_lod {
+                self.invalidate_frame();
+            }
         }
     }
 
@@ -319,6 +349,11 @@ impl CanvasEngine {
             self.edit = None;
             self.space_held = false;
             self.overlays.clear();
+            self.edge_label_bounds.clear();
+            self.last_lod = None;
+            if self.document.is_some() {
+                self.view.clear_node_lod_overrides();
+            }
             self.document = Some(stamp.id);
         }
         let before = self.view.scene_rev();

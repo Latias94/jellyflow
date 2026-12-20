@@ -1,7 +1,7 @@
 use crate::{
-    BlankDragBehavior, BranchDeleteMode, MindmapCommand as Command, MindmapError as Error,
-    MindmapPlan, MindmapPolicy, PendingNodePlacement, PendingNodeSpec, SiblingDirection,
-    SiblingPosition, draft::Draft, ordering::*, queries::solve,
+    BlankDragBehavior, BranchDeleteMode, EditAnchorMode, MindmapCommand as Command,
+    MindmapError as Error, MindmapPlan, MindmapPolicy, PendingNodePlacement, PendingNodeSpec,
+    SiblingDirection, SiblingPosition, draft::Draft, ordering::*, queries::solve,
 };
 use jellyflow::{
     BranchSide as Side, BranchSummary, CanvasPoint, ChangeBatch, DropIntent, DropRequest,
@@ -44,6 +44,17 @@ pub(crate) fn plan_with_factory<T>(
         command,
         &mut plan,
     )?;
+    // Compare final placements against the original document, before any draft edits.
+    for (&id, &after) in &plan.preview_positions {
+        if let Some(before) = source.node(id)
+            && before.pos != after
+        {
+            plan.displaced_nodes += 1;
+            if plan.anchor_node == Some(id) {
+                plan.anchor_world_delta = after - before.pos;
+            }
+        }
+    }
     if let Command::Drop(request) = command {
         preserve_routes(source, request, &mut plan)?;
     }
@@ -133,6 +144,18 @@ pub(crate) fn prepare<'a>(
             changes: vec![],
             affected_roots: vec![],
             preview_positions: Default::default(),
+            anchor_node: match command {
+                Command::ReflowOnSizeChange {
+                    changed_nodes,
+                    anchor,
+                } => anchor.or_else(|| changed_nodes.first().copied()),
+                Command::InsertSibling { anchor, .. } => Some(*anchor),
+                Command::InsertChild { parent, .. } => Some(*parent),
+                Command::ToggleFold { node } => Some(*node),
+                _ => None,
+            },
+            anchor_world_delta: CanvasPoint::default(),
+            displaced_nodes: 0,
             next_selection: None,
             edit_target: None,
         },
@@ -231,6 +254,15 @@ pub(crate) fn prepare<'a>(
             e.detach(&selected_roots(source, nodes)?, CanvasPoint::default())?
         }
         Command::Delete { nodes, mode } => e.delete(source, nodes, *mode)?,
+        Command::ToggleFold { node } => {
+            e.touch(*node)?;
+            let card = e.draft.edit(*node)?;
+            card.collapsed = !card.collapsed;
+            e.plan.changes.push(Change::SetCollapsed {
+                node: *node,
+                collapsed: card.collapsed,
+            });
+        }
         Command::SetSubtreeLayout { node, layout } => {
             e.touch(*node)?;
             e.draft.edit(*node)?.branch_layout = *layout;
@@ -986,7 +1018,10 @@ fn finish_layout(
     plan: &mut MindmapPlan,
 ) -> Result<()> {
     let anchor = match command {
-        Command::ReflowOnSizeChange { anchor, .. } => *anchor,
+        Command::ReflowOnSizeChange { anchor, .. } => match policy.edit_anchor_mode {
+            EditAnchorMode::KeepRootFixed => *anchor,
+            EditAnchorMode::KeepEditedNodeFixed => plan.anchor_node,
+        },
         _ => None,
     };
     for p in &plan.create_nodes {

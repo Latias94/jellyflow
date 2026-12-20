@@ -88,7 +88,8 @@ pub use view::{
     SubgraphReach, ViewState,
 };
 pub use viewport::{
-    CameraCurve, PanInertia, TranslateExtent, ViewportAnimator, ViewportBookmark,
-    ViewportConstraints, ViewportHistory, ViewportTransform, ViewportTransition, ZoomRange,
-    constrain_viewport, fit_viewport, fit_viewport_with_insets, pan_viewport, zoom_viewport,
+    CameraCurve, PanInertia, RevealOptions, RevealPlan, RevealRestore, RevealTarget,
+    RevealZoomPolicy, TranslateExtent, ViewportAnimator, ViewportBookmark, ViewportConstraints,
+    ViewportHistory, ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport,
+    fit_viewport, fit_viewport_with_insets, pan_viewport, reveal_delta, zoom_viewport,
 };

@@ -108,6 +108,7 @@ pub struct HitPlan {
     geometry: Arc<HitGeometry>,
     deferred: Option<Arc<DeferredChrome>>,
     overlays: Vec<OverlayHit>,
+    pub(crate) edge_label_bounds: Vec<(EdgeId, ViewRect)>,
     pub(crate) occluders: Vec<ViewRect>,
 }
 
@@ -192,6 +193,7 @@ impl HitPlan {
             }),
             deferred: None,
             overlays: Vec::new(),
+            edge_label_bounds: Vec::new(),
             occluders: Vec::new(),
         }
     }
@@ -242,6 +244,35 @@ impl HitPlan {
     fn matches_source<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
         self.geometry.document == source.source_id()
             && self.geometry.source_revision == source.revisions().map(|rev| rev.spatial_key())
+    }
+
+    /// Replace a label's measured screen bounds. Invalid bounds restore radius picking.
+    pub fn register_edge_label_bounds(&mut self, edge: EdgeId, bounds: ViewRect) {
+        Self::replace_label_bounds(&mut self.edge_label_bounds, edge, bounds);
+    }
+
+    pub(crate) fn replace_label_bounds(
+        labels: &mut Vec<(EdgeId, ViewRect)>,
+        edge: EdgeId,
+        bounds: ViewRect,
+    ) {
+        labels.retain(|&(id, _)| id != edge);
+        if bounds.is_positive_finite() {
+            labels.push((edge, bounds));
+        }
+    }
+
+    #[must_use]
+    pub fn edge_label_bounds(&self, edge: EdgeId) -> Option<ViewRect> {
+        self.edge_label_bounds
+            .iter()
+            .find(|(id, _)| *id == edge)
+            .map(|&(_, rect)| rect)
+    }
+
+    #[must_use]
+    pub fn all_edge_label_bounds(&self) -> &[(EdgeId, ViewRect)] {
+        &self.edge_label_bounds
     }
 
     /// Adds or replaces an overlay's hit rectangle. Supply the owner card and its screen rectangle
@@ -361,6 +392,14 @@ impl HitPlan {
         {
             return Some(HitTarget::Overlay(overlay.id));
         }
+        if let Some((edge, _)) = self
+            .edge_label_bounds
+            .iter()
+            .rev()
+            .find(|(_, rect)| rect.contains_point(point))
+        {
+            return Some(HitTarget::Edge(*edge));
+        }
         let deferred = self
             .deferred
             .as_ref()
@@ -405,7 +444,13 @@ impl HitPlan {
         {
             return Some(HitTarget::DropBadge(node, side));
         }
-        closest(labels, point, |label| (label.screen_pos, radius))
+        // Check distance first so distant labels never scan the measured bounds.
+        let unmeasured = labels.iter().filter(|label| {
+            (label.screen_pos.x - point.x).abs() <= radius
+                && (label.screen_pos.y - point.y).abs() <= radius
+                && self.edge_label_bounds(label.edge).is_none()
+        });
+        closest(unmeasured, point, |label| (label.screen_pos, radius))
             .map(|label| HitTarget::Edge(label.edge))
     }
 
@@ -427,7 +472,6 @@ impl HitPlan {
         let radius = geometry.handle_radius.max(1.0);
         let query = circle_bounds(point, radius);
         if options.show_resize_handles
-            && geometry.lod == NodeLod::Full
             && !chrome.policy.is_read_only()
             && !view.selection().nodes.is_empty()
         {
@@ -436,7 +480,9 @@ impl HitPlan {
             ids.extend(geometry.node_overrides.keys().copied());
             view.sort_nodes_for_paint(&mut ids);
             for node in ids {
-                if !view.selection().nodes.contains(&node) {
+                if !view.selection().nodes.contains(&node)
+                    || options.item_lod(view, node, geometry.lod, true) != NodeLod::Full
+                {
                     continue;
                 }
                 if let Some(rect) = view
@@ -606,13 +652,13 @@ fn positive_px(value: f32) -> f32 {
     }
 }
 
-fn closest<T>(
-    items: &[T],
+fn closest<'a, T: 'a>(
+    items: impl IntoIterator<Item = &'a T, IntoIter: DoubleEndedIterator>,
     point: ViewPoint,
     mut circle: impl FnMut(&T) -> (ViewPoint, f32),
-) -> Option<&T> {
+) -> Option<&'a T> {
     items
-        .iter()
+        .into_iter()
         .rev()
         .filter_map(|item| {
             let (pos, radius) = circle(item);
@@ -623,7 +669,7 @@ fn closest<T>(
         .map(|(item, _)| item)
 }
 
-pub(super) fn project_rect(viewport: ViewportTransform, rect: CanvasRect) -> Option<ViewRect> {
+pub(crate) fn project_rect(viewport: ViewportTransform, rect: CanvasRect) -> Option<ViewRect> {
     let origin = viewport.screen_point_for_canvas(rect.origin)?;
     let rect = ViewRect::new(
         origin,

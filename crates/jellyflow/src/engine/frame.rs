@@ -1,6 +1,6 @@
 use crate::{
-    FramePlan, GraphSource, HitPlan, HitTarget, InputContext, MiniMapProjection, MountPlan, NodeId,
-    NodeMeasurement, OverlayId, ViewPoint, ViewRect, ViewSize,
+    EdgeId, FramePlan, GraphSource, HitPlan, HitTarget, InputContext, MiniMapProjection, MountPlan,
+    NodeId, NodeMeasurement, OverlayId, ViewPoint, ViewRect, ViewSize,
 };
 
 use super::{CanvasEngine, HeldPointer};
@@ -27,15 +27,17 @@ impl CanvasEngine {
     }
 
     fn mount<S: GraphSource + ?Sized>(&mut self, source: &S, viewport_size: ViewSize) -> MountPlan {
-        let options = self.profile().scene.layout_options(viewport_size);
+        let options = self.layout_options(viewport_size);
         let presentation = self.presentation(source);
-        self.view.mount_plan(
+        let plan = self.view.mount_plan(
             source,
             &source.policy(),
             options,
             self.frame_rev,
             presentation,
-        )
+        );
+        self.last_lod = Some(plan.lod);
+        plan
     }
 
     /// Completes the scene after the host has measured the mount plan. Measurements from a
@@ -72,6 +74,7 @@ impl CanvasEngine {
         );
         frame.hit_plan.occluders.clone_from(&self.occluders);
         self.overlays.clear();
+        self.edge_label_bounds.clear();
         self.hit_plan = Some(frame.hit_plan.clone());
         frame
     }
@@ -182,7 +185,7 @@ impl CanvasEngine {
         self.resolve_minimap_panel(self.viewport_size, None)
     }
 
-    fn resolve_minimap_panel(
+    pub(super) fn resolve_minimap_panel(
         &self,
         size: ViewSize,
         legacy_panel: Option<ViewRect>,
@@ -235,6 +238,14 @@ impl CanvasEngine {
         }
     }
 
+    /// Register a canvas label hit target until the next completed frame.
+    pub fn register_edge_label_bounds(&mut self, edge: EdgeId, bounds: ViewRect) {
+        HitPlan::replace_label_bounds(&mut self.edge_label_bounds, edge, bounds);
+        if let Some(plan) = &mut self.hit_plan {
+            plan.register_edge_label_bounds(edge, bounds);
+        }
+    }
+
     /// The latest hit plan, if the scene has not been invalidated since it was built.
     #[must_use]
     pub fn hit_plan(&self) -> Option<&HitPlan> {
@@ -255,6 +266,7 @@ impl CanvasEngine {
                 minimap,
             );
             plan.occluders.clone_from(&self.occluders);
+            plan.edge_label_bounds.clone_from(&self.edge_label_bounds);
             for overlay in &self.overlays {
                 let owner = overlay
                     .owner

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::NodeLod;
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{BranchSide, EdgeAnchor, EdgeRoute, HandlePosition, NodeSizing};
@@ -271,6 +272,7 @@ pub struct CanvasView {
     outline_cycle_roots: Vec<NodeId>,
     container_children: FxHashMap<NodeId, Vec<NodeId>>,
     fold_overrides: FxHashMap<NodeId, bool>,
+    node_lod_overrides: FxHashMap<NodeId, NodeLod>,
     focus_root: Option<NodeId>,
     bookmarks: Vec<ViewportBookmark>,
     next_draw_rank: u64,
@@ -325,6 +327,7 @@ impl CanvasView {
             outline_cycle_roots: Vec::new(),
             container_children: FxHashMap::default(),
             fold_overrides: FxHashMap::default(),
+            node_lod_overrides: FxHashMap::default(),
             focus_root: None,
             bookmarks: Vec::new(),
             next_draw_rank: 0,
@@ -361,6 +364,31 @@ impl CanvasView {
         self.viewport = viewport;
         self.touch_scene();
         true
+    }
+
+    /// Set a view-local presentation tier, or clear it to follow scene policy.
+    pub fn set_node_lod_override(&mut self, node: NodeId, lod: Option<NodeLod>) -> bool {
+        let previous = match lod {
+            Some(value) => self.node_lod_overrides.insert(node, value),
+            None => self.node_lod_overrides.remove(&node),
+        };
+        if previous == lod {
+            return false;
+        }
+        self.touch_scene();
+        true
+    }
+
+    pub fn clear_node_lod_overrides(&mut self) {
+        if !self.node_lod_overrides.is_empty() {
+            self.node_lod_overrides.clear();
+            self.touch_scene();
+        }
+    }
+
+    #[must_use]
+    pub fn node_lod_override(&self, node: NodeId) -> Option<NodeLod> {
+        self.node_lod_overrides.get(&node).copied()
     }
 
     #[must_use]
@@ -413,6 +441,11 @@ impl CanvasView {
     #[must_use]
     pub const fn default_node_size(&self) -> CanvasSize {
         self.default_node_size
+    }
+
+    pub(crate) fn authored_node_rect(&self, node: &crate::NodeFacts<'_>) -> CanvasRect {
+        let size = node.sizing.resolve(None, self.default_node_size);
+        geometry::node_rect_from_facts(node, size)
     }
 
     /// Exports sanitized persistent view state.

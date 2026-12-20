@@ -1,12 +1,46 @@
+use rustc_hash::FxHashSet;
+
 use crate::geometry::include_canvas_rect;
 use crate::{
     CanvasEffects, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphSource, NodeId,
-    PinchSample, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
-    ViewportConstraints, ViewportTransform, ViewportTransition, WheelMode, WheelSample,
-    fit_viewport_with_insets, pan_viewport, zoom_viewport,
+    PinchSample, RevealOptions, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy,
+    ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark, ViewportConstraints,
+    ViewportTransform, ViewportTransition, WheelMode, WheelSample, fit_viewport_with_insets,
+    pan_viewport, reveal_delta, zoom_viewport,
 };
 
 use super::CanvasEngine;
+
+/// Keep the largest full-width or full-height strip beside an edge obstruction.
+fn trim_safe_rect(safe: ViewRect, panel: ViewRect) -> ViewRect {
+    if !safe.intersects(panel) {
+        return safe;
+    }
+    let ViewPoint { x, y } = safe.origin;
+    let ViewSize { width, height } = safe.size;
+    let right = panel.origin.x + panel.size.width;
+    let bottom = panel.origin.y + panel.size.height;
+    if panel.origin.x > x && panel.origin.y > y && right < x + width && bottom < y + height {
+        return safe;
+    }
+    let area = |rect: &ViewRect| f64::from(rect.size.width) * f64::from(rect.size.height);
+    [
+        ViewRect::new(safe.origin, ViewSize::new(panel.origin.x - x, height)),
+        ViewRect::new(
+            ViewPoint::new(right, y),
+            ViewSize::new(x + width - right, height),
+        ),
+        ViewRect::new(safe.origin, ViewSize::new(width, panel.origin.y - y)),
+        ViewRect::new(
+            ViewPoint::new(x, bottom),
+            ViewSize::new(width, y + height - bottom),
+        ),
+    ]
+    .into_iter()
+    .filter(|rect| rect.is_positive_finite())
+    .max_by(|a, b| area(a).total_cmp(&area(b)))
+    .unwrap_or(safe)
+}
 
 impl CanvasEngine {
     #[must_use]
@@ -17,6 +51,206 @@ impl CanvasEngine {
     #[must_use]
     pub fn viewport_destination(&self) -> ViewportTransform {
         self.animator.target().unwrap_or(self.view.viewport)
+    }
+
+    /// Plan against the destination of any current flight, without changing the view.
+    #[must_use]
+    pub fn plan_reveal<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        target: RevealTarget,
+        viewport_size: ViewSize,
+        options: RevealOptions,
+    ) -> Option<RevealPlan> {
+        let camera = self.profile().camera;
+        let mut safe = options
+            .insets
+            .unwrap_or(camera.safe_insets)
+            .expanded(options.margin_px)
+            .inset_rect(viewport_size)?;
+        if options.respect_occluders {
+            let minimap = self.resolve_minimap_panel(viewport_size, None);
+            safe = self
+                .occluders
+                .iter()
+                .copied()
+                .chain(minimap)
+                .fold(safe, trim_safe_rect);
+        }
+        let current = self.viewport_destination();
+        let mut restore = RevealRestore {
+            viewport: current,
+            unfolded_ancestors: Vec::new(),
+            previous_focus_root: None,
+        };
+        let rect = self.reveal_rect(source, target, options, &mut restore)?;
+        if !rect.is_positive_finite() {
+            return None;
+        }
+        let zoom = match options.zoom_policy {
+            RevealZoomPolicy::Preserve => current.zoom,
+            RevealZoomPolicy::MinZoom(min) => current.zoom.max(min),
+            RevealZoomPolicy::FitIfOversized => current
+                .zoom
+                .min(safe.size.width / rect.size.width)
+                .min(safe.size.height / rect.size.height),
+        };
+        let range = camera.zoom_range;
+        let zoomed = zoom_viewport(
+            current,
+            safe.center()?,
+            range.clamp(zoom),
+            range.min(),
+            range.max(),
+            ViewportConstraints::unconstrained(),
+        )?;
+        let screen = crate::scene::project_rect(zoomed, rect)?;
+        let delta = reveal_delta(screen, safe)?;
+        let target_viewport = camera.constrain(pan_viewport(
+            zoomed,
+            ViewDelta::new(delta.x, delta.y),
+            ViewportConstraints::unconstrained(),
+        )?)?;
+        Some(RevealPlan {
+            target_viewport,
+            pan_delta_view: delta,
+            moved: !current.nearly_equals(target_viewport),
+            oversized: screen.size.width > safe.size.width || screen.size.height > safe.size.height,
+            unfolded_ancestors: restore.unfolded_ancestors.clone(),
+            exit_focus_root: restore.previous_focus_root.is_some(),
+            restore,
+        })
+    }
+
+    fn reveal_rect<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        target: RevealTarget,
+        options: RevealOptions,
+        restore: &mut RevealRestore,
+    ) -> Option<CanvasRect> {
+        let id = match target {
+            RevealTarget::CanvasRect(rect) => return Some(rect),
+            RevealTarget::Node(id) | RevealTarget::NodeSubRect { node: id, .. } => id,
+        };
+        let node = source.node(id).filter(|node| !node.hidden)?;
+        let same_document = self.document == Some(source.source_id());
+        let mut visited = FxHashSet::default();
+        visited.insert(id);
+        let mut parent = node.hierarchy_parent();
+        while let Some(ancestor) = parent {
+            if !visited.insert(ancestor) {
+                return None;
+            }
+            let facts = source.node(ancestor)?;
+            let collapsed = if same_document {
+                self.view.is_collapsed(ancestor)
+            } else {
+                facts.collapsed
+            };
+            if collapsed {
+                if !options.allow_unfold {
+                    return None;
+                }
+                restore.unfolded_ancestors.push(ancestor);
+            }
+            parent = facts.hierarchy_parent();
+        }
+        restore.unfolded_ancestors.reverse();
+        if same_document
+            && let Some(root) = self.view.focus_root()
+            && !visited.contains(&root)
+        {
+            if !options.allow_exit_focus_root {
+                return None;
+            }
+            restore.previous_focus_root = Some(Some(root));
+        }
+        let rect = if !same_document {
+            // A new document can reuse an ID that is still mounted in the old view.
+            self.view.authored_node_rect(&node)
+        } else if restore.unfolded_ancestors.is_empty()
+            && restore.previous_focus_root.is_none()
+            && self.view.is_node_effectively_visible(id)
+        {
+            self.live_node_rect(id)?
+        } else {
+            self.view.node_rect(source, id)?
+        };
+        if let RevealTarget::NodeSubRect { local_rect, .. } = target {
+            if !local_rect.is_positive_finite() {
+                return None;
+            }
+            return local_rect.translated(rect.origin);
+        }
+        Some(rect)
+    }
+
+    /// Apply only the temporary visibility changes and camera movement in this plan.
+    pub fn apply_reveal<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        plan: &RevealPlan,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
+        let mut changed = self.set_reveal_folds(source, &plan.unfolded_ancestors, false);
+        if plan.exit_focus_root {
+            changed |= self.set_focus_root(source, None);
+        }
+        let mut effects = if plan.moved {
+            self.move_viewport(plan.target_viewport, transition, ChangeOrigin::Programmatic)
+        } else {
+            CanvasEffects::default()
+        };
+        effects.redraw |= changed || plan.moved;
+        self.finish_effects(effects)
+    }
+
+    /// Restore the camera and the precise fold and focus changes recorded by a reveal.
+    pub fn restore_reveal<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        restore: &RevealRestore,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
+        let mut changed = self.set_reveal_folds(source, &restore.unfolded_ancestors, true);
+        if let Some(previous) = restore.previous_focus_root {
+            changed |= self.set_focus_root(source, previous);
+        }
+        let mut effects =
+            self.move_viewport(restore.viewport, transition, ChangeOrigin::Programmatic);
+        effects.redraw |= changed;
+        self.finish_effects(effects)
+    }
+
+    fn set_reveal_folds<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        ancestors: &[NodeId],
+        collapsed: bool,
+    ) -> bool {
+        self.sync(source);
+        let mut changed = false;
+        for &id in ancestors {
+            if source.node(id).is_some() {
+                changed |= self.view.set_view_collapsed(source, id, Some(collapsed));
+            }
+        }
+        if changed {
+            self.prune_transients(source);
+            self.drop_probe_dirty = true;
+        }
+        changed
+    }
+
+    /// Cancel camera motion and offset a world-space layout shift at the rendered zoom.
+    pub fn compensate_world_shift(&mut self, world_delta: CanvasPoint) -> CanvasEffects {
+        if !world_delta.is_finite() || world_delta == CanvasPoint::default() {
+            return CanvasEffects::default();
+        }
+        let mut viewport = self.viewport();
+        viewport.pan = viewport.pan - world_delta;
+        self.set_viewport(viewport)
     }
 
     pub fn set_viewport(&mut self, target: ViewportTransform) -> CanvasEffects {

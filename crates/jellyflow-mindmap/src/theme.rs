@@ -380,7 +380,22 @@ fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Color choices that can be swapped independently of the layout skeleton.
+pub type MindmapPalette = ColorPalette;
+
 impl MindmapTheme {
+    #[must_use]
+    pub fn with_palette(mut self, palette: MindmapPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    #[must_use]
+    pub fn with_skeleton(mut self, skeleton: MindmapSkeleton) -> Self {
+        self.skeleton = skeleton;
+        self
+    }
+
     pub fn compose(skeleton: MindmapSkeleton, palette: ColorPalette) -> Self {
         Self { skeleton, palette }
     }

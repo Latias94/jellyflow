@@ -2,8 +2,147 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{CanvasPoint, CanvasRect, ViewDelta, ViewInsets, ViewPoint, ViewSize};
+use crate::geometry::{
+    CanvasPoint, CanvasRect, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
+};
 use crate::ids::NodeId;
+
+/// Geometry to bring into the visible part of a canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum RevealTarget {
+    Node(NodeId),
+    CanvasRect(CanvasRect),
+    NodeSubRect {
+        node: NodeId,
+        /// Canvas units relative to the top-left of the card.
+        local_rect: CanvasRect,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub enum RevealZoomPolicy {
+    #[default]
+    Preserve,
+    MinZoom(f32),
+    FitIfOversized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct RevealOptions {
+    pub margin_px: f32,
+    pub insets: Option<ViewInsets>,
+    pub zoom_policy: RevealZoomPolicy,
+    pub allow_unfold: bool,
+    pub allow_exit_focus_root: bool,
+    pub respect_occluders: bool,
+}
+
+impl Default for RevealOptions {
+    fn default() -> Self {
+        Self {
+            margin_px: 24.0,
+            insets: None,
+            zoom_policy: RevealZoomPolicy::Preserve,
+            allow_unfold: true,
+            allow_exit_focus_root: false,
+            respect_occluders: true,
+        }
+    }
+}
+
+impl RevealOptions {
+    #[must_use]
+    pub const fn with_margin_px(mut self, margin_px: f32) -> Self {
+        self.margin_px = margin_px;
+        self
+    }
+
+    #[must_use]
+    pub fn with_insets(mut self, insets: impl Into<Option<ViewInsets>>) -> Self {
+        self.insets = insets.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_zoom_policy(mut self, policy: RevealZoomPolicy) -> Self {
+        self.zoom_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_allow_unfold(mut self, allow: bool) -> Self {
+        self.allow_unfold = allow;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_allow_exit_focus_root(mut self, allow: bool) -> Self {
+        self.allow_exit_focus_root = allow;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_respect_occluders(mut self, respect: bool) -> Self {
+        self.respect_occluders = respect;
+        self
+    }
+}
+
+/// View-local changes needed to return from a reveal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RevealRestore {
+    pub viewport: ViewportTransform,
+    pub unfolded_ancestors: Vec<NodeId>,
+    /// The outer option records whether the reveal changed focus.
+    pub previous_focus_root: Option<Option<NodeId>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RevealPlan {
+    pub target_viewport: ViewportTransform,
+    pub pan_delta_view: ViewPoint,
+    pub moved: bool,
+    pub oversized: bool,
+    pub unfolded_ancestors: Vec<NodeId>,
+    pub exit_focus_root: bool,
+    pub restore: RevealRestore,
+}
+
+/// Minimum screen translation to reveal a target, aligning oversized axes at the start.
+#[must_use]
+pub fn reveal_delta(target: ViewRect, safe: ViewRect) -> Option<ViewPoint> {
+    fn axis(start: f32, len: f32, safe_start: f32, safe_len: f32) -> f32 {
+        if len > safe_len || start < safe_start {
+            safe_start - start
+        } else if start + len > safe_start + safe_len {
+            (safe_start + safe_len) - (start + len)
+        } else {
+            0.0
+        }
+    }
+    if !target.is_positive_finite() || !safe.is_positive_finite() {
+        return None;
+    }
+    Some(ViewPoint::new(
+        axis(
+            target.origin.x,
+            target.size.width,
+            safe.origin.x,
+            safe.size.width,
+        ),
+        axis(
+            target.origin.y,
+            target.size.height,
+            safe.origin.y,
+            safe.size.height,
+        ),
+    ))
+}
 
 const SETTLE_SPEED_PX_PER_SEC: f64 = 4.0;
 const SETTLE_LOG_ZOOM_PER_SEC: f64 = 0.01;
@@ -938,4 +1077,37 @@ pub fn fit_viewport_with_insets(
 
 const fn valid_zoom(zoom: f32) -> bool {
     zoom.is_finite() && zoom > 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reveal_delta_aligns_each_axis_independently() {
+        let safe = ViewRect::new(ViewPoint::new(10., 20.), ViewSize::new(100., 80.));
+        assert_eq!(reveal_delta(safe, safe), Some(ViewPoint::default()));
+        for (origin, size, delta) in [
+            ((8., 90.), (10., 13.), (2., -3.)),
+            ((109., 19.), (10., 10.), (-9., 1.)),
+            ((50., 60.), (101., 81.), (-40., -40.)),
+            ((10., 15.), (200., 400.), (0., 5.)),
+        ] {
+            let target = ViewRect::new(
+                ViewPoint::new(origin.0, origin.1),
+                ViewSize::new(size.0, size.1),
+            );
+            assert_eq!(
+                reveal_delta(target, safe),
+                Some(ViewPoint::new(delta.0, delta.1))
+            );
+        }
+        for invalid in [
+            ViewRect::default(),
+            ViewRect::new(ViewPoint::new(f32::NAN, 0.), safe.size),
+        ] {
+            assert_eq!(reveal_delta(invalid, safe), None);
+            assert_eq!(reveal_delta(safe, invalid), None);
+        }
+    }
 }

@@ -11,12 +11,24 @@ pub enum MindmapLayoutStrategy {
     Radial(RadialOptions),
 }
 
+/// Which world position to preserve for an edit without an explicit anchor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum EditAnchorMode {
+    /// Preserve the root and let the initiating view compensate for the reported shift.
+    #[default]
+    KeepRootFixed,
+    /// Preserve the first node in the size-change command.
+    KeepEditedNodeFixed,
+}
+
 /// Stateless editor defaults. Authored choices belong to the graph's nodes.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct MindmapPolicy {
     pub default_layout: BranchLayoutMode,
     pub layout_strategy: MindmapLayoutStrategy,
+    pub edit_anchor_mode: EditAnchorMode,
     pub spacing: LayoutSpacing,
     pub default_card_size: CanvasSize,
     pub blank_drag: BlankDragBehavior,
@@ -29,6 +41,7 @@ impl Default for MindmapPolicy {
         Self {
             default_layout: BranchLayoutMode::Bilateral,
             layout_strategy: MindmapLayoutStrategy::Tree,
+            edit_anchor_mode: EditAnchorMode::default(),
             spacing: LayoutSpacing {
                 nodesep: 34.,
                 ranksep: 86.,

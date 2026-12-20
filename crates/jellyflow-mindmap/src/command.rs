@@ -163,6 +163,10 @@ pub enum MindmapCommand {
         changed_nodes: Vec<NodeId>,
         anchor: Option<NodeId>,
     },
+    /// Toggle the document fold and reflow its branch in one transaction.
+    ToggleFold {
+        node: NodeId,
+    },
     AddSummary {
         parent: NodeId,
         targets: Vec<NodeId>,
@@ -191,6 +195,15 @@ pub struct MindmapPlan {
     pub changes: Vec<GraphChange>,
     pub affected_roots: Vec<NodeId>,
     pub preview_positions: FxHashMap<NodeId, CanvasPoint>,
+    /// Reference card for measuring edit stability, even when the root is pinned.
+    #[serde(default)]
+    pub anchor_node: Option<NodeId>,
+    /// Final position minus document position, in canvas units.
+    #[serde(default)]
+    pub anchor_world_delta: CanvasPoint,
+    /// Number of distinct pre-existing nodes that changed position.
+    #[serde(default)]
+    pub displaced_nodes: usize,
     pub next_selection: Option<Vec<NodeId>>,
     pub edit_target: Option<NodeId>,
 }

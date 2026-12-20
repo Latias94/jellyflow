@@ -22,6 +22,7 @@ use crate::{
 
 pub(crate) use self::frame::minimap_panel;
 pub use self::frame::{FramePlan, MountPlan, NodeMeasurement, PortMeasurement};
+pub(crate) use self::hit::project_rect;
 pub use self::hit::{HitPlan, HitTarget, NodeConnectHandleItem, OverlayId};
 
 /// The topmost canvas target, in visual layer order.
@@ -58,6 +59,10 @@ pub struct RenderLayoutOptions {
     pub compact_zoom_threshold: Option<f32>,
     /// Zoom below this threshold switches cards to [`NodeLod::Overview`].
     pub overview_zoom_threshold: Option<f32>,
+    pub lod_hysteresis: f32,
+    pub previous_lod: Option<NodeLod>,
+    pub keep_selected_full_lod: bool,
+    pub editing_node: Option<NodeId>,
     /// Includes a label anchor for unlabeled edges when an adapter supplies a custom renderer.
     pub include_unlabeled_edge_labels: bool,
     pub show_resize_handles: bool,
@@ -76,6 +81,10 @@ impl Default for RenderLayoutOptions {
             include_unmeasured_offscreen: false,
             compact_zoom_threshold: None,
             overview_zoom_threshold: None,
+            lod_hysteresis: 0.0,
+            previous_lod: None,
+            keep_selected_full_lod: false,
+            editing_node: None,
             include_unlabeled_edge_labels: false,
             show_resize_handles: true,
             show_bend_handles: true,
@@ -102,6 +111,30 @@ impl RenderLayoutOptions {
     }
 
     #[must_use]
+    pub const fn with_lod_hysteresis(mut self, hysteresis: f32) -> Self {
+        self.lod_hysteresis = hysteresis;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_previous_lod(mut self, lod: Option<NodeLod>) -> Self {
+        self.previous_lod = lod;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_keep_selected_full_lod(mut self, keep: bool) -> Self {
+        self.keep_selected_full_lod = keep;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_editing_node(mut self, node: Option<NodeId>) -> Self {
+        self.editing_node = node;
+        self
+    }
+
+    #[must_use]
     pub const fn with_cull_margin(mut self, margin_px: f32) -> Self {
         self.cull_margin_px = margin_px;
         self
@@ -121,19 +154,60 @@ impl RenderLayoutOptions {
 
     #[must_use]
     pub fn resolve_lod(&self, zoom: f32) -> NodeLod {
-        if self
-            .overview_zoom_threshold
-            .is_some_and(|t| t.is_finite() && t > 0.0 && zoom < t)
-        {
-            return NodeLod::Overview;
+        let active = |t: &f32| t.is_finite() && *t > 0.0;
+        let overview = self.overview_zoom_threshold.filter(active);
+        let compact = self.compact_zoom_threshold.filter(active);
+        let previous = self
+            .previous_lod
+            .filter(|_| self.lod_hysteresis.is_finite() && self.lod_hysteresis > 0.0);
+        let h = self.lod_hysteresis.clamp(0.0, 0.25);
+        match previous {
+            Some(NodeLod::Overview) => {
+                if (overview.is_none() && compact.is_none())
+                    || compact.is_some_and(|cp| zoom >= cp + h)
+                {
+                    NodeLod::Full
+                } else if overview.is_none_or(|ov| zoom >= ov + h)
+                    && compact.is_some_and(|cp| zoom < cp + h)
+                {
+                    NodeLod::Compact
+                } else {
+                    NodeLod::Overview
+                }
+            }
+            Some(NodeLod::Compact) => {
+                if overview.is_some_and(|ov| zoom < ov - h) {
+                    NodeLod::Overview
+                } else if compact.is_none_or(|cp| zoom >= cp + h) {
+                    NodeLod::Full
+                } else {
+                    NodeLod::Compact
+                }
+            }
+            Some(NodeLod::Full) | None => {
+                let margin = if previous.is_some() { h } else { 0.0 };
+                if overview.is_some_and(|ov| zoom < ov - margin) {
+                    NodeLod::Overview
+                } else if compact.is_some_and(|cp| zoom < cp - margin) {
+                    NodeLod::Compact
+                } else {
+                    NodeLod::Full
+                }
+            }
         }
-        if self
-            .compact_zoom_threshold
-            .is_some_and(|t| t.is_finite() && t > 0.0 && zoom < t)
+    }
+
+    fn item_lod(&self, view: &CanvasView, id: NodeId, lod: NodeLod, selected: bool) -> NodeLod {
+        if let Some(override_lod) = view.node_lod_override(id) {
+            override_lod
+        } else if self.keep_selected_full_lod
+            && lod == NodeLod::Compact
+            && (selected || self.editing_node == Some(id))
         {
-            return NodeLod::Compact;
+            NodeLod::Full
+        } else {
+            lod
         }
-        NodeLod::Full
     }
 }
 
@@ -499,7 +573,12 @@ impl CanvasView {
             } else {
                 NodeLayer::Foreground
             };
-            let item_lod = if measure_only { NodeLod::Full } else { lod };
+            let selected = self.selection.nodes.contains(&id);
+            let item_lod = if measure_only {
+                NodeLod::Full
+            } else {
+                options.item_lod(self, id, lod, selected)
+            };
             let item = NodeLayoutItem {
                 id,
                 layer,
@@ -518,7 +597,7 @@ impl CanvasView {
                     known_size.height * viewport.zoom,
                 ),
                 z_index: node.z_index,
-                selected: self.selection.nodes.contains(&id),
+                selected,
                 hovered: presentation.hovered_node == Some(id),
                 resizable: policy.node_resizable(&node),
                 resizing: resize.is_some(),
