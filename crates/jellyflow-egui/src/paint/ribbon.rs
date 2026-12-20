@@ -11,15 +11,18 @@ struct Stop {
     color: Color32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     shapes: &mut Vec<Shape>,
     clip: Rect,
     segments: &[(Pos2, Pos2, f64)],
     ink: &Ink,
-    start: f64,
-    end: f64,
+    extent: std::ops::Range<f64>,
     phase: f64,
+    labels: &[jellyflow::ViewRect],
+    origin: Pos2,
 ) -> bool {
+    let std::ops::Range { start, end } = extent;
     if end <= start {
         return false;
     }
@@ -51,17 +54,47 @@ pub(super) fn paint(
         run.clear();
     };
     let mut remaining_dashes = MAX_VISIBLE_DASHES;
-    let mut distance = 0.0;
     let mut has_visible_geometry = false;
+    // Keep the original f64 distance origin for every segment. Splitting in
+    // segment-local coordinates also avoids loss of dash phase on long edges.
+    let knockout = ink
+        .style
+        .label_knockout_padding_px
+        .filter(|p| p.is_finite() && *p >= 0. && !labels.is_empty());
+    let holes: Vec<_> = if let Some(pad) = knockout {
+        let radius = ink.width.max(ink.end_width) * 0.5;
+        let cap_extent = if cap == StrokeCap::Butt { 0. } else { radius };
+        let margin = pad + radius + halo.map_or(0., |h| h.width_px) + cap_extent + 1.;
+        labels
+            .iter()
+            .map(|rect| {
+                jellyflow::ViewRect::new(
+                    jellyflow::ViewPoint::new(
+                        origin.x + rect.origin.x - margin,
+                        origin.y + rect.origin.y - margin,
+                    ),
+                    jellyflow::ViewSize::new(
+                        rect.size.width + 2. * margin,
+                        rect.size.height + 2. * margin,
+                    ),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut distance = 0.0;
     for &(from, to, length) in segments {
         let base = distance;
         distance += length;
         let Some((lo, hi)) = clip_segment(from, to, clip) else {
             continue;
         };
-        let mut cursor = (lo * length).max(start - base);
+        let begin = (lo * length).max(start - base);
         let limit = (hi * length).min(end - base);
-        has_visible_geometry |= cursor < limit;
+        if begin >= limit {
+            continue;
+        }
         let stop = |offset: f64| {
             let t = ((base - start + offset) / (end - start)).clamp(0.0, 1.0) as f32;
             Stop {
@@ -70,48 +103,72 @@ pub(super) fn paint(
                 color: blend(ink.start, ink.end, t),
             }
         };
-        while cursor < limit && remaining_dashes > 0 {
-            let (draw, span) = if let Some((on, off)) = dash {
-                let progress = (base - start + cursor - phase).rem_euclid(on + off);
-                if progress < on {
-                    (true, on - progress)
+        let mut paint_span = |mut cursor: f64, limit: f64| {
+            has_visible_geometry |= cursor < limit;
+            while cursor < limit && remaining_dashes > 0 {
+                let (draw, span) = if let Some((on, off)) = dash {
+                    let progress = (base - start + cursor - phase).rem_euclid(on + off);
+                    if progress < on {
+                        (true, on - progress)
+                    } else {
+                        (false, on + off - progress)
+                    }
                 } else {
-                    (false, on + off - progress)
+                    (true, limit - cursor)
+                };
+                let next = (cursor + span.max(0.001)).min(limit);
+                if next <= cursor {
+                    break;
                 }
-            } else {
-                (true, limit - cursor)
-            };
-            let next = (cursor + span.max(0.001)).min(limit);
-            if next <= cursor {
-                break;
-            }
-            if draw {
-                let a = stop(cursor);
-                let b = stop(next);
-                if a.pos.distance_sq(b.pos) > 1e-6 {
-                    if run
-                        .last()
-                        .is_some_and(|last| last.pos.distance_sq(a.pos) > 1e-6)
-                    {
-                        flush(&mut run);
-                    }
-                    if run.is_empty() {
-                        if dash.is_some() {
-                            remaining_dashes -= 1;
+                if draw {
+                    let a = stop(cursor);
+                    let b = stop(next);
+                    if a.pos.distance_sq(b.pos) > 1e-6 {
+                        if run
+                            .last()
+                            .is_some_and(|last| last.pos.distance_sq(a.pos) > 1e-6)
+                        {
+                            flush(&mut run);
                         }
-                        run.push(a);
+                        if run.is_empty() {
+                            if dash.is_some() {
+                                remaining_dashes -= 1;
+                            }
+                            run.push(a);
+                        }
+                        if run
+                            .last()
+                            .is_none_or(|last| last.pos.distance_sq(b.pos) > 1e-6)
+                        {
+                            run.push(b);
+                        }
                     }
-                    if run
-                        .last()
-                        .is_none_or(|last| last.pos.distance_sq(b.pos) > 1e-6)
-                    {
-                        run.push(b);
-                    }
+                } else {
+                    flush(&mut run);
                 }
-            } else {
-                flush(&mut run);
+                cursor = next;
             }
-            cursor = next;
+        };
+        if holes.is_empty() {
+            paint_span(begin, limit);
+        } else {
+            let points = [begin, limit].map(|offset| {
+                let p = segment_point(from, to, offset / length);
+                jellyflow::ViewPoint::new(p.x, p.y)
+            });
+            let span = limit - begin;
+            for (_, distances) in
+                jellyflow::knockout_polyline_spans(&points, &[0., span as f32], &holes)
+            {
+                let [a, b] = [distances[0], distances[1]].map(|d| {
+                    if d == span as f32 {
+                        limit
+                    } else {
+                        begin + f64::from(d)
+                    }
+                });
+                paint_span(a, b);
+            }
         }
     }
     flush(&mut run);
@@ -572,7 +629,16 @@ mod tests {
             .collect();
         let mut shapes = vec![];
         let total = segments.iter().map(|s| s.2).sum();
-        paint(&mut shapes, clip, &segments, ink, 0., total, 0.);
+        paint(
+            &mut shapes,
+            clip,
+            &segments,
+            ink,
+            0.0..total,
+            0.,
+            &[],
+            Pos2::ZERO,
+        );
         shapes
     }
 

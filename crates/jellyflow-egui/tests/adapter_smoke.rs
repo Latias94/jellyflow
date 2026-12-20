@@ -701,11 +701,13 @@ fn hidden_chrome_cannot_start_resize_bend_or_reconnect_on_the_toggle_frame() {
             (reconnect, HitTarget::Reconnect(edge, EdgeEndpoint::Source)),
         ][index];
         assert_eq!(hit(&canvas, &store, pos), expected_hit);
+        let mut scene = canvas.engine.profile().scene;
         match index {
-            0 => canvas.appearance.show_resize_handles = false,
-            1 => canvas.appearance.show_bend_handles = false,
-            _ => canvas.appearance.show_reconnect_knobs = false,
+            0 => scene.show_resize_handles = false,
+            1 => scene.show_bend_handles = false,
+            _ => scene.show_reconnect_knobs = false,
         }
+        canvas.engine.set_scene_settings(scene);
         let sizing = store.graph().nodes[&source].sizing;
         step_canvas(
             &ctx,
@@ -885,7 +887,7 @@ fn clipboard_paste_uses_one_fixed_step_per_press_and_empty_keeps_selection() {
         0.4,
         vec![key(Key::V, Modifiers::COMMAND, true)],
     );
-    assert!(first.changed);
+    assert!(!first.changed);
     let echo = step_canvas(
         &egui,
         &mut canvas,
@@ -894,20 +896,36 @@ fn clipboard_paste_uses_one_fixed_step_per_press_and_empty_keeps_selection() {
         vec![Event::Paste("system clipboard".into())],
     );
     assert!(!echo.changed);
-    step_canvas(
+    let request = echo.paste_request.unwrap();
+    assert_eq!(request.text.as_deref(), Some("system clipboard"));
+    assert!(request.has_graph_clipboard);
+    assert_eq!(store.graph().nodes.len(), 1);
+    let released = step_canvas(
         &egui,
         &mut canvas,
         &mut store,
         0.5,
         vec![key(Key::V, Modifiers::COMMAND, false)],
     );
+    assert!(!released.changed);
+    let first = step_canvas(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.55,
+        vec![
+            key(Key::V, Modifiers::COMMAND, true),
+            key(Key::V, Modifiers::COMMAND, false),
+        ],
+    );
+    assert!(first.changed);
     let second = step_canvas(
         &egui,
         &mut canvas,
         &mut store,
         0.6,
         vec![
-            Event::Paste("system clipboard".into()),
+            Event::Paste(String::new()),
             key(Key::V, Modifiers::COMMAND, false),
         ],
     );
@@ -986,10 +1004,12 @@ fn physical_paste_release_stays_with_the_original_canvas() {
             .into_iter()
             .collect();
         pressed.extend(press.clone());
+        let responses = step(0.2, pressed);
         assert_eq!(
-            step(0.2, pressed).map(|r| r.changed),
-            [press.is_some(), false]
+            responses[0].paste_request.is_some(),
+            matches!(press, Some(Event::Paste(_) | Event::PasteImage(_)))
         );
+        assert_eq!(responses.map(|r| r.changed), [false, false]);
 
         let focus = step(
             0.3,
@@ -1001,10 +1021,8 @@ fn physical_paste_release_stays_with_the_original_canvas() {
         );
         assert!(focus[1].response.has_focus());
         if command_start && press.is_some() {
-            assert_eq!(
-                step(0.4, vec![Event::Paste("clipboard echo".into())]).map(|r| r.changed),
-                [false, false],
-            );
+            let echo = step(0.4, vec![Event::Paste("clipboard echo".into())]);
+            assert!(echo.iter().all(|r| !r.changed && r.paste_request.is_none()));
         } else {
             step(0.4, vec![]);
         }
@@ -1013,13 +1031,17 @@ fn physical_paste_release_stays_with_the_original_canvas() {
             [false, false],
         );
         assert_eq!(
-            step(0.6, vec![key(Key::V, Modifiers::COMMAND, true)]).map(|r| r.changed),
+            step(
+                0.6,
+                vec![
+                    key(Key::V, Modifiers::COMMAND, true),
+                    key(Key::V, Modifiers::COMMAND, false)
+                ]
+            )
+            .map(|r| r.changed),
             [false, true],
         );
-        assert_eq!(
-            stores[0].graph().nodes.len(),
-            1 + usize::from(press.is_some())
-        );
+        assert_eq!(stores[0].graph().nodes.len(), 1);
         assert_eq!(stores[1].graph().nodes.len(), 2);
         assert!(stores[1].undo());
         assert!(!stores[1].can_undo());
@@ -1049,7 +1071,12 @@ fn paste_release_cannot_paste_into_a_replacement_document() {
                 button(click, false),
             ],
         );
-        assert_eq!(step(&mut stores, 0.2, vec![press])[1].changed, pasted);
+        assert_eq!(
+            step(&mut stores, 0.2, vec![press])[1]
+                .paste_request
+                .is_some(),
+            pasted
+        );
 
         // The first canvas observes the release before the focused canvas mounts its new document.
         let original = std::mem::replace(&mut stores[1], store_with_graph_clipboard());
@@ -1074,7 +1101,7 @@ fn paste_release_cannot_paste_into_a_replacement_document() {
         assert_eq!(stores[1].revisions(), before);
         assert_eq!(stores[1].graph().nodes.len(), 1);
         assert!(!stores[1].can_undo());
-        assert_eq!(original.graph().nodes.len(), 1 + usize::from(pasted));
+        assert_eq!(original.graph().nodes.len(), 1);
     }
 }
 
@@ -1095,34 +1122,43 @@ fn standalone_paste_events_each_work_without_key_events() {
         ],
     );
     let text = Event::Paste("standalone paste".into());
-    assert!(step(0.2, vec![text.clone(), text]).changed);
+    let result = step(0.2, vec![text.clone(), text]);
+    assert!(!result.changed);
+    let request = result.paste_request.unwrap();
+    assert_eq!(request.text.as_deref(), Some("standalone paste"));
+    assert_eq!(result.additional_paste_requests, [request]);
     let image = Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled(
         [1, 1],
         Color32::WHITE,
     )));
-    assert!(step(0.3, vec![image]).changed);
+    let mixed = step(
+        0.3,
+        vec![
+            Event::ModifiersChanged(Modifiers::COMMAND),
+            Event::Paste(String::new()),
+            Event::Paste("caption".into()),
+            image,
+        ],
+    );
+    assert!(!mixed.changed);
+    assert_eq!(
+        mixed.paste_request.unwrap().text.as_deref(),
+        Some("caption")
+    );
+    assert!(mixed.additional_paste_requests[0].has_image);
+    assert_eq!(mixed.paste_images[0].pixels(), &[Color32::WHITE]);
     assert!(!step(0.4, vec![key(Key::V, Modifiers::COMMAND, false)]).changed);
-    assert!(
-        step(
-            0.5,
-            vec![
-                Event::ModifiersChanged(Modifiers::COMMAND),
-                Event::Paste("keyboard paste".into()),
-            ],
-        )
-        .changed
-    );
-    assert!(
-        step(
-            0.6,
-            vec![
-                Event::ModifiersChanged(Modifiers::NONE),
-                Event::Paste("standalone paste after Command".into()),
-            ],
-        )
-        .changed
-    );
-    assert_eq!(store.graph().nodes.len(), 6);
+    for (time, mods, text) in [
+        (0.5, Modifiers::COMMAND, "keyboard paste"),
+        (0.6, Modifiers::NONE, "standalone paste after Command"),
+    ] {
+        let response = step(
+            time,
+            vec![Event::ModifiersChanged(mods), Event::Paste(text.into())],
+        );
+        assert_eq!(response.paste_request.unwrap().text.as_deref(), Some(text));
+    }
+    assert_eq!(store.graph().nodes.len(), 1);
 }
 
 #[test]
@@ -2102,14 +2138,16 @@ fn multi_touch_pan_and_pinch_zoom_suppress_single_pointer_drag() {
         store: &mut GraphStore,
         time: f64,
         events: Vec<Event>,
-    ) {
+    ) -> Vec<CanvasEvent> {
+        let mut result = Vec::new();
         let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
             ui.allocate_exact_size(vec2(140.0, 80.0) * ctx.zoom, Sense::hover());
         };
         let _ = run_frame(egui, raw_frame(time, events), |ui| {
             let mut cb = FlowCanvasCallbacks::new(&mut draw);
-            canvas.show(ui, store, &mut cb);
+            result = canvas.show(ui, store, &mut cb).events;
         });
+        result
     }
 
     step(&egui, &mut canvas, &mut store, 0.0, Vec::new());
@@ -2159,7 +2197,7 @@ fn multi_touch_pan_and_pinch_zoom_suppress_single_pointer_drag() {
 
     // Both fingers spread outward and translate right/down -> pinch zoom + pan, zero card drag.
     let pan_before = canvas.engine.viewport().pan;
-    step(
+    let changes = step(
         &egui,
         &mut canvas,
         &mut store,
@@ -2184,6 +2222,10 @@ fn multi_touch_pan_and_pinch_zoom_suppress_single_pointer_drag() {
     );
 
     assert!(
+        matches!(changes.as_slice(), [CanvasEvent::ViewportChanged {origin: jellyflow::ChangeOrigin::User, viewport}] if *viewport == canvas.engine.viewport()),
+        "{changes:?}"
+    );
+    assert!(
         canvas.engine.viewport().zoom > 1.5,
         "two-finger spread must zoom in, got {}",
         canvas.engine.viewport().zoom
@@ -2198,6 +2240,26 @@ fn multi_touch_pan_and_pinch_zoom_suppress_single_pointer_drag() {
         initial_pos,
         "multi-touch gesture must cancel any single-finger node drag"
     );
+
+    let zoom = canvas.engine.viewport().zoom;
+    let pan_only = step(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.14,
+        vec![
+            touch(1, egui::TouchPhase::Move, pos2(230., 220.)),
+            touch(2, egui::TouchPhase::Move, pos2(390., 220.)),
+        ],
+    );
+    assert_eq!(canvas.engine.viewport().zoom, zoom);
+    assert!(matches!(
+        pan_only.as_slice(),
+        [CanvasEvent::ViewportChanged {
+            origin: jellyflow::ChangeOrigin::User,
+            ..
+        }]
+    ));
 
     // Lift finger 2 while finger 1 moves slightly -> lingering touch must NOT drag the card.
     step(
@@ -2387,6 +2449,7 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
         Node::new("shader", CanvasPoint::new(100.0, 100.0), ())
             .with_fixed_size(CanvasSize::new(160.0, 80.0)),
     );
+    graph.nodes.get_mut(&node).unwrap().draggable = Some(false);
     let port = graph.add_port(Port::new(node, "base_color", PortDirection::In));
     let mut store = GraphStore::new(graph);
     let mut canvas = FlowCanvasState::default().with_shader_graph_preset();
@@ -2414,6 +2477,20 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
         .platform_output
         .accesskit_update
         .expect("AccessKit update must be emitted when enabled");
+    let find = |prefix: &str| {
+        update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|s| s.starts_with(prefix)))
+            .map(|(_, n)| n)
+            .unwrap()
+    };
+    let group = find("PBR Material");
+    assert_eq!(group.is_selected(), Some(true));
+    assert_eq!(group.role(), egui::Role::Group);
+    let socket = find("Base Color");
+    assert_eq!(socket.role(), egui::Role::Group);
+    assert!(!socket.is_disabled());
     let labels: Vec<String> = update
         .nodes
         .iter()
@@ -2426,12 +2503,14 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
         "expected canvas region label in AccessKit tree, got {labels:?}"
     );
     assert!(
-        labels.iter().any(|l| l == "PBR Material (selected)"),
+        labels
+            .iter()
+            .any(|l| l == "PBR Material (selected, locked)"),
         "expected node group label with state suffix in AccessKit tree, got {labels:?}"
     );
     assert!(
         labels.iter().any(|l| l == "Base Color, left port"),
-        "expected labeled port button in AccessKit tree, got {labels:?}"
+        "expected labeled port group in AccessKit tree, got {labels:?}"
     );
 }
 
@@ -4111,4 +4190,178 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
             assert_eq!(strip.height(), 2.0);
         }
     }
+}
+
+#[test]
+fn blur_ends_paste_gesture_and_cut_round_trips_without_external_content() {
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    let mut store = store_with_graph_clipboard();
+    let mut step = |time, events| step_canvas(&ctx, &mut canvas, &mut store, time, events);
+    step(0., vec![]);
+    let p = pos2(90., 110.);
+    let click = || vec![Event::PointerMoved(p), button(p, true), button(p, false)];
+    step(0.1, click());
+    assert!(!step(0.2, vec![key(Key::V, Modifiers::COMMAND, true)]).changed);
+    step(0.3, vec![Event::WindowFocused(false)]);
+    step(0.4, click());
+    let menu = step(0.5, vec![Event::Paste("menu".into())]);
+    assert_eq!(menu.paste_request.unwrap().text.as_deref(), Some("menu"));
+    assert!(!step(0.6, vec![key(Key::V, Modifiers::COMMAND, false)]).changed);
+    step(0.61, vec![key(Key::V, Modifiers::COMMAND, true)]);
+    step(0.62, vec![Event::WindowFocused(false)]);
+    step(0.63, click());
+    step(0.64, vec![]);
+    assert!(!step(0.65, vec![key(Key::V, Modifiers::COMMAND, false)]).changed);
+    let cut = step(0.7, vec![Event::Cut]);
+    assert!(cut.changed && cut.events.contains(&CanvasEvent::ClipboardCopied));
+    assert!(store.graph().nodes.is_empty());
+    assert!(
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            0.8,
+            vec![Event::Paste(String::new())]
+        )
+        .changed
+    );
+    assert_eq!(store.graph().nodes.len(), 1);
+}
+
+#[test]
+fn read_only_source_renders_directly_with_a_disabled_port() {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(Node::new("card", CanvasPoint::new(40., 40.), ()));
+    let port = graph.add_port(Port::new(id, "in", PortDirection::In));
+    let mut source = jellyflow::ReadOnly::new(graph);
+    let mut canvas = FlowCanvasState::default();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let output = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
+        let mut render = |ui: &mut egui::Ui,
+                          _: &jellyflow::ReadOnly<Graph>,
+                          node: &mut NodeRenderContext<'_>| {
+            let (rect, _) = ui.allocate_exact_size(vec2(100., 50.), Sense::hover());
+            node.track_port(
+                ui,
+                port,
+                HandlePosition::Left,
+                Rect::from_center_size(rect.left_center(), Vec2::splat(8.)),
+            );
+        };
+        canvas.show(ui, &mut source, &mut FlowCanvasCallbacks::new(&mut render));
+    });
+    assert_eq!(
+        canvas.engine.view().node_size(id),
+        Some(CanvasSize::new(100., 50.))
+    );
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("left port") && n.is_disabled())
+    );
+}
+
+#[test]
+fn select_when_selected_arbitrates_stationary_hover_and_scopes_native_selection() {
+    let ctx = egui::Context::default();
+    let mut canvases = [FlowCanvasState::default(), FlowCanvasState::default()];
+    let mut stores = [store_with_graph_clipboard(), store_with_graph_clipboard()];
+    for canvas in &mut canvases {
+        let mut profile = *canvas.engine.profile();
+        profile.text = TextDragPolicy::SelectWhenSelected;
+        canvas.engine.set_profile(profile);
+    }
+    let mut step = |time, events, mods| {
+        let mut input = raw_frame(time, events);
+        input.events.insert(0, Event::ModifiersChanged(mods));
+        let mut text = Rect::NOTHING;
+        let mut ids = [egui::Id::NULL; 2];
+        let mut copied = [false; 2];
+        let out = run_frame(&ctx, input, |ui| {
+            for (i, (canvas, store)) in canvases.iter_mut().zip(&mut stores).enumerate() {
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(
+                    Rect::from_min_size(pos2(i as f32 * 320., 0.), vec2(320., 480.)),
+                ));
+                let mut draw =
+                    |ui: &mut egui::Ui, _: &GraphStore, node: &mut NodeRenderContext<'_>| {
+                        let r = node.selectable_text(ui, "Select this excerpt");
+                        if i == 0 {
+                            text = r.rect;
+                        }
+                    };
+                let r = canvas.show(&mut child, store, &mut FlowCanvasCallbacks::new(&mut draw));
+                ids[i] = r.response.id;
+                copied[i] = r.events.contains(&CanvasEvent::ClipboardCopied);
+            }
+        });
+        (
+            text,
+            out.platform_output.cursor_icon,
+            canvases.each_ref().map(|c| c.has_text_selection(&ctx)),
+            ids,
+            copied,
+        )
+    };
+    let (text, _, _, ids, _) = step(0., vec![], Modifiers::NONE);
+    let start = text.left_center() + vec2(3., 0.);
+    let end = text.right_center() - vec2(3., 0.);
+    assert_ne!(
+        step(0.1, vec![Event::PointerMoved(start)], Modifiers::NONE).1,
+        egui::CursorIcon::Text
+    );
+    step(
+        0.2,
+        vec![button(start, true), button(start, false)],
+        Modifiers::NONE,
+    );
+    assert_eq!(step(0.3, vec![], Modifiers::NONE).1, egui::CursorIcon::Text);
+    for mods in [Modifiers::SHIFT, Modifiers::COMMAND] {
+        assert_ne!(
+            step(0.4, vec![Event::ModifiersChanged(mods)], mods).1,
+            egui::CursorIcon::Text
+        );
+    }
+    step(
+        0.5,
+        vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            button(start, true),
+        ],
+        Modifiers::NONE,
+    );
+    step(0.6, vec![Event::PointerMoved(end)], Modifiers::NONE);
+    assert_eq!(
+        step(0.7, vec![button(end, false)], Modifiers::NONE).2,
+        [true, false]
+    );
+    assert_eq!(
+        step(0.8, vec![Event::Copy], Modifiers::NONE).4,
+        [false, false]
+    );
+    ctx.memory_mut(|m| m.request_focus(ids[1]));
+    assert_eq!(
+        step(
+            0.9,
+            vec![key(Key::Escape, Modifiers::NONE, true)],
+            Modifiers::NONE
+        )
+        .2,
+        [true, false]
+    );
+    ctx.memory_mut(|m| m.request_focus(ids[0]));
+    assert_eq!(
+        step(
+            1.,
+            vec![key(Key::Escape, Modifiers::NONE, true)],
+            Modifiers::NONE
+        )
+        .2,
+        [false, false]
+    );
 }

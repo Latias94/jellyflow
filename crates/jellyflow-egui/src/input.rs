@@ -40,6 +40,7 @@ fn native_button(button: PointerButton) -> Option<EguiButton> {
 
 pub(crate) fn cursor_icon(hint: CursorHint) -> CursorIcon {
     match hint {
+        CursorHint::Text => CursorIcon::Text,
         CursorHint::Pointer => CursorIcon::PointingHand,
         CursorHint::Grab => CursorIcon::Grab,
         CursorHint::Grabbing => CursorIcon::Grabbing,
@@ -64,6 +65,7 @@ fn key_sample(event: &Event) -> Option<KeySample> {
             modifiers: mods,
             ..
         } => (key, pressed, repeat, modifiers(mods)),
+        Event::Cut => (Key::X, true, false, command),
         Event::Copy => (Key::C, true, false, command),
         Event::Paste(_) | Event::PasteImage(_) => (Key::V, true, false, command),
         _ => return None,
@@ -81,6 +83,7 @@ fn key_sample(event: &Event) -> Option<KeySample> {
         Key::ArrowRight => LogicalKey::ArrowRight,
         Key::Space => LogicalKey::Space,
         Key::A => LogicalKey::Char('a'),
+        Key::X => LogicalKey::Char('x'),
         Key::C => LogicalKey::Char('c'),
         Key::D => LogicalKey::Char('d'),
         Key::F => LogicalKey::Char('f'),
@@ -230,6 +233,8 @@ pub(crate) struct NativeInput {
 
 #[derive(Default)]
 pub(crate) struct FrameInputEffects {
+    pub paste_requests: Vec<jellyflow::PasteRequest>,
+    pub paste_images: Vec<std::sync::Arc<egui::ColorImage>>,
     pub now: f64,
     pub focused: bool,
     pub events: Vec<CanvasEvent>,
@@ -243,7 +248,33 @@ pub(crate) struct FrameInputEffects {
     pub yields_cursor: bool,
 }
 
+// egui exposes selection presence but keeps the endpoint IDs private. Record
+// the native widget that began selection, scoped to the current viewport.
+fn selection_key(ctx: &Context) -> Id {
+    Id::unique(("jellyflow-text-origin", ctx.viewport_id()))
+}
+
+pub(crate) fn track_selection(response: &Response) {
+    if response.is_pointer_button_down_on() || response.drag_started() || response.clicked() {
+        let key = selection_key(&response.ctx);
+        response
+            .ctx
+            .data_mut(|data| data.insert_temp(key, response.id));
+    }
+}
+
 impl NativeInput {
+    pub fn has_text_selection(&self, ctx: &Context) -> bool {
+        let key = selection_key(ctx);
+        let owner = ctx.data(|data| data.get_temp::<Id>(key));
+        owner.is_some_and(|id| {
+            self.widgets
+                .0
+                .iter()
+                .any(|region| region.text && region.id == Some(id))
+        }) && ctx.plugin::<LabelSelectionState>().lock().has_selection()
+    }
+
     pub fn begin_external_drag(&mut self, payload: ExternalDragPayload) {
         self.cancel_external |= self.external.is_some();
         self.external = Some(DragPayload {
@@ -324,6 +355,18 @@ impl NativeInput {
             .time
             .replace(now)
             .map_or(0.0, |previous| (now - previous).clamp(0.0, 0.1) as f32);
+        // Invalidate a previous origin once per press, including presses in
+        // non-canvas labels. A sibling can already have registered this pass.
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            let key = selection_key(ctx);
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|data| {
+                if data.get_temp::<u64>(key) != Some(pass) {
+                    data.remove::<Id>(key);
+                    data.insert_temp(key, pass);
+                }
+            });
+        }
         frame.effects.now = now;
         frame.effects.hover_pos = hover_pos.filter(|&pos| !frame.occluded(projection.local(pos)));
         frame.effects.focused = focused;
@@ -349,6 +392,24 @@ impl NativeInput {
             response.surrender_focus();
             frame.effects.hover_pos = None;
             return frame.effects;
+        }
+        // egui can drop focus on Escape before a newly focused canvas has
+        // installed its event filter. Route that key to the previous owner.
+        if !frame.composing
+            && frame.engine.tool_mode() != ToolMode::Passthrough
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+            && ctx.memory(|m| m.focused().is_none() && m.had_focus_last_frame(response.id))
+        {
+            response.request_focus();
         }
         if self.had_focus && !response.has_focus() {
             self.lose_focus(&mut frame);
@@ -424,6 +485,7 @@ impl NativeInput {
                 }
                 response.request_focus();
             }
+            let start = frame.effects.events.len();
             let delta = touch.translation_delta;
             if delta.length_sq() > 1e-4
                 && let Some(viewport) = pan_viewport(
@@ -432,7 +494,12 @@ impl NativeInput {
                     frame.engine.profile().camera.constraints,
                 )
             {
-                let effects = frame.engine.set_viewport(viewport);
+                let mut effects = frame.engine.set_viewport(viewport);
+                for event in &mut effects.events {
+                    if let CanvasEvent::ViewportChanged { origin, .. } = event {
+                        *origin = jellyflow::ChangeOrigin::User;
+                    }
+                }
                 frame.collect_with_debounce(effects, true);
             }
             frame.send(
@@ -443,13 +510,25 @@ impl NativeInput {
                 )),
                 InputContext::default(),
             );
+            // Translation and anchored zoom describe one native gesture sample.
+            let changes = &frame.effects.events[start..];
+            if matches!(
+                changes,
+                [
+                    CanvasEvent::ViewportChanged { .. },
+                    CanvasEvent::ViewportChanged { .. }
+                ]
+            ) {
+                frame.effects.events.remove(start);
+            }
         } else if touch_owner.is_none() && touch.is_none() && self.external.is_some() {
             self.handle_external(&mut frame, &events, pointer, mods_state);
         } else if touch_owner.is_none() && touch.is_none() {
             self.handle_events(&mut frame, &events, &paste, canvas, pointer, mods_state);
             if let Some(pos) = hover_pos.filter(|&pos| frame.contains(pos)) {
-                let (interactive, text) = self.widgets.hit(ctx, pos);
-                frame.effects.yields_cursor = interactive || (text && !self.suppress_text);
+                let (interactive, _) = self.widgets.hit(ctx, pos);
+                // Text arbitration is shared with primary press in CanvasEngine.
+                frame.effects.yields_cursor = interactive;
                 if (zoom - 1.0).abs() > 1e-4 {
                     frame.send(
                         CanvasInput::Pinch(PinchSample::new(
@@ -520,15 +599,8 @@ impl NativeInput {
                     && !frame.composing
                     && frame.response.has_focus()
                 {
-                    let context = self.context_at_focus(frame);
                     match action {
-                        PasteAction::Press(Some(owner)) if owner == canvas => {
-                            if let Some(sample) = key_sample(event)
-                                && frame.send(CanvasInput::Key(sample.with_pressed(true)), context)
-                            {
-                                consume(ctx, event);
-                            }
-                        }
+                        PasteAction::Press(Some(owner)) if owner == canvas => frame.paste(event),
                         PasteAction::Echo(Some(owner))
                             if owner == canvas
                                 && frame.engine.editing_node().is_none()
@@ -641,15 +713,17 @@ impl NativeInput {
         let context = self.context_at_focus(frame);
         let ctx = &frame.response.ctx;
         if context.has_text_selection {
-            if binding == copy {
+            if binding == copy || binding == Some(KeyBinding::Shortcut(HostShortcut::Cut)) {
                 return;
             }
             if sample.pressed
                 && sample.key == LogicalKey::Escape
                 && frame.engine.editing_node().is_none()
             {
-                ctx.plugin::<LabelSelectionState>().lock().clear_selection();
-                consume(ctx, event);
+                // Leave Escape for egui's end-of-pass handler, which clears just
+                // this viewport. The public clear_selection clears every viewport.
+                let key = selection_key(ctx);
+                ctx.data_mut(|data| data.remove::<Id>(key));
                 return;
             }
         }
@@ -785,12 +859,7 @@ impl NativeInput {
     ) -> InputContext {
         let mut context = InputContext::default();
         context.has_keyboard_focus = frame.response.has_focus();
-        context.has_text_selection = frame
-            .response
-            .ctx
-            .plugin::<LabelSelectionState>()
-            .lock()
-            .has_selection();
+        context.has_text_selection = self.has_text_selection(&frame.response.ctx);
         context
     }
 
@@ -857,6 +926,35 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
         )
     }
 
+    // The gesture has already been resolved against the keyboard bindings and
+    // focused document. The user may have released Command before releasing V.
+    fn paste(&mut self, event: &Event) {
+        let text = match event {
+            Event::Paste(text) if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        };
+        let image = matches!(event, Event::PasteImage(_));
+        let mut external = None;
+        let effects = self
+            .engine
+            .handle_paste(self.target, text, image, |_, request| {
+                if request.text.is_some() || request.has_image {
+                    external = Some(request);
+                }
+                jellyflow::PasteOutcome::Unhandled
+            });
+        if effects.consumed || external.is_some() {
+            consume(&self.response.ctx, event);
+        }
+        if let Some(request) = external {
+            if let Event::PasteImage(image) = event {
+                self.effects.paste_images.push(image.clone());
+            }
+            self.effects.paste_requests.push(request);
+        }
+        self.collect_with_debounce(effects, false);
+    }
+
     fn send(&mut self, input: CanvasInput, context: InputContext) -> bool {
         let debounce = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
         let effects = self.engine.dispatch_with_handlers(
@@ -912,8 +1010,10 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
             }
             _ => {}
         }
-        if effects.clear_text_selection || effects.suppress_text_selection {
-            ctx.plugin::<LabelSelectionState>().lock().clear_selection();
+        if effects.clear_text_selection {
+            // egui clears native selection on the press at end of pass.
+            let key = selection_key(ctx);
+            ctx.data_mut(|data| data.remove::<Id>(key));
         }
         if debounce
             && effects

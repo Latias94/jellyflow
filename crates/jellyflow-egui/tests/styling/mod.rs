@@ -514,3 +514,275 @@ fn empty_label_does_not_claim_background_or_card_but_widget_only_label_registers
         }
     }
 }
+
+#[test]
+fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
+    use jellyflow::EdgeLabel;
+    use jellyflow_egui::{EdgeHalo, StrokeCap};
+    for padding in [-1., f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            EdgeStyle::default()
+                .with_label_knockout(padding)
+                .label_knockout_padding_px,
+            None
+        );
+    }
+    let render = |knockout: bool| {
+        let mut graph = Graph::new();
+        let [a, b] = [12., 448.].map(|x| {
+            graph.add_node(
+                Node::new("topic", CanvasPoint::new(x, 100.), ())
+                    .with_fixed_size(CanvasSize::new(40., 40.)),
+            )
+        });
+        let edge = graph.add_edge(
+            Edge::between_nodes(a, b)
+                .with_route(EdgeRoute::Straight)
+                .with_label("A")
+                .with_label_placement(EdgeLabelPlacement::along_path(0.28))
+                .with_extra_label(
+                    EdgeLabel::new("Longer label")
+                        .with_placement(EdgeLabelPlacement::along_path(0.65)),
+                ),
+        );
+        let mut store = GraphStore::new(graph);
+        let mut canvas = FlowCanvasState::default().with_appearance(
+            CanvasAppearance::default()
+                .with_grid(GridStyle::None)
+                .with_minimap(MiniMapPlacement::Hidden),
+        );
+        canvas
+            .engine
+            .set_viewport(ViewportTransform::new(CanvasPoint::default(), 1.2).unwrap());
+        let ctx = egui::Context::default();
+        let mut labels = Vec::new();
+        let mut sizes = Vec::new();
+        let out = run_frame(&ctx, raw_frame(0.5, vec![]), |ui| {
+            let mut style = |_: &GraphStore, _| {
+                let style = EdgeStyle::default()
+                    .with_gradient(Color32::RED, Color32::BLUE)
+                    .with_taper(10., 2.)
+                    .with_halo(EdgeHalo::new(Color32::GOLD, 2.))
+                    .with_line_cap(StrokeCap::Butt)
+                    .with_dash(11., 6.)
+                    .with_animated(10.);
+                if knockout {
+                    style.with_label_knockout(3.)
+                } else {
+                    style
+                }
+            };
+            let mut size = |p: &egui::Painter, _: &GraphStore, label: &EdgeLabelContext| {
+                assert_eq!(label.zoom, 1.2);
+                let size = p
+                    .layout_no_wrap(
+                        label.text.clone(),
+                        egui::FontId::proportional(14. * label.zoom),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    + vec2(8., 6.);
+                sizes.push(size);
+                size
+            };
+            let mut label = |ui: &mut egui::Ui, _: &GraphStore, label: EdgeLabelContext| {
+                labels.push((label.item.label_index, ui.scope_id(), label.rect));
+                ui.painter().text(
+                    label.rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label.text,
+                    egui::FontId::proportional(14. * label.zoom),
+                    Color32::WHITE,
+                );
+            };
+            let mut draw =
+                |ui: &mut egui::Ui, source: &GraphStore, node: &mut NodeRenderContext<'_>| {
+                    card(ui, source, node);
+                    ui.painter()
+                        .rect_filled(node.rect, 6, Color32::from_rgb(59, 117, 150));
+                };
+            let mut callbacks = FlowCanvasCallbacks::new(&mut draw);
+            callbacks.edge_style = Some(&mut style);
+            callbacks.edge_label = Some(ScreenOverlay::with_size_resolver(&mut size, &mut label));
+            assert!(
+                canvas
+                    .show(&mut inset_ui(ui), &mut store, &mut callbacks)
+                    .animated
+            );
+        });
+        assert_eq!((sizes.len(), labels.len()), (2, 2));
+        assert_ne!(labels[0].1, labels[1].1);
+        assert!(sizes[0].x < sizes[1].x);
+        for &(i, _, rect) in &labels {
+            let bounds = canvas.engine.edge_label_bounds_at(edge, i).unwrap();
+            assert!((bounds.size.width - sizes[i].x).abs() < 0.001);
+            assert_eq!(
+                bounds.origin,
+                ViewPoint::new(rect.left() - 32., rect.top() - 24.)
+            );
+            assert_eq!(
+                hit(
+                    &canvas,
+                    &store,
+                    rect.left_top() - vec2(32., 24.) + Vec2::splat(1.)
+                ),
+                HitTarget::Edge(edge)
+            );
+        }
+        let meshes: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Vec(v) => Some(v),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|s| match s {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 2);
+        if knockout {
+            for mesh in &meshes {
+                for &(_, _, rect) in &labels {
+                    assert!(
+                        mesh.vertices
+                            .iter()
+                            .all(|v| !rect.expand(3.).contains(v.pos))
+                    );
+                    assert!(
+                        mesh.vertices
+                            .iter()
+                            .any(|v| (rect.right()..rect.right() + 28.).contains(&v.pos.x))
+                    );
+                }
+            }
+        }
+        (meshes[1].vertices.clone(), labels)
+    };
+    let (trimmed, labels) = render(true);
+    let (original, _) = render(false);
+    assert!(trimmed.len() < original.len());
+    // Compare the whole vertex (position, taper and interpolated color) away from cuts.
+    let outside = |v: &&egui::epaint::Vertex| {
+        labels
+            .iter()
+            .all(|(_, _, r)| !r.expand(15.).contains(v.pos))
+    };
+    assert_eq!(
+        trimmed.iter().filter(outside).collect::<Vec<_>>(),
+        original.iter().filter(outside).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn final_adornments_and_container_path_use_measured_geometry_without_resizing_the_card() {
+    use jellyflow::{AdornmentPlacement, HullOptions, NodeLayer};
+    use jellyflow_egui::{NodeAdornmentContext, NodeAdornments};
+    let mut graph = Graph::new();
+    let group = graph.add_node(
+        Node::container_frame(
+            "group",
+            CanvasRect::new(CanvasPoint::new(20., 30.), CanvasSize::new(350., 200.)),
+            (),
+        )
+        .with_z_index(-1),
+    );
+    let node = graph.add_node(
+        Node::new("card", CanvasPoint::new(180., 130.), ())
+            .with_origin((0.5, 0.5))
+            .with_container(group),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default();
+    canvas.engine.sync(&store);
+    assert!(canvas.set_container_hull(group, Some(HullOptions::new(18., 12.))));
+    let ctx = egui::Context::default();
+    let mut step = |time, events| {
+        let mut clicks = Vec::new();
+        let mut calls = Vec::new();
+        let mut center = Pos2::ZERO;
+        let mut anchor = None;
+        let mut expected = None;
+        let out = run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut paint = |p: &egui::Painter, _: &GraphStore, f: &CanvasPaintContext| {
+                if f.layer == CanvasPaintLayer::AboveBackdrop {
+                    let hull = f.container_hull(group).unwrap();
+                    expected = f.canvas_to_screen(hull.top_right_anchor());
+                    f.paint_path_commands(
+                        p,
+                        hull.path(),
+                        Some(Color32::DARK_GREEN),
+                        Some(Stroke::new(2., Color32::GOLD)),
+                        Some((6., 4.)),
+                    );
+                }
+            };
+            let mut adorn =
+                |_: &GraphStore, c: &NodeAdornmentContext, art: &mut NodeAdornments<'_>| {
+                    calls.push(c.item.id);
+                    if c.item.id == group {
+                        anchor = c.hull_top_right;
+                        return;
+                    }
+                    assert_eq!(c.node_rect.size(), vec2(140., 80.));
+                    art.passive(
+                        NodeLayer::Backdrop,
+                        AdornmentPlacement::top_right(),
+                        vec2(40., 40.),
+                        |r| Shape::circle_filled(r.center(), 20., Color32::BLUE),
+                    );
+                    art.interactive(
+                        42,
+                        AdornmentPlacement::right_center(),
+                        Vec2::splat(24.),
+                        |r| {
+                            center = r.center();
+                            Shape::circle_filled(center, 12., Color32::LIGHT_BLUE)
+                        },
+                    );
+                };
+            let mut draw =
+                |ui: &mut egui::Ui, store: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                    card(ui, store, n);
+                    if n.id() == node {
+                        ui.painter()
+                            .rect_filled(n.rect, 5, Color32::from_rgb(59, 117, 150));
+                    }
+                };
+            let mut cb = FlowCanvasCallbacks::new(&mut draw);
+            cb.node_adornments = Some(&mut adorn);
+            cb.on_paint_layer(&mut paint);
+            clicks = canvas.show(ui, &mut store, &mut cb).events;
+        });
+        assert!(anchor.is_some());
+        assert_eq!(anchor, expected);
+        assert_eq!(calls, [group, node]);
+        assert_eq!(
+            canvas.engine.view().node_size(node),
+            Some(CanvasSize::new(140., 80.))
+        );
+        assert_eq!(
+            hit(&canvas, &store, center),
+            HitTarget::NodeAdornment(node, 42)
+        );
+        let art = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Vec(v) if matches!(v.first(), Some(Shape::Path(p)) if p.fill == Color32::DARK_GREEN && p.points.len()>8) => Some(v),
+            _ => None,
+        }).expect("filled hull in the reserved backdrop slot");
+        assert!(art.len() > 3, "dashes must split the outline");
+        assert!(matches!(art.last(),Some(Shape::Circle(c)) if c.fill == Color32::BLUE));
+        (center, clicks)
+    };
+    let (pos, _) = step(0., vec![]);
+    step(0.1, vec![Event::PointerMoved(pos), button(pos, true)]);
+    let (_, events) = step(0.2, vec![button(pos, false)]);
+    assert!(
+        events.contains(&CanvasEvent::NodeAdornmentClicked { node, slot: 42 }),
+        "{events:?}"
+    );
+    assert_eq!(store.graph().nodes[&node].pos, CanvasPoint::new(180., 130.));
+    assert!(canvas.engine.view().selection().is_empty());
+    assert!(canvas.set_container_hull(group, None));
+}

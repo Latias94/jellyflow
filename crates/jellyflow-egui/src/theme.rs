@@ -110,9 +110,6 @@ pub struct CanvasAppearance {
     /// (defaults to `420 × 260`). Automatically hides the minimap in cramped split panes.
     pub minimap_min_viewport: Vec2,
     pub minimap_options: MiniMapOptions,
-    pub show_resize_handles: bool,
-    pub show_bend_handles: bool,
-    pub show_reconnect_knobs: bool,
 }
 
 impl Default for CanvasAppearance {
@@ -129,9 +126,6 @@ impl Default for CanvasAppearance {
             minimap_size: vec2(154.0, 98.0),
             minimap_min_viewport: vec2(420.0, 260.0),
             minimap_options: MiniMapOptions::default(),
-            show_resize_handles: true,
-            show_bend_handles: true,
-            show_reconnect_knobs: true,
         }
     }
 }

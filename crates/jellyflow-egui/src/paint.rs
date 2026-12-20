@@ -235,6 +235,105 @@ fn paint_vignette(painter: &Painter, rect: Rect, vignette: BackgroundVignette) {
     painter.add(Shape::mesh(mesh));
 }
 
+pub(crate) fn path_commands(
+    painter: &Painter,
+    projection: Projection,
+    commands: &[PathCommand],
+    fill: Option<Color32>,
+    stroke: Option<Stroke>,
+    dash: Option<(f32, f32)>,
+) {
+    let paint = |points: &mut Vec<Pos2>| {
+        if let Some(color) = fill
+            && points.len() >= 3
+        {
+            let mut contour = points.clone();
+            if contour.first() == contour.last() {
+                contour.pop();
+            }
+            painter.add(Shape::convex_polygon(contour, color, Stroke::NONE));
+        }
+        if let Some(stroke) = stroke
+            && points.len() >= 2
+        {
+            if let Some((on, off)) =
+                dash.filter(|&(a, b)| a >= 0.1 && b >= 0.1 && (a + b).is_finite())
+            {
+                // Bound tessellation to the viewport even for a very large hull.
+                let clip = painter.clip_rect().expand(stroke.width);
+                let period = f64::from(on) + f64::from(off);
+                let mut distance = 0.;
+                for pair in points.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let len = segment_length(a, b);
+                    if let Some((lo, hi)) = clip_segment(a, b, clip)
+                        && lo < hi
+                        && len > 0.
+                    {
+                        // Walk in local distances, keeping only the phase from
+                        // the unclipped path. The first dash may be partial.
+                        let visible = (hi - lo) * len;
+                        let mut cursor = -(distance + lo * len).rem_euclid(period);
+                        while cursor < visible {
+                            let start = cursor.max(0.);
+                            let end = (cursor + f64::from(on)).min(visible);
+                            if start < end {
+                                painter.line_segment(
+                                    [start, end].map(|d| segment_point(a, b, lo + d / len)),
+                                    stroke,
+                                );
+                            }
+                            cursor += period;
+                        }
+                    }
+                    distance += len;
+                }
+            } else {
+                painter.add(Shape::line(std::mem::take(points), stroke));
+            }
+        }
+        points.clear();
+    };
+    let mut points = Vec::new();
+    for &command in commands {
+        match command {
+            PathCommand::MoveTo(start) => {
+                paint(&mut points);
+                points.extend(projection.canvas(start));
+            }
+            PathCommand::LineTo(end) => {
+                if !points.is_empty() {
+                    points.extend(projection.canvas(end));
+                }
+            }
+            PathCommand::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                let (Some(&start), Some(a), Some(b), Some(end)) = (
+                    points.last(),
+                    projection.canvas(control1),
+                    projection.canvas(control2),
+                    projection.canvas(to),
+                ) else {
+                    continue;
+                };
+                let curve = egui::epaint::CubicBezierShape::from_points_stroke(
+                    [start, a, b, end],
+                    false,
+                    Color32::TRANSPARENT,
+                    Stroke::NONE,
+                );
+                points.extend(curve.flatten(Some(0.2)).into_iter().skip(1));
+            }
+        }
+    }
+    paint(&mut points);
+}
+
+pub(crate) type LabelBounds = FxHashMap<jellyflow::EdgeId, Vec<ViewRect>>;
+
 pub(crate) struct EdgePainter {
     pub projection: Projection,
     pub clip: Rect,
@@ -259,6 +358,7 @@ impl EdgePainter {
         plan: &EdgePaintPlan,
         presentation: &InteractionPresentation,
         callbacks: &mut FlowCanvasCallbacks<'_, S>,
+        labels: &LabelBounds,
     ) -> (Vec<Shape>, bool) {
         let mut shapes = Vec::new();
         let mut animated = false;
@@ -360,7 +460,11 @@ impl EdgePainter {
                     item.emphasis,
                     preview,
                 );
-                animated |= self.path(&mut shapes, path, ink);
+                let bounds = target
+                    .authored_edge()
+                    .and_then(|id| labels.get(&id))
+                    .map_or(&[][..], Vec::as_slice);
+                animated |= self.path(&mut shapes, path, ink, bounds);
             }
             for item in &plan.summary_brackets {
                 let raised =
@@ -385,7 +489,7 @@ impl EdgePainter {
                     item.emphasis,
                     None,
                 );
-                animated |= self.path(&mut shapes, &item.path, ink);
+                animated |= self.path(&mut shapes, &item.path, ink, &[]);
             }
         }
         let mut junctions = FxHashMap::default();
@@ -493,13 +597,20 @@ impl EdgePainter {
                 markers: [EdgeMarkerKind::None; 2],
                 target_backoff: 0.0,
             },
+            &[],
         );
         painter.extend(shapes);
         animated
     }
 
     /// Paints the stroke and markers, returning whether the visible shaft needs another frame.
-    fn path(&self, shapes: &mut Vec<Shape>, path: &EdgePath, mut ink: Ink) -> bool {
+    fn path(
+        &self,
+        shapes: &mut Vec<Shape>,
+        path: &EdgePath,
+        mut ink: Ink,
+        labels: &[ViewRect],
+    ) -> bool {
         if !ink.width.is_finite()
             || !ink.end_width.is_finite()
             || ink.width.max(ink.end_width) <= 0.0
@@ -546,8 +657,16 @@ impl EdgePainter {
         } else {
             0.0
         };
-        let has_visible_geometry =
-            ribbon::paint(shapes, self.clip, &segments, &ink, start, end, phase);
+        let has_visible_geometry = ribbon::paint(
+            shapes,
+            self.clip,
+            &segments,
+            &ink,
+            start..end,
+            phase,
+            labels,
+            self.projection.rect.min,
+        );
         let animated = moving
             && has_visible_geometry
             && (ink.start.a() > 0
@@ -1008,57 +1127,50 @@ pub(crate) fn interaction(
             _ => {}
         }
     }
-    if appearance.show_resize_handles {
-        for handle in &frame.resize_handles {
-            painter.rect(
-                Rect::from_center_size(
-                    projection.screen(handle.screen_pos),
-                    Vec2::splat(
-                        2.0 * chrome.resize_handle_radius
-                            * scale(HitTarget::Resize(handle.node, handle.handle)),
-                    ),
+    for handle in &frame.resize_handles {
+        painter.rect(
+            Rect::from_center_size(
+                projection.screen(handle.screen_pos),
+                Vec2::splat(
+                    2.0 * chrome.resize_handle_radius
+                        * scale(HitTarget::Resize(handle.node, handle.handle)),
                 ),
-                chrome.resize_handle_corner_radius,
-                theme.surface,
-                Stroke::new(chrome.resize_handle_border_width, theme.accent),
-                StrokeKind::Inside,
-            );
-        }
+            ),
+            chrome.resize_handle_corner_radius,
+            theme.surface,
+            Stroke::new(chrome.resize_handle_border_width, theme.accent),
+            StrokeKind::Inside,
+        );
     }
-    if appearance.show_bend_handles {
-        for handle in &frame.bend_handles {
-            let center = projection.screen(handle.screen_pos);
-            let fill = if handle.has_custom_center {
-                theme.accent
-            } else {
-                theme.surface
-            };
-            painter.circle(
-                center,
-                chrome.bend_handle_radius * scale(HitTarget::Bend(handle.edge)),
-                fill,
-                accent,
-            );
-        }
+    for handle in &frame.bend_handles {
+        let center = projection.screen(handle.screen_pos);
+        let fill = if handle.has_custom_center {
+            theme.accent
+        } else {
+            theme.surface
+        };
+        painter.circle(
+            center,
+            chrome.bend_handle_radius * scale(HitTarget::Bend(handle.edge)),
+            fill,
+            accent,
+        );
     }
-    if appearance.show_reconnect_knobs {
-        for &(child, pos) in &frame.branch_reconnect_knobs {
-            painter.circle(
-                projection.screen(pos),
-                chrome.reconnect_knob_radius * scale(HitTarget::StructuralBranch(child)),
-                theme.surface,
-                accent,
-            );
-        }
-        for knob in &frame.reconnect_knobs {
-            painter.circle(
-                projection.screen(knob.screen_pos),
-                chrome.reconnect_knob_radius
-                    * scale(HitTarget::Reconnect(knob.edge, knob.endpoint)),
-                theme.surface,
-                accent,
-            );
-        }
+    for &(child, pos) in &frame.branch_reconnect_knobs {
+        painter.circle(
+            projection.screen(pos),
+            chrome.reconnect_knob_radius * scale(HitTarget::StructuralBranch(child)),
+            theme.surface,
+            accent,
+        );
+    }
+    for knob in &frame.reconnect_knobs {
+        painter.circle(
+            projection.screen(knob.screen_pos),
+            chrome.reconnect_knob_radius * scale(HitTarget::Reconnect(knob.edge, knob.endpoint)),
+            theme.surface,
+            accent,
+        );
     }
     for handle in &frame.connect_handles {
         connect_handle(
@@ -1311,7 +1423,14 @@ mod tests {
         };
         let mut callbacks = FlowCanvasCallbacks::new(&mut render);
         callbacks.edge_style = Some(&mut resolve);
-        let (shapes, _) = painter.edges(&graph, &view, &plan, &presentation, &mut callbacks);
+        let (shapes, _) = painter.edges(
+            &graph,
+            &view,
+            &plan,
+            &presentation,
+            &mut callbacks,
+            &LabelBounds::default(),
+        );
         assert!(matches!(
             seen.as_slice(),
             [EdgeStyleTarget::Edge {
@@ -1361,9 +1480,10 @@ mod tests {
             Rect::EVERYTHING,
             &segments,
             &ink,
+            0.0..length,
             0.,
-            length,
-            0.
+            &[],
+            Pos2::ZERO
         ));
         let [Shape::Mesh(mesh)] = shapes.as_slice() else {
             panic!("missing ribbon")
@@ -1398,9 +1518,10 @@ mod tests {
             Rect::EVERYTHING,
             &[(a, b, 50.0), (b, a, 50.0)],
             &ink,
-            0.0,
-            100.0,
-            0.0
+            0.0..100.0,
+            0.,
+            &[],
+            Pos2::ZERO
         ));
         let [Shape::Mesh(mesh)] = shapes.as_slice() else {
             panic!("missing ribbon")
@@ -1475,8 +1596,14 @@ mod tests {
                     .with_animated(15.)
             };
             callbacks.edge_style = Some(&mut resolve);
-            let (shapes, animated) =
-                painter.edges(&graph, &view, &plan, &presentation, &mut callbacks);
+            let (shapes, animated) = painter.edges(
+                &graph,
+                &view,
+                &plan,
+                &presentation,
+                &mut callbacks,
+                &LabelBounds::default(),
+            );
             assert_eq!(animated, opacity > 0.);
             if opacity == 0. {
                 continue;
@@ -1528,7 +1655,14 @@ mod tests {
         plan.fork_trunks[0].end = plan.fork_trunks[0].start;
         let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
         let mut callbacks = FlowCanvasCallbacks::new(&mut render);
-        let (shapes, _) = painter.edges(&graph, &view, &plan, &presentation, &mut callbacks);
+        let (shapes, _) = painter.edges(
+            &graph,
+            &view,
+            &plan,
+            &presentation,
+            &mut callbacks,
+            &LabelBounds::default(),
+        );
         assert!(shapes.is_empty());
     }
 }
