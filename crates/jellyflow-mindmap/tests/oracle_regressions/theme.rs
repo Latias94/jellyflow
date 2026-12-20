@@ -207,3 +207,92 @@ fn root_branch_colors_use_document_order_across_folds_and_hoists() {
     assert!(!view.is_node_effectively_visible(id(2)));
     check(&store);
 }
+
+#[test]
+fn palette_construction_and_cached_indices_match_individual_queries() {
+    assert_eq!(ColorPalette::default(), ColorPalette::nordic_light());
+    let surface = CanvasSurfaceStyle::new(ThemeColor::rgb(1, 2, 3), true);
+    let colors = vec![ThemeColor::rgb(4, 5, 6)];
+    let palette = ColorPalette::new("custom", surface, colors.clone());
+    assert_eq!(palette.name, "custom");
+    assert_eq!(palette.surface, surface);
+    assert_eq!(palette.branch_colors, colors);
+    let mut graph = graph([
+        card(1, 0, Auto),
+        card(2, 1, Left),
+        card(3, 1, Right),
+        card(4, 1, Left),
+        card(5, 4, Auto),
+        card(6, 0, Auto).with_branch_summary(BranchSummary::new(id(1), [id(4), id(2)])),
+        card(7, 0, Auto),
+        card(8, 7, Right),
+    ]);
+    graph.nodes.get_mut(&id(2)).unwrap().sibling_order = -20;
+    graph.nodes.get_mut(&id(3)).unwrap().sibling_order = -20;
+    graph.nodes.get_mut(&id(3)).unwrap().hidden = true;
+    let store = GraphStore::new(graph.clone());
+    let expected = document_root_branch_indices(&graph);
+    assert_eq!(expected, document_root_branch_indices(&store));
+    assert_eq!(expected, document_root_branch_indices(&Meter::new(&store)));
+    for i in 1..=8 {
+        assert_eq!(
+            expected.get(&id(i)).copied(),
+            document_root_branch_index(&store, id(i))
+        );
+    }
+    let mut meter = Meter::new(&store);
+    meter.scans = Some(Cell::new(0));
+    assert_eq!(expected, document_root_branch_indices(&meter));
+    assert!(meter.scans.unwrap().get() <= 2);
+}
+
+#[test]
+fn radial_arrows_follow_visible_centers_and_radial_roots_keep_their_positions() {
+    let mut other = card(4, 0, Auto);
+    other.pos = CanvasPoint::new(2000., 800.);
+    let mut store = GraphStore::new(graph([card(1, 0, Auto), card(2, 1, Right), other]));
+    let policy = MindmapPolicy::default()
+        .with_layout_strategy(MindmapLayoutStrategy::Radial(Default::default()));
+    let mut scratch = LayoutScratch::default();
+    let roots = [pos(&store, 1), pos(&store, 4)];
+    apply_mindmap_command(
+        &mut store,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut scratch,
+        &tidy(),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!([pos(&store, 1), pos(&store, 4)], roots);
+    assert!(pos(&store, 2).x < pos(&store, 1).x);
+    let mut view = CanvasView::default();
+    view.sync_graph(&store);
+    let nav = |current, dir| navigate_branch(&store, &view, &policy, id(current), dir);
+    assert_eq!(nav(1, ArrowDirection::Left), Some(id(2)));
+    assert_eq!(nav(1, ArrowDirection::Right), None);
+    assert_eq!(nav(2, ArrowDirection::Right), Some(id(1)));
+    view.set_view_collapsed(&store, id(1), Some(true));
+    assert_eq!(
+        navigate_branch(&store, &view, &policy, id(1), ArrowDirection::Left),
+        None
+    );
+    let mut r = request(
+        &[2],
+        DropIntent::Canvas {
+            pos: CanvasPoint::default(),
+        },
+    );
+    r.drag_delta = CanvasPoint::new(25., 80.);
+    let expected = pos(&store, 2) + r.drag_delta;
+    apply_mindmap_command(
+        &mut store,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut scratch,
+        &Cmd::Drop(r),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(pos(&store, 2), expected);
+}

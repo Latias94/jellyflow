@@ -1,9 +1,8 @@
 use crate::{
-    MindmapCommand, MindmapError, MindmapPlan, MindmapPolicy, PendingNodeSpec,
-    planner::{document_sizes, finish, prepare},
+    MindmapCommand, MindmapError, MindmapPlan, MindmapPolicy, PendingNodeSpec, plan_mindmap_command,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasPoint, CommitError, DropCommitOutcome, DropIntent, DropRequest,
+    ApplyOutcome, CanvasPoint, CanvasRect, CommitError, DropCommitOutcome, DropIntent, DropRequest,
     GraphSource, GraphStore, GraphTransaction, Node,
 };
 use jellyflow_layout::{LayoutGeometry, LayoutScratch};
@@ -16,15 +15,31 @@ pub fn apply_mindmap_command<N: Clone, E: Clone + Default, P: Clone, FNode>(
     geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
     command: &MindmapCommand,
-    mut make_node: FNode,
+    make_node: FNode,
 ) -> Result<ApplyOutcome, MindmapError>
 where
     FNode: FnMut(&PendingNodeSpec) -> Node<N>,
 {
-    let (_, plan) = prepare(store, policy, geometry, scratch, command)?;
-    store.try_transaction_receipt(|tx| {
-        for p in &plan.create_nodes {
-            let mut node = make_node(&p.spec);
+    apply_mindmap_command_with_plan(store, policy, geometry, scratch, command, make_node)
+        .map(|(_, outcome)| outcome)
+}
+
+/// Plan once and return the exact edit committed with its selection and editing hints.
+pub fn apply_mindmap_command_with_plan<N: Clone, E: Clone + Default, P: Clone, FNode>(
+    store: &mut GraphStore<N, E, P>,
+    policy: &MindmapPolicy,
+    geometry: &LayoutGeometry,
+    scratch: &mut LayoutScratch,
+    command: &MindmapCommand,
+    make_node: FNode,
+) -> Result<(MindmapPlan, ApplyOutcome), MindmapError>
+where
+    FNode: FnMut(&PendingNodeSpec) -> Node<N>,
+{
+    let (plan, nodes) =
+        crate::planner::plan_with_factory(store, policy, geometry, scratch, command, make_node)?;
+    let outcome = store.try_transaction_receipt(|tx| -> Result<(), MindmapError> {
+        for (p, mut node) in plan.create_nodes.iter().zip(nodes) {
             node.id = p.spec.id;
             node.hidden = false;
             node.is_container = false;
@@ -32,8 +47,7 @@ where
             node.sizing = p.spec.sizing;
             node.container = p.spec.container;
             node.pos = p.pos;
-            // The plan attaches new siblings after detaching affected ranges.
-            node.branch_parent = None;
+            node.branch_parent = p.branch_parent;
             node.branch_connector = p.branch_connector;
             node.branch_summary.clone_from(&p.branch_summary);
             node.sibling_order = p.sibling_order;
@@ -43,30 +57,10 @@ where
             node.branch_offset = CanvasPoint::default();
             tx.add_node_with_ports(node, [])?;
         }
-        commit(tx, policy, geometry, scratch, command, plan)
-    })
-}
-
-fn commit<N: Clone, E: Clone + Default, P: Clone>(
-    tx: &mut GraphTransaction<'_, N, E, P>,
-    policy: &MindmapPolicy,
-    geometry: &LayoutGeometry,
-    scratch: &mut LayoutScratch,
-    command: &MindmapCommand,
-    mut plan: MindmapPlan,
-) -> Result<(), MindmapError> {
-    tx.apply_changes(&plan.changes)?;
-    plan.changes.clear();
-    finish(
-        &tx.as_source(),
-        policy,
-        document_sizes(geometry),
-        scratch,
-        command,
-        &mut plan,
-    )?;
-    tx.apply_changes(&plan.changes)?;
-    Ok(())
+        tx.apply_changes(&plan.changes)?;
+        Ok(())
+    })?;
+    Ok((plan, outcome))
 }
 
 /// Adapter callback. A merge handler owns its domain mutation inside the same transaction.
@@ -101,8 +95,9 @@ where
                 changed_nodes,
                 anchor: None,
             };
-            let (_, plan) = prepare(&tx.as_source(), policy, geometry, scratch, &command)?;
-            commit(tx, policy, geometry, scratch, &command, plan)
+            let plan = plan_mindmap_command(&tx.as_source(), policy, geometry, scratch, &command)?;
+            tx.apply_changes(&plan.changes)?;
+            Ok::<_, MindmapError>(())
         })
     } else if matches!(request.preview.intent, DropIntent::SpliceEdge { .. }) {
         return DropCommitOutcome::Unhandled;
@@ -115,6 +110,34 @@ where
         {
             node.pos = pos;
         }
+        if let DropIntent::InsideContainer { container } = request.preview.intent
+            && let Some(frame) = store.node(container)
+        {
+            let size = frame.sizing.resolve(
+                geometry.node_sizes.get(&container).copied(),
+                policy.default_card_size,
+            );
+            let origin = frame.pos
+                - CanvasPoint::new(size.width * frame.origin.0, size.height * frame.origin.1);
+            let rect = request
+                .preview
+                .target_rect
+                .filter(|r| r.is_positive_finite())
+                .unwrap_or(CanvasRect::new(origin, size));
+            if node.pos == CanvasPoint::default() || !rect.contains_point(node.pos) {
+                let card = node.sizing.resolve(
+                    geometry.node_sizes.get(&node.id).copied(),
+                    policy.default_card_size,
+                );
+                let x = card.width.min(rect.size.width);
+                let y = card.height.min(rect.size.height);
+                node.pos = rect.origin
+                    + CanvasPoint::new(
+                        (rect.size.width - x) * 0.5 + x * node.origin.0,
+                        (rect.size.height - y) * 0.5 + y * node.origin.1,
+                    );
+            }
+        }
         request.drag_roots = vec![node.id];
         request.drag_delta = CanvasPoint::default();
         // The store already checked both stamps. The transaction has no
@@ -124,8 +147,9 @@ where
         store.try_transaction_receipt(|tx| {
             tx.add_node_with_ports(node, [])?;
             let command = MindmapCommand::Drop(request);
-            let (_, plan) = prepare(&tx.as_source(), policy, geometry, scratch, &command)?;
-            commit(tx, policy, geometry, scratch, &command, plan)
+            let plan = plan_mindmap_command(&tx.as_source(), policy, geometry, scratch, &command)?;
+            tx.apply_changes(&plan.changes)?;
+            Ok::<_, MindmapError>(())
         })
     } else {
         apply_mindmap_command(

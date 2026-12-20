@@ -58,6 +58,8 @@ pub(crate) struct BranchIndex<'a> {
     policy: &'a MindmapPolicy,
     measurements: Measurements<'a>,
     branches: FxHashMap<NodeId, Branch>,
+    summary_wings: FxHashMap<NodeId, Option<Side>>,
+    owners_by_target: Option<FxHashMap<NodeId, Vec<NodeId>>>,
 }
 
 impl<'a> BranchIndex<'a> {
@@ -71,6 +73,8 @@ impl<'a> BranchIndex<'a> {
             policy,
             measurements,
             branches: FxHashMap::default(),
+            summary_wings: FxHashMap::default(),
+            owners_by_target: None,
         }
     }
 
@@ -90,10 +94,71 @@ impl<'a> BranchIndex<'a> {
         Some(CanvasRect::new(origin, size).center()?.x)
     }
 
-    pub fn side_of(&self, id: NodeId) -> Option<Side> {
+    fn summary_wing(&mut self, id: NodeId) -> Option<Side> {
+        if let Some(&wing) = self.summary_wings.get(&id) {
+            return wing;
+        }
+        if !self.source.index_capabilities().branch_summaries && self.owners_by_target.is_none() {
+            let mut owners = FxHashMap::<_, Vec<_>>::default();
+            self.source.for_each_node(&mut |n| {
+                if let Some(range) = n.branch_summary {
+                    for &target in &range.targets {
+                        owners.entry(target).or_default().push(n.id);
+                    }
+                }
+            });
+            self.owners_by_target = Some(owners);
+        }
+        // Resolve overlapping ranges together, including hidden members.
+        let mut pending = vec![id];
+        let mut visited = FxHashSet::default();
+        let mut owners = FxHashSet::default();
+        let mut wing = None;
+        while let Some(target) = pending.pop() {
+            if !visited.insert(target) {
+                continue;
+            }
+            let mut visit = |owner| {
+                if !owners.insert(owner) {
+                    return;
+                }
+                if let Some(n) = self.source.node(owner)
+                    && let Some(range) = n.branch_summary
+                {
+                    if n.branch_side_locked && n.branch_side != Side::Auto {
+                        wing = Some(n.branch_side);
+                    }
+                    for &member in &range.targets {
+                        if let Some(node) = self.source.node(member) {
+                            if node.branch_side == Side::Auto {
+                                pending.push(member);
+                            } else {
+                                wing = Some(node.branch_side);
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(index) = &self.owners_by_target {
+                if let Some(ids) = index.get(&target) {
+                    ids.iter().copied().for_each(visit);
+                }
+            } else {
+                self.source.for_each_summary_for_target(target, &mut visit);
+            }
+        }
+        self.summary_wings
+            .extend(visited.into_iter().map(|member| (member, wing)));
+        wing
+    }
+
+    pub fn side_of(&mut self, id: NodeId) -> Option<Side> {
         let n = self.source.node(id)?;
         if n.branch_side != Side::Auto {
             return Some(n.branch_side);
+        }
+        if let Some(wing) = self.summary_wing(id) {
+            return Some(wing);
         }
         let parent = self.source.node(n.hierarchy_parent()?)?;
         Some(if self.center_x(&n)? < self.center_x(&parent)? {
@@ -154,7 +219,7 @@ pub fn document_slot(
     after_vis: Option<NodeId>,
 ) -> usize {
     slot(
-        &BranchIndex::new(source, &MindmapPolicy::default(), Measurements::Authored),
+        &mut BranchIndex::new(source, &MindmapPolicy::default(), Measurements::Authored),
         &children(source, parent),
         visible_wing,
         before_vis,
@@ -162,20 +227,20 @@ pub fn document_slot(
     )
 }
 pub(crate) fn slot(
-    index: &BranchIndex<'_>,
+    index: &mut BranchIndex<'_>,
     ids: &[NodeId],
     wing: Option<Side>,
     before: Option<NodeId>,
     after: Option<NodeId>,
 ) -> usize {
     let wing = wing.filter(|s| *s != Side::Auto);
-    let visible = |id: NodeId| {
+    let mut visible = |id: NodeId| {
         index.source.node(id).is_some_and(|n| !n.hidden)
             && wing.is_none_or(|s| index.side_of(id) == Some(s))
     };
-    let index = |id| ids.iter().position(|&n| n == id && visible(id));
+    let mut index = |id| ids.iter().position(|&n| n == id && visible(id));
     after
-        .and_then(index)
+        .and_then(&mut index)
         .or_else(|| before.and_then(index).map(|i| i + 1))
         .or_else(|| wing.and_then(|_| ids.iter().rposition(|&n| visible(n)).map(|i| i + 1)))
         .unwrap_or(ids.len())

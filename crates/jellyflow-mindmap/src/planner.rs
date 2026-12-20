@@ -8,8 +8,8 @@ use jellyflow::{
     GraphChange as Change, GraphSource, NodeId, StoreError,
 };
 use jellyflow_layout::{
-    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, LayoutApplyOptions,
-    LayoutGeometry, LayoutScratch, fit_containers,
+    BilateralBalancePolicy, ContainerFitGeometry, ContainerFitMode, ContainerFitOptions,
+    LayoutApplyOptions, LayoutGeometry, LayoutNodePosition, LayoutScratch, fit_containers,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -23,7 +23,19 @@ pub fn plan_mindmap_command(
     scratch: &mut LayoutScratch,
     command: &Command,
 ) -> Result<MindmapPlan> {
+    plan_with_factory(source, policy, geometry, scratch, command, |_| ()).map(|(plan, _)| plan)
+}
+
+pub(crate) fn plan_with_factory<T>(
+    source: &dyn GraphSource,
+    policy: &MindmapPolicy,
+    geometry: &LayoutGeometry,
+    scratch: &mut LayoutScratch,
+    command: &Command,
+    mut make: impl FnMut(&PendingNodeSpec) -> T,
+) -> Result<(MindmapPlan, Vec<T>)> {
     let (draft, mut plan) = prepare(source, policy, geometry, scratch, command)?;
+    let nodes = plan.create_nodes.iter().map(|p| make(&p.spec)).collect();
     finish(
         &draft,
         policy,
@@ -32,7 +44,52 @@ pub fn plan_mindmap_command(
         command,
         &mut plan,
     )?;
-    Ok(plan)
+    if let Command::Drop(request) = command {
+        preserve_routes(source, request, &mut plan)?;
+    }
+    Ok((plan, nodes))
+}
+
+fn preserve_routes(
+    source: &dyn GraphSource,
+    request: &DropRequest,
+    plan: &mut MindmapPlan,
+) -> Result<()> {
+    let delta = |id| {
+        let from = source.node(id)?.pos;
+        Some(*plan.preview_positions.get(&id)? - from)
+    };
+    let mut routes = Vec::new();
+    for change in &request.default_batch.changes {
+        let Change::SetEdgeRoute { edge, .. } = change else {
+            continue;
+        };
+        let Some(e) = source.edge(*edge) else {
+            continue;
+        };
+        let Some(shift) = delta(e.source) else {
+            continue;
+        };
+        if shift == CanvasPoint::default() || delta(e.target) != Some(shift) {
+            continue;
+        }
+        let route = match e.route.center() {
+            Some(center) => e.route.with_center(Some(finite(center + shift)?)),
+            None => e.route,
+        };
+        let waypoints = e
+            .waypoints
+            .iter()
+            .map(|&p| finite(p + shift))
+            .collect::<Result<Vec<_>>>()?;
+        routes.push(Change::SetEdgeRoute {
+            edge: *edge,
+            route,
+            waypoints: (!waypoints.is_empty()).then_some(waypoints),
+        });
+    }
+    plan.changes.extend(routes);
+    Ok(())
 }
 
 struct Editor<'a, 'b> {
@@ -60,6 +117,7 @@ pub(crate) fn prepare<'a>(
 ) -> Result<(Draft<'a>, MindmapPlan)> {
     if let Command::Drop(r) = command {
         r.default_batch.validate(source)?;
+        finite(r.drag_delta)?;
     } else {
         ChangeBatch::default().validate(source)?;
     }
@@ -184,18 +242,22 @@ pub(crate) fn prepare<'a>(
         Command::TidySubtree {
             root,
             clear_manual_offsets,
-            rebalance_wings,
+            ..
         } => {
             e.touch(*root)?;
-            e.tidy(&[*root], *clear_manual_offsets, *rebalance_wings)?;
+            if *clear_manual_offsets {
+                e.clear_offsets(&[*root])?;
+            }
         }
         Command::TidyAllForest {
             clear_manual_offsets,
-            rebalance_wings,
+            ..
         } => {
             let roots = children(&e.draft, None);
-            e.plan.affected_roots = roots.clone();
-            e.tidy(&roots, *clear_manual_offsets, *rebalance_wings)?;
+            if *clear_manual_offsets {
+                e.clear_offsets(&roots)?;
+            }
+            e.plan.affected_roots = roots;
         }
         Command::ReflowOnSizeChange {
             changed_nodes,
@@ -209,6 +271,19 @@ pub(crate) fn prepare<'a>(
             }
         }
     }
+    for owner in e.draft.invalid_summaries() {
+        match command {
+            Command::SwitchSide { node, .. } => {
+                let mut range = attached_summary(&e.draft, owner)?.clone();
+                range.targets.retain(|id| id != node);
+                if !range.valid_range(owner, &e.draft) {
+                    return Err(StoreError::InvalidSummary(owner).into());
+                }
+                e.set_summary(owner, Some(range))?;
+            }
+            _ => return Err(StoreError::InvalidSummary(owner).into()),
+        }
+    }
     e.plan.affected_roots.retain(|&id| {
         e.draft
             .node(id)
@@ -217,6 +292,14 @@ pub(crate) fn prepare<'a>(
     e.plan.affected_roots.sort_unstable();
     e.plan.affected_roots.dedup();
     Ok((e.draft, e.plan))
+}
+
+fn finite(point: CanvasPoint) -> Result<CanvasPoint> {
+    if point.is_finite() {
+        Ok(point)
+    } else {
+        Err(StoreError::InvalidGeometry.into())
+    }
 }
 
 fn attached_summary(source: &dyn GraphSource, id: NodeId) -> Result<&BranchSummary> {
@@ -253,6 +336,7 @@ impl Editor<'_, '_> {
     }
     fn offset(&mut self, node: NodeId, offset: CanvasPoint) -> Result<()> {
         let n = self.draft.edit(node)?;
+        finite(offset)?;
         if n.branch_offset != offset {
             n.branch_offset = offset;
             self.plan
@@ -261,21 +345,9 @@ impl Editor<'_, '_> {
         }
         Ok(())
     }
-    fn tidy(&mut self, roots: &[NodeId], clear: bool, rebalance: bool) -> Result<()> {
-        if !clear && !rebalance {
-            return Ok(());
-        }
+    fn clear_offsets(&mut self, roots: &[NodeId]) -> Result<()> {
         for node in descendants(&self.draft, roots) {
-            if clear {
-                self.offset(node, CanvasPoint::default())?;
-            }
-            if rebalance && self.branches.splits(Some(node)) {
-                for child in children(&self.draft, Some(node)) {
-                    if !facts(&self.draft, child)?.branch_side_locked {
-                        self.set_side(child, Side::Auto, false)?;
-                    }
-                }
-            }
+            self.offset(node, CanvasPoint::default())?;
         }
         Ok(())
     }
@@ -294,7 +366,7 @@ impl Editor<'_, '_> {
             });
         }
         self.draft.set_children(parent, ids);
-        self.draft.check_summaries(parent, None)
+        Ok(())
     }
     fn insert(
         &mut self,
@@ -304,15 +376,6 @@ impl Editor<'_, '_> {
         at: Slot,
     ) -> Result<()> {
         let pos = facts(&self.draft, parent)?.pos;
-        // Insertion may temporarily split a range until the new sibling is enrolled.
-        let mut owners = Vec::new();
-        self.draft
-            .for_each_branch_summary_child(parent, &mut |id| owners.push(id));
-        let mut ranges = Vec::with_capacity(owners.len());
-        for owner in owners {
-            ranges.push((owner, attached_summary(&self.draft, owner)?.clone()));
-            self.set_summary(owner, None)?;
-        }
         if let Slot::Between(before, after) = at
             && self.branches.splits(Some(parent))
             && let Some(anchor) = before.or(after)
@@ -323,7 +386,7 @@ impl Editor<'_, '_> {
         }
         self.draft.add(spec, pos)?;
         self.attach(&[spec.id], Some(parent), side, at)?;
-        self.enroll_sibling(parent, spec.id, ranges)?;
+        self.enroll_sibling(parent, spec.id)?;
         self.record_creation(spec.clone())
     }
     fn record_creation(&mut self, spec: PendingNodeSpec) -> Result<()> {
@@ -350,16 +413,15 @@ impl Editor<'_, '_> {
             .push(Change::SetBranchSummary { node, summary });
         Ok(())
     }
-    fn enroll_sibling(
-        &mut self,
-        parent: NodeId,
-        node: NodeId,
-        ranges: Vec<(NodeId, BranchSummary)>,
-    ) -> Result<()> {
+    fn enroll_sibling(&mut self, parent: NodeId, node: NodeId) -> Result<()> {
         // Insertion normalizes orders across both wings, including hidden siblings.
         let inserted = facts(&self.draft, node)?;
         let (order, side) = (inserted.sibling_order, inserted.branch_side);
-        for (owner, mut range) in ranges {
+        let mut owners = Vec::new();
+        self.draft
+            .for_each_branch_summary_child(parent, &mut |id| owners.push(id));
+        for owner in owners {
+            let mut range = attached_summary(&self.draft, owner)?.clone();
             let mut targets = Vec::with_capacity(range.targets.len() + 1);
             let mut wing = Side::Auto;
             for &id in &range.targets {
@@ -376,6 +438,9 @@ impl Editor<'_, '_> {
                 && let Some(&target) = range.targets.first()
             {
                 wing = self.branches.side_of(target).unwrap_or(Side::Auto);
+                if side != Side::Auto && wing != side && !range.valid_range(owner, &self.draft) {
+                    self.set_side(target, wing, false)?;
+                }
             }
             if (wing == Side::Auto || side == Side::Auto || wing == side)
                 && targets.iter().any(|&(key, _)| key < order)
@@ -384,8 +449,8 @@ impl Editor<'_, '_> {
                 targets.push((order, node));
                 targets.sort_unstable();
                 range.targets = targets.into_iter().map(|(_, id)| id).collect();
+                self.set_summary(owner, Some(range))?;
             }
-            self.set_summary(owner, Some(range))?;
         }
         Ok(())
     }
@@ -446,9 +511,18 @@ impl Editor<'_, '_> {
                     .ok_or(Error::Invalid("missing sibling slot"))?
                     + usize::from(position == SiblingPosition::After)
             }
-            _ => slot(&self.branches, &list, wing, before, after),
+            _ => slot(&mut self.branches, &list, wing, before, after),
         };
-        for (i, &node) in ids.iter().enumerate() {
+        // Cross-parent moves stage outside the destination before normalization.
+        let mut provisional = list
+            .last()
+            .and_then(|&id| self.draft.node(id))
+            .map_or(0, |n| n.sibling_order);
+        if provisional.checked_add(ids.len() as i64).is_none() {
+            self.reorder(parent, list.clone())?;
+            provisional = list.len() as i64 * 10;
+        }
+        for &node in ids {
             let n = facts(&self.draft, node)?;
             let same = n.branch_parent == parent;
             let target = if parent.is_none() {
@@ -463,8 +537,13 @@ impl Editor<'_, '_> {
             if !same && n.branch_parent.is_some() {
                 self.touch(node)?;
             }
-            let sibling_order = (index + i) as i64 * 10;
-            self.reparent(node, parent, sibling_order, target, locked)?;
+            if same {
+                self.set_side(node, target, locked)?;
+                self.offset(node, CanvasPoint::default())?;
+            } else {
+                provisional += 1;
+                self.reparent(node, parent, provisional, target, locked)?;
+            }
         }
         list.splice(index..index, ids.iter().copied());
         self.reorder(parent, list)
@@ -495,8 +574,8 @@ impl Editor<'_, '_> {
             SiblingDirection::Next => i + 1,
         };
         if let Some(&other) = peers.get(index) {
-            let a = slot(&self.branches, &list, None, None, Some(node));
-            let b = slot(&self.branches, &list, None, None, Some(other));
+            let a = slot(&mut self.branches, &list, None, None, Some(node));
+            let b = slot(&mut self.branches, &list, None, None, Some(other));
             list.swap(a, b);
             self.reorder(parent, list)?;
             self.touch(node)?;
@@ -553,7 +632,7 @@ impl Editor<'_, '_> {
 
     fn translate(&mut self, node: NodeId, delta: CanvasPoint) -> Result<()> {
         let n = self.draft.edit(node)?;
-        n.pos = n.pos + delta;
+        n.pos = finite(n.pos + delta)?;
         self.plan
             .changes
             .push(Change::MoveNodes(vec![(node, n.pos)]));
@@ -562,7 +641,13 @@ impl Editor<'_, '_> {
     fn detach(&mut self, ids: &[NodeId], delta: CanvasPoint) -> Result<()> {
         let mut branches = vec![];
         for &id in ids {
-            if facts(&self.draft, id)?.branch_parent.is_some() {
+            let n = facts(&self.draft, id)?;
+            if n.branch_summary.is_some() {
+                self.touch(id)?;
+                self.set_summary(id, None)?;
+                self.offset(id, CanvasPoint::default())?;
+                self.plan.affected_roots.push(id);
+            } else if n.hierarchy_parent().is_some() {
                 branches.push(id);
             } else {
                 self.touch(id)?;
@@ -595,14 +680,27 @@ impl Editor<'_, '_> {
         Ok(())
     }
 
-    fn apply_drop_geometry(&mut self, request: &DropRequest, ids: &[NodeId]) -> Result<()> {
+    fn apply_drop_geometry(
+        &mut self,
+        request: &DropRequest,
+        ids: &[NodeId],
+        nested: &FxHashSet<NodeId>,
+    ) -> Result<()> {
+        let pinned = |id: &NodeId| {
+            self.policy
+                .container_fit
+                .as_ref()
+                .is_some_and(|fit| fit.pinned_containers.contains(id))
+        };
         let mut branch_nodes = None;
         for change in &request.default_batch.changes {
             match change {
-                Change::SetContainer { node, container } => {
+                Change::SetContainer { node, container } if !nested.contains(node) => {
                     self.set_container(*node, *container)?
                 }
-                Change::ResizeNode { node, sizing } if facts(&self.draft, *node)?.is_container => {
+                Change::ResizeNode { node, sizing }
+                    if !pinned(node) && facts(&self.draft, *node)?.is_container =>
+                {
                     if !sizing.is_valid() {
                         return Err(StoreError::InvalidGeometry.into());
                     }
@@ -614,7 +712,7 @@ impl Editor<'_, '_> {
                         .get_or_insert_with(|| FxHashSet::from_iter(descendants(&self.draft, ids)));
                     let mut carried = Vec::new();
                     for &(node, pos) in moves {
-                        if branch.contains(&node) {
+                        if branch.contains(&node) || pinned(&node) {
                             continue;
                         }
                         if !pos.is_finite() {
@@ -645,16 +743,26 @@ impl Editor<'_, '_> {
             DropIntent::InsertSibling { parent, .. } => parent,
             _ => None,
         };
-        if let Some(parent) = parent {
-            let moving: FxHashSet<_> = ids.iter().copied().collect();
-            if let Some(node) = ancestry(&self.draft, parent)?
+        let mut moving: FxHashSet<_> = ids.iter().copied().collect();
+        if let Some(parent) = parent
+            && let Some(node) = ancestry(&self.draft, parent)?
                 .into_iter()
                 .find(|id| moving.contains(id))
-            {
-                return Err(StoreError::BranchCycle { node, parent }.into());
-            }
+        {
+            return Err(StoreError::BranchCycle { node, parent }.into());
         }
-        self.apply_drop_geometry(r, &ids)?;
+        moving.extend(r.dragging_nodes.iter().copied());
+        let nested = moving
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.draft
+                    .node(id)
+                    .and_then(|n| n.container)
+                    .is_some_and(|c| moving.contains(&c))
+            })
+            .collect();
+        self.apply_drop_geometry(r, &ids, &nested)?;
         self.plan.next_selection = Some(ids.clone());
         match r.preview.intent {
             DropIntent::AsChild { parent, side } => {
@@ -666,7 +774,17 @@ impl Editor<'_, '_> {
                 before_node,
                 after_node,
                 ..
-            } => self.attach(&ids, parent, side, Slot::Between(before_node, after_node)),
+            } => {
+                self.attach(&ids, parent, side, Slot::Between(before_node, after_node))?;
+                if let Some(parent) = parent
+                    && r.external_payload_id.is_some()
+                {
+                    for node in ids {
+                        self.enroll_sibling(parent, node)?;
+                    }
+                }
+                Ok(())
+            }
             DropIntent::DetachBranch { .. } => self.detach(&ids, r.drag_delta),
             DropIntent::Canvas { .. }
                 if self.policy.blank_drag == BlankDragBehavior::DetachToRoot =>
@@ -674,7 +792,7 @@ impl Editor<'_, '_> {
                 self.detach(&ids, r.drag_delta)
             }
             DropIntent::InsideContainer { container } if r.external_payload_id.is_some() => {
-                for node in ids {
+                for node in ids.into_iter().filter(|id| !nested.contains(id)) {
                     self.set_container(node, Some(container))?;
                 }
                 Ok(())
@@ -683,14 +801,16 @@ impl Editor<'_, '_> {
                 let mut offsets = vec![];
                 for &node in &ids {
                     self.touch(node)?;
-                    if let DropIntent::InsideContainer { container } = r.preview.intent {
+                    if let DropIntent::InsideContainer { container } = r.preview.intent
+                        && !nested.contains(&node)
+                    {
                         self.set_container(node, Some(container))?;
                     }
                     let n = facts(&self.draft, node)?;
-                    if n.branch_parent.is_none() {
+                    if n.hierarchy_parent().is_none() {
                         self.translate(node, r.drag_delta)?;
                     } else {
-                        offsets.push((node, n.pos + r.drag_delta));
+                        offsets.push((node, finite(n.pos + r.drag_delta)?));
                         // Retain ancestor offsets when measuring the branch's own tidy origin.
                         self.offset(node, CanvasPoint::default())?;
                     }
@@ -704,6 +824,7 @@ impl Editor<'_, '_> {
                         document_sizes(self.geometry),
                         &self.plan.affected_roots,
                         None,
+                        BilateralBalancePolicy::KeepExistingSide,
                         scratch,
                     )?;
                     let positions: rustc_hash::FxHashMap<_, _> =
@@ -720,7 +841,11 @@ impl Editor<'_, '_> {
             _ => Err(Error::Invalid("drop requires a host handler")),
         }
     }
-    fn promote(&mut self, parent: Option<NodeId>, deleted: &FxHashSet<NodeId>) -> Result<()> {
+    fn promote(
+        &mut self,
+        parent: Option<NodeId>,
+        deleted: &FxHashSet<NodeId>,
+    ) -> Result<Vec<NodeId>> {
         // Flatten deleted slots in document order, stopping at each first survivor.
         let mut stack = Vec::new();
         let mut list = Vec::new();
@@ -751,7 +876,7 @@ impl Editor<'_, '_> {
                 list.push(node);
             }
         }
-        self.reorder(parent, list)
+        Ok(list)
     }
 
     fn delete(
@@ -780,17 +905,29 @@ impl Editor<'_, '_> {
         if mode == BranchDeleteMode::PromoteChildren {
             let mut visited = FxHashSet::default();
             for &id in &removed {
-                let parent = facts(source, id)?.branch_parent;
+                let n = facts(source, id)?;
+                if n.branch_summary.is_some() {
+                    continue;
+                }
+                let parent = n.branch_parent;
                 if parent.is_none_or(|p| !deleted.contains(&p)) && visited.insert(parent) {
-                    self.promote(parent, &deleted)?;
+                    let order = self.promote(parent, &deleted)?;
+                    self.reorder(parent, order)?;
                 }
             }
         }
-        self.draft.remove(deleted)?;
+        let detached = self.draft.remove(deleted)?;
         self.plan.changes.push(Change::Delete {
             nodes: removed,
             edges: vec![],
         });
+        // Reordering makes the transaction require an explicit repair.
+        for node in detached {
+            self.plan.changes.push(Change::SetBranchSummary {
+                node,
+                summary: None,
+            });
+        }
         self.plan.next_selection = Some(vec![]);
         Ok(())
     }
@@ -801,9 +938,9 @@ pub(crate) fn document_sizes(geometry: &LayoutGeometry) -> LayoutGeometry {
     LayoutGeometry::default().with_node_sizes(geometry.node_sizes.clone())
 }
 
-/// Both the draft and the indexed transaction use this exact placement pass.
+/// Convert the speculative edit into a complete, replayable transaction.
 pub(crate) fn finish(
-    source: &dyn GraphSource,
+    source: &Draft<'_>,
     policy: &MindmapPolicy,
     sizes: LayoutGeometry,
     scratch: &mut LayoutScratch,
@@ -825,7 +962,14 @@ pub(crate) fn finish(
             plan.preview_positions.insert(id, facts(source, id)?.pos);
         }
     } else if plan.affected_roots.is_empty() {
-        return Ok(());
+        if let Some(fit) = &policy.container_fit
+            && !source.affected_containers.is_empty()
+        {
+            let geometry = ContainerFitGeometry::from_sizes(source, &sizes.node_sizes)
+                .with_default_node_size(policy.default_card_size)
+                .with_affected_nodes(source, source.affected_containers.iter().copied());
+            plan.changes.extend(fit_containers(source, &geometry, fit));
+        }
     } else {
         finish_layout(source, policy, sizes, scratch, command, plan)?;
     }
@@ -834,7 +978,7 @@ pub(crate) fn finish(
 }
 
 fn finish_layout(
-    source: &dyn GraphSource,
+    source: &Draft<'_>,
     policy: &MindmapPolicy,
     mut sizes: LayoutGeometry,
     scratch: &mut LayoutScratch,
@@ -848,7 +992,7 @@ fn finish_layout(
     for p in &plan.create_nodes {
         sizes.node_sizes.insert(p.spec.id, p.spec.size_hint);
     }
-    let result = solve(source, policy, sizes, &plan.affected_roots, anchor, scratch)?;
+
     let rebalance = matches!(
         command,
         Command::TidyAllForest {
@@ -859,6 +1003,20 @@ fn finish_layout(
             ..
         }
     );
+    let balance = if rebalance {
+        BilateralBalancePolicy::RebalanceUnlocked
+    } else {
+        BilateralBalancePolicy::KeepExistingSide
+    };
+    let mut result = solve(
+        source,
+        policy,
+        sizes,
+        &plan.affected_roots,
+        anchor,
+        balance,
+        scratch,
+    )?;
     let persist = policy.balance_on_first_attach || rebalance;
     if persist {
         for (&node, &side) in &result.resolved_sides {
@@ -885,6 +1043,19 @@ fn finish_layout(
             p.branch_side = side;
         }
     }
+    // Include frames that lost members even if no surviving branch visits them.
+    if policy.container_fit.is_some() {
+        for &id in &source.affected_containers {
+            if !plan.preview_positions.contains_key(&id)
+                && let Some(n) = source.node(id)
+            {
+                let size = n.sizing.resolve(None, policy.default_card_size);
+                result
+                    .nodes
+                    .push(LayoutNodePosition::new(id, n.pos, n.pos, size));
+            }
+        }
+    }
     let changes = result.into_changes(source, &options);
     plan.changes.extend(changes);
     Ok(())
@@ -906,6 +1077,13 @@ fn finalize_placements(plan: &mut MindmapPlan) {
         }
     }
     for p in &mut plan.create_nodes {
+        // A host creates the record with its final parent, order and wing.
+        // Never replay an intermediate attachment over that placement.
+        plan.changes.retain(|change| {
+            !matches!(change,
+            Change::ReparentBranch { node, .. } | Change::SetBranchSideLocked {node, ..}
+                if *node == p.spec.id)
+        });
         if let Some(&pos) = plan.preview_positions.get(&p.spec.id) {
             p.pos = pos;
         }

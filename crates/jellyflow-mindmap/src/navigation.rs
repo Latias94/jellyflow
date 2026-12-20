@@ -1,5 +1,5 @@
 use crate::{
-    MindmapPolicy,
+    MindmapLayoutStrategy, MindmapPolicy,
     ordering::{BranchIndex, Measurements},
 };
 use jellyflow::{
@@ -28,6 +28,29 @@ pub fn navigate_branch(
         return None;
     }
     let parent = source.node(current)?.hierarchy_parent();
+    if matches!(policy.layout_strategy, MindmapLayoutStrategy::Radial(_)) {
+        let center = view.node_rect(source, current)?.center()?;
+        let siblings = parent.map(|p| view.outline_children(p)).unwrap_or_default();
+        return parent
+            .into_iter()
+            .chain(view.outline_children(current))
+            .chain(siblings)
+            .filter(|&id| id != current && view.is_node_effectively_visible(id))
+            .filter_map(|id| {
+                let candidate = view.node_rect(source, id)?.center()?;
+                let x = f64::from(candidate.x) - f64::from(center.x);
+                let y = f64::from(candidate.y) - f64::from(center.y);
+                let (forward, cross) = match dir {
+                    Left => (-x, y),
+                    Right => (x, y),
+                    Up => (-y, x),
+                    Down => (y, x),
+                };
+                (forward > 0. && cross.abs() <= forward).then_some((id, x * x + y * y))
+            })
+            .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.cmp(b)))
+            .map(|(id, _)| id);
+    }
     let mut index = BranchIndex::new(source, policy, Measurements::View(view));
     let outgoing = index.get(current).ok()?;
     let zone = match parent {

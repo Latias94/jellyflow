@@ -609,3 +609,273 @@ fn external_container_drop_fits_nested_frames_in_preview_and_one_commit() {
     undo(&mut store, &original);
     store.graph().validate().unwrap();
 }
+
+#[test]
+fn moving_a_frame_with_a_selected_member_keeps_the_inner_container() {
+    let mut member = card(2, 0, Auto);
+    member.container = Some(id(1));
+    let before = graph([frame(1, 0), member, frame(3, 0)]);
+    let mut store = GraphStore::new(before.clone());
+    let mut drop = request(&[1, 2], DropIntent::InsideContainer { container: id(3) });
+    drop.drag_delta = CanvasPoint::new(100., 50.);
+    drop.default_batch = ChangeBatch::new(vec![GraphChange::SetContainer {
+        node: id(2),
+        container: Some(id(3)),
+    }]);
+    check(&mut store, Cmd::Drop(drop.clone()));
+    assert_eq!(store.node(id(1)).unwrap().container, Some(id(3)));
+    assert_eq!(store.node(id(2)).unwrap().container, Some(id(1)));
+    assert_eq!(pos(&store, 2), before.nodes[&id(2)].pos + drop.drag_delta);
+    undo(&mut store, &before);
+}
+
+#[test]
+fn deleting_an_independent_root_refits_its_entire_frame_chain() {
+    let mut inner = frame(2, 0).with_fixed_size(CanvasSize::new(1300., 900.));
+    inner.container = Some(id(1));
+    let mut a = card(3, 0, Auto);
+    a.container = Some(id(2));
+    let mut b = card(4, 0, Auto);
+    b.container = Some(id(2));
+    b.pos.x += 1000.;
+    let before = graph([
+        frame(1, 0).with_fixed_size(CanvasSize::new(1500., 1200.)),
+        inner,
+        a,
+        b,
+    ]);
+    let mut store = GraphStore::new(before.clone());
+    let mut policy = MindmapPolicy::default();
+    policy.container_fit = Some(ContainerFitOptions::default());
+    for mode in [
+        BranchDeleteMode::DeleteSubtree,
+        BranchDeleteMode::PromoteChildren,
+    ] {
+        let cmd = Cmd::Delete {
+            nodes: vec![id(4)],
+            mode,
+        };
+        let preview = plan(&store, &policy, &cmd);
+        assert!(preview.affected_roots.is_empty());
+        let (committed, _) = apply_mindmap_command_with_plan(
+            &mut store,
+            &policy,
+            &LayoutGeometry::default(),
+            &mut LayoutScratch::default(),
+            &cmd,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(preview, committed);
+        for i in [1, 2] {
+            assert!(
+                store
+                    .node(id(i))
+                    .unwrap()
+                    .sizing
+                    .resolve(None, policy.default_card_size)
+                    .width
+                    < 500.
+            );
+        }
+        undo(&mut store, &before);
+    }
+}
+
+#[test]
+fn pinned_frame_rejects_automatic_expansion_and_fold_preserves_anchors() {
+    let mut member = card(3, 0, Auto);
+    member.container = Some(id(2));
+    member.expand_container = true;
+    let before = graph([card(1, 0, Auto), frame(2, 1), member, frame(4, 1)]);
+    let mut store = GraphStore::new(before.clone());
+    let mut policy = MindmapPolicy::default();
+    policy.container_fit = Some(
+        ContainerFitOptions::default()
+            .with_pinned_containers([id(2)])
+            .with_anchor_node(id(4)),
+    );
+    let mut view = CanvasView::default();
+    view.sync_graph(&store);
+    let compact =
+        compact_view_for_fold(&store, &view, &policy, id(1), &mut LayoutScratch::default())
+            .unwrap();
+    for i in [2, 4] {
+        assert_eq!(compact[&id(i)], pos(&store, i));
+    }
+    let mut r = request(&[3], DropIntent::InsideContainer { container: id(2) });
+    r.drag_delta = CanvasPoint::new(-200., 500.);
+    r.default_batch = ChangeBatch::new(vec![
+        GraphChange::MoveNodes(vec![(id(2), CanvasPoint::default())]),
+        GraphChange::ResizeNode {
+            node: id(2),
+            sizing: NodeSizing::fixed(800., 600.),
+        },
+    ]);
+    apply_mindmap_command(
+        &mut store,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        &Cmd::Drop(r),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(store.graph().nodes[&id(2)], before.nodes[&id(2)]);
+    undo(&mut store, &before);
+}
+
+#[test]
+fn manual_reference_waypoints_follow_only_a_shared_final_translation() {
+    let mut g = graph([card(1, 0, Auto), card(2, 1, Right), card(3, 0, Auto)]);
+    let point = CanvasPoint::new(360., 415.);
+    for i in [2, 3] {
+        g.add_edge(
+            Edge::with_anchors(
+                id(1),
+                EdgeAnchor::default(),
+                id(i),
+                EdgeAnchor::default(),
+                (),
+            )
+            .with_kind(EdgeKind::Reference)
+            .with_id(EdgeId::from_u64(i))
+            .with_route(EdgeRoute::Polyline)
+            .with_waypoints(vec![point]),
+        );
+    }
+    let mut store = GraphStore::new(g);
+    apply(&mut store, &tidy());
+    let before = store.graph().clone();
+    let mut r = request(
+        &[1],
+        DropIntent::Canvas {
+            pos: CanvasPoint::default(),
+        },
+    );
+    r.drag_delta = CanvasPoint::new(50., 25.);
+    let shifted = point + r.drag_delta;
+    r.default_batch = ChangeBatch::new(
+        [2, 3]
+            .map(|i| GraphChange::SetEdgeRoute {
+                edge: EdgeId::from_u64(i),
+                route: EdgeRoute::Polyline,
+                waypoints: Some(vec![shifted]),
+            })
+            .to_vec(),
+    );
+    check(&mut store, Cmd::Drop(r));
+    assert_eq!(
+        store.graph().edges[&EdgeId::from_u64(2)].waypoints,
+        [shifted]
+    );
+    assert_eq!(store.graph().edges[&EdgeId::from_u64(3)].waypoints, [point]);
+    undo(&mut store, &before);
+}
+
+#[test]
+fn nonfinite_drag_positions_and_offsets_are_rejected_before_replay() {
+    for (node, x, delta) in [
+        (1, 0., f32::NAN),
+        (2, 0., f32::INFINITY),
+        (1, f32::MAX, f32::MAX),
+        (2, f32::MAX, f32::MAX),
+    ] {
+        let mut g = graph([card(1, 0, Auto), card(2, 1, Right)]);
+        g.nodes.get_mut(&id(node)).unwrap().pos.x = x;
+        let mut store = GraphStore::new(g.clone());
+        let mut r = request(
+            &[node],
+            DropIntent::Canvas {
+                pos: CanvasPoint::default(),
+            },
+        );
+        r.drag_delta.x = delta;
+        let cmd = Cmd::Drop(r);
+        let policy = MindmapPolicy::default();
+        let geometry = LayoutGeometry::default();
+        let mut scratch = LayoutScratch::default();
+        assert!(matches!(
+            plan_mindmap_command(&store, &policy, &geometry, &mut scratch, &cmd),
+            Err(MindmapError::Store(StoreError::InvalidGeometry))
+        ));
+        assert!(matches!(
+            apply_mindmap_command(
+                &mut store,
+                &policy,
+                &geometry,
+                &mut scratch,
+                &cmd,
+                |_| unreachable!()
+            ),
+            Err(MindmapError::Store(StoreError::InvalidGeometry))
+        ));
+        assert_eq!(store.graph(), &g);
+        assert!(!store.can_undo());
+    }
+}
+
+#[test]
+fn external_default_and_outside_positions_land_inside_the_target() {
+    let mut f = frame(1, 0).with_fixed_size(CanvasSize::new(600., 400.));
+    f.pos = CanvasPoint::new(1800., 900.);
+    let rect = CanvasRect::new(f.pos, CanvasSize::new(600., 400.));
+    let before = graph([f]);
+    let mut store = GraphStore::new(before.clone());
+    for initial in [CanvasPoint::default(), CanvasPoint::new(-400., 5.)] {
+        let mut drop = request(&[], DropIntent::InsideContainer { container: id(1) });
+        drop.preview.target_rect = Some(rect);
+        drop.external_payload_id = Some("excerpt".into());
+        let mut node = card(2, 0, Auto);
+        node.pos = initial;
+        let result = handle_mindmap_drop(
+            &mut store,
+            &MindmapPolicy::default(),
+            &LayoutGeometry::default(),
+            &mut LayoutScratch::default(),
+            drop,
+            |_, _| unreachable!(),
+            |_| Some(node),
+        );
+        assert!(matches!(result, DropCommitOutcome::Committed { .. }));
+        assert!(rect.contains_rect(CanvasRect::new(pos(&store, 2), CanvasSize::new(100., 80.))));
+        assert_eq!(store.graph().nodes[&id(1)], before.nodes[&id(1)]);
+        undo(&mut store, &before);
+    }
+}
+
+#[test]
+fn folded_as_child_ghost_excludes_the_incoming_expanded_tree() {
+    let store = GraphStore::new(graph([
+        card(1, 0, Auto),
+        card(2, 1, Right),
+        card(3, 1, Right),
+        card(4, 0, Auto),
+        card(5, 4, Right),
+        card(6, 4, Right),
+        card(7, 4, Right),
+        card(8, 3, Right),
+    ]));
+    let mut view = CanvasView::default();
+    view.sync_graph(&store);
+    view.set_view_collapsed(&store, id(2), Some(true));
+    let policy = MindmapPolicy::default();
+    let mut scratch = LayoutScratch::default();
+    let compact = compact_view_for_fold(&store, &view, &policy, id(1), &mut scratch).unwrap();
+    let preview = DropPreview::new(
+        DropIntent::AsChild {
+            parent: id(2),
+            side: Right,
+        },
+        None,
+        None,
+    );
+    for roots in [vec![id(4)], vec![]] {
+        let ghost =
+            plan_ghost_slot(&store, &view, &policy, &preview, &roots, &mut scratch).unwrap();
+        assert_eq!(ghost, compact);
+    }
+    view.set_view_collapsed(&store, id(2), Some(false));
+    let ghost = plan_ghost_slot(&store, &view, &policy, &preview, &[], &mut scratch).unwrap();
+    assert_ne!(ghost[&id(3)], compact[&id(3)]);
+}

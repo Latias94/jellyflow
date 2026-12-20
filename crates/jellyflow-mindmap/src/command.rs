@@ -61,6 +61,8 @@ impl PendingNodeSpec {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
+/// Create this node with its final topology and apply the plan changes in the
+/// same transaction. Summary ranges are validated when the transaction ends.
 pub struct PendingNodePlacement {
     pub spec: PendingNodeSpec,
     pub pos: CanvasPoint,

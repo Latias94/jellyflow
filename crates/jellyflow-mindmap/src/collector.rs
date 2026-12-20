@@ -55,7 +55,13 @@ impl CollectorTarget {
                 && side.is_none_or(|s| index.side_of(id) == Some(s))
         });
         let wing = side.or_else(|| after.filter(|_| split).and_then(|id| index.side_of(id)));
-        let index = slot(&index, &children(source, Some(parent)), wing, after, None);
+        let index = slot(
+            &mut index,
+            &children(source, Some(parent)),
+            wing,
+            after,
+            None,
+        );
         Some(CollectorSlot {
             parent,
             after_sibling: after,

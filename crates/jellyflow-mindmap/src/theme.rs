@@ -5,6 +5,7 @@ use jellyflow::{
     StructuralConnectorMode,
 };
 use jellyflow_layout::RadialOptions;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -268,6 +269,74 @@ pub struct ResolvedSummaryTheme {
     pub stroke_color: ThemeColor,
     pub stroke_width_px: f32,
     pub node: ResolvedNodeTheme,
+}
+
+/// Build all first-level color indices once per topology revision. Each root
+/// starts at zero. Summary owners inherit the earliest covered sibling's index.
+/// Linear in nodes plus target memberships, including on unindexed sources.
+pub fn document_root_branch_indices<S: GraphSource + ?Sized>(
+    source: &S,
+) -> FxHashMap<NodeId, usize> {
+    let mut indices = FxHashMap::default();
+    let caps = source.index_capabilities();
+    let mut summaries = Vec::new();
+    if caps.branch_children && caps.branch_summaries {
+        source.for_each_branch_child(None, &mut |root| {
+            let mut index = 0;
+            source.for_each_branch_child(Some(root), &mut |id| {
+                indices.insert(id, index);
+                index += 1;
+            });
+            source.for_each_branch_summary_child(root, &mut |owner| summaries.push(owner));
+        });
+    } else {
+        let mut roots = FxHashSet::default();
+        let mut children = Vec::new();
+        source.for_each_node(&mut |n| {
+            if let Some(parent) = n.branch_parent {
+                children.push((n.sibling_order, n.id, parent));
+            } else if n.branch_summary.is_some() {
+                summaries.push(n.id);
+            } else {
+                roots.insert(n.id);
+            }
+        });
+        children.retain(|&(_, _, parent)| roots.contains(&parent));
+        // Stable byte passes order fixed-width keys without a scan per root.
+        let mut buckets: [Vec<_>; 256] = std::array::from_fn(|_| Vec::new());
+        for byte in 0..24 {
+            for (order, id, parent) in children.drain(..) {
+                let digit = if byte < 16 {
+                    id.as_u128().to_le_bytes()[byte]
+                } else {
+                    (order ^ i64::MIN).to_le_bytes()[byte - 16]
+                };
+                buckets[usize::from(digit)].push((order, id, parent));
+            }
+            for bucket in &mut buckets {
+                children.append(bucket);
+            }
+        }
+        let mut counts = FxHashMap::default();
+        for (_, id, parent) in children {
+            let count = counts.entry(parent).or_insert(0);
+            indices.insert(id, *count);
+            *count += 1;
+        }
+    }
+    for owner in summaries {
+        if let Some(summary) = source.node(owner).and_then(|n| n.branch_summary)
+            && let Some(index) = summary
+                .targets
+                .iter()
+                .filter_map(|id| indices.get(id))
+                .copied()
+                .min()
+        {
+            indices.insert(owner, index);
+        }
+    }
+    indices
 }
 
 /// Position among all ordinary children of the document root, across both wings.
@@ -589,7 +658,27 @@ impl MindmapSkeleton {
     }
 }
 
+impl Default for ColorPalette {
+    fn default() -> Self {
+        Self::nordic_light()
+    }
+}
+
 impl ColorPalette {
+    /// Start with a named surface and branch colors, then customize individual roles.
+    pub fn new(
+        name: impl Into<String>,
+        surface: CanvasSurfaceStyle,
+        branch_colors: Vec<ThemeColor>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            surface,
+            branch_colors,
+            ..Self::default()
+        }
+    }
+
     pub fn nordic_light() -> Self {
         let rgb = ThemeColor::from_hex;
         Self {

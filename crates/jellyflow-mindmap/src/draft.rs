@@ -1,5 +1,8 @@
 //! Sparse node overlay for speculative edits. No payload or edge copies.
-use crate::{MindmapError, PendingNodeSpec, ordering::ancestry};
+use crate::{
+    MindmapError, PendingNodeSpec,
+    ordering::{ancestry, children},
+};
 use jellyflow::{
     BranchConnectorStyle, BranchSide, BranchSummary, CanvasPoint, EdgeFacts, EdgeId, GraphId,
     GraphIndexCapabilities, GraphRevisions, GraphSource, GraphValidationError, NodeFacts, NodeId,
@@ -9,6 +12,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 
 type SummaryIndex = FxHashMap<NodeId, BTreeSet<NodeId>>;
+
+#[cfg(test)]
+#[path = "../tests/oracle_regressions/draft.rs"]
+mod tests;
 
 fn summary_owners(indexed: bool, visit: impl FnOnce(&mut dyn FnMut(NodeId))) -> BTreeSet<NodeId> {
     let mut ids = BTreeSet::new();
@@ -32,6 +39,8 @@ pub(crate) struct Draft<'a> {
     summaries_by_parent: SummaryIndex,
     summaries_by_target: SummaryIndex,
     detached: BTreeSet<NodeId>,
+    touched_parents: BTreeSet<NodeId>,
+    pub affected_containers: BTreeSet<NodeId>,
 }
 impl<'a> Draft<'a> {
     pub fn new(base: &'a dyn GraphSource) -> Self {
@@ -73,9 +82,24 @@ impl<'a> Draft<'a> {
             summaries_by_parent,
             summaries_by_target,
             detached: Default::default(),
+            touched_parents: Default::default(),
+            affected_containers: Default::default(),
         }
     }
-    pub fn set_children(&mut self, parent: Option<NodeId>, ids: Vec<NodeId>) {
+    pub fn set_children(&mut self, parent: Option<NodeId>, mut ids: Vec<NodeId>) {
+        // ReorderSiblings updates only the supplied records. Other live siblings
+        // keep their keys until explicitly moved or deleted.
+        let listed: FxHashSet<_> = ids.iter().copied().collect();
+        let count = ids.len();
+        self.for_each_branch_child(parent, &mut |id| {
+            if !listed.contains(&id) {
+                ids.push(id);
+            }
+        });
+        if ids.len() != count {
+            ids.sort_unstable_by_key(|&id| (self.node(id).unwrap().sibling_order, id));
+        }
+        self.touched_parents.extend(parent);
         if parent.is_none() {
             for id in &ids {
                 self.detached.remove(id);
@@ -110,50 +134,27 @@ impl<'a> Draft<'a> {
         n.branch_parent = parent;
         n.sibling_order = order;
         n.branch_side = side;
-        if previous != parent {
-            self.check_summaries(previous, Some(id))?;
-        }
-        self.check_summaries(parent, Some(id))
-    }
-
-    pub fn check_summaries(
-        &mut self,
-        parent: Option<NodeId>,
-        moved: Option<NodeId>,
-    ) -> Result<(), MindmapError> {
-        let Some(parent) = parent else { return Ok(()) };
-        let owners = summary_owners(true, |visit| {
-            self.for_each_branch_summary_child(parent, visit)
-        });
-        if owners.is_empty() {
-            return Ok(());
-        }
-        // A newly attached child precedes the planner's final reorder.
-        if let Some(id) = moved.filter(|&id| {
-            self.node(id)
-                .is_some_and(|n| n.branch_parent == Some(parent))
-        }) {
-            let mut children = crate::ordering::children(self, Some(parent));
-            if !children.contains(&id) {
-                children.push(id);
-                self.set_children(Some(parent), children);
-            }
-        }
-        for owner in owners {
-            let range = self.node(owner).unwrap().branch_summary.unwrap();
-            if range.valid_range(owner, self) {
-                continue;
-            }
-            let mut after = range.clone();
-            after.targets.retain(|&id| Some(id) != moved);
-            if after.targets.len() == range.targets.len()
-                || (!after.targets.is_empty() && !after.valid_range(owner, self))
-            {
-                return Err(StoreError::InvalidSummary(owner).into());
-            }
-            self.replace_summary(owner, (!after.targets.is_empty()).then_some(after));
+        self.touched_parents.extend(previous);
+        self.touched_parents.extend(parent);
+        if previous.is_some() && previous != parent {
+            self.prune(&FxHashSet::from_iter([id]), false);
         }
         Ok(())
+    }
+
+    /// Evaluate ranges only once the final sibling keys and wings are known.
+    pub fn invalid_summaries(&self) -> Vec<NodeId> {
+        let mut invalid = Vec::new();
+        for &parent in &self.touched_parents {
+            self.for_each_branch_summary_child(parent, &mut |owner| {
+                if let Some(range) = self.node(owner).and_then(|n| n.branch_summary)
+                    && !range.valid_range(owner, self)
+                {
+                    invalid.push(owner);
+                }
+            });
+        }
+        invalid
     }
 
     pub fn set_connector(
@@ -175,7 +176,7 @@ impl<'a> Draft<'a> {
     ) -> Result<(), MindmapError> {
         let node = self.node(id).ok_or(StoreError::MissingNode(id))?;
         if let Some(range) = &summary {
-            if node.branch_parent.is_some() || !range.valid_range(id, self) {
+            if node.branch_parent.is_some() || self.node(range.parent).is_none() {
                 return Err(invalid_summary(id));
             }
             if ancestry(self, range.parent)?.contains(&id) {
@@ -202,6 +203,7 @@ impl<'a> Draft<'a> {
         let indexed = base.index_capabilities().branch_summaries;
         for (range, insert) in [(old.as_ref(), false), (next.as_ref(), true)] {
             let Some(range) = range else { continue };
+            self.touched_parents.insert(range.parent);
             let update = |ids: &mut BTreeSet<NodeId>| {
                 if insert {
                     ids.insert(id);
@@ -228,20 +230,23 @@ impl<'a> Draft<'a> {
         self.summaries.insert(id, next);
     }
 
-    fn prune(&mut self, removed: &FxHashSet<NodeId>) {
+    fn prune(&mut self, removed: &FxHashSet<NodeId>, deleting: bool) {
         let mut affected = FxHashSet::default();
         for &id in removed {
             self.for_each_summary_for_target(id, &mut |owner| {
                 affected.insert(owner);
             });
-            self.for_each_branch_summary_child(id, &mut |owner| {
-                affected.insert(owner);
-            });
+            if deleting {
+                self.for_each_branch_summary_child(id, &mut |owner| {
+                    affected.insert(owner);
+                });
+            }
         }
         for &owner in affected.difference(removed) {
             if let Some(mut summary) = self.node(owner).and_then(|n| n.branch_summary.cloned()) {
                 summary.targets.retain(|target| !removed.contains(target));
-                let detach = summary.targets.is_empty() || removed.contains(&summary.parent);
+                let detach =
+                    summary.targets.is_empty() || (deleting && removed.contains(&summary.parent));
                 self.replace_summary(owner, (!detach).then_some(summary));
             }
         }
@@ -277,10 +282,34 @@ impl<'a> Draft<'a> {
         }
         Ok(())
     }
-    pub fn remove(&mut self, removed: FxHashSet<NodeId>) -> Result<(), MindmapError> {
-        self.prune(&removed);
-        // Deletion is the only edit in this command. Read membership from the
-        // original index and resolve each deleted container chain once.
+    pub fn remove(&mut self, removed: FxHashSet<NodeId>) -> Result<Vec<NodeId>, MindmapError> {
+        self.prune(&removed, true);
+        let mut promoted_branches = FxHashMap::<_, Vec<_>>::default();
+        for &id in &removed {
+            let node = self.base.node(id).ok_or(StoreError::MissingNode(id))?;
+            self.touched_parents.extend(node.branch_parent);
+            let mut frame = node.container;
+            while let Some(parent) = frame {
+                if !self.affected_containers.insert(parent) {
+                    break;
+                }
+                frame = self.base.node(parent).and_then(|n| n.container);
+            }
+            let survivors = children(self, Some(id));
+            if survivors.iter().all(|child| removed.contains(child)) {
+                continue;
+            }
+            // A summary's children become roots when the owner is deleted.
+            let mut parent = self.node(id).and_then(|n| n.branch_parent);
+            while let Some(next) = parent.filter(|p| removed.contains(p)) {
+                parent = self.node(next).and_then(|n| n.branch_parent);
+            }
+            for child in survivors.into_iter().filter(|c| !removed.contains(c)) {
+                self.edit(child)?.branch_parent = parent;
+                promoted_branches.entry(parent).or_default().push(child);
+            }
+        }
+        // Branch edits preserve container membership until deletion.
         let mut members = Vec::new();
         if self.base.index_capabilities().container_children {
             for &id in &removed {
@@ -320,7 +349,18 @@ impl<'a> Draft<'a> {
             self.edit(member)?.container = next.filter(|&id| id != member);
         }
         self.deleted = removed;
-        Ok(())
+        for (parent, mut promoted) in promoted_branches {
+            promoted.extend(children(self, parent));
+            promoted.sort_unstable_by_key(|&id| (self.node(id).unwrap().sibling_order, id));
+            self.set_children(parent, promoted);
+        }
+        // A surviving range can straddle a promoted non-member. Check only
+        // after all deletions, promotions and sibling edits are visible.
+        let detached = self.invalid_summaries();
+        for &owner in &detached {
+            self.replace_summary(owner, None);
+        }
+        Ok(detached)
     }
 
     fn overlay<'b>(&'b self, mut n: NodeFacts<'b>) -> NodeFacts<'b> {
@@ -443,6 +483,13 @@ impl GraphSource for Draft<'_> {
         });
     }
     fn for_each_node_edge(&self, id: NodeId, f: &mut dyn FnMut(EdgeId)) {
-        self.base.for_each_node_edge(id, f);
+        if self.deleted.contains(&id) {
+            return;
+        }
+        self.base.for_each_node_edge(id, &mut |edge| {
+            if self.edge(edge).is_some() {
+                f(edge);
+            }
+        });
     }
 }
