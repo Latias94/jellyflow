@@ -140,6 +140,7 @@ pub struct CanvasEngine {
     motion_origin: crate::ChangeOrigin,
     viewport_history: ViewportHistory,
     camera_preview_start: Option<crate::ViewportTransform>,
+    peek_restore: Option<crate::RevealRestore>,
     layout_animator: LayoutAnimator,
     preview_animator: LayoutAnimator,
     preview_slot: Option<crate::DropPreview>,
@@ -204,6 +205,7 @@ impl CanvasEngine {
             motion_origin: crate::ChangeOrigin::Programmatic,
             viewport_history: ViewportHistory::default(),
             camera_preview_start: None,
+            peek_restore: None,
             layout_animator: LayoutAnimator::default(),
             preview_animator: LayoutAnimator::default(),
             preview_slot: None,
@@ -239,6 +241,7 @@ impl CanvasEngine {
     pub fn set_scene_settings(&mut self, scene: SceneSettings) {
         if self.controller.profile.scene != scene {
             self.controller.profile.scene = scene;
+            self.view.clear_drop_labels();
             self.hit_stamp = None;
             self.view.set_min_node_hit_size(scene.min_node_hit_size_px);
             self.view.configure_connectors(
@@ -275,6 +278,7 @@ impl CanvasEngine {
         self.space_held = false;
         self.hit_stamp = None;
         self.controller.profile = profile;
+        self.view.clear_drop_labels();
         self.view
             .set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         self.view.detach_structural_edges = profile.gestures.structural_edge_delete_detaches_branch;
@@ -440,6 +444,7 @@ impl CanvasEngine {
             self.preview_animator.clear();
             self.viewport_history.clear();
             self.camera_preview_start = None;
+            self.peek_restore = None;
             self.edit = None;
             self.space_held = false;
             self.overlays.clear();
@@ -537,6 +542,7 @@ impl CanvasEngine {
         if size.is_positive_finite() && size != self.viewport_size {
             self.text_surface = None;
             self.viewport_size = size;
+            self.view.clear_drop_labels();
             self.invalidate_frame();
         }
     }
@@ -685,6 +691,7 @@ impl CanvasEngine {
         self.layout_animator.clear();
         self.viewport_history.clear();
         self.camera_preview_start = None;
+        self.peek_restore = None;
         state.viewport = self
             .profile()
             .camera

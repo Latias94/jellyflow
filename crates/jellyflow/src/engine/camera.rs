@@ -366,6 +366,53 @@ impl CanvasEngine {
         (plan.outcome, self.finish_effects(effects))
     }
 
+    /// Temporarily reveal a target without recording camera history. Chained peeks share
+    /// the original return point and the first selection saved by the caller's options.
+    pub fn begin_peek_reveal<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        target: RevealTarget,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+    ) -> Option<(RevealPlan, CanvasEffects)> {
+        self.sync(source);
+        let plan = self.plan_reveal(source, target, self.viewport_size, options)?;
+        let (outcome, effects) = self.apply_reveal_checked(source, &plan, transition);
+        if outcome == RevealOutcome::Stale {
+            return None;
+        }
+        if let Some(existing) = &mut self.peek_restore {
+            existing.merge(&plan.restore);
+        } else {
+            self.peek_restore = Some(plan.restore.clone());
+        }
+        Some((plan, effects))
+    }
+
+    /// Return from the whole peek sequence, preserving both camera history stacks.
+    pub fn end_peek_reveal<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        transition: Option<ViewportTransition>,
+    ) -> Option<CanvasEffects> {
+        let restore = self.peek_restore.take()?;
+        if restore.document_key() != source.document_key() {
+            return None;
+        }
+        Some(self.restore_reveal(source, &restore, transition))
+    }
+
+    /// Stay at the peek destination and hand the return point to the host's reveal stack.
+    pub fn commit_peek_reveal(&mut self) -> Option<RevealRestore> {
+        self.peek_restore.take()
+    }
+
+    /// Whether a peek can still be restored or committed, even after its flight settles.
+    #[must_use]
+    pub const fn is_peek_reveal_active(&self) -> bool {
+        self.peek_restore.is_some()
+    }
+
     /// Plan and apply a reveal for a single node in one step.
     pub fn reveal_node<S: GraphSource + ?Sized>(
         &mut self,

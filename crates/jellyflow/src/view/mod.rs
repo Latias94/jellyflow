@@ -262,6 +262,15 @@ struct EdgeQuery {
     ids: Vec<EdgeId>,
 }
 
+// Selection and pointer capture can invalidate click targets while a drag still needs
+// the last measured label slots. Share the published data until geometry changes.
+#[derive(Debug, Clone)]
+struct DropLabels {
+    hits: std::sync::Arc<crate::FrameHits>,
+    viewport: ViewportTransform,
+    revisions: Option<crate::GraphRevisions>,
+}
+
 /// Per-canvas view state and ephemeral geometry, fold/hoist, route, and spatial caches.
 ///
 /// Measured node sizes and port positions live strictly here and are never written back into the
@@ -311,6 +320,7 @@ pub struct CanvasView {
     dirty_edges: DirtyEdges,
     unbounded_dirty_edges: FxHashSet<EdgeId>,
     last_edge_query: Option<EdgeQuery>,
+    drop_labels: Option<DropLabels>,
     scene_rev: u64,
     emphasis_cache: selection::EmphasisCache,
     cached_content_bounds: Option<Option<CanvasRect>>,
@@ -371,6 +381,7 @@ impl CanvasView {
             dirty_edges: DirtyEdges::default(),
             unbounded_dirty_edges: FxHashSet::default(),
             last_edge_query: None,
+            drop_labels: None,
             scene_rev: 0,
             emphasis_cache: Default::default(),
             cached_content_bounds: None,
@@ -575,7 +586,8 @@ impl CanvasView {
             if let Some(internal) = self.nodes.get_mut(&id) {
                 internal.draw_rank = rank;
             }
-            self.touch_scene();
+            // Raising a dragged card leaves the geometry of unrelated labels intact.
+            self.advance_scene_rev();
             return true;
         }
         false
@@ -621,8 +633,40 @@ impl CanvasView {
     }
 
     pub(crate) fn touch_scene(&mut self) {
+        self.clear_drop_labels();
+        self.advance_scene_rev();
+    }
+
+    fn advance_scene_rev(&mut self) {
         self.cached_content_bounds = None;
         self.scene_rev = self.scene_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_drop_labels(&mut self) {
+        self.drop_labels = None;
+    }
+
+    pub(crate) fn set_drop_labels(
+        &mut self,
+        hits: &std::sync::Arc<crate::FrameHits>,
+        revisions: Option<crate::GraphRevisions>,
+    ) {
+        self.drop_labels = Some(DropLabels {
+            hits: hits.clone(),
+            viewport: self.viewport,
+            revisions,
+        });
+    }
+
+    pub(crate) fn drop_label_hits<S: crate::GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Option<&crate::FrameHits> {
+        let labels = self.drop_labels.as_ref()?;
+        (self.last_sync?.0 == source.document_key()
+            && labels.viewport == self.viewport
+            && labels.revisions == source.revisions())
+        .then_some(&labels.hits)
     }
 }
 

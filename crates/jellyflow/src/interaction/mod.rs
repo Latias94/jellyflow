@@ -32,7 +32,7 @@ pub use self::container_fit::fit_container_rect;
 use self::container_fit::position_in_rect;
 pub use self::drop_zone::{
     ChildDropZoneMode, DragSubject, DropIntent, DropMergeMode, DropPolicy, DropPreview,
-    DropSideBadge, evaluate_drop_zone,
+    DropSideBadge, EdgeDropMode, evaluate_drop_zone,
 };
 pub use self::external_drag::ExternalDragSession;
 use self::snap::{AlignmentSnapLocks, auto_pan_velocity};

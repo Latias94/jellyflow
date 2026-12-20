@@ -607,6 +607,7 @@ impl NodeDrag {
             rules.child_zone = ChildDropZoneMode::Disabled;
             rules.enable_sibling_reorder = false;
             rules.enable_edge_splice = false;
+            rules.edge_drop_mode = super::EdgeDropMode::Disabled;
         }
         let subject = DragSubject::Nodes(&self.primary_nodes);
         let (mut preview, container) = evaluate_drop_with_container(
@@ -622,8 +623,8 @@ impl NodeDrag {
             hits.layout,
             self.drop_preview,
         );
-        let merge = matches!(preview.intent, DropIntent::MergeInto { .. });
-        let container = if merge { None } else { container };
+        let host_only = preview.intent.is_host_only();
+        let container = if host_only { None } else { container };
         self.container_overrides =
             assigned_containers(source, &self.primary_nodes, &self.moving_nodes, container);
         let origins = &self.origins;
@@ -670,7 +671,7 @@ impl NodeDrag {
         }
         self.drop_preview = Some(preview);
         let mut proposed = BTreeMap::new();
-        if !merge {
+        if !host_only {
             if delta != CanvasPoint::default() {
                 proposed = translated_rects(source, view, &self.origins, delta);
             } else {
