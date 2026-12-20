@@ -177,13 +177,9 @@ impl CanvasView {
         viewport: ViewRect,
         extra_active_nodes: Option<&FxHashSet<NodeId>>,
     ) -> Vec<EdgeId> {
-        self.refresh_dirty_routes(source);
-        let Some(canvas_rect) = viewport.to_canvas_rect(self.viewport) else {
+        let Some(query_rect) = self.resolve_viewport_edges(source, viewport) else {
             return Vec::new();
         };
-        let query_rect = canvas_rect
-            .expand(32.0 / self.viewport.zoom)
-            .unwrap_or(canvas_rect);
         let mut ids: Vec<EdgeId> = self
             .edge_index
             .query_rect(query_rect)
@@ -197,22 +193,36 @@ impl CanvasView {
         if let Some(active_nodes) = extra_active_nodes
             && !active_nodes.is_empty()
         {
-            let mut seen: FxHashSet<EdgeId> = ids.iter().copied().collect();
             // Include active effective endpoints even when the resting route is culled or
             // cannot be built. Phase B resolves the live path from the new geometry.
-            for &nid in active_nodes {
-                ids.extend(
-                    self.node_route_edges
-                        .get(&nid)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .filter(|&id| seen.insert(id)),
-                );
-            }
+            let active = self.incident_route_ids(active_nodes.iter().copied());
+            self.resolve_dirty_edge_ids(source, active.iter().copied());
+            ids.extend(active);
         }
-        ids.sort();
+        ids.sort_unstable();
+        ids.dedup();
+        let query = self.last_edge_query.get_or_insert_default();
+        query.viewport = viewport;
+        query.scene_rev = self.scene_rev;
+        query.ids.clone_from(&ids);
         ids
+    }
+
+    pub(super) fn resolve_viewport_edges<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport: ViewRect,
+    ) -> Option<CanvasRect> {
+        let canvas_rect = viewport.to_canvas_rect(self.viewport)?;
+        let query_rect = canvas_rect
+            .expand(32.0 / self.viewport.zoom)
+            .unwrap_or(canvas_rect);
+        self.resolve_dirty_edges_in_rect(source, query_rect);
+        if !self.selection.edges.is_empty() {
+            let selected: Vec<_> = self.selection.edges.iter().copied().collect();
+            self.resolve_dirty_edge_ids(source, selected);
+        }
+        Some(query_rect)
     }
 
     pub(crate) fn indexed_edge_ids(&self, bounds: CanvasRect) -> Vec<EdgeId> {
@@ -596,25 +606,10 @@ impl CanvasView {
         if !view_point.is_finite() || !radius_px.is_finite() || radius_px <= 0.0 {
             return None;
         }
-        self.refresh_dirty_routes(source);
-        self.pick_edge_at(source, view_point, radius_px)
-    }
-
-    fn pick_edge_at<S: GraphSource + ?Sized>(
-        &self,
-        source: &S,
-        view_point: ViewPoint,
-        radius_px: f32,
-    ) -> Option<EdgeId> {
-        self.pick_edge_in_canvas(
-            source,
-            view_point.to_canvas_point(self.viewport)?,
-            radius_px,
-            None,
-            true,
-            |_| true,
-        )
-        .map(|(id, _)| id)
+        let point = view_point.to_canvas_point(self.viewport)?;
+        self.resolve_dirty_edges_in_rect(source, self.edge_pick_rect(point, radius_px));
+        self.pick_edge_in_canvas(source, point, radius_px, None, true, |_| true)
+            .map(|(id, _)| id)
     }
 
     /// Pick an authored edge or a derived branch using the same distances as the hit plan.
@@ -627,14 +622,9 @@ impl CanvasView {
         if !radius_px.is_finite() || radius_px <= 0.0 {
             return None;
         }
-        self.refresh_dirty_routes(source);
-        self.pick_live_view_edge(
-            source,
-            point.to_canvas_point(self.viewport)?,
-            radius_px,
-            None,
-            None,
-        )
+        let point = point.to_canvas_point(self.viewport)?;
+        self.resolve_dirty_edges_in_rect(source, self.edge_pick_rect(point, radius_px));
+        self.pick_live_view_edge(source, point, radius_px, None, None)
     }
 
     pub(crate) fn pick_live_view_edge<S: GraphSource + ?Sized>(
@@ -698,6 +688,14 @@ impl CanvasView {
             .collect()
     }
 
+    fn edge_pick_rect(&self, point: CanvasPoint, radius_px: f32) -> CanvasRect {
+        let pad = radius_px.max(self.max_edge_interaction_width * 0.5) / self.viewport.zoom;
+        CanvasRect::new(
+            CanvasPoint::new(point.x - pad, point.y - pad),
+            CanvasSize::new(pad * 2.0, pad * 2.0),
+        )
+    }
+
     pub(crate) fn pick_edge_in_canvas<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -714,11 +712,7 @@ impl CanvasView {
         {
             return None;
         }
-        let pad_canvas = radius_px.max(self.max_edge_interaction_width * 0.5) / self.viewport.zoom;
-        let query = CanvasRect::new(
-            CanvasPoint::new(canvas_pt.x - pad_canvas, canvas_pt.y - pad_canvas),
-            CanvasSize::new(pad_canvas * 2.0, pad_canvas * 2.0),
-        );
+        let query = self.edge_pick_rect(canvas_pt, radius_px);
         let mut best: Option<(EdgeId, f32)> = None;
         self.visit_edge_routes(source, query, overrides, |edge_id, route| {
             if (!allow_proxied && route.proxied) || !include(edge_id) {
@@ -771,28 +765,20 @@ impl CanvasView {
         a: CanvasPoint,
         b: CanvasPoint,
     ) -> Vec<EdgeId> {
-        self.refresh_dirty_routes(source);
         self.live_edges_crossing_segment(source, a, b, None)
     }
 
     pub(crate) fn live_edges_crossing_segment<S: GraphSource + ?Sized>(
-        &self,
+        &mut self,
         source: &S,
         a: CanvasPoint,
         b: CanvasPoint,
         overrides: Option<&LiveEdgeRoutes>,
     ) -> Vec<EdgeId> {
-        if !a.is_finite() || !b.is_finite() {
+        let Some(query) = CanvasRect::from_points(a, b).and_then(|r| r.expand(2.0)) else {
             return Vec::new();
-        }
-        let min_x = a.x.min(b.x);
-        let min_y = a.y.min(b.y);
-        let max_x = a.x.max(b.x);
-        let max_y = a.y.max(b.y);
-        let query = CanvasRect::new(
-            CanvasPoint::new(min_x - 2.0, min_y - 2.0),
-            CanvasSize::new((max_x - min_x) + 4.0, (max_y - min_y) + 4.0),
-        );
+        };
+        self.resolve_dirty_edges_in_rect(source, query);
         let mut crossed = Vec::new();
         self.visit_edge_routes(source, query, overrides, |edge, route| {
             if !route.proxied
@@ -817,25 +803,32 @@ impl CanvasView {
         mut visit: impl FnMut(EdgeId, &CachedEdgeRoute),
     ) {
         let masked = |edge| overrides.is_some_and(|routes| routes.contains_key(&edge));
-        for edge in self.edge_index.query_rect(query) {
-            if !masked(edge)
-                && !self.dirty_edges.contains(&edge)
-                && let Some(route) = self
-                    .routes
-                    .get(&edge)
-                    .filter(|route| route.bounds.intersects(query))
-            {
-                visit(edge, route);
+        // Immutable hit plans can run before the next mutable query. Pending
+        // measurements supersede their old cells, and live overrides win over both.
+        let pending = &self.dirty_edges.pending;
+        let indexed = self.edge_index.query_rect(query).into_iter().filter(|id| {
+            !pending.contains(id)
+                && self
+                    .dirty_edges
+                    .bounds
+                    .get(id)
+                    .is_none_or(|b| b.intersects(query))
+        });
+        for edge in indexed.chain(pending.union(&self.unbounded_dirty_edges).copied()) {
+            if masked(edge) {
+                continue;
             }
-        }
-        for &edge in &self.dirty_edges {
-            if !masked(edge)
-                && let Some(facts) = source.edge(edge)
-                && let Some(route) = self
-                    .resolve_edge_with_route(source, &facts, facts.route)
-                    .filter(|route| route.bounds.intersects(query))
-            {
-                visit(edge, &route);
+            let temporary;
+            let route = if let Some(route) = self.edge_route(edge) {
+                Some(route)
+            } else {
+                temporary = source
+                    .edge(edge)
+                    .and_then(|facts| self.resolve_edge_with_route(source, &facts, facts.route));
+                temporary.as_ref()
+            };
+            if let Some(route) = route.filter(|route| route.bounds.intersects(query)) {
+                visit(edge, route);
             }
         }
         for (&edge, route) in overrides.into_iter().flatten() {
@@ -925,17 +918,17 @@ impl CanvasView {
         source: &S,
         rect: CanvasRect,
     ) -> Vec<EdgeId> {
-        self.refresh_dirty_routes(source);
         self.live_edges_in_rect(source, rect, None, None)
     }
 
     pub(crate) fn live_edges_in_rect<S: GraphSource + ?Sized>(
-        &self,
+        &mut self,
         source: &S,
         rect: CanvasRect,
         overrides: Option<&LiveEdgeRoutes>,
         label_filter: Option<&dyn Fn(CanvasPoint) -> bool>,
     ) -> Vec<EdgeId> {
+        self.resolve_dirty_edges_in_rect(source, rect);
         let mut out = Vec::new();
         self.visit_edge_routes(source, rect, overrides, |id, route| {
             if ((route.trunk_segment.is_none()
@@ -1236,7 +1229,7 @@ mod underline_tests {
             delta.dirty_nodes.push(id);
         }
         view.sync_delta(&graph, &delta);
-        assert!(view.dirty_edges.contains(&edge));
+        assert!(view.dirty_edges.bounds.contains_key(&edge));
         assert_eq!(
             view.pick_live_view_edge(&graph, CanvasPoint::new(170., 20.), 6., None, None),
             Some(crate::ViewEdgeId::Authored(edge))

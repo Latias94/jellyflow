@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::NodeLod;
-use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
+use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewRect};
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{BranchSide, EdgeAnchor, EdgeRoute, HandlePosition, NodeSizing};
 use crate::routing::{
@@ -29,10 +29,10 @@ use crate::viewport::{ViewportBookmark, ViewportTransform};
 
 pub(crate) use self::geometry::{has_visual_override, visual_node_ids, visual_position_size};
 pub(crate) use self::queries::flattened_touches_rect as branch_touches_rect;
-use self::routes::ParallelPair;
 pub(crate) use self::routes::shared_edge_translation;
 #[cfg(test)]
 use self::routes::translated_waypoints;
+use self::routes::{DirtyEdges, ParallelPair};
 
 const DEFAULT_FALLBACK_NODE_SIZE: CanvasSize = CanvasSize::new(220.0, 120.0);
 
@@ -255,6 +255,13 @@ struct EdgeRouteFingerprint {
     dst_port_side: Option<HandlePosition>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct EdgeQuery {
+    viewport: ViewRect,
+    scene_rev: u64,
+    ids: Vec<EdgeId>,
+}
+
 /// Per-canvas view state and ephemeral geometry, fold/hoist, route, and spatial caches.
 ///
 /// Measured node sizes and port positions live strictly here and are never written back into the
@@ -301,7 +308,9 @@ pub struct CanvasView {
     hulls: hulls::HullCache,
     node_index: HierarchicalSpatialIndex<NodeId>,
     edge_index: HierarchicalSpatialIndex<EdgeId>,
-    dirty_edges: FxHashSet<EdgeId>,
+    dirty_edges: DirtyEdges,
+    unbounded_dirty_edges: FxHashSet<EdgeId>,
+    last_edge_query: Option<EdgeQuery>,
     scene_rev: u64,
     emphasis_cache: selection::EmphasisCache,
     cached_content_bounds: Option<Option<CanvasRect>>,
@@ -359,7 +368,9 @@ impl CanvasView {
             hulls: Default::default(),
             node_index: HierarchicalSpatialIndex::default(),
             edge_index: HierarchicalSpatialIndex::default(),
-            dirty_edges: FxHashSet::default(),
+            dirty_edges: DirtyEdges::default(),
+            unbounded_dirty_edges: FxHashSet::default(),
+            last_edge_query: None,
             scene_rev: 0,
             emphasis_cache: Default::default(),
             cached_content_bounds: None,
@@ -451,6 +462,7 @@ impl CanvasView {
                 self.dirty_edges.extend(group.iter().copied());
             }
         }
+        self.index_dirty_edges();
         self.touch_scene();
         true
     }
@@ -656,6 +668,67 @@ mod tests {
     }
 
     #[test]
+    fn coarse_bounds_cover_parallel_controls_trunks_and_label_anchors() {
+        use crate::{Edge, EdgeLabelPlacement, Graph, Node};
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(Node::new("card", CanvasPoint::new(1200., -400.), ()));
+        let b = graph.add_node(Node::new("card", CanvasPoint::new(-800., 1900.), ()));
+        let center = Some(CanvasPoint::new(-7000., 8100.));
+        for route in [
+            EdgeRoute::Straight,
+            EdgeRoute::Bezier { curvature: 2.0 },
+            EdgeRoute::arc(-4.0),
+            EdgeRoute::mindmap_branch(),
+            EdgeRoute::orthogonal().with_center(center),
+            EdgeRoute::smooth_step().with_center(center),
+            EdgeRoute::ForkSpine {
+                spine_offset: 5000.,
+                border_radius: 80.,
+            },
+            EdgeRoute::Polyline,
+        ] {
+            for target_side in [
+                HandlePosition::Left,
+                HandlePosition::Right,
+                HandlePosition::Top,
+            ] {
+                let mut edge = Edge::with_anchors(
+                    a,
+                    EdgeAnchor::side(HandlePosition::Right),
+                    b,
+                    EdgeAnchor::side(target_side),
+                    (),
+                )
+                .with_route(route)
+                .with_label_placement(EdgeLabelPlacement::along_path(0.4).with_normal_offset(130.));
+                if route == EdgeRoute::Polyline {
+                    edge.waypoints = vec![
+                        CanvasPoint::new(-9000., 6000.),
+                        CanvasPoint::new(1200., -390.),
+                    ];
+                }
+                graph.add_edge(edge);
+            }
+        }
+        let mut view = CanvasView::new();
+        view.sync_graph(&graph);
+        assert!(view.unbounded_dirty_edges.is_empty());
+        let coarse = view.dirty_edges.bounds.clone();
+        assert_eq!(coarse.len(), graph.edges.len());
+        let rev = view.scene_rev();
+        view.refresh_routes(&graph);
+        assert_eq!(view.scene_rev(), rev);
+        for (id, bounds) in coarse {
+            let route = view.edge_route(id).unwrap();
+            assert!(
+                bounds.contains_rect(route.bounds.expand(route.interaction_width * 0.5).unwrap()),
+                "{:?}",
+                graph.edges[&id].route
+            );
+        }
+    }
+
+    #[test]
     fn spacing_invalidates_only_parallel_groups_and_placement_only_its_edge() {
         use crate::{Edge, EdgeLabelPlacement, Graph, Node};
 
@@ -677,13 +750,14 @@ mod tests {
             assert!(!view.set_parallel_edge_spacing(spacing));
         }
         assert_eq!(view.scene_rev(), revision);
-        assert!(view.dirty_edges.is_empty());
+        assert!(view.dirty_edges.bounds.is_empty());
+        assert!(view.dirty_edges.pending.is_empty());
         assert!(view.set_parallel_edge_spacing(0.0));
         assert_ne!(view.scene_rev(), revision);
-        assert_eq!(view.dirty_edges.len(), 2);
-        assert!(view.dirty_edges.contains(&first));
-        assert!(view.dirty_edges.contains(&reverse));
-        assert!(!view.dirty_edges.contains(&single));
+        assert_eq!(view.dirty_edges.bounds.len(), 2);
+        assert!(view.dirty_edges.bounds.contains_key(&first));
+        assert!(view.dirty_edges.bounds.contains_key(&reverse));
+        assert!(!view.dirty_edges.bounds.contains_key(&single));
         view.refresh_routes(&graph);
         let straight = &view.edge_route(first).unwrap().path;
         assert_ne!(straight.commands, original.commands);
@@ -701,7 +775,7 @@ mod tests {
         graph.edges.get_mut(&first).unwrap().label_placement = EdgeLabelPlacement::along_path(0.2);
         view.sync_graph(&graph);
         assert_eq!(
-            view.dirty_edges.iter().copied().collect::<Vec<_>>(),
+            view.dirty_edges.bounds.keys().copied().collect::<Vec<_>>(),
             [first]
         );
         view.refresh_routes(&graph);
@@ -711,7 +785,7 @@ mod tests {
             edge.waypoints = vec![point];
             view.sync_graph(&graph);
             assert_eq!(
-                view.dirty_edges.iter().copied().collect::<Vec<_>>(),
+                view.dirty_edges.bounds.keys().copied().collect::<Vec<_>>(),
                 [first]
             );
             view.refresh_routes(&graph);
