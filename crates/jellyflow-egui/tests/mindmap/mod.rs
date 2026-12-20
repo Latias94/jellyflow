@@ -519,12 +519,7 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
         })
         .unwrap();
     for (x, y, color, width) in [
-        (
-            100.,
-            240.,
-            canvas.appearance.theme.structural,
-            canvas.appearance.edge_width,
-        ),
+        (100., 240., canvas.appearance.theme.structural, 3.),
         (300., 140., Color32::GREEN, 3.),
     ] {
         let junction = pos2(x + 28., y);
