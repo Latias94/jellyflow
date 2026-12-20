@@ -22,6 +22,33 @@ pub enum EditAnchorMode {
     KeepEditedNodeFixed,
 }
 
+/// Which canvas position automatic reflow preserves. Explicit tidy commands
+/// always use the full, root-preserving layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ReflowAnchorPolicy {
+    /// Honor the command anchor and the legacy [EditAnchorMode].
+    #[default]
+    Auto,
+    /// Keep each affected root fixed, even for an explicitly anchored resize.
+    KeepRoot,
+    /// Pin the command's focal node, falling back to the first resized card.
+    KeepEditedNode,
+    /// Pin the focal node and consume sibling slack on eligible single-card resizes.
+    LocalSlackFirst,
+}
+
+/// Scope override for hosts that temporarily need a full layout with the same anchor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ReflowScopePolicy {
+    /// Allow the selected [ReflowAnchorPolicy] to choose the scope.
+    #[default]
+    Auto,
+    /// Always solve each affected tree in full.
+    FullTree,
+}
+
 /// Stateless editor defaults. Authored choices belong to the graph's nodes.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -29,6 +56,8 @@ pub struct MindmapPolicy {
     pub default_layout: BranchLayoutMode,
     pub layout_strategy: MindmapLayoutStrategy,
     pub edit_anchor_mode: EditAnchorMode,
+    pub reflow_anchor: ReflowAnchorPolicy,
+    pub reflow_scope: ReflowScopePolicy,
     pub spacing: LayoutSpacing,
     pub default_card_size: CanvasSize,
     pub blank_drag: BlankDragBehavior,
@@ -42,6 +71,8 @@ impl Default for MindmapPolicy {
             default_layout: BranchLayoutMode::Bilateral,
             layout_strategy: MindmapLayoutStrategy::Tree,
             edit_anchor_mode: EditAnchorMode::default(),
+            reflow_anchor: ReflowAnchorPolicy::Auto,
+            reflow_scope: ReflowScopePolicy::Auto,
             spacing: LayoutSpacing {
                 nodesep: 34.,
                 ranksep: 86.,
@@ -56,6 +87,18 @@ impl Default for MindmapPolicy {
     }
 }
 impl MindmapPolicy {
+    #[must_use]
+    pub fn with_reflow_anchor(mut self, anchor: ReflowAnchorPolicy) -> Self {
+        self.reflow_anchor = anchor;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reflow_scope(mut self, scope: ReflowScopePolicy) -> Self {
+        self.reflow_scope = scope;
+        self
+    }
+
     #[must_use]
     pub fn with_layout_strategy(mut self, strategy: MindmapLayoutStrategy) -> Self {
         self.layout_strategy = strategy;

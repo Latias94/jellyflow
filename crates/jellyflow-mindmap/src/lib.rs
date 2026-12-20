@@ -6,6 +6,7 @@ mod command;
 mod draft;
 mod execute;
 mod keymap;
+mod local_reflow;
 mod navigation;
 mod ordering;
 mod planner;
