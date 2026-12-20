@@ -1,0 +1,277 @@
+//! Measure labels at unit zoom, then let Shoal place the compound argument and
+//! route all relations in one pass. Stage widths follow the solved ranks.
+use super::*;
+use jellyflow_layout::{
+    GroupPadding, LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry, LayoutRequest,
+    LayoutSpacing, layout,
+};
+
+const STAGES: [(&str, Color32); 4] = [
+    ("1. BACKGROUND & PREMISES", BLUE),
+    ("2. CORE THESIS", GOLD),
+    ("3. ARGUMENT BRANCHES & EVIDENCE", GREEN),
+    ("4. SYNTHESIS & CONCLUSIONS", VIOLET),
+];
+
+pub(super) fn build() -> Diagram {
+    let mut g = Document::new();
+    let pro = g.add_node(
+        container(
+            "Supporting Arguments & Evidence",
+            GREEN,
+            [0., 0., 300., 180.],
+        )
+        .with_id(NodeId::from_u64(1)),
+    );
+    let con = g.add_node(
+        container(
+            "Counterarguments, Risks & Rebuttals",
+            ROSE,
+            [0., 0., 300., 180.],
+        )
+        .with_id(NodeId::from_u64(2)),
+    );
+    let mut add = |kind, title, detail, color, group| {
+        let mut n = card(kind, title, detail, color, [0., 0., 218., 140.]);
+        n.container = group;
+        // Stable IDs keep sibling ranks in the same order after Reset.
+        g.add_node(n.with_id(NodeId::from_u64(g.nodes.len() as u64 + 1)))
+    };
+    let a = add(
+        "premise",
+        "Premise A",
+        "Fluency can mask forgetting",
+        BLUE,
+        None,
+    );
+    let b = add("premise", "Premise B", "Recall depends on cues", BLUE, None);
+    let thesis = add(
+        "thesis",
+        "CENTRAL THESIS",
+        "Retrieval strengthens recall",
+        GOLD,
+        None,
+    );
+    let claim = add(
+        "evidence",
+        "Effortful retrieval",
+        "Rebuild the memory trace",
+        GREEN,
+        Some(pro),
+    );
+    let data = add(
+        "evidence",
+        "Delayed test",
+        "More items recalled after a week",
+        GREEN,
+        Some(pro),
+    );
+    let risk = add(
+        "evidence",
+        "Risk of error",
+        "A wrong answer can persist",
+        ROSE,
+        Some(con),
+    );
+    let reply = add(
+        "evidence",
+        "Corrective feedback",
+        "Explain missed items at once",
+        ROSE,
+        Some(con),
+    );
+    let synthesis = add(
+        "result",
+        "Key Synthesis",
+        "Pair testing with feedback",
+        VIOLET,
+        None,
+    );
+    let outlook = add(
+        "result",
+        "Future Outlook",
+        "Test transfer to new tasks",
+        VIOLET,
+        None,
+    );
+    for (from, to, text, c) in [
+        (a, thesis, "leads to", BLUE),
+        (b, thesis, "", BLUE),
+        (thesis, claim, "supported by", GREEN),
+        (thesis, risk, "opposed by / counter", ROSE),
+        (claim, data, "", GREEN),
+        (risk, reply, "rebutted by", ROSE),
+        (data, synthesis, "synthesised into", GREEN),
+        (reply, synthesis, "", ROSE),
+        (synthesis, outlook, "", VIOLET),
+    ] {
+        let mut link = wire(from, to, c);
+        if !text.is_empty() {
+            link = link.with_label(text);
+        }
+        g.add_edge(link.with_id(jellyflow::EdgeId::from_u64(g.edges.len() as u64 + 1)));
+    }
+    let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
+    d.canvas.appearance.theme.background = Color32::from_rgb(252, 249, 240);
+    d.prepare = Some(solve);
+    d.layer = headers;
+    d
+}
+
+fn solve(d: &mut Diagram, pill: Vec2) {
+    let sizes = d
+        .store
+        .graph()
+        .edges
+        .values()
+        .filter(|e| e.label.is_some())
+        .map(|e| (e.id, CanvasSize::new(pill.x, pill.y)));
+    let mut request = LayoutRequest::shoal()
+        .with_geometry(LayoutGeometry::default().with_edge_label_sizes(sizes));
+    request.constraints.group_padding = GroupPadding::new(64., 30., 32., 30.);
+    if let LayoutAlgorithm::Shoal(options) = &mut request.algorithm {
+        options.spacing = LayoutSpacing {
+            nodesep: 80.,
+            ranksep: 52.,
+            edgesep: 24.,
+        };
+    }
+    let mut result = layout(&d.store, &request).expect("valid argument DAG");
+    // Keep the solved endpoints and label centers. Sample each short quadratic
+    // bend into the stored polyline so picking follows the painted corners.
+    for route in &mut result.edge_routes {
+        let points = &route.points;
+        let mut rounded = vec![points[0]];
+        for triple in points.windows(3) {
+            let (a, b, c) = (triple[0], triple[1], triple[2]);
+            let radius = 14_f32
+                .min(a.distance_to(b) * 0.45)
+                .min(b.distance_to(c) * 0.45);
+            if radius < 0.1 || a.x == c.x || a.y == c.y {
+                rounded.push(b);
+                continue;
+            }
+            let start = b.lerp(a, radius / a.distance_to(b));
+            let end = b.lerp(c, radius / b.distance_to(c));
+            for i in 0..=6 {
+                let t = i as f32 / 6.;
+                rounded.push(start.lerp(b, t).lerp(b.lerp(end, t), t));
+            }
+        }
+        rounded.push(*points.last().unwrap());
+        route.points = rounded;
+    }
+    let changes = result.into_changes(
+        &d.store,
+        &LayoutApplyOptions::geometry().with_edge_routes(true),
+    );
+    d.store.apply_changes(&changes).unwrap();
+    d.store.clear_history();
+    d.decoration = Some(header_bounds(&d.store).0);
+}
+
+fn header_bounds(store: &Store) -> (CanvasRect, [f32; 5]) {
+    let mut columns = [(f32::INFINITY, f32::NEG_INFINITY); 4];
+    let mut top = f32::INFINITY;
+    for n in store.graph().nodes.values() {
+        let i = match n.kind.as_str() {
+            "premise" => 0,
+            "thesis" => 1,
+            "result" => 3,
+            _ => 2,
+        };
+        let r = bounds(n);
+        top = top.min(r.top());
+        columns[i].0 = columns[i].0.min(r.left());
+        columns[i].1 = columns[i].1.max(r.right());
+    }
+    let mut x = [columns[0].0; 5];
+    x[4] = columns[3].1;
+    for i in 1..4 {
+        x[i] = (columns[i - 1].1 + columns[i].0) * 0.5;
+    }
+    (
+        CanvasRect::new(
+            CanvasPoint::new(x[0], top - 102.),
+            CanvasSize::new(x[4] - x[0], 56.),
+        ),
+        x,
+    )
+}
+
+fn headers(p: &Painter, s: &Store, f: &CanvasPaintContext) {
+    if f.layer != CanvasPaintLayer::BehindBackdrop {
+        return;
+    }
+    let (header, x) = header_bounds(s);
+    let z = f.zoom();
+    for (i, (text, color)) in STAGES.iter().enumerate() {
+        let rect = CanvasRect::new(
+            CanvasPoint::new(x[i], header.top()),
+            CanvasSize::new(x[i + 1] - x[i], header.size.height),
+        );
+        let Some(r) = f.canvas_rect_to_screen(rect) else {
+            continue;
+        };
+        let notch = vec2(18. * z, 0.);
+        // Two convex halves avoid triangulating the concave notch.
+        for (l, h) in [(r.min, r.right_top()), (r.left_bottom(), r.max)] {
+            p.add(Shape::convex_polygon(
+                vec![
+                    l,
+                    h - notch,
+                    r.right_center() + vec2(0., (r.center().y - l.y).signum() * 0.6),
+                    r.left_center() + notch + vec2(0., (r.center().y - l.y).signum() * 0.6),
+                ],
+                *color,
+                Stroke::NONE,
+            ));
+        }
+        line(p, r.shrink2(vec2(24. * z, 0.)), text, 17. * z, WHITE);
+    }
+}
+
+fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
+    let color = n.data.accent;
+    if n.is_container {
+        p.rect(
+            r,
+            10,
+            tint(color, 0.065),
+            Stroke::new(1., tint(color, 0.5)),
+            StrokeKind::Inside,
+        );
+        let strip = Rect::from_min_size(r.min, vec2(r.width(), 40. * z));
+        p.rect_filled(strip, 6, color);
+        line(p, strip, n.data.title, 18. * z, WHITE);
+    } else {
+        let thesis = n.kind == "thesis";
+        surface(p, r, z, color, thesis);
+        if thesis {
+            p.rect_stroke(
+                r.shrink(6. * z),
+                6,
+                Stroke::new(z, GOLD),
+                StrokeKind::Inside,
+            );
+        }
+        let title = Rect::from_center_size(
+            r.center() - vec2(0., 30. * z),
+            vec2(r.width() - 22. * z, 32. * z),
+        );
+        line(p, title, n.data.title, 23. * z, INK);
+        let mut job = egui::text::LayoutJob::simple(
+            n.data.detail.into(),
+            FontId::proportional(19. * z),
+            SLATE,
+            r.width() - 34. * z,
+        );
+        job.halign = egui::Align::Center;
+        let detail = p.layout_job(job);
+        p.galley(
+            r.center() + vec2(0., 20. * z - detail.size().y / 2.),
+            detail,
+            SLATE,
+        );
+    }
+}
