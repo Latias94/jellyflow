@@ -7,13 +7,15 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::backend::{
-    AnyElement, App, Bounds, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Point, Styled as _, Window, canvas, div, px, size,
+    AnyElement, App, Bounds, Entity, HitboxBehavior, HitboxId, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Point, Styled as _, Window, canvas, div,
+    px, size,
 };
 use jellyflow::{
     CanvasPoint, CanvasRect, ConnectionPreview, DropIntent, DropPreview, DropSideBadge, EdgeId,
-    EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, NodeEmphasis, NodeId, NodeLayoutItem,
-    NodeLod, PortId, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    EdgeKind, EdgeLabelItem, EdgeMarkerKind, FrameHits, HandlePosition, HostPartId, NodeEmphasis,
+    NodeId, NodeLayoutItem, NodeLod, PortId, ViewEdgeId, ViewPoint, ViewRect, ViewSize,
+    ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -24,6 +26,7 @@ pub use jellyflow::{CanvasPaintLayer, StrokeCap};
 #[non_exhaustive]
 pub struct CanvasPaintContext {
     pub(crate) frame: Rc<jellyflow::FramePlan>,
+    pub(crate) hits: Rc<RefCell<FrameHits>>,
     pub layer: CanvasPaintLayer,
     /// Canvas bounds in window-local logical pixels.
     pub bounds: Bounds<Pixels>,
@@ -35,6 +38,17 @@ pub struct CanvasPaintContext {
 }
 
 impl CanvasPaintContext {
+    /// Registers a window-local region on this paint layer for the current frame.
+    /// Register it again on each paint. The last registration for an ID wins.
+    pub fn register_host_part(&self, id: HostPartId, rect: Bounds<Pixels>) {
+        let origin = rect.origin - self.bounds.origin;
+        let rect = ViewRect::new(
+            ViewPoint::new(origin.x.as_f32(), origin.y.as_f32()),
+            ViewSize::new(rect.size.width.as_f32(), rect.size.height.as_f32()),
+        );
+        self.hits.borrow_mut().push_host_part(id, rect, self.layer);
+    }
+
     /// Live hull including this frame's drag, resize and layout previews.
     #[must_use]
     pub fn container_hull(&self, node: NodeId) -> Option<&jellyflow::RoundedHull> {
@@ -107,6 +121,28 @@ impl PortRecorder {
     }
 }
 
+// Native hitboxes honor clipping and occlusion even when a nested widget consumes
+// the bubble event before it reaches the canvas.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct InputRegions {
+    pub(crate) wheel: Rc<RefCell<Vec<HitboxId>>>,
+    pub(crate) pinch: Rc<RefCell<Vec<HitboxId>>>,
+}
+
+impl InputRegions {
+    fn marker(ids: &Rc<RefCell<Vec<HitboxId>>>) -> impl IntoElement {
+        let ids = ids.clone();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
+            move |_, id, _, _| ids.borrow_mut().push(id),
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+}
+
 /// Per-frame context passed to a [`NodeRenderer`] for every mounted card or container.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -133,6 +169,7 @@ pub struct NodeRenderContext {
     port_recorder: PortRecorder,
     selection_highlight: Hsla,
     press_over_child: Rc<Cell<bool>>,
+    input_regions: InputRegions,
     editing: bool,
 }
 
@@ -162,6 +199,7 @@ impl NodeRenderContext {
         port_recorder: PortRecorder,
         selection_highlight: Hsla,
         press_over_child: Rc<Cell<bool>>,
+        input_regions: InputRegions,
         editing: bool,
     ) -> Self {
         Self {
@@ -183,6 +221,7 @@ impl NodeRenderContext {
             port_recorder,
             selection_highlight,
             press_over_child,
+            input_regions,
             editing,
         }
     }
@@ -294,9 +333,18 @@ impl NodeRenderContext {
     #[must_use]
     pub fn nowheel(&self, element: impl IntoElement) -> AnyElement {
         div()
-            .on_scroll(|_, _, cx| {
-                cx.stop_propagation();
-            })
+            .child(InputRegions::marker(&self.input_regions.wheel))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(element)
+            .into_any_element()
+    }
+
+    /// Keeps pinch gestures started here with the child without blocking wheel input.
+    #[must_use]
+    pub fn nopinch(&self, element: impl IntoElement) -> AnyElement {
+        div()
+            .child(InputRegions::marker(&self.input_regions.pinch))
+            .on_pinch(|_, _, cx| cx.stop_propagation())
             .child(element)
             .into_any_element()
     }

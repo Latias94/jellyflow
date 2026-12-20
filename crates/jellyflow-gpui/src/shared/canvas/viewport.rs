@@ -1,7 +1,7 @@
 use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphCommandTarget, NodeId,
-    NodeLod, RevealOptions, RevealPlan, RevealRestore, RevealTarget, ViewInsets, ViewRect,
-    ViewSize, ViewportBookmark, ViewportSettleAction, ViewportSettled, ViewportTransform,
+    NodeLod, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget, ViewInsets,
+    ViewRect, ViewSize, ViewportBookmark, ViewportSettleAction, ViewportSettled, ViewportTransform,
     ViewportTransition, zoom_viewport,
 };
 use std::{cell::Ref, time::Duration};
@@ -445,18 +445,42 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         transition: Option<ViewportTransition>,
         cx: &mut Context<Self>,
     ) -> Option<RevealPlan> {
-        self.sync_reduce_motion(cx);
-        let (plan, effects) = {
-            let source = self.source.read(cx);
-            let mut engine = self.engine.borrow_mut();
-            engine.sync(source);
-            let plan = engine.plan_reveal(source, target, self.viewport_size(), options)?;
-            let effects = engine.apply_reveal(source, &plan, transition);
-            (plan, effects)
-        };
-        self.publish_effects(effects, cx);
-        cx.notify();
+        let plan = self.plan_reveal(target, options, cx)?;
+        self.apply_reveal_checked(&plan, transition, cx);
         Some(plan)
+    }
+
+    /// Plans a reveal without applying its camera or visibility changes.
+    pub fn plan_reveal(
+        &mut self,
+        target: RevealTarget,
+        options: RevealOptions,
+        cx: &mut Context<Self>,
+    ) -> Option<RevealPlan> {
+        self.sync_reduce_motion(cx);
+        let source = self.source.read(cx);
+        let mut engine = self.engine.borrow_mut();
+        engine.sync(source);
+        engine.plan_reveal(source, target, self.viewport_size(), options)
+    }
+
+    /// Applies a saved plan only if its document, geometry and camera are still current.
+    pub fn apply_reveal_checked(
+        &mut self,
+        plan: &RevealPlan,
+        transition: Option<ViewportTransition>,
+        cx: &mut Context<Self>,
+    ) -> RevealOutcome {
+        self.sync_reduce_motion(cx);
+        let (outcome, effects) =
+            self.engine
+                .borrow_mut()
+                .apply_reveal_checked(self.source.read(cx), plan, transition);
+        if outcome != RevealOutcome::Stale {
+            self.publish_effects(effects, cx);
+            cx.notify();
+        }
+        outcome
     }
 
     /// Restores the camera, folds and focus root recorded by a reveal.

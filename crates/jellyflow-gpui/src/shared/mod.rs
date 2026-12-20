@@ -20,4 +20,7 @@ pub use source::{
     CanvasTheme, GridStyle, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
 };
 
-pub use jellyflow::{CanvasPaintLayer, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, ViewportSettled};
+pub use jellyflow::{
+    AxisInputPolicy, CanvasPaintLayer, CanvasPart, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS,
+    GesturePhase, HitDetail, HostPartId, RevealOutcome, ViewportSettled, WheelSource,
+};
