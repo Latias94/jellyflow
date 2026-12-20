@@ -339,7 +339,7 @@ impl FrameHits {
         }
     }
 
-    fn pick_host(
+    pub(crate) fn pick_host(
         &self,
         point: ViewPoint,
         layer: CanvasPaintLayer,
@@ -433,18 +433,18 @@ impl FrameHits {
     }
 
     fn pick_label(&self, point: ViewPoint) -> Option<(LabelKey, ViewRect)> {
-        self.pick_label_where(point, |_| true)
+        self.pick_label_where(point, |_, _| true)
     }
 
     pub(crate) fn pick_label_where(
         &self,
         point: ViewPoint,
-        eligible: impl Fn(EdgeId) -> bool,
+        eligible: impl Fn(EdgeId, usize) -> bool,
     ) -> Option<(LabelKey, ViewRect)> {
         self.index
             .iter()
             .filter(|(_, (index, _))| self.entries[*index].1.contains_point(point))
-            .filter(|((edge, _), _)| eligible(*edge))
+            .filter(|((edge, slot), _)| eligible(*edge, *slot))
             .max_by_key(|(_, (_, order))| *order)
             .map(|(&key, &(index, _))| (key, self.entries[index].1))
     }
@@ -640,10 +640,21 @@ impl HitPlan {
 
     /// Replace a label's measured screen bounds. Invalid bounds restore radius picking.
     pub fn register_edge_label_bounds(&mut self, edge: EdgeId, bounds: ViewRect) {
-        self.register_edge_label_bounds_at(edge, 0, bounds);
+        // The original standalone API also accepts synthetic host edges.
+        Arc::make_mut(&mut self.hits).push_label(edge, 0, Some(bounds));
+    }
+
+    pub(crate) fn has_label_slot(&self, edge: EdgeId, index: usize) -> bool {
+        self.geometry
+            .labels
+            .iter()
+            .any(|item| (item.edge, item.label_index) == (edge, index))
     }
 
     pub fn register_edge_label_bounds_at(&mut self, edge: EdgeId, index: usize, bounds: ViewRect) {
+        if !self.has_label_slot(edge, index) {
+            return;
+        }
         Arc::make_mut(&mut self.hits).push_label(edge, index, Some(bounds));
     }
 

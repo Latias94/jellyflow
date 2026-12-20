@@ -248,6 +248,7 @@ impl CanvasEngine {
             self.view.resync_graph(target);
         }
         self.text_surface = None;
+        self.invalidate_native_hits();
         self.spatial_stamp = Some(current.spatial_key());
         self.synced_revisions = current.revisions;
         self.refresh_drop_preview(target);

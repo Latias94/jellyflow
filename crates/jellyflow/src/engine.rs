@@ -114,6 +114,16 @@ struct TextSurface {
     viewport: crate::ViewportTransform,
 }
 
+// An engine clone cannot finish the original engine's mount.
+#[derive(Debug, Default)]
+struct PendingFrame(Option<std::sync::Arc<()>>);
+
+impl Clone for PendingFrame {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// A renderer-neutral canvas. Adapters supply native samples and measurements, then carry out
 /// returned effects; only this engine decides gesture ownership and when to submit a command.
 #[derive(Debug, Clone)]
@@ -124,7 +134,9 @@ pub struct CanvasEngine {
     spatial_stamp: Option<(crate::DocumentKey, Option<(u64, u64)>)>,
     synced_revisions: Option<GraphRevisions>,
     drop_probe_dirty: bool,
+    probed_labels: u64,
     over_overlay: bool,
+    over_occluder: bool,
     graph_policy: Option<GraphPolicy>,
     gesture_stamp: Option<DocumentStamp>,
     pointer: Option<HeldPointer>,
@@ -141,12 +153,13 @@ pub struct CanvasEngine {
     viewport_history: ViewportHistory,
     camera_preview_start: Option<crate::ViewportTransform>,
     peek_restore: Option<crate::RevealRestore>,
+    layout_generation: u64,
     layout_animator: LayoutAnimator,
     preview_animator: LayoutAnimator,
     preview_slot: Option<crate::DropPreview>,
     viewport_size: ViewSize,
     frame_rev: u64,
-    pending_frame: Option<u64>,
+    pending_frame: PendingFrame,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
     // While chrome is being rebuilt, move the native data here to preserve valid measurements.
@@ -155,7 +168,7 @@ pub struct CanvasEngine {
     last_frame_rev: Option<u64>,
     text_surface: Option<TextSurface>,
     last_lod: Option<NodeLod>,
-    camera_gesture_owner: Option<CameraGestureOwner>,
+    camera_owners: FxHashMap<Option<crate::WheelSource>, CameraGestureOwner>,
     occluder_rev: u64,
     occluders: Vec<ViewRect>,
     minimap_override: Option<Option<ViewRect>>,
@@ -191,7 +204,9 @@ impl CanvasEngine {
             spatial_stamp: None,
             synced_revisions: None,
             drop_probe_dirty: false,
+            probed_labels: 0,
             over_overlay: false,
+            over_occluder: false,
             graph_policy: None,
             gesture_stamp: None,
             pointer: None,
@@ -206,12 +221,13 @@ impl CanvasEngine {
             viewport_history: ViewportHistory::default(),
             camera_preview_start: None,
             peek_restore: None,
+            layout_generation: 0,
             layout_animator: LayoutAnimator::default(),
             preview_animator: LayoutAnimator::default(),
             preview_slot: None,
             viewport_size: ViewSize::default(),
             frame_rev: 0,
-            pending_frame: None,
+            pending_frame: PendingFrame::default(),
             hit_plan: None,
             overlays: Vec::new(),
             saved_hits: Default::default(),
@@ -219,7 +235,7 @@ impl CanvasEngine {
             last_frame_rev: None,
             text_surface: None,
             last_lod: None,
-            camera_gesture_owner: None,
+            camera_owners: FxHashMap::default(),
             occluder_rev: 0,
             occluders: Vec::new(),
             minimap_override: None,
@@ -435,7 +451,6 @@ impl CanvasEngine {
     pub fn sync<S: GraphSource + ?Sized>(&mut self, source: &S) {
         let stamp = DocumentStamp::from_source(source);
         if self.document != Some(stamp.key) {
-            self.camera_gesture_owner = None;
             self.spatial_stamp = None;
             self.cancel_gesture();
             self.controller.on_pointer_leave();
@@ -470,10 +485,13 @@ impl CanvasEngine {
         }
         let before = self.view.scene_rev();
         let policy = source.policy();
-        if stamp.revisions.is_none() || self.graph_policy != Some(policy) {
-            self.hit_stamp = None;
-            self.hit_plan = None;
-            self.saved_hits = Default::default();
+        // An unversioned sync closes publication. Keep the last snapshot readable
+        // until the full spatial diff or the host invalidates its geometry.
+        if stamp.revisions.is_none() {
+            self.last_frame_rev = None;
+        }
+        if self.graph_policy != Some(policy) || self.synced_revisions != stamp.revisions {
+            self.invalidate_native_hits();
         }
         if policy.is_read_only() && self.controller.has_document_gesture() {
             self.cancel_gesture();
@@ -484,6 +502,12 @@ impl CanvasEngine {
         self.view.sync_graph(source);
         if self.view.scene_rev() != before || self.spatial_stamp != Some(stamp.spatial_key()) {
             self.text_surface = None;
+        }
+        if self.probed_labels != self.view.label_generation {
+            self.probed_labels = self.view.label_generation;
+            if self.controller.has_drop_preview() {
+                self.drop_probe_dirty = true;
+            }
         }
         if self.spatial_stamp != Some(stamp.spatial_key())
             || self.view.scene_rev() != before
@@ -518,6 +542,16 @@ impl CanvasEngine {
         });
     }
 
+    /// Expire host regions and label drop targets together. For unversioned
+    /// sources, call this after native content changes that leave geometry intact.
+    pub fn invalidate_native_hits(&mut self) {
+        self.view.clear_drop_labels();
+        self.hit_stamp = None;
+        self.hit_plan = None;
+        self.last_frame_rev = None;
+        self.saved_hits = Default::default();
+    }
+
     fn invalidate_frame(&mut self) {
         if self.text_surface.is_some_and(|surface| {
             surface.scene != self.view.scene_rev() || surface.viewport != self.viewport()
@@ -525,7 +559,7 @@ impl CanvasEngine {
             self.text_surface = None;
         }
         self.frame_rev = self.frame_rev.wrapping_add(1);
-        self.pending_frame = None;
+        self.pending_frame.0 = None;
         self.last_frame_rev = None;
         if let Some(plan) = self.hit_plan.take() {
             self.saved_hits = plan.hits;
@@ -876,6 +910,9 @@ impl CanvasEngine {
                 active |= self.layout_animator.animate_node(id, from, to);
             }
         }
+        if active {
+            self.layout_generation = self.layout_generation.wrapping_add(1);
+        }
         self.invalidate_frame();
         active
     }
@@ -890,6 +927,9 @@ impl CanvasEngine {
             if let Some(to) = source.node(id).and_then(|node| node.sizing.explicit_size()) {
                 active |= self.layout_animator.animate_size(id, from, to);
             }
+        }
+        if active {
+            self.layout_generation = self.layout_generation.wrapping_add(1);
         }
         self.invalidate_frame();
         active

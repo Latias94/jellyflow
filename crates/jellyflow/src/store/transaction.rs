@@ -258,6 +258,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         });
         let tx = &mut guard.0;
         let value = f(tx)?;
+        tx.prune_reparented(0);
         tx.validate_summaries()?;
         let (delta, revisions) = GraphDelta::from_undo_ops(tx.graph(), &tx.ops, eq);
         // Taking the log disarms the guard, including for a net no-op.
@@ -429,18 +430,54 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         self.ops.push(op);
     }
 
-    fn prune_detached(&mut self, detached: &[NodeId], deleting: bool) {
+    // Ranges may be temporarily incomplete. Reconcile once per owner against
+    // the final parents so the undo log never retains intermediate target lists.
+    fn prune_reparented(&mut self, checkpoint: usize) {
+        let mut detached = rustc_hash::FxHashSet::default();
+        let mut owners = std::collections::BTreeSet::new();
+        for op in &self.ops[checkpoint..] {
+            if let UndoOp::ReparentBranch {
+                node,
+                old_parent: Some(old),
+                ..
+            } = op
+                && self
+                    .store
+                    .graph
+                    .nodes
+                    .get(node)
+                    .is_some_and(|n| n.branch_parent != Some(*old))
+                && detached.insert((*old, *node))
+            {
+                self.store.for_each_summary_for_target(*node, &mut |id| {
+                    owners.insert(id);
+                });
+            }
+        }
+        for owner in owners {
+            let Some(range) = self.store.graph.nodes[&owner].branch_summary.as_ref() else {
+                continue;
+            };
+            let mut after = range.clone();
+            after
+                .targets
+                .retain(|id| !detached.contains(&(range.parent, *id)));
+            if range != &after {
+                self.replace_summary(owner, (!after.targets.is_empty()).then_some(after), false);
+            }
+        }
+    }
+
+    fn prune_deleted(&mut self, detached: &[NodeId]) {
         let removed: rustc_hash::FxHashSet<_> = detached.iter().copied().collect();
         let mut owners = std::collections::BTreeSet::new();
         for &node in detached {
             self.store.for_each_summary_for_target(node, &mut |id| {
                 owners.insert(id);
             });
-            if deleting {
-                self.store.for_each_branch_summary_child(node, &mut |id| {
-                    owners.insert(id);
-                });
-            }
+            self.store.for_each_branch_summary_child(node, &mut |id| {
+                owners.insert(id);
+            });
         }
         for owner in owners {
             let mut after = self.store.graph.nodes[&owner]
@@ -450,7 +487,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             after.targets.retain(|id| !removed.contains(id));
             let attached =
                 !after.targets.is_empty() && self.store.graph.nodes.contains_key(&after.parent);
-            self.replace_summary(owner, attached.then_some(after), deleting);
+            self.replace_summary(owner, attached.then_some(after), true);
         }
     }
 
@@ -467,9 +504,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     }
 
     pub fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
-        for port in self.store.graph.ports.values() {
-            visit(port.node, port.id);
-        }
+        self.for_each_port_id(visit);
+    }
+
+    pub fn for_each_port_id(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
+        self.as_source().for_each_port(&mut |p| visit(p.node, p.id));
     }
 
     pub fn add_node_with_ports(
@@ -592,9 +631,6 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             self.ops.push(op);
             self.touched_summary_parents.extend(old_parent);
             self.touched_summary_parents.extend(parent);
-            if old_parent.is_some() && old_parent != parent {
-                self.prune_detached(&[node], false);
-            }
             return Ok(true);
         }
         Ok(false)
@@ -770,7 +806,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                     .extend(reparented_branches.iter().filter_map(|r| r.2));
             }
             self.ops.push(op);
-            self.prune_detached(&summary.removed_nodes, true);
+            self.prune_deleted(&summary.removed_nodes);
         }
         summary
     }
@@ -1213,6 +1249,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<GraphDelta, StoreError> {
         let checkpoint = self.ops.len();
         self.stage_changes(changes)?;
+        self.prune_reparented(checkpoint);
         Ok(GraphDelta::from_undo_ops(self.graph(), &self.ops[checkpoint..], None).0)
     }
 

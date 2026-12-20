@@ -38,6 +38,12 @@ impl GraphDelta {
 }
 
 impl<'a> NodeFacts<'a> {
+    /// Authored bounds with a fallback for unmeasured automatic axes.
+    #[must_use]
+    pub fn bounds_checked(&self, fallback: crate::CanvasSize) -> Option<crate::CanvasRect> {
+        crate::node_bounds_checked(self.pos, self.sizing.resolve(None, fallback), self.origin)
+    }
+
     pub fn hierarchy_parent(&self) -> Option<NodeId> {
         self.branch_parent
             .or_else(|| self.branch_summary.map(|summary| summary.parent))

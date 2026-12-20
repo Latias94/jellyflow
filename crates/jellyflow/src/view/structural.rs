@@ -2,7 +2,7 @@ use super::{CanvasView, LiveNodeRects, LiveStructuralRoutes, visual_node_ids};
 use crate::{
     BranchAttachment, BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, EdgeKind, EdgePath,
     EdgePosition, EdgeRoute, FlattenedEdgePath, InteractionPresentation, NodeId,
-    StructuralConnectorMode, flatten_edge_path, handle_anchor_position, resolve_edge_path,
+    StructuralConnectorMode, handle_anchor_position, resolve_edge_path,
 };
 use rustc_hash::FxHashSet;
 
@@ -27,6 +27,7 @@ pub struct CachedStructuralRoute {
     pub endpoints: EdgePosition,
     pub path: EdgePath,
     pub flattened: FlattenedEdgePath,
+    pub(crate) curves: crate::routing::QueryCurves,
     pub bounds: CanvasRect,
     pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
 }
@@ -285,7 +286,10 @@ impl CanvasView {
             to,
             record.branch.depth,
         )?;
-        let underline = matches!(to, BranchAttachment::BottomUnderline { min_depth, .. } if record.branch.depth >= min_depth && axes.sibling_axis == crate::BranchAxis::Vertical);
+        let underline = to.applies_underline_at(
+            record.branch.depth as usize,
+            axes.sibling_axis == crate::BranchAxis::Vertical,
+        );
         if underline && let EdgeRoute::MindmapBranch { underline, .. } = &mut route {
             *underline = false;
         }
@@ -314,7 +318,8 @@ impl CanvasView {
         } else {
             (resolve_edge_path(route, endpoints)?, None)
         };
-        let flattened = flatten_edge_path(&path, Default::default()).ok()?;
+        let (flattened, curves) =
+            crate::routing::flatten_for_queries(&path.commands, Default::default()).ok()?;
         let mut underline_end = None;
         if underline {
             let far = handle_anchor_position(child_rect, None, axes.growth_handle)?.point;
@@ -335,6 +340,7 @@ impl CanvasView {
             endpoints,
             path,
             flattened,
+            curves,
             bounds,
             trunk_segment,
         })

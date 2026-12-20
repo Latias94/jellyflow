@@ -940,3 +940,71 @@ fn payload_snapshot_preserves_spatial_revisions_and_read_only_preserves_selectio
     assert!(policy.is_read_only());
     assert!(!policy.allow_cycles && !policy.default_selectable && !policy.default_draggable);
 }
+
+#[test]
+fn coalescing_does_not_clone_after_writing_the_payload() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Data(u32, Arc<AtomicUsize>);
+    impl Clone for Data {
+        fn clone(&self) -> Self {
+            assert!(
+                self.1.fetch_add(1, Ordering::Relaxed) < 4,
+                "unexpected post-write clone"
+            );
+            Self(self.0, self.1.clone())
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut graph: Graph<Data> = Graph::new();
+    let id = graph.add_node(Node::new(
+        "card",
+        CanvasPoint::default(),
+        Data(0, count.clone()),
+    ));
+    let mut s = GraphStore::new(graph);
+    for _ in 0..2 {
+        s.update_node_data_coalesced(id, "typing", |payload| payload.0 += 1)
+            .unwrap();
+    }
+    assert_eq!(s.graph().nodes[&id].data.0, 2);
+    count.store(0, Ordering::Relaxed);
+    assert!(s.undo());
+    assert_eq!(s.graph().nodes[&id].data.0, 0);
+    count.store(0, Ordering::Relaxed);
+    assert!(s.redo());
+    assert_eq!(s.graph().nodes[&id].data.0, 2);
+}
+
+#[test]
+fn port_payload_change_and_cancelled_move_preserve_spatial_revisions() {
+    let mut graph: Graph<(), (), i32> = Graph::new();
+    let id = graph.add_node(Node::new("node", CanvasPoint::default(), ()));
+    let port = graph.add_port(Port::with_data(id, "out", PortDirection::Out, 1));
+    let mut s = GraphStore::new(graph);
+    let before = s.revisions();
+    let result = s
+        .try_transaction_receipt_eq::<StoreError>(|tx| {
+            let mut p = tx.remove_port(port)?;
+            p.data = 2;
+            tx.add_port(p)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(applied(result).delta.ports_changed);
+    assert_eq!(s.revisions().topology, before.topology);
+    assert_eq!(s.revisions().content, before.content + 1);
+    assert!(s.undo());
+    let rev = s.revisions();
+    assert!(
+        !s.move_nodes([
+            (id, CanvasPoint::new(20., 5.)),
+            (id, CanvasPoint::default())
+        ])
+        .unwrap()
+    );
+    assert_eq!(s.revisions(), rev);
+    assert!(s.redo());
+}

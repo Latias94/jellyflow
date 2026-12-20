@@ -790,6 +790,7 @@ impl CanvasEngine {
                 document: Some(source.document_key()),
                 revisions: source.revisions(),
                 target: part.target(),
+                label_identity: ContextMenuRequest::label_identity(source, part),
                 part,
                 canvas_pos,
                 view_pos,

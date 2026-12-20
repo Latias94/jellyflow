@@ -180,7 +180,7 @@ fn select_region<S: GraphSource + ?Sized>(
                 && polygon.is_none_or(|p| bounds.center().is_some_and(|c| point_in_polygon(c, p)))
         })
         .collect();
-    view.refresh_dirty_routes(source);
+    view.resolve_dirty_edges_in_rect(source, rect);
     let inside = |point| polygon.is_none_or(|p| point_in_polygon(point, p));
     let hit_edges = view
         .live_edges_in_rect(source, rect, live.map(|g| &g.edges), Some(&inside))
@@ -199,7 +199,7 @@ fn select_region<S: GraphSource + ?Sized>(
                     if polygon.is_some() {
                         inside(r.path.label.point)
                     } else {
-                        crate::view::branch_touches_rect(&r.flattened, rect)
+                        crate::view::branch_touches_rect(&r.flattened, &r.curves, rect)
                     }
                 })
         })

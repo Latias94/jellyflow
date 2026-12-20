@@ -810,7 +810,7 @@ impl CanvasView {
     ) -> EdgePaintPlan {
         let view_rect = ViewRect::new(ViewPoint::default(), viewport_size);
         let scene_edges = self.scene_edges(source, view_rect, presentation);
-        self.refresh_dirty_routes(source);
+        self.resolve_dirty_edge_ids(source, scene_edges.iter().copied());
         let live = self.live_geometry(source, presentation);
         self.paint_edges(
             &live,
@@ -829,7 +829,7 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         edges: &[EdgeId],
     ) -> EdgePaintPlan {
-        self.refresh_dirty_routes(source);
+        self.resolve_dirty_edge_ids(source, edges.iter().copied());
         let live = self.live_geometry(source, presentation);
         self.paint_edges(&live, source, presentation, edges, None)
     }

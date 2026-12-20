@@ -31,10 +31,25 @@ impl CanvasView {
     }
 
     pub(super) fn resting_override(&self, id: NodeId) -> Option<CanvasPoint> {
-        self.view_layout_overrides
-            .values()
-            .rev()
-            .find_map(|map| map.get(&id).copied())
+        // Overlapping roots retain the previous greatest-root precedence.
+        self.resting_roots
+            .get(&id)?
+            .last_key_value()
+            .map(|(_, pos)| *pos)
+    }
+
+    fn remove_resting_root(&mut self, root: NodeId, affected: &mut FxHashSet<NodeId>) {
+        if let Some(old) = self.view_layout_overrides.remove(&root) {
+            for id in old.into_keys() {
+                affected.insert(id);
+                if let Some(roots) = self.resting_roots.get_mut(&id) {
+                    roots.remove(&root);
+                    if roots.is_empty() {
+                        self.resting_roots.remove(&id);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn replace_resting(
@@ -42,25 +57,54 @@ impl CanvasView {
         root: Option<NodeId>,
         mut map: FxHashMap<NodeId, CanvasPoint>,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
+        let mut ids = FxHashSet::default();
+        if let Some(root) = root {
+            self.remove_resting_root(root, &mut ids);
+            if self.index_resting(root, &mut map, &mut ids) {
+                self.view_layout_overrides.insert(root, map);
+            }
+        } else {
+            ids.extend(self.resting_roots.drain().map(|(id, _)| id));
+            self.view_layout_overrides.clear();
+        }
+        self.refresh_resting(ids)
+    }
+
+    fn index_resting(
+        &mut self,
+        root: NodeId,
+        map: &mut FxHashMap<NodeId, CanvasPoint>,
+        ids: &mut FxHashSet<NodeId>,
+    ) -> bool {
+        if !self.nodes.contains_key(&root) {
+            return false;
+        }
         map.retain(|id, p| {
             self.nodes
                 .get(id)
                 .is_some_and(|node| rect_at(*p, node.origin, node.rect.size).is_positive_finite())
         });
-        let mut ids = FxHashSet::default();
-        if let Some(root) = root {
-            if let Some(old) = self.view_layout_overrides.remove(&root) {
-                ids.extend(old.into_keys());
-            }
-            if !map.is_empty() && self.nodes.contains_key(&root) {
-                ids.extend(map.keys().copied());
-                self.view_layout_overrides.insert(root, map);
-            }
-        } else {
-            for old in std::mem::take(&mut self.view_layout_overrides).into_values() {
-                ids.extend(old.into_keys());
-            }
+        for (&id, &pos) in map.iter() {
+            self.resting_roots.entry(id).or_default().insert(root, pos);
+            ids.insert(id);
         }
+        !map.is_empty()
+    }
+
+    pub(crate) fn replace_all_resting(
+        &mut self,
+        mut layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
+    ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
+        let mut ids = self.resting_roots.drain().map(|(id, _)| id).collect();
+        layouts.retain(|&root, map| self.index_resting(root, map, &mut ids));
+        self.view_layout_overrides = layouts;
+        self.refresh_resting(ids)
+    }
+
+    fn refresh_resting(
+        &mut self,
+        ids: FxHashSet<NodeId>,
+    ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let changed = self.reposition_resting(ids);
         self.refresh_hulls(changed.iter().map(|&(id, _, _)| id));
         self.refresh_structural_nodes(changed.iter().map(|&(id, _, _)| id));
@@ -114,17 +158,20 @@ impl CanvasView {
     ) {
         let mut affected = FxHashSet::default();
         if clear_all {
+            self.resting_roots.clear();
             for map in std::mem::take(&mut self.view_layout_overrides).into_values() {
                 affected.extend(map.into_keys());
             }
         }
         for &id in removed {
             self.drag_preview_overrides.remove(&id);
-            if let Some(map) = self.view_layout_overrides.remove(&id) {
-                affected.extend(map.into_keys());
-            }
-            for map in self.view_layout_overrides.values_mut() {
-                map.remove(&id);
+            self.remove_resting_root(id, &mut affected);
+            if let Some(roots) = self.resting_roots.remove(&id) {
+                for root in roots.into_keys() {
+                    if let Some(map) = self.view_layout_overrides.get_mut(&root) {
+                        map.remove(&id);
+                    }
+                }
             }
         }
         moved.extend(

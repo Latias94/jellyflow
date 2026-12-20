@@ -73,6 +73,7 @@ pub struct DropPolicy {
     pub child_zone: ChildDropZoneMode,
     pub enable_sibling_reorder: bool,
     pub enable_container_drop: bool,
+    /// Legacy splice opt-in. Use [DropPolicy::set_edge_drop_mode] for explicit modes.
     pub enable_edge_splice: bool,
     #[serde(default)]
     pub edge_drop_mode: EdgeDropMode,
@@ -119,6 +120,12 @@ impl Default for DropPolicy {
 }
 
 impl DropPolicy {
+    /// Set the canonical mode, superseding legacy splice configuration.
+    pub fn set_edge_drop_mode(&mut self, mode: EdgeDropMode) {
+        self.enable_edge_splice = false;
+        self.edge_drop_mode = mode;
+    }
+
     /// Explicit modes take precedence over the legacy splice flag.
     #[must_use]
     pub const fn effective_edge_drop_mode(&self) -> EdgeDropMode {
@@ -351,7 +358,7 @@ fn probe_relation<S: GraphSource + ?Sized>(
     policy: DropPolicy,
     live: Option<&LiveGeometry>,
 ) -> Option<DropPreview> {
-    let mode = policy.effective_edge_drop_mode();
+    let mode = policy.edge_drop_mode;
     if matches!(mode, EdgeDropMode::Disabled | EdgeDropMode::Splice) {
         return None;
     }
@@ -368,10 +375,22 @@ fn probe_relation<S: GraphSource + ?Sized>(
                     .all(|node| !excluded.contains(&node) && !subject.nodes().contains(&node))
         })
     };
+    let point = view.viewport().screen_point_for_canvas(position)?;
+    let hits = view.drop_label_hits(source);
+    if hits.is_some_and(|h| {
+        h.pick_host(point, crate::CanvasPaintLayer::AboveForeground)
+            .is_some()
+    }) {
+        return None;
+    }
     if can_attach
-        && let Some(hits) = view.drop_label_hits(source)
-        && let Some(point) = view.viewport().screen_point_for_canvas(position)
-        && let Some(((edge, slot), _)) = hits.pick_label_where(point, eligible)
+        && let Some(hits) = hits
+        && let Some(((edge, slot), _)) = hits.pick_label_where(point, |id, slot| {
+            eligible(id)
+                && source
+                    .edge(id)
+                    .is_some_and(|e| view.drop_label_valid(&e, slot))
+        })
     {
         let intent = DropIntent::AttachToEdge {
             edge,
@@ -424,6 +443,9 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     live: Option<&LiveGeometry>,
     held: Option<DropPreview>,
 ) -> (DropPreview, Option<NodeId>) {
+    // Normalize legacy input once before either the relation or fallback probe.
+    let mut config = config;
+    config.set_edge_drop_mode(config.effective_edge_drop_mode());
     if let Some(preview) = probe_relation(source, view, pos, subject, branches, config, live) {
         return (preview, None);
     }
@@ -941,7 +963,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
         }
     }
 
-    if config.effective_edge_drop_mode() == EdgeDropMode::Splice
+    if config.edge_drop_mode == EdgeDropMode::Splice
         && single
         && config.edge_splice_radius_px.is_finite()
         && config.edge_splice_radius_px > 0.0

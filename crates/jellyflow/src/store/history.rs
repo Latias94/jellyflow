@@ -874,7 +874,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         }
     }
 
-    pub(super) fn push_undo_op(&mut self, op: UndoOp<N, E, P>, coalesce_key: Option<String>) {
+    pub(super) fn push_undo_op(&mut self, mut op: UndoOp<N, E, P>, coalesce_key: Option<String>) {
         self.redo_stack.clear();
         if self.max_history == 0 {
             return;
@@ -894,10 +894,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     after: next_after,
                     ..
                 },
-            ) = (&mut last.op, &op)
+            ) = (&mut last.op, &mut op)
             && *prev_node == *next_node
         {
-            *prev_after = next_after.clone();
+            std::mem::swap(prev_after, next_after);
             return;
         }
 
@@ -905,5 +905,53 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(UndoEntry { op, coalesce_key });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migrating_a_summary_retains_one_range_in_history() {
+        let mut graph: crate::Graph = crate::Graph::new();
+        let card = || Node::new("card", CanvasPoint::default(), ());
+        let a = graph.add_node(card());
+        let b = graph.add_node(card());
+        let children: Vec<_> = (0..128)
+            .map(|i| graph.add_node(card().with_branch_parent(a, i)))
+            .collect();
+        let owner = graph
+            .add_node(card().with_branch_summary(BranchSummary::new(a, children.iter().copied())));
+        let mut store = GraphStore::new(graph.clone());
+        store
+            .transaction(|tx| {
+                for (i, &id) in children.iter().enumerate() {
+                    tx.reparent_branch(id, Some(b), i as i64, None)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let UndoOp::Batch { ops, .. } = &store.undo_stack.back().unwrap().op else {
+            panic!()
+        };
+        let retained = ops
+            .iter()
+            .filter_map(|op| match op {
+                UndoOp::SetBranchSummary { before, after, .. } => Some(
+                    before
+                        .iter()
+                        .chain(after)
+                        .map(|r| r.targets.len())
+                        .sum::<usize>(),
+                ),
+                _ => None,
+            })
+            .sum::<usize>();
+        assert_eq!(retained, children.len());
+        assert!(store.graph().nodes[&owner].branch_summary.is_none());
+        assert!(store.undo());
+        assert_eq!(store.graph(), &graph);
+        assert!(store.redo());
+        store.graph().validate().unwrap();
     }
 }

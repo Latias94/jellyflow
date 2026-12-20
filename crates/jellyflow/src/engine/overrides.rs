@@ -47,6 +47,25 @@ impl CanvasEngine {
         animate: bool,
     ) -> bool {
         let changes = self.view.replace_resting(root, map);
+        self.apply_resting_changes(changes, animate)
+    }
+
+    /// Replace the complete view-local layout in one pass. Nodes shared by
+    /// multiple roots move directly to their final position.
+    pub fn replace_all_resting_overrides(
+        &mut self,
+        layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
+        animate: bool,
+    ) -> bool {
+        let changes = self.view.replace_all_resting(layouts);
+        self.apply_resting_changes(changes, animate)
+    }
+
+    fn apply_resting_changes(
+        &mut self,
+        changes: Vec<(NodeId, CanvasPoint, CanvasPoint)>,
+        animate: bool,
+    ) -> bool {
         if changes.is_empty() {
             return false;
         }
@@ -122,7 +141,8 @@ impl CanvasEngine {
                 .cancel_source(AnimationSource::DragPreview);
         }
         self.view.drag_preview_overrides = map;
-        self.view.touch_scene();
+        // Probe against the last measured layout while speculative cards reflow.
+        self.view.advance_scene_rev();
         self.invalidate_frame();
         true
     }

@@ -323,3 +323,64 @@ fn panic_inside_payload_edit_leaves_the_original_record_intact() {
     assert_eq!(store.revisions(), before);
     assert!(!store.can_undo());
 }
+
+#[test]
+fn creating_a_summary_before_or_after_reparent_has_the_same_history() {
+    let (mut graph, [_, a, c, owner]) = fixture();
+    let dest = graph.add_node(card(8));
+    for first in [false, true] {
+        let mut store = GraphStore::new(graph.clone());
+        let range = Some(BranchSummary::new(dest, [a, c]));
+        store
+            .transaction(|tx| {
+                if first {
+                    tx.set_branch_summary(owner, range.clone())?;
+                }
+                tx.reparent_branch(a, Some(dest), 0, None)?;
+                tx.reparent_branch(c, Some(dest), 1, None)?;
+                if !first {
+                    tx.set_branch_summary(owner, range.clone())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.graph().nodes[&owner].branch_summary, range);
+        assert!(store.undo());
+        assert_eq!(store.graph(), &graph);
+        assert!(store.redo());
+        assert_eq!(store.graph().nodes[&owner].branch_summary, range);
+        store.graph().validate().unwrap();
+    }
+}
+
+#[test]
+fn cut_repairs_a_range_that_loses_its_only_concrete_wing() {
+    let (mut graph, [root, a, c, owner]) = fixture();
+    let b = graph.add_node(
+        card(5)
+            .with_branch_parent(root, 10)
+            .with_branch_side(BranchSide::Left),
+    );
+    let d = graph.add_node(
+        card(6)
+            .with_branch_parent(root, 30)
+            .with_branch_side(BranchSide::Right),
+    );
+    graph.nodes.get_mut(&owner).unwrap().branch_summary = Some(BranchSummary::new(root, [a, c, d]));
+    graph.validate().unwrap();
+    let mut store = GraphStore::new(graph.clone());
+    let cut = ChangeBatch::new(vec![GraphChange::Delete {
+        nodes: vec![root, a, b, c, owner],
+        edges: vec![],
+    }]);
+    assert!(matches!(
+        store.cut_selection(&cut),
+        ApplyOutcome::Applied(_)
+    ));
+    assert!(
+        matches!(store.paste_from_clipboard(CanvasPoint::default()),PasteOutcome::Inserted{nodes,..} if nodes.len()==5)
+    );
+    store.graph().validate().unwrap();
+    assert!(store.undo() && store.undo());
+    assert_eq!(store.graph(), &graph);
+}

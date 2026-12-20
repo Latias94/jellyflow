@@ -636,6 +636,13 @@ pub enum BranchAttachment {
 }
 
 impl BranchAttachment {
+    /// Underlines run horizontally below cards in vertical sibling lists.
+    #[must_use]
+    pub const fn applies_underline_at(self, depth: usize, sibling_axis_is_vertical: bool) -> bool {
+        sibling_axis_is_vertical
+            && matches!(self, Self::BottomUnderline {min_depth, ..} if depth >= min_depth as usize)
+    }
+
     pub const fn bottom_underline(min_depth: u16) -> Self {
         Self::BottomUnderline {
             min_depth,
@@ -1796,11 +1803,25 @@ impl<N, E, P> Graph<N, E, P> {
     }
 }
 
+/// Resolve a positive node rectangle with a normalized fractional origin.
+#[must_use]
+pub fn node_bounds_checked(
+    pos: CanvasPoint,
+    size: CanvasSize,
+    origin: (f32, f32),
+) -> Option<CanvasRect> {
+    if !origin.0.is_finite() || !origin.1.is_finite() {
+        return None;
+    }
+    let rect = node_bounds(pos, normalized_origin(origin), size);
+    rect.is_positive_finite().then_some(rect)
+}
+
 pub(crate) fn node_bounds(pos: CanvasPoint, origin: (f32, f32), size: CanvasSize) -> CanvasRect {
     CanvasRect::new(
         CanvasPoint::new(
-            pos.x - size.width * origin.0,
-            pos.y - size.height * origin.1,
+            (f64::from(pos.x) - f64::from(size.width) * f64::from(origin.0)) as f32,
+            (f64::from(pos.y) - f64::from(size.height) * f64::from(origin.1)) as f32,
         ),
         size,
     )

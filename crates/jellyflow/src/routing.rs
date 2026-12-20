@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint};
+use crate::geometry::{CanvasPoint, CanvasRect, ViewPoint};
 use crate::model::{EdgeAnchor, EdgeMarkerKind, EdgeRoute, FloatingStrategy, HandlePosition};
 
 pub const DEFAULT_EDGE_INTERACTION_WIDTH: f32 = 18.0;
@@ -192,10 +192,12 @@ pub(crate) fn branch_endpoint(
         crate::BranchAttachment::Floating(strategy) => {
             return resolve_floating_anchor(rect, other, strategy, side);
         }
-        crate::BranchAttachment::BottomUnderline {
-            min_depth,
-            inset_px,
-        } if depth >= min_depth && matches!(side, HandlePosition::Left | HandlePosition::Right) => {
+        crate::BranchAttachment::BottomUnderline { inset_px, .. }
+            if attachment.applies_underline_at(
+                depth as usize,
+                matches!(side, HandlePosition::Left | HandlePosition::Right),
+            ) =>
+        {
             endpoint.point.y = rect.bottom() - inset_px.clamp(0.0, rect.size.height);
         }
         _ => {}
@@ -1294,8 +1296,8 @@ pub fn edge_path_distance(
     if !point.is_finite() {
         return Ok(None);
     }
-    let flattened = flatten_edge_path(path, options.flatten)?;
-    flattened_edge_distance(&flattened, point)
+    let (flat, curves) = flatten_for_queries(&path.commands, options.flatten)?;
+    curves.distance(&flat, point, f32::INFINITY)
 }
 
 /// Zero-allocation distance query against a pre-flattened [`FlattenedEdgePath`].
@@ -1324,6 +1326,14 @@ pub(crate) fn flatten_commands(
     commands: &[PathCommand],
     options: EdgeFlattenOptions,
 ) -> Result<FlattenedEdgePath, EdgePathFlattenError> {
+    Ok(flatten_for_queries(commands, options)?.0)
+}
+
+pub(crate) fn flatten_for_queries(
+    commands: &[PathCommand],
+    options: EdgeFlattenOptions,
+) -> Result<(FlattenedEdgePath, QueryCurves), EdgePathFlattenError> {
+    let mut curves = QueryCurves::default();
     let mut current = None;
     let mut segments = Vec::new();
     let mut bounds = PathBounds::default();
@@ -1367,6 +1377,7 @@ pub(crate) fn flatten_commands(
                     .max(1);
                 flatten_cubic(
                     &mut segments,
+                    &mut curves,
                     Cubic {
                         start: from,
                         control1,
@@ -1382,10 +1393,13 @@ pub(crate) fn flatten_commands(
         }
     }
 
-    Ok(FlattenedEdgePath {
-        segments,
-        conservative_bounds: bounds.finish()?,
-    })
+    Ok((
+        FlattenedEdgePath {
+            segments,
+            conservative_bounds: bounds.finish()?,
+        },
+        curves,
+    ))
 }
 
 /// Semantic arc-length anchor on an [`EdgePath`].
@@ -1876,7 +1890,7 @@ fn push_segment(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Cubic {
     start: CanvasPoint,
     control1: CanvasPoint,
@@ -1886,6 +1900,7 @@ struct Cubic {
 
 fn flatten_cubic(
     segments: &mut Vec<EdgePathSegment>,
+    curves: &mut QueryCurves,
     curve: Cubic,
     depth: u8,
     budget: usize,
@@ -1894,42 +1909,149 @@ fn flatten_cubic(
     let flatness = distance_to_segment(curve.control1, curve.start, curve.end)?
         .max(distance_to_segment(curve.control2, curve.start, curve.end)?);
     if flatness <= options.max_error || depth >= options.max_depth || budget <= 1 {
+        if flatness > options.max_error {
+            curves.0.push((segments.len(), curve, flatness.next_up()));
+        }
         return push_segment(segments, curve.start, curve.end, options.max_segments);
     }
-    let a = midpoint(curve.start, curve.control1)?;
-    let b = midpoint(curve.control1, curve.control2)?;
-    let c = midpoint(curve.control2, curve.end)?;
-    let d = midpoint(a, b)?;
-    let e = midpoint(b, c)?;
-    let mid = midpoint(d, e)?;
+    let [left, right] = curve.split()?;
     let left_budget = (budget / 2).max(1);
     let before = segments.len();
+    flatten_cubic(segments, curves, left, depth + 1, left_budget, options)?;
+    let used = segments.len() - before;
     flatten_cubic(
         segments,
-        Cubic {
-            start: curve.start,
-            control1: a,
-            control2: d,
-            end: mid,
-        },
+        curves,
+        right,
         depth + 1,
-        left_budget,
-        options,
-    )?;
-    let used = segments.len().saturating_sub(before);
-    let right_budget = budget.saturating_sub(used).max(1);
-    flatten_cubic(
-        segments,
-        Cubic {
-            start: mid,
-            control1: e,
-            control2: c,
-            end: curve.end,
-        },
-        depth + 1,
-        right_budget,
+        budget.saturating_sub(used).max(1),
         options,
     )
+}
+
+impl Cubic {
+    fn split(self) -> Result<[Self; 2], EdgePathFlattenError> {
+        let a = midpoint(self.start, self.control1)?;
+        let b = midpoint(self.control1, self.control2)?;
+        let c = midpoint(self.control2, self.end)?;
+        let d = midpoint(a, b)?;
+        let e = midpoint(b, c)?;
+        let mid = midpoint(d, e)?;
+        Ok([
+            Self {
+                start: self.start,
+                control1: a,
+                control2: d,
+                end: mid,
+            },
+            Self {
+                start: mid,
+                control1: e,
+                control2: c,
+                end: self.end,
+            },
+        ])
+    }
+}
+
+/// Sparse side table for chords accepted only because depth or work ran out.
+/// The convex hull bounds deviation by the larger control-to-chord distance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct QueryCurves(Vec<(usize, Cubic, f32)>);
+
+impl QueryCurves {
+    fn visit(
+        &self,
+        path: &FlattenedEdgePath,
+        mut test: impl FnMut(EdgePathSegment, f32) -> bool,
+    ) -> bool {
+        // With nonzero error the predicate requests subdivision. With zero
+        // error it tests the final chord. Bound extra work across the path.
+        fn refine(
+            curve: Cubic,
+            error: f32,
+            depth: u8,
+            work: &mut usize,
+            test: &mut impl FnMut(EdgePathSegment, f32) -> bool,
+        ) -> bool {
+            let chord = EdgePathSegment {
+                from: curve.start,
+                to: curve.end,
+            };
+            if error <= 0.0625 || depth == 0 || *work == 0 {
+                return test(chord, 0.0);
+            }
+            if !test(chord, error) {
+                return false;
+            }
+            let Ok(halves) = curve.split() else {
+                return test(chord, 0.0);
+            };
+            *work -= 1;
+            halves.into_iter().any(|c| {
+                let bound = |p| distance_to_segment(p, c.start, c.end).unwrap_or(f32::INFINITY);
+                refine(
+                    c,
+                    bound(c.control1).max(bound(c.control2)).next_up(),
+                    depth - 1,
+                    work,
+                    test,
+                )
+            })
+        }
+        let mut pending = self.0.iter().peekable();
+        let mut work = 4096;
+        path.segments.iter().enumerate().any(|(i, &s)| {
+            if let Some(&&(_, c, error)) = pending.peek().filter(|e| e.0 == i) {
+                pending.next();
+                refine(c, error, 16, &mut work, &mut test)
+            } else {
+                test(s, 0.0)
+            }
+        })
+    }
+
+    pub(crate) fn distance(
+        &self,
+        path: &FlattenedEdgePath,
+        point: CanvasPoint,
+        radius: f32,
+    ) -> Result<Option<f32>, EdgePathFlattenError> {
+        if self.0.is_empty() {
+            return flattened_edge_distance(path, point);
+        }
+        // A chord endpoint lies on the curve. Seed an upper bound so faraway
+        // intervals cannot use up the refinement budget before the nearest one.
+        let mut best = self.0.iter().fold(f32::INFINITY, |best, (_, c, _)| {
+            best.min(point.distance_to(c.start))
+                .min(point.distance_to(c.end))
+        });
+        self.visit(path, |s, error| {
+            let distance = distance_to_segment(point, s.from, s.to).unwrap_or(f32::INFINITY);
+            if error > 0.0 {
+                return distance - error <= best.min(radius);
+            }
+            best = best.min(distance);
+            best == 0.0
+        });
+        Ok(best.is_finite().then_some(best))
+    }
+
+    pub(crate) fn intersects(
+        &self,
+        path: &FlattenedEdgePath,
+        rect: CanvasRect,
+        test: impl Fn(EdgePathSegment) -> bool,
+    ) -> bool {
+        self.visit(path, |s, error| {
+            if error == 0.0 {
+                return test(s);
+            }
+            CanvasRect::from_points(s.from, s.to)
+                .and_then(|b| b.expand(error))
+                .is_none_or(|b| b.intersects(rect))
+        })
+    }
 }
 
 fn midpoint(a: CanvasPoint, b: CanvasPoint) -> Result<CanvasPoint, EdgePathFlattenError> {
@@ -1993,13 +2115,12 @@ impl PathBounds {
         if !self.initialized {
             return Ok(None);
         }
-        let rect = CanvasRect::new(
+        CanvasRect::from_points(
             CanvasPoint::new(self.min_x, self.min_y),
-            CanvasSize::new(self.max_x - self.min_x, self.max_y - self.min_y),
-        );
-        rect.is_finite()
-            .then_some(Some(rect))
-            .ok_or(EdgePathFlattenError::InvalidGeometry)
+            CanvasPoint::new(self.max_x, self.max_y),
+        )
+        .map(Some)
+        .ok_or(EdgePathFlattenError::InvalidGeometry)
     }
 }
 
@@ -2116,6 +2237,13 @@ impl MarkerMetrics {
     #[must_use]
     pub const fn is_visible(self) -> bool {
         self.scale > 0.0
+            && self.scale.is_finite()
+            && self.length_px.is_finite()
+            && self.wing_px.is_finite()
+            && self.radius_px.is_finite()
+            && self.chord_length_px.is_finite()
+            && self.shaft_trim_px.is_finite()
+            && self.center_inset_px.is_finite()
     }
 }
 
@@ -2167,7 +2295,7 @@ pub fn marker_metrics(kind: EdgeMarkerKind, zoom: f32, marker_scale: f32) -> Mar
     if !scale.is_finite() || scale <= 0.0 {
         return MarkerMetrics::default();
     }
-    match kind {
+    let metrics = match kind {
         EdgeMarkerKind::None => MarkerMetrics::default(),
         EdgeMarkerKind::Arrow => MarkerMetrics {
             scale,
@@ -2232,6 +2360,11 @@ pub fn marker_metrics(kind: EdgeMarkerKind, zoom: f32, marker_scale: f32) -> Mar
             shaft_trim_px: 1.5 * scale,
             center_inset_px: 1.5 * scale,
         },
+    };
+    if metrics.is_visible() {
+        metrics
+    } else {
+        MarkerMetrics::default()
     }
 }
 
@@ -2241,12 +2374,11 @@ fn polyline_point_and_tangent_at(
 ) -> Option<(ViewPoint, ViewPoint)> {
     let mut remaining = dist.max(0.0);
     for &(a, b, len) in segments {
+        if len == 0.0 || a == b {
+            continue;
+        }
         if remaining <= len {
-            let t = if len > 0.0 {
-                (remaining / len).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let t = (remaining / len).clamp(0.0, 1.0);
             let x = (1.0 - t) * f64::from(a.x) + t * f64::from(b.x);
             let y = (1.0 - t) * f64::from(a.y) + t * f64::from(b.y);
             let pt = ViewPoint::new(x as f32, y as f32);
@@ -2255,10 +2387,13 @@ fn polyline_point_and_tangent_at(
         }
         remaining -= len;
     }
-    segments.last().and_then(|&(a, b, _)| {
-        let tan = ViewPoint::new(b.x - a.x, b.y - a.y);
-        (b.is_finite() && tan.is_finite()).then_some((b, tan))
-    })
+    segments
+        .iter()
+        .rfind(|(a, b, len)| a != b && *len > 0.0)
+        .and_then(|&(a, b, _)| {
+            let tan = ViewPoint::new(b.x - a.x, b.y - a.y);
+            (b.is_finite() && tan.is_finite()).then_some((b, tan))
+        })
 }
 
 fn normalize_view_dir(dx: f64, dy: f64) -> Option<ViewPoint> {
@@ -2284,7 +2419,15 @@ pub fn sample_polyline_marker_pose(
     from_start: bool,
     metrics: MarkerMetrics,
 ) -> Option<MarkerPose> {
-    if !metrics.is_visible() || segments.is_empty() || span_start >= span_end {
+    if !metrics.is_visible()
+        || !span_start.is_finite()
+        || !span_end.is_finite()
+        || !tip_dist.is_finite()
+        || span_start >= span_end
+        || segments
+            .iter()
+            .any(|(a, b, len)| !len.is_finite() || *len < 0. || !a.is_finite() || !b.is_finite())
+    {
         return None;
     }
     let tip_dist = tip_dist.clamp(span_start, span_end);

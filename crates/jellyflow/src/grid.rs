@@ -18,6 +18,8 @@ pub enum GridStyle {
 #[non_exhaustive]
 pub struct GridOctave {
     pub step_px: f32,
+    exact_step_px: f64,
+    zoom: f32,
     pub alpha: f32,
 }
 
@@ -45,7 +47,7 @@ pub fn compute_grid_octaves(
     } else {
         base_spacing
     };
-    let mut step = spacing * zoom;
+    let mut step = f64::from(spacing) * f64::from(zoom);
     if !step.is_finite() || step <= 0.0 {
         return None;
     }
@@ -57,6 +59,11 @@ pub fn compute_grid_octaves(
             step *= 0.5;
         }
     }
+    let exact_step_px = step;
+    let step = step as f32;
+    if !(step * 2.0).is_finite() {
+        return None;
+    }
     let blend = if fade_at_low_zoom {
         let t = ((28.0 - step) / 14.0).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
@@ -66,13 +73,39 @@ pub fn compute_grid_octaves(
     Some([
         GridOctave {
             step_px: step,
+            exact_step_px,
+            zoom,
             alpha: 1.0 - blend,
         },
         GridOctave {
             step_px: step * 2.0,
+            exact_step_px: exact_step_px * 2.,
+            zoom,
             alpha: blend,
         },
     ])
+}
+
+impl GridOctave {
+    /// Preserve the exact projected world step even when the public pixel step
+    /// cannot be converted back to its original spacing without rounding.
+    #[must_use]
+    pub fn axis_ticks(
+        self,
+        pan_canvas: f32,
+        origin_offset_px: f32,
+        extent_px: f32,
+        major_every: Option<u32>,
+    ) -> GridAxisTicks {
+        ticks_at_step(
+            pan_canvas,
+            self.zoom,
+            origin_offset_px,
+            extent_px,
+            self.exact_step_px,
+            major_every,
+        )
+    }
 }
 
 /// Cloneable so a renderer can reuse the same axis for every row or column.
@@ -83,6 +116,7 @@ pub struct GridAxisTicks {
     start: f64,
     step: f64,
     origin: f32,
+    extent: f32,
     major_every: Option<f64>,
 }
 
@@ -91,8 +125,14 @@ impl Iterator for GridAxisTicks {
 
     fn next(&mut self) -> Option<Self::Item> {
         let i = self.indices.next()? as f64;
+        let local = (self.start + self.step * i) as f32;
+        let pos_px = self.origin + local;
+        if local >= self.extent || !pos_px.is_finite() || pos_px >= self.origin + self.extent {
+            self.indices = 0..0;
+            return None;
+        }
         Some(GridTick {
-            pos_px: self.origin + (self.start + self.step * i) as f32,
+            pos_px,
             is_major: self
                 .major_every
                 .is_some_and(|n| (self.first + i).rem_euclid(n) == 0.0),
@@ -100,7 +140,7 @@ impl Iterator for GridAxisTicks {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.indices.size_hint()
+        (0, Some(self.indices.len()))
     }
 }
 
@@ -115,9 +155,35 @@ pub fn grid_axis_ticks(
     step_px: f32,
     major_every: Option<u32>,
 ) -> GridAxisTicks {
+    // Recover the authored f32 canvas spacing before projecting both step
+    // and pan in double precision. A rounded pixel step accumulates phase drift.
+    let world = step_px / zoom;
+    let step = if world.is_finite() && world > 0.0 {
+        f64::from(world) * f64::from(zoom)
+    } else {
+        f64::from(step_px)
+    };
+    ticks_at_step(
+        pan_canvas,
+        zoom,
+        origin_offset_px,
+        extent_px,
+        step,
+        major_every,
+    )
+}
+
+fn ticks_at_step(
+    pan_canvas: f32,
+    zoom: f32,
+    origin_offset_px: f32,
+    extent_px: f32,
+    step: f64,
+    major_every: Option<u32>,
+) -> GridAxisTicks {
     let offset = f64::from(pan_canvas) * f64::from(zoom);
-    let step = f64::from(step_px);
-    let valid = offset.is_finite()
+    let valid = zoom > 0.0
+        && offset.is_finite()
         && origin_offset_px.is_finite()
         && extent_px.is_finite()
         && extent_px > 0.0
@@ -135,6 +201,7 @@ pub fn grid_axis_ticks(
         start,
         step,
         origin: origin_offset_px,
+        extent: extent_px,
         major_every: major_every.filter(|&n| n > 0).map(f64::from),
     }
 }
@@ -150,6 +217,11 @@ mod tests {
             assert_eq!((fine.step_px, coarse.step_px), (spacing, spacing * 2.));
             assert_eq!((fine.alpha, coarse.alpha), (1. - blend, blend));
         }
+        let [layer, _] = compute_grid_octaves(20., 1.1, false, false).unwrap();
+        assert_eq!(
+            layer.axis_ticks(-2e8, 0., 48., None).next().unwrap().pos_px,
+            0.
+        );
         let [fine, _] = compute_grid_octaves(13.999, 1., false, true).unwrap();
         assert!((fine.step_px - 28.).abs() < 0.003 && fine.alpha > 0.999);
     }

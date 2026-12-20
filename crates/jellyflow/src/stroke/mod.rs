@@ -29,6 +29,117 @@ pub enum StrokeCap {
     Square,
 }
 
+/// Interaction and emphasis in decreasing paint priority, independent of theme colors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EdgeVisualRole {
+    KnifeCut,
+    SpliceTarget,
+    AttachTarget {
+        label_slot: Option<usize>,
+    },
+    Selected,
+    Hovered,
+    Emphasized,
+    Dimmed,
+    #[default]
+    Default,
+}
+
+impl EdgeVisualRole {
+    /// Hosts also check stroke visibility and motion preferences.
+    #[must_use]
+    pub const fn allows_dash_animation(self) -> bool {
+        !matches!(self, Self::KnifeCut | Self::Dimmed)
+    }
+
+    #[must_use]
+    pub fn highlights_label(self, slot: usize) -> bool {
+        matches!(self, Self::AttachTarget {label_slot: Some(target)} if target == slot)
+    }
+}
+
+/// Resolve one authored or structural wire. A label drop highlights its wire and exact slot.
+#[must_use]
+pub fn resolve_edge_visual_state(
+    item: &EdgePaintItem,
+    presentation: &crate::InteractionPresentation,
+) -> EdgeVisualRole {
+    if presentation.is_edge_marked_for_cut(item.view_edge) {
+        EdgeVisualRole::KnifeCut
+    } else if presentation.is_edge_splice_target(item.view_edge) {
+        EdgeVisualRole::SpliceTarget
+    } else if let Some((id, label_slot)) = presentation.edge_attach_target()
+        && item.authored_edge() == Some(id)
+    {
+        EdgeVisualRole::AttachTarget { label_slot }
+    } else if item.selected {
+        EdgeVisualRole::Selected
+    } else if item.hovered {
+        EdgeVisualRole::Hovered
+    } else {
+        match item.emphasis {
+            NodeEmphasis::Highlighted => EdgeVisualRole::Emphasized,
+            NodeEmphasis::Dimmed => EdgeVisualRole::Dimmed,
+            NodeEmphasis::Normal => EdgeVisualRole::Default,
+        }
+    }
+}
+
+/// Screen-space distances from the untrimmed path origin. Gradient, taper and dash
+/// phase use the entire path, including backoffs, marker trims and label gaps.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeStrokeInterval {
+    pub path: Range<f64>,
+    pub shaft: Range<f64>,
+    pub source_tip_px: f64,
+    pub target_tip_px: f64,
+    pub source_metrics: crate::MarkerMetrics,
+    pub target_metrics: crate::MarkerMetrics,
+}
+
+impl EdgeStrokeInterval {
+    #[must_use]
+    pub fn progress(&self, distance_px: f64) -> f64 {
+        ((distance_px - self.path.start) / (self.path.end - self.path.start)).clamp(0., 1.)
+    }
+}
+
+/// Resolve both endpoint backoffs and marker chords before clipping. An empty
+/// shaft still permits marker painting. Include host and scene backoffs once.
+#[must_use]
+pub fn resolve_edge_stroke_interval(
+    total_len: f64,
+    start_trim: f64,
+    end_trim: f64,
+    zoom: f32,
+    marker_scale: f32,
+    source: crate::EdgeMarkerKind,
+    target: crate::EdgeMarkerKind,
+) -> Option<EdgeStrokeInterval> {
+    if !total_len.is_finite() || !start_trim.is_finite() || !end_trim.is_finite() {
+        return None;
+    }
+    let source_tip_px = start_trim.max(0.0);
+    let target_tip_px = total_len - end_trim.max(0.0);
+    if source_tip_px >= target_tip_px {
+        return None;
+    }
+    let source_metrics = crate::marker_metrics(source, zoom, marker_scale);
+    let target_metrics = crate::marker_metrics(target, zoom, marker_scale);
+    let start = (source_tip_px + f64::from(source_metrics.shaft_trim_px)).min(target_tip_px);
+    let end = (target_tip_px - f64::from(target_metrics.shaft_trim_px)).max(start);
+    Some(EdgeStrokeInterval {
+        path: 0.0..total_len,
+        shaft: start..end,
+        source_tip_px,
+        target_tip_px,
+        source_metrics,
+        target_metrics,
+    })
+}
+
 /// A vertex and its absolute arc length, including clipped and hidden portions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StrokeSample {
@@ -43,12 +154,18 @@ pub fn clip_segment_to_rect_f64(a: ViewPoint, b: ViewPoint, clip: ViewRect) -> O
     if !a.is_finite() || !b.is_finite() || !clip.is_positive_finite() {
         return None;
     }
-    let mut enter = 0.0_f64;
-    let mut exit = 1.0_f64;
-    for (start, end, origin, size) in [
+    clip_axes([
         (a.x, b.x, clip.origin.x, clip.size.width),
         (a.y, b.y, clip.origin.y, clip.size.height),
-    ] {
+    ])
+    .filter(|(enter, exit)| enter < exit)
+}
+
+/// Inclusive Liang-Barsky interval. The caller decides whether point contact counts.
+pub(crate) fn clip_axes(axes: [(f32, f32, f32, f32); 2]) -> Option<(f64, f64)> {
+    let mut enter = 0.0_f64;
+    let mut exit = 1.0_f64;
+    for (start, end, origin, size) in axes {
         let delta = f64::from(end) - f64::from(start);
         let lo = f64::from(origin) - f64::from(start);
         let hi = lo + f64::from(size);
@@ -60,7 +177,7 @@ pub fn clip_segment_to_rect_f64(a: ViewPoint, b: ViewPoint, clip: ViewRect) -> O
             let (t0, t1) = (lo / delta, hi / delta);
             enter = enter.max(t0.min(t1));
             exit = exit.min(t0.max(t1));
-            if enter >= exit {
+            if enter > exit {
                 return None;
             }
         }
@@ -233,6 +350,8 @@ pub fn walk_visible_stroke_runs(
         return false;
     }
     let mut remaining = max_dashes;
+    // Bound search across the entire path, independently of the output budget.
+    let mut work = max_dashes.saturating_mul(8).saturating_add(256);
     let mut run = Vec::new();
     let mut emitted = false;
     visit_intervals(
@@ -274,10 +393,11 @@ pub fn walk_visible_stroke_runs(
             let visible = span.end - span.start;
             // Also bound work when tiny dashes round to identical f32 points.
             // The first period can start in a gap or continue an existing run.
-            for _ in 0..max_dashes.saturating_add(2) {
-                if cursor >= visible {
-                    break;
+            while cursor < visible {
+                if work == 0 {
+                    return true;
                 }
+                work -= 1;
                 let from = cursor.max(0.0);
                 let to = (cursor + on).min(visible);
                 let end = if to == visible {
@@ -288,7 +408,26 @@ pub fn walk_visible_stroke_runs(
                 if from < to && append(span.start + from, end) {
                     return true;
                 }
-                let next = cursor + period;
+                // Skip cycles wholly inside the current f32 rounding cell. Keep
+                // the cycle straddling its boundary, including ties-to-even.
+                let mut next = cursor + period;
+                if from < to
+                    && sample(segment, base, span.start + from).point
+                        == sample(segment, base, end).point
+                {
+                    let (a, b, len) = segment;
+                    let p = sample(segment, base, end).point;
+                    let boundary = |a: f32, b: f32, p: f32| {
+                        if a == b {
+                            return f64::INFINITY;
+                        }
+                        let adjacent = if b > a { p.next_up() } else { p.next_down() };
+                        let mid = (f64::from(p) + f64::from(adjacent)) * 0.5;
+                        len * ((mid - f64::from(a)) / (f64::from(b) - f64::from(a))) - span.start
+                    };
+                    let stop = boundary(a.x, b.x, p.x).min(boundary(a.y, b.y, p.y));
+                    next = next.max(cursor + (((stop - cursor) / period).floor() - 1.0) * period);
+                }
                 if next <= cursor {
                     break;
                 }

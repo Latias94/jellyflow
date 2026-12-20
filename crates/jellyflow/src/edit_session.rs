@@ -124,6 +124,11 @@ impl<T: PartialEq> EditSession<T> {
             self.conflict = None;
             return EditReconcile::Missing;
         };
+        if self.is_dirty() && live == &self.draft {
+            self.baseline = live.clone();
+            self.conflict = None;
+            return EditReconcile::Clean;
+        }
         if self.is_dirty() && live != &self.baseline {
             if self.conflict.as_ref() != Some(live) {
                 self.conflict = Some(live.clone());
@@ -169,6 +174,12 @@ mod tests {
             EditReconcile::Conflicted
         );
         assert_eq!(edit.conflict(), Some(&"other"));
+        let mut converged = edit.clone();
+        assert_eq!(
+            converged.reconcile(key, Some(&"draft")),
+            EditReconcile::Clean
+        );
+        assert!(!converged.is_dirty() && converged.conflict().is_none());
         assert_eq!(
             edit.reconcile(DocumentKey::new(key.source_id(), Some(3)), None),
             EditReconcile::WrongDocument

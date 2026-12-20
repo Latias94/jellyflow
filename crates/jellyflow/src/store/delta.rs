@@ -316,6 +316,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 _ => delta.ports_changed = true,
             }
         }
+        let port_structure = delta.ports_changed;
         delta.ports_changed |= port_content;
         let mut revisions =
             RevisionChanges {
@@ -365,7 +366,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             }
         }
         revisions.topology |= delta.hierarchy_changed
-            || delta.ports_changed
+            || port_structure
             || !delta.added_edges.is_empty()
             || !delta.removed_edges.is_empty();
         (delta, revisions)

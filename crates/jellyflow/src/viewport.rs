@@ -252,6 +252,11 @@ pub struct RevealRestore {
     pub previous_focus_root: Option<Option<NodeId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_selection: Option<Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) layout_focus: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_layout:
+        Option<std::collections::BTreeMap<NodeId, rustc_hash::FxHashMap<NodeId, CanvasPoint>>>,
 }
 
 /// Visibility at the planned destination, or the result of a freshness check.
@@ -283,6 +288,14 @@ pub struct RevealPlan {
     pub(crate) revisions: Option<crate::GraphRevisions>,
     pub(crate) scene_rev: u64,
     pub(crate) occluder_rev: u64,
+    pub(crate) engine_size: ViewSize,
+    pub(crate) planned_size: ViewSize,
+    pub(crate) minimap: Option<ViewRect>,
+    pub(crate) constraints: ViewportConstraints,
+    pub(crate) zoom_range: crate::ZoomRange,
+    pub(crate) safe_insets: Option<ViewInsets>,
+    pub(crate) layout_generation: u64,
+    pub(crate) live_target: Option<(NodeId, CanvasRect)>,
     pub(crate) start_viewport: ViewportTransform,
     pub moved: bool,
     pub oversized: bool,
@@ -340,6 +353,10 @@ impl RevealRestore {
                 .copied()
                 .filter(|&(id, _)| seen.insert(id)),
         );
+        if self.previous_layout.is_none() {
+            self.layout_focus = next.layout_focus;
+            self.previous_layout.clone_from(&next.previous_layout);
+        }
         self.previous_focus_root = self.previous_focus_root.or(next.previous_focus_root);
         self.previous_selection = self
             .previous_selection
@@ -350,6 +367,33 @@ impl RevealRestore {
 }
 
 impl RevealPlan {
+    /// Compose consecutive reveal phases for the same document. Distances accumulate in
+    /// view pixels. Visibility and clipping describe the final phase.
+    #[must_use]
+    pub fn compose_two_phase(mut initial: Self, final_plan: Self) -> Self {
+        if !initial.restore.merge(&final_plan.restore) {
+            initial.outcome = RevealOutcome::Stale;
+            return initial;
+        }
+        initial.exit_focus_root |= final_plan.exit_focus_root;
+        initial
+            .unfolded_ancestors
+            .clone_from(&initial.restore.unfolded_ancestors);
+        initial.target_viewport = final_plan.target_viewport;
+        initial.moved = initial.target_viewport != initial.start_viewport;
+        let sum = |a: ViewPoint, b: ViewPoint| ViewPoint::new(a.x + b.x, a.y + b.y);
+        initial.requested_delta_view = sum(
+            initial.requested_delta_view,
+            final_plan.requested_delta_view,
+        );
+        initial.pan_delta_view = initial.requested_delta_view;
+        initial.applied_delta_view = sum(initial.applied_delta_view, final_plan.applied_delta_view);
+        initial.remaining_clip_px = final_plan.remaining_clip_px;
+        initial.oversized = final_plan.oversized;
+        initial.outcome = final_plan.outcome;
+        initial
+    }
+
     #[must_use]
     pub const fn revisions(&self) -> Option<crate::GraphRevisions> {
         self.revisions

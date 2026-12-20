@@ -320,3 +320,25 @@ fn a_summary_above_its_sector_uses_the_facing_edge() {
     assert_eq!(bracket.path.label.point, CanvasPoint::new(220., -160.));
     assert!(bracket.path.conservative_bounds().unwrap().bottom() <= 0.);
 }
+
+#[test]
+fn hidden_summary_proxy_loses_its_edge_when_the_leaf_becomes_hidden() {
+    let (mut graph, [root, a, b, _, leaf]) = fixture();
+    for id in [a, b] {
+        graph.nodes.get_mut(&id).unwrap().hidden = true;
+    }
+    let other = graph.add_node(card(9, 600., 100.));
+    let edge = graph.add_edge(Edge::between_nodes(leaf, other));
+    let mut view = derived(&graph);
+    assert_eq!(
+        view.resolve_edge_route(&graph, edge)
+            .unwrap()
+            .effective_source,
+        root
+    );
+    for hidden in [true, false] {
+        graph.nodes.get_mut(&leaf).unwrap().hidden = hidden;
+        compare(&mut view, &graph, leaf);
+        assert_eq!(view.resolve_edge_route(&graph, edge).is_none(), hidden);
+    }
+}

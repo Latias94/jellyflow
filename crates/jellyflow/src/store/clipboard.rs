@@ -70,6 +70,29 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 }
             }
         }
+        // Trimming the only concrete wing can make a previously skipped sibling
+        // a gap. Preserve the copied cards but detach invalid summary ranges
+        // before cut can commit the deletion. Paste preserves ID tie breaks.
+        if copied_nodes.iter().any(|n| n.branch_summary.is_some()) {
+            let mut fragment: crate::Graph<N, (), ()> = crate::Graph::new();
+            fragment
+                .nodes
+                .extend(copied_nodes.drain(..).map(|n| (n.id, n)));
+            let invalid: Vec<_> = fragment
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.branch_summary
+                        .as_ref()
+                        .is_some_and(|s| !s.valid_range(n.id, &fragment))
+                })
+                .map(|n| n.id)
+                .collect();
+            for owner in invalid {
+                fragment.nodes.get_mut(&owner).unwrap().branch_summary = None;
+            }
+            copied_nodes.extend(fragment.nodes.into_values());
+        }
         let mut candidate_edges = BTreeSet::new();
         for &nid in &source_nodes {
             if let Some(eids) = self.index.node_edges.get(&nid) {

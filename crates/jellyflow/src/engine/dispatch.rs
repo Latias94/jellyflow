@@ -78,10 +78,12 @@ impl CanvasEngine {
                 | CanvasInput::Wheel(_)
                 | CanvasInput::Pinch(_)
         ) || context.over_overlay.is_some()
+            || context.over_occluder
         {
             self.over_overlay = context.over_overlay.is_some();
+            self.over_occluder = context.over_occluder;
         }
-        if self.over_overlay
+        if (self.over_overlay || self.over_occluder)
             && (self.controller.has_drop_preview()
                 || self.controller.hovered_structural_branch().is_some())
         {
@@ -109,12 +111,19 @@ impl CanvasEngine {
         let hover = matches!(input, CanvasInput::PointerMove(_))
             && self.pointer.is_none()
             && self.controller.is_idle();
+        // A release between frame completion and native label publication cannot
+        // safely reinterpret an attachment as a wire splice or canvas drop.
+        let missing_label = self.awaiting_drop_label(target);
         let mut effects = match input {
+            CanvasInput::PointerUp(_) | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
+                if missing_label =>
+            {
+                self.cancel_gesture()
+            }
             CanvasInput::PointerDown(sample) => self.pointer_down(target, sample, context, current),
             CanvasInput::PointerMove(sample) => self.pointer_move(target, sample, context),
             CanvasInput::PointerUp(sample) => self.pointer_up(target, sample, context),
             CanvasInput::PointerCancel | CanvasInput::FocusLost | CanvasInput::WindowBlur => {
-                self.camera_gesture_owner = None;
                 self.text_surface = None;
                 self.space_held = false;
                 self.cancel_gesture()
@@ -132,6 +141,7 @@ impl CanvasEngine {
             CanvasInput::ModifiersChanged(modifiers) => self.modifiers_changed(target, modifiers),
             CanvasInput::Wheel(sample)
                 if self.owns_camera_gesture(
+                    Some(sample.source),
                     sample.phase,
                     sample.view_pos,
                     sample.viewport_size,
@@ -143,6 +153,7 @@ impl CanvasEngine {
             }
             CanvasInput::Pinch(sample)
                 if self.owns_camera_gesture(
+                    None,
                     sample.phase,
                     sample.view_pos,
                     sample.viewport_size,
@@ -226,6 +237,7 @@ impl CanvasEngine {
 
     fn owns_camera_gesture(
         &mut self,
+        stream: Option<crate::WheelSource>,
         phase: GesturePhase,
         pos: crate::ViewPoint,
         size: crate::ViewSize,
@@ -233,7 +245,9 @@ impl CanvasEngine {
         allowed: bool,
     ) -> bool {
         let owner = self
-            .camera_gesture_owner
+            .camera_owners
+            .get(&stream)
+            .copied()
             .filter(|_| !matches!(phase, GesturePhase::Start | GesturePhase::None))
             .unwrap_or_else(|| {
                 if allowed
@@ -248,13 +262,18 @@ impl CanvasEngine {
             });
         match phase {
             GesturePhase::None => {}
-            GesturePhase::End => self.camera_gesture_owner = None,
-            _ => self.camera_gesture_owner = Some(owner),
+            GesturePhase::End => {
+                self.camera_owners.remove(&stream);
+            }
+            _ => {
+                self.camera_owners.insert(stream, owner);
+            }
         }
         owner == CameraGestureOwner::Canvas
     }
 
     pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
+        self.camera_owners.clear();
         let mut effects = self.controller.cancel();
         self.preview_slot = None;
         effects.redraw |= self.clear_drag_preview_overrides(false);
@@ -263,6 +282,7 @@ impl CanvasEngine {
         self.gesture_stamp = None;
         self.last_sample = None;
         self.over_overlay = false;
+        self.over_occluder = false;
         self.clicks.clear();
         effects.redraw |= had_capture;
         effects.consumed |= had_capture;
@@ -317,10 +337,13 @@ impl CanvasEngine {
             });
         effects.redraw |= camera_was_active && !self.animator.is_active();
         let layout_was_active = self.is_layout_animating();
-        let layout_changed =
-            self.layout_animator.advance(dt_secs) | self.preview_animator.advance(dt_secs);
+        let resting_changed = self.layout_animator.advance(dt_secs);
+        let layout_changed = resting_changed | self.preview_animator.advance(dt_secs);
         if layout_changed {
-            self.view.clear_drop_labels();
+            self.layout_generation = self.layout_generation.wrapping_add(1);
+            if resting_changed {
+                self.view.clear_drop_labels();
+            }
             self.text_surface = None;
             self.invalidate_frame();
         }
@@ -396,6 +419,7 @@ impl CanvasEngine {
                 let cancelled = self.cancel_gesture();
                 self.gesture_stamp = Some(stamp);
                 self.over_overlay = context.over_overlay.is_some();
+                self.over_occluder = context.over_occluder;
                 self.animator.cancel();
                 if blocked {
                     let mut effects = self.controller.pause_external_drag(Some(payload_id));
@@ -455,6 +479,9 @@ impl CanvasEngine {
         }
         sample.modifiers = modifiers;
         self.last_sample = Some((sample, panel));
+        if self.awaiting_drop_label(target) {
+            return CanvasEffects::default();
+        }
         if self.controller.is_external_dragging() {
             let layout = self.animated_hit_geometry(target);
             return self.controller.on_external_drag_move(
@@ -571,6 +598,14 @@ impl CanvasEngine {
             }
             CanvasKeyAction::Escape => {
                 self.space_held = false;
+                if self.pointer.is_none() && self.controller.is_idle() {
+                    if let Some(effects) = self.end_peek_reveal(target, None) {
+                        return effects;
+                    }
+                    if self.is_camera_preview_active() {
+                        return self.cancel_camera_preview(None);
+                    }
+                }
                 let camera_stopped = self.animator.cancel();
                 if self.pointer.is_some() || !self.controller.is_idle() || camera_stopped {
                     let mut effects = self.cancel_gesture();

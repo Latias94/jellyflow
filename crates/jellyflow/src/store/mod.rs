@@ -538,19 +538,25 @@ pub trait GraphCommandTarget: GraphSource {
 
     /// Legacy targets copy first. Override to publish the clipboard atomically with deletion.
     fn cut_selection(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+        if let Err(error) = batch.validate(self) {
+            return ApplyOutcome::Rejected(error);
+        }
+        let [GraphChange::Delete { nodes, edges }] = batch.changes.as_slice() else {
+            return ApplyOutcome::Rejected(CommitError::Validation(
+                "cut requires a single deletion".into(),
+            ));
+        };
+        if !edges.is_empty() {
+            return ApplyOutcome::Rejected(CommitError::Validation(
+                "cut only copies internal edges".into(),
+            ));
+        }
         let policy = self.policy();
-        if policy.is_read_only() {
-            return ApplyOutcome::Rejected(CommitError::ReadOnly);
-        }
-        let mut deletable = Vec::new();
-        for change in &batch.changes {
-            if let GraphChange::Delete { nodes, .. } = change {
-                deletable.extend(nodes.iter().copied().filter(|&id| {
-                    self.node(id)
-                        .is_some_and(|facts| policy.node_deletable(&facts))
-                }));
-            }
-        }
+        let deletable: Vec<_> = nodes
+            .iter()
+            .copied()
+            .filter(|&id| self.node(id).is_some_and(|n| policy.node_deletable(&n)))
+            .collect();
         if deletable.is_empty() || !self.copy_selection(&deletable) {
             return ApplyOutcome::Noop;
         }
@@ -1022,7 +1028,6 @@ macro_rules! __delegate_graph {
             index_capabilities(&) -> $crate::GraphIndexCapabilities;
             source_id(&) -> $crate::GraphId;
             instance_id(&) -> Option<u64>;
-            document_key(&) -> $crate::DocumentKey;
             revisions(&) -> Option<$crate::GraphRevisions>;
             policy(&) -> $crate::GraphPolicy;
             node_count(&) -> usize;

@@ -291,6 +291,8 @@ fn distant_port_measurement_invalidates_cached_and_pending_routes() {
     assert_eq!(view.pick_edge(&graph, screen, 4.), None);
     assert!(view.edge_route(id).is_none());
     assert!(view.set_node_geometry(&graph, a, bounds, Some(&[port]), MeasurementKind::Canonical));
+    let remote = ViewPoint::new(-990., 60.);
+    assert_eq!(view.pick_port(&graph, remote, 4., |_| true), Some(output));
     assert_eq!(
         view.pick_layer(&graph, screen, 3., 4.),
         CanvasHitTarget::Edge(id)
@@ -307,6 +309,15 @@ fn distant_port_measurement_invalidates_cached_and_pending_routes() {
     assert!(view.cached_edge_route(id).is_none());
     assert_eq!(view.pick_edge(&graph, screen, 4.), None);
     assert!(view.edge_route(id).is_none());
+    assert_eq!(view.pick_port(&graph, remote, 4., |_| true), None);
+    assert!(
+        view.visible_edge_ids(
+            &graph,
+            ViewRect::new(ViewPoint::new(6000., 6000.), viewport.size),
+            None
+        )
+        .is_empty()
+    );
     let plan = view.build_edge_paint_plan_for_edges(&graph, &Default::default(), &candidates);
     assert_eq!(plan.resting_edges[0].authored_edge(), Some(id));
     assert_eq!(view.edge_route(id).unwrap().endpoints.source.point.x, 2100.);
@@ -427,4 +438,75 @@ fn parallel_lanes_and_fallbacks_are_reindexed_after_spacing_changes() {
     view.set_parallel_edge_spacing(0.);
     assert!(view.edge_route(hit).is_none());
     assert_eq!(view.pick_edge(&graph, point, 4.), None);
+}
+
+#[test]
+fn budget_limited_arc_refines_hit_knife_and_marquee_near_the_true_curve() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(-100., -30.));
+    let b = graph.add_node(card(1048576., -30.));
+    let id = graph.add_edge(
+        Edge::with_anchors(
+            a,
+            EdgeAnchor::side(HandlePosition::Right),
+            b,
+            EdgeAnchor::side(HandlePosition::Left),
+            (),
+        )
+        .with_route(EdgeRoute::arc(2.)),
+    );
+    let mut view = synced(&graph);
+    let point = CanvasPoint::new(526336., 1048560.);
+    assert_eq!(
+        view.pick_edge(&graph, ViewPoint::new(point.x, point.y), 9.),
+        Some(id)
+    );
+    let rect = CanvasRect::new(point, CanvasSize::default())
+        .expand(2.)
+        .unwrap();
+    assert_eq!(view.edges_in_rect(&graph, rect), [id]);
+    assert_eq!(
+        view.edges_crossing_segment(
+            &graph,
+            CanvasPoint::new(point.x, point.y - 2.),
+            CanvasPoint::new(point.x, point.y + 2.)
+        ),
+        [id]
+    );
+    assert!(
+        view.edges_in_rect(&graph, rect.translated(CanvasPoint::new(0., -16.)).unwrap())
+            .is_empty()
+    );
+}
+
+#[test]
+fn panning_before_the_next_frame_resolves_deferred_label_chrome() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(4050., 70.));
+    let b = g.add_node(card(4450., 70.));
+    let edge = g.add_edge(
+        Edge::between_nodes(a, b)
+            .with_route(EdgeRoute::Straight)
+            .with_label("relation")
+            .with_label_placement(EdgeLabelPlacement::CanvasPoint(CanvasPoint::new(
+                4280., 230.,
+            ))),
+    );
+    let mut s = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    let size = ViewSize::new(600., 350.);
+    let mount = engine.begin_frame(&s, size);
+    engine.finish_frame(&s, mount, []);
+    assert!(engine.view().edge_route(edge).is_none());
+    engine.set_viewport(ViewportTransform::new(CanvasPoint::new(-4000., 0.), 1.).unwrap());
+    let sample = PointerSample::new(
+        ViewPoint::new(280., 230.),
+        PointerButton::Left,
+        Default::default(),
+        size,
+        1.,
+        1,
+    );
+    engine.dispatch(&mut s, CanvasInput::PointerMove(sample), Default::default());
+    assert_eq!(engine.presentation(&s).hovered_edge, Some(edge));
 }

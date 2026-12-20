@@ -403,8 +403,7 @@ impl CanvasView {
             return self.compute_emphasis(source).map(std::sync::Arc::new);
         };
         let cache = &self.emphasis_cache.0;
-        let guard = cache.read().unwrap_or_else(|err| err.into_inner());
-        if !cache.is_poisoned()
+        if let Ok(guard) = cache.read()
             && let Some(entry) = guard.as_ref()
             && entry.document == document
             && entry.topology == topology
@@ -413,7 +412,6 @@ impl CanvasView {
         {
             return entry.reach.clone();
         }
-        drop(guard);
         let reach = self.compute_emphasis(source).map(std::sync::Arc::new);
         let mut guard = cache.write().unwrap_or_else(|err| {
             let mut guard = err.into_inner();
@@ -627,16 +625,27 @@ impl CanvasView {
         let mut queue = VecDeque::from([from]);
         parent.insert(from, from);
 
-        while let Some(cur) = queue.pop_front() {
-            let mut neighbors = BTreeSet::new();
-            source.for_each_node_edge(cur, &mut |eid| {
-                if let Some(edge) = source.edge(eid)
-                    && !edge.hidden
-                    && edge.source == cur
-                {
-                    neighbors.insert(edge.target);
+        let indexed = source.index_capabilities().node_edges;
+        let mut outgoing = FxHashMap::<_, BTreeSet<_>>::default();
+        if !indexed {
+            source.for_each_edge(&mut |edge| {
+                if !edge.hidden {
+                    outgoing.entry(edge.source).or_default().insert(edge.target);
                 }
             });
+        }
+        while let Some(cur) = queue.pop_front() {
+            let mut neighbors = outgoing.remove(&cur).unwrap_or_default();
+            if indexed {
+                source.for_each_node_edge(cur, &mut |eid| {
+                    if let Some(edge) = source.edge(eid)
+                        && !edge.hidden
+                        && edge.source == cur
+                    {
+                        neighbors.insert(edge.target);
+                    }
+                });
+            }
             neighbors.extend(self.branch_children(Some(cur)));
             if self.derived_route().is_some() {
                 neighbors.extend(self.summaries_by_parent.get(&cur).into_iter().flatten());

@@ -577,3 +577,328 @@ fn adornments_and_summary_brackets_use_the_painted_frame() {
         pick(pos).part == CanvasPart::SummaryBracket(owner)
     }));
 }
+
+#[test]
+fn late_and_foreign_mounts_cannot_consume_pending_measurements() {
+    let mut graph: Graph = Graph::new();
+    let n = graph.add_node(Node::new("auto", CanvasPoint::new(30., 30.), ()));
+    let a = GraphStore::new(graph.clone());
+    let b = GraphStore::new(graph);
+    let measurement = || {
+        [NodeMeasurement::new(
+            n,
+            CanvasSize::new(235., 97.),
+            PortMeasurement::Empty,
+        )]
+    };
+    let mut engine = CanvasEngine::default();
+    let old = engine.begin_frame(&a, SIZE);
+    let current = engine.begin_frame(&b, SIZE);
+    let mut other = engine.clone();
+    assert!(
+        !other
+            .finish_frame(&b, current.clone(), measurement())
+            .geometry_measured
+    );
+    assert!(
+        !engine
+            .finish_frame(&a, old, measurement())
+            .geometry_measured
+    );
+    assert_eq!(engine.document_key(), Some(b.document_key()));
+    assert!(
+        engine
+            .finish_frame(&b, current, measurement())
+            .geometry_measured
+    );
+    let mut left = CanvasEngine::default();
+    let mut right = CanvasEngine::default();
+    let foreign = left.begin_frame(&a, SIZE);
+    let local = right.begin_frame(&a, SIZE);
+    assert_eq!(local.frame_rev(), foreign.frame_rev());
+    assert!(
+        !right
+            .finish_frame(&a, foreign, measurement())
+            .geometry_measured
+    );
+    assert!(right.view().measured_node_sizes().is_empty());
+    assert!(
+        right
+            .finish_frame(&a, local, measurement())
+            .geometry_measured
+    );
+}
+
+#[test]
+fn reveal_uses_current_geometry_and_rejects_camera_or_layout_changes() {
+    let mut g: Graph = Graph::new();
+    let n = g.add_node(Node::new("card", CanvasPoint::new(50., 50.), ()));
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    e.begin_frame(&s, SIZE);
+    let target = RevealTarget::Node(n);
+    s.move_nodes([(n, CanvasPoint::new(2400., 50.))]).unwrap();
+    assert!(
+        e.plan_reveal(&s, target, SIZE, Default::default())
+            .is_none()
+    );
+    let (p, _) = e.reveal_node(&s, n, Default::default(), None).unwrap();
+    assert!(p.moved);
+    let p = e.plan_reveal(&s, target, SIZE, Default::default()).unwrap();
+    let mut resized = e.clone();
+    resized.begin_frame(&s, ViewSize::new(300., 500.));
+    assert_eq!(
+        resized.apply_reveal_checked(&s, &p, None).0,
+        RevealOutcome::Stale
+    );
+    let mut profile = *e.profile();
+    profile.camera.safe_insets = ViewInsets::new(0., 100., 0., 0.);
+    e.set_profile(profile);
+    assert!(!e.is_reveal_plan_fresh(&s, &p));
+    assert!(e.animate_layout_from(
+        &[(n, CanvasPoint::new(2000., 50.))].into_iter().collect(),
+        &s
+    ));
+    let p = e.plan_reveal(&s, target, SIZE, Default::default()).unwrap();
+    let mut settled = e.clone();
+    settled.set_reduce_motion(true);
+    let resting = settled
+        .plan_reveal(&s, target, SIZE, Default::default())
+        .unwrap();
+    assert!(e.is_reveal_plan_fresh(&s, &resting));
+    e.dispatch(
+        &mut s,
+        CanvasInput::Tick { dt_secs: 0.04 },
+        InputContext::default(),
+    );
+    assert!(!e.is_reveal_plan_fresh(&s, &p));
+    assert!(!e.is_reveal_plan_fresh(&s, &resting));
+}
+
+#[test]
+fn peek_exits_focus_using_document_position_and_restores_compaction() {
+    let mut g: Graph = Graph::new();
+    let focus = g.add_node(Node::new("focus", CanvasPoint::new(50., 50.), ()));
+    let outside = g.add_node(Node::new("other", CanvasPoint::new(2400., 40.), ()));
+    let store = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    e.begin_frame(&store, SIZE);
+    e.set_focus_root(&store, Some(focus));
+    let compact = CanvasPoint::new(150., 100.);
+    e.set_view_layout_overrides(focus, [(outside, compact)].into_iter().collect(), false);
+    let options = RevealOptions::default().with_allow_exit_focus_root(true);
+    let (first, _) = e
+        .begin_peek_reveal(&store, RevealTarget::Node(outside), options, None)
+        .unwrap();
+    assert!(first.moved && first.exit_focus_root);
+    assert!(e.viewport().pan.x < -1000.);
+    let second = e
+        .plan_reveal(&store, RevealTarget::Node(focus), SIZE, options)
+        .unwrap();
+    let composed = RevealPlan::compose_two_phase(first.clone(), second.clone());
+    assert_eq!(composed.restore, first.restore);
+    assert_eq!(composed.target_viewport, second.target_viewport);
+    assert_eq!(composed.outcome, second.outcome);
+    assert_eq!(
+        composed.applied_delta_view.x,
+        first.applied_delta_view.x + second.applied_delta_view.x
+    );
+    assert_eq!(composed.pan_delta_view, composed.requested_delta_view);
+    assert!(!e.begin_camera_preview());
+    assert!(e.end_peek_reveal(&Graph::<()>::new(), None).is_none());
+    assert!(e.end_peek_reveal(&store, None).is_some());
+    assert_eq!(e.view().focus_root(), Some(focus));
+    assert_eq!(e.view().view_resting_pos(outside), Some(compact));
+    assert!(e.begin_camera_preview());
+    assert!(
+        e.begin_peek_reveal(&store, RevealTarget::Node(outside), options, None)
+            .is_none()
+    );
+}
+
+#[test]
+fn wheel_and_pinch_capture_are_independent_and_tool_switch_resets_both() {
+    let mut e = CanvasEngine::default();
+    let mut s = GraphStore::new(Graph::<()>::new());
+    let p = ViewPoint::new(100., 100.);
+    let wheel = |phase| {
+        CanvasInput::Wheel(
+            WheelSample::new(p, ViewDelta::new(3., 5.), Default::default(), SIZE).with_phase(phase),
+        )
+    };
+    let blocked = InputContext::default().with_over_occluder(true);
+    assert!(
+        e.dispatch(&mut s, wheel(GesturePhase::Start), Default::default())
+            .consumed
+    );
+    for phase in [GesturePhase::Start, GesturePhase::End] {
+        assert!(
+            !e.dispatch(
+                &mut s,
+                CanvasInput::Pinch(PinchSample::new(p, 2., SIZE).with_phase(phase)),
+                blocked
+            )
+            .consumed
+        );
+        assert!(
+            e.dispatch(&mut s, wheel(GesturePhase::Update), blocked)
+                .consumed
+        );
+    }
+    e.set_tool_mode(ToolMode::Passthrough);
+    assert!(
+        !e.dispatch(&mut s, wheel(GesturePhase::Update), Default::default())
+            .consumed
+    );
+}
+
+#[test]
+fn conservative_path_bounds_and_precise_marquee_survive_cancellation() {
+    let endpoint = |x, y| EdgeEndpointPosition {
+        point: CanvasPoint::new(x, y),
+        position: HandlePosition::Right,
+    };
+    let path = straight_edge_path(endpoint(-1e12, 0.), endpoint(132., 0.)).unwrap();
+    assert!(path.conservative_bounds().unwrap().right() >= 132.);
+    let mut graph: Graph = Graph::new();
+    let card =
+        |x| Node::new("card", CanvasPoint::new(x, x), ()).with_fixed_size(CanvasSize::new(8., 8.));
+    let a = graph.add_node(card(-1e9));
+    let b = graph.add_node(card(1e9));
+    let id = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    assert!(view.edges_in_rect(&graph, rect(0., 14., 2., 2.)).is_empty());
+    assert_eq!(view.edges_in_rect(&graph, rect(0., 0., 2., 2.)), [id]);
+}
+
+#[test]
+fn marker_pose_rejects_nonfinite_distances_and_skips_duplicate_endpoints() {
+    let a = ViewPoint::default();
+    let b = ViewPoint::new(32., 0.);
+    let segments = [(a, a, 0.), (a, b, 32.), (b, b, 0.)];
+    let metrics = marker_metrics(EdgeMarkerKind::Bar, 1., 1.);
+    assert!(!marker_metrics(EdgeMarkerKind::Arrow, 1., f32::MAX).is_visible());
+    let pose =
+        |start, end, tip| sample_polyline_marker_pose(&segments, start, end, tip, true, metrics);
+    assert_eq!(
+        pose(0., 32., 0.).unwrap().direction,
+        ViewPoint::new(-1., 0.)
+    );
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(pose(bad, 32., 0.).is_none());
+        assert!(pose(0., bad, 0.).is_none());
+        assert!(pose(0., 32., bad).is_none());
+        assert!(sample_polyline_marker_pose(&[(a, b, bad)], 0., 32., 0., true, metrics).is_none());
+    }
+    let span = resolve_edge_stroke_interval(
+        100.,
+        5.,
+        10.,
+        1.,
+        1.,
+        EdgeMarkerKind::Bar,
+        EdgeMarkerKind::Arrow,
+    )
+    .unwrap();
+    assert_eq!(span.path, 0.0..100.);
+    assert_eq!((span.source_tip_px, span.target_tip_px), (5., 90.));
+    assert_eq!(span.shaft, 6.5..88.5);
+    assert_eq!(span.progress(50.), 0.5);
+}
+
+#[test]
+fn large_world_preserves_dash_budget_knockout_lengths_and_grid_phase() {
+    let a = ViewPoint::new(1e9, 0.);
+    let b = ViewPoint::new(1e9 + 128., 0.);
+    let mut emitted = 0;
+    assert!(walk_visible_stroke_runs(
+        &[(a, b, 128.)],
+        0.0..128.,
+        pane(1e9, -4., 128., 8.),
+        &[],
+        Some((1., 1.)),
+        0.,
+        1,
+        |run| {
+            emitted += 1;
+            assert_ne!(run[0].point, run[1].point);
+        }
+    ));
+    assert_eq!(emitted, 1);
+    let strips = knockout_polyline_spans_f64(
+        &[ViewPoint::new(-1e9, 0.), a],
+        &[0., 2e9],
+        &[pane(-2., -1., 4., 2.)],
+    );
+    assert!((strips[1][0].distance_px - strips[0][1].distance_px - 4.).abs() < 1e-5);
+    let [fine, _] = compute_grid_octaves(20., 1.1, false, false).unwrap();
+    assert_eq!(
+        grid_axis_ticks(-2e8, 1.1, 0., 80., fine.step_px, None)
+            .next()
+            .unwrap()
+            .pos_px,
+        0.
+    );
+    assert!(
+        grid_axis_ticks(-1e-7, 1., 0., 16., 16., None)
+            .next()
+            .is_none()
+    );
+    assert!(compute_grid_octaves(f32::MAX, 1., false, true).is_none());
+}
+
+#[test]
+fn shared_geometry_and_underline_rules() {
+    let size = CanvasSize::new(100., 80.);
+    let mut facts = NodeFacts::new(NodeId::new(), "node", CanvasPoint::new(30., 40.));
+    facts.origin = (0.3, 0.5);
+    let bounds = facts.bounds_checked(size).unwrap();
+    assert_eq!(bounds.origin.x, (30.0 - 100.0 * f64::from(0.3_f32)) as f32);
+    assert_eq!(bounds.origin.y, 0.);
+    assert!(
+        node_bounds_checked(
+            CanvasPoint::new(f32::MAX, 0.),
+            CanvasSize::new(f32::MAX, 1.),
+            (0., 0.)
+        )
+        .is_none()
+    );
+    let attachment = BranchAttachment::bottom_underline(2);
+    assert!(!attachment.applies_underline_at(1, true));
+    assert!(!attachment.applies_underline_at(2, false));
+    assert!(attachment.applies_underline_at(2, true));
+}
+
+#[test]
+fn batch_layout_and_peek_preserve_overlapping_root_precedence() {
+    let mut g: Graph = Graph::new();
+    let mut card =
+        |i| g.add_node(Node::new("node", CanvasPoint::default(), ()).with_id(NodeId::from_u64(i)));
+    let (a, b, x) = (card(1), card(2), card(3));
+    let s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    e.begin_frame(&s, SIZE);
+    let first = CanvasPoint::new(30., 30.);
+    let second = CanvasPoint::new(300., 30.);
+    assert!(
+        e.replace_all_resting_overrides(
+            [
+                (a, [(x, first)].into_iter().collect()),
+                (b, [(x, second)].into_iter().collect())
+            ]
+            .into_iter()
+            .collect(),
+            false
+        )
+    );
+    assert_eq!(e.view().view_resting_pos(x), Some(second));
+    e.begin_peek_reveal(&s, RevealTarget::Node(x), Default::default(), None)
+        .unwrap();
+    e.clear_view_layout_overrides(Some(b), false);
+    assert_eq!(e.view().view_resting_pos(x), Some(first));
+    e.end_peek_reveal(&s, None).unwrap();
+    assert_eq!(e.view().view_resting_pos(x), Some(second));
+    assert!(e.replace_all_resting_overrides(Default::default(), false));
+    assert_eq!(e.view().view_resting_pos(x), Some(CanvasPoint::default()));
+}

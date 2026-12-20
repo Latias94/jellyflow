@@ -486,6 +486,22 @@ pub fn solve_ribbon_sections(
                 strip.clear();
             }
         }
+        // A redundant short leg must not limit the miter of an adjacent turn.
+        if let [.., a, b] = strip.as_slice() {
+            let before = Vector::between(a.point, b.point);
+            let after = Vector::between(b.point, sample.point);
+            if before.cross(after) == 0.0
+                && before.dot(after) > 0.0
+                && a.point
+                    .distance_to(b.point)
+                    .min(b.point.distance_to(sample.point))
+                    <= 2.0 * radius_at(b.distance_px)
+                && radius_at(a.distance_px) == radius_at(b.distance_px)
+                && radius_at(b.distance_px) == radius_at(sample.distance_px)
+            {
+                strip.pop();
+            }
+        }
         strip.push(sample);
     }
     solve_strip(&strip, cap, &radius_at, &mut emit);
@@ -691,6 +707,18 @@ mod tests {
                 .sum();
             assert!(area < 0.);
         }
+    }
+
+    #[test]
+    fn short_collinear_leg_preserves_the_right_angle_outline() {
+        let outline =
+            |points: &[P]| ribbon_outline_polygon(&sections(points, StrokeCap::Butt, |_| 6.));
+        let a = P::default();
+        let b = P::new(100., 0.);
+        let c = P::new(100., 100.);
+        let expected = outline(&[a, b, c]);
+        assert_eq!(outline(&[a, b, P::new(100., 1.), c]), expected);
+        assert_eq!(outline(&[a, P::new(99., 0.), b, c]), expected);
     }
 
     #[test]

@@ -418,13 +418,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         &mut self,
         moves: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
     ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
-        let moves: Vec<_> = moves.into_iter().collect();
-        if moves.is_empty() {
-            return Ok(None);
-        }
-        let mut records = Vec::with_capacity(moves.len());
-        let mut any_changed = false;
-        for &(id, pos) in &moves {
+        let mut final_moves = std::collections::BTreeMap::new();
+        for (id, pos) in moves {
             if !pos.is_finite() {
                 return Err(StoreError::InvalidGeometry);
             }
@@ -436,12 +431,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             if !node.sizing.fits_at(pos, node.origin) {
                 return Err(StoreError::InvalidGeometry);
             }
-            if node.pos != pos {
-                any_changed = true;
-            }
-            records.push((id, node.pos, pos));
+            final_moves.insert(id, (node.pos, pos));
         }
-        if !any_changed {
+        let records: Vec<_> = final_moves
+            .into_iter()
+            .filter_map(|(id, (before, after))| (before != after).then_some((id, before, after)))
+            .collect();
+        if records.is_empty() {
             return Ok(None);
         }
         for &(id, _, after) in &records {

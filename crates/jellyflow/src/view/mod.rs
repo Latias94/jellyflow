@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::NodeLod;
-use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewRect};
+use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{BranchSide, EdgeAnchor, EdgeRoute, HandlePosition, NodeSizing};
 use crate::routing::{
@@ -205,6 +205,7 @@ pub struct CachedEdgeRoute {
     pub endpoints: EdgePosition,
     pub path: EdgePath,
     pub flattened: FlattenedEdgePath,
+    pub(crate) curves: crate::routing::QueryCurves,
     pub bounds: CanvasRect,
     pub interaction_width: f32,
     pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
@@ -247,6 +248,7 @@ struct EdgeRouteFingerprint {
     target_anchor: EdgeAnchor,
     route: EdgeRoute,
     label_placement: crate::EdgeLabelPlacement,
+    primary_label: bool,
     extra_placements: Vec<crate::EdgeLabelPlacement>,
     waypoints: Vec<CanvasPoint>,
     interaction_width: Option<f32>,
@@ -255,17 +257,11 @@ struct EdgeRouteFingerprint {
     dst_port_side: Option<HandlePosition>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct EdgeQuery {
-    viewport: ViewRect,
-    scene_rev: u64,
-    ids: Vec<EdgeId>,
-}
-
 // Selection and pointer capture can invalidate click targets while a drag still needs
 // the last measured label slots. Share the published data until geometry changes.
 #[derive(Debug, Clone)]
 struct DropLabels {
+    include_empty: bool,
     hits: std::sync::Arc<crate::FrameHits>,
     viewport: ViewportTransform,
     revisions: Option<crate::GraphRevisions>,
@@ -284,6 +280,7 @@ pub struct CanvasView {
     default_node_size: CanvasSize,
     parallel_edge_spacing: f32,
     nodes: FxHashMap<NodeId, InternalNode>,
+    resting_roots: FxHashMap<NodeId, BTreeMap<NodeId, CanvasPoint>>,
     view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     pub(crate) drag_preview_overrides: FxHashMap<NodeId, CanvasPoint>,
     pub(crate) detach_structural_edges: bool,
@@ -319,7 +316,8 @@ pub struct CanvasView {
     edge_index: HierarchicalSpatialIndex<EdgeId>,
     dirty_edges: DirtyEdges,
     unbounded_dirty_edges: FxHashSet<EdgeId>,
-    last_edge_query: Option<EdgeQuery>,
+    port_index: HierarchicalSpatialIndex<PortId>,
+    pub(crate) label_generation: u64,
     drop_labels: Option<DropLabels>,
     scene_rev: u64,
     emphasis_cache: selection::EmphasisCache,
@@ -345,6 +343,7 @@ impl CanvasView {
             default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
             parallel_edge_spacing: crate::routing::DEFAULT_PARALLEL_EDGE_SPACING,
             nodes: FxHashMap::default(),
+            resting_roots: FxHashMap::default(),
             view_layout_overrides: BTreeMap::new(),
             drag_preview_overrides: FxHashMap::default(),
             detach_structural_edges: false,
@@ -380,7 +379,8 @@ impl CanvasView {
             edge_index: HierarchicalSpatialIndex::default(),
             dirty_edges: DirtyEdges::default(),
             unbounded_dirty_edges: FxHashSet::default(),
-            last_edge_query: None,
+            port_index: HierarchicalSpatialIndex::default(),
+            label_generation: 0,
             drop_labels: None,
             scene_rev: 0,
             emphasis_cache: Default::default(),
@@ -637,25 +637,47 @@ impl CanvasView {
         self.advance_scene_rev();
     }
 
-    fn advance_scene_rev(&mut self) {
+    pub(crate) fn advance_scene_rev(&mut self) {
         self.cached_content_bounds = None;
         self.scene_rev = self.scene_rev.wrapping_add(1);
     }
 
     pub(crate) fn clear_drop_labels(&mut self) {
-        self.drop_labels = None;
+        if self.drop_labels.take().is_some() {
+            self.label_generation = self.label_generation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn has_label_slot(&self, edge: EdgeId, index: usize, empty: bool) -> bool {
+        self.edge_fingerprints.get(&edge).is_some_and(|fp| {
+            !fp.hidden
+                && if index == 0 {
+                    empty || fp.primary_label
+                } else {
+                    index <= fp.extra_placements.len()
+                }
+        })
     }
 
     pub(crate) fn set_drop_labels(
         &mut self,
         hits: &std::sync::Arc<crate::FrameHits>,
         revisions: Option<crate::GraphRevisions>,
+        include_empty: bool,
     ) {
+        self.label_generation = self.label_generation.wrapping_add(1);
         self.drop_labels = Some(DropLabels {
+            include_empty,
             hits: hits.clone(),
             viewport: self.viewport,
             revisions,
         });
+    }
+
+    pub(crate) fn drop_label_valid(&self, edge: &crate::EdgeFacts<'_>, slot: usize) -> bool {
+        let empty = self.drop_labels.as_ref().is_some_and(|l| l.include_empty);
+        edge.label_at(slot)
+            .map_or(slot == 0 && empty, |(text, _)| empty || !text.is_empty())
     }
 
     pub(crate) fn drop_label_hits<S: crate::GraphSource + ?Sized>(
