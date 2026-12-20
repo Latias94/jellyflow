@@ -8,4 +8,5 @@ mod shared;
 
 pub use gpui_kit;
 pub use jellyflow;
+pub use jellyflow::{RevealOptions, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy};
 pub use shared::*;

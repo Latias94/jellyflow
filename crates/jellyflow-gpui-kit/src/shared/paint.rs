@@ -577,7 +577,14 @@ fn styled_wire(
     if dimmed {
         let opacity = opacity(appearance.chrome.dimmed_edge_opacity);
         color.a *= opacity;
-        if let Some(c) = &mut custom_style.marker_color {
+        for c in [
+            &mut custom_style.marker_color,
+            &mut custom_style.source_marker_color,
+            &mut custom_style.target_marker_color,
+        ]
+        .into_iter()
+        .flatten()
+        {
             c.a *= opacity;
         }
         if let Some(Some(h)) = &mut custom_style.halo {
@@ -647,6 +654,7 @@ fn styled_wire(
     };
     let wire = Wire {
         style: custom_style,
+        bg_fill: theme.background,
         color,
         target: target_color,
         width: stroke_width.min(MAX_STROKE_WIDTH_PX),
@@ -700,6 +708,7 @@ fn stroke_builder(width: f32, cap: StrokeCap) -> PathBuilder {
 
 struct Wire {
     style: EdgeStyle,
+    bg_fill: Hsla,
     color: Hsla,
     target: Option<Hsla>,
     width: f32,
@@ -894,7 +903,11 @@ impl Wire {
                 tip,
                 (-dir.x, -dir.y),
                 source,
-                self.style.marker_color.unwrap_or(self.color),
+                self.style
+                    .source_marker_color
+                    .or(self.style.marker_color)
+                    .unwrap_or(self.color),
+                self.bg_fill,
                 self.width,
                 scale,
                 cap,
@@ -912,9 +925,11 @@ impl Wire {
                 (dir.x, dir.y),
                 target,
                 self.style
-                    .marker_color
+                    .target_marker_color
+                    .or(self.style.marker_color)
                     .or(self.target)
                     .unwrap_or(self.color),
+                self.bg_fill,
                 self.end_width.unwrap_or(self.width),
                 scale,
                 cap,
@@ -1413,6 +1428,7 @@ fn paint_marker(
     dir: (f32, f32),
     kind: EdgeMarkerKind,
     color: Hsla,
+    bg_fill: Hsla,
     stroke_width: f32,
     scale: f32,
     cap: StrokeCap,
@@ -1428,20 +1444,23 @@ fn paint_marker(
     let ny = ux;
 
     match kind {
-        EdgeMarkerKind::Circle => {
+        EdgeMarkerKind::Circle | EdgeMarkerKind::CircleOpen => {
             let radius = 3.8 * scale;
-            window.paint_quad(
-                fill(
-                    Bounds::new(
-                        point(tip.x - px(radius), tip.y - px(radius)),
-                        size(px(radius * 2.0), px(radius * 2.0)),
-                    ),
-                    color,
-                )
-                .corner_radii(px(radius)),
+            let bounds = Bounds::new(
+                point(tip.x - px(radius), tip.y - px(radius)),
+                size(px(radius * 2.0), px(radius * 2.0)),
             );
+            let circle = if kind == EdgeMarkerKind::CircleOpen {
+                let stroke_w = stroke_width.clamp(1.4 * scale, radius * 0.6);
+                fill(bounds, bg_fill)
+                    .border_widths(px(stroke_w))
+                    .border_color(color)
+            } else {
+                fill(bounds, color)
+            };
+            window.paint_quad(circle.corner_radii(px(radius)));
         }
-        EdgeMarkerKind::Diamond => {
+        EdgeMarkerKind::Diamond | EdgeMarkerKind::DiamondOpen => {
             let half_l = 5.5 * scale;
             let half_w = 3.8 * scale;
             let back = point(tip.x - px(ux * half_l * 2.0), tip.y - px(uy * half_l * 2.0));
@@ -1449,12 +1468,28 @@ fn paint_marker(
             let mid_y = tip.y - px(uy * half_l);
             let left = point(mid_x - px(nx * half_w), mid_y - px(ny * half_w));
             let right = point(mid_x + px(nx * half_w), mid_y + px(ny * half_w));
-            let mut builder = PathBuilder::fill();
-            builder.move_to(tip);
-            builder.line_to(left);
-            builder.line_to(back);
-            builder.line_to(right);
-            builder.close();
+            let mut diamond = |mut builder: PathBuilder, fill: Hsla| {
+                builder.move_to(tip);
+                builder.line_to(left);
+                builder.line_to(back);
+                builder.line_to(right);
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, fill);
+                }
+            };
+            if kind == EdgeMarkerKind::DiamondOpen {
+                diamond(PathBuilder::fill(), bg_fill);
+                diamond(stroke_builder(stroke_width.max(1.4 * scale), cap), color);
+            } else {
+                diamond(PathBuilder::fill(), color);
+            }
+        }
+        EdgeMarkerKind::Bar => {
+            let half = 5.2 * scale;
+            let mut builder = stroke_builder(stroke_width.max(1.6 * scale), cap);
+            builder.move_to(point(tip.x - px(nx * half), tip.y - px(ny * half)));
+            builder.line_to(point(tip.x + px(nx * half), tip.y + px(ny * half)));
             if let Ok(path) = builder.build() {
                 window.paint_path(path, color);
             }
@@ -1585,6 +1620,7 @@ pub(crate) fn paint_overlays<S: GraphSource + ?Sized>(
         };
         preview_animated = Wire {
             style: custom_style,
+            bg_fill: theme.background,
             color,
             target: target_color,
             width: stroke_width,
