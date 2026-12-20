@@ -87,6 +87,62 @@ fn wide_wrap_has_linear_edits_and_one_reversible_summary_change() {
 }
 
 #[test]
+fn wrapping_across_opposing_trees_preserves_their_staggered_children() {
+    let g = graph([
+        placed(1, 0, 0., 0.).with_branch_layout(Mode::Right),
+        placed(2, 1, 186., -300.),
+        placed(3, 1, 186., -100.),
+        placed(4, 0, 372., 0.).with_branch_layout(Mode::Left),
+        placed(5, 4, 186., 100.),
+        placed(6, 4, 186., 300.),
+    ]);
+    let mut s = GraphStore::new(g.clone());
+    let mut policy = right();
+    policy.spacing.ranksep = 86.;
+    commit(&mut s, &policy, &wrap(&[2, 6])).unwrap();
+    for i in [1, 3, 4, 5] {
+        assert_eq!(pos(&s, i), g.nodes[&id(i)].pos);
+    }
+    assert_eq!(children(&s, 10000), [id(2), id(6)]);
+    undo(&mut s, &g);
+}
+
+#[test]
+fn obstacle_in_the_only_local_gap_cannot_invert_sibling_order() {
+    for before in [false, true] {
+        let g = graph([
+            placed(1, 0, 0., 0.),
+            placed(2, 1, 186., 0.),
+            placed(3, 1, 186., 228.),
+            placed(4, 0, 186., 114.),
+            placed(5, 3, 372., 228.),
+        ]);
+        let mut s = GraphStore::new(g.clone());
+        let mut policy = right().with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
+        policy.spacing.nodesep = 34.;
+        policy.spacing.ranksep = 86.;
+        let cmd = Cmd::InsertSibling {
+            anchor: id(if before { 3 } else { 2 }),
+            position: if before {
+                SiblingPosition::Before
+            } else {
+                SiblingPosition::After
+            },
+            new_node: spec(6),
+            side: None,
+        };
+        commit(&mut s, &policy, &cmd).unwrap();
+        assert_eq!(children(&s, 1), [id(2), id(6), id(3)]);
+        assert!(pos(&s, 2).y + 114. <= pos(&s, 6).y);
+        assert!(pos(&s, 6).y + 114. <= pos(&s, 3).y);
+        assert_eq!(pos(&s, 3).y, pos(&s, 5).y);
+        assert_eq!(pos(&s, 4), CanvasPoint::new(186., 114.));
+        assert!((pos(&s, 6).y - pos(&s, 4).y).abs() >= 114.);
+        undo(&mut s, &g);
+    }
+}
+
+#[test]
 fn mixed_wrap_keeps_old_tree_clear_of_unselected_freeform_card() {
     let g = graph([
         placed(1, 0, 0., 0.),

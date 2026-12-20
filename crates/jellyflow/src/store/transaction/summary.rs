@@ -118,38 +118,41 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     // Ranges may be temporarily incomplete. Reconcile once per owner against
     // the final parents so the undo log never retains intermediate target lists.
     pub(super) fn prune_reparented(&mut self, checkpoint: usize) {
+        let owners: Vec<_> = self.summary_edits.keys().copied().collect();
+        for owner in owners {
+            self.prune_owner(owner, checkpoint);
+        }
+    }
+
+    pub(super) fn prune_owner(&mut self, owner: NodeId, checkpoint: usize) {
+        let nodes = &self.store.graph.nodes;
+        let Some(range) = nodes.get(&owner).and_then(|n| n.branch_summary.as_ref()) else {
+            return;
+        };
         let mut detached = rustc_hash::FxHashSet::default();
-        let mut owners = std::collections::BTreeSet::new();
-        for op in &self.ops[checkpoint..] {
-            if let UndoOp::ReparentBranch {
-                node,
-                old_parent: Some(old),
-                ..
-            } = op
-                && self
-                    .store
-                    .graph
-                    .nodes
-                    .get(node)
-                    .is_some_and(|n| n.branch_parent != Some(*old))
-                && detached.insert((*old, *node))
+        for &index in self.summary_edits[&owner].iter().rev() {
+            if index < checkpoint {
+                break;
+            }
+            // An explicit assignment supersedes every earlier membership, even
+            // when the new target list contains the same detached node.
+            let UndoOp::ReparentBranch { node, .. } = &self.ops[index] else {
+                break;
+            };
+            if nodes
+                .get(node)
+                .is_some_and(|n| n.branch_parent != Some(range.parent))
             {
-                self.store.for_each_summary_for_target(*node, &mut |id| {
-                    owners.insert(id);
-                });
+                detached.insert(*node);
             }
         }
-        for owner in owners {
-            let Some(range) = self.store.graph.nodes[&owner].branch_summary.as_ref() else {
-                continue;
-            };
-            let mut after = range.clone();
-            after
-                .targets
-                .retain(|id| !detached.contains(&(range.parent, *id)));
-            if range != &after {
-                self.replace_summary(owner, (!after.targets.is_empty()).then_some(after), false);
-            }
+        if detached.is_empty() {
+            return;
+        }
+        let mut after = range.clone();
+        after.targets.retain(|id| !detached.contains(id));
+        if range != &after {
+            self.replace_summary(owner, (!after.targets.is_empty()).then_some(after), false);
         }
     }
 
@@ -191,10 +194,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
             self.store
                 .validate_summary_parent(node, record.branch_parent, range)?;
         }
-        if record.branch_summary == summary {
+        let changed = record.branch_summary != summary;
+        if let Some(edits) = self.summary_edits.get_mut(&node) {
+            edits.push(self.ops.len());
+        } else if !changed {
             return Ok(false);
         }
         self.replace_summary(node, summary, false);
-        Ok(true)
+        Ok(changed)
     }
 }

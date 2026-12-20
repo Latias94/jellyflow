@@ -395,6 +395,76 @@ fn sparse_lane_requests_are_rejected_before_dense_allocation() {
 }
 
 #[test]
+fn zero_gaps_allow_touching_cards_and_a_touching_undated_region() {
+    let mut graph: Graph = Graph::new();
+    let [a, b, c] = ["a", "b", "c"].map(|name| {
+        graph.add_node(
+            Node::new(name, CanvasPoint::default(), ()).with_fixed_size(CanvasSize::new(80., 48.)),
+        )
+    });
+    for axis in [TimelineAxis::Horizontal, TimelineAxis::Vertical] {
+        for dated in [false, true] {
+            let options = TimelineOptions::default()
+                .with_axis(axis)
+                .with_item_gap(0.)
+                .with_undated_gap(0.)
+                .with_items([
+                    Item::new(
+                        a,
+                        0,
+                        if dated {
+                            Point(1.)
+                        } else {
+                            Undated { relative_order: 0 }
+                        },
+                    ),
+                    Item::new(b, 0, Undated { relative_order: 1 }),
+                    Item::new(c, 0, Undated { relative_order: 2 }),
+                ]);
+            let result = layout(&graph, &LayoutRequest::timeline(options)).unwrap();
+            let [a, b, c] = [a, b, c].map(|id| rect(&result, id));
+            if axis == TimelineAxis::Horizontal {
+                assert_eq!((a.right(), b.right()), (b.left(), c.left()));
+            } else {
+                assert_eq!((a.bottom(), b.bottom()), (b.top(), c.top()));
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_timestamp_cards_must_align_with_the_tick_after_anchor_rounding() {
+    let mut graph: Graph = Graph::new();
+    let items = [0., 0.5].map(|origin| {
+        let id = graph.add_node(
+            Node::new("card", CanvasPoint::default(), ())
+                .with_fixed_size(CanvasSize::new(48., 48.))
+                .with_origin((origin, origin)),
+        );
+        Item::new(id, 0, Point(1.))
+    });
+    for axis in [TimelineAxis::Horizontal, TimelineAxis::Vertical] {
+        let margin = if axis == TimelineAxis::Horizontal {
+            CanvasSize::new(134_217_728., 0.)
+        } else {
+            CanvasSize::new(0., 134_217_728.)
+        };
+        let options = TimelineOptions::default()
+            .with_items(items.clone())
+            .with_axis(axis)
+            .with_lane_padding(CanvasSize::new(20., 20.));
+        layout(&graph, &LayoutRequest::timeline(options.clone())).unwrap();
+        assert_eq!(
+            layout(
+                &graph,
+                &LayoutRequest::timeline(options.with_margin(margin))
+            ),
+            Err(LayoutError::InvalidBounds)
+        );
+    }
+}
+
+#[test]
 fn rounded_cards_must_stay_separate_even_when_ticks_are_distinct() {
     let mut graph: Graph = Graph::new();
     let [a, b, c] = ["first", "last", "unknown"].map(|name| {

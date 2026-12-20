@@ -110,6 +110,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         let mut guard = RollbackGuard(GraphTransaction {
             store: self,
             touched_summary_parents: Default::default(),
+            summary_edits: Default::default(),
             ops: Vec::new(),
         });
         let tx = &mut guard.0;
@@ -140,6 +141,10 @@ impl<N: Clone, E: Clone, P: Clone> Drop for RollbackGuard<'_, N, E, P> {
 
 impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     pub(super) fn rollback_to(&mut self, checkpoint: usize) {
+        self.summary_edits.retain(|_, edits| {
+            edits.truncate(edits.partition_point(|&index| index < checkpoint));
+            !edits.is_empty()
+        });
         while self.ops.len() > checkpoint {
             if let Some(op) = self.ops.pop() {
                 self.store.replay_undo(op);

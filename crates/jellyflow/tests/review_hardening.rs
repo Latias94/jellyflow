@@ -676,6 +676,37 @@ fn reveal_uses_current_geometry_and_rejects_camera_or_layout_changes() {
 }
 
 #[test]
+fn composing_reveals_cannot_revive_stale_documents_or_revisions() {
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(Node::new("card", CanvasPoint::new(2000., 50.), ()));
+    let mut store = GraphStore::new(graph.clone());
+    let other = GraphStore::new(graph);
+    let plan = |s: &GraphStore| {
+        let mut engine = CanvasEngine::default();
+        engine.begin_frame(s, SIZE);
+        engine
+            .plan_reveal(s, RevealTarget::Node(node), SIZE, Default::default())
+            .unwrap()
+    };
+    let first = plan(&store);
+    let stale = RevealPlan::compose_two_phase(first.clone(), plan(&other));
+    assert_eq!(stale.outcome, RevealOutcome::Stale);
+    for (a, b) in [(stale.clone(), first.clone()), (first.clone(), stale)] {
+        assert_eq!(
+            RevealPlan::compose_two_phase(a, b).outcome,
+            RevealOutcome::Stale
+        );
+    }
+    store
+        .add_node(Node::new("new", CanvasPoint::default(), ()))
+        .unwrap();
+    assert_eq!(
+        RevealPlan::compose_two_phase(first, plan(&store)).outcome,
+        RevealOutcome::Stale
+    );
+}
+
+#[test]
 fn peek_exits_focus_using_document_position_and_restores_compaction() {
     let mut g: Graph = Graph::new();
     let focus = g.add_node(Node::new("focus", CanvasPoint::new(50., 50.), ()));

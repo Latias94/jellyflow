@@ -16,6 +16,106 @@ fn fixture() -> (Graph, [NodeId; 4]) {
 }
 
 #[test]
+fn explicit_range_after_detach_validates_even_for_a_previous_member() {
+    for original in [vec![3], vec![2, 3], vec![2]] {
+        let (mut graph, [root, a, c, owner]) = fixture();
+        let dest = graph.add_node(card(5));
+        graph.nodes.get_mut(&owner).unwrap().branch_summary = Some(BranchSummary::new(
+            root,
+            original.into_iter().map(NodeId::from_u64),
+        ));
+        let mut store = GraphStore::new(graph.clone());
+        store.reparent_branch(a, Some(dest), 0, None).unwrap();
+        let moved = store.graph().clone();
+        assert!(store.undo());
+        let revisions = store.revisions();
+        let result = store.transaction(|tx| {
+            tx.reparent_branch(a, Some(dest), 0, None)?;
+            tx.set_branch_summary(owner, Some(BranchSummary::new(root, [a])))?;
+            Ok(())
+        });
+        assert_eq!(result, Err(StoreError::InvalidSummary(owner)));
+        assert_eq!(store.revisions(), revisions);
+        assert_eq!(store.graph(), &graph);
+        assert!(store.redo());
+        assert_eq!(store.graph(), &moved);
+        assert!(store.undo());
+        store
+            .transaction(|tx| {
+                tx.reparent_branch(a, Some(dest), 0, None)?;
+                tx.set_branch_summary(owner, Some(BranchSummary::new(root, [c])))?;
+                Ok(())
+            })
+            .unwrap();
+        let edited = store.graph().clone();
+        assert_eq!(
+            edited.nodes[&owner].branch_summary,
+            Some(BranchSummary::new(root, [c]))
+        );
+        assert!(store.undo());
+        assert_eq!(store.graph(), &graph);
+        assert!(store.redo());
+        assert_eq!(store.graph(), &edited);
+    }
+}
+
+#[test]
+fn rejected_inner_batch_restores_pending_detachments() {
+    let (mut graph, [root, a, c, owner]) = fixture();
+    let dest = graph.add_node(card(5));
+    let mut store = GraphStore::new(graph.clone());
+    store
+        .transaction(|tx| {
+            tx.reparent_branch(a, Some(dest), 0, None)?;
+            let rejected = tx.apply_changes(&[
+                GraphChange::SetBranchSummary {
+                    node: owner,
+                    summary: Some(BranchSummary::new(root, [a])),
+                },
+                GraphChange::ReparentBranch {
+                    node: c,
+                    parent: Some(c),
+                    sibling_order: 1,
+                    side: None,
+                },
+            ]);
+            assert!(rejected.is_err());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.graph().nodes[&owner].branch_summary,
+        Some(BranchSummary::new(root, [c]))
+    );
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+}
+
+#[test]
+fn moving_the_last_member_frees_the_owner_in_the_same_transaction() {
+    let (mut graph, [_, a, c, owner]) = fixture();
+    let dest = graph.add_node(card(5));
+    let mut store = GraphStore::new(graph.clone());
+    store
+        .transaction(|tx| {
+            tx.reparent_branch(a, Some(dest), 0, None)?;
+            tx.reparent_branch(c, Some(dest), 1, None)?;
+            tx.reparent_branch(owner, Some(dest), 2, None)?;
+            Ok(())
+        })
+        .unwrap();
+    let moved = store.graph().clone();
+    assert_eq!(moved.nodes[&owner].branch_parent, Some(dest));
+    assert!(moved.nodes[&owner].branch_summary.is_none());
+    moved.validate().unwrap();
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+    assert!(!store.can_undo());
+    assert!(store.redo());
+    assert_eq!(store.graph(), &moved);
+}
+
+#[test]
 fn auto_range_excludes_concrete_gaps() {
     let (mut graph, [root, _, _, owner]) = fixture();
     graph.add_node(

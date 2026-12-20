@@ -605,6 +605,91 @@ fn release_during_native_publication_gap_cannot_splice() {
 }
 
 #[test]
+fn moves_during_publication_wait_for_labels_before_reprobing_or_releasing() {
+    for external in [false, true] {
+        for publish in [false, true] {
+            let (mut engine, mut store, _, edge) = scene(EdgeDropMode::AttachOnLabelSpliceOnWire);
+            let start = if external {
+                CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+                    payload_id: "excerpt".into(),
+                    sample: pointer(CARD, 1.),
+                })
+            } else {
+                CanvasInput::PointerDown(pointer(CARD, 1.))
+            };
+            let motion = |sample| {
+                if external {
+                    CanvasInput::ExternalDrag(ExternalDragInput::Move(sample))
+                } else {
+                    CanvasInput::PointerMove(sample)
+                }
+            };
+            let ctx = InputContext::default();
+            engine.dispatch(&mut store, start, ctx);
+            engine.dispatch(&mut store, motion(pointer(LABELS[0], 1.1)), ctx);
+            let mount = engine.begin_frame(&store, SIZE);
+            let mut frame = engine.finish_frame(&store, mount, []);
+            engine.dispatch(
+                &mut store,
+                motion(pointer(ViewPoint::new(2., 150.), 1.15)),
+                ctx,
+            );
+            engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.016 }, ctx);
+            engine.dispatch(&mut store, motion(pointer(WIRE, 1.2)), ctx);
+            assert_eq!(
+                engine.presentation(&store).edge_attach_target(),
+                Some((edge, Some(0)))
+            );
+            if publish {
+                let mut hits = FrameHits::default();
+                hits.push_label(edge, 1, Some(badge(WIRE)));
+                assert!(engine.publish_frame_hits(&mut frame, hits));
+                engine.sync(&store);
+                assert_eq!(
+                    engine.presentation(&store).edge_attach_target(),
+                    Some((edge, Some(1)))
+                );
+            } else {
+                let sample = pointer(WIRE, 1.3);
+                let release = if external {
+                    CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample))
+                } else {
+                    CanvasInput::PointerUp(sample)
+                };
+                engine.dispatch_with_drop_handler(&mut store, release, ctx, |_, _| {
+                    panic!("unpublished label")
+                });
+                assert!(engine.presentation(&store).drop_preview.is_none());
+                assert!(!store.can_undo());
+            }
+        }
+    }
+}
+
+#[test]
+fn workflow_presets_honor_legacy_splice_opt_out_and_explicit_modes() {
+    for mut rules in [
+        CanvasProfile::workflow().drop,
+        CanvasProfile::shader_graph().drop,
+    ] {
+        assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Splice);
+        rules.enable_edge_splice = false;
+        assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Disabled);
+        let mut restored: DropPolicy =
+            serde_json::from_value(serde_json::to_value(rules).unwrap()).unwrap();
+        assert_eq!(restored.effective_edge_drop_mode(), EdgeDropMode::Disabled);
+        for mode in [
+            EdgeDropMode::Splice,
+            EdgeDropMode::Attach,
+            EdgeDropMode::AttachOnLabelSpliceOnWire,
+        ] {
+            restored.set_edge_drop_mode(mode);
+            assert_eq!(restored.effective_edge_drop_mode(), mode);
+        }
+    }
+}
+
+#[test]
 fn disabling_workflow_splicing_does_not_revive_a_legacy_flag() {
     let mut rules = CanvasProfile::workflow().drop;
     assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Splice);

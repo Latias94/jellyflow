@@ -119,6 +119,31 @@ fn summary_owner_cannot_also_be_an_ordinary_child() {
 }
 
 #[test]
+fn unlocked_owner_with_only_omitted_targets_can_change_wings() {
+    let (mut graph, [p, a, x, b]) = fixture();
+    for id in [a, x, b] {
+        graph.nodes.get_mut(&id).unwrap().branch_side = if id == x {
+            BranchSide::Left
+        } else {
+            BranchSide::Right
+        };
+    }
+    let owner = graph.add_node(card(5).with_branch_summary(BranchSummary::new(p, [a, b])));
+    graph.nodes.get_mut(&owner).unwrap().branch_side = BranchSide::Left;
+    graph.validate().unwrap();
+    let request = LayoutRequest::new(LayoutAlgorithm::Tree(
+        TreeOptions::new(TreeMode::Bilateral)
+            .with_balance_policy(BilateralBalancePolicy::KeepExistingSide),
+    ))
+    .with_scope(LayoutScope::nodes([p, x, owner]));
+    let result = layout(&graph, &request).unwrap();
+    assert_eq!(result.resolved_sides[&x], BranchSide::Left);
+    assert_eq!(result.resolved_sides[&owner], BranchSide::Right);
+    graph.nodes.get_mut(&owner).unwrap().branch_side_locked = true;
+    assert!(layout(&graph, &request).is_err());
+}
+
+#[test]
 fn scoped_rebalance_preserves_the_gap_between_two_omitted_targets() {
     let (mut graph, [p, a, x, b]) = fixture();
     for id in [a, x, b] {

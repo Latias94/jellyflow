@@ -90,6 +90,8 @@ impl TimelineAxis {
 /// Retain double precision until projection applies the scope or anchor translation.
 pub(crate) struct TimelinePlan {
     axis: TimelineAxis,
+    item_gap: f32,
+    undated_gap: f32,
     padding: f64,
     end: f64,
     lanes: Vec<(f64, f64)>,
@@ -128,7 +130,6 @@ impl TimelinePlan {
             previous_band_end = end;
             lanes.push(TimelineLaneBand { lane, rect });
         }
-        validate_cards(self.axis, &lanes, &self.cards, &self.rects)?;
         let mut ticks = buffer(self.ticks.len())?;
         for (time, offset) in self.ticks {
             let coordinate = project(offset)?;
@@ -137,9 +138,21 @@ impl TimelinePlan {
             }
             ticks.push((time, coordinate));
         }
+        validate_cards(
+            self.axis,
+            &lanes,
+            &self.cards,
+            &self.rects,
+            &ticks,
+            self.item_gap,
+            self.undated_gap,
+        )?;
         let undated_start = self.undated_start.map(project).transpose()?;
         if let Some(start) = undated_start
-            && (start >= project(self.end)? || ticks.last().is_some_and(|&(_, end)| end >= start))
+            && (start >= project(self.end)?
+                || ticks
+                    .last()
+                    .is_some_and(|&(_, end)| gap_collapsed(end, start, self.undated_gap)))
         {
             return Err(LayoutError::InvalidBounds);
         }
@@ -153,6 +166,10 @@ impl TimelinePlan {
     }
 }
 
+fn gap_collapsed(end: f32, start: f32, gap: f32) -> bool {
+    end > start || (end == start && gap > 0.)
+}
+
 // Cards arrive in chronological order on each track. Distinct ticks alone do
 // not guarantee separation after rounding the translated card origins.
 fn validate_cards(
@@ -160,6 +177,9 @@ fn validate_cards(
     lanes: &[TimelineLaneBand],
     cards: &[Card],
     rects: &[CanvasRect],
+    ticks: &[(f64, f32)],
+    item_gap: f32,
+    undated_gap: f32,
 ) -> Result<(), LayoutError> {
     let mut dated_end = f32::NEG_INFINITY;
     let mut undated_start = f32::INFINITY;
@@ -185,14 +205,19 @@ fn validate_cards(
                 tracks.push((f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY));
             }
             let (last, min, max) = &mut tracks[card.track];
-            if start <= *last {
+            if gap_collapsed(*last, start, item_gap) {
                 return Err(LayoutError::InvalidBounds);
             }
             *last = end;
             *min = min.min(low);
             *max = max.max(high);
             match card.order {
-                Order::Dated(..) => dated_end = dated_end.max(end),
+                Order::Dated(first, _) => {
+                    if start != ticks[first].1 {
+                        return Err(LayoutError::InvalidBounds);
+                    }
+                    dated_end = dated_end.max(end);
+                }
                 Order::Undated(_) => undated_start = undated_start.min(start),
             }
         }
@@ -200,7 +225,7 @@ fn validate_cards(
             return Err(LayoutError::InvalidBounds);
         }
     }
-    if dated_end >= undated_start {
+    if gap_collapsed(dated_end, undated_start, undated_gap) {
         return Err(LayoutError::InvalidBounds);
     }
     Ok(())
@@ -448,6 +473,8 @@ fn prepare(
     lanes.resize(count, (0.0, 0.0));
     let plan = TimelinePlan {
         axis: options.axis,
+        item_gap: options.item_gap,
+        undated_gap: options.undated_gap.max(options.item_gap),
         padding,
         end,
         lanes,

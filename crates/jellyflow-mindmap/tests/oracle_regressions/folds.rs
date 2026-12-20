@@ -27,6 +27,27 @@ fn roots(engine: &CanvasEngine) -> Vec<NodeId> {
 }
 
 #[test]
+fn revealing_a_visible_node_preserves_the_pending_mount() {
+    let s = GraphStore::new(graph([card(1, 0, Auto)]));
+    let mut engine = CanvasEngine::default();
+    let mount = engine.begin_frame(&s, ViewSize::new(800., 600.));
+    let (plan, _) = reveal_node_compacted(
+        &s,
+        &mut engine,
+        &MindmapPolicy::default(),
+        &mut LayoutScratch::default(),
+        id(1),
+        RevealOptions::default(),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.outcome, RevealOutcome::Unchanged);
+    let mut frame = engine.finish_frame(&s, mount, []);
+    assert!(engine.publish_frame_hits(&mut frame, FrameHits::default()));
+}
+
+#[test]
 fn sync_tracks_only_active_roots_and_reports_even_stationary_maps() {
     let s = forest();
     let mut engine = CanvasEngine::default();

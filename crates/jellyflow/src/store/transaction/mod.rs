@@ -126,6 +126,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         sibling_order: i64,
         side: Option<BranchSide>,
     ) -> Result<bool, StoreError> {
+        if parent.is_some() && self.summary_edits.contains_key(&node) {
+            self.prune_owner(node, 0);
+        }
         if let Some(op) = self
             .store
             .exec_reparent_branch(node, parent, sibling_order, side)?
@@ -134,6 +137,20 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                 unreachable!()
             };
             self.ops.push(op);
+            if let Some(old) = old_parent
+                && Some(old) != parent
+            {
+                let index = self.ops.len() - 1;
+                self.store.for_each_summary_for_target(node, &mut |owner| {
+                    if self.store.graph.nodes[&owner]
+                        .branch_summary
+                        .as_ref()
+                        .is_some_and(|s| s.parent == old)
+                    {
+                        self.summary_edits.entry(owner).or_default().push(index);
+                    }
+                });
+            }
             self.touched_summary_parents.extend(old_parent);
             self.touched_summary_parents.extend(parent);
             return Ok(true);

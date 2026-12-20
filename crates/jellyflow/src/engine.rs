@@ -134,6 +134,7 @@ pub struct CanvasEngine {
     spatial_stamp: Option<(crate::DocumentKey, Option<(u64, u64)>)>,
     synced_revisions: Option<GraphRevisions>,
     drop_probe_dirty: bool,
+    awaiting_drop_label_publish: bool,
     probed_labels: u64,
     over_overlay: bool,
     over_occluder: bool,
@@ -204,6 +205,7 @@ impl CanvasEngine {
             spatial_stamp: None,
             synced_revisions: None,
             drop_probe_dirty: false,
+            awaiting_drop_label_publish: false,
             probed_labels: 0,
             over_overlay: false,
             over_occluder: false,
@@ -356,7 +358,8 @@ impl CanvasEngine {
     }
 
     fn auto_pan_active(&self, sample: PointerSample, panel: Option<ViewRect>) -> bool {
-        self.controller.auto_pan_active(&self.view, sample)
+        !self.awaiting_drop_label_publish
+            && self.controller.auto_pan_active(&self.view, sample)
             && !self.pointer_occluded(sample.view_pos, sample.viewport_size, panel)
     }
 
