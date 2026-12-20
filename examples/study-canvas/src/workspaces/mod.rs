@@ -1242,13 +1242,16 @@ impl Research {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self
+        use gpui_kit::Focusable as _;
+        let focused = self
             .editor
             .as_ref()
-            .is_some_and(|editor| editor.input.read(cx).is_composing())
-        {
+            .map(|editor| editor.input.read(cx))
+            .filter(|input| input.focus_handle(cx).is_focused(window));
+        if focused.is_some_and(|input| input.is_composing()) {
             return false;
         }
+        let editor_focused = focused.is_some();
         if self.kind == GenealogyTimeline && timeline::step(self, key, window, cx) {
             return true;
         }
@@ -1260,17 +1263,17 @@ impl Research {
                     self.canvas
                         .update(cx, |c, cx| c.has_text_selection(window, cx))
                 },
-                self.editor.is_some(),
+                editor_focused,
             ) {
                 EscapeTarget::Canvas => return false,
                 EscapeTarget::Sidebar => {
-                    tree::close(self, window, cx);
+                    tree::escape(self, window, cx);
                     return true;
                 }
                 EscapeTarget::Workspace => {}
             }
         }
-        if self.editor.is_some() {
+        if editor_focused {
             if key.key == "enter" && (key.modifiers.control || key.modifiers.platform) {
                 tree::save_draft(self, false, window, cx);
                 return true;

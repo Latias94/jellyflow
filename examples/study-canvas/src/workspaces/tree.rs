@@ -1,7 +1,7 @@
 //! A variable-height extraction tree. Only branch_parent defines the teaching order.
 use super::*;
 use gpui_kit::Focusable as _;
-use gpui_kit::base::input::{Textarea, TextareaState};
+use gpui_kit::base::input::{InputEvent, Textarea, TextareaState};
 use jellyflow::{
     BranchAttachment, BranchLayoutMode, EditReconcile, EditSession, GraphSource,
     StructuralConnectorMode,
@@ -219,7 +219,7 @@ fn discard_missing<T>(editor: &mut Option<Editor<T>>, store: &Store) -> bool {
             matches!(
                 e.reconcile(store),
                 EditReconcile::Missing | EditReconcile::WrongDocument
-            )
+            ) && !e.session.is_dirty()
         })
         .is_some()
 }
@@ -254,7 +254,13 @@ pub(super) fn edit(
     let Some(card) = this.store.read(cx).graph().nodes.get(&id) else {
         return;
     };
-    if card.data.face != Face::Letters || this.editor.is_some() {
+    if let Some(editor) = &this.editor {
+        if editor.session.target() == id {
+            editor.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        return;
+    }
+    if card.data.face != Face::Letters {
         return;
     }
     let value = card.data.body.clone();
@@ -263,6 +269,18 @@ pub(super) fn edit(
     }
     this.review = Some(id);
     let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 8));
+    cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+        if let Some(editor) = &mut this.editor
+            && editor.input == input
+        {
+            match event {
+                InputEvent::Blur => this.suspend_draft(cx),
+                InputEvent::Focus => editor.session.promote_active(),
+                _ => {}
+            }
+        }
+    })
+    .detach();
     input.update(cx, |input, cx| {
         input.set_value(value, window, cx);
         input.focus(window, cx);
@@ -272,7 +290,25 @@ pub(super) fn edit(
     this.editor = Some(Editor::new(this.store.read(cx), id, input));
     cx.notify();
 }
-pub(super) fn close(this: &mut Research, window: &mut Window, cx: &mut Context<Research>) {
+impl Research {
+    pub(crate) fn suspend_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.editor {
+            *editor.session.draft_mut() = editor.input.read(cx).value().to_string();
+            editor.session.suspend();
+        }
+    }
+}
+
+pub(super) fn escape(this: &mut Research, window: &mut Window, cx: &mut Context<Research>) {
+    this.suspend_draft(cx);
+    if this.editor.as_ref().is_some_and(|e| e.session.is_dirty()) {
+        window.focus(&this.canvas.read(cx).focus_handle(cx), cx);
+    } else {
+        close(this, window, cx);
+    }
+}
+
+fn close(this: &mut Research, window: &mut Window, cx: &mut Context<Research>) {
     this.editor = None;
     window.focus(&this.canvas.read(cx).focus_handle(cx), cx);
     cx.notify();
@@ -286,6 +322,9 @@ pub(super) fn save_draft(
     let Some(editor) = &mut this.editor else {
         return;
     };
+    if editor.input.read(cx).is_composing() {
+        return;
+    }
     let value = editor.input.read(cx).value().to_string();
     if this.store.update(cx, |store, cx| {
         let saved = editor.save(store, value, overwrite);
@@ -298,6 +337,59 @@ pub(super) fn save_draft(
     } else {
         cx.notify();
     }
+}
+
+#[test]
+fn dirty_excerpt_survives_undo_and_can_be_saved_after_redo() {
+    let mut store = Store::new(build().graph);
+    let original = store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.data.face == Face::Letters)
+        .unwrap()
+        .id;
+    let (copies, _) = store
+        .duplicate_nodes([original], CanvasPoint::new(10., 10.))
+        .unwrap();
+    let node = copies[0];
+    let mut editor = Some(Editor::new(&store, node, ()));
+    *editor.as_mut().unwrap().session.draft_mut() = "Unsaved".into();
+    assert!(store.undo());
+    assert!(!discard_missing(&mut editor, &store));
+    let mut editor = editor.unwrap();
+    assert!(!editor.save(&mut store, "Unsaved".into(), true));
+    assert_eq!(editor.session.draft(), "Unsaved");
+    assert!(store.redo());
+    assert!(editor.save(&mut store, editor.session.draft().clone(), false));
+    assert_eq!(store.graph().nodes[&node].data.body, "Unsaved");
+}
+
+#[gpui_kit::test]
+fn excerpt_shortcuts_defer_to_composition_and_escape_suspends_dirty_text(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{EntityInputHandler as _, Keystroke};
+    cx.update(gpui_kit::init);
+    cx.add_empty_window().update(|window, cx| {
+        let view = cx.new(|cx| Research::new(ExtractionTree, window, cx));
+        view.update(cx, |view, cx| {
+            edit(view, view.report.unwrap(), window, cx);
+            let input = view.editor.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "字", None, window, cx)
+            });
+            for key in ["ctrl-f", "ctrl-enter", "enter", "escape", "ctrl-z"] {
+                assert!(!view.shortcut(&Keystroke::parse(key).unwrap(), window, cx));
+                assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            }
+            input.update(cx, |input, cx| input.unmark_text(window, cx));
+            assert!(view.shortcut(&Keystroke::parse("escape").unwrap(), window, cx));
+            let session = &view.editor.as_ref().unwrap().session;
+            assert_eq!(session.phase(), jellyflow::EditPhase::Suspended);
+            assert!(session.draft().contains('字'));
+        });
+    });
 }
 
 #[test]
@@ -500,19 +592,25 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
         )
         .child(heading("ACTIVE REVIEW"))
         .when_some(this.editor.as_ref(), |d, editor| {
+            let missing = editor.session.document() != this.store.read(cx).document_key()
+                || !graph.nodes.contains_key(&editor.session.target());
             let conflict = editor.session.conflict().is_some();
             let save = button(if conflict { "Overwrite" } else { "Save" }, true)
                 .on_click(cx.listener(move |this, _, w, cx| save_draft(this, conflict, w, cx)));
             let cancel = button("Cancel", false)
                 .on_click(cx.listener(|this, _, w, cx| close(this, w, cx)));
             d.child(Textarea::new(&editor.input))
-                .when(conflict, |d| {
+                .when(missing || conflict, |d| {
                     d.child(
                         div().text_size(px(12.)).text_color(rgb(ROSE))
-                            .child("The excerpt changed. Overwrite it with your draft or cancel to keep the current text."),
+                            .child(if missing {
+                                "Excerpt unavailable. Copy your draft or undo the removal."
+                            } else {
+                                "The excerpt changed. Overwrite it with your draft or cancel to keep the current text."
+                            }),
                     )
                 })
-                .child(div().flex().gap(px(6.)).child(save).child(cancel))
+                .child(div().flex().gap(px(6.)).when(!missing, |d| d.child(save)).child(cancel))
         })
         .when_some(review.filter(|_| this.editor.is_none()), |d, n| {
             d.when(n.data.face == Face::Letters, |d| {

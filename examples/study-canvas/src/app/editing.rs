@@ -8,6 +8,10 @@ use jellyflow_mindmap::{
 use super::*;
 
 impl StudyCanvasWorkspace {
+    pub(super) fn editor_composing(&self, cx: &App) -> bool {
+        self.title_input.read(cx).is_composing() || self.note_input.read(cx).is_composing()
+    }
+
     pub(super) fn editor_focused(&self, window: &Window, cx: &App) -> bool {
         [&self.title_input, &self.note_input]
             .iter()
@@ -27,18 +31,21 @@ impl StudyCanvasWorkspace {
             }
             return;
         }
-        if key.key == "escape" && self.search.is_some() && self.search_input.read(cx).is_composing()
+        let editor_focused = self.editor_focused(window, cx);
+        let search = self.search_input.read(cx);
+        if (editor_focused && self.editor_composing(cx))
+            || (search.focus_handle(cx).is_focused(window) && search.is_composing())
         {
             return;
         }
         let mods = key.modifiers;
         if key.key == "f" && (mods.control || mods.platform) && !mods.alt && !mods.shift {
             self.toggle_search(window, cx);
-        } else if self.editor_focused(window, cx) {
-            let ime_composing =
-                self.title_input.read(cx).is_composing() || self.note_input.read(cx).is_composing();
-            let scope = FocusScope::InlineTextEdit { ime_composing };
-            if key_intent(scope, key, ime_composing) != Some(Intent::ExitEdit) {
+        } else if editor_focused {
+            let scope = FocusScope::InlineTextEdit {
+                ime_composing: false,
+            };
+            if key_intent(scope, key) != Some(Intent::ExitEdit) {
                 return;
             }
             self.finish_title_edit(EditExitMode::Suspend, window, cx);
@@ -63,10 +70,7 @@ impl StudyCanvasWorkspace {
             return;
         } else if key.key == "escape" && self.context_menu.take().is_some() {
             cx.notify();
-        } else if key.key == "escape"
-            && self.search.is_some()
-            && !self.search_input.read(cx).is_composing()
-        {
+        } else if key.key == "escape" && self.search.is_some() {
             self.toggle_search(window, cx);
         } else if key.key == "escape" && self.chooser.take().is_some() {
             cx.notify();
@@ -117,7 +121,7 @@ impl StudyCanvasWorkspace {
                 window.prevent_default();
                 return;
             }
-            let Some(intent) = key_intent(scope, key, false) else {
+            let Some(intent) = key_intent(scope, key) else {
                 return;
             };
             let nodes = selection.nodes.into_iter().collect();
@@ -340,7 +344,7 @@ impl StudyCanvasWorkspace {
     }
 }
 
-fn key_intent(scope: FocusScope, key: &Keystroke, composing: bool) -> Option<Intent> {
+fn key_intent(scope: FocusScope, key: &Keystroke) -> Option<Intent> {
     let logical = match key.key.as_str() {
         "escape" => LogicalKey::Escape,
         "enter" => LogicalKey::Enter,
@@ -362,10 +366,7 @@ fn key_intent(scope: FocusScope, key: &Keystroke, composing: bool) -> Option<Int
         m.platform,
         m.control || m.platform,
     );
-    resolve_mindmap_key(
-        scope,
-        KeySample::new(logical, modifiers).with_composing(composing),
-    )
+    resolve_mindmap_key(scope, KeySample::new(logical, modifiers))
 }
 
 /// Selection deliberately does not participate in the collector cursor.
