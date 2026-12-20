@@ -234,6 +234,9 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
     fn index_capabilities(&self) -> GraphIndexCapabilities {
         GraphIndexCapabilities::ALL
     }
+    fn instance_id(&self) -> Option<u64> {
+        Some(self.instance_id)
+    }
     fn source_id(&self) -> GraphId {
         self.graph.id
     }
@@ -334,6 +337,9 @@ impl<N, E, P> GraphSource for TransactionSource<'_, N, E, P> {
         self.store.index_capabilities()
     }
 
+    fn instance_id(&self) -> Option<u64> {
+        self.store.instance_id()
+    }
     fn source_id(&self) -> GraphId {
         self.store.source_id()
     }
@@ -545,5 +551,77 @@ impl GraphIndex {
                 }
             }
         }
+    }
+}
+
+impl<S: GraphSource> GraphSource for super::ReadOnly<S> {
+    fn is_port_connected(&self, port: PortId) -> bool {
+        self.0.is_port_connected(port)
+    }
+    fn index_capabilities(&self) -> GraphIndexCapabilities {
+        self.0.index_capabilities()
+    }
+
+    fn instance_id(&self) -> Option<u64> {
+        self.0.instance_id()
+    }
+    fn source_id(&self) -> GraphId {
+        self.0.source_id()
+    }
+
+    fn revisions(&self) -> Option<GraphRevisions> {
+        self.0.revisions()
+    }
+
+    fn policy(&self) -> GraphPolicy {
+        GraphPolicy::read_only()
+    }
+
+    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+        self.0.node(id)
+    }
+
+    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+        self.0.for_each_node(f)
+    }
+
+    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
+        self.0.port(id)
+    }
+
+    fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
+        self.0.for_each_node_port(node, f)
+    }
+
+    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
+        self.0.edge(id)
+    }
+
+    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
+        self.0.for_each_edge(f)
+    }
+
+    fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {
+        self.0.for_each_port_edge(port, f)
+    }
+
+    fn for_each_node_edge(&self, node: NodeId, f: &mut dyn FnMut(EdgeId)) {
+        self.0.for_each_node_edge(node, f)
+    }
+
+    fn for_each_branch_summary_child(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.0.for_each_branch_summary_child(key, f)
+    }
+
+    fn for_each_summary_for_target(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.0.for_each_summary_for_target(key, f)
+    }
+
+    fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
+        self.0.for_each_branch_child(parent, f)
+    }
+
+    fn for_each_container_child(&self, container: NodeId, f: &mut dyn FnMut(NodeId)) {
+        self.0.for_each_container_child(container, f)
     }
 }

@@ -234,6 +234,7 @@ impl CanvasController {
                     canvas_pos,
                     *selection_mode,
                     baseline,
+                    hits.layout,
                 );
             }
             InteractionMode::Lassoing {
@@ -251,7 +252,15 @@ impl CanvasController {
                 }) {
                     points.push(canvas_pos);
                 }
-                apply_lasso_selection(source, view, policy, points, *selection_mode, baseline);
+                apply_lasso_selection(
+                    source,
+                    view,
+                    policy,
+                    points,
+                    *selection_mode,
+                    baseline,
+                    hits.layout,
+                );
             }
             InteractionMode::CuttingEdges {
                 polyline,

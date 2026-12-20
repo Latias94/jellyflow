@@ -42,7 +42,11 @@ impl CanvasView {
         root: Option<NodeId>,
         mut map: FxHashMap<NodeId, CanvasPoint>,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
-        map.retain(|id, p| self.nodes.contains_key(id) && p.is_finite());
+        map.retain(|id, p| {
+            self.nodes
+                .get(id)
+                .is_some_and(|node| rect_at(*p, node.origin, node.rect.size).is_positive_finite())
+        });
         let mut ids = FxHashSet::default();
         if let Some(root) = root {
             if let Some(old) = self.view_layout_overrides.remove(&root) {

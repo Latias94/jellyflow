@@ -44,6 +44,7 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
     proposed: BTreeMap<NodeId, CanvasRect>,
     containers: &BTreeMap<NodeId, Option<NodeId>>,
 ) -> BTreeMap<NodeId, CanvasRect> {
+    let policy = source.policy();
     let rest_rect = |id| view.node_rect(source, id);
     let base_rect = |id| proposed.get(&id).copied().or_else(|| rest_rect(id));
     let mut parents = BTreeMap::new();
@@ -68,7 +69,10 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
         }
         expanding.insert(id);
         let mut child = id;
-        while let Some(frame) = source.node(parent).filter(|n| n.is_container) {
+        while let Some(frame) = source
+            .node(parent)
+            .filter(|n| n.is_container && policy.node_draggable(n) && policy.node_resizable(n))
+        {
             if parents.contains_key(&child) || base_rect(parent).is_none() {
                 break;
             }

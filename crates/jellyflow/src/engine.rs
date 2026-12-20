@@ -27,11 +27,12 @@ use self::frame::OverlayRegistration;
 enum HeldPointer {
     Gesture(PointerButton),
     RightClickOrPan(PointerSample),
-    EdgeClick(EdgeId),
+    EdgeClick(EdgeId, SelectionMode),
     Branch {
         child: NodeId,
         start: crate::ViewPoint,
         can_reparent: bool,
+        mode: SelectionMode,
     },
     MiniMap(MiniMapProjection),
 }
@@ -41,13 +42,14 @@ impl HeldPointer {
         match self {
             Self::Gesture(button) => button,
             Self::RightClickOrPan(_) => PointerButton::Right,
-            Self::Branch { .. } | Self::EdgeClick(_) | Self::MiniMap(_) => PointerButton::Left,
+            Self::Branch { .. } | Self::EdgeClick(..) | Self::MiniMap(_) => PointerButton::Left,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct DocumentStamp {
+    instance: Option<u64>,
     id: GraphId,
     revisions: Option<GraphRevisions>,
 }
@@ -55,6 +57,7 @@ struct DocumentStamp {
 impl DocumentStamp {
     fn from_source<S: GraphSource + ?Sized>(source: &S) -> Self {
         Self {
+            instance: source.instance_id(),
             id: source.source_id(),
             revisions: source.revisions(),
         }
@@ -83,6 +86,7 @@ type LabelBoundsStamp = (GraphId, Option<(u64, u64)>, u64, crate::ViewportTransf
 pub struct CanvasEngine {
     view: CanvasView,
     controller: CanvasController,
+    instance: Option<u64>,
     document: Option<GraphId>,
     spatial_stamp: Option<(GraphId, Option<(u64, u64)>)>,
     synced_revisions: Option<GraphRevisions>,
@@ -136,10 +140,12 @@ impl CanvasEngine {
             .constrain(view.viewport)
             .unwrap_or(view.viewport);
         view.set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
+        view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         Self {
             view,
             controller: CanvasController::new(profile),
+            instance: None,
             document: None,
             spatial_stamp: None,
             synced_revisions: None,
@@ -187,6 +193,7 @@ impl CanvasEngine {
     pub fn set_scene_settings(&mut self, scene: SceneSettings) {
         if self.controller.profile.scene != scene {
             self.controller.profile.scene = scene;
+            self.view.set_min_node_hit_size(scene.min_node_hit_size_px);
             self.view.configure_connectors(
                 scene.structural_connectors,
                 self.controller.profile.drop.orientation,
@@ -203,6 +210,8 @@ impl CanvasEngine {
         let mut effects = self.cancel_gesture();
         self.space_held = false;
         self.controller.profile = profile;
+        self.view
+            .set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         self.view.detach_structural_edges = profile.gestures.structural_edge_delete_detaches_branch;
         self.view.configure_connectors(
             profile.scene.structural_connectors,
@@ -349,7 +358,9 @@ impl CanvasEngine {
     /// The next dispatch releases any previously requested native capture.
     pub fn sync<S: GraphSource + ?Sized>(&mut self, source: &S) {
         let stamp = DocumentStamp::from_source(source);
-        if self.document != Some(stamp.id) {
+        if self.document != Some(stamp.id) || self.instance != stamp.instance {
+            self.instance = stamp.instance;
+            self.spatial_stamp = None;
             self.cancel_gesture();
             self.controller.on_pointer_leave();
             self.animator.cancel();
@@ -418,7 +429,7 @@ impl CanvasEngine {
 
     #[must_use]
     pub fn presentation<S: GraphSource + ?Sized>(&self, source: &S) -> InteractionPresentation {
-        if self.document != Some(source.source_id()) {
+        if self.document != Some(source.source_id()) || self.instance != source.instance_id() {
             return InteractionPresentation::default();
         }
         let mut presentation = self.controller.presentation(source, &self.view);
@@ -427,6 +438,7 @@ impl CanvasEngine {
             child,
             start,
             can_reparent: true,
+            ..
         }) = self.pointer
             && let Some((sample, _)) = self.last_sample
             && start.distance_to(sample.view_pos)
@@ -487,7 +499,7 @@ impl CanvasEngine {
         target: &T,
         port: PortId,
     ) -> Option<bool> {
-        if self.document != Some(target.source_id()) {
+        if self.document != Some(target.source_id()) || self.instance != target.instance_id() {
             return None;
         }
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
@@ -674,26 +686,23 @@ impl CanvasEngine {
         &self,
         source: &S,
     ) -> FxHashMap<NodeId, CanvasPoint> {
+        if self.document != Some(source.source_id()) || self.instance != source.instance_id() {
+            return LayoutAnimator::default().capture_positions(source);
+        }
         let mut positions = self.layout_animator.capture_positions(source);
-        self.apply_resting_positions(&mut positions, source.source_id());
+        self.apply_resting_positions(&mut positions);
         positions
     }
 
-    fn apply_resting_positions(
-        &self,
-        positions: &mut FxHashMap<NodeId, CanvasPoint>,
-        document: GraphId,
-    ) {
-        if self.document == Some(document) {
-            for id in self
-                .view
-                .view_layout_overrides()
-                .values()
-                .flat_map(|m| m.keys())
-            {
-                if let (Some(pos), Some(rest)) = (positions.get_mut(id), self.drop_probe_pos(*id)) {
-                    *pos = rest;
-                }
+    fn apply_resting_positions(&self, positions: &mut FxHashMap<NodeId, CanvasPoint>) {
+        for id in self
+            .view
+            .view_layout_overrides()
+            .values()
+            .flat_map(|m| m.keys())
+        {
+            if let (Some(pos), Some(rest)) = (positions.get_mut(id), self.drop_probe_pos(*id)) {
+                *pos = rest;
             }
         }
     }
@@ -703,10 +712,13 @@ impl CanvasEngine {
         &self,
         source: &S,
     ) -> LayoutSnapshot {
+        if self.document != Some(source.source_id()) || self.instance != source.instance_id() {
+            return LayoutAnimator::default().capture_snapshot(source, None);
+        }
         let mut snapshot = self
             .layout_animator
             .capture_snapshot(source, Some(&self.view));
-        self.apply_resting_positions(&mut snapshot.positions, source.source_id());
+        self.apply_resting_positions(&mut snapshot.positions);
         snapshot
     }
 

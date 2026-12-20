@@ -71,10 +71,12 @@ struct OverlayHit {
 #[derive(Debug, PartialEq)]
 struct HitGeometry {
     document: GraphId,
+    instance: Option<u64>,
     source_revision: Option<(u64, u64)>,
     scene_rev: u64,
     viewport: ViewportTransform,
     lod: NodeLod,
+    options: RenderLayoutOptions,
     minimap: Option<ViewRect>,
     drop_badge: Option<(NodeId, BranchSide, ViewRect)>,
     node_overrides: LiveNodeRects,
@@ -171,7 +173,18 @@ pub struct HitPlan {
 }
 
 impl HitPlan {
+    pub(crate) fn shows_ports(&self, view: &CanvasView, id: NodeId) -> bool {
+        let geometry = &self.geometry;
+        geometry
+            .options
+            .item_lod(view, id, geometry.lod, view.selection().nodes.contains(&id))
+            != NodeLod::Overview
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build<S: GraphSource + ?Sized>(
+        live: crate::view::LiveGeometry,
+        options: RenderLayoutOptions,
         view: &CanvasView,
         source: &S,
         profile: &CanvasProfile,
@@ -180,7 +193,6 @@ impl HitPlan {
         handles: &[NodeConnectHandleItem],
         minimap: Option<ViewRect>,
     ) -> Self {
-        let live = view.live_geometry(source, presentation);
         let branch_handles = view
             .selection()
             .structural_branches
@@ -227,10 +239,12 @@ impl HitPlan {
         Self {
             geometry: Arc::new(HitGeometry {
                 document: source.source_id(),
+                instance: source.instance_id(),
                 source_revision: source.revisions().map(|revisions| revisions.spatial_key()),
                 scene_rev: view.scene_rev(),
                 viewport: layout.viewport,
                 lod: layout.lod,
+                options,
                 minimap,
                 drop_badge,
                 node_overrides: live.nodes,
@@ -300,7 +314,8 @@ impl HitPlan {
     }
 
     fn matches_source<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
-        self.geometry.document == source.source_id()
+        self.geometry.instance == source.instance_id()
+            && self.geometry.document == source.source_id()
             && self.geometry.source_revision == source.revisions().map(|rev| rev.spatial_key())
     }
 
@@ -371,16 +386,15 @@ impl HitPlan {
         if let Some(chrome) = self.pick_chrome(view, source, point, include_minimap) {
             return chrome;
         }
-        if geometry.lod != NodeLod::Overview
-            && let Some(&(port, _)) = view
-                .live_ports_near(
-                    source,
-                    point,
-                    geometry.port_radius,
-                    &geometry.node_overrides,
-                    |_| true,
-                )
-                .first()
+        if let Some(&(port, _)) = view
+            .live_ports_near(
+                source,
+                point,
+                geometry.port_radius,
+                &geometry.node_overrides,
+                |p| self.shows_ports(view, p.node),
+            )
+            .first()
         {
             return HitTarget::Port(port);
         }
@@ -557,6 +571,7 @@ impl HitPlan {
                 options,
                 &mut plan,
                 false,
+                Some(&geometry.edge_overrides),
             );
         }
         plan

@@ -59,6 +59,7 @@ pub struct MountPlan {
     pub presentation: InteractionPresentation,
     pub(crate) frame_rev: u64,
     pub(crate) document: GraphId,
+    instance: Option<u64>,
     pub(crate) revisions: Option<GraphRevisions>,
     scene_rev: u64,
     options: RenderLayoutOptions,
@@ -134,6 +135,7 @@ impl CanvasView {
             presentation,
             frame_rev,
             document: source.source_id(),
+            instance: source.instance_id(),
             revisions: source.revisions(),
             scene_rev: self.scene_rev(),
             options,
@@ -146,7 +148,8 @@ impl CanvasView {
         mount: &MountPlan,
         measurements: impl IntoIterator<Item = NodeMeasurement>,
     ) -> bool {
-        if mount.document != source.source_id()
+        if mount.instance != source.instance_id()
+            || mount.document != source.source_id()
             || mount.revisions != source.revisions()
             || mount.viewport != self.viewport()
             || mount.scene_rev() != self.scene_rev()
@@ -212,8 +215,19 @@ impl CanvasView {
         } else {
             self.scene_edges(source, viewport_rect(options.viewport_size), &presentation)
         };
-        self.fill_edge_chrome(source, &presentation, policy, options, &mut layout, true);
+        self.refresh_dirty_routes(source);
+        let live = self.live_geometry(source, &presentation);
+        self.fill_edge_chrome(
+            source,
+            &presentation,
+            policy,
+            options,
+            &mut layout,
+            true,
+            Some(&live.edges),
+        );
         let edge_plan = self.paint_edges(
+            &live,
             source,
             &presentation,
             &layout.visible_edges,
@@ -221,6 +235,8 @@ impl CanvasView {
         );
         let handles = connect_handles(self, source, policy, profile, &layout, &presentation);
         let hit_plan = HitPlan::build(
+            live,
+            options,
             self,
             source,
             profile,
@@ -283,6 +299,8 @@ impl CanvasView {
         };
         let handles = connect_handles(self, source, policy, profile, &layout, presentation);
         HitPlan::build(
+            self.live_geometry(source, presentation),
+            options,
             self,
             source,
             profile,

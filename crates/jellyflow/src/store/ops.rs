@@ -270,6 +270,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             || !node.branch_offset.is_finite()
             || !valid_origin(node.origin)
             || !node.sizing.is_valid()
+            || !node.sizing.fits_at(node.pos, node.origin)
             || !node.extent.is_valid()
         {
             return Err(StoreError::InvalidGeometry);
@@ -432,6 +433,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 .nodes
                 .get(&id)
                 .ok_or(StoreError::MissingNode(id))?;
+            if !node.sizing.fits_at(pos, node.origin) {
+                return Err(StoreError::InvalidGeometry);
+            }
             if node.pos != pos {
                 any_changed = true;
             }
@@ -460,8 +464,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             .graph
             .nodes
             .get(&id)
-            .ok_or(StoreError::MissingNode(id))?
-            .sizing;
+            .ok_or(StoreError::MissingNode(id))?;
+        if !sizing.fits_at(current.pos, current.origin) {
+            return Err(StoreError::InvalidGeometry);
+        }
+        let current = current.sizing;
         if current == sizing {
             return Ok(None);
         }

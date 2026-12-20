@@ -127,29 +127,40 @@ impl CanvasView {
         node: NodeId,
         collapsed: Option<bool>,
     ) -> bool {
-        if !self.nodes.contains_key(&node) {
-            return false;
-        }
-        let before = self.is_collapsed(node);
-        match collapsed {
-            Some(val) => {
-                self.fold_overrides.insert(node, val);
+        self.set_fold_overrides_batch(source, [(node, collapsed)])
+    }
+
+    /// Refreshes visibility once for the outermost changed subtrees.
+    pub fn set_fold_overrides_batch<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        updates: impl IntoIterator<Item = (NodeId, Option<bool>)>,
+    ) -> bool {
+        let mut roots = FxHashSet::default();
+        for (node, collapsed) in updates {
+            if !self.nodes.contains_key(&node) {
+                continue;
             }
-            None => {
-                self.fold_overrides.remove(&node);
+            let before = self.is_collapsed(node);
+            match collapsed {
+                Some(val) => {
+                    self.fold_overrides.insert(node, val);
+                }
+                None => {
+                    self.fold_overrides.remove(&node);
+                }
+            }
+            let after = self.is_collapsed(node);
+            if before != after {
+                roots.insert(node);
             }
         }
-        let after = self.is_collapsed(node);
-        if before == after {
+        if roots.is_empty() {
             return false;
         }
         let mut changed = FxHashSet::default();
         if self.outline_cycle_roots.is_empty()
-            && self.update_subtrees(
-                &[node].into_iter().collect(),
-                &mut FxHashSet::default(),
-                &mut changed,
-            )
+            && self.update_subtrees(&roots, &mut FxHashSet::default(), &mut changed)
         {
             self.touch_scene();
             self.refresh_visibility_edges(source, changed);
@@ -463,6 +474,7 @@ impl CanvasView {
         source: &S,
         changed: FxHashSet<NodeId>,
     ) {
+        self.invalidate_emphasis();
         self.cached_content_bounds = None;
         self.prune_node_selection();
 

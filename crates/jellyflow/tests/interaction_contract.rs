@@ -1034,3 +1034,6 @@ fn becoming_read_only_cancels_active_drag_at_frame_boundary() {
         CanvasPoint::new(100.0, 100.0)
     );
 }
+
+#[path = "interaction_contract/hardening.rs"]
+mod hardening;

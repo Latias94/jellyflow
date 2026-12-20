@@ -123,6 +123,8 @@ pub enum MeasurementKind {
 /// view-local fold overrides, hoist focus root, and viewport bookmarks).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<GraphId>,
     pub viewport: ViewportTransform,
     pub selection: Selection,
     pub draw_order: Vec<NodeId>,
@@ -293,8 +295,10 @@ pub struct CanvasView {
     edge_index: HierarchicalSpatialIndex<EdgeId>,
     dirty_edges: FxHashSet<EdgeId>,
     scene_rev: u64,
+    emphasis_cache: selection::EmphasisCache,
     cached_content_bounds: Option<Option<CanvasRect>>,
     projection_dirty: bool,
+    instance: Option<u64>,
     last_sync: Option<(GraphId, Option<(u64, u64)>)>,
 }
 
@@ -348,8 +352,10 @@ impl CanvasView {
             edge_index: HierarchicalSpatialIndex::default(),
             dirty_edges: FxHashSet::default(),
             scene_rev: 0,
+            emphasis_cache: Default::default(),
             cached_content_bounds: None,
             projection_dirty: false,
+            instance: None,
             last_sync: None,
         }
     }
@@ -457,6 +463,7 @@ impl CanvasView {
         let fold_overrides: BTreeMap<NodeId, bool> =
             self.fold_overrides.iter().map(|(&k, &v)| (k, v)).collect();
         ViewState {
+            source_id: self.last_sync.map(|(id, _)| id),
             viewport: self.viewport,
             selection: self.selection.clone(),
             draw_order: self.draw_order.clone(),
@@ -470,6 +477,12 @@ impl CanvasView {
     pub fn restore_state<S: GraphSource + ?Sized>(&mut self, state: ViewState, source: &S) {
         self.sync_graph(source);
         self.set_viewport(state.viewport);
+        let state = if state.source_id.is_some_and(|id| id != source.source_id()) {
+            self.clear_node_lod_overrides();
+            ViewState::default()
+        } else {
+            state
+        };
         self.selection = state.selection;
         self.draw_order = state.draw_order;
         self.fold_overrides = state
@@ -481,7 +494,13 @@ impl CanvasView {
             self.replace_resting(None, FxHashMap::default());
         }
         self.focus_root = state.focus_root.filter(|id| self.nodes.contains_key(id));
-        self.bookmarks = state.bookmarks;
+        self.bookmarks = state
+            .bookmarks
+            .into_iter()
+            .filter(|b| {
+                b.viewport.is_valid() && b.focus_root.is_none_or(|id| self.nodes.contains_key(&id))
+            })
+            .collect();
         self.sync_draw_order();
         self.recompute_visibility_and_folds(source);
     }
@@ -577,6 +596,37 @@ impl CanvasView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emphasis_reuses_reach_until_selection_topology_or_visibility_changes() {
+        use crate::{Edge, Graph, Node};
+        use std::sync::Arc;
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(Node::new("a", CanvasPoint::default(), ()));
+        let b =
+            graph.add_node(Node::new("b", CanvasPoint::new(400., 0.), ()).with_branch_parent(a, 0));
+        let e = graph.add_edge(Edge::between_nodes(a, b));
+        let mut view = CanvasView::new();
+        view.sync_graph(&graph);
+        view.selection_mut().select_node(a, SelectionMode::Replace);
+        view.set_emphasis_mode(EmphasisMode::selection_neighborhood(1));
+        let first = view.cached_emphasis(&graph).unwrap();
+        assert!(first.nodes.contains(&b));
+        view.set_viewport(ViewportTransform::new(CanvasPoint::new(70., 30.), 0.7).unwrap());
+        view.sync_graph(&graph);
+        assert!(Arc::ptr_eq(&first, &view.cached_emphasis(&graph).unwrap()));
+        view.set_view_collapsed(&graph, a, Some(true));
+        assert!(!view.cached_emphasis(&graph).unwrap().nodes.contains(&b));
+        view.set_view_collapsed(&graph, a, None);
+        assert!(view.cached_emphasis(&graph).unwrap().nodes.contains(&b));
+        graph.remove_edge(e);
+        view.sync_graph(&graph);
+        assert!(!view.cached_emphasis(&graph).unwrap().nodes.contains(&b));
+        view.selection_mut().select_node(b, SelectionMode::Replace);
+        assert!(view.cached_emphasis(&graph).unwrap().nodes.contains(&b));
+        view.set_emphasis_mode(EmphasisMode::None);
+        assert!(view.cached_emphasis(&graph).is_none());
+    }
 
     #[test]
     fn spacing_invalidates_only_parallel_groups_and_placement_only_its_edge() {

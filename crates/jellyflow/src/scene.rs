@@ -183,7 +183,13 @@ impl RenderLayoutOptions {
         }
     }
 
-    fn item_lod(&self, view: &CanvasView, id: NodeId, lod: NodeLod, selected: bool) -> NodeLod {
+    pub(crate) fn item_lod(
+        &self,
+        view: &CanvasView,
+        id: NodeId,
+        lod: NodeLod,
+        selected: bool,
+    ) -> NodeLod {
         if let Some(override_lod) = view.node_lod_override(id) {
             override_lod
         } else if self.keep_selected_full_lod
@@ -446,7 +452,7 @@ impl CanvasView {
         let mut plan = self.build_node_layout(source, presentation, policy, options);
         plan.visible_edges =
             self.scene_edges(source, viewport_rect(options.viewport_size), presentation);
-        self.fill_edge_chrome(source, presentation, policy, options, &mut plan, true);
+        self.fill_edge_chrome(source, presentation, policy, options, &mut plan, true, None);
         plan
     }
 
@@ -514,7 +520,7 @@ impl CanvasView {
             }));
         }
 
-        let emphasis_reach = self.resolve_emphasis(source);
+        let emphasis_reach = self.cached_emphasis(source);
         for (index, id) in ids.into_iter().enumerate() {
             let measure_only = index >= visible_count;
             if !self.is_node_effectively_visible(id) {
@@ -632,6 +638,7 @@ impl CanvasView {
         plan
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_edge_chrome<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -640,9 +647,10 @@ impl CanvasView {
         options: RenderLayoutOptions,
         plan: &mut RenderLayoutPlan,
         assign_emphasis: bool,
+        live: Option<&crate::view::LiveEdgeRoutes>,
     ) {
         let emphasis_reach = assign_emphasis
-            .then(|| self.resolve_emphasis(source))
+            .then(|| self.cached_emphasis(source))
             .flatten();
         let viewport = self.viewport;
         let view_rect = viewport_rect(options.viewport_size);
@@ -660,7 +668,14 @@ impl CanvasView {
             if !(selected || has_label || (show_chrome && hovered)) {
                 continue;
             }
-            let Some(route) = self.scene_edge_route(source, &facts, presentation) else {
+            let route = match live {
+                Some(map) => map
+                    .get(&edge)
+                    .map_or_else(|| self.edge_route(edge), Option::as_ref)
+                    .map(Cow::Borrowed),
+                None => self.scene_edge_route(source, &facts, presentation),
+            };
+            let Some(route) = route else {
                 continue;
             };
             let effective_route = presentation
@@ -668,6 +683,7 @@ impl CanvasView {
                 .filter(|b| b.edge == edge)
                 .map_or(facts.route, |b| b.route);
             let has_bend_handle = options.show_bend_handles
+                && facts.waypoints.is_empty()
                 && !policy.is_read_only()
                 && selected
                 && !route.proxied
@@ -731,7 +747,10 @@ impl CanvasView {
     ) -> EdgePaintPlan {
         let view_rect = ViewRect::new(ViewPoint::default(), viewport_size);
         let scene_edges = self.scene_edges(source, view_rect, presentation);
+        self.refresh_dirty_routes(source);
+        let live = self.live_geometry(source, presentation);
         self.paint_edges(
+            &live,
             source,
             presentation,
             &scene_edges,
@@ -747,18 +766,20 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         edges: &[EdgeId],
     ) -> EdgePaintPlan {
-        self.paint_edges(source, presentation, edges, None)
+        self.refresh_dirty_routes(source);
+        let live = self.live_geometry(source, presentation);
+        self.paint_edges(&live, source, presentation, edges, None)
     }
 
     fn paint_edges<S: GraphSource + ?Sized>(
-        &mut self,
+        &self,
+        live: &LiveGeometry,
         source: &S,
         presentation: &InteractionPresentation,
         edges: &[EdgeId],
         bounds: Option<CanvasRect>,
     ) -> EdgePaintPlan {
-        self.refresh_dirty_routes(source);
-        let emphasis_reach = self.resolve_emphasis(source);
+        let emphasis_reach = self.cached_emphasis(source);
         let mut plan = EdgePaintPlan::default();
         let mut stems = FxHashSet::default();
         let mut spines = rustc_hash::FxHashMap::default();
@@ -814,7 +835,11 @@ impl CanvasView {
             let Some(facts) = source.edge(edge) else {
                 continue;
             };
-            let Some(route) = self.scene_edge_route(source, &facts, presentation) else {
+            let Some(route) = live
+                .edges
+                .get(&edge)
+                .map_or_else(|| self.edge_route(edge), Option::as_ref)
+            else {
                 continue;
             };
             let proxied = route.proxied;
@@ -829,9 +854,10 @@ impl CanvasView {
                 &route.path,
             );
             let (branch_depth, root_branch) = self.branch_metadata(facts.target);
-            let path = match route {
-                Cow::Owned(route) => EdgePathRef::Dynamic(route.path),
-                Cow::Borrowed(_) => EdgePathRef::Cached(edge),
+            let path = if live.edges.contains_key(&edge) {
+                EdgePathRef::Dynamic(route.path.clone())
+            } else {
+                EdgePathRef::Cached(edge)
             };
             let selected = self.selection.edges.contains(&edge);
             let hovered = presentation.hovered_edge == Some(edge);
@@ -873,8 +899,7 @@ impl CanvasView {
                 plan.resting_edges.push(item);
             }
         }
-        let nodes = self.live_node_overrides(presentation);
-        plan.summary_brackets = self.summary_brackets(&nodes, bounds);
+        plan.summary_brackets = self.summary_brackets(&live.nodes, bounds);
         for item in &mut plan.summary_brackets {
             item.hovered = presentation.hovered_node == Some(item.summary_node);
             item.emphasis = emphasis_reach
@@ -884,11 +909,11 @@ impl CanvasView {
                 });
         }
         if self.derived_route().is_some() {
-            let live = self.live_structural(presentation, &nodes);
+            let live = &live.structural;
             let ids = if let Some(bounds) = bounds {
                 self.structural_candidates(
                     bounds.expand(32.0 / self.viewport.zoom).unwrap_or(bounds),
-                    Some(&live),
+                    Some(live),
                 )
             } else {
                 self.draw_order.clone()
@@ -985,12 +1010,15 @@ impl CanvasView {
         active_edges.extend(presentation.bending_edge.map(|bend| bend.edge));
         let mut edges = active_edges
             .into_iter()
-            .map(|edge| {
-                let route = source
+            .filter_map(|edge| {
+                match source
                     .edge(edge)
                     .and_then(|facts| self.scene_edge_route(source, &facts, presentation))
-                    .map(Cow::into_owned);
-                (edge, route)
+                {
+                    Some(Cow::Borrowed(_)) => None,
+                    Some(Cow::Owned(route)) => Some((edge, Some(route))),
+                    None => Some((edge, None)),
+                }
             })
             .collect::<crate::view::LiveEdgeRoutes>();
         if let Some(hidden) = reconnecting_edge(presentation) {
@@ -1366,7 +1394,7 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
             }),
         ..MiniMapScene::default()
     };
-    let emphasis_reach = view.resolve_emphasis(source);
+    let emphasis_reach = view.cached_emphasis(source);
     for &id in &view.draw_order {
         if !view.is_node_effectively_visible(id) {
             continue;

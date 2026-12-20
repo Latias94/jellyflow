@@ -236,6 +236,7 @@ pub enum HostShortcut {
     Undo,
     Redo,
     Copy,
+    Cut,
     Paste,
     Duplicate,
     SelectAll,
@@ -348,6 +349,9 @@ impl InputBindings {
         use HostShortcut as Shortcut;
         use LogicalKey as Key;
 
+        if sample.composing {
+            return None;
+        }
         let modifiers = sample.modifiers;
         let key = match sample.key {
             Key::Char(value) => Key::Char(value.to_ascii_lowercase()),
@@ -367,6 +371,7 @@ impl InputBindings {
                 (Key::Char('z'), true) | (Key::Char('y'), false) => Shortcut::Redo,
                 (Key::Char('z'), false) => Shortcut::Undo,
                 (Key::Char('c'), false) => Shortcut::Copy,
+                (Key::Char('x'), false) => Shortcut::Cut,
                 (Key::Char('v'), false) => Shortcut::Paste,
                 (Key::Char('d'), false) => Shortcut::Duplicate,
                 (Key::Char('a'), false) => Shortcut::SelectAll,
@@ -376,6 +381,14 @@ impl InputBindings {
                 (Key::Zero | Key::Char('0'), true) => Shortcut::FitView,
                 _ => return None,
             };
+            if sample.repeat
+                && matches!(
+                    shortcut,
+                    Shortcut::Paste | Shortcut::Duplicate | Shortcut::Copy | Shortcut::Cut
+                )
+            {
+                return None;
+            }
             return Some(KeyBinding::Shortcut(shortcut));
         }
         if modifiers.secondary || modifiers.control || modifiers.meta {
@@ -428,6 +441,9 @@ impl InputBindings {
             Key::Zero | Key::Char('0') => return Some(KeyBinding::Shortcut(Shortcut::ResetZoom)),
             _ => return None,
         };
+        if sample.repeat && matches!(action, Action::EditSelection | Action::ToggleCollapse) {
+            return None;
+        }
         Some(KeyBinding::Action(action))
     }
 }
@@ -475,4 +491,16 @@ pub struct CanvasEffects {
     pub suppress_text_selection: bool,
     pub clear_text_selection: bool,
     pub(crate) batch: ChangeBatch,
+}
+
+/// Host clipboard contents at the pointer or the center of the current viewport.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct PasteRequest {
+    pub source_id: crate::GraphId,
+    pub canvas_pos: CanvasPoint,
+    pub view_pos: ViewPoint,
+    pub text: Option<String>,
+    pub has_image: bool,
+    pub has_graph_clipboard: bool,
 }

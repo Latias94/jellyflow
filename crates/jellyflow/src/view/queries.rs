@@ -873,19 +873,27 @@ impl CanvasView {
         rect: CanvasRect,
     ) -> Vec<EdgeId> {
         self.refresh_dirty_routes(source);
-        let candidates = self.edge_index.query_rect(rect);
-        let mut out: Vec<EdgeId> = candidates
-            .into_iter()
-            .filter(|&id| {
-                self.routes.get(&id).is_some_and(|route| {
-                    route.bounds.intersects(rect)
-                        && ((route.trunk_segment.is_none()
-                            && rect.contains_point(route.endpoints.source.point))
-                            || rect.contains_point(route.endpoints.target.point)
-                            || flattened_touches_rect(&route.flattened, rect))
-                })
-            })
-            .collect();
+        self.live_edges_in_rect(source, rect, None, None)
+    }
+
+    pub(crate) fn live_edges_in_rect<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        rect: CanvasRect,
+        overrides: Option<&LiveEdgeRoutes>,
+        label_filter: Option<&dyn Fn(CanvasPoint) -> bool>,
+    ) -> Vec<EdgeId> {
+        let mut out = Vec::new();
+        self.visit_edge_routes(source, rect, overrides, |id, route| {
+            if ((route.trunk_segment.is_none()
+                && rect.contains_point(route.endpoints.source.point))
+                || rect.contains_point(route.endpoints.target.point)
+                || flattened_touches_rect(&route.flattened, rect))
+                && label_filter.is_none_or(|accept| accept(route.path.label.point))
+            {
+                out.push(id);
+            }
+        });
         out.sort();
         out
     }

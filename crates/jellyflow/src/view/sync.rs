@@ -16,12 +16,15 @@ impl CanvasView {
     /// - `O(1)` no-op when `source.revisions()` returns `Some(revs)` whose `(topology, geometry)`
     ///   key and `source.source_id()` match the last sync — content-only text edits cost zero!
     /// - Document swaps with matching revision numbers (e.g. both at `0`) always trigger a full
-    ///   resync because `source_id()` differs.
+    ///   resync when the document ID or runtime instance changes.
     /// - Cold sync runs in `O(V + E)` even on unindexed custom `GraphSource` implementations.
     pub fn sync_graph<S: GraphSource + ?Sized>(&mut self, source: &S) {
         let source_id = source.source_id();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
-        if spatial_key.is_some() && self.last_sync == Some((source_id, spatial_key)) {
+        if self.instance == source.instance_id()
+            && spatial_key.is_some()
+            && self.last_sync == Some((source_id, spatial_key))
+        {
             return;
         }
         self.sync_full(source, source_id, spatial_key);
@@ -42,9 +45,14 @@ impl CanvasView {
         spatial_key: Option<(u64, u64)>,
     ) {
         self.projection_dirty = false;
-        let switching_document = self
-            .last_sync
-            .is_some_and(|(prev_id, _)| prev_id != source_id);
+        let switching_document = self.last_sync.is_some_and(|(prev_id, _)| {
+            prev_id != source_id
+                || self
+                    .instance
+                    .zip(source.instance_id())
+                    .is_some_and(|(a, b)| a != b)
+        });
+        self.instance = source.instance_id();
         if switching_document {
             self.reset_document_caches();
         }
@@ -179,6 +187,7 @@ impl CanvasView {
             .copied()
             .filter(|id| !live_edges.contains(id))
             .collect();
+        scene_dirty |= !dead_edges.is_empty();
         for id in dead_edges {
             self.remove_synced_edge(id, &mut pair_members_changed);
         }
@@ -188,6 +197,9 @@ impl CanvasView {
 
         self.refresh_all_structural();
         self.prune_edge_selection();
+        if scene_dirty || hierarchy_dirty {
+            self.invalidate_emphasis();
+        }
         if scene_dirty || bounds_dirty || hierarchy_dirty {
             self.touch_scene();
         }
@@ -250,7 +262,15 @@ impl CanvasView {
         let expected_size = node
             .sizing
             .resolve(existing.canonical_size, self.default_node_size);
-        let rect = super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size);
+        let mut rect = super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size);
+        if !rect.is_positive_finite() {
+            existing.canonical_size = None;
+            rect = super::geometry::rect_at(
+                pos,
+                normalized_origin(node.origin),
+                node.sizing.resolve(None, self.default_node_size),
+            );
+        }
         let prev_rect = existing.rect;
         existing.rect = rect;
         existing.pos = pos;
@@ -290,6 +310,14 @@ impl CanvasView {
     pub fn sync_delta<S: GraphSource + ?Sized>(&mut self, source: &S, delta: &GraphDelta) {
         let source_id = source.source_id();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
+        // An explicit nonempty delta can be supplied through an unversioned
+        // projection of the same store. Retain the last known instance there.
+        if self.instance != source.instance_id()
+            && (source.instance_id().is_some() || delta.is_empty())
+        {
+            self.sync_full(source, source_id, spatial_key);
+            return;
+        }
         if self.projection_dirty || delta.is_empty() {
             if self.projection_dirty || self.last_sync != Some((source_id, spatial_key)) {
                 self.sync_full(source, source_id, spatial_key);
@@ -324,6 +352,7 @@ impl CanvasView {
         }
         hierarchy.extend(delta.removed_nodes.iter().copied());
         self.last_sync = Some((source_id, spatial_key));
+        self.invalidate_emphasis();
         self.touch_scene();
         let mut changed = FxHashSet::default();
         let mut geometry = FxHashSet::default();

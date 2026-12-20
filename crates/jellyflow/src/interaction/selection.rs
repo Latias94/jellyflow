@@ -94,6 +94,7 @@ impl CanvasController {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_marquee_selection<S: GraphSource + ?Sized>(
     source: &S,
     view: &mut CanvasView,
@@ -102,45 +103,11 @@ pub(super) fn apply_marquee_selection<S: GraphSource + ?Sized>(
     current: CanvasPoint,
     mode: SelectionMode,
     baseline: &Selection,
+    live: Option<&crate::view::LiveGeometry>,
 ) {
-    let Some(rect) = CanvasRect::from_points(start, current) else {
-        return;
-    };
-    let hit_nodes: BTreeSet<NodeId> = view
-        .nodes_in_rect(source, rect)
-        .into_iter()
-        .filter(|&id| {
-            source.node(id).is_some_and(|n| {
-                if !policy.node_selectable(&n) {
-                    return false;
-                }
-                // A marquee dragged wholly inside a container/backdrop frame selects cards inside
-                // it rather than accidentally capturing the enclosing frame itself.
-                if (n.is_container || n.z_index < 0)
-                    && view
-                        .node_rect(source, id)
-                        .is_some_and(|nr| nr.contains_rect(rect))
-                {
-                    return false;
-                }
-                true
-            })
-        })
-        .collect();
-    let hit_edges: BTreeSet<EdgeId> = view
-        .edges_in_rect(source, rect)
-        .into_iter()
-        .filter(|&id| source.edge(id).is_some_and(|e| policy.edge_selectable(&e)))
-        .collect();
-    let branches = view
-        .structural_candidates(rect, None)
-        .into_iter()
-        .filter(|&id| {
-            view.structural_route(id)
-                .is_some_and(|r| crate::view::branch_touches_rect(&r.flattened, rect))
-        })
-        .collect();
-    apply_hit_selection(view, hit_nodes, hit_edges, branches, mode, baseline);
+    if let Some(rect) = CanvasRect::from_points(start, current) {
+        select_region(source, view, policy, rect, None, mode, baseline, live);
+    }
 }
 
 pub(super) fn apply_lasso_selection<S: GraphSource + ?Sized>(
@@ -150,40 +117,77 @@ pub(super) fn apply_lasso_selection<S: GraphSource + ?Sized>(
     polygon: &[CanvasPoint],
     mode: SelectionMode,
     baseline: &Selection,
+    live: Option<&crate::view::LiveGeometry>,
 ) {
-    if polygon.len() < 3 {
-        return;
+    if polygon.len() >= 3
+        && let Some(rect) = polygon_bounds(polygon)
+    {
+        select_region(
+            source,
+            view,
+            policy,
+            rect,
+            Some(polygon),
+            mode,
+            baseline,
+            live,
+        );
     }
-    let Some(bounds) = polygon_bounds(polygon) else {
-        return;
-    };
-    let hit_nodes: BTreeSet<NodeId> = view
-        .nodes_in_rect(source, bounds)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_region<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &mut CanvasView,
+    policy: &GraphPolicy,
+    rect: CanvasRect,
+    polygon: Option<&[CanvasPoint]>,
+    mode: SelectionMode,
+    baseline: &Selection,
+    live: Option<&crate::view::LiveGeometry>,
+) {
+    let nodes = live.map(|g| &g.nodes);
+    let hit_nodes = view
+        .live_nodes_in_rect(rect, nodes)
         .into_iter()
         .filter(|&id| {
-            source.node(id).is_some_and(|n| policy.node_selectable(&n))
-                && view
-                    .node_rect(source, id)
-                    .and_then(CanvasRect::center)
-                    .is_some_and(|c| point_in_polygon(c, polygon))
+            let Some(n) = source.node(id) else {
+                return false;
+            };
+            let Some(bounds) = nodes
+                .and_then(|m| m.get(&id))
+                .copied()
+                .unwrap_or_else(|| view.node_rect(source, id))
+            else {
+                return false;
+            };
+            policy.node_selectable(&n)
+                && !((n.is_container || n.z_index < 0) && bounds.contains_rect(rect))
+                && polygon.is_none_or(|p| bounds.center().is_some_and(|c| point_in_polygon(c, p)))
         })
         .collect();
-    let hit_edges: BTreeSet<EdgeId> = view
-        .edges_in_rect(source, bounds)
+    view.refresh_dirty_routes(source);
+    let inside = |point| polygon.is_none_or(|p| point_in_polygon(point, p));
+    let hit_edges = view
+        .live_edges_in_rect(source, rect, live.map(|g| &g.edges), Some(&inside))
         .into_iter()
-        .filter(|&id| {
-            source.edge(id).is_some_and(|e| policy.edge_selectable(&e))
-                && view
-                    .edge_route(id)
-                    .is_some_and(|r| point_in_polygon(r.path.label.point, polygon))
-        })
+        .filter(|&id| source.edge(id).is_some_and(|e| policy.edge_selectable(&e)))
         .collect();
+    let routes = live.map(|g| &g.structural);
     let branches = view
-        .structural_candidates(bounds, None)
+        .structural_candidates(rect, routes)
         .into_iter()
         .filter(|&id| {
-            view.structural_route(id)
-                .is_some_and(|r| point_in_polygon(r.path.label.point, polygon))
+            routes
+                .and_then(|m| m.get(&id))
+                .map_or_else(|| view.structural_route(id), Option::as_ref)
+                .is_some_and(|r| {
+                    if polygon.is_some() {
+                        inside(r.path.label.point)
+                    } else {
+                        crate::view::branch_touches_rect(&r.flattened, rect)
+                    }
+                })
         })
         .collect();
     apply_hit_selection(view, hit_nodes, hit_edges, branches, mode, baseline);

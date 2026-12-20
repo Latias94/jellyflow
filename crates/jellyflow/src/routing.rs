@@ -1106,6 +1106,7 @@ fn rounded_route_path(route: OrthogonalRoute, border_radius: f32) -> Option<Edge
 pub struct EdgeFlattenOptions {
     pub max_error: f32,
     pub max_depth: u8,
+    /// Subdivision budget for curves. Explicit lines are always retained.
     pub max_segments: usize,
 }
 
@@ -1261,13 +1262,12 @@ pub fn flatten_edge_path(
     let mut segments = Vec::new();
     let mut bounds = PathBounds::default();
 
-    let total_draw_cmds = path
+    let mut options = options;
+    let mut remaining_curves = path
         .commands
         .iter()
-        .filter(|c| !matches!(c, PathCommand::MoveTo(_)))
+        .filter(|c| matches!(c, PathCommand::CubicTo { .. }))
         .count();
-    let mut drawn_so_far = 0_usize;
-
     for command in &path.commands {
         match *command {
             PathCommand::MoveTo(to) => {
@@ -1277,8 +1277,10 @@ pub fn flatten_edge_path(
             PathCommand::LineTo(to) => {
                 let from = current.ok_or(EdgePathFlattenError::InvalidGeometry)?;
                 bounds.include(to)?;
-                drawn_so_far += 1;
-                push_segment(&mut segments, from, to, options.max_segments)?;
+                // Extend the limit by exactly one for each explicit line. Future
+                // lines cannot lend their slots to a recursive subdivision.
+                options.max_segments = options.max_segments.saturating_add(1);
+                segments.push(EdgePathSegment { from, to });
                 current = Some(to);
             }
             PathCommand::CubicTo {
@@ -1290,12 +1292,11 @@ pub fn flatten_edge_path(
                 bounds.include(control1)?;
                 bounds.include(control2)?;
                 bounds.include(to)?;
-                drawn_so_far += 1;
-                let reserved_after = total_draw_cmds.saturating_sub(drawn_so_far);
+                remaining_curves -= 1;
                 let budget = options
                     .max_segments
                     .saturating_sub(segments.len())
-                    .saturating_sub(reserved_after)
+                    .saturating_sub(remaining_curves)
                     .max(1);
                 flatten_cubic(
                     &mut segments,

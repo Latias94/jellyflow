@@ -223,27 +223,33 @@ impl CanvasController {
                 let Some(&current) = view.selection.nodes.iter().next() else {
                     return self.idle_output();
                 };
+                let has_branch_structure = source
+                    .node(current)
+                    .is_some_and(|n| n.branch_parent.is_some())
+                    || view.has_branch_children(current);
                 let (tree_target, dir) = match action {
                     CanvasKeyAction::NavigateParent => (view.navigate_parent(current), (-1.0, 0.0)),
                     CanvasKeyAction::NavigateFirstChild => {
                         (view.navigate_first_child(current), (1.0, 0.0))
                     }
-                    CanvasKeyAction::NavigatePrevSibling => {
-                        (view.navigate_prev_sibling(current), (0.0, -1.0))
-                    }
-                    CanvasKeyAction::NavigateNextSibling => {
-                        (view.navigate_next_sibling(current), (0.0, 1.0))
-                    }
+                    CanvasKeyAction::NavigatePrevSibling => (
+                        has_branch_structure
+                            .then(|| view.navigate_prev_sibling(current))
+                            .flatten(),
+                        (0.0, -1.0),
+                    ),
+                    CanvasKeyAction::NavigateNextSibling => (
+                        has_branch_structure
+                            .then(|| view.navigate_next_sibling(current))
+                            .flatten(),
+                        (0.0, 1.0),
+                    ),
                     _ => (None, (0.0, 0.0)),
                 };
                 // Fall back to spatial directional navigation on non-branch DAGs / Shader Graphs.
                 let target = tree_target
                     .filter(|&n| source.node(n).is_some_and(|f| policy.node_selectable(&f)))
                     .or_else(|| {
-                        let has_branch_structure = source
-                            .node(current)
-                            .is_some_and(|n| n.branch_parent.is_some())
-                            || !view.branch_children(Some(current)).is_empty();
                         if has_branch_structure {
                             None
                         } else {

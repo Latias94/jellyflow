@@ -34,8 +34,8 @@ pub use ids::{EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
 pub use input::{
     CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput, FocusEffect, HostShortcut,
     InputBindings, InputContext, InputPreset, KeyBinding, KeySample, LogicalKey, ModifiersState,
-    PanButtons, PinchSample, PointerButton, PointerCaptureEffect, PointerSample, WheelMode,
-    WheelSample,
+    PanButtons, PasteRequest, PinchSample, PointerButton, PointerCaptureEffect, PointerSample,
+    WheelMode, WheelSample,
 };
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, ChangeOrigin, ChildDropZoneMode,
@@ -80,7 +80,8 @@ pub use store::{
     ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, EdgeFacts, GraphChange,
     GraphClipboard, GraphCommandTarget, GraphDelta, GraphIndexCapabilities, GraphRevisions,
     GraphSource, GraphStore, GraphTransaction, MergeSelfLoopPolicy, MergeTopologyOptions,
-    MergeTopologyReport, NodeFacts, PasteOutcome, PortFacts, StoreError, TransactionSource,
+    MergeTopologyReport, NodeFacts, PasteOutcome, PortFacts, ReadOnly, StoreError,
+    TransactionSource,
 };
 pub use view::{
     CachedEdgeRoute, CachedStructuralRoute, CanvasView, EmphasisMode, MeasuredPort,

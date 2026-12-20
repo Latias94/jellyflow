@@ -63,6 +63,7 @@ impl CanvasController {
         let needs_final_point = matches!(
             self.mode,
             InteractionMode::DraggingNodes(_)
+                | InteractionMode::Marquee { .. }
                 | InteractionMode::Lassoing { .. }
                 | InteractionMode::CuttingEdges { .. }
                 | InteractionMode::Connecting {
@@ -76,6 +77,7 @@ impl CanvasController {
             self.idle_output()
         };
         let mode = std::mem::replace(&mut self.mode, InteractionMode::Idle);
+        self.pan_residual = [0.; 2];
         self.last_sample = None;
         effects.cursor = self.cursor_hint();
         effects.needs_tick = false;

@@ -20,7 +20,7 @@ impl Click {
 #[derive(Debug, Clone, Copy)]
 struct Press {
     click: Click,
-    double: bool,
+    double: Option<HitTarget>,
     threshold: f32,
 }
 
@@ -38,11 +38,15 @@ impl ClickTracker {
             4.0
         };
         let click = Click { target, sample };
-        let double = self.completed.take().is_some_and(|last| {
+        let double = self.completed.take().and_then(|last| {
+            let mut second = click;
+            if matches!((last.target,click.target),(HitTarget::Edge(a),HitTarget::Bend(b)) if a == b) {
+                second.target = last.target;
+            }
             let elapsed = sample.timestamp_secs - last.sample.timestamp_secs;
-            last.matches(click, threshold)
+            (last.matches(second, threshold)
                 && ((0.0..=DOUBLE_CLICK_SECS).contains(&elapsed)
-                    || (!elapsed.is_finite() && sample.click_count == 2))
+                    || (!elapsed.is_finite() && sample.click_count == 2))).then_some(last.target)
         });
         self.pressed = Some(Press {
             click,
@@ -70,12 +74,18 @@ impl ClickTracker {
         sample: PointerSample,
     ) -> Option<(HitTarget, bool)> {
         let press = self.pressed.take()?;
-        let click = Click { target, sample };
+        let click = Click {
+            target,
+            sample: PointerSample {
+                modifiers: press.click.sample.modifiers,
+                ..sample
+            },
+        };
         if !press.click.matches(click, press.threshold) {
             return None;
         }
-        self.completed = (!press.double).then_some(click);
-        Some((target, press.double))
+        self.completed = press.double.is_none().then_some(click);
+        Some((press.double.unwrap_or(target), press.double.is_some()))
     }
 
     pub(super) fn clear(&mut self) {

@@ -96,6 +96,11 @@ pub struct NodeSizing {
 }
 
 impl NodeSizing {
+    pub(crate) fn fits_at(self, pos: CanvasPoint, origin: (f32, f32)) -> bool {
+        let size = self.resolve(None, CanvasSize::new(1.0, 1.0));
+        node_bounds(pos, origin, size).is_positive_finite()
+    }
+
     #[must_use]
     pub const fn auto() -> Self {
         Self {
@@ -748,6 +753,19 @@ const fn default_smooth_step_radius() -> f32 {
 }
 
 impl EdgeRoute {
+    /// Translates an authored absolute bend, preserving automatic routing.
+    #[must_use]
+    pub fn translated(self, delta: CanvasPoint) -> Option<Self> {
+        if !delta.is_finite() || !self.is_valid() {
+            return None;
+        }
+        let Some(center) = self.center() else {
+            return Some(self);
+        };
+        let next = center.offset(delta);
+        next.is_finite().then(|| self.with_center(Some(next)))
+    }
+
     pub const DEFAULT_FORK_SPINE_OFFSET: f32 = 28.0;
     pub const DEFAULT_BEZIER_CURVATURE: f32 = 0.48;
     pub const DEFAULT_MINDMAP_CURVATURE: f32 = 0.45;
@@ -1244,13 +1262,7 @@ impl<N> Node<N> {
     ) -> CanvasRect {
         let size = self.sizing.resolve(measured, fallback);
         let origin = normalized_origin(self.origin);
-        CanvasRect::new(
-            CanvasPoint::new(
-                self.pos.x - size.width * origin.0,
-                self.pos.y - size.height * origin.1,
-            ),
-            size,
-        )
+        node_bounds(self.pos, origin, size)
     }
 }
 
@@ -1565,6 +1577,9 @@ impl<N, E, P> Graph<N, E, P> {
     /// Validates structural, hierarchical, and numeric integrity of the graph.
     pub fn validate(&self) -> Result<(), Vec<GraphValidationError>> {
         let mut errors = Vec::new();
+        let branch_cycles =
+            cyclic_paths(self.nodes.iter().map(|(&id, n)| (id, n.hierarchy_parent())));
+        let container_cycles = cyclic_paths(self.nodes.iter().map(|(&id, n)| (id, n.container)));
 
         for (&id, node) in &self.nodes {
             if node.id != id {
@@ -1576,7 +1591,11 @@ impl<N, E, P> Graph<N, E, P> {
             if !node.pos.is_finite() || !node.branch_offset.is_finite() {
                 errors.push(GraphValidationError::NonFiniteNodePosition(id));
             }
-            if !node.sizing.is_valid() {
+            if !node.sizing.is_valid()
+                || (node.pos.is_finite()
+                    && valid_origin(node.origin)
+                    && !node.sizing.fits_at(node.pos, node.origin))
+            {
                 errors.push(GraphValidationError::InvalidNodeSize(id));
             }
             if !valid_origin(node.origin) {
@@ -1598,9 +1617,7 @@ impl<N, E, P> Graph<N, E, P> {
                     errors.push(GraphValidationError::BranchCycle(id));
                 } else if !self.nodes.contains_key(&parent) {
                     errors.push(GraphValidationError::MissingBranchParent { node: id, parent });
-                } else if has_parent_cycle(id, |cur| {
-                    self.nodes.get(&cur).and_then(Node::hierarchy_parent)
-                }) {
+                } else if branch_cycles.contains(&id) {
                     errors.push(GraphValidationError::BranchCycle(id));
                 }
             }
@@ -1612,8 +1629,7 @@ impl<N, E, P> Graph<N, E, P> {
                         node: id,
                         container,
                     });
-                } else if has_parent_cycle(id, |cur| self.nodes.get(&cur).and_then(|n| n.container))
-                {
+                } else if container_cycles.contains(&id) {
                     errors.push(GraphValidationError::ContainerCycle(id));
                 }
             }
@@ -1720,16 +1736,48 @@ impl<N, E, P> Graph<N, E, P> {
     }
 }
 
-fn has_parent_cycle(start: NodeId, mut parent_of: impl FnMut(NodeId) -> Option<NodeId>) -> bool {
-    let mut visited = BTreeSet::from([start]);
-    let mut cur = start;
-    while let Some(next) = parent_of(cur) {
-        if !visited.insert(next) {
-            return true;
-        }
-        cur = next;
+pub(crate) fn node_bounds(pos: CanvasPoint, origin: (f32, f32), size: CanvasSize) -> CanvasRect {
+    CanvasRect::new(
+        CanvasPoint::new(
+            pos.x - size.width * origin.0,
+            pos.y - size.height * origin.1,
+        ),
+        size,
+    )
+}
+
+// Absent marks are unvisited. Propagate a cycle to every path leading into it,
+// preserving the per-start diagnostics of independent ancestor walks.
+fn cyclic_paths(
+    parents: impl Iterator<Item = (NodeId, Option<NodeId>)>,
+) -> rustc_hash::FxHashSet<NodeId> {
+    use rustc_hash::{FxHashMap, FxHashSet};
+    let parents: FxHashMap<_, _> = parents.collect();
+    enum Mark {
+        Visiting,
+        Done,
     }
-    false
+    let mut marks = FxHashMap::default();
+    let mut path = Vec::new();
+    let mut cyclic = FxHashSet::default();
+    for &start in parents.keys() {
+        let mut current = Some(start);
+        while let Some(id) = current {
+            if let Some(mark) = marks.get(&id) {
+                if matches!(mark, Mark::Visiting) || cyclic.contains(&id) {
+                    cyclic.extend(path.iter().copied());
+                }
+                break;
+            }
+            marks.insert(id, Mark::Visiting);
+            path.push(id);
+            current = parents.get(&id).copied().flatten();
+        }
+        for id in path.drain(..) {
+            marks.insert(id, Mark::Done);
+        }
+    }
+    cyclic
 }
 
 /// Structural or numeric integrity error reported by [`Graph::validate`].

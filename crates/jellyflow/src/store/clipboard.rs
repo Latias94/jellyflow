@@ -100,6 +100,34 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if !step_offset.is_finite() {
             return Err(StoreError::InvalidGeometry);
         }
+        let originals: BTreeSet<_> = clipboard.nodes.iter().map(|n| n.id).collect();
+        let owners: BTreeMap<_, _> = clipboard.ports.iter().map(|p| (p.id, p.node)).collect();
+        let mut edges = BTreeSet::new();
+        for edge in &clipboard.edges {
+            if !edges.insert(edge.id) {
+                return Err(StoreError::InvalidGeometry);
+            }
+            for (id, anchor) in [
+                (edge.source, edge.source_anchor),
+                (edge.target, edge.target_anchor),
+            ] {
+                if !originals.contains(&id) {
+                    return Err(StoreError::MissingNode(id));
+                }
+                if let EdgeAnchor::Port(port) = anchor
+                    && owners.get(&port) != Some(&id)
+                {
+                    return Err(StoreError::MissingPort(port));
+                }
+            }
+        }
+        if let Some(p) = clipboard
+            .ports
+            .iter()
+            .find(|p| !originals.contains(&p.node))
+        {
+            return Err(StoreError::MissingNode(p.node));
+        }
         if clipboard.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -118,8 +146,6 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         // Preserve ID tie breaks regardless of clipboard traversal order.
         let mut ids: Vec<_> = clipboard.nodes.iter().map(|_| NodeId::new()).collect();
         ids.sort_unstable();
-        let mut originals: Vec<_> = clipboard.nodes.iter().map(|node| node.id).collect();
-        originals.sort_unstable();
         node_map.extend(originals.into_iter().zip(ids));
         if node_map.len() != clipboard.nodes.len() {
             return Err(StoreError::InvalidGeometry);
@@ -142,6 +168,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             let mut cloned = src_node.clone();
             cloned.id = new_nid;
             cloned.pos = next_pos;
+            if let Some(style) = &mut cloned.branch_connector
+                && let Some(route) = style.route
+            {
+                style.route = Some(
+                    route
+                        .translated(offset)
+                        .ok_or(StoreError::InvalidGeometry)?,
+                );
+            }
             new_nodes.push(cloned);
         }
         // Remap internal branch_parent and container links; clear external ones.
@@ -161,9 +196,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         }
         let mut seen_port_keys: BTreeSet<(NodeId, String)> = BTreeSet::new();
         for src_port in &clipboard.ports {
-            let Some(&new_owner) = node_map.get(&src_port.node) else {
-                continue;
-            };
+            let new_owner = node_map[&src_port.node];
             if port_map.contains_key(&src_port.id)
                 || src_port.key.trim().is_empty()
                 || !seen_port_keys.insert((new_owner, src_port.key.clone()))
@@ -179,26 +212,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         }
 
         for src_edge in &clipboard.edges {
-            let (Some(&new_source), Some(&new_target)) = (
-                node_map.get(&src_edge.source),
-                node_map.get(&src_edge.target),
-            ) else {
-                continue;
-            };
-            let new_src_anchor = match src_edge.source_anchor {
-                EdgeAnchor::Port(pid) => match port_map.get(&pid) {
-                    Some(&mapped) => EdgeAnchor::Port(mapped),
-                    None => continue,
-                },
+            let new_source = node_map[&src_edge.source];
+            let new_target = node_map[&src_edge.target];
+            let remap = |anchor| match anchor {
+                EdgeAnchor::Port(pid) => EdgeAnchor::Port(port_map[&pid]),
                 other => other,
             };
-            let new_dst_anchor = match src_edge.target_anchor {
-                EdgeAnchor::Port(pid) => match port_map.get(&pid) {
-                    Some(&mapped) => EdgeAnchor::Port(mapped),
-                    None => continue,
-                },
-                other => other,
-            };
+            let new_src_anchor = remap(src_edge.source_anchor);
+            let new_dst_anchor = remap(src_edge.target_anchor);
             if !src_edge.route.is_valid()
                 || src_edge
                     .interaction_width
@@ -207,13 +228,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 return Err(StoreError::InvalidGeometry);
             }
             let mut cloned = src_edge.clone();
-            if let Some(center) = cloned.route.center() {
-                let next_center = center.offset(offset);
-                if !next_center.is_finite() {
-                    return Err(StoreError::InvalidGeometry);
-                }
-                cloned.route = cloned.route.with_center(Some(next_center));
-            }
+            cloned.route = cloned
+                .route
+                .translated(offset)
+                .ok_or(StoreError::InvalidGeometry)?;
             if let EdgeLabelPlacement::CanvasPoint(point) = &mut cloned.label_placement {
                 *point = point.offset(offset);
             }

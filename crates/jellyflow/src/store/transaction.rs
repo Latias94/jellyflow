@@ -52,6 +52,12 @@ impl ChangeBatch {
         self
     }
 
+    #[must_use]
+    pub fn with_expected_instance_id(mut self, instance: u64) -> Self {
+        self.expected_instance_id = Some(instance);
+        self
+    }
+
     /// Checks the document stamp, both revision preconditions, and the document's editing policy.
     /// A revision precondition requires the source to expose revision counters.
     pub fn validate<S: GraphSource + ?Sized>(&self, source: &S) -> Result<(), CommitError> {
@@ -60,6 +66,10 @@ impl ChangeBatch {
             if expected != actual {
                 return Err(CommitError::StaleDocument { expected, actual });
             }
+        }
+        if self.expected_instance_id.is_some() && self.expected_instance_id != source.instance_id()
+        {
+            return Err(CommitError::StaleInstance);
         }
         if self.expected_topology_rev.is_some() || self.expected_geometry_rev.is_some() {
             let actual = source.revisions().ok_or_else(|| {
@@ -157,17 +167,17 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         E: PartialEq,
         P: PartialEq,
     {
-        let before = self.graph.clone();
-        let out = f(&mut self.graph);
-        if let Err(errors) = self.graph.validate() {
-            self.graph = before;
+        let mut after = self.graph.clone();
+        let out = f(&mut after);
+        if let Err(errors) = after.validate() {
             return Err(StoreError::Validation(errors.len(), errors));
         }
-        if self.graph == before {
+        if self.graph == after {
             return Ok(out);
         }
-        let after = self.graph.clone();
-        self.index = GraphIndex::rebuild(&self.graph);
+        let index = GraphIndex::rebuild(&after);
+        let before = std::mem::replace(&mut self.graph, after.clone());
+        self.index = index;
         let op = UndoOp::Snapshot {
             before: Box::new(before),
             after: Box::new(after),
@@ -1350,6 +1360,55 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphCommandTarget for GraphStore<N
 
     fn redo(&mut self) -> bool {
         GraphStore::redo(self)
+    }
+
+    fn has_graph_clipboard(&self) -> bool {
+        self.has_clipboard()
+    }
+
+    fn cut_selection(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+        if let Err(error) = batch.validate(self) {
+            return ApplyOutcome::Rejected(error);
+        }
+        let [GraphChange::Delete { nodes, edges }] = batch.changes.as_slice() else {
+            return ApplyOutcome::Rejected(CommitError::Validation(
+                "cut requires a single deletion".into(),
+            ));
+        };
+        if !edges.is_empty() {
+            return ApplyOutcome::Rejected(CommitError::Validation(
+                "cut only copies edges internal to the selected nodes".into(),
+            ));
+        }
+        for &id in nodes {
+            if !self
+                .node(id)
+                .is_some_and(|n| self.policy().node_deletable(&n))
+            {
+                return ApplyOutcome::Rejected(CommitError::NotDeletable(id));
+            }
+        }
+        let clip = self.copy_subgraph(nodes.iter().copied());
+        if clip.is_empty() {
+            return ApplyOutcome::Noop;
+        }
+        let outcome = self.apply_change_batch(batch);
+        if matches!(outcome, ApplyOutcome::Applied(_)) {
+            self.clipboard = Some(clip);
+        }
+        outcome
+    }
+
+    fn duplicate_selection_outcome(
+        &mut self,
+        nodes: &[NodeId],
+        offset: CanvasPoint,
+    ) -> PasteOutcome {
+        match self.duplicate_nodes(nodes.iter().copied(), offset) {
+            Ok((nodes, _)) if nodes.is_empty() => PasteOutcome::Empty,
+            Ok((nodes, edges)) => PasteOutcome::Inserted { nodes, edges },
+            Err(error) => PasteOutcome::Rejected(error.into()),
+        }
     }
 
     fn copy_selection(&mut self, nodes: &[NodeId]) -> bool {

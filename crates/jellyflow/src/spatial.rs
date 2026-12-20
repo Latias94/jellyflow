@@ -20,14 +20,20 @@ struct SpatialCell {
     y: i64,
 }
 
+#[derive(Debug, Clone)]
+struct Entry {
+    level_slot: usize,
+    cells: Vec<(SpatialCell, usize)>,
+}
+
 /// Multi-level hierarchical spatial hash grid for fast synchronous 2D bounding-box queries.
 ///
 /// Backed by fast non-cryptographic hashing (`FxHashMap`) and supports zero-allocation scratch
 /// buffer queries via [`Self::query_rect_into`].
 #[derive(Debug, Clone)]
 pub struct HierarchicalSpatialIndex<K> {
-    cells: FxHashMap<SpatialCell, Vec<K>>,
-    entries: FxHashMap<K, Vec<SpatialCell>>,
+    cells: FxHashMap<SpatialCell, Vec<(K, usize)>>,
+    entries: FxHashMap<K, Entry>,
     levels: FxHashMap<u8, Vec<K>>,
 }
 
@@ -44,44 +50,70 @@ impl<K> Default for HierarchicalSpatialIndex<K> {
 impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
     /// Inserts or updates `key` covering `bounds`.
     pub fn upsert(&mut self, key: K, bounds: CanvasRect) {
-        let Some(next_cells) = bounded_cells_for_rect(bounds, MAX_INSERT_CELLS) else {
+        let Some((level, x0, y0, x1, y1)) = covered_cells(bounds) else {
             self.remove(key);
             return;
         };
-        if let Some(existing) = self.entries.get(&key)
-            && *existing == next_cells
+        let mut cells = [SpatialCell { level, x: 0, y: 0 }; MAX_INSERT_CELLS as usize];
+        let mut count = 0;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                cells[count] = SpatialCell { level, x, y };
+                count += 1;
+            }
+        }
+        let cells = &cells[..count];
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|old| old.cells.iter().map(|(cell, _)| cell).eq(cells))
         {
             return;
         }
         self.remove(key);
-        let level = next_cells.first().map_or(0, |cell| cell.level);
-        self.levels.entry(level).or_default().push(key);
-        for &cell in &next_cells {
-            self.cells.entry(cell).or_default().push(key);
-        }
-        self.entries.insert(key, next_cells);
+        let keys = self.levels.entry(level).or_default();
+        let level_slot = keys.len();
+        keys.push(key);
+        let slots = cells
+            .iter()
+            .enumerate()
+            .map(|(index, &cell)| {
+                let bucket = self.cells.entry(cell).or_default();
+                let slot = bucket.len();
+                bucket.push((key, index));
+                (cell, slot)
+            })
+            .collect();
+        self.entries.insert(
+            key,
+            Entry {
+                level_slot,
+                cells: slots,
+            },
+        );
     }
 
-    /// Removes `key` from the index.
+    /// Removes the key and repairs the back pointers of any swapped entries.
     pub fn remove(&mut self, key: K) -> bool {
-        let Some(cells) = self.entries.remove(&key) else {
+        let Some(entry) = self.entries.remove(&key) else {
             return false;
         };
-        if let Some(level) = cells.first().map(|cell| cell.level) {
-            let remove_level = self.levels.get_mut(&level).is_some_and(|vec| {
-                swap_remove_value(vec, key);
-                vec.is_empty()
-            });
-            if remove_level {
-                self.levels.remove(&level);
-            }
+        let level = entry.cells[0].0.level;
+        let keys = self.levels.get_mut(&level).unwrap();
+        keys.swap_remove(entry.level_slot);
+        if let Some(other) = keys.get(entry.level_slot) {
+            self.entries.get_mut(other).unwrap().level_slot = entry.level_slot;
         }
-        for cell in cells {
-            let remove_cell = self.cells.get_mut(&cell).is_some_and(|vec| {
-                swap_remove_value(vec, key);
-                vec.is_empty()
-            });
-            if remove_cell {
+        if keys.is_empty() {
+            self.levels.remove(&level);
+        }
+        for (cell, slot) in entry.cells {
+            let bucket = self.cells.get_mut(&cell).unwrap();
+            bucket.swap_remove(slot);
+            if let Some(&(other, index)) = bucket.get(slot) {
+                self.entries.get_mut(&other).unwrap().cells[index].1 = slot;
+            }
+            if bucket.is_empty() {
                 self.cells.remove(&cell);
             }
         }
@@ -150,7 +182,7 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
                     for y in min_y..=max_y {
                         for x in min_x..=max_x {
                             if let Some(bucket) = self.cells.get(&SpatialCell { level, x, y }) {
-                                for &key in bucket {
+                                for &(key, _) in bucket {
                                     visit(key)?;
                                 }
                             }
@@ -177,30 +209,14 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
     }
 }
 
-fn swap_remove_value<K: Copy + Eq>(vec: &mut Vec<K>, value: K) {
-    if let Some(pos) = vec.iter().position(|&item| item == value) {
-        vec.swap_remove(pos);
-    }
-}
-
-fn bounded_cells_for_rect(bounds: CanvasRect, max_cells: i64) -> Option<Vec<SpatialCell>> {
+fn covered_cells(bounds: CanvasRect) -> Option<(u8, i64, i64, i64, i64)> {
     if !bounds.is_finite() {
         return None;
     }
-    for level in 0..=MAX_SPATIAL_CELL_LEVEL {
-        if let Some((min_x, min_y, max_x, max_y)) = cell_bounds(bounds, level, max_cells) {
-            let width = i128::from(max_x) - i128::from(min_x) + 1;
-            let height = i128::from(max_y) - i128::from(min_y) + 1;
-            let mut cells = Vec::with_capacity((width * height) as usize);
-            for y in min_y..=max_y {
-                for x in min_x..=max_x {
-                    cells.push(SpatialCell { level, x, y });
-                }
-            }
-            return Some(cells);
-        }
-    }
-    None
+    (0..=MAX_SPATIAL_CELL_LEVEL).find_map(|level| {
+        let (x0, y0, x1, y1) = cell_bounds(bounds, level, MAX_INSERT_CELLS)?;
+        Some((level, x0, y0, x1, y1))
+    })
 }
 
 fn checked_cell_index(value: f64, cell_size: f64) -> Option<i64> {
@@ -222,4 +238,45 @@ fn cell_bounds(bounds: CanvasRect, level: u8, limit: i64) -> Option<(i64, i64, i
     let height = i128::from(max_y) - i128::from(min_y) + 1;
     (width > 0 && height > 0 && width * height <= i128::from(limit))
         .then_some((min_x, min_y, max_x, max_y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanvasPoint, CanvasSize};
+
+    #[test]
+    fn dense_cross_cell_swaps_repair_all_slots() {
+        let mut grid = HierarchicalSpatialIndex::default();
+        let rect = |i| {
+            CanvasRect::new(
+                CanvasPoint::new(i as f32 * 2048. + 500., 500.),
+                CanvasSize::new(40., 40.),
+            )
+        };
+        for id in 0..2500 {
+            grid.upsert(id, rect(0));
+        }
+        for id in (0..2500).step_by(2) {
+            grid.upsert(id, rect(1));
+            grid.upsert(id, rect(1));
+        }
+        for id in (0..2500).step_by(3) {
+            assert!(grid.remove(id));
+        }
+        for i in 0..2 {
+            let mut ids = grid.query_rect(rect(i));
+            ids.sort_unstable();
+            assert_eq!(
+                ids,
+                (0..2500)
+                    .filter(|id| id % 3 != 0 && id % 2 != i)
+                    .collect::<Vec<_>>()
+            );
+        }
+        for id in (0..2500).rev() {
+            grid.remove(id);
+        }
+        assert!(grid.cells.is_empty() && grid.levels.is_empty() && grid.is_empty());
+    }
 }

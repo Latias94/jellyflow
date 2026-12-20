@@ -9,6 +9,7 @@ use super::{CanvasEngine, DocumentStamp};
 impl DocumentStamp {
     pub(super) fn stamp(self, batch: &mut ChangeBatch, geometry: bool) {
         batch.source_id = Some(self.id);
+        batch.expected_instance_id = self.instance;
         batch.expected_topology_rev = self.revisions.map(|rev| rev.topology);
         if geometry && let Some(revisions) = self.revisions {
             batch
@@ -231,7 +232,7 @@ impl CanvasEngine {
 
     fn sync_receipt<S: GraphSource + ?Sized>(&mut self, target: &S, receipt: &ChangeReceipt) {
         let current = DocumentStamp::from_source(target);
-        if self.document != Some(current.id) {
+        if self.document != Some(current.id) || self.instance != current.instance {
             self.sync(target);
             return;
         }
@@ -270,16 +271,26 @@ impl CanvasEngine {
         undo: bool,
     ) -> CanvasEffects {
         let mut effects = self.cancel_gesture();
-        self.clear_view_layout_overrides(None, false);
-        self.layout_animator.clear();
+        let before = DocumentStamp::from_source(target);
         let outcome = if if undo { target.undo() } else { target.redo() } {
-            let receipt = ChangeReceipt::new(
+            let after = DocumentStamp::from_source(target);
+            let unchanged = before.revisions.is_some()
+                && before.instance == after.instance
+                && before.spatial_key() == after.spatial_key();
+            let mut receipt = ChangeReceipt::new(
                 target.source_id(),
                 target.revisions().unwrap_or_default(),
                 GraphDelta::default(),
             )
-            .with_full_resync(true);
-            self.sync_receipt(target, &receipt);
+            .with_full_resync(!unchanged);
+            receipt.base_revisions = before.revisions;
+            if unchanged {
+                self.sync(target);
+            } else {
+                self.clear_view_layout_overrides(None, false);
+                self.layout_animator.clear();
+                self.sync_receipt(target, &receipt);
+            }
             ApplyOutcome::Applied(receipt)
         } else {
             ApplyOutcome::Noop
@@ -289,33 +300,146 @@ impl CanvasEngine {
         effects
     }
 
+    pub(super) fn cut_selection<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+    ) -> CanvasEffects {
+        let nodes = self.selected_visible_nodes();
+        if nodes.is_empty() {
+            return CanvasEffects::default();
+        }
+        let mut effects = self.cancel_gesture();
+        let mut batch = ChangeBatch::new(vec![GraphChange::Delete {
+            nodes,
+            edges: Vec::new(),
+        }]);
+        DocumentStamp::from_source(target).stamp(&mut batch, false);
+        let outcome = target.cut_selection(&batch);
+        if let ApplyOutcome::Applied(receipt) = &outcome {
+            self.sync_receipt(target, receipt);
+            effects.events.push(CanvasEvent::ClipboardCopied);
+        }
+        self.report_outcome(&mut effects, outcome);
+        effects
+    }
+
+    /// Dispatches an input with a host clipboard snapshot. Only an eligible Paste
+    /// shortcut invokes the handler. Pass the native text and image availability
+    /// here whenever the system clipboard can supersede the graph clipboard.
+    pub fn dispatch_with_paste_handler<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        input: crate::CanvasInput,
+        context: crate::InputContext,
+        text: Option<String>,
+        has_image: bool,
+        handler: impl FnOnce(&mut T, crate::PasteRequest) -> PasteOutcome,
+    ) -> CanvasEffects {
+        if let crate::CanvasInput::Key(sample) = &input
+            && context.has_keyboard_focus
+            && self.profile().bindings.resolve(*sample)
+                == Some(crate::KeyBinding::Shortcut(crate::HostShortcut::Paste))
+        {
+            return self.handle_paste(target, text, has_image, handler);
+        }
+        self.dispatch(target, input, context)
+    }
+
+    /// Call on a native paste with the current system clipboard contents. External
+    /// data takes precedence. Return Unhandled to let native paste continue, or
+    /// explicitly call the target's paste_clipboard to choose the graph instead.
+    pub fn handle_paste<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        text: Option<String>,
+        has_image: bool,
+        handler: impl FnOnce(&mut T, crate::PasteRequest) -> PasteOutcome,
+    ) -> CanvasEffects {
+        self.sync(target);
+        if self.editing_node().is_some() || self.tool_mode() == crate::ToolMode::Passthrough {
+            return CanvasEffects::default();
+        }
+        let before = self.view.selection.clone();
+        let view_pos = self
+            .last_sample
+            .map(|(s, _)| s.view_pos)
+            .unwrap_or_else(|| {
+                crate::ViewPoint::new(
+                    self.viewport_size.width * 0.5,
+                    self.viewport_size.height * 0.5,
+                )
+            });
+        let Some(canvas_pos) = view_pos.to_canvas_point(self.viewport()) else {
+            return CanvasEffects::default();
+        };
+        let request = crate::PasteRequest {
+            source_id: target.source_id(),
+            canvas_pos,
+            view_pos,
+            text,
+            has_image,
+            has_graph_clipboard: target.has_graph_clipboard(),
+        };
+        let pasted = if target.policy().is_read_only() {
+            PasteOutcome::Rejected(crate::CommitError::ReadOnly)
+        } else {
+            let external = request.text.is_some() || request.has_image;
+            let graph = request.has_graph_clipboard;
+            match handler(target, request) {
+                PasteOutcome::Unhandled if graph && !external => {
+                    target.paste_clipboard(CanvasPoint::new(24., 24.))
+                }
+                other => other,
+            }
+        };
+        let mut effects = self.finish_paste(target, pasted);
+        if before != self.view.selection {
+            effects.events.push(CanvasEvent::SelectionChanged {
+                selection: self.view.selection.clone(),
+                origin: crate::ChangeOrigin::User,
+            });
+        }
+        self.finish_effects(effects)
+    }
+
     pub(super) fn clipboard_command<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &mut T,
         duplicate: bool,
     ) -> CanvasEffects {
-        const PASTE_STEP: CanvasPoint = CanvasPoint::new(24.0, 24.0);
-        let mut effects = CanvasEffects::default();
+        const STEP: CanvasPoint = CanvasPoint::new(24., 24.);
         let pasted = if duplicate {
-            let nodes = self.selected_visible_nodes();
-            match target.duplicate_selection(&nodes, PASTE_STEP) {
-                Some((nodes, edges)) if !nodes.is_empty() => {
-                    PasteOutcome::Inserted { nodes, edges }
-                }
-                _ => PasteOutcome::Empty,
-            }
+            target.duplicate_selection_outcome(&self.selected_visible_nodes(), STEP)
         } else {
-            target.paste_clipboard(PASTE_STEP)
+            target.paste_clipboard(STEP)
+        };
+        self.finish_paste(target, pasted)
+    }
+
+    fn finish_paste<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &T,
+        pasted: PasteOutcome,
+    ) -> CanvasEffects {
+        let mut effects = CanvasEffects {
+            consumed: !matches!(pasted, PasteOutcome::Empty | PasteOutcome::Unhandled),
+            ..Default::default()
         };
         let outcome = match pasted {
-            PasteOutcome::Empty => ApplyOutcome::Noop,
+            PasteOutcome::Empty | PasteOutcome::Unhandled => ApplyOutcome::Noop,
             PasteOutcome::Rejected(error) => ApplyOutcome::Rejected(error),
             PasteOutcome::Inserted { nodes, edges } => {
                 effects.events.push(CanvasEvent::ClipboardPasted {
                     nodes: nodes.clone(),
                     edges: edges.clone(),
                 });
+                let ports_changed = nodes.iter().any(|&id| {
+                    let mut found = false;
+                    target.for_each_node_port(id, &mut |_| found = true);
+                    found
+                });
                 let delta = GraphDelta {
+                    ports_changed,
                     added_nodes: nodes,
                     added_edges: edges,
                     hierarchy_changed: true,

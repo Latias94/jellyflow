@@ -46,6 +46,12 @@ impl CanvasView {
             .resolve(Some(bounds.size), self.default_node_size);
         let pos = self.resting_override(node).unwrap_or(facts.pos);
         let canonical_rect = rect_at(pos, normalized_origin(facts.origin), resolved_size);
+        if !canonical_rect.is_positive_finite()
+            || (pos != facts.pos
+                && !node_rect_from_facts(&facts, resolved_size).is_positive_finite())
+        {
+            return false;
+        }
 
         let mut changed = false;
         let (prev_rect, canonical_rect, eff_visible) =
@@ -224,6 +230,16 @@ impl CanvasView {
     /// Updates fallback dimensions and refreshes the cached geometry of affected nodes.
     pub fn set_default_node_size(&mut self, size: CanvasSize) -> bool {
         if !size.is_positive_finite() || size == self.default_node_size {
+            return false;
+        }
+        if self.nodes.values().any(|node| {
+            !rect_at(
+                node.pos,
+                node.origin,
+                node.sizing.resolve(node.canonical_size, size),
+            )
+            .is_positive_finite()
+        }) {
             return false;
         }
         self.default_node_size = size;
@@ -517,15 +533,7 @@ pub(super) fn node_rect_from_facts(node: &NodeFacts<'_>, size: CanvasSize) -> Ca
     rect_at(node.pos, normalized_origin(node.origin), size)
 }
 
-pub(super) fn rect_at(pos: CanvasPoint, origin: (f32, f32), size: CanvasSize) -> CanvasRect {
-    CanvasRect::new(
-        CanvasPoint::new(
-            pos.x - size.width * origin.0,
-            pos.y - size.height * origin.1,
-        ),
-        size,
-    )
-}
+pub(super) use crate::model::node_bounds as rect_at;
 
 pub(crate) fn visual_node_ids(
     presentation: &InteractionPresentation,

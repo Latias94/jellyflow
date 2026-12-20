@@ -11,6 +11,8 @@ use super::{CanvasEngine, DocumentStamp, HeldPointer};
 
 impl CanvasEngine {
     /// Routes a native input sample and applies any resulting graph command synchronously.
+    /// This entry point uses the graph clipboard. Hosts with a system clipboard
+    /// should route paste via [Self::dispatch_with_paste_handler].
     pub fn dispatch<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &mut T,
@@ -422,7 +424,8 @@ impl CanvasEngine {
                 ..CanvasEffects::default()
             };
         }
-        if !ctx.has_keyboard_focus || self.tool_mode() == ToolMode::Passthrough {
+        if sample.composing || !ctx.has_keyboard_focus || self.tool_mode() == ToolMode::Passthrough
+        {
             return CanvasEffects::default();
         }
         if self.edit.is_some() {
@@ -446,7 +449,13 @@ impl CanvasEngine {
             KeyBinding::Shortcut(shortcut) => self.shortcut(target, shortcut),
             KeyBinding::Action(action) => self.key_action(target, action),
         };
-        effects.consumed = true;
+        if !matches!(
+            binding,
+            KeyBinding::Shortcut(HostShortcut::Paste | HostShortcut::Cut)
+        ) || !matches!(effects.apply_outcome, None | Some(ApplyOutcome::Noop))
+        {
+            effects.consumed = true;
+        }
         effects
     }
 
@@ -528,6 +537,7 @@ impl CanvasEngine {
                 shortcut,
                 HostShortcut::Undo
                     | HostShortcut::Redo
+                    | HostShortcut::Cut
                     | HostShortcut::Paste
                     | HostShortcut::Duplicate
             )
@@ -543,6 +553,7 @@ impl CanvasEngine {
             HostShortcut::Paste | HostShortcut::Duplicate => {
                 self.clipboard_command(target, shortcut == HostShortcut::Duplicate)
             }
+            HostShortcut::Cut => self.cut_selection(target),
             HostShortcut::Copy => {
                 let mut effects = CanvasEffects::default();
                 if target.copy_selection(&self.selected_visible_nodes()) {

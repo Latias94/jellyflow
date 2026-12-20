@@ -227,6 +227,7 @@ impl CanvasEngine {
                         child,
                         start: sample.view_pos,
                         can_reparent,
+                        mode: selection,
                     });
                     CanvasEffects::default()
                 }
@@ -237,7 +238,7 @@ impl CanvasEngine {
                             .edge(edge)
                             .is_some_and(|edge| policy.edge_selectable(&edge)) =>
                 {
-                    self.pointer = Some(HeldPointer::EdgeClick(edge));
+                    self.pointer = Some(HeldPointer::EdgeClick(edge, selection));
                     CanvasEffects::default()
                 }
                 _ => self.controller.on_canvas_pointer_down(
@@ -361,7 +362,7 @@ impl CanvasEngine {
                     ..CanvasEffects::default()
                 };
             }
-            Some(HeldPointer::EdgeClick(_)) => {
+            Some(HeldPointer::EdgeClick(..)) => {
                 return CanvasEffects {
                     consumed: true,
                     ..CanvasEffects::default()
@@ -438,6 +439,7 @@ impl CanvasEngine {
                 child,
                 start,
                 can_reparent,
+                mode,
             } => {
                 let mut effects =
                     self.controller
@@ -446,7 +448,6 @@ impl CanvasEngine {
                     let dragging = start.distance_to(sample.view_pos)
                         >= self.profile().gestures.connection_drag_threshold_px;
                     if !dragging && hit == HitTarget::StructuralBranch(child) {
-                        let mode = self.profile().bindings.selection_mode(sample.modifiers);
                         self.view.selection.select_structural_branch(child, mode);
                     } else if dragging
                         && can_reparent
@@ -474,7 +475,7 @@ impl CanvasEngine {
                 }
                 (effects, false)
             }
-            HeldPointer::EdgeClick(_) => (CanvasEffects::default(), true),
+            HeldPointer::EdgeClick(..) => (CanvasEffects::default(), true),
             HeldPointer::Gesture(_) => self.release_machine(target, sample, ctx),
         };
         let click = if confirmed {
@@ -483,8 +484,8 @@ impl CanvasEngine {
             self.clicks.clear();
             None
         };
-        if let (Some(_), HeldPointer::EdgeClick(edge)) = (click, pointer) {
-            effects = self.select_edge(target, edge, sample);
+        if let (Some(_), HeldPointer::EdgeClick(edge, mode)) = (click, pointer) {
+            effects = self.select_edge(target, edge, sample, mode);
         }
         self.pointer = None;
         self.last_sample = Some((sample, ctx.minimap_rect));
@@ -538,6 +539,7 @@ impl CanvasEngine {
         source: &S,
         edge: crate::EdgeId,
         sample: PointerSample,
+        mode: crate::SelectionMode,
     ) -> CanvasEffects {
         let mut effects = CanvasEffects::default();
         if !source
@@ -547,10 +549,7 @@ impl CanvasEngine {
             return effects;
         }
         let before = self.view.selection.clone();
-        self.view.selection.select_edge(
-            edge,
-            self.profile().bindings.selection_mode(sample.modifiers),
-        );
+        self.view.selection.select_edge(edge, mode);
         effects.events.push(CanvasEvent::EdgeClicked {
             edge,
             view_pos: sample.view_pos,

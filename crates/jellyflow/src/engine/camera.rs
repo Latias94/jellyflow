@@ -182,7 +182,8 @@ impl CanvasEngine {
             RevealTarget::Node(id) | RevealTarget::NodeSubRect { node: id, .. } => id,
         };
         let node = source.node(id).filter(|node| !node.hidden)?;
-        let same_document = self.document == Some(source.source_id());
+        let same_document =
+            self.document == Some(source.source_id()) && self.instance == source.instance_id();
         let focus = self.view.focus_root().filter(|_| same_document);
         let mut visited = FxHashSet::default();
         let authored = (!same_document).then(|| self.view.authored_node_rect(&node));
@@ -315,12 +316,7 @@ impl CanvasEngine {
         ancestors: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
         self.sync(source);
-        let mut changed = false;
-        for (id, collapsed) in ancestors {
-            if source.node(id).is_some() {
-                changed |= self.view.set_view_collapsed(source, id, collapsed);
-            }
-        }
+        let changed = self.view.set_fold_overrides_batch(source, ancestors);
         if changed {
             self.prune_transients(source);
             self.drop_probe_dirty = true;
@@ -503,8 +499,17 @@ impl CanvasEngine {
         bookmark: &ViewportBookmark,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        self.set_focus_root(source, bookmark.focus_root);
-        self.navigate_to(bookmark.viewport, transition)
+        if self.profile().camera.constrain(bookmark.viewport).is_none()
+            || bookmark
+                .focus_root
+                .is_some_and(|id| source.node(id).is_none())
+        {
+            return CanvasEffects::default();
+        }
+        let changed = self.set_focus_root(source, bookmark.focus_root);
+        let mut effects = self.navigate_to(bookmark.viewport, transition);
+        effects.redraw |= changed;
+        effects
     }
 
     /// Returns the visible safe area, falling back to the full viewport if exhausted.

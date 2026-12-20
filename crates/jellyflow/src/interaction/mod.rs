@@ -217,6 +217,7 @@ pub(crate) struct CanvasController {
     pub profile: CanvasProfile,
     pub tool_mode: ToolMode,
     mode: InteractionMode,
+    pan_residual: [f64; 2],
     last_sample: Option<(PointerSample, ViewportTransform, u64)>,
     hovered_target: HitTarget,
     hover_changed: bool,
@@ -246,6 +247,7 @@ impl CanvasController {
             profile,
             tool_mode: ToolMode::Select,
             mode: InteractionMode::Idle,
+            pan_residual: [0.; 2],
             last_sample: None,
             hovered_target: HitTarget::Background,
             hover_changed: false,
@@ -289,7 +291,12 @@ impl CanvasController {
         self.has_drop_preview()
             || matches!(
                 self.mode,
-                InteractionMode::PendingClick { .. } | InteractionMode::CuttingEdges { .. }
+                InteractionMode::PendingClick { .. }
+                    | InteractionMode::CuttingEdges { .. }
+                    | InteractionMode::PendingMarquee { .. }
+                    | InteractionMode::Marquee { .. }
+                    | InteractionMode::PendingLasso { .. }
+                    | InteractionMode::Lassoing { .. }
             )
     }
 
@@ -506,6 +513,7 @@ impl CanvasController {
     pub fn cancel(&mut self) -> CanvasEffects {
         let redraw = !self.is_idle();
         self.mode = InteractionMode::Idle;
+        self.pan_residual = [0.; 2];
         self.last_sample = None;
         CanvasEffects {
             redraw,
@@ -594,12 +602,34 @@ impl CanvasController {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return self.idle_output();
         }
-        let Some(next) = self
-            .auto_pan_step(sample, dt_secs)
-            .and_then(|delta| self.panned_viewport(view, delta))
-        else {
+        let Some(step) = self.auto_pan_step(sample, dt_secs) else {
+            self.pan_residual = [0.; 2];
             return self.idle_output();
         };
+        let current = view.viewport;
+        let advance = |old: f32, delta: f32, residual: f64| {
+            if delta == 0. {
+                return (old, 0.);
+            }
+            let requested = f64::from(delta) / f64::from(current.zoom) + residual;
+            let new = (f64::from(old) + requested) as f32;
+            (new, requested - (f64::from(new) - f64::from(old)))
+        };
+        let (x, rx) = advance(current.pan.x, step.x, self.pan_residual[0]);
+        let (y, ry) = advance(current.pan.y, step.y, self.pan_residual[1]);
+        let Some(next) = ViewportTransform::new(CanvasPoint::new(x, y), current.zoom)
+            .and_then(|v| crate::viewport::constrain_viewport(v, self.profile.camera.constraints))
+        else {
+            self.pan_residual = [0.; 2];
+            return self.idle_output();
+        };
+        self.pan_residual = [
+            if next.pan.x == x { rx } else { 0. },
+            if next.pan.y == y { ry } else { 0. },
+        ];
+        if next == current {
+            return self.idle_output();
+        }
         view.viewport = next;
         let mut effects = self.on_pointer_move(source, view, sample, policy, validator, hits);
         effects.events.push(CanvasEvent::ViewportChanged {

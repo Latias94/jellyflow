@@ -71,6 +71,7 @@ impl CanvasView {
         if self.structural_connectors == mode && self.orientation == orientation {
             return;
         }
+        self.invalidate_emphasis();
         self.projection_dirty = true;
         self.structural_connectors = mode;
         self.orientation = orientation;

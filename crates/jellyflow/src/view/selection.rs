@@ -123,6 +123,25 @@ impl EmphasisMode {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct EmphasisCache(std::sync::RwLock<Option<EmphasisEntry>>);
+
+impl Clone for EmphasisCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug)]
+struct EmphasisEntry {
+    document: crate::GraphId,
+    instance: Option<u64>,
+    topology: Option<u64>,
+    selection: Selection,
+    mode: EmphasisMode,
+    reach: Option<std::sync::Arc<SubgraphReach>>,
+}
+
 impl CanvasView {
     /// Updates the view-scoped [`EmphasisMode`], returning `true` when it changed.
     pub fn set_emphasis_mode(&mut self, mode: EmphasisMode) -> bool {
@@ -370,6 +389,45 @@ impl CanvasView {
     /// Returns `None` when no emphasis dimming is active (`EmphasisMode::None` or empty selection).
     #[must_use]
     pub fn resolve_emphasis<S: GraphSource + ?Sized>(&self, source: &S) -> Option<SubgraphReach> {
+        self.cached_emphasis(source).as_deref().cloned()
+    }
+
+    pub(crate) fn cached_emphasis<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Option<std::sync::Arc<SubgraphReach>> {
+        if self.emphasis_mode == EmphasisMode::None {
+            return None;
+        }
+        let document = source.source_id();
+        let instance = source.instance_id();
+        let topology = source.revisions().map(|r| r.topology);
+        if let Some(entry) = self.emphasis_cache.0.read().unwrap().as_ref()
+            && entry.document == document
+            && entry.instance == instance
+            && entry.topology == topology
+            && entry.selection == self.selection
+            && entry.mode == self.emphasis_mode
+        {
+            return entry.reach.clone();
+        }
+        let reach = self.compute_emphasis(source).map(std::sync::Arc::new);
+        *self.emphasis_cache.0.write().unwrap() = Some(EmphasisEntry {
+            document,
+            instance,
+            topology,
+            selection: self.selection.clone(),
+            mode: self.emphasis_mode.clone(),
+            reach: reach.clone(),
+        });
+        reach
+    }
+
+    pub(super) fn invalidate_emphasis(&mut self) {
+        self.emphasis_cache = Default::default();
+    }
+
+    fn compute_emphasis<S: GraphSource + ?Sized>(&self, source: &S) -> Option<SubgraphReach> {
         let selection_seeds = || {
             self.selection.nodes.iter().copied().chain(
                 self.selection

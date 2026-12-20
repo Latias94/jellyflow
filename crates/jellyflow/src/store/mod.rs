@@ -166,6 +166,10 @@ pub trait GraphSource {
     /// Stable document identifier preventing stale view caches when swapping documents with
     /// matching revision counters.
     fn source_id(&self) -> GraphId;
+    /// Process-local identity of this loading of the document, if tracked.
+    fn instance_id(&self) -> Option<u64> {
+        None
+    }
 
     /// Optional split revision counters enabling `O(1)` no-op syncs and content-only fast paths.
     fn revisions(&self) -> Option<GraphRevisions>;
@@ -363,6 +367,9 @@ pub enum GraphChange {
 pub struct ChangeBatch {
     /// Document on which the command was based, when known.
     pub source_id: Option<GraphId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Runtime precondition for commands queued against a particular store loading.
+    pub expected_instance_id: Option<u64>,
     /// Topology revision the command depends on, when known.
     #[serde(alias = "base_topology_rev")]
     pub expected_topology_rev: Option<u64>,
@@ -387,6 +394,8 @@ pub struct ChangeSummary {
 pub enum CommitError {
     #[error("stale document (expected {expected}, actual {actual})")]
     StaleDocument { expected: GraphId, actual: GraphId },
+    #[error("stale document instance")]
+    StaleInstance,
     #[error(
         "stale graph revision (topology expected {expected_topology:?}, actual {actual_topology}, geometry expected {expected_geometry:?}, actual {actual_geometry})"
     )]
@@ -443,6 +452,8 @@ pub enum PasteOutcome {
         edges: Vec<EdgeId>,
     },
     Empty,
+    /// The host declined this payload. Leave native paste available.
+    Unhandled,
     Rejected(CommitError),
 }
 
@@ -468,6 +479,34 @@ pub trait GraphCommandTarget: GraphSource {
 
     fn redo(&mut self) -> bool {
         false
+    }
+
+    fn has_graph_clipboard(&self) -> bool {
+        false
+    }
+
+    /// Publish the copied nodes only after the deletion commits successfully.
+    fn cut_selection(&mut self, _batch: &ChangeBatch) -> ApplyOutcome {
+        if self.policy().is_read_only() {
+            ApplyOutcome::Rejected(CommitError::ReadOnly)
+        } else {
+            ApplyOutcome::Noop
+        }
+    }
+
+    /// Preserves rejection details for targets that support fallible duplication.
+    fn duplicate_selection_outcome(
+        &mut self,
+        nodes: &[NodeId],
+        offset: CanvasPoint,
+    ) -> PasteOutcome {
+        if self.policy().is_read_only() {
+            return PasteOutcome::Rejected(CommitError::ReadOnly);
+        }
+        match self.duplicate_selection(nodes, offset) {
+            Some((nodes, edges)) if !nodes.is_empty() => PasteOutcome::Inserted { nodes, edges },
+            _ => PasteOutcome::Empty,
+        }
     }
 
     fn copy_selection(&mut self, _nodes: &[NodeId]) -> bool {
@@ -554,6 +593,7 @@ type StoreValidator<N, E, P> = Box<
 /// use trusted maintenance methods such as [`Self::mutate`], [`Self::replace_graph`], or direct
 /// geometry setters to update their own document independently of canvas permissions.
 pub struct GraphStore<N = (), E = (), P = ()> {
+    instance_id: u64,
     graph: Graph<N, E, P>,
     index: GraphIndex,
     policy: GraphPolicy,
@@ -620,6 +660,7 @@ impl<N, E, P> GraphStore<N, E, P> {
     pub fn new(graph: Graph<N, E, P>) -> Self {
         let index = GraphIndex::rebuild(&graph);
         Self {
+            instance_id: next_instance_id(),
             graph,
             index,
             policy: GraphPolicy::default(),
@@ -766,9 +807,15 @@ impl<N, E, P> GraphStore<N, E, P> {
 
     /// Replaces the entire graph document and clears undo/redo history.
     pub fn replace_graph(&mut self, graph: Graph<N, E, P>) -> Result<(), StoreError> {
+        self.reload_graph(graph)
+    }
+
+    /// Validates a snapshot and advances all revisions and the runtime instance.
+    pub fn reload_graph(&mut self, graph: Graph<N, E, P>) -> Result<(), StoreError> {
         if let Err(errors) = graph.validate() {
             return Err(StoreError::Validation(errors.len(), errors));
         }
+        self.instance_id = next_instance_id();
         self.graph = graph;
         self.index = GraphIndex::rebuild(&self.graph);
         self.undo_stack.clear();
@@ -798,5 +845,28 @@ impl<
             return Err(StoreError::Validation(errors.len(), errors));
         }
         Ok(Self::new(graph))
+    }
+}
+
+fn next_instance_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Exposes an arbitrary graph source to the engine with all writes disabled.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct ReadOnly<S>(pub S);
+
+impl<S> ReadOnly<S> {
+    pub const fn new(source: S) -> Self {
+        Self(source)
+    }
+}
+
+impl<S: GraphSource> GraphCommandTarget for ReadOnly<S> {
+    fn apply_change_batch(&mut self, _: &ChangeBatch) -> ApplyOutcome {
+        ApplyOutcome::Rejected(CommitError::ReadOnly)
     }
 }

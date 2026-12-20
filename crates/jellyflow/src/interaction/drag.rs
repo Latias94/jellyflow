@@ -121,6 +121,7 @@ impl CanvasController {
         } else if let InteractionMode::ExternalDragging { drop_preview, .. } = &mut self.mode {
             effects.redraw |= drop_preview.take().is_some();
         }
+        self.pan_residual = [0.; 2];
         self.last_sample = None;
         effects
     }
@@ -216,6 +217,7 @@ impl CanvasController {
         let held = *drop_preview;
         let payload_id = std::mem::take(payload_id);
         self.mode = InteractionMode::Idle;
+        self.pan_residual = [0.; 2];
         self.last_sample = None;
         let mut effects = CanvasEffects {
             redraw: true,
@@ -523,9 +525,17 @@ pub(super) fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
         return Vec::new();
     }
     let mut candidate_edges = BTreeSet::new();
-    for &nid in moved_nodes {
-        source.for_each_node_edge(nid, &mut |eid| {
-            candidate_edges.insert(eid);
+    if source.index_capabilities().node_edges {
+        for &nid in moved_nodes {
+            source.for_each_node_edge(nid, &mut |eid| {
+                candidate_edges.insert(eid);
+            });
+        }
+    } else {
+        source.for_each_edge(&mut |edge| {
+            if moved_nodes.contains(&edge.source) && moved_nodes.contains(&edge.target) {
+                candidate_edges.insert(edge.id);
+            }
         });
     }
     let mut changes = Vec::new();
@@ -603,5 +613,72 @@ mod tests {
         let mut store = GraphStore::new(graph);
         store.apply_changes(&changes).unwrap();
         store.graph().validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod unindexed_tests {
+    use crate::*;
+    struct Source {
+        graph: Graph,
+        scans: std::cell::Cell<usize>,
+    }
+    impl GraphSource for Source {
+        fn source_id(&self) -> GraphId {
+            self.graph.id
+        }
+        fn revisions(&self) -> Option<GraphRevisions> {
+            None
+        }
+        fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+            self.graph.node(id)
+        }
+        fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
+            self.graph.edge(id)
+        }
+        fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+            self.graph.for_each_node(f)
+        }
+        fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
+            self.scans.set(self.scans.get() + 1);
+            self.graph.for_each_edge(f)
+        }
+    }
+
+    #[test]
+    fn unindexed_drag_scans_once_and_non_clone_source_can_drive_read_only_engine() {
+        let mut graph = Graph::new();
+        let nodes: Vec<_> = (0..100)
+            .map(|i| graph.add_node(Node::new("node", CanvasPoint::new(i as f32 * 200., 0.), ())))
+            .collect();
+        let route = EdgeRoute::orthogonal().with_center(Some(CanvasPoint::new(180., 50.)));
+        graph.add_edge(Edge::between_nodes(nodes[0], nodes[1]).with_route(route));
+        let mut source = ReadOnly::new(Source {
+            graph,
+            scans: Default::default(),
+        });
+        let changes = super::shifted_bent_edge_changes(
+            &source,
+            &nodes.into_iter().collect(),
+            CanvasPoint::new(10., 0.),
+        );
+        assert_eq!(source.0.scans.get(), 1);
+        assert_eq!(changes.len(), 1);
+        let mut engine = CanvasEngine::default();
+        let mount = engine.begin_frame(&source, ViewSize::new(600., 500.));
+        assert!(
+            !engine
+                .finish_frame(&source, mount, [])
+                .foreground_nodes
+                .is_empty()
+        );
+        assert_eq!(
+            engine.command(&mut source, changes),
+            ApplyOutcome::Rejected(CommitError::ReadOnly)
+        );
+        assert_eq!(
+            source.paste_clipboard(CanvasPoint::default()),
+            PasteOutcome::Rejected(CommitError::ReadOnly)
+        );
     }
 }

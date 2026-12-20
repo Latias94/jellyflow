@@ -604,11 +604,20 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     let config = profile.connection;
     let acquire = config.acquire_radius_px.max(0.0);
     let release = config.release_radius_px.max(acquire);
-    let show_ports = profile
-        .scene
-        .layout_options(sample.viewport_size)
-        .resolve_lod(view.viewport.zoom)
-        != NodeLod::Overview;
+    let shows_ports = |id| {
+        hit_plan.map_or_else(
+            || {
+                let options = profile.scene.layout_options(sample.viewport_size);
+                options.item_lod(
+                    view,
+                    id,
+                    options.resolve_lod(view.viewport.zoom),
+                    view.selection().nodes.contains(&id),
+                ) != NodeLod::Overview
+            },
+            |plan| plan.shows_ports(view, id),
+        )
+    };
     let live = hit_plan.and_then(|plan| plan.live_node_overrides(source.source_id()));
     let node_rect = |node| match live.and_then(|rects| rects.get(&node)) {
         Some(rect) => *rect,
@@ -619,7 +628,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     // 1. Sticky hysteresis for previous valid target.
     if let Some(prev) = previous_valid_target {
         let still_within = if let Some(pid) = prev.anchor.port_id() {
-            if !show_ports {
+            if !shows_ports(prev.node) {
                 false
             } else if let Some(overrides) = live {
                 source
@@ -659,14 +668,14 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
 
     // 2. Try typed ports near pointer first.
     let from_port = from.anchor.port_id();
-    let candidates = if !show_ports {
-        Vec::new()
-    } else if let Some(overrides) = live {
+    let candidates = if let Some(overrides) = live {
         view.live_ports_near(source, pointer, acquire, overrides, |p| {
-            Some(p.id) != from_port
+            Some(p.id) != from_port && shows_ports(p.node)
         })
     } else {
-        view.ports_near(source, pointer, acquire, |p| Some(p.id) != from_port)
+        view.ports_near(source, pointer, acquire, |p| {
+            Some(p.id) != from_port && shows_ports(p.node)
+        })
     };
     let mut first_rejected = None;
     for (pid, _) in candidates {

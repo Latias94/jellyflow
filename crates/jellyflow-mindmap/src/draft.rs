@@ -379,6 +379,9 @@ impl GraphSource for Draft<'_> {
     fn source_id(&self) -> GraphId {
         self.base.source_id()
     }
+    fn instance_id(&self) -> Option<u64> {
+        self.base.instance_id()
+    }
     fn revisions(&self) -> Option<GraphRevisions> {
         None
     }
