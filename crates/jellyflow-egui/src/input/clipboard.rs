@@ -1,126 +1,88 @@
 use egui::{Context, Event, Id, Key};
-use jellyflow::{GraphId, HostShortcut, InputBindings, KeyBinding};
+use jellyflow::{HostShortcut, InputBindings, KeyBinding};
 
 use super::{CanvasOwner, key_sample};
 
 #[derive(Clone, Copy)]
 pub(super) enum PasteAction {
-    Press(Option<CanvasOwner>),
-    Echo(Option<CanvasOwner>),
+    Press,
+    Echo,
 }
 
+// A cancelled gesture still owns its release and any native payload in that
+// batch. In particular, losing focus and then regaining it cannot revive it.
 #[derive(Clone, Copy)]
-enum PasteGesture {
-    Key(Option<CanvasOwner>),
-    Clipboard {
-        owner: Option<CanvasOwner>,
-        pass: u64,
-        via_command: bool,
-    },
-}
-
-impl PasteGesture {
-    fn owner(self) -> Option<CanvasOwner> {
-        match self {
-            Self::Key(owner) | Self::Clipboard { owner, .. } => owner,
-        }
-    }
+struct Gesture {
+    owner: Option<CanvasOwner>,
+    delivered: bool,
 }
 
 #[derive(Clone, Default)]
 struct PasteScope {
     pass: Option<u64>,
-    gesture: Option<PasteGesture>,
-    orphaned_release: bool,
-    // The outer option tracks the modifier chord. Its owner is absent for native widgets.
+    focus: Option<CanvasOwner>,
+    gesture: Option<Gesture>,
+    // Outer option records the Command chord, even if its owner was lost.
     command_owner: Option<Option<CanvasOwner>>,
-    actions: Vec<Option<PasteAction>>,
+    orphaned_release: bool,
+    cancelled_payload: bool,
 }
 
 impl PasteScope {
+    fn set_focus(&mut self, focus: Option<CanvasOwner>) {
+        if self.focus != focus {
+            if let Some(gesture) = &mut self.gesture {
+                // A real pending shortcut may still receive its native payload
+                // after V-up. A plain V or an IME-owned key has no such debt.
+                self.cancelled_payload |= gesture.owner.is_some() && !gesture.delivered;
+                gesture.owner = None;
+            }
+            if self.command_owner.is_some() {
+                self.command_owner = Some(None);
+            }
+            self.focus = focus;
+        }
+    }
+
     fn observe(
         &mut self,
-        pass: u64,
         events: &[Event],
         focus: Option<CanvasOwner>,
-        stable_focus: bool,
-        window_focused: bool,
         bindings: InputBindings,
-    ) {
-        self.pass = Some(pass);
-        self.actions.clear();
-        if !window_focused {
-            self.command_owner = None;
-            self.orphaned_release |= self.gesture.take().is_some();
-            for event in events.iter().filter(|event| is_paste_event(event)) {
-                if let Event::Key { pressed, .. } = event {
-                    self.orphaned_release = *pressed;
-                }
-                self.actions.push(None);
-            }
-            return;
-        }
-        // Some backends report V-up before delivering the native clipboard in
-        // the same pass. Never fall back to graph data ahead of that content.
+        composing: bool,
+    ) -> Vec<Option<PasteAction>> {
+        let stable_focus = focus == self.focus;
+        self.set_focus(focus);
+        let eligible = focus.filter(|_| !composing);
         let has_external = events.iter().any(|event| {
             matches!(event, Event::PasteImage(_))
                 || matches!(event, Event::Paste(text) if !text.is_empty())
         });
-        let mut native_pending = events
-            .iter()
-            .filter(|e| matches!(e, Event::Paste(_) | Event::PasteImage(_)))
-            .count();
+        let mut pending = events.iter().filter(|event| is_payload(event)).count();
+        let mut released = None;
+        let mut delivered_here = false;
+        let mut actions = Vec::new();
         for event in events {
             let key_paste = || {
                 key_sample(event).and_then(|sample| bindings.resolve(sample.with_pressed(true)))
                     == Some(KeyBinding::Shortcut(HostShortcut::Paste))
             };
-            let action = match event {
-                Event::ModifiersChanged(mods) if mods.command => {
-                    if self.command_owner.is_none()
-                        && matches!(
-                            self.gesture,
-                            Some(PasteGesture::Clipboard {
-                                via_command: false,
-                                ..
-                            })
-                        )
-                    {
-                        self.gesture = None;
-                    }
-                    self.command_owner.get_or_insert(focus);
-                    continue;
-                }
-                Event::ModifiersChanged(_) => {
-                    self.command_owner = None;
-                    continue;
-                }
-                Event::Key {
-                    key: Key::V,
-                    pressed: false,
-                    ..
-                } => {
-                    let gesture = self.gesture.take();
-                    let orphan = std::mem::take(&mut self.orphaned_release);
-                    let owner = if let Some(owner) = &mut self.command_owner {
-                        // A release bounds the next V press even if Command is still held.
-                        std::mem::replace(owner, focus)
-                    } else {
-                        focus.filter(|_| stable_focus)
-                    };
-                    // winit can omit the key-down entirely when the OS clipboard is empty.
-                    let owner = match gesture {
-                        Some(PasteGesture::Key(owner)) => owner,
-                        None if cfg!(not(target_arch = "wasm32")) && !orphan && key_paste() => {
-                            owner
+            let (owner, action) = match event {
+                Event::ModifiersChanged(mods) => {
+                    if mods.command {
+                        if self.command_owner.is_none() {
+                            if self.gesture.is_some_and(|g| g.delivered) {
+                                self.gesture = None;
+                            }
+                            if self.gesture.is_none() {
+                                self.cancelled_payload = false;
+                            }
                         }
-                        _ => None,
-                    };
-                    if native_pending > 0 {
-                        Some(PasteAction::Echo(owner))
+                        self.command_owner.get_or_insert(eligible);
                     } else {
-                        Some(PasteAction::Press(owner))
+                        self.command_owner = None;
                     }
+                    continue;
                 }
                 Event::Key {
                     key: Key::V,
@@ -130,65 +92,99 @@ impl PasteScope {
                 } => {
                     if !repeat {
                         self.orphaned_release = false;
-                    }
-                    if !key_paste() {
-                        if !repeat && self.gesture.is_none() {
-                            self.gesture = Some(PasteGesture::Key(None));
+                        self.cancelled_payload = false;
+                        released = None;
+                        if !(delivered_here
+                            || self.command_owner.is_some()
+                                && self.gesture.is_some_and(|g| g.delivered))
+                        {
+                            self.gesture = Some(Gesture {
+                                owner: eligible.filter(|_| key_paste()),
+                                delivered: false,
+                            });
                         }
-                        None
-                    } else if *repeat {
-                        Some(PasteAction::Echo(
-                            self.gesture.and_then(PasteGesture::owner),
-                        ))
-                    } else if let Some(PasteGesture::Clipboard {
-                        owner,
-                        pass: seen,
-                        via_command,
-                    }) = self.gesture
-                        && (seen == pass || via_command)
-                    {
-                        Some(PasteAction::Echo(owner))
-                    } else {
-                        // Native contents may follow on a later pass. Only fall back to
-                        // the graph on release if no clipboard event arrived.
-                        self.gesture = Some(PasteGesture::Key(focus));
-                        Some(PasteAction::Echo(focus))
                     }
+                    (self.gesture.and_then(|g| g.owner), PasteAction::Echo)
+                }
+                Event::Key {
+                    key: Key::V,
+                    pressed: false,
+                    ..
+                } => {
+                    let chord = self
+                        .command_owner
+                        .as_mut()
+                        .map(|o| std::mem::replace(o, eligible));
+                    let orphan = std::mem::take(&mut self.orphaned_release);
+                    // egui-winit omits V-down for an empty system clipboard.
+                    let gesture =
+                        self.gesture.take().unwrap_or_else(|| Gesture {
+                            owner: chord.unwrap_or(eligible.filter(|_| stable_focus)).filter(
+                                |_| cfg!(not(target_arch = "wasm32")) && !orphan && key_paste(),
+                            ),
+                            delivered: false,
+                        });
+                    delivered_here = false;
+                    released = Some(gesture.owner);
+                    // Keep a cancelled owner's identity through the full batch.
+                    // If the OS payload is delayed, discard it on arrival instead.
+                    self.cancelled_payload &= pending == 0;
+                    let action = if gesture.delivered || pending > 0 {
+                        PasteAction::Echo
+                    } else {
+                        PasteAction::Press
+                    };
+                    (gesture.owner, action)
                 }
                 Event::Paste(_) | Event::PasteImage(_) => {
-                    native_pending -= 1;
-                    let owner = match self.gesture {
-                        Some(PasteGesture::Key(owner)) => owner,
-                        Some(PasteGesture::Clipboard {
-                            owner,
-                            via_command: true,
-                            ..
-                        }) if self.command_owner.is_some() => owner,
-                        _ => focus,
-                    };
-                    self.gesture = Some(PasteGesture::Clipboard {
-                        owner,
-                        pass,
-                        via_command: self.command_owner.is_some(),
-                    });
-                    if has_external && matches!(event, Event::Paste(text) if text.is_empty()) {
-                        Some(PasteAction::Echo(owner))
+                    pending -= 1;
+                    let owner = if let Some(owner) = released {
+                        owner
+                    } else if self.gesture.is_none() && std::mem::take(&mut self.cancelled_payload)
+                    {
+                        released = Some(None);
+                        None
                     } else {
-                        Some(PasteAction::Press(owner))
-                    }
+                        let owner = match self.gesture {
+                            Some(g)
+                                if !g.delivered
+                                    || delivered_here
+                                    || self.command_owner.is_some() =>
+                            {
+                                g.owner
+                            }
+                            _ => self.command_owner.unwrap_or(eligible),
+                        };
+                        self.cancelled_payload = false;
+                        self.gesture = Some(Gesture {
+                            owner,
+                            delivered: true,
+                        });
+                        delivered_here = true;
+                        owner
+                    };
+                    let action = if has_external && matches!(event, Event::Paste(s) if s.is_empty())
+                    {
+                        PasteAction::Echo
+                    } else {
+                        PasteAction::Press
+                    };
+                    (owner, action)
                 }
                 _ => continue,
             };
-            self.actions.push(action);
+            actions.push((owner.is_some() && owner == eligible).then_some(action));
         }
+        actions
     }
 }
 
+fn is_payload(event: &Event) -> bool {
+    matches!(event, Event::Paste(_) | Event::PasteImage(_))
+}
+
 fn is_paste_event(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Key { key: Key::V, .. } | Event::Paste(_) | Event::PasteImage(_)
-    )
+    matches!(event, Event::Key { key: Key::V, .. }) || is_payload(event)
 }
 
 pub(super) fn paste_actions(
@@ -197,53 +193,41 @@ pub(super) fn paste_actions(
     events: &[Event],
     bindings: InputBindings,
     window_focused: bool,
+    composing: bool,
 ) -> Vec<(usize, PasteAction)> {
-    let scope_id = Id::unique(("jellyflow-paste", ctx.viewport_id()));
+    let id = Id::unique(("jellyflow-paste", ctx.viewport_id()));
     let pass = ctx.cumulative_pass_nr();
-    let (widget, had_focus) = ctx.memory(|memory| {
-        let widget = memory.focused().filter(|_| window_focused);
-        (
-            widget,
-            widget.is_some_and(|id| memory.had_focus_last_frame(id)),
-        )
-    });
-    let (mut scope, focus, stable_focus) = ctx.data_mut(|data| {
-        let previous =
-            widget.and_then(|id| data.get_temp::<(GraphId, Option<u64>)>(scope_id.with(id)));
-        let mut scope = data.get_temp::<PasteScope>(scope_id).unwrap_or_default();
-        let cached = data.get_temp::<(GraphId, Option<u64>)>(scope_id.with(canvas.widget));
-        if cached.is_some_and(|doc| doc != canvas.document) {
-            if scope
-                .gesture
-                .and_then(PasteGesture::owner)
-                .is_some_and(|owner| owner.widget == canvas.widget)
-            {
-                scope.gesture = None;
-                scope.orphaned_release = true;
-            }
-            if scope
-                .command_owner
-                .flatten()
-                .is_some_and(|owner| owner.widget == canvas.widget)
-            {
-                scope.command_owner = Some(None);
-            }
+    let widget = ctx.memory(|m| m.focused());
+    let mut scope = ctx
+        .data(|data| data.get_temp::<PasteScope>(id))
+        .unwrap_or_default();
+    if !window_focused {
+        scope.orphaned_release |= scope.gesture.take().is_some();
+        scope.command_owner = None;
+        scope.cancelled_payload = false;
+        scope.focus = None;
+        ctx.data_mut(|data| data.insert_temp(id, scope));
+        return Vec::new();
+    }
+    // Only the focused canvas knows its current document, bindings and IME state.
+    if widget.is_some_and(|id| id != canvas.widget) {
+        if scope
+            .focus
+            .is_some_and(|owner| owner.widget == canvas.widget)
+        {
+            scope.set_focus(None);
+            ctx.data_mut(|data| data.insert_temp(id, scope));
         }
-        data.insert_temp(scope_id.with(canvas.widget), canvas.document);
-        let focus = widget.and_then(|widget| {
-            let document = data.get_temp::<(GraphId, Option<u64>)>(scope_id.with(widget))?;
-            Some(CanvasOwner { widget, document })
-        });
-        let stable_focus = had_focus && focus.is_some_and(|owner| Some(owner.document) == previous);
-        (scope, focus, stable_focus)
-    });
-    let new_pass = scope.pass != Some(pass);
+        return Vec::new();
+    }
+    if scope.pass == Some(pass) {
+        return Vec::new();
+    }
+    scope.pass = Some(pass);
     let actions = ctx.input(|input| {
+        // Observe raw releases even if another widget consumed them.
         let raw = &input.raw.events;
-        if new_pass {
-            // Native events remain visible here even if a sibling widget consumed them.
-            scope.observe(pass, raw, focus, stable_focus, window_focused, bindings);
-        }
+        let actions = scope.observe(raw, widget.map(|_| canvas), bindings, composing);
         let mut available = events
             .iter()
             .enumerate()
@@ -251,13 +235,13 @@ pub(super) fn paste_actions(
             .peekable();
         raw.iter()
             .filter(|event| is_paste_event(event))
-            .zip(&scope.actions)
-            .filter_map(|(event, &action)| {
+            .zip(actions)
+            .filter_map(|(event, action)| {
                 let (index, _) = available.next_if(|(_, available)| *available == event)?;
                 Some((index, action?))
             })
             .collect()
     });
-    ctx.data_mut(|data| data.insert_temp(scope_id, scope));
+    ctx.data_mut(|data| data.insert_temp(id, scope));
     actions
 }

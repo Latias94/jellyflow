@@ -6,10 +6,10 @@ use egui::{
 };
 use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
-    DropCommitOutcome, DropIntent, ExternalDragInput, FocusEffect, GraphChange, GraphCommandTarget,
-    GraphId, HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState,
-    PinchSample, PointerButton, PointerCaptureEffect, PointerSample, ToolMode, ViewDelta,
-    ViewportTransform, WheelSample, pan_viewport,
+    DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput, FocusEffect, GraphChange,
+    GraphCommandTarget, HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey,
+    ModifiersState, PinchSample, PointerButton, PointerCaptureEffect, PointerSample, ToolMode,
+    ViewDelta, ViewportTransform, WheelSample, pan_viewport,
 };
 
 use crate::{ExternalDragPayload, FlowCanvasCallbacks, paint::Projection};
@@ -140,29 +140,33 @@ fn consume(ctx: &Context, event: &Event) {
 struct WidgetRegion {
     rect: Rect,
     id: Option<Id>,
-    text: bool,
+    text_node: Option<jellyflow::NodeId>,
 }
 
 #[derive(Default)]
 pub(crate) struct WidgetRegions(Vec<WidgetRegion>);
 
 impl WidgetRegions {
-    pub fn push(&mut self, rect: Rect, id: Option<Id>, text: bool) {
+    pub fn push(&mut self, rect: Rect, id: Option<Id>, text_node: Option<jellyflow::NodeId>) {
         if rect.is_positive() {
-            self.0.push(WidgetRegion { rect, id, text });
+            self.0.push(WidgetRegion {
+                rect,
+                id,
+                text_node,
+            });
         }
     }
 
     pub fn extend_clipped(&mut self, other: Self, clip: Rect) {
         for region in other.0 {
-            self.push(region.rect.intersect(clip), region.id, region.text);
+            self.push(region.rect.intersect(clip), region.id, region.text_node);
         }
     }
 
-    fn hit(&self, ctx: &Context, pos: Pos2) -> (bool, bool) {
+    fn hit(&self, ctx: &Context, pos: Pos2) -> (bool, Option<jellyflow::NodeId>) {
         ctx.interaction_snapshot(|snapshot| {
             let mut interactive = false;
-            let mut text = false;
+            let mut text = None;
             for region in &self.0 {
                 if region.rect.contains(pos)
                     || region.id.is_some_and(|id| {
@@ -172,11 +176,22 @@ impl WidgetRegions {
                             || snapshot.hovered.contains(&id)
                     })
                 {
-                    interactive |= !region.text;
-                    text |= region.text;
+                    if let Some(node) = region.text_node {
+                        text = Some(node);
+                    } else {
+                        interactive = true;
+                    }
                 }
             }
             (interactive, text)
+        })
+    }
+
+    fn owns_selection_at(&self, ctx: &Context, pos: Pos2) -> bool {
+        let key = selection_key(ctx);
+        let owner = ctx.data(|data| data.get_temp::<Id>(key));
+        self.0.iter().any(|region| {
+            region.text_node.is_some() && region.id == owner && region.rect.contains(pos)
         })
     }
 
@@ -193,7 +208,7 @@ struct DragPayload {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CanvasOwner {
     widget: Id,
-    document: (GraphId, Option<u64>),
+    document: DocumentKey,
 }
 
 fn touch_owner(
@@ -228,6 +243,8 @@ pub(crate) struct NativeInput {
     had_focus: bool,
     ime_active: bool,
     copy_key: bool,
+    cut_key: bool,
+    graph_clipboard_marker: Option<(DocumentKey, String)>,
     suppress_text: bool,
 }
 
@@ -254,14 +271,50 @@ fn selection_key(ctx: &Context) -> Id {
     Id::unique(("jellyflow-text-origin", ctx.viewport_id()))
 }
 
+// Match LabelSelectionState's end-of-pass cleanup, after every sibling had a
+// chance to consume Escape. Its public has_selection() spans all viewports.
+#[derive(Default)]
+struct SelectionCleanup;
+
+impl egui::Plugin for SelectionCleanup {
+    fn debug_name(&self) -> &'static str {
+        "Jellyflow text selection"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        let key = selection_key(ctx);
+        let (escape, pressed) =
+            ctx.input(|i| (i.key_pressed(Key::Escape), i.pointer.any_pressed()));
+        if escape || pressed {
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|data| {
+                if escape || data.get_temp::<u64>(key.with("hover")) != Some(pass) {
+                    data.remove::<Id>(key);
+                }
+            });
+        }
+    }
+}
+
 pub(crate) fn track_selection(response: &Response) {
-    // A plain click is not a range. In particular, a selection in another
-    // viewport must never turn a local click into a native clipboard owner.
-    if response.dragged() || response.double_clicked() || response.triple_clicked() {
-        let key = selection_key(&response.ctx);
-        response
-            .ctx
-            .data_mut(|data| data.insert_temp(key, response.id));
+    let ctx = &response.ctx;
+    let key = selection_key(ctx);
+    if response.hovered() && ctx.input(|i| i.pointer.any_pressed()) {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|data| data.insert_temp(key.with("hover"), pass));
+    }
+    // A plain click is not a range, even if another viewport owns one.
+    if response.dragged()
+        || response.drag_stopped()
+        || response.double_clicked()
+        || response.triple_clicked()
+        || (response.clicked()
+            && ctx.input(|i| i.modifiers.shift)
+            && ctx.plugin::<LabelSelectionState>().lock().has_selection())
+    {
+        ctx.plugin_or_default::<SelectionCleanup>();
+        ctx.data_mut(|data| data.insert_temp(key, response.id));
     }
 }
 
@@ -273,7 +326,7 @@ impl NativeInput {
             self.widgets
                 .0
                 .iter()
-                .any(|region| region.text && region.id == Some(id))
+                .any(|region| region.text_node.is_some() && region.id == Some(id))
         }) && ctx.plugin::<LabelSelectionState>().lock().has_selection()
     }
 
@@ -305,6 +358,11 @@ impl NativeInput {
             }
         });
         self.widgets = WidgetRegions::default();
+        self.graph_clipboard_marker = None;
+        self.reset_window(response);
+    }
+
+    fn reset_window(&mut self, response: &Response) {
         self.ime_active = false;
         self.had_focus = false;
         self.last_modifiers = None;
@@ -313,6 +371,7 @@ impl NativeInput {
         self.external = None;
         self.cancel_external = false;
         self.copy_key = false;
+        self.cut_key = false;
     }
 
     fn reset_capture(&mut self, response: &Response) {
@@ -372,7 +431,7 @@ impl NativeInput {
             .map_or(0.0, |previous| (now - previous).clamp(0.0, 0.1) as f32);
         // Invalidate a previous origin once per press, including presses in
         // non-canvas labels. A sibling can already have registered this pass.
-        if ctx.input(|i| i.pointer.primary_pressed()) {
+        if ctx.input(|i| i.pointer.primary_pressed() && !i.modifiers.shift) {
             let key = selection_key(ctx);
             let pass = ctx.cumulative_pass_nr();
             ctx.data_mut(|data| {
@@ -387,7 +446,7 @@ impl NativeInput {
         frame.effects.focused = focused;
         let canvas = CanvasOwner {
             widget: response.id,
-            document: (frame.target.source_id(), frame.target.instance_id()),
+            document: frame.target.document_key(),
         };
         let paste = paste_actions(
             ctx,
@@ -395,12 +454,13 @@ impl NativeInput {
             &events,
             frame.engine.profile().bindings,
             frame.effects.focused,
+            frame.composing,
         );
         if !frame.effects.focused {
             touch_owner(ctx, canvas, any_touches, false);
             frame.send(CanvasInput::FocusLost, InputContext::default());
             frame.send(CanvasInput::PointerLeave, InputContext::default());
-            self.reset_document(response);
+            self.reset_window(response);
             response.surrender_focus();
             frame.effects.hover_pos = None;
             return frame.effects;
@@ -497,59 +557,31 @@ impl NativeInput {
                 }
                 response.request_focus();
             }
-            let start = frame.effects.events.len();
-            let delta = touch.translation_delta;
-            if delta.length_sq() > 1e-4
-                && let Some(viewport) = pan_viewport(
-                    frame.engine.viewport(),
-                    ViewDelta::new(delta.x, delta.y),
-                    frame.engine.profile().camera.constraints,
-                )
-            {
-                let mut effects = frame.engine.set_viewport(viewport);
-                for event in &mut effects.events {
-                    if let CanvasEvent::ViewportChanged { origin, .. } = event {
-                        *origin = jellyflow::ChangeOrigin::User;
-                    }
-                }
-                frame.collect_with_debounce(effects, true);
-            }
-            frame.send(
-                CanvasInput::Pinch(PinchSample::new(
-                    projection.local(touch.center_pos),
-                    touch.zoom_delta,
-                    projection.size(),
-                )),
-                InputContext::default(),
-            );
-            // Translation and anchored zoom describe one native gesture sample.
-            let changes = &frame.effects.events[start..];
-            if matches!(
-                changes,
-                [
-                    CanvasEvent::ViewportChanged { .. },
-                    CanvasEvent::ViewportChanged { .. }
-                ]
-            ) {
-                frame.effects.events.remove(start);
-            }
+            frame.pan_and_zoom(touch.center_pos, touch.translation_delta, touch.zoom_delta);
         } else if touch_owner.is_none() && touch.is_none() && self.external.is_some() {
             self.handle_external(&mut frame, &events, pointer, mods_state);
         } else if touch_owner.is_none() && touch.is_none() {
-            self.handle_events(&mut frame, &events, &paste, canvas, pointer, mods_state);
+            self.handle_events(&mut frame, &events, &paste, pointer, mods_state);
             if let Some(pos) = hover_pos.filter(|&pos| frame.contains(pos)) {
                 let (interactive, _) = self.widgets.hit(ctx, pos);
                 // Text arbitration is shared with primary press in CanvasEngine.
                 frame.effects.yields_cursor = interactive;
                 if (zoom - 1.0).abs() > 1e-4 {
-                    frame.send(
-                        CanvasInput::Pinch(PinchSample::new(
-                            projection.local(pos),
-                            zoom,
-                            projection.size(),
-                        )),
-                        InputContext::default(),
-                    );
+                    let blocked = frame.engine.tool_mode() == ToolMode::Passthrough
+                        || frame.engine.hit_plan().is_some_and(|plan| {
+                            matches!(
+                                plan.pick(frame.engine.view(), frame.target, projection.local(pos)),
+                                jellyflow::HitTarget::MiniMap | jellyflow::HitTarget::Overlay(_)
+                            )
+                        });
+                    let delta = if interactive || blocked {
+                        egui::Vec2::ZERO
+                    } else {
+                        scroll
+                    };
+                    if frame.pan_and_zoom(pos, delta, zoom) {
+                        ctx.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+                    }
                 } else if scroll.length_sq() > 1e-4 && !interactive {
                     let sample = WheelSample::new(
                         projection.local(pos),
@@ -592,17 +624,20 @@ impl NativeInput {
         frame: &mut Dispatch<'_, '_, T>,
         events: &[Event],
         paste: &[(usize, PasteAction)],
-        canvas: CanvasOwner,
         pointer: Option<Pos2>,
         mods: ModifiersState,
     ) {
         let ctx = &frame.response.ctx;
         let bindings = frame.engine.profile().bindings;
-        let has_copy_key = events.iter().any(|event| {
-            matches!(event, Event::Key { .. })
-                && key_sample(event).and_then(|sample| bindings.resolve(sample))
-                    == Some(KeyBinding::Shortcut(HostShortcut::Copy))
-        });
+        let has_key = |shortcut| {
+            events.iter().any(|event| {
+                matches!(event, Event::Key { .. })
+                    && key_sample(event).and_then(|sample| bindings.resolve(sample))
+                        == Some(KeyBinding::Shortcut(shortcut))
+            })
+        };
+        let has_copy_key = has_key(HostShortcut::Copy);
+        let has_cut_key = has_key(HostShortcut::Cut);
         let mut paste = paste.iter().copied().peekable();
         let mut processed_hover = false;
         for (index, event) in events.iter().enumerate() {
@@ -612,10 +647,12 @@ impl NativeInput {
                     && frame.response.has_focus()
                 {
                     match action {
-                        PasteAction::Press(Some(owner)) if owner == canvas => frame.paste(event),
-                        PasteAction::Echo(Some(owner))
-                            if owner == canvas
-                                && frame.engine.editing_node().is_none()
+                        PasteAction::Press => {
+                            let selection = self.has_text_selection(ctx);
+                            frame.paste(event, &mut self.graph_clipboard_marker, selection);
+                        }
+                        PasteAction::Echo
+                            if frame.engine.editing_node().is_none()
                                 && frame.engine.tool_mode() != ToolMode::Passthrough =>
                         {
                             consume(ctx, event);
@@ -653,6 +690,21 @@ impl NativeInput {
                             .dragged_id()
                             .is_none_or(|id| id == frame.response.id || self.widgets.owns(id))
                     {
+                        // An existing label range takes precedence over Shift's
+                        // additive card selection in SelectWhenSelected mode.
+                        if button == PointerButton::Left
+                            && mods.shift
+                            && context.has_text_selection
+                            && context.over_selectable_text
+                            && !context.over_interactive_child
+                            && self.widgets.owns_selection_at(ctx, pos)
+                            && frame.engine.profile().text
+                                == jellyflow::TextDragPolicy::SelectWhenSelected
+                            && frame.engine.tool_mode() == ToolMode::Select
+                        {
+                            frame.response.request_focus();
+                            continue;
+                        }
                         frame.send(CanvasInput::PointerDown(sample), context);
                         if frame.engine.captured_button().is_some() {
                             self.captured_minimap = button == PointerButton::Left
@@ -678,8 +730,15 @@ impl NativeInput {
                     self.reset_capture(frame.response);
                     processed_hover = true;
                 }
+                // Cancelled and unowned payloads must never fall through to
+                // the core's key-only graph paste shortcut.
+                Event::Paste(_) | Event::PasteImage(_) | Event::Key { key: Key::V, .. } => {}
                 _ if frame.response.has_focus() => {
-                    let duplicate = (has_copy_key || self.copy_key) && matches!(event, Event::Copy);
+                    let duplicate = match event {
+                        Event::Copy => has_copy_key || self.copy_key,
+                        Event::Cut => has_cut_key || self.cut_key,
+                        _ => false,
+                    };
                     self.handle_key(frame, event, duplicate);
                 }
                 _ => {}
@@ -699,6 +758,7 @@ impl NativeInput {
         }
         self.reset_capture(frame.response);
         self.copy_key = false;
+        self.cut_key = false;
         self.had_focus = false;
     }
 
@@ -714,8 +774,13 @@ impl NativeInput {
         };
         let bindings = frame.engine.profile().bindings;
         let copy = Some(KeyBinding::Shortcut(HostShortcut::Copy));
-        if !sample.pressed && sample.key == LogicalKey::Char('c') {
-            self.copy_key = false;
+        let cut = Some(KeyBinding::Shortcut(HostShortcut::Cut));
+        if !sample.pressed {
+            match sample.key {
+                LogicalKey::Char('c') => self.copy_key = false,
+                LogicalKey::Char('x') => self.cut_key = false,
+                _ => {}
+            }
         }
         // Let a held space-pan end, but leave composition keys for the native editor.
         if sample.composing && (sample.pressed || sample.key != LogicalKey::Space) {
@@ -724,28 +789,27 @@ impl NativeInput {
         let binding = bindings.resolve(sample);
         let context = self.context_at_focus(frame);
         let ctx = &frame.response.ctx;
-        if context.has_text_selection {
-            if binding == copy || binding == Some(KeyBinding::Shortcut(HostShortcut::Cut)) {
-                return;
-            }
-            if sample.pressed
-                && sample.key == LogicalKey::Escape
-                && frame.engine.editing_node().is_none()
-            {
-                // Leave Escape for egui's end-of-pass handler, which clears just
-                // this viewport. The public clear_selection clears every viewport.
-                let key = selection_key(ctx);
-                ctx.data_mut(|data| data.remove::<Id>(key));
-                return;
-            }
+        if context.has_text_selection && (binding == copy || binding == cut) {
+            return;
         }
+        let start = frame.effects.events.len();
         if clipboard_echo
             && frame.engine.editing_node().is_none()
             && frame.engine.tool_mode() != ToolMode::Passthrough
         {
             consume(ctx, event);
         } else if frame.send(CanvasInput::Key(sample), context) {
-            self.copy_key |= matches!(event, Event::Key { pressed: true, .. }) && binding == copy;
+            if matches!(event, Event::Key { pressed: true, .. }) {
+                self.copy_key |= binding == copy;
+                self.cut_key |= binding == cut;
+            }
+            if frame.effects.events[start..].contains(&CanvasEvent::ClipboardCopied) {
+                // Empty strings may never round-trip through a native clipboard.
+                // Only the canvas that issued this marker can redeem it.
+                let token = format!("jellyflow:clipboard:{}", jellyflow::GraphId::new());
+                ctx.copy_text(token.clone());
+                self.graph_clipboard_marker = Some((frame.target.document_key(), token));
+            }
             consume(ctx, event);
         }
     }
@@ -883,7 +947,14 @@ impl NativeInput {
         let mut context = self.context_at_focus(frame);
         let (interactive, text) = self.widgets.hit(&frame.response.ctx, pos);
         context.over_interactive_child = interactive;
-        context.over_selectable_text = text;
+        // A higher card can be entirely painter-drawn, with no egui widget to
+        // intercept presses on the label behind it. Respect the core's z-order.
+        context.over_selectable_text = text.is_some_and(|node| {
+            frame.engine.hit_plan().is_none_or(|plan| {
+                !matches!(plan.pick(frame.engine.view(), frame.target, frame.projection.local(pos)),
+                    jellyflow::HitTarget::Node(top) if top != node)
+            })
+        });
         context
     }
 }
@@ -899,6 +970,46 @@ struct Dispatch<'a, 'b, T: ?Sized> {
 }
 
 impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
+    // Trackpad and touch translation and anchored zoom form one viewport change.
+    fn pan_and_zoom(&mut self, pos: Pos2, delta: egui::Vec2, zoom: f32) -> bool {
+        let start = self.effects.events.len();
+        let mut panned = false;
+        if delta.length_sq() > 1e-4
+            && let Some(viewport) = pan_viewport(
+                self.engine.viewport(),
+                ViewDelta::new(delta.x, delta.y),
+                self.engine.profile().camera.constraints,
+            )
+        {
+            let mut effects = self.engine.set_viewport(viewport);
+            for event in &mut effects.events {
+                if let CanvasEvent::ViewportChanged { origin, .. } = event {
+                    *origin = jellyflow::ChangeOrigin::User;
+                    panned = true;
+                }
+            }
+            self.collect_with_debounce(effects, true);
+        }
+        self.send(
+            CanvasInput::Pinch(PinchSample::new(
+                self.projection.local(pos),
+                zoom,
+                self.projection.size(),
+            )),
+            InputContext::default(),
+        );
+        if matches!(
+            &self.effects.events[start..],
+            [
+                CanvasEvent::ViewportChanged { .. },
+                CanvasEvent::ViewportChanged { .. }
+            ]
+        ) {
+            self.effects.events.remove(start);
+        }
+        panned
+    }
+
     fn cancel_external_drag(&mut self) {
         self.send(
             CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
@@ -940,14 +1051,33 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
 
     // The gesture has already been resolved against the keyboard bindings and
     // focused document. The user may have released Command before releasing V.
-    fn paste(&mut self, event: &Event) {
+    fn paste(
+        &mut self,
+        event: &Event,
+        marker: &mut Option<(DocumentKey, String)>,
+        has_selection: bool,
+    ) {
         let text = match event {
-            Event::Paste(text) if !text.is_empty() => Some(text.clone()),
+            Event::Paste(text)
+                if marker.as_ref().is_some_and(|(doc, token)| {
+                    *doc == self.target.document_key() && text == token
+                }) =>
+            {
+                None
+            }
+            Event::Paste(text) => {
+                *marker = None;
+                (!text.is_empty()).then(|| text.clone())
+            }
+            Event::PasteImage(_) => {
+                *marker = None;
+                None
+            }
             _ => None,
         };
         let image = matches!(event, Event::PasteImage(_));
         let mut external = None;
-        let effects = self
+        let mut effects = self
             .engine
             .handle_paste(self.target, text, image, |_, request| {
                 if request.text.is_some() || request.has_image {
@@ -955,6 +1085,8 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                 }
                 jellyflow::PasteOutcome::Unhandled
             });
+        effects.clear_text_selection |=
+            has_selection && matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
         if effects.consumed || external.is_some() {
             consume(&self.response.ctx, event);
         }
@@ -1023,7 +1155,9 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
             _ => {}
         }
         if effects.clear_text_selection {
-            // egui clears native selection on the press at end of pass.
+            // Omit the native endpoint for one pass. egui then drops only this
+            // viewport's range, whereas clear_selection() clears all viewports.
+            self.effects.suppress_text = true;
             let key = selection_key(ctx);
             ctx.data_mut(|data| data.remove::<Id>(key));
         }

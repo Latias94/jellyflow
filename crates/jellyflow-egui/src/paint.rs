@@ -235,6 +235,8 @@ fn paint_vignette(painter: &Painter, rect: Rect, vignette: BackgroundVignette) {
     painter.add(Shape::mesh(mesh));
 }
 
+const MAX_VISIBLE_DASHES: usize = 8192;
+
 pub(crate) fn path_commands(
     painter: &Painter,
     projection: Projection,
@@ -243,7 +245,9 @@ pub(crate) fn path_commands(
     stroke: Option<Stroke>,
     dash: Option<(f32, f32)>,
 ) {
-    let paint = |points: &mut Vec<Pos2>| {
+    let stroke = stroke.and_then(|s| Some(Stroke::new(stroke_width(Some(s.width))?, s.color)));
+    let mut remaining = MAX_VISIBLE_DASHES;
+    let mut paint = |points: &mut Vec<Pos2>| {
         if let Some(color) = fill
             && points.len() >= 3
         {
@@ -264,6 +268,9 @@ pub(crate) fn path_commands(
                 let period = f64::from(on) + f64::from(off);
                 let mut distance = 0.;
                 for pair in points.windows(2) {
+                    if remaining == 0 {
+                        break;
+                    }
                     let (a, b) = (pair[0], pair[1]);
                     let len = segment_length(a, b);
                     if let Some((lo, hi)) = clip_segment(a, b, clip)
@@ -274,10 +281,11 @@ pub(crate) fn path_commands(
                         // the unclipped path. The first dash may be partial.
                         let visible = (hi - lo) * len;
                         let mut cursor = -(distance + lo * len).rem_euclid(period);
-                        while cursor < visible {
+                        while cursor < visible && remaining > 0 {
                             let start = cursor.max(0.);
                             let end = (cursor + f64::from(on)).min(visible);
                             if start < end {
+                                remaining -= 1;
                                 painter.line_segment(
                                     [start, end].map(|d| segment_point(a, b, lo + d / len)),
                                     stroke,
@@ -1363,6 +1371,41 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
 mod tests {
     use super::*;
     use crate::StrokeCap;
+
+    #[test]
+    fn path_dashes_share_one_budget_and_reject_invalid_widths() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let projection = Projection {
+                rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(500.)),
+                viewport: ViewportTransform::default(),
+            };
+            let commands = [
+                PathCommand::MoveTo(CanvasPoint::new(0., 40.)),
+                PathCommand::LineTo(CanvasPoint::new(490., 40.)),
+            ]
+            .repeat(10);
+            for width in [f32::NAN, f32::INFINITY, f32::MAX] {
+                path_commands(
+                    ui.painter(),
+                    projection,
+                    &commands,
+                    None,
+                    Some(Stroke::new(width, Color32::RED)),
+                    Some((0.1, 0.1)),
+                );
+            }
+        });
+        out.textures_delta.clear();
+        let mut count = 0;
+        for shape in out.shapes {
+            if let Shape::LineSegment { stroke, .. } = shape.shape {
+                assert_eq!(stroke.width, MAX_STROKE_WIDTH_PX);
+                count += 1;
+            }
+        }
+        assert_eq!(count, MAX_VISIBLE_DASHES);
+    }
 
     #[test]
     fn grid_octaves_cross_fade_at_world_aligned_thresholds() {
