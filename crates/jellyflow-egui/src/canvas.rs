@@ -1,18 +1,19 @@
-use std::time::Duration;
+use std::{cell::RefCell, time::Duration};
 
 use egui::{
     Color32, FontId, Id, Order, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui,
     UiBuilder, Vec2, WidgetInfo, vec2,
 };
 use jellyflow::{
-    AxisSize, CanvasEngine, CanvasEvent, CanvasPaintLayer, CanvasPoint, CanvasProfile, CanvasRect,
-    CanvasSize, ContextMenuRequest, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DocumentKey, DropIntent,
-    DropPreview, EmphasisMode, FramePlan, GraphCommandTarget, GraphSource, HitTarget,
-    InputBindings, InputPreset, InteractionPresentation, NodeId, NodeLayoutItem, NodeLod,
-    NodeMeasurement, OverlayId, PortMeasurement, RevealOptions, RevealPlan, RevealRestore,
-    RevealTarget, SceneSettings, ToolMode, ViewInsets, ViewRect, ViewSize, ViewportBookmark,
-    ViewportSettleAction, ViewportSettleTracker, ViewportSettled, ViewportTransform,
-    ViewportTransition, WireDrop, build_minimap_scene, resolve_minimap_panel_rect,
+    AxisSize, CanvasEngine, CanvasEvent, CanvasPaintLayer, CanvasPart, CanvasPoint, CanvasProfile,
+    CanvasRect, CanvasSize, ContextMenuRequest, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DocumentKey,
+    DropIntent, DropPreview, EdgeId, EmphasisMode, FramePlan, GraphCommandTarget, GraphSource,
+    HitDetail, HitTarget, HostPartId, InputBindings, InputPreset, InteractionPresentation, NodeId,
+    NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId, PortMeasurement, RevealOptions,
+    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, SceneSettings, ToolMode, ViewInsets,
+    ViewRect, ViewSize, ViewportBookmark, ViewportSettleAction, ViewportSettleTracker,
+    ViewportSettled, ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
+    resolve_minimap_panel_rect,
 };
 use rustc_hash::FxHashMap;
 
@@ -68,11 +69,64 @@ pub struct FlowCanvasResponse {
     /// Includes rejected and no-op drops. Neither should be retried by the host.
     pub drop_handled: bool,
     pub animated: bool,
+    hovered_part: Option<CanvasPart>,
     viewport_settled: Option<ViewportSettled>,
     external_release: Option<(ExternalDragPayload, CanvasPoint)>,
 }
 
 impl FlowCanvasResponse {
+    /// Precise part under the pointer in this frame's published geometry.
+    #[must_use]
+    pub const fn hovered_part(&self) -> Option<CanvasPart> {
+        self.hovered_part
+    }
+
+    fn part_clicks(&self, double: bool) -> impl Iterator<Item = CanvasPart> {
+        self.events
+            .iter()
+            .rev()
+            .filter_map(move |event| match event {
+                CanvasEvent::PartClicked { part, .. } if !double => Some(*part),
+                CanvasEvent::PartDoubleClicked { part, .. } if double => Some(*part),
+                _ => None,
+            })
+    }
+
+    fn label_click(&self, double: bool) -> Option<(EdgeId, usize)> {
+        self.part_clicks(double).find_map(|part| match part {
+            CanvasPart::EdgeLabel { edge, slot } => Some((edge, slot)),
+            _ => None,
+        })
+    }
+
+    fn host_click(&self, double: bool) -> Option<HostPartId> {
+        self.part_clicks(double).find_map(|part| match part {
+            CanvasPart::Host(id) => Some(id),
+            _ => None,
+        })
+    }
+
+    /// The most recently clicked edge and its zero-based label slot.
+    #[must_use]
+    pub fn clicked_edge_label(&self) -> Option<(EdgeId, usize)> {
+        self.label_click(false)
+    }
+
+    #[must_use]
+    pub fn double_clicked_edge_label(&self) -> Option<(EdgeId, usize)> {
+        self.label_click(true)
+    }
+
+    #[must_use]
+    pub fn clicked_host_part(&self) -> Option<HostPartId> {
+        self.host_click(false)
+    }
+
+    #[must_use]
+    pub fn double_clicked_host_part(&self) -> Option<HostPartId> {
+        self.host_click(true)
+    }
+
     #[must_use]
     pub const fn drop_handled(&self) -> bool {
         self.drop_handled
@@ -137,6 +191,7 @@ pub struct FlowCanvasState {
     pending_motion_events: Vec<(Option<DocumentKey>, CanvasEvent)>,
     last_document: Option<DocumentKey>,
     last_viewport_rect: Option<Rect>,
+    hovered_part: Option<CanvasPart>,
     minimap_bounds: Option<ViewRect>,
     // Preserve the exact Duration supplied to the public const getter.
     settle_delay: Duration,
@@ -161,6 +216,7 @@ impl FlowCanvasState {
             pending_motion_events: Vec::new(),
             last_document: None,
             last_viewport_rect: None,
+            hovered_part: None,
             minimap_bounds: None,
             settle_delay: Duration::from_millis(
                 (DEFAULT_VIEWPORT_SETTLE_DELAY_SECS * 1000.).round() as u64,
@@ -483,9 +539,22 @@ impl FlowCanvasState {
         let size = self.camera_size()?;
         self.engine.sync(source);
         let plan = self.engine.plan_reveal(source, target, size, options)?;
-        let effects = self.engine.apply_reveal(source, &plan, transition);
-        self.queue_camera_effects(effects);
+        let _ = self.apply_reveal_checked(source, &plan, transition);
         Some(plan)
+    }
+
+    /// Apply a previously planned reveal and queue its camera events for the next frame.
+    #[must_use]
+    pub fn apply_reveal_checked<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        plan: &RevealPlan,
+        transition: Option<ViewportTransition>,
+    ) -> RevealOutcome {
+        self.sync_reduce_motion();
+        let (outcome, effects) = self.engine.apply_reveal_checked(source, plan, transition);
+        self.queue_camera_effects(effects);
+        outcome
     }
 
     /// Undo the temporary fold, focus and camera changes recorded by a reveal.
@@ -504,6 +573,30 @@ impl FlowCanvasState {
     pub fn compensate_world_shift(&mut self, world_delta: CanvasPoint) {
         let effects = self.engine.compensate_world_shift(world_delta);
         self.queue_camera_effects(effects);
+    }
+
+    /// Precise part under the pointer at the end of the last frame.
+    #[must_use]
+    pub const fn hovered_part(&self) -> Option<CanvasPart> {
+        self.hovered_part
+    }
+
+    /// Pick at an egui screen position using the displayed graph. Bounds are canvas-local.
+    #[must_use]
+    pub fn pick_detail<S: GraphSource + ?Sized>(&self, source: &S, pos: Pos2) -> Option<HitDetail> {
+        let rect = self.last_viewport_rect?;
+        if !rect.contains(pos) {
+            return None;
+        }
+        let projection = Projection {
+            rect,
+            viewport: self.engine.viewport(),
+        };
+        Some(
+            self.engine
+                .hit_plan()?
+                .pick_detail(self.engine.view(), source, projection.local(pos)),
+        )
     }
 
     /// Bounds of the last painted minimap in canvas-local screen points.
@@ -875,6 +968,7 @@ impl FlowCanvasState {
         let mut measurements = Vec::new();
         let painter = ui.painter_at(rect);
         let lod = mount.lod;
+        let hits = RefCell::new(jellyflow::FrameHits::default());
         let paint_layer =
             |callbacks: &mut FlowCanvasCallbacks<'_, T>, layer, frame: Option<&FramePlan>| {
                 if let Some(paint) = &mut callbacks.paint_layer {
@@ -884,6 +978,8 @@ impl FlowCanvasState {
                         &CanvasPaintContext {
                             layer,
                             frame,
+                            hits: &hits,
+                            clip: painter.clip_rect(),
                             rect,
                             viewport: projection.viewport,
                             viewport_size: projection.size(),
@@ -929,7 +1025,6 @@ impl FlowCanvasState {
             appearance: self.appearance,
             time: input.now,
         };
-        let mut hits = jellyflow::FrameHits::default();
         let mut backdrop = Vec::new();
         let mut foreground = Vec::new();
         let first_art = painter
@@ -956,7 +1051,7 @@ impl FlowCanvasState {
                         projection,
                         backdrop: &mut backdrop,
                         foreground: &mut foreground,
-                        hits: &mut hits,
+                        hits: &mut hits.borrow_mut(),
                     },
                 );
             }
@@ -971,8 +1066,12 @@ impl FlowCanvasState {
             engine: &mut self.engine,
             widgets: &mut widgets,
         };
-        let label_bounds = overlays.paint_edge_labels(target, &frame, callbacks, &mut hits);
-        let published = overlays.engine.publish_frame_hits(&mut frame, hits);
+        let label_bounds =
+            overlays.paint_edge_labels(target, &frame, callbacks, &mut hits.borrow_mut());
+        paint_layer(callbacks, CanvasPaintLayer::AboveForeground, Some(&frame));
+        let published = overlays
+            .engine
+            .publish_frame_hits(&mut frame, hits.into_inner());
         debug_assert!(published);
         let (edge_shapes, mut animated) = edge_painter.edges(
             target,
@@ -984,14 +1083,19 @@ impl FlowCanvasState {
         );
         painter.set(edge_slot, Shape::Vec(edge_shapes));
 
-        paint_layer(callbacks, CanvasPaintLayer::AboveForeground, Some(&frame));
-        let hovered = input.hover_pos.map_or(HitTarget::Background, |pos| {
-            overlays.engine.hit_plan().unwrap_or(&frame.hit_plan).pick(
-                overlays.engine.view(),
-                target,
-                projection.local(pos),
-            )
-        });
+        let pick_hover = |engine: &CanvasEngine| {
+            input.hover_pos.map(|pos| {
+                engine
+                    .hit_plan()
+                    .unwrap_or(&frame.hit_plan)
+                    .pick_detail(engine.view(), target, projection.local(pos))
+                    .part
+            })
+        };
+        self.hovered_part = pick_hover(overlays.engine);
+        let hovered = self
+            .hovered_part
+            .map_or(HitTarget::Background, CanvasPart::target);
         animated |= edge_painter.wire(&painter, target, &frame.presentation, callbacks);
         paint::interaction(
             &painter,
@@ -1002,6 +1106,10 @@ impl FlowCanvasState {
             overlays.engine.profile().connection,
         );
         overlays.paint_chrome(target, &frame, callbacks);
+        // Native chrome registers its overlays after interaction paint.
+        if callbacks.selection_overlay.is_some() || callbacks.node_hover_chrome.is_some() {
+            self.hovered_part = pick_hover(overlays.engine);
+        }
 
         let minimap = frame.minimap_projection;
         self.minimap_bounds = minimap.map(|map| map.panel_rect);
@@ -1029,7 +1137,9 @@ impl FlowCanvasState {
                 callbacks,
             );
         }
-        if let (Some(payload), Some(pos)) = (self.active_external_drag(), input.hover_pos) {
+        if let (Some(payload), Some(pos)) = (self.active_external_drag(), input.hover_pos)
+            && self.hovered_part != Some(CanvasPart::Occluder)
+        {
             paint_drag_ghost(ui, &response, payload, pos, self.appearance);
         }
 
@@ -1102,6 +1212,7 @@ impl FlowCanvasState {
             additional_paste_requests: paste_requests.collect(),
             drop_handled: input.drop_handled,
             animated,
+            hovered_part: self.hovered_part,
             viewport_settled,
             external_release: input.external_release,
         }
