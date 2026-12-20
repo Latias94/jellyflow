@@ -175,13 +175,18 @@ struct ReturnStop {
     reveal: RevealRestore,
     previous_passage_id: Option<usize>,
     previous_reveal: Option<NodeId>,
-    previous_selection: Option<Vec<NodeId>>,
+    previous_selection: Option<jellyflow::Selection>,
     previous_active_node: Option<NodeId>,
     activated_node: Option<NodeId>,
 }
 
 impl ReturnStop {
-    fn activate(&mut self, node: NodeId, previous: Vec<NodeId>, active: &mut Option<NodeId>) {
+    fn activate(
+        &mut self,
+        node: NodeId,
+        previous: jellyflow::Selection,
+        active: &mut Option<NodeId>,
+    ) {
         self.previous_selection = Some(previous);
         self.previous_active_node = active.replace(node);
         self.activated_node = Some(node);
@@ -191,20 +196,42 @@ impl ReturnStop {
         &self,
         current: &jellyflow::Selection,
         store: &StudyStore,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Option<jellyflow::Selection> {
         let node = self.activated_node?;
         if outline_target(Some(node), current).is_none() || !store.graph().nodes.contains_key(&node)
         {
             return None;
         }
-        Some(
-            self.previous_selection
-                .as_ref()?
-                .iter()
-                .copied()
-                .filter(|id| store.graph().nodes.contains_key(id))
-                .collect(),
-        )
+        let mut restored = self.previous_selection.clone()?;
+        let graph = store.graph();
+        restored.nodes.retain(|id| graph.nodes.contains_key(id));
+        restored.edges.retain(|id| graph.edges.contains_key(id));
+        restored.structural_branches.retain(|id| {
+            graph
+                .nodes
+                .get(id)
+                .is_some_and(|n| n.branch_parent.is_some())
+        });
+        Some(restored)
+    }
+
+    fn restore_selection(
+        &self,
+        engine: &mut jellyflow::CanvasEngine,
+        store: &StudyStore,
+        mut previous: jellyflow::Selection,
+    ) -> (jellyflow::Selection, Option<NodeId>) {
+        engine.sync(store);
+        previous
+            .nodes
+            .retain(|&id| engine.view().is_node_effectively_visible(id));
+        engine.set_selection(store, previous);
+        let selection = engine.view().selection();
+        let active = self
+            .previous_active_node
+            .filter(|id| selection.nodes.contains(id))
+            .or_else(|| selection.nodes.first().copied());
+        (selection.clone(), active)
     }
 }
 
@@ -1282,7 +1309,7 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let previous = self.canvas.read(cx).selection().nodes.into_iter().collect();
+        let previous = self.canvas.read(cx).selection();
         if passage.is_none() {
             window.focus(&self.outline_focus, cx);
         } else {
@@ -2742,6 +2769,83 @@ mod tests {
         .with_sizing(jellyflow::NodeSizing::fixed(120.0, 80.0))
     }
 
+    #[test]
+    fn study_store_forwards_instance_and_clipboard_commands() {
+        use jellyflow::{GraphSource, PasteOutcome};
+        let mut graph = Graph::new();
+        let id = graph.add_node(card("Source", 0., 0.));
+        let mut store = StudyStore::new(graph);
+        assert!(store.instance_id().is_some());
+        assert_eq!(store.instance_id(), store.document().instance_id());
+        assert!(!store.has_graph_clipboard());
+        assert!(store.copy_selection(&[id]));
+        assert!(store.has_graph_clipboard());
+        let offset = CanvasPoint::new(150., 0.);
+        let PasteOutcome::Inserted { nodes, .. } = store.paste_clipboard(offset) else {
+            panic!("expected a pasted card");
+        };
+        let pasted = nodes[0];
+        let batch = ChangeBatch::new(vec![GraphChange::Delete {
+            nodes,
+            edges: vec![],
+        }]);
+        assert!(matches!(
+            store.cut_selection(&batch),
+            ApplyOutcome::Applied(_)
+        ));
+        assert!(!store.graph().nodes.contains_key(&pasted));
+        assert!(store.has_graph_clipboard());
+        let PasteOutcome::Inserted { nodes, .. } = store.duplicate_selection_outcome(&[id], offset)
+        else {
+            panic!("expected a duplicate");
+        };
+        assert_eq!(store.graph().nodes[&nodes[0]].data.title, "Source");
+    }
+
+    #[test]
+    fn reader_return_restores_authored_edge_and_structural_branch() {
+        let mut graph = Graph::new();
+        let root = graph.add_node(card("Root", 30., 100.));
+        let child = graph.add_node(card("Child", 260., 100.).with_branch_parent(root, 0));
+        let target = graph.add_node(card("Excerpt", 1100., 100.));
+        let edge = graph.add_edge(Edge::reference(child, target));
+        let store = StudyStore::new(graph);
+        let mut engine = CanvasEngine::new(jellyflow::CanvasProfile::mindmap_derived());
+        let mut previous = Selection::default();
+        previous.edges.insert(edge);
+        previous.structural_branches.insert(child);
+        engine.set_selection(&store, previous.clone());
+        assert_eq!(engine.view().selection(), &previous);
+        let plan = engine
+            .plan_reveal(
+                &store,
+                jellyflow::RevealTarget::Node(target),
+                ViewSize::new(600., 400.),
+                RevealOptions::default(),
+            )
+            .unwrap();
+        engine.apply_reveal(&store, &plan, None);
+        let mut stop = ReturnStop {
+            reveal: plan.restore,
+            previous_passage_id: Some(0),
+            previous_reveal: None,
+            previous_selection: None,
+            previous_active_node: None,
+            activated_node: None,
+        };
+        let mut active = None;
+        stop.activate(target, engine.view().selection().clone(), &mut active);
+        engine.select_node(&store, active);
+        let saved = stop
+            .selection_to_restore(engine.view().selection(), &store)
+            .unwrap();
+        engine.restore_reveal(&store, &stop.reveal, None);
+        assert_eq!(
+            stop.restore_selection(&mut engine, &store, saved),
+            (previous, None)
+        );
+    }
+
     fn estimated_size(node: &Node<StudyCard>) -> CanvasSize {
         node.sizing.resolve(None, CanvasSize::new(256.0, 160.0))
     }
@@ -2810,7 +2914,7 @@ mod tests {
             CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
         engine.select_node(&store, Some(a));
         let mut active = Some(a);
-        let previous = engine.view().selection().nodes.iter().copied().collect();
+        let previous = engine.view().selection().clone();
         let plan = engine
             .plan_reveal(
                 &store,
@@ -2878,14 +2982,12 @@ mod tests {
         deleted.remove_node(a);
         assert_eq!(
             stop.selection_to_restore(selection, &StudyStore::new(deleted)),
-            Some(vec![])
+            Some(Selection::default())
         );
         let previous = stop.selection_to_restore(selection, &store).unwrap();
-        assert_eq!(previous, [a]);
+        assert_eq!(previous.nodes, [a].into());
         engine.restore_reveal(&store, &stop.reveal, None);
-        let mut restored = Selection::default();
-        restored.nodes.extend(previous);
-        engine.set_selection(&store, restored);
+        engine.set_selection(&store, previous);
         assert_eq!(engine.view().selection().nodes, [a].into());
         assert_eq!(stop.previous_active_node, Some(a));
         assert!(

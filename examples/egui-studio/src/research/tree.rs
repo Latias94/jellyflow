@@ -107,38 +107,34 @@ pub(super) fn build() -> Diagram {
     d.canvas.appearance.theme.background = Color32::from_rgb(252, 249, 241);
     d.canvas.appearance.theme.grid = Color32::from_rgb(232, 225, 210);
     d.adorn = Some(fold_button);
-    let id = d
-        .store
-        .graph()
-        .nodes
-        .values()
-        .find(|n| n.kind == "report")
-        .unwrap()
-        .id;
-    d.excerpt = Some(Excerpt {
-        id,
-        draft: None,
-        height: REPORT_MIN_HEIGHT,
-        fit_after_edit: false,
-    });
-    reflow(&mut d, REPORT_MIN_HEIGHT);
+    d.excerpt = Some(Excerpt::default());
+    reflow(&mut d);
     d.store.clear_history();
     d
 }
 
+#[derive(Default)]
 pub(super) struct Excerpt {
-    id: NodeId,
-    draft: Option<String>,
-    height: f32,
+    target: Option<NodeId>,
+    draft: String,
+    heights: std::collections::BTreeMap<NodeId, f32>,
     fit_after_edit: bool,
 }
 
-fn reflow(d: &mut Diagram, height: f32) {
+fn reflow(d: &mut Diagram) {
     let mut geometry = LayoutGeometry::sizes_from_view(d.canvas.engine.view());
-    geometry.node_sizes.insert(
-        d.excerpt.as_ref().unwrap().id,
-        CanvasSize::new(REPORT_WIDTH, height),
-    );
+    for n in d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .filter(|n| n.kind == "report")
+    {
+        geometry
+            .node_sizes
+            .entry(n.id)
+            .or_insert(CanvasSize::new(REPORT_WIDTH, REPORT_MIN_HEIGHT));
+    }
     let mut request = LayoutRequest::tree(TreeMode::Right);
     if let LayoutAlgorithm::Tree(t) = &mut request.algorithm {
         t.node_gap = 18.;
@@ -178,19 +174,29 @@ pub(super) fn edit_button(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, r: Rect) 
     response.clicked()
 }
 
-pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: bool) {
+pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>) {
     let excerpt = d.excerpt.as_mut().unwrap();
-    let id = excerpt.id;
-    if edit {
-        excerpt.draft = Some(d.store.graph().nodes[&id].data.detail.clone());
+    if let Some(id) = edit
+        && let Some(node) = d.store.graph().nodes.get(&id)
+    {
+        excerpt.target = Some(id);
+        excerpt.draft.clone_from(&node.data.detail);
     }
-    if let Some(draft) = &mut excerpt.draft {
+    if excerpt
+        .target
+        .is_some_and(|id| !d.store.graph().nodes.contains_key(&id))
+    {
+        excerpt.target = None;
+        excerpt.draft.clear();
+    }
+    if let Some(id) = excerpt.target {
         let mut open = true;
         let mut save = false;
         egui::Window::new("Edit Sperling excerpt")
             .open(&mut open)
             .collapsible(false)
             .show(ctx, |ui| {
+                let draft = &mut excerpt.draft;
                 ui.add(
                     egui::TextEdit::multiline(draft)
                         .desired_width(350.)
@@ -204,7 +210,8 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: bool) {
             || !open
             || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            let text = excerpt.draft.take().unwrap();
+            excerpt.target = None;
+            let text = std::mem::take(&mut excerpt.draft);
             if save {
                 d.store
                     .update_node_data(id, |card| card.detail = text)
@@ -221,13 +228,53 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: bool) {
         ctx.request_discard("Fit edited excerpt");
     }
     // Only resting full-detail passes publish a new canonical height.
-    if let Some(size) = d.canvas.engine.view().node_size(id)
-        && (size.height - excerpt.height).abs() > 2.
-    {
-        excerpt.height = size.height;
-        reflow(d, size.height);
+    let nodes = &d.store.graph().nodes;
+    excerpt.heights.retain(|id, _| nodes.contains_key(id));
+    let mut needs_layout = false;
+    for n in nodes.values().filter(|n| n.kind == "report") {
+        let height = excerpt.heights.entry(n.id).or_insert(REPORT_MIN_HEIGHT);
+        if let Some(size) = d.canvas.engine.view().node_size(n.id)
+            && (size.height - *height).abs() > 2.
+        {
+            *height = size.height;
+            // A detached duplicate has no siblings to reflow.
+            needs_layout |= n.branch_parent.is_some();
+        }
+    }
+    if needs_layout {
+        reflow(d);
         ctx.request_discard("Reflow measured excerpt");
     }
+}
+
+#[test]
+fn undoing_a_duplicate_closes_its_report_editor() {
+    let mut d = build();
+    let original = d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.kind == "report")
+        .unwrap()
+        .id;
+    let (copies, _) = d
+        .store
+        .duplicate_nodes([original], CanvasPoint::new(450., 0.))
+        .unwrap();
+    let ctx = egui::Context::default();
+    let frame = |d: &mut Diagram, edit| {
+        ctx.run_ui(Default::default(), |ui| update(d, ui.ctx(), edit))
+            .textures_delta
+            .clear();
+    };
+    frame(&mut d, Some(copies[0]));
+    assert_eq!(d.excerpt.as_ref().unwrap().target, Some(copies[0]));
+    assert!(d.store.undo());
+    frame(&mut d, None);
+    let editor = d.excerpt.as_ref().unwrap();
+    assert!(editor.target.is_none() && editor.draft.is_empty());
+    assert!(d.store.can_redo());
 }
 
 fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {
@@ -332,7 +379,7 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
 
 pub(super) const FOLD: u32 = 1;
 fn fold_button(_: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornments<'_>) {
-    if !ctx.item.has_branch_children {
+    if !ctx.item.has_branch_children || !ctx.item.accepts_canonical_measurement() {
         return;
     }
     let c = s.graph().nodes[&ctx.item.id].data.accent;
@@ -420,7 +467,7 @@ impl Review {
     pub(super) fn show(&mut self, ui: &mut Ui, d: &mut Diagram) {
         if !d.canvas.engine.has_active_gesture()
             && !d.canvas.has_text_selection(ui.ctx())
-            && d.excerpt.as_ref().is_none_or(|e| e.draft.is_none())
+            && d.excerpt.as_ref().is_none_or(|e| e.target.is_none())
             && self.restore.is_some()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             && let Some(restore) = self.restore.take()

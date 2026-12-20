@@ -1081,6 +1081,64 @@ fn switching_presets_remeasures_the_study_document_without_overlapping_notes() {
 }
 
 #[test]
+fn escape_after_initial_fit_deselects_without_rewinding_the_camera() {
+    let mut studio = Studio::new();
+    studio.scene = StudyScene::new(false);
+    let initial = studio.scene.canvas.engine.viewport();
+    for _ in 0..3 {
+        studio.step(vec![]);
+    }
+    let fitted = studio.scene.canvas.engine.viewport();
+    assert_ne!(initial, fitted);
+    assert!(studio.scene.canvas.can_navigate_back());
+    let id = studio
+        .scene
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| !n.is_container)
+        .unwrap()
+        .id;
+    let rect = studio
+        .scene
+        .canvas
+        .engine
+        .view()
+        .node_rect(&studio.scene.store, id)
+        .unwrap();
+    let center = fitted
+        .screen_point_for_canvas(rect.center().unwrap())
+        .unwrap();
+    let pos = pos2(center.x, center.y);
+    studio.press(pos);
+    studio.step(vec![button(pos, false)]);
+    assert!(
+        studio
+            .scene
+            .canvas
+            .engine
+            .view()
+            .selection()
+            .nodes
+            .contains(&id)
+    );
+    studio.step(vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(
+        studio
+            .scene
+            .canvas
+            .engine
+            .view()
+            .selection()
+            .nodes
+            .is_empty()
+    );
+    assert_eq!(studio.scene.canvas.engine.viewport_destination(), fitted);
+    assert!(studio.scene.canvas.can_navigate_back());
+}
+
+#[test]
 fn study_escape_clears_excerpt_then_returns_then_deselects() {
     let mut studio = Studio::new();
     let quote = "Short excerpt";
@@ -1089,11 +1147,12 @@ fn study_escape_clears_excerpt_then_returns_then_deselects() {
         .store
         .update_node_data(LEFT, |card| card.excerpt = quote.into())
         .unwrap();
-    let start = studio.scene.canvas.engine.viewport();
-    studio
-        .scene
-        .canvas
-        .center_on(CanvasPoint::new(510., 335.), 1., None);
+    let start = jellyflow::ViewportTransform::new(CanvasPoint::new(-500., 0.), 1.).unwrap();
+    studio.scene.canvas.engine.set_viewport(start);
+    studio.scene.reveal_node(LEFT, false);
+    for _ in 0..8 {
+        studio.step(vec![]);
+    }
     studio
         .scene
         .canvas
@@ -1124,11 +1183,11 @@ fn study_escape_clears_excerpt_then_returns_then_deselects() {
     studio.step(vec![Event::PointerMoved(b)]);
     studio.step(vec![button(b, false)]);
     assert!(studio.scene.canvas.has_text_selection(&studio.ctx));
-    assert!(studio.scene.canvas.can_navigate_back());
+    assert!(studio.scene.reveal_return.is_some());
     let escape = || key(Key::Escape, Modifiers::NONE);
     studio.step(vec![escape()]);
     assert!(!studio.scene.canvas.has_text_selection(&studio.ctx));
-    assert!(studio.scene.canvas.can_navigate_back());
+    assert!(studio.scene.reveal_return.is_some());
     studio.step(vec![escape()]);
     assert_eq!(studio.scene.canvas.engine.viewport_destination(), start);
     assert!(

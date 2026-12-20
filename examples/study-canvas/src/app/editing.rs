@@ -79,17 +79,25 @@ impl StudyCanvasWorkspace {
                 self.refresh_fold_layout(window, cx);
             }
             if let Some(previous) = restore {
-                let changed = self
-                    .canvas
-                    .update(cx, |canvas, cx| canvas.select_nodes(previous, cx));
-                let selection = self.canvas.read(cx).selection();
-                self.active_node = stop
-                    .previous_active_node
-                    .filter(|id| selection.nodes.contains(id))
-                    .or_else(|| selection.nodes.iter().next().copied());
-                if changed {
-                    self.reveal_selection = Some(selection);
-                }
+                let (changed, active) = self.canvas.update(cx, |canvas, cx| {
+                    let before = canvas.selection();
+                    let (selection, active) = stop.restore_selection(
+                        &mut canvas.engine_mut(),
+                        self.store.read(cx),
+                        previous,
+                    );
+                    if selection == before {
+                        return (None, active);
+                    }
+                    cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
+                        selection: selection.clone(),
+                        origin: jellyflow::ChangeOrigin::Programmatic,
+                    }));
+                    cx.notify();
+                    (Some(selection), active)
+                });
+                self.active_node = active;
+                self.reveal_selection = changed;
             }
             self.revealed.set(stop.previous_reveal);
             self.show_passage(stop.previous_passage_id);

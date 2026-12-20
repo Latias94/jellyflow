@@ -139,9 +139,38 @@ pub(super) fn letter_grid(z: f32) -> Div {
             }))
         }))
 }
-pub(super) struct Editor {
+pub(super) struct Editor<T = Entity<TextareaState>> {
     pub node: NodeId,
-    pub input: Entity<TextareaState>,
+    pub input: T,
+}
+
+fn discard_missing<T>(editor: &mut Option<Editor<T>>, store: &Store) -> bool {
+    editor
+        .take_if(|e| !store.graph().nodes.contains_key(&e.node))
+        .is_some()
+}
+
+pub(super) fn reconcile_editor(
+    this: &mut Research,
+    window: &mut Window,
+    cx: &mut Context<Research>,
+) {
+    if discard_missing(&mut this.editor, this.store.read(cx)) {
+        this.canvas
+            .update(cx, |canvas, cx| canvas.end_edit(window, cx));
+        cx.notify();
+    }
+}
+
+fn save_excerpt(store: &mut Store, node: NodeId, value: String) -> bool {
+    store
+        .graph()
+        .nodes
+        .get(&node)
+        .is_some_and(|n| n.data.body != value)
+        && store
+            .update_node_data(node, |card| card.body = value)
+            .is_ok()
 }
 
 pub(super) fn edit(
@@ -183,11 +212,7 @@ pub(super) fn finish(
     if save {
         let value = input.read(cx).value().to_string();
         this.store.update(cx, |store, cx| {
-            if store.graph().nodes[&node].data.body != value
-                && store
-                    .update_node_data(node, |card| card.body = value)
-                    .is_ok()
-            {
+            if save_excerpt(store, node, value) {
                 cx.notify();
             }
         });
@@ -196,6 +221,32 @@ pub(super) fn finish(
         .update(cx, |canvas, cx| canvas.end_edit(window, cx));
     cx.notify();
 }
+#[test]
+fn undo_duplicate_discards_editor_and_ignores_late_save() {
+    let mut store = Store::new(build().graph);
+    let original = store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.data.face == Face::Letters)
+        .unwrap()
+        .id;
+    let (copies, _) = store
+        .duplicate_nodes([original], CanvasPoint::new(10., 10.))
+        .unwrap();
+    let node = copies[0];
+    let mut editor = Some(Editor {
+        node,
+        input: String::from("draft"),
+    });
+    assert!(!discard_missing(&mut editor, &store));
+    assert!(store.undo());
+    assert!(discard_missing(&mut editor, &store));
+    assert!(editor.is_none());
+    assert!(!save_excerpt(&mut store, node, "late save".into()));
+    assert!(store.can_redo());
+}
+
 pub(super) fn positions(
     store: &Store,
     engine: &jellyflow::CanvasEngine,

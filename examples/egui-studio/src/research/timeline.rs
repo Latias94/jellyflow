@@ -119,7 +119,7 @@ pub(super) fn build() -> Diagram {
     }
     let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
     d.layer = epochs;
-    d.hud = Some(Hud::Scrubber);
+    d.hud = Some(Hud::Scrubber { drag_start: None });
     d.adorn = Some(star);
     d.decoration = Some(CanvasRect::new(
         CanvasPoint::new(0., -68.),
@@ -253,7 +253,13 @@ fn star(_: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornm
     );
 }
 
-pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size: ViewSize) {
+pub(super) fn scrubber(
+    ui: &mut Ui,
+    r: Rect,
+    canvas: &mut FlowCanvasState,
+    size: ViewSize,
+    drag_start: &mut Option<jellyflow::ViewportTransform>,
+) {
     let response = ui.interact(
         r,
         ui.scope_id().with("timeline-scrubber"),
@@ -263,6 +269,9 @@ pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size:
         response.request_focus();
     }
     let viewport = canvas.engine.viewport();
+    if response.drag_started() {
+        *drag_start = Some(viewport);
+    }
     let middle = ViewPoint::new(size.width * 0.5, size.height * 0.5);
     let Some(center) = viewport.canvas_point_at_screen(middle) else {
         return;
@@ -270,7 +279,7 @@ pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size:
     let track = r.shrink2(vec2(54_f32.min(r.width() * 0.22), 0.));
     let mut t = (center.x / WIDTH).clamp(0., 1.);
     let mut target = t;
-    if (response.clicked() || response.dragged())
+    if (response.clicked() || response.dragged() || response.drag_stopped())
         && let Some(pos) = response.interact_pointer_pos()
     {
         target = ((pos.x - track.left()) / track.width()).clamp(0., 1.);
@@ -286,8 +295,22 @@ pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size:
     }
     if (t - target).abs() * track.width() > 0.01 {
         t = target;
-        canvas.center_on(CanvasPoint::new(t * WIDTH, center.y), viewport.zoom, None);
+        let mut next = viewport;
+        next.pan.x = middle.x / viewport.zoom - t * WIDTH;
+        if drag_start.is_some() {
+            canvas.engine.set_viewport(next);
+        } else {
+            canvas.engine.navigate_to(next, None);
+        }
         ui.ctx().request_repaint();
+    }
+    if !response.dragged()
+        && let Some(start) = drag_start.take()
+    {
+        // Replay the final position from the starting camera in one navigation step.
+        let end = canvas.engine.viewport();
+        canvas.engine.set_viewport(start);
+        canvas.engine.navigate_to(end, None);
     }
     let p = ui.painter();
     for (x, year) in [(r.left() + 26., "2012"), (r.right() - 26., "2025")] {

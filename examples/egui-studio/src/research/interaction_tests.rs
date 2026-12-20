@@ -52,6 +52,11 @@ impl Fixture {
         self.step(vec![Event::PointerMoved(end)]);
         self.step(vec![button(end, false)]);
     }
+    fn click(&mut self, pos: Pos2) {
+        self.step(vec![Event::PointerMoved(pos)]);
+        self.step(vec![button(pos, true)]);
+        self.step(vec![button(pos, false)]);
+    }
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
@@ -169,6 +174,48 @@ fn argument_order_and_matrix_cells() {
 }
 
 #[test]
+fn fold_control_is_painted_only_at_full_lod() {
+    use jellyflow::NodeLod;
+    let mut f = Fixture::new(ExtractionTree);
+    let d = f.diagram();
+    let root = d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.kind == "chapter")
+        .unwrap();
+    let id = root.id;
+    let rect = bounds(root);
+    let pt = d
+        .canvas
+        .engine
+        .viewport()
+        .screen_point_for_canvas(CanvasPoint::new(rect.right(), rect.center().unwrap().y))
+        .unwrap();
+    let center = pos2(pt.x, pt.y);
+    fn has_button(shape: &Shape, center: Pos2) -> bool {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().any(|s| has_button(s, center)),
+            Shape::Circle(c) => c.fill == WHITE && c.center.distance(center) < 1.,
+            _ => false,
+        }
+    }
+    for lod in [NodeLod::Compact, NodeLod::Overview, NodeLod::Full] {
+        f.scene.diagrams[ExtractionTree as usize]
+            .canvas
+            .set_node_lod_override(id, Some(lod));
+        let output = f.step(vec![]);
+        let painted = output.shapes.iter().any(|s| has_button(&s.shape, center));
+        assert_eq!(painted, lod == NodeLod::Full, "{lod:?}");
+        assert_eq!(
+            f.pick(pt) == HitTarget::NodeAdornment(id, tree::FOLD),
+            painted
+        );
+    }
+}
+
+#[test]
 fn fold_hit_straddles_border_without_moving_or_resizing_parent() {
     let mut f = Fixture::new(ExtractionTree);
     let d = f.diagram();
@@ -200,6 +247,32 @@ fn fold_hit_straddles_border_without_moving_or_resizing_parent() {
     assert!(d.store.graph().nodes[&id].collapsed);
     assert_eq!(d.canvas.engine.view().node_rect(&d.store, id), Some(rect));
     assert!(!d.canvas.engine.has_active_gesture());
+}
+
+#[test]
+fn forty_scrubber_moves_preserve_the_previous_navigation_step() {
+    let mut f = Fixture::new(GenealogyTimeline);
+    let center = f.diagram().canvas.occluders()[0].center().unwrap();
+    let start = pos2(center.x, center.y);
+    let engine = &mut f.scene.diagrams[GenealogyTimeline as usize].canvas.engine;
+    let earlier = engine.viewport();
+    let mut before = earlier;
+    before.pan.x += 120.;
+    engine.navigate_to(before, None);
+    f.step(vec![Event::PointerMoved(start)]);
+    f.step(vec![button(start, true)]);
+    for i in 1..=40 {
+        f.step(vec![Event::PointerMoved(start + vec2(i as f32 * 5., 0.))]);
+    }
+    let end = f.diagram().canvas.engine.viewport();
+    assert_ne!(end, before);
+    f.step(vec![button(start + vec2(200., 0.), false)]);
+    let engine = &mut f.scene.diagrams[GenealogyTimeline as usize].canvas.engine;
+    assert_eq!(engine.viewport(), end);
+    engine.navigate_back(None);
+    assert_eq!(engine.viewport(), before);
+    engine.navigate_back(None);
+    assert_eq!(engine.viewport(), earlier);
 }
 
 #[test]
@@ -288,6 +361,67 @@ fn selected_cards_copy_real_text_without_dragging() {
                 .contains(&id)
         );
     }
+}
+
+#[test]
+fn edit_duplicate_report_preserves_the_original_and_measures_the_copy() {
+    let mut f = Fixture::new(ExtractionTree);
+    let d = &mut f.scene.diagrams[ExtractionTree as usize];
+    let original = d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.kind == "report")
+        .unwrap()
+        .clone();
+    let (copies, _) = d
+        .store
+        .duplicate_nodes([original.id], CanvasPoint::new(450., 0.))
+        .unwrap();
+    let id = copies[0];
+    let initial = "A separate report";
+    d.store
+        .update_node_data(id, |card| card.detail = initial.into())
+        .unwrap();
+    let pos = d.store.graph().nodes[&id].pos;
+    d.canvas.center_on(pos, 1., None);
+    f.step(vec![]);
+    let d = f.diagram();
+    let rect = d.canvas.engine.view().node_rect(&d.store, id).unwrap();
+    let edit = d
+        .canvas
+        .engine
+        .viewport()
+        .screen_point_for_canvas(CanvasPoint::new(rect.right() - 37., rect.top() + 18.))
+        .unwrap();
+    f.click(pos2(edit.x, edit.y));
+    let output = f.step(vec![]);
+    let text_center = |output: &egui::FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    };
+    f.click(text_center(&output, initial));
+    let extra = "More evidence. ".repeat(30);
+    f.step(vec![Event::Text(extra.clone())]);
+    let output = f.step(vec![]);
+    f.click(text_center(&output, "Save excerpt"));
+    for _ in 0..4 {
+        f.step(vec![]);
+    }
+    let d = f.diagram();
+    assert_eq!(d.store.graph().nodes[&original.id], original);
+    let edited = &d.store.graph().nodes[&id].data.detail;
+    assert!(edited.contains(&extra));
+    assert_eq!(edited.replace(&extra, ""), initial);
+    assert!(d.canvas.engine.view().node_size(id).unwrap().height > rect.size.height);
 }
 
 #[test]
