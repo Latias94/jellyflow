@@ -13,6 +13,18 @@ use crate::{
     TimelineOptions, TimelinePosition, TimelineScale,
 };
 
+// Both dense buffers coexist during projection. At 65,536 lanes their combined
+// payload is at most 2.5 MiB on 32- and 64-bit targets, even for a single sparse item.
+const MAX_DENSE_TIMELINE_LANES: usize = 65_536;
+
+fn buffer<T>(len: usize) -> Result<Vec<T>, LayoutError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| LayoutError::InvalidOptions("timeline capacity exceeded"))?;
+    Ok(values)
+}
+
 /// Padded backdrop of a single swimlane, including all of its tracks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -41,7 +53,7 @@ pub struct TimelineGeometry {
 
 /// Returns the solved bands for a timeline request, or an empty vector for other layouts.
 /// The result captures the original measurements and translation, so this does not read
-/// the graph again. Borrow [`LayoutResult::timeline`] directly to avoid copying bands.
+/// the graph again. Borrow [`LayoutResult::timeline_bands`] to avoid copying bands.
 #[must_use]
 pub fn compute_timeline_bands<S: GraphSource + ?Sized>(
     _source: &S,
@@ -63,6 +75,13 @@ impl TimelineAxis {
         }
     }
 
+    fn edges(self, rect: CanvasRect) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Horizontal => (rect.left(), rect.top(), rect.right(), rect.bottom()),
+            Self::Vertical => (rect.top(), rect.left(), rect.bottom(), rect.right()),
+        }
+    }
+
     fn dimensions(self, size: CanvasSize) -> (f64, f64) {
         self.orient(size.width.into(), size.height.into())
     }
@@ -76,14 +95,22 @@ pub(crate) struct TimelinePlan {
     lanes: Vec<(f64, f64)>,
     ticks: Vec<(f64, f64)>,
     undated_start: Option<f64>,
+    cards: Vec<Card>,
+    rects: Vec<CanvasRect>,
 }
 
 impl TimelinePlan {
+    // Projection emits rectangles in input order, including the exact authored anchor.
+    pub(crate) fn record_rect(&mut self, rect: CanvasRect) {
+        self.rects.push(rect);
+    }
+
     pub(crate) fn finish(self, shift: Point64) -> Result<TimelineGeometry, LayoutError> {
         let (along, across) = self.axis.orient(shift.x, shift.y);
         let canvas = |v| checked_f32(v).ok_or(LayoutError::InvalidBounds);
         let project = |v| canvas(along + v);
-        let mut lanes = Vec::with_capacity(self.lanes.len());
+        let mut lanes = buffer(self.lanes.len())?;
+        let mut previous_band_end = f32::NEG_INFINITY;
         for (lane, (offset, breadth)) in self.lanes.into_iter().enumerate() {
             let (x, y) = self.axis.orient(along, across + offset);
             let (w, h) = self.axis.orient(self.end + self.padding, breadth);
@@ -94,9 +121,15 @@ impl TimelinePlan {
             if !rect.is_finite() {
                 return Err(LayoutError::InvalidBounds);
             }
+            let (_, start, _, end) = self.axis.edges(rect);
+            if start < previous_band_end {
+                return Err(LayoutError::InvalidBounds);
+            }
+            previous_band_end = end;
             lanes.push(TimelineLaneBand { lane, rect });
         }
-        let mut ticks = Vec::with_capacity(self.ticks.len());
+        validate_cards(self.axis, &lanes, &self.cards, &self.rects)?;
+        let mut ticks = buffer(self.ticks.len())?;
         for (time, offset) in self.ticks {
             let coordinate = project(offset)?;
             if ticks.last().is_some_and(|&(_, prev)| prev >= coordinate) {
@@ -106,7 +139,7 @@ impl TimelinePlan {
         }
         let undated_start = self.undated_start.map(project).transpose()?;
         if let Some(start) = undated_start
-            && start >= project(self.end)?
+            && (start >= project(self.end)? || ticks.last().is_some_and(|&(_, end)| end >= start))
         {
             return Err(LayoutError::InvalidBounds);
         }
@@ -118,6 +151,59 @@ impl TimelinePlan {
             axis_bounds: (project(self.padding)?, project(self.end)?),
         })
     }
+}
+
+// Cards arrive in chronological order on each track. Distinct ticks alone do
+// not guarantee separation after rounding the translated card origins.
+fn validate_cards(
+    axis: TimelineAxis,
+    lanes: &[TimelineLaneBand],
+    cards: &[Card],
+    rects: &[CanvasRect],
+) -> Result<(), LayoutError> {
+    let mut dated_end = f32::NEG_INFINITY;
+    let mut undated_start = f32::INFINITY;
+    let mut tracks = Vec::new();
+    for group in cards.chunk_by(|a, b| a.lane == b.lane) {
+        let (left, top, right, bottom) = axis.edges(lanes[group[0].lane].rect);
+        tracks.clear();
+        tracks
+            .try_reserve_exact(group.len())
+            .map_err(|_| LayoutError::InvalidOptions("too many timeline tracks"))?;
+        for card in group {
+            let (start, low, end, high) = axis.edges(rects[card.input_index]);
+            if start >= end
+                || low >= high
+                || start < left
+                || end > right
+                || low < top
+                || high > bottom
+            {
+                return Err(LayoutError::InvalidBounds);
+            }
+            if card.track == tracks.len() {
+                tracks.push((f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY));
+            }
+            let (last, min, max) = &mut tracks[card.track];
+            if start <= *last {
+                return Err(LayoutError::InvalidBounds);
+            }
+            *last = end;
+            *min = min.min(low);
+            *max = max.max(high);
+            match card.order {
+                Order::Dated(..) => dated_end = dated_end.max(end),
+                Order::Undated(_) => undated_start = undated_start.min(start),
+            }
+        }
+        if tracks.windows(2).any(|pair| pair[0].2 > pair[1].1) {
+            return Err(LayoutError::InvalidBounds);
+        }
+    }
+    if dated_end >= undated_start {
+        return Err(LayoutError::InvalidBounds);
+    }
+    Ok(())
 }
 
 fn validate(options: &TimelineOptions) -> Result<(), LayoutError> {
@@ -154,6 +240,7 @@ fn validate(options: &TimelineOptions) -> Result<(), LayoutError> {
 }
 
 struct Card {
+    input_index: usize,
     node: NodeId,
     lane: usize,
     order: Order,
@@ -166,11 +253,11 @@ struct Card {
 
 // A span's end contributes a tick even if no card begins there.
 fn columns(
-    items: impl Iterator<Item = (TimelinePosition, f64)>,
+    items: impl ExactSizeIterator<Item = (TimelinePosition, f64)>,
     options: &TimelineOptions,
     padding: f64,
 ) -> Result<Vec<(f64, f64)>, LayoutError> {
-    let mut values = Vec::new();
+    let mut values = buffer(items.len().saturating_mul(2))?;
     for (position, length) in items {
         let (start, end) = match position {
             TimelinePosition::Point(at) => (at, at),
@@ -188,7 +275,7 @@ fn columns(
         }
     }
     values.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut ticks = Vec::new();
+    let mut ticks = buffer(values.len())?;
     let mut offset = padding;
     let mut previous: Option<(f64, f64)> = None;
     for group in values.chunk_by(|a, b| a.0 == b.0) {
@@ -271,27 +358,39 @@ fn prepare(
     work: &mut WorkBudget,
 ) -> Result<(TimelinePlan, Vec<Card>), LayoutError> {
     validate(options)?;
+    let mut count = options.lane_count.unwrap_or(0);
+    if count > MAX_DENSE_TIMELINE_LANES {
+        return Err(LayoutError::InvalidOptions("timeline exceeds 65,536 lanes"));
+    }
     work.charge(options.items.len())?;
     work.charge(input.nodes.len())?;
-    let specs: HashMap<_, _> = options.items.iter().map(|spec| (spec.node, spec)).collect();
+    let mut specs = HashMap::new();
+    specs
+        .try_reserve(options.items.len())
+        .map_err(|_| LayoutError::InvalidOptions("too many timeline items"))?;
+    specs.extend(options.items.iter().map(|spec| (spec.node, spec)));
     let (padding, _) = options.axis.dimensions(options.lane_padding);
-    let items: Vec<_> = input
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(index, node)| {
-            let spec = specs.get(&node.id).copied().cloned().unwrap_or_else(|| {
-                TimelineItemSpec::new(
-                    node.id,
-                    0,
-                    TimelinePosition::Undated {
-                        relative_order: index as i64,
-                    },
-                )
-            });
-            (spec, options.axis.dimensions(node.size))
-        })
-        .collect();
+    let mut items = buffer(input.nodes.len())?;
+    for (index, node) in input.nodes.iter().enumerate() {
+        let spec = specs.get(&node.id).copied().cloned().unwrap_or_else(|| {
+            TimelineItemSpec::new(
+                node.id,
+                0,
+                TimelinePosition::Undated {
+                    relative_order: index as i64,
+                },
+            )
+        });
+
+        if spec.lane >= MAX_DENSE_TIMELINE_LANES {
+            return Err(LayoutError::InvalidOptions(
+                "timeline lane must be below 65,536",
+            ));
+        }
+        count = count.max(spec.lane + 1);
+        items.push((spec, options.axis.dimensions(node.size)));
+    }
+    work.charge(count)?;
     let ticks = columns(
         items
             .iter()
@@ -301,14 +400,9 @@ fn prepare(
     )?;
     let mut end = ticks.last().map_or(padding, |&(_, offset)| offset);
     let mut has_undated = false;
-    let mut count = options.lane_count.unwrap_or(0);
-    let mut cards = Vec::with_capacity(items.len());
-    for (spec, (length, breadth)) in items {
+    let mut cards = buffer(items.len())?;
+    for (input_index, (spec, (length, breadth))) in items.into_iter().enumerate() {
         let lane = spec.lane;
-        count = count.max(
-            lane.checked_add(1)
-                .ok_or(LayoutError::InvalidOptions("timeline lane index overflow"))?,
-        );
         let order = match spec.position {
             TimelinePosition::Point(at) => {
                 let index = rank(&ticks, at);
@@ -331,6 +425,7 @@ fn prepare(
             }
         };
         cards.push(Card {
+            input_index,
             node: spec.node,
             lane,
             order,
@@ -341,11 +436,7 @@ fn prepare(
             track: 0,
         });
     }
-    work.charge(count)?;
-    let mut lanes = Vec::new();
-    lanes
-        .try_reserve_exact(count)
-        .map_err(|_| LayoutError::InvalidOptions("too many timeline lanes"))?;
+    let mut lanes = buffer(count)?;
     cards.sort_unstable_by_key(|c| (c.lane, c.order, c.tie_break, c.node));
     let undated_start = has_undated.then(|| {
         if ticks.is_empty() {
@@ -362,6 +453,8 @@ fn prepare(
         lanes,
         ticks,
         undated_start,
+        cards: Vec::new(),
+        rects: buffer(cards.len())?,
     };
     Ok((plan, cards))
 }
@@ -373,7 +466,10 @@ pub(crate) fn run(
 ) -> Result<Placements, LayoutError> {
     let (mut plan, mut cards) = prepare(input, options, work)?;
     let (_, inset) = options.axis.dimensions(options.lane_padding);
-    let mut centers = Centers::with_capacity(cards.len());
+    let mut centers = Centers::new();
+    centers
+        .try_reserve(cards.len())
+        .map_err(|_| LayoutError::InvalidOptions("too many timeline cards"))?;
     let mut cross = 0.0;
     let mut remaining = cards.as_mut_slice();
     for lane in 0..plan.lanes.len() {
@@ -406,6 +502,7 @@ pub(crate) fn run(
         input.route_edges(),
         CoordinateFrame::NormalizeToMargin,
     )?;
+    plan.cards = cards;
     placements.timeline = Some(plan);
     Ok(placements)
 }

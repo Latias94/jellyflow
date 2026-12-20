@@ -309,38 +309,48 @@ impl PreparedRun {
             Ok(())
         })?;
 
-        // An explicit node scope can omit the owner of a visible target.
+        // A scoped child may sit between two omitted summary targets. Query the
+        // parent index once per affected sibling list, including omitted owners.
         if matches!(request.algorithm, LayoutAlgorithm::Tree(_))
             && matches!(request.scope, LayoutScope::Nodes(_))
-            && prepared
-                .iter()
-                .any(|node| node.branch_parent.is_some_and(|id| visible.contains(&id)))
         {
-            if source.index_capabilities().branch_summaries {
-                let mut owners = BTreeSet::new();
-                for node in &prepared {
+            let mut parents = BTreeSet::new();
+            for node in &prepared {
+                if let Some(parent) = node.branch_parent.filter(|id| visible.contains(id)) {
                     work.charge(1)?;
-                    source.for_each_summary_for_target(node.id, &mut |owner| {
-                        owners.insert(owner);
-                    });
+                    parents.insert(parent);
                 }
-                for owner in owners {
-                    if let std::collections::hash_map::Entry::Vacant(entry) = summaries.entry(owner)
-                    {
-                        work.charge(1)?;
-                        if let Some(summary) = source.node(owner).and_then(|n| n.branch_summary) {
-                            work.charge(summary.targets.len())?;
-                            entry.insert(summary.clone());
+            }
+            if source.index_capabilities().branch_summaries {
+                for parent in parents {
+                    let mut result = Ok(());
+                    source.for_each_branch_summary_child(parent, &mut |owner| {
+                        if result.is_err() {
+                            return;
                         }
-                    }
+                        result = work.charge(1).and_then(|()| {
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                summaries.entry(owner)
+                                && let Some(summary) =
+                                    source.node(owner).and_then(|n| n.branch_summary)
+                            {
+                                work.charge(summary.targets.len())?;
+                                entry.insert(summary.clone());
+                            }
+                            Ok(())
+                        });
+                    });
+                    result?;
                 }
-            } else {
+            } else if !parents.is_empty() {
                 visit_document_nodes(source, None, work, |node, work| {
                     if let Some(summary) = node.branch_summary
-                        && visible.contains(&summary.parent)
+                        && parents.contains(&summary.parent)
+                        && let std::collections::hash_map::Entry::Vacant(entry) =
+                            summaries.entry(node.id)
                     {
                         work.charge(summary.targets.len())?;
-                        summaries.insert(node.id, summary.clone());
+                        entry.insert(summary.clone());
                     }
                     Ok(())
                 })?;
@@ -507,7 +517,16 @@ impl PreparedRun {
                     .offset(origin_offset(size, node.origin));
                 checked_point(pos.x, pos.y).ok_or_else(geometry_error)?
             };
-            let rect = rect_at(pos, size, node.origin).ok_or_else(geometry_error)?;
+            let rect = rect_at(pos, size, node.origin).ok_or_else(|| {
+                if placements.timeline.is_some() {
+                    LayoutError::InvalidBounds
+                } else {
+                    geometry_error()
+                }
+            })?;
+            if let Some(plan) = &mut placements.timeline {
+                plan.record_rect(rect);
+            }
             bounds = Some(match bounds {
                 Some(acc) => acc.union(rect).ok_or(LayoutError::InvalidBounds)?,
                 None => rect,
@@ -707,10 +726,16 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
                 break (cursor, false);
             };
             let target = if indexed {
-                let mut count = 0;
-                source.for_each_summary_for_target(cursor, &mut |_| count += 1);
-                work.charge(count)?;
-                count != 0
+                let mut found = false;
+                let mut result = Ok(());
+                source.for_each_summary_for_target(cursor, &mut |_| {
+                    if result.is_ok() {
+                        result = work.charge(1);
+                        found = true;
+                    }
+                });
+                result?;
+                found
             } else {
                 summary_targets.contains(&cursor)
             };
@@ -775,11 +800,25 @@ fn validate_scoped_members<S: GraphSource + ?Sized>(
     geometry: &LayoutGeometry,
     work: &mut WorkBudget,
 ) -> Result<(), LayoutError> {
+    if frames.is_empty() {
+        return Ok(());
+    }
+    let indexed = source.index_capabilities().container_children;
+    let mut members = HashMap::<NodeId, Vec<NodeId>>::new();
+    if !indexed {
+        // Include hidden containers too, since their visible descendants must be checked.
+        visit_document_nodes(source, None, work, |node, _| {
+            if let Some(parent) = node.container {
+                members.entry(parent).or_default().push(node.id);
+            }
+            Ok(())
+        })?;
+    }
     let mut pending: Vec<_> = frames.into_iter().map(|frame| (frame, false)).collect();
     let mut hidden = HashSet::new();
     while let Some((frame, hidden_parent)) = pending.pop() {
         let mut result = Ok(());
-        source.for_each_container_child(frame, &mut |child| {
+        let mut visit = |child| {
             if result.is_ok() {
                 result = work.charge(1).and_then(|()| {
                     if !hidden_parent && selected.contains(&child) {
@@ -798,7 +837,12 @@ fn validate_scoped_members<S: GraphSource + ?Sized>(
                     Ok(())
                 });
             }
-        });
+        };
+        if indexed {
+            source.for_each_container_child(frame, &mut visit);
+        } else if let Some(children) = members.get(&frame) {
+            children.iter().copied().for_each(visit);
+        }
         result?;
     }
     Ok(())

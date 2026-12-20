@@ -153,6 +153,14 @@ pub struct LayoutResult {
 }
 
 impl LayoutResult {
+    /// Borrow the solved timeline bands in lane order, or an empty slice for other layouts.
+    #[must_use]
+    pub fn timeline_bands(&self) -> &[crate::TimelineLaneBand] {
+        self.timeline
+            .as_ref()
+            .map_or(&[], |geometry| &geometry.lanes)
+    }
+
     /// Sets node placements, for example when fitting frames around externally laid-out cards.
     #[must_use]
     pub fn with_nodes(mut self, nodes: impl IntoIterator<Item = LayoutNodePosition>) -> Self {

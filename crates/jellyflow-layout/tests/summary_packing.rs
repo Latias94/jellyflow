@@ -103,3 +103,71 @@ fn intersecting_ranges_stack_outward_and_move_together() {
         ));
     }
 }
+
+#[test]
+fn summary_owner_cannot_also_be_an_ordinary_child() {
+    let (mut graph, [p, a, _, _]) = fixture();
+    let q = graph.add_node(card(5));
+    let owner = graph.add_node(card(6).with_branch_summary(BranchSummary::new(p, [a])));
+    for parent in [q, p] {
+        graph.nodes.get_mut(&owner).unwrap().branch_parent = Some(parent);
+        assert!(matches!(
+            layout(&graph, &LayoutRequest::tree(TreeMode::Right)),
+            Err(LayoutError::InvalidOptions(_))
+        ));
+    }
+}
+
+#[test]
+fn scoped_rebalance_preserves_the_gap_between_two_omitted_targets() {
+    let (mut graph, [p, a, x, b]) = fixture();
+    for id in [a, x, b] {
+        graph.nodes.get_mut(&id).unwrap().branch_side = if id == x {
+            BranchSide::Left
+        } else {
+            BranchSide::Right
+        };
+    }
+    graph.add_node(card(5).with_branch_summary(BranchSummary::new(p, [a, b])));
+    graph.validate().unwrap();
+    let store = jellyflow::GraphStore::new(graph);
+    let request = LayoutRequest::new(LayoutAlgorithm::Tree(
+        TreeOptions::new(TreeMode::Bilateral)
+            .with_balance_policy(BilateralBalancePolicy::RebalanceAll),
+    ))
+    .with_scope(LayoutScope::nodes([p, x]));
+    for source in [store.graph() as &dyn jellyflow::GraphSource, &store] {
+        let result = layout(source, &request).unwrap();
+        assert_eq!(result.resolved_sides[&x], BranchSide::Left);
+    }
+}
+
+#[test]
+fn repeated_summary_ranges_fit_a_linear_constraint_and_outline_budget() {
+    use jellyflow_layout::LayoutBudget;
+    for n in [128, 1024] {
+        let (mut graph, [p, a, x, b]) = fixture();
+        for id in [a, b] {
+            graph.nodes.get_mut(&id).unwrap().branch_side = BranchSide::Right;
+        }
+        graph.nodes.get_mut(&x).unwrap().branch_side = BranchSide::Left;
+        for i in 0..n {
+            graph.add_node(
+                card(10 + i)
+                    .with_branch_parent(p, 2)
+                    .with_branch_side(BranchSide::Left),
+            );
+            graph.add_node(card(10 + n + i).with_branch_summary(BranchSummary::new(p, [a, b])));
+        }
+        for mode in [TreeMode::Bilateral, TreeMode::IndentOutline] {
+            let request = LayoutRequest::tree(mode)
+                .with_edge_routes(false)
+                .with_budget(LayoutBudget::steps(96 * n));
+            let result = layout(&graph, &request).unwrap();
+            assert_eq!(result.nodes.len(), (2 * n + 4) as usize);
+            if mode == TreeMode::Bilateral {
+                assert_ne!(result.resolved_sides[&x], result.resolved_sides[&a]);
+            }
+        }
+    }
+}

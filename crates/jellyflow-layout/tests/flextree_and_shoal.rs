@@ -938,9 +938,15 @@ fn scoped_bilateral_rejects_a_cycle_in_out_of_scope_ancestors() {
     graph.nodes.get_mut(&first).unwrap().branch_parent = Some(second);
     let local = graph.add_node(node(3, 100.0, 50.0).with_branch_parent(second, 1));
     let options = LayoutRequest::tree(TreeMode::Bilateral).with_scope(LayoutScope::nodes([local]));
-    assert!(
-        matches!(layout(&graph, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains("cycle"))
-    );
+    for explicit in [None, Some(second), Some(local)] {
+        if let Some(id) = explicit {
+            graph.nodes.get_mut(&id).unwrap().branch_layout =
+                Some(jellyflow::BranchLayoutMode::Right);
+        }
+        assert!(
+            matches!(layout(&graph, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains("cycle"))
+        );
+    }
 }
 
 #[test]

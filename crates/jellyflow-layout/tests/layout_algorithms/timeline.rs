@@ -25,6 +25,10 @@ fn assert_bands(graph: &Graph, options: &TimelineOptions, result: &LayoutResult)
     let bands = compute_timeline_bands(graph, &request, result);
     let geometry = result.timeline.as_ref().unwrap();
     assert_eq!(bands, geometry.lanes);
+    assert!(std::ptr::eq(
+        result.timeline_bands(),
+        geometry.lanes.as_slice()
+    ));
     assert_eq!(geometry.axis, options.axis);
     let horizontal = options.axis == TimelineAxis::Horizontal;
     for pair in bands.windows(2) {
@@ -367,4 +371,81 @@ fn simultaneous_cards_sort_by_node_id_and_leave_room_for_every_track() {
             rect(&result, pair[0]).bottom() + options.track_gap
         );
     }
+}
+
+#[test]
+fn sparse_lane_requests_are_rejected_before_dense_allocation() {
+    let mut graph: Graph = Graph::new();
+    for count in [65_537, 110_000_000] {
+        let request = LayoutRequest::timeline(TimelineOptions::default().with_lane_count(count));
+        assert!(matches!(
+            layout(&graph, &request),
+            Err(LayoutError::InvalidOptions(_))
+        ));
+    }
+    let id = graph.add_node(Node::new("card", CanvasPoint::default(), ()));
+    for lane in [65_536, 109_999_999] {
+        let options = TimelineOptions::default().with_items([Item::new(id, lane, Point(0.))]);
+        assert!(matches!(
+            layout(&graph, &LayoutRequest::timeline(options)),
+            Err(LayoutError::InvalidOptions(_))
+        ));
+    }
+    assert!(LayoutResult::default().timeline_bands().is_empty());
+}
+
+#[test]
+fn rounded_cards_must_stay_separate_even_when_ticks_are_distinct() {
+    let mut graph: Graph = Graph::new();
+    let [a, b, c] = ["first", "last", "unknown"].map(|name| {
+        graph.add_node(
+            Node::new(name, CanvasPoint::default(), ())
+                .with_fixed_size(CanvasSize::new(144., 144.))
+                .with_origin((0., 0.)),
+        )
+    });
+    for axis in [TimelineAxis::Horizontal, TimelineAxis::Vertical] {
+        for (lane, position) in [
+            (0, Undated { relative_order: 0 }),
+            (1, Undated { relative_order: 0 }),
+            (0, Point(2_147_483_926.)),
+        ] {
+            let options = TimelineOptions::default()
+                .with_axis(axis)
+                .with_scale(TimelineScale::Linear {
+                    pixels_per_unit: 1.,
+                    min_step_px: 0.,
+                    max_gap_px: None,
+                })
+                .with_items([
+                    Item::new(a, 0, Point(0.)),
+                    Item::new(b, 0, Point(2_147_483_726.)),
+                    Item::new(c, lane, position),
+                ]);
+            assert_eq!(
+                layout(&graph, &LayoutRequest::timeline(options)),
+                Err(LayoutError::InvalidBounds)
+            );
+        }
+    }
+}
+
+#[test]
+fn distinct_tracks_must_remain_disjoint_after_cross_axis_rounding() {
+    let mut graph: Graph = Graph::new();
+    let items = (0..3).map(|_| {
+        let id = graph.add_node(
+            Node::new("card", CanvasPoint::default(), ())
+                .with_fixed_size(CanvasSize::new(100., 144.)),
+        );
+        Item::new(id, 0, Point(1.))
+    });
+    // The second and third track tops both round to the same 256-pixel step.
+    let options = TimelineOptions::default()
+        .with_items(items)
+        .with_margin(CanvasSize::new(32., 2_147_483_648.));
+    assert_eq!(
+        layout(&graph, &LayoutRequest::timeline(options)),
+        Err(LayoutError::InvalidBounds)
+    );
 }
