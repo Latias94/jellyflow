@@ -85,7 +85,15 @@ pub struct CanvasAppearance {
     pub grid: GridStyle,
     pub grid_spacing: f32,
     pub edge_width: f32,
+    /// Minimum host part hit size in logical points. Zero preserves visual bounds.
+    pub host_part_min_hit_size: Vec2,
+    /// Minimum adornment hit size in logical points. Zero preserves visual bounds.
+    pub adornment_min_hit_size: Vec2,
+    /// Minimum edge label hit size in logical points. Zero preserves visual bounds.
+    pub edge_label_min_hit_size: Vec2,
+    /// Opt in to a corner placement. The egui adapter starts with the minimap hidden.
     pub minimap: MiniMapPlacement,
+    /// Legacy fallback. Explicit style overrides take priority, then non-default scene settings.
     pub minimap_size: Vec2,
     /// Minimum canvas viewport size in screen points required to display the minimap
     /// (defaults to `420 × 260`). Automatically hides the minimap in cramped split panes.
@@ -103,6 +111,9 @@ impl Default for CanvasAppearance {
             grid: GridStyle::Dots,
             grid_spacing: 28.0,
             edge_width: 2.0,
+            host_part_min_hit_size: Vec2::ZERO,
+            adornment_min_hit_size: Vec2::ZERO,
+            edge_label_min_hit_size: Vec2::ZERO,
             minimap: MiniMapPlacement::Hidden,
             minimap_size: vec2(154.0, 98.0),
             minimap_min_viewport: vec2(420.0, 260.0),
@@ -144,6 +155,21 @@ impl CanvasAppearance {
 
     pub const fn with_edge_width(mut self, width: f32) -> Self {
         self.edge_width = width;
+        self
+    }
+
+    pub const fn with_edge_label_min_hit_size(mut self, size: Vec2) -> Self {
+        self.edge_label_min_hit_size = size;
+        self
+    }
+
+    pub const fn with_adornment_min_hit_size(mut self, size: Vec2) -> Self {
+        self.adornment_min_hit_size = size;
+        self
+    }
+
+    pub const fn with_host_part_min_hit_size(mut self, size: Vec2) -> Self {
+        self.host_part_min_hit_size = size;
         self
     }
 

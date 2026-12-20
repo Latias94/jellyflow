@@ -20,6 +20,7 @@ pub struct CanvasPaintContext<'a> {
     pub(crate) frame: Option<&'a jellyflow::FramePlan>,
     pub(crate) hits: &'a RefCell<jellyflow::FrameHits>,
     pub(crate) clip: Rect,
+    pub(crate) host_part_min_hit_size: Vec2,
     pub layer: CanvasPaintLayer,
     /// Canvas bounds in egui screen points.
     pub rect: Rect,
@@ -34,15 +35,12 @@ impl CanvasPaintContext<'_> {
     /// Register an interactive part in egui screen points for this frame and paint layer.
     /// Reuse the same ID across frames. The last registration of an ID wins.
     pub fn register_host_part(&self, id: HostPartId, rect: Rect) {
-        let clipped = if rect.is_finite() {
-            rect.intersect(self.clip)
-        } else {
-            Rect::NOTHING
-        };
-        let bounds = self.projection().local_rect(clipped);
+        let (bounds, min) =
+            self.projection()
+                .hit_region(rect, self.clip, self.host_part_min_hit_size);
         self.hits
             .borrow_mut()
-            .push_host_part(id, bounds, self.layer);
+            .push_host_part_with_min_hit(id, bounds, self.layer, min);
     }
 
     /// Final hulls are available on both layers painted after measurement.
@@ -590,6 +588,8 @@ impl<'a, S: ?Sized> ScreenOverlay<'a, S, EdgeLabelContext> {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct EdgeLabelContext {
+    /// True only for the slot targeted by an active edge attachment.
+    pub attach_target: bool,
     /// Text of this slot, including independently anchored extra labels.
     pub text: String,
     pub item: EdgeLabelItem,
@@ -657,6 +657,8 @@ pub struct NodeAdornments<'a> {
     pub(crate) item: NodeLayoutItem,
     pub(crate) projection: Projection,
     pub(crate) backdrop: &'a mut Vec<egui::Shape>,
+    pub(crate) clip: Rect,
+    pub(crate) min_hit_size: Vec2,
     pub(crate) foreground: &'a mut Vec<egui::Shape>,
     pub(crate) hits: &'a mut jellyflow::FrameHits,
 }
@@ -705,13 +707,31 @@ impl NodeAdornments<'_> {
         let Some(bounds) = self.bounds(placement, size) else {
             return;
         };
-        self.foreground
-            .push(draw(self.projection.screen_rect(bounds)));
-        self.hits.push_adornment(self.item.id, slot, bounds);
+        let rect = self.projection.screen_rect(bounds);
+        self.foreground.push(draw(rect));
+        let (bounds, min) = self
+            .projection
+            .hit_region(rect, self.clip, self.min_hit_size);
+        self.hits
+            .push_adornment_with_min_hit(self.item.id, slot, bounds, min);
     }
 }
 
 pub type NodeAdornment<'a, S> = dyn FnMut(&S, &NodeAdornmentContext, &mut NodeAdornments<'_>) + 'a;
+
+/// Geometry for custom drop feedback in egui screen points.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct DropPreviewContext {
+    pub preview: DropPreview,
+    pub viewport: ViewportTransform,
+    pub rect: Rect,
+    /// Exact painted attach slot, excluding any hit expansion.
+    pub label_rect: Option<Rect>,
+}
+
+/// Return true to replace the default drop indicator. Edge and label emphasis remain visible.
+pub type DropPreviewPainter<'a, S> = dyn FnMut(&egui::Painter, &S, DropPreviewContext) -> bool + 'a;
 
 /// Borrowed callbacks for one `show` call. Drop handlers run synchronously before
 /// layout. Renderers see the resulting shared graph snapshot.
@@ -722,6 +742,7 @@ pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub paint_layer: Option<&'a mut CanvasLayerPainter<'a, S>>,
     pub edge_style: Option<&'a mut EdgeStyleResolver<'a, S>>,
     pub minimap_style: Option<&'a mut MiniMapStyleResolver<'a, S>>,
+    pub drop_preview_painter: Option<&'a mut DropPreviewPainter<'a, S>>,
     pub edge_splice: Option<&'a mut EdgeSpliceResolver<'a, S>>,
     /// Owns the entire commit, taking precedence over edge_splice.
     pub on_drop_handler: Option<&'a mut DropHandler<'a, S>>,
@@ -741,6 +762,7 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             paint_layer: None,
             edge_style: None,
             minimap_style: None,
+            drop_preview_painter: None,
             edge_splice: None,
             on_drop_handler: None,
             on_drag_preview: None,

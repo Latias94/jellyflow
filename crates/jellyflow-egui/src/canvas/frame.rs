@@ -1,0 +1,385 @@
+use super::*;
+
+use super::{
+    cards::CardRenderer,
+    overlays::{OverlayPainter, paint_drag_ghost},
+};
+
+impl FlowCanvasState {
+    pub(super) fn show_frame<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut T,
+        callbacks: &mut FlowCanvasCallbacks<'_, T>,
+    ) -> FlowCanvasResponse {
+        let available = ui.available_size().max(Vec2::splat(1.0));
+        let (rect, response) = ui.allocate_exact_size(available, Sense::focusable_noninteractive());
+        if rect.is_finite() && rect.is_positive() {
+            self.last_viewport_rect = Some(rect);
+        }
+        let document = target.document_key();
+        let canvas_id = response.id.with((ui.ctx().viewport_id(), document));
+        self.engine.sync(target);
+        let previous = self.last_document.replace(document);
+        if previous.is_some_and(|last| last != document) {
+            self.edge_action = None;
+            self.input.reset_document(&response);
+        }
+        self.sync_reduce_motion();
+        let projection = Projection {
+            rect,
+            viewport: self.engine.viewport(),
+        };
+        if previous != Some(document) {
+            self.settle.reset(projection.viewport, projection.size());
+            self.viewport_settle_deadline = None;
+        }
+        self.sync_scene_settings(projection.size());
+        let mut input =
+            self.input
+                .handle(&response, projection, &mut self.engine, target, callbacks);
+        let pending = self
+            .pending_motion_events
+            .drain(..)
+            .filter_map(|(key, event)| key.is_none_or(|key| key == document).then_some(event));
+        input.events.splice(..0, pending);
+        let viewport_settled =
+            self.reconcile_viewport_settle(projection.size(), input.now, input.viewport_debounced);
+        let viewport_moving = self.is_viewport_moving();
+
+        let mut mount = self.engine.begin_frame(target, projection.size());
+        let projection = Projection {
+            rect,
+            viewport: mount.viewport,
+        };
+        let card_painter = CardRenderer {
+            engine: &self.engine,
+            presentation: &mount.presentation,
+            projection,
+            is_viewport_moving: viewport_moving,
+            suppress_text: input.suppress_text,
+            canvas_id,
+        };
+        // Measure intrinsic anchored cards before mounting their widgets at the final top-left.
+        // Offscreen measurements can also bring a card into the viewport on this pass.
+        let anchored_cards = mount
+            .backdrop_nodes
+            .iter()
+            .chain(&mount.foreground_nodes)
+            .filter(|item| {
+                item.accepts_canonical_measurement()
+                    && item.origin != (0.0, 0.0)
+                    && item.explicit_size.is_none()
+            });
+        let mut preliminary: Vec<_> = anchored_cards
+            .filter_map(|item| {
+                let measurement = card_painter.render(ui, target, item, callbacks, None)?;
+                let size = item.sizing.resolve(Some(measurement.size), item.known_size);
+                (size != item.known_size).then_some(measurement)
+            })
+            .collect();
+        preliminary.extend(
+            mount
+                .measure_only_nodes
+                .iter()
+                .filter_map(|item| card_painter.render(ui, target, item, callbacks, None)),
+        );
+        if !preliminary.is_empty() {
+            self.engine.finish_frame(target, mount, preliminary);
+            mount = self.engine.begin_frame(target, projection.size());
+        }
+        let card_painter = CardRenderer {
+            engine: &self.engine,
+            presentation: &mount.presentation,
+            projection,
+            is_viewport_moving: viewport_moving,
+            suppress_text: input.suppress_text,
+            canvas_id,
+        };
+        let mut widgets = WidgetRegions::default();
+        let mut measurements = Vec::new();
+        let painter = ui.painter_at(rect);
+        let lod = mount.lod;
+        let hits = RefCell::new(jellyflow::FrameHits::default());
+        let paint_layer =
+            |callbacks: &mut FlowCanvasCallbacks<'_, T>, layer, frame: Option<&FramePlan>| {
+                if let Some(paint) = &mut callbacks.paint_layer {
+                    paint(
+                        &painter,
+                        target,
+                        &CanvasPaintContext {
+                            layer,
+                            frame,
+                            hits: &hits,
+                            host_part_min_hit_size: self.appearance.host_part_min_hit_size,
+                            clip: painter.clip_rect(),
+                            rect,
+                            viewport: projection.viewport,
+                            viewport_size: projection.size(),
+                            lod,
+                            visible_canvas: projection
+                                .local_rect(rect)
+                                .to_canvas_rect(projection.viewport),
+                        },
+                    );
+                }
+            };
+        paint::background(&painter, projection, self.appearance);
+        paint_layer(callbacks, CanvasPaintLayer::BehindBackdrop, None);
+        for item in &mount.backdrop_nodes {
+            measurements.extend(card_painter.render(
+                ui,
+                target,
+                item,
+                callbacks,
+                Some(&mut widgets),
+            ));
+        }
+        let backdrop_art_slot = painter.add(Shape::Noop);
+        let edge_slot = painter.add(Shape::Noop);
+        for item in &mount.foreground_nodes {
+            measurements.extend(card_painter.render(
+                ui,
+                target,
+                item,
+                callbacks,
+                Some(&mut widgets),
+            ));
+        }
+        let mut frame = self.engine.finish_frame(target, mount, measurements);
+        let projection = Projection {
+            rect,
+            viewport: frame.viewport,
+        };
+        let edge_painter = EdgePainter {
+            projection,
+            clip: painter.clip_rect(),
+            reduce_motion: self.reduce_motion,
+            appearance: self.appearance,
+            time: input.now,
+        };
+        let first_art = painter
+            .ctx()
+            .graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
+        paint_layer(callbacks, CanvasPaintLayer::AboveBackdrop, Some(&frame));
+        let (backdrop, foreground) = cards::adornments(
+            target,
+            &frame,
+            projection,
+            callbacks,
+            &mut hits.borrow_mut(),
+            painter.clip_rect(),
+            self.appearance.adornment_min_hit_size,
+        );
+        painter.extend(backdrop);
+        insert_backdrop_art(&painter, backdrop_art_slot, first_art);
+        painter.extend(foreground);
+        let mut overlays = OverlayPainter {
+            ui,
+            canvas_id,
+            projection,
+            engine: &mut self.engine,
+            edge_action: &mut self.edge_action,
+            label_min_hit_size: self.appearance.edge_label_min_hit_size,
+            widgets: &mut widgets,
+        };
+        let (label_bounds, attach_rect) =
+            overlays.paint_edge_labels(target, &frame, callbacks, &mut hits.borrow_mut());
+        paint_layer(callbacks, CanvasPaintLayer::AboveForeground, Some(&frame));
+        let published = overlays
+            .engine
+            .publish_frame_hits(&mut frame, hits.into_inner());
+        debug_assert!(published);
+        let (edge_shapes, mut animated) = edge_painter.edges(
+            target,
+            overlays.engine.view(),
+            &frame.edge_plan,
+            &frame.presentation,
+            callbacks,
+            &label_bounds,
+        );
+        painter.set(edge_slot, Shape::Vec(edge_shapes));
+
+        overlays.retain_edge_action(&mut frame, input.hover_pos);
+        let pick_hover = |engine: &CanvasEngine| {
+            input.hover_pos.map(|pos| {
+                engine
+                    .hit_plan()
+                    .unwrap_or(&frame.hit_plan)
+                    .pick_detail(engine.view(), target, projection.local(pos))
+                    .part
+            })
+        };
+        self.hovered_part = pick_hover(overlays.engine);
+        let hovered = self
+            .hovered_part
+            .map_or(HitTarget::Background, CanvasPart::target);
+        animated |= edge_painter.wire(&painter, target, &frame.presentation, callbacks);
+        paint::interaction(
+            &painter,
+            projection,
+            self.appearance,
+            &frame,
+            hovered,
+            overlays.engine.profile().connection,
+            || {
+                paint::drop_preview(
+                    &painter,
+                    projection,
+                    self.appearance,
+                    &frame,
+                    target,
+                    attach_rect,
+                    callbacks,
+                )
+            },
+        );
+        overlays.paint_chrome(target, &frame, callbacks);
+        // Native chrome registers its overlays after interaction paint.
+        if callbacks.selection_overlay.is_some()
+            || callbacks.node_hover_chrome.is_some()
+            || callbacks.edge_hover_action.is_some()
+        {
+            self.hovered_part = pick_hover(overlays.engine);
+        }
+
+        self.input.finish_frame(widgets);
+        self.paint_minimap(&painter, target, &frame, projection, callbacks);
+        if let (Some(payload), Some(pos)) = (self.active_external_drag(), input.hover_pos)
+            && !matches!(
+                self.hovered_part,
+                Some(CanvasPart::Occluder | CanvasPart::Overlay(_))
+            )
+        {
+            paint_drag_ghost(ui, &response, payload, pos, self.appearance);
+        }
+
+        a11y::describe_canvas(
+            ui,
+            &response,
+            canvas_id,
+            &frame,
+            projection,
+            self.engine.view(),
+        );
+        let cursor = if matches!(hovered, HitTarget::Connect(..))
+            && !frame.presentation.has_active_gesture()
+        {
+            jellyflow::CursorHint::Crosshair
+        } else {
+            input.cursor.unwrap_or(frame.presentation.cursor)
+        };
+        if self.engine.captured_button().is_some()
+            || self.active_external_drag().is_some()
+            || (response.contains_pointer()
+                && !input.yields_cursor
+                && ui.ctx().dragged_id().is_none())
+        {
+            ui.ctx().set_cursor_icon(input::cursor_icon(cursor));
+        }
+        if input.focused && (self.engine.needs_tick() || animated) {
+            ui.ctx().request_repaint();
+        } else if input.focused
+            && let Some(deadline) = self.viewport_settle_deadline
+        {
+            let remaining = (deadline - input.now).max(0.001);
+            ui.ctx().request_repaint_after(
+                Duration::try_from_secs_f32(remaining as f32).unwrap_or(Duration::MAX),
+            );
+        }
+        let mut paste_requests = input.paste_requests.into_iter();
+        FlowCanvasResponse {
+            response,
+            events: input.events,
+            changed: input.changed,
+            paste_request: paste_requests.next(),
+            paste_images: input.paste_images,
+            additional_paste_requests: paste_requests.collect(),
+            drop_handled: input.drop_handled,
+            animated,
+            hovered_part: self.hovered_part,
+            viewport_settled,
+            external_release: input.external_release,
+        }
+    }
+}
+
+// Only FullOutput is free of live ShapeIdx references. Move multi-clip art
+// there, after egui has finished updating foreground widgets and text ranges.
+#[derive(Default)]
+struct BackdropOrder;
+
+struct BackdropRange {
+    offset: usize,
+    count: usize,
+}
+
+impl egui::Plugin for BackdropOrder {
+    fn debug_name(&self) -> &'static str {
+        "Jellyflow backdrop order"
+    }
+
+    fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
+        let shapes = &mut output.shapes;
+        for i in 0..shapes.len() {
+            if let Shape::Callback(marker) = &shapes[i].shape
+                && let Some(&BackdropRange { offset, count }) = marker.callback.downcast_ref()
+            {
+                shapes[i].shape = Shape::Noop;
+                shapes[i..i + offset + count].rotate_right(count);
+            }
+        }
+    }
+}
+
+fn insert_backdrop_art(
+    painter: &egui::Painter,
+    slot: egui::layers::ShapeIdx,
+    first: egui::layers::ShapeIdx,
+) {
+    use egui::layers::ShapeIdx;
+    let range = painter.ctx().graphics_mut(|graphics| {
+        let list = graphics.entry(painter.layer_id());
+        let end = list.next_idx().0;
+        {
+            let mut entries = list.all_entries().skip(first.0);
+            let first_entry = entries.next()?;
+            if entries.any(|entry| {
+                entry.clip_rect != first_entry.clip_rect
+                    || entry.transform_after_tessellation
+                        != first_entry.transform_after_tessellation
+            }) {
+                return Some(BackdropRange {
+                    offset: first.0 - slot.0,
+                    count: end - first.0,
+                });
+            }
+        }
+        // A single clip fits in the reserved slot, without a post-pass move.
+        let mut art = Vec::with_capacity(end - first.0);
+        for i in first.0..end {
+            list.mutate_shape(ShapeIdx(i), |entry| {
+                art.push(std::mem::replace(&mut entry.shape, Shape::Noop));
+            });
+        }
+        let mut entry = egui::epaint::ClippedShape::new(Rect::NOTHING, Shape::Noop);
+        list.mutate_shape(first, |source| std::mem::swap(source, &mut entry));
+        entry.shape = if art.len() == 1 {
+            art.pop().unwrap()
+        } else {
+            Shape::Vec(art)
+        };
+        list.mutate_shape(slot, |reserved| *reserved = entry);
+        None
+    });
+    if let Some(range) = range {
+        painter.ctx().plugin_or_default::<BackdropOrder>();
+        painter.set(
+            slot,
+            Shape::Callback(egui::PaintCallback {
+                rect: painter.clip_rect(),
+                callback: std::sync::Arc::new(range),
+            }),
+        );
+    }
+}

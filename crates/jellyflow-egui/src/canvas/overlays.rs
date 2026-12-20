@@ -1,0 +1,417 @@
+use super::*;
+
+impl FlowCanvasState {
+    pub(super) fn sync_scene_settings(&mut self, viewport: ViewSize) {
+        let scene = self.engine.profile().scene;
+        let style = self.appearance.minimap_style;
+        let defaults = SceneSettings::default();
+        let resolve = |override_size: Option<Vec2>, value: ViewSize, default, legacy| {
+            override_size.unwrap_or_else(|| {
+                if value == default {
+                    legacy
+                } else {
+                    vec2(value.width, value.height)
+                }
+            })
+        };
+        let size = resolve(
+            style.size,
+            scene.minimap_size,
+            defaults.minimap_size,
+            self.appearance.minimap_size,
+        );
+        let min = resolve(
+            style.min_viewport,
+            scene.minimap_min_viewport,
+            defaults.minimap_min_viewport,
+            self.appearance.minimap_min_viewport,
+        );
+        let insets = style.insets.or(scene.minimap_insets).or_else(|| {
+            scene
+                .minimap_margin_px
+                .is_finite()
+                .then(|| ViewInsets::all(scene.minimap_margin_px))
+        });
+        let panel = insets.and_then(|insets| {
+            resolve_minimap_panel_rect(
+                viewport,
+                self.appearance.minimap,
+                ViewSize::new(size.x, size.y),
+                ViewSize::new(min.x, min.y),
+                insets,
+            )
+        });
+        // Freeze only visible-to-visible changes. Removing a panel releases capture
+        // before input dispatch, including a release in this very frame.
+        if panel.is_some() && self.input.captured_minimap && self.engine.captured_button().is_some()
+        {
+            return;
+        }
+        self.engine.set_minimap_override(
+            Some(panel),
+            Some(self.appearance.minimap_style.inner_padding_px),
+        );
+    }
+
+    pub(super) fn paint_minimap<T: GraphSource + ?Sized>(
+        &mut self,
+        painter: &egui::Painter,
+        target: &T,
+        frame: &FramePlan,
+        projection: Projection,
+        callbacks: &mut FlowCanvasCallbacks<'_, T>,
+    ) {
+        let minimap = frame.minimap_projection;
+        self.minimap_bounds = minimap.map(|map| map.panel_rect);
+        if let Some(map) = minimap {
+            let mut options = self.appearance.minimap_options;
+            if let Some(show) = self.appearance.minimap_style.show_edges {
+                options.show_edges = show;
+            }
+            let scene = build_minimap_scene(
+                target,
+                self.engine.view(),
+                &frame.presentation,
+                frame.viewport_size,
+                map,
+                options,
+            );
+            paint::minimap(
+                painter,
+                target,
+                projection,
+                map,
+                scene,
+                self.appearance,
+                callbacks,
+            );
+        }
+    }
+}
+
+impl OverlayPainter<'_> {
+    pub(super) fn paint_edge_labels<T: GraphSource + ?Sized>(
+        &mut self,
+        source: &T,
+        frame: &FramePlan,
+        callbacks: &mut FlowCanvasCallbacks<'_, T>,
+        hits: &mut jellyflow::FrameHits,
+    ) -> (paint::LabelBounds, Option<Rect>) {
+        let projection = self.projection;
+        let zoom = frame.viewport.zoom;
+        let mut bounds = paint::LabelBounds::default();
+        let mut attach_rect = None;
+        // Resolve once per targeted wire, never by indexing a compacted list of visible pills.
+        let target = frame
+            .presentation
+            .edge_attach_target()
+            .and_then(|(edge, slot)| {
+                slot?;
+                let item = frame
+                    .edge_plan
+                    .resting_edges
+                    .iter()
+                    .chain(&frame.edge_plan.elevated_edges)
+                    .find(|item| item.authored_edge() == Some(edge))?;
+                Some((
+                    edge,
+                    jellyflow::resolve_edge_visual_state(item, &frame.presentation),
+                ))
+            });
+        for &item in &frame.edge_labels {
+            let suppress = |hits: &mut jellyflow::FrameHits| {
+                hits.push_label_with_min_hit(item.edge, item.label_index, None, ViewSize::default())
+            };
+            let Some(overlay) = callbacks.edge_label.as_mut() else {
+                suppress(hits);
+                continue;
+            };
+            let edge = source.edge(item.edge);
+            let text = match edge
+                .as_ref()
+                .and_then(|edge| edge.label_at(item.label_index))
+            {
+                Some((text, _)) => text,
+                None if item.label_index == 0 && edge.is_some() => "",
+                None => {
+                    suppress(hits);
+                    continue;
+                }
+            };
+            let center = projection.screen(item.screen_pos);
+            let attach_target = target.is_some_and(|(id, role)| {
+                id == item.edge && role.highlights_label(item.label_index)
+            });
+            let mut context = EdgeLabelContext {
+                item,
+                attach_target,
+                zoom,
+                rect: Rect::from_center_size(center, Vec2::ZERO),
+                text: text.to_owned(),
+            };
+            let size = overlay
+                .size_resolver
+                .as_mut()
+                .map_or(overlay.size, |resolve| {
+                    resolve(self.ui.painter(), source, &context)
+                });
+            if !size.is_finite() || size.min_elem() <= 0. {
+                suppress(hits);
+                continue;
+            }
+            let rect = projection.clamp_to_canvas(Rect::from_center_size(center, size), 4.0);
+            context.rect = rect;
+            let id = self
+                .canvas_id
+                .with(("edge-label", item.edge, item.label_index));
+            let Some(mut child) = self.overlay_ui(id, rect) else {
+                suppress(hits);
+                continue;
+            };
+            // An observer alone must not claim the overlay rectangle.
+            let layer = child.layer_id();
+            child.style_mut().interaction.selectable_labels = false;
+            let before = child
+                .ctx()
+                .graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0));
+            (overlay.render)(&mut child, source, context);
+            let painted = child.ctx().graphics(|g| {
+                g.get(layer).is_some_and(|list| {
+                    list.all_entries().skip(before).any(|entry| {
+                        entry
+                            .clip_rect
+                            .intersects(entry.shape.visual_bounding_rect())
+                    })
+                })
+            });
+            let interactive = self.track_label_widgets(&child);
+            let raw = (painted || interactive).then(|| projection.local_rect(rect));
+            let (hit, min) =
+                projection.hit_region(rect, self.ui.clip_rect(), self.label_min_hit_size);
+            hits.push_label_with_min_hit(item.edge, item.label_index, raw.map(|_| hit), min);
+            if let Some(raw) = raw {
+                if attach_target {
+                    attach_rect = Some(rect);
+                }
+                bounds.entry(item.edge).or_default().push(raw);
+            }
+        }
+        (bounds, attach_rect)
+    }
+
+    // Passive space selects the edge. Only interactive widgets added by the label own clicks.
+    fn track_label_widgets(&mut self, child: &Ui) -> bool {
+        let clip = child.clip_rect();
+        child.ctx().viewport(|viewport| {
+            let widgets = &viewport.this_pass.widgets;
+            let Some((layer, start)) = widgets.order(child.unique_id()) else {
+                return false;
+            };
+            let Some((_, entries)) = widgets.layers().find(|(id, _)| **id == layer) else {
+                return false;
+            };
+            let mut interactive = false;
+            for widget in &entries[start + 1..] {
+                let rect = widget.interact_rect.intersect(clip);
+                if widget.enabled && widget.sense.interactive() && rect.is_positive() {
+                    interactive = true;
+                    self.widgets.push(rect, Some(widget.id), None);
+                }
+            }
+            interactive
+        })
+    }
+
+    /// Once the button occludes its wire, the pointer can no longer hover the wire
+    /// directly. Keep its anchor only while the pointer is still inside the button.
+    pub(super) fn retain_edge_action(&mut self, frame: &mut FramePlan, pointer: Option<Pos2>) {
+        let Some((edge, rect)) = self.edge_action.take() else {
+            return;
+        };
+        if frame.hovered_edge_midpoint.is_none()
+            && !frame.presentation.has_active_gesture()
+            && pointer.is_some_and(|p| rect.contains(p))
+            && let Some(route) = self.engine.view().edge_route(edge)
+            && !route.proxied
+            && let Some(midpoint) = frame
+                .viewport
+                .screen_point_for_canvas(route.geometry_midpoint)
+        {
+            frame.hovered_edge_midpoint = Some((edge, midpoint));
+        }
+    }
+
+    pub(super) fn paint_chrome<T: GraphSource + ?Sized>(
+        &mut self,
+        source: &T,
+        frame: &FramePlan,
+        callbacks: &mut FlowCanvasCallbacks<'_, T>,
+    ) {
+        let projection = self.projection;
+        let zoom = frame.viewport.zoom;
+        let safe = self.engine.safe_viewport_rect(frame.viewport_size);
+        let size = |v: Vec2| ViewSize::new(v.x, v.y);
+        if let Some(overlay) = callbacks.node_hover_chrome.as_mut()
+            && let Some((node, owner_rect, panel)) =
+                frame.place_node_hover_chrome(safe, size(overlay.size), 0.)
+            && let Some(item) = frame
+                .foreground_nodes
+                .iter()
+                .chain(&frame.backdrop_nodes)
+                .find(|item| item.id == node)
+        {
+            let rect = projection.screen_rect(panel);
+            self.paint(
+                ("node-hover-chrome", node),
+                rect,
+                OverlayInput::Canvas(Some((node, owner_rect))),
+                source,
+                overlay,
+                NodeHoverChromeContext {
+                    item: *item,
+                    rect,
+                    zoom,
+                },
+            );
+        }
+        if let Some(overlay) = callbacks.edge_hover_action.as_mut()
+            && let Some((edge, midpoint, panel)) =
+                frame.place_edge_hover_action(safe, size(overlay.size))
+        {
+            let rect = projection.screen_rect(panel);
+            *self.edge_action = Some((edge, rect));
+            self.paint(
+                ("edge-hover-action", edge),
+                rect,
+                OverlayInput::Child,
+                source,
+                overlay,
+                EdgeHoverActionContext {
+                    edge,
+                    screen_pos: projection.screen(midpoint),
+                    rect,
+                    zoom,
+                },
+            );
+        }
+        if let Some(overlay) = callbacks.selection_overlay.as_mut()
+            && let Some(sel_bounds) = frame.selection_screen_bounds
+            && let Some(panel) = frame.place_selection_overlay(safe, size(overlay.size), 0.)
+        {
+            let selected_nodes: Vec<_> = self
+                .engine
+                .view()
+                .selection()
+                .nodes
+                .iter()
+                .copied()
+                .collect();
+            if !selected_nodes.is_empty() {
+                let bounds = projection.screen_rect(sel_bounds);
+                let rect = projection.screen_rect(panel);
+                self.paint(
+                    "selection-overlay",
+                    rect,
+                    OverlayInput::Canvas(None),
+                    source,
+                    overlay,
+                    SelectionOverlayContext {
+                        selected_nodes,
+                        bounds,
+                        rect,
+                        zoom,
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub(super) struct OverlayPainter<'a> {
+    pub(super) ui: &'a mut Ui,
+    pub(super) canvas_id: Id,
+    pub(super) projection: Projection,
+    pub(super) edge_action: &'a mut Option<(EdgeId, Rect)>,
+    pub(super) label_min_hit_size: Vec2,
+    pub(super) engine: &'a mut CanvasEngine,
+    pub(super) widgets: &'a mut WidgetRegions,
+}
+
+enum OverlayInput {
+    Canvas(Option<(NodeId, jellyflow::ViewRect)>),
+    /// Native edge widgets also own input in egui.
+    Child,
+}
+
+impl OverlayPainter<'_> {
+    fn overlay_ui(&mut self, id: Id, rect: Rect) -> Option<Ui> {
+        let clip = rect
+            .intersect(self.projection.rect)
+            .intersect(self.ui.clip_rect());
+        if !clip.is_positive() {
+            return None;
+        }
+        let mut child = self
+            .ui
+            .new_child(UiBuilder::new().id_salt(id).max_rect(rect));
+        child.set_clip_rect(clip);
+        Some(child)
+    }
+
+    fn paint<S: GraphSource + ?Sized, C>(
+        &mut self,
+        salt: impl egui::AsIdSalt,
+        rect: Rect,
+        input: OverlayInput,
+        source: &S,
+        overlay: &mut ScreenOverlay<'_, S, C>,
+        context: C,
+    ) {
+        let id = self.canvas_id.with(salt);
+        let Some(mut child) = self.overlay_ui(id, rect) else {
+            return;
+        };
+        let clip = child.clip_rect();
+        let owner = match input {
+            OverlayInput::Canvas(owner) => owner,
+            OverlayInput::Child => {
+                self.widgets.push(clip, None, None);
+                None
+            }
+        };
+        self.engine.register_overlay(
+            OverlayId::new(id.value()),
+            self.projection.local_rect(clip),
+            owner,
+        );
+        (overlay.render)(&mut child, source, context);
+    }
+}
+
+pub(super) fn paint_drag_ghost(
+    ui: &Ui,
+    response: &Response,
+    payload: &ExternalDragPayload,
+    pos: Pos2,
+    appearance: CanvasAppearance,
+) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        Order::Tooltip,
+        response.id.with("jellyflow-external-drag-ghost"),
+    ));
+    let galley = painter.layout_no_wrap(
+        payload.label.clone(),
+        FontId::proportional(11.5),
+        Color32::WHITE,
+    );
+    let origin = pos + vec2(14.0, 14.0);
+    let rect = Rect::from_min_size(origin, galley.size() + vec2(18.0, 10.0));
+    painter.rect(
+        rect,
+        6,
+        Color32::from_rgba_unmultiplied(30, 42, 66, 232),
+        Stroke::new(1.2, appearance.theme.accent),
+        StrokeKind::Inside,
+    );
+    painter.galley(origin + vec2(9.0, 5.0), galley, Color32::WHITE);
+}

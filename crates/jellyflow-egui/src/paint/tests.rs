@@ -1,0 +1,362 @@
+use super::*;
+
+use crate::StrokeCap;
+pub(super) fn untrimmed(length: f64) -> jellyflow::EdgeStrokeInterval {
+    jellyflow::resolve_edge_stroke_interval(
+        length,
+        0.,
+        0.,
+        1.,
+        1.,
+        EdgeMarkerKind::None,
+        EdgeMarkerKind::None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn path_dashes_share_one_budget_and_reject_invalid_widths() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let projection = Projection {
+            rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(500.)),
+            viewport: ViewportTransform::default(),
+        };
+        let commands = [
+            PathCommand::MoveTo(CanvasPoint::new(0., 40.)),
+            PathCommand::LineTo(CanvasPoint::new(490., 40.)),
+        ]
+        .repeat(10);
+        for width in [f32::NAN, f32::INFINITY, f32::MAX] {
+            path_commands(
+                ui.painter(),
+                projection,
+                &commands,
+                None,
+                Some(Stroke::new(width, Color32::RED)),
+                Some((0.1, 0.1)),
+            );
+        }
+    });
+    out.textures_delta.clear();
+    let mut count = 0;
+    for shape in out.shapes {
+        if let Shape::LineSegment { stroke, .. } = shape.shape {
+            assert_eq!(stroke.width, MAX_STROKE_WIDTH_PX);
+            count += 1;
+        }
+    }
+    assert_eq!(count, MAX_VISIBLE_DASHES);
+}
+
+#[test]
+fn grid_octaves_cross_fade_at_world_aligned_thresholds() {
+    for (spacing, step, coarse) in [
+        (13.9, 27.8, 0.000606414),
+        (14.0, 14.0, 1.0),
+        (16.0, 16.0, 324.0 / 343.0),
+        (28.0, 28.0, 0.0),
+        (28.1, 28.1, 0.0),
+    ] {
+        let [(fine_step, a), (coarse_step, b)] = compute_grid_octaves(spacing, 1., false, true)
+            .unwrap()
+            .map(|o| (o.step_px, o.alpha));
+        assert_eq!((fine_step, coarse_step), (step, step * 2.0));
+        assert!((b - coarse).abs() < 1e-6 && (a - (1.0 - coarse)).abs() < 1e-6);
+    }
+    assert_eq!(
+        compute_grid_octaves(7.0, 1., false, false)
+            .unwrap()
+            .map(|o| (o.step_px, o.alpha)),
+        [(14.0, 1.0), (28.0, 0.0)]
+    );
+}
+
+#[test]
+fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
+    use jellyflow::{CanvasSize, DropPreview, Edge, Graph, Node};
+    let mut graph: Graph = Graph::new();
+    let card = |x| {
+        Node::new("card", CanvasPoint::new(x, 200.), ()).with_fixed_size(CanvasSize::new(80., 40.))
+    };
+    let a = graph.add_node(card(0.));
+    let b = graph.add_node(card(600.));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    let mut presentation = InteractionPresentation::default();
+    presentation.cut_edges.insert(edge);
+    presentation.drop_preview = Some(DropPreview::new(
+        DropIntent::SpliceEdge {
+            edge,
+            canvas_pos: CanvasPoint::new(300., 220.),
+        },
+        None,
+        None,
+    ));
+    let plan = view.build_edge_paint_plan_for_edges(&graph, &presentation, &[edge]);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 500.));
+    let painter = EdgePainter {
+        projection: Projection {
+            rect,
+            viewport: ViewportTransform::default(),
+        },
+        clip: rect,
+        appearance: CanvasAppearance::default(),
+        time: 0.,
+        reduce_motion: false,
+    };
+    let mut seen = Vec::new();
+    let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
+    let mut resolve = |_: &Graph, target| {
+        seen.push(target);
+        EdgeStyle::default().with_taper(f32::MAX, f32::MAX)
+    };
+    let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+    callbacks.edge_style = Some(&mut resolve);
+    let (shapes, _) = painter.edges(
+        &graph,
+        &view,
+        &plan,
+        &presentation,
+        &mut callbacks,
+        &LabelBounds::default(),
+    );
+    assert!(matches!(
+        seen.as_slice(),
+        [EdgeStyleTarget::Edge {
+            marked_for_cut: true,
+            splice_target: true,
+            ..
+        }]
+    ));
+    let Some(Shape::Mesh(mesh)) = shapes.iter().rev().find(|s| matches!(s, Shape::Mesh(_))) else {
+        panic!("missing edge mesh")
+    };
+    assert!(!mesh.vertices.is_empty());
+    assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
+    assert!(mesh.calc_bounds().height() <= MAX_STROKE_WIDTH_PX + 2.);
+    assert!(
+        mesh.vertices
+            .iter()
+            .any(|v| v.color == painter.appearance.theme.cut)
+    );
+}
+
+#[test]
+fn nearly_collinear_tapered_bends_have_finite_vertices() {
+    let points = [
+        pos2(0., 0.),
+        pos2(50., 0.),
+        pos2(50.01, 0.00001),
+        pos2(90., 0.00002),
+        pos2(140., 0.00002),
+        pos2(160., 20.),
+    ];
+    let segments: Vec<_> = points
+        .windows(2)
+        .map(|p| stroke_segment(p[0], p[1]))
+        .collect();
+    let ink = Ink {
+        style: EdgeStyle::default().with_taper(20., 1.),
+        halo: None,
+        marker_color: None,
+        width: 20.,
+        end_width: 1.,
+        start: Color32::RED,
+        end: Color32::BLUE,
+        dash: None,
+        markers: [EdgeMarkerKind::None; 2],
+        target_backoff: 0.,
+    };
+    let mut shapes = Vec::new();
+    let length = segments.iter().map(|s| s.2).sum();
+    assert!(ribbon::paint(
+        &mut shapes,
+        Rect::EVERYTHING,
+        &segments,
+        &ink,
+        &untrimmed(length),
+        0.,
+        &[],
+        Pos2::ZERO
+    ));
+    let [Shape::Mesh(mesh)] = shapes.as_slice() else {
+        panic!("missing ribbon")
+    };
+    assert!(!mesh.vertices.is_empty());
+    assert!(
+        mesh.vertices
+            .iter()
+            .all(|v| v.pos.is_finite() && v.pos.x.abs() < 200. && v.pos.y.abs() < 40.)
+    );
+}
+
+#[test]
+fn foldback_rounds_the_tip_at_the_same_gradient_and_taper_stop() {
+    let ink = Ink {
+        style: EdgeStyle::default().with_line_cap(StrokeCap::Butt),
+        halo: None,
+        marker_color: None,
+        width: 10.0,
+        end_width: 2.0,
+        start: Color32::RED,
+        end: Color32::BLUE,
+        dash: None,
+        markers: [EdgeMarkerKind::None; 2],
+        target_backoff: 0.0,
+    };
+    let a = pos2(10.0, 20.0);
+    let b = pos2(60.0, 20.0);
+    let mut shapes = Vec::new();
+    assert!(ribbon::paint(
+        &mut shapes,
+        Rect::EVERYTHING,
+        &[stroke_segment(a, b), stroke_segment(b, a)],
+        &ink,
+        &untrimmed(100.),
+        0.,
+        &[],
+        Pos2::ZERO
+    ));
+    let [Shape::Mesh(mesh)] = shapes.as_slice() else {
+        panic!("missing ribbon")
+    };
+    let joint = blend(ink.start, ink.end, 0.5);
+    let tip: Vec<_> = mesh
+        .vertices
+        .iter()
+        .filter(|v| v.color == joint && v.pos.x >= b.x)
+        .collect();
+    assert!(tip.len() > 4);
+    for vertex in tip {
+        let radius = vertex.pos.distance(b);
+        assert!(radius == 0. || (radius - 3.).abs() < 0.001);
+    }
+    assert!((63.5..=63.651).contains(&mesh.calc_bounds().right()));
+}
+
+#[test]
+fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
+    use jellyflow::{CanvasSize, EdgeRoute, Graph, Node, StructuralConnectorMode};
+    let mut graph: Graph = Graph::new();
+    let card = |x, y| {
+        Node::new("topic", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(80., 40.))
+    };
+    let root = graph.add_node(card(20., 120.));
+    let upper = graph.add_node(card(220., 20.).with_branch_parent(root, 0));
+    graph.add_node(card(220., 220.).with_branch_parent(root, 1));
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::fork_spine()));
+    view.sync_graph(&graph);
+    let presentation = InteractionPresentation::default();
+    let mut plan = view.build_edge_paint_plan(&graph, ViewSize::new(400., 300.), &presentation);
+    assert_eq!(plan.fork_trunks.len(), 3);
+    let joint = plan.fork_trunks[0].end;
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
+    let mut painter = EdgePainter {
+        projection: Projection {
+            rect,
+            viewport: ViewportTransform::default(),
+        },
+        clip: rect,
+        appearance: CanvasAppearance::default(),
+        time: 0.,
+        reduce_motion: false,
+    };
+    let blue = Color32::from_rgba_unmultiplied(20, 80, 160, 128);
+    for (mixed, all_dim, opacity) in [
+        (true, true, 0.5),
+        (false, true, 0.5),
+        (false, false, 0.5),
+        (true, true, 0.),
+    ] {
+        painter.appearance.chrome.dimmed_edge_opacity = opacity;
+        for item in &mut plan.resting_edges {
+            item.emphasis = if all_dim || item.target == upper {
+                NodeEmphasis::Dimmed
+            } else {
+                NodeEmphasis::Normal
+            };
+        }
+        let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
+        let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+        let mut resolve = |_: &Graph, target| {
+            let first = matches!(target, EdgeStyleTarget::Edge {target, ..} if target == upper);
+            let color = if mixed && first { Color32::RED } else { blue };
+            EdgeStyle::default()
+                .with_width(if first { 6. } else { 8. })
+                .with_color(color)
+                .with_halo(EdgeHalo::new(blue, 3.))
+                .with_animated(15.)
+        };
+        callbacks.edge_style = Some(&mut resolve);
+        let (shapes, animated) = painter.edges(
+            &graph,
+            &view,
+            &plan,
+            &presentation,
+            &mut callbacks,
+            &LabelBounds::default(),
+        );
+        assert_eq!(animated, !all_dim && opacity > 0.);
+        if opacity == 0. {
+            continue;
+        }
+        let expected = if mixed {
+            painter.appearance.theme.structural
+        } else {
+            blue
+        }
+        .gamma_multiply(if all_dim { opacity } else { 1. });
+        let Shape::Mesh(mesh) = &shapes[0] else {
+            panic!()
+        };
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.color == expected || v.color == Color32::TRANSPARENT)
+        );
+        assert!(
+            mesh.vertices
+                .iter()
+                .any(|v| v.color == expected && v.pos == pos2(joint.x + 3., joint.y))
+        );
+        // A point just off the center avoids sampling a shared triangle boundary.
+        let sample = pos2(joint.x + 0.25, joint.y + 0.125);
+        let coverage = shapes
+            .iter()
+            .map(|shape| {
+                let Shape::Mesh(mesh) = shape else { panic!() };
+                mesh.indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .filter(|tri| {
+                        let [a, b, c] = tri.map(|i| mesh.vertices[i as usize].pos);
+                        let signs = [(a, b), (b, c), (c, a)]
+                            .map(|(p, q)| (sample - p).dot((q - p).rot90()));
+                        signs.iter().all(|s| *s > 0.) || signs.iter().all(|s| *s < 0.)
+                    })
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(coverage, 1);
+    }
+
+    // Projection and clipping can round both endpoints onto the same pixel.
+    plan.resting_edges.clear();
+    plan.fork_trunks.truncate(1);
+    plan.fork_trunks[0].end = plan.fork_trunks[0].start;
+    let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
+    let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+    let (shapes, _) = painter.edges(
+        &graph,
+        &view,
+        &plan,
+        &presentation,
+        &mut callbacks,
+        &LabelBounds::default(),
+    );
+    assert!(shapes.is_empty());
+}
