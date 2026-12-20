@@ -43,15 +43,6 @@ impl StudyCanvasWorkspace {
             }
             self.finish_title_edit(EditExitMode::Suspend, window, cx);
             window.focus(&self.canvas.read(cx).focus_handle(cx), cx);
-        } else if key.key == "escape" && self.context_menu.take().is_some() {
-            cx.notify();
-        } else if key.key == "escape"
-            && self.search.is_some()
-            && !self.search_input.read(cx).is_composing()
-        {
-            self.toggle_search(window, cx);
-        } else if key.key == "escape" && self.chooser.take().is_some() {
-            cx.notify();
         } else if key.key == "escape"
             && !crate::workspaces::can_restore(
                 self.canvas.read(cx).has_active_gesture(),
@@ -62,8 +53,23 @@ impl StudyCanvasWorkspace {
                 },
             )
         {
-            self.pending_drag.borrow_mut().take();
+            let pending = self.pending_drag.borrow_mut().take().is_some();
+            if pending && !self.canvas.read(cx).has_active_gesture() {
+                self.canvas
+                    .update(cx, |canvas, cx| canvas.cancel_external_drag(window, cx));
+                cx.stop_propagation();
+                window.prevent_default();
+            }
             return;
+        } else if key.key == "escape" && self.context_menu.take().is_some() {
+            cx.notify();
+        } else if key.key == "escape"
+            && self.search.is_some()
+            && !self.search_input.read(cx).is_composing()
+        {
+            self.toggle_search(window, cx);
+        } else if key.key == "escape" && self.chooser.take().is_some() {
+            cx.notify();
         } else if key.key == "escape"
             && self.search.is_none()
             && let Some(stop) = self.return_stack.pop()
@@ -80,21 +86,15 @@ impl StudyCanvasWorkspace {
             }
             if let Some(previous) = restore {
                 let (changed, active) = self.canvas.update(cx, |canvas, cx| {
-                    let before = canvas.selection();
                     let (selection, active) = stop.restore_selection(
-                        &mut canvas.engine_mut(),
+                        canvas.engine().view(),
                         self.store.read(cx),
                         previous,
                     );
-                    if selection == before {
-                        return (None, active);
-                    }
-                    cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
-                        selection: selection.clone(),
-                        origin: jellyflow::ChangeOrigin::Programmatic,
-                    }));
-                    cx.notify();
-                    (Some(selection), active)
+                    let changed = canvas
+                        .set_selection(selection, cx)
+                        .then(|| canvas.selection());
+                    (changed, active)
                 });
                 self.active_node = active;
                 self.reveal_selection = changed;
@@ -103,6 +103,20 @@ impl StudyCanvasWorkspace {
             self.show_passage(stop.previous_passage_id);
             self.status_banner = "Returned to previous view.".into();
             cx.notify();
+        } else if key.key == "escape" {
+            let tag = self.active_tag.borrow().clone();
+            if let Some(tag) = tag {
+                self.toggle_tag_filter(tag, window, cx);
+            } else if !crate::workspaces::escape_focus_or_selection(&self.canvas, window, cx) {
+                return;
+            }
+        } else if key.key == "0"
+            && (mods.control || mods.platform)
+            && mods.shift
+            && !mods.alt
+            && self.canvas.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.fit_layout(28., Some(ViewportTransition::FAST), window, cx);
         } else {
             let canvas = self.canvas.read(cx);
             let scope = if self.outline_focus.is_focused(window) {
@@ -181,11 +195,6 @@ impl StudyCanvasWorkspace {
                     self.canvas
                         .update(cx, |canvas, cx| canvas.delete_selection(window, cx));
                 }
-                Intent::CancelDragOrClearSelection if scope == FocusScope::OutlineRow => {
-                    self.canvas
-                        .update(cx, |canvas, cx| canvas.clear_selection(cx));
-                }
-                // Canvas Escape and Delete also handle live gestures and branch connectors.
                 _ => return,
             }
         }

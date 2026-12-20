@@ -373,6 +373,14 @@ impl GraphCommandTarget for StudyStore {
         self.document.copy_selection(nodes)
     }
 
+    fn pasted_nodes_have_ports(&self, nodes: &[NodeId]) -> bool {
+        self.document.pasted_nodes_have_ports(nodes)
+    }
+
+    fn paste_is_insert_only(&self) -> bool {
+        self.document.paste_is_insert_only()
+    }
+
     fn paste_clipboard(&mut self, step: CanvasPoint) -> PasteOutcome {
         self.document_mut().paste_clipboard(step)
     }

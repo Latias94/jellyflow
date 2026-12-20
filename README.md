@@ -38,6 +38,13 @@ Every diagram paradigm below ships as a **self-contained, runnable reference mod
 - **Calm, natural desktop interactions.** Arbitrate node dragging vs. text copying effortlessly with `TextDragPolicy::SelectWhenSelected` + truthful `CursorHint::Text` (`IBeam`) and scoped `Ctrl+C` / `Esc` ladders, reveal offscreen targets with minimal-pan `RevealPlan` + `RevealRestore`, lock edited cards on screen via `compensate_world_shift`, and wrap read-only models in `ReadOnly<S>` with zero boilerplate.
 - **Synchronous, safe and zero-idle.** The headless crates enforce `#![forbid(unsafe_code)]`, compile cleanly on `wasm32`, accept host-supplied `dt_secs` and stop ticking completely when motion settles.
 
+### Text selection and editing
+
+- **jellyflow-gpui** accepts a custom `TextSelectionHost`. The default host is a no-op.
+- **jellyflow-gpui-kit** integrates `SelectableText` and `TextSelectionLayer`.
+- **jellyflow-egui** uses native `egui::Label` selection and clipboard support.
+- [study-canvas](examples/study-canvas) and [egui-studio](examples/egui-studio) demonstrate how the host protects editing drafts.
+
 ## Flagship Showcases
 
 ### Research & Analytical Workspaces
@@ -206,11 +213,15 @@ pub fn mount(graph: Graph<String>, cx: &mut App) -> Entity<FlowCanvas<GraphStore
 Use `egui 0.38`, `jellyflow` and `jellyflow-egui`. Call `new_canvas` once, retain the state alongside the store and call `draw` from the UI each frame.
 
 ```rust
-use jellyflow::GraphStore;
+use jellyflow::{CanvasProfile, GraphStore, TextDragPolicy};
 use jellyflow_egui::{FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext};
 
 pub fn new_canvas() -> FlowCanvasState {
-    FlowCanvasState::default().with_mindmap_preset()
+    let mut profile = CanvasProfile::mindmap();
+    // The mindmap preset defaults to DragCardUnlessEditing. With this policy,
+    // dragging selectable_text on an already selected card selects its text.
+    profile.text = TextDragPolicy::SelectWhenSelected;
+    FlowCanvasState::new(profile)
 }
 
 pub fn draw(ui: &mut egui::Ui, canvas: &mut FlowCanvasState, store: &mut GraphStore<String>) {

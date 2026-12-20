@@ -389,7 +389,6 @@ fn card_shell(
     };
 
     // The structural path already paints the full bottom edge behind the node.
-    // Keep emphasis beside the text so the bottom edge stays visible.
     rounded(div().relative().w_full().overflow_hidden())
         .when(!flat, |card| {
             card.bg(color(style.fill))
@@ -409,19 +408,29 @@ fn card_shell(
                     .bg(accent),
             )
         })
-        .when(emphasis, |card| {
-            let marker = div().absolute();
-            card.child(if flat {
-                marker
-                    .left_0()
-                    .top(px(4.0))
-                    .bottom(px(4.0))
-                    .w(px(2.0))
-                    .rounded_full()
-                    .bg(border)
-            } else {
-                rounded(marker.inset_0()).border_2().border_color(border)
-            })
+        .when(flat && (emphasis || ctx.item.hovered), |card| {
+            card.rounded(px(7.))
+                .bg(Hsla {
+                    a: if emphasis { 0.17 } else { 0.11 },
+                    ..accent
+                })
+                .when(emphasis, |card| {
+                    card.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(Hsla { a: 0.48, ..accent }),
+                    )
+                })
+        })
+        .when(!flat && emphasis, |card| {
+            card.child(
+                rounded(div().absolute().inset_0())
+                    .border_2()
+                    .border_color(border),
+            )
         })
 }
 
@@ -474,8 +483,7 @@ fn render_full_card(
         .map(|(ix, t)| (ix, t.clone()))
         .collect();
     let flags: Vec<_> = state_badges(ctx, dark, (9.0 * zoom).max(4.0)).collect();
-    let show_fold =
-        !centered_root && (ctx.has_branch_children() || item.collapsed_descendant_count > 0);
+    let show_fold = !centered_root && (ctx.has_branch_children() || item.collapsed);
     let visible_sources: Vec<_> = card
         .sources
         .iter()
@@ -530,7 +538,9 @@ fn render_full_card(
                                         .id(tag_id)
                                         .flex_none()
                                         .px(px((6.5 * zoom).max(2.5)))
-                                        .py(px((2.0 * zoom).max(1.0)))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(17. * zoom))
                                         .rounded(px((5.0 * zoom).max(2.0)))
                                         .bg(if is_active {
                                             stripe
@@ -541,7 +551,7 @@ fn render_full_card(
                                             }
                                         })
                                         .text_size(px((9.5 * zoom).max(3.5)))
-                                        .line_height(px(13. * zoom))
+                                        .line_height(px((9.5 * zoom).max(3.5)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if is_active {
                                             hsla(0.0, 0.0, 1.0, 1.0)
@@ -605,11 +615,13 @@ fn render_full_card(
                                     div()
                                         .id(SharedString::from(format!("study-cit-{node_id}-{ix}")))
                                         .px(px(5. * zoom))
-                                        .py(px(1.5 * zoom))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(16. * zoom))
                                         .rounded_full()
                                         .bg(Hsla { a: 0.12, ..stripe })
                                         .text_size(px((9.5 * zoom).max(3.5)))
-                                        .line_height(px(13. * zoom))
+                                        .line_height(px((9.5 * zoom).max(3.5)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(stripe)
                                         .cursor_pointer()
@@ -642,6 +654,7 @@ fn render_full_card(
                                             }
                                         })
                                         .text_size(px((9.0 * zoom).max(3.5)))
+                                        .line_height(px((9.0 * zoom).max(3.5)))
                                         .text_color(if is_active {
                                             hsla(0.0, 0.0, 1.0, 1.0)
                                         } else {
@@ -662,24 +675,25 @@ fn render_full_card(
                                         .rounded(px(99.0))
                                         .bg(hsla(0.64, 0.70, 0.52, 1.0))
                                         .text_size(px((9.0 * zoom).max(3.5)))
+                                        .line_height(px((9.0 * zoom).max(3.5)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(hsla(0.0, 0.0, 1.0, 1.0))
                                         .child("FOCUSED"),
                                 )
                             })
                             .when(show_fold, |row| {
-                                let label = if item.collapsed_descendant_count > 0 {
-                                    format!("+{}", item.collapsed_descendant_count)
-                                } else {
-                                    "−".to_owned()
-                                };
                                 row.child(
                                     div().ml_auto().child(
                                         ctx.nodrag(
                                             div()
                                                 .id(fold_el_id)
                                                 .px(px((5.5 * zoom).max(2.0)))
-                                                .py(px((1.0 * zoom).max(0.75)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .min_w(px(20. * zoom))
+                                                .h(px(16. * zoom))
+                                                .line_height(px((9.5 * zoom).max(3.5)))
                                                 .rounded_full()
                                                 .bg(Hsla {
                                                     a: 0.12,
@@ -692,7 +706,24 @@ fn render_full_card(
                                                 .on_click(move |_, window, cx| {
                                                     on_fold(node_id, window, cx)
                                                 })
-                                                .child(label),
+                                                .when_else(
+                                                    item.collapsed,
+                                                    |d| {
+                                                        d.child(format!(
+                                                            "+{}",
+                                                            item.collapsed_descendant_count.max(1)
+                                                        ))
+                                                    },
+                                                    |d| {
+                                                        d.child(
+                                                            div()
+                                                                .w(px(8. * zoom))
+                                                                .h(px((1.5 * zoom).max(1.)))
+                                                                .rounded_full()
+                                                                .bg(muted_color),
+                                                        )
+                                                    },
+                                                ),
                                         ),
                                     ),
                                 )
@@ -727,16 +758,6 @@ fn render_compact_card(
         .flex()
         .items_center()
         .gap(px(4.0))
-        .when(style.shape == NodeShape::Card, |row| {
-            row.child(
-                div()
-                    .flex_none()
-                    .w(px(2.5))
-                    .h(px(h * 0.62))
-                    .rounded_full()
-                    .bg(color(style.accent)),
-            )
-        })
         .when(h >= 10.0, |row| {
             row.child(
                 div()
@@ -760,6 +781,7 @@ fn render_compact_card(
                         .rounded_full()
                         .bg(Hsla { a: 0.14, ..text })
                         .text_size(px(font))
+                        .line_height(px(font))
                         .text_color(text)
                         .child(format!("+{}", item.collapsed_descendant_count)),
                 )
@@ -839,7 +861,7 @@ fn state_badges(ctx: &NodeRenderContext, dark: bool, font: f32) -> impl Iterator
             .bg(hsla(hue, 0.45, if dark { 0.27 } else { 0.91 }, 1.0))
             .text_color(hsla(hue, 0.51, if dark { 0.87 } else { 0.27 }, 1.0))
             .text_size(px(font))
-            .line_height(px(font * 1.2))
+            .line_height(px(font))
             .font_weight(gpui_kit::FontWeight::BOLD)
             .whitespace_nowrap()
             .child(label)

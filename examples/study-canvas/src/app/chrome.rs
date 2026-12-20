@@ -8,6 +8,20 @@ use jellyflow_mindmap::MindmapError;
 
 use super::*;
 
+pub(super) fn zoom_button(plus: bool, dark: bool) -> Stateful<Div> {
+    let ink = if dark {
+        hsla(0.60, 0.10, 0.80, 1.)
+    } else {
+        hsla(0.62, 0.16, 0.34, 1.)
+    };
+    toolbar_btn(
+        if plus { "zoom-in" } else { "zoom-out" },
+        crate::workspaces::zoom_symbol(plus, ink),
+        false,
+        dark,
+    )
+}
+
 const BOOKMARK_NAME: &str = "Study view";
 const MENU_WIDTH: f32 = 200.0;
 const MENU_ROW: f32 = 28.0;
