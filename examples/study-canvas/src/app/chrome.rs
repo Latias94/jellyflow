@@ -285,9 +285,7 @@ impl StudyCanvasWorkspace {
             StudyAction::AddTopic(pos) => self.insert_topic(window, cx, |tx| {
                 Ok((tx.add_node_with_ports(new_topic(pos), [])?, None))
             }),
-            StudyAction::Fit => self.canvas.update(cx, |canvas, cx| {
-                canvas.fit_view(42.0, transition, window, cx);
-            }),
+            StudyAction::Fit => self.fit_layout(42.0, transition, window, cx),
             StudyAction::Reset => self.canvas.update(cx, |canvas, cx| {
                 canvas.reset_zoom(transition, window, cx);
             }),
@@ -361,7 +359,13 @@ impl StudyCanvasWorkspace {
                     if anchor.is_some() {
                         let layout = self.layout.borrow();
                         let mut geometry = layout.geometry();
-                        let style = node_style(&tx.as_source(), &layout.preset.theme, node);
+                        let style = crate::model::shared::card_style(
+                            &Default::default(),
+                            &tx.as_source(),
+                            &layout.preset.theme,
+                            node,
+                        )
+                        .0;
                         geometry.node_sizes.insert(
                             node,
                             self.card_measurer.measure(&tx.graph().nodes[&node], style),

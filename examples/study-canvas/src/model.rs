@@ -1,6 +1,8 @@
 //! Domain data model and pre-populated reading + spatial mindmap study workspace.
 
 mod layout;
+#[path = "study_shared.rs"]
+pub mod shared;
 mod store;
 mod theme;
 

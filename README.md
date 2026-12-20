@@ -10,6 +10,8 @@
 
 A renderer-agnostic, synchronous Rust node-graph and spatial-knowledge canvas engine powering both **structured dataflow editors** (Shader Graphs, workflows) and **mindmap & spatial-note workspaces** on Native Desktop and WebAssembly.
 
+[`jellyflow-mindmap`](crates/jellyflow-mindmap) gives both Study examples the same undoable branch edits, keyboard navigation, summaries, fold compaction and themes.
+
 [**Overview & Benchmarks**](https://frankorz.com/jellyflow/) · [**Live WASM Demo**](https://frankorz.com/jellyflow/demo/) ([Study Mindmap](https://frankorz.com/jellyflow/demo/#study) · [PBR Shader Graph](https://frankorz.com/jellyflow/demo/#shader) · [5,000-Node Stress](https://frankorz.com/jellyflow/demo/#stress)) · [**Architecture**](ARCHITECTURE.md) · [**Best Practices**](docs/best-practices.md) · [**Changelog**](CHANGELOG.md)
 
 ---
@@ -54,6 +56,7 @@ Graph / GraphSource / GraphCommandTarget
    CanvasEngine  (CanvasProfile + CanvasView + Interaction + LayoutAnimator)
         │
         ├──▶ jellyflow-layout    (Tree · Shoal · Dagre · Radial · Grid · Force · Fit · Route)
+        ├──▶ jellyflow-mindmap   (Ordered forest editing · Navigation · Summaries · Themes)
         ├──▶ jellyflow-gpui      (official Zed gpui 0.3, zero gpui-kit deps)
         ├──▶ jellyflow-gpui-kit  (gpui-kit 1.0: official gpui 0.3 / gpui-fast + SelectableText)
         ├──▶ jellyflow-egui      (egui 0.38: Native Desktop + WebAssembly)
@@ -70,6 +73,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md), the ADRs in [docs/adr/](docs/adr/), and 
 | --- | --- | --- | --- |
 | [`jellyflow`](crates/jellyflow) | `#![forbid(unsafe_code)]` headless graph store, tri-axis view, routing, interaction, animation & `CanvasEngine` | None | `json` (`GraphStore::from_json` / `to_json_pretty`) |
 | [`jellyflow-layout`](crates/jellyflow-layout) | `#![forbid(unsafe_code)]` unified `LayoutRequest` (`Tree`, `Shoal`, `Grid`, `Radial`, `Freeform`), `fit_containers` & `route_edges` | `shoal` (`merman-layout-shoal`) | `dagre` (`dugong`), `force` (`manatee`); `--no-default-features` keeps zero-dep `Tree` / `Radial` / `Freeform` / alignment / container fit |
+| [`jellyflow-mindmap`](crates/jellyflow-mindmap) | Headless mindmap commands, drop planning, navigation, fold compaction and themes | None | `shoal` (enables `jellyflow-layout/shoal`) |
 | [`jellyflow-gpui`](crates/jellyflow-gpui) | `#![forbid(unsafe_code)]` unstyled canvas adapter for **official Zed `gpui 0.3`** (zero `gpui-kit` deps) | None | Works directly with `gpui = "0.3"` and `gpui_platform` |
 | [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `#![forbid(unsafe_code)]` unstyled canvas adapter for **`gpui-kit 1.0`** (`SelectableText`, `ThemeAppearance`, `Root` arbitration) | `gpui-pre` (official `gpui 0.3`) | `gpui-fast` (`--no-default-features --features gpui-fast`) |
 | [`jellyflow-egui`](crates/jellyflow-egui) | `#![forbid(unsafe_code)]` unstyled `egui 0.38` adapter (Native + `wasm32`, multi-touch, AccessKit, external DnD) | None | Works on Native Desktop and `wasm32-unknown-unknown` with zero extra flags |
@@ -207,7 +211,7 @@ cargo fmt --manifest-path examples/gpui-minimal/Cargo.toml --check
 cargo nextest run --workspace --all-features --locked
 cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked
 cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked
-cargo nextest run -p jellyflow -p jellyflow-layout --no-default-features --locked
+cargo nextest run -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked
 cargo test --workspace --doc --all-features --locked
 cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
@@ -215,10 +219,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/C
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
 cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
-cargo clippy -p jellyflow -p jellyflow-layout --all-targets --no-default-features --locked -- -D warnings
+cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
 cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
+cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --locked
+cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
 cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
 cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path examples/study-canvas/Cargo.toml --locked

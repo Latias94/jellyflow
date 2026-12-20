@@ -113,7 +113,7 @@ fn prepare(scene: &mut StudyScene, ui: &Ui) {
     let store = StudyStore::new(diagram(scene.preset));
     let mut graph = store.graph().clone();
     for node in graph.nodes.values_mut() {
-        let style = styles::node_style(&scene.theme, &store, node.id);
+        let style = styles::node_style(&scene.palette, &scene.theme, &store, node.id);
         let galley = ui.painter().layout_no_wrap(
             node.data.title.clone(),
             FontId::proportional(style.font_size_px),

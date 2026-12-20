@@ -29,7 +29,7 @@ impl StudyCanvasWorkspace {
             let ime_composing =
                 self.title_input.read(cx).is_composing() || self.note_input.read(cx).is_composing();
             let scope = FocusScope::InlineTextEdit { ime_composing };
-            if key_intent(scope, key) != Some(Intent::ExitEdit) {
+            if key_intent(scope, key, ime_composing) != Some(Intent::ExitEdit) {
                 return;
             }
             self.finish_title_edit(false, window, cx);
@@ -66,7 +66,7 @@ impl StudyCanvasWorkspace {
                 window.prevent_default();
                 return;
             }
-            let Some(intent) = key_intent(scope, key) else {
+            let Some(intent) = key_intent(scope, key, false) else {
                 return;
             };
             let nodes = canvas.selection().nodes.into_iter().collect();
@@ -149,6 +149,11 @@ impl StudyCanvasWorkspace {
             },
         };
         if self.run_command(command, Some(node), cx) {
+            self.canvas.update(cx, |canvas, cx| {
+                if position.is_some() && canvas.engine().view().focus_root() == Some(anchor) {
+                    canvas.set_focus_root(None, false, window, cx);
+                }
+            });
             self.begin_title_edit(id, window, cx);
         }
     }
@@ -165,7 +170,12 @@ impl StudyCanvasWorkspace {
         spec
     }
 
-    pub(super) fn quick_add_excerpt(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn quick_add_excerpt(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let passage = &self.passages[index];
         let store = self.store.read(cx);
         let root = store
@@ -213,6 +223,13 @@ impl StudyCanvasWorkspace {
         if let Some(command) = command {
             if !self.run_command(command, Some(node), cx) {
                 return;
+            }
+            if let Some(parent) = self.store.read(cx).graph().nodes[&id].hierarchy_parent() {
+                self.canvas.update(cx, |canvas, cx| {
+                    if canvas.engine().view().is_collapsed(parent) {
+                        canvas.toggle_collapse(parent, window, cx);
+                    }
+                });
             }
             if let Some(cursor) = &mut collector {
                 cursor.after_sibling = Some(id);
@@ -287,7 +304,7 @@ impl StudyCanvasWorkspace {
     }
 }
 
-fn key_intent(scope: FocusScope, key: &Keystroke) -> Option<Intent> {
+fn key_intent(scope: FocusScope, key: &Keystroke, composing: bool) -> Option<Intent> {
     let logical = match key.key.as_str() {
         "escape" => LogicalKey::Escape,
         "enter" => LogicalKey::Enter,
@@ -309,5 +326,8 @@ fn key_intent(scope: FocusScope, key: &Keystroke) -> Option<Intent> {
         m.platform,
         m.control || m.platform,
     );
-    resolve_mindmap_key(scope, KeySample::new(logical, modifiers))
+    resolve_mindmap_key(
+        scope,
+        KeySample::new(logical, modifiers).with_composing(composing),
+    )
 }

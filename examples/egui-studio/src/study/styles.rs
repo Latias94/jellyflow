@@ -1,7 +1,5 @@
 use super::*;
-use jellyflow_mindmap::{
-    ColorPalette, ResolvedNodeTheme, ThemeColor, ThemeGridKind, document_root_branch_index,
-};
+use jellyflow_mindmap::{ColorPalette, ResolvedNodeTheme, ThemeColor, ThemeGridKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Preset {
@@ -73,40 +71,117 @@ pub(super) fn apply_palette(appearance: &mut CanvasAppearance, palette: &ColorPa
     appearance.theme = theme;
 }
 
-pub(super) fn branch_position(store: &StudyStore, id: NodeId) -> (u16, Option<usize>) {
-    let nodes = &store.graph().nodes;
-    let mut depth = 0u16;
-    let mut branch = None;
-    let mut current = id;
-    while let Some(parent) = nodes[&current].hierarchy_parent() {
-        depth = depth.saturating_add(1);
-        branch = Some(current);
-        current = parent;
+/// Predict the resting full-size text layout before committing a document edit.
+pub(super) fn measure_card(
+    painter: &egui::Painter,
+    node: &Node<StudyCard>,
+    style: ResolvedNodeTheme,
+    geometry: &LayoutGeometry,
+) -> CanvasSize {
+    let sizing = node.sizing;
+    let size = sizing.resolve(
+        geometry.node_sizes.get(&node.id).copied(),
+        geometry.default_node_size,
+    );
+    if sizing.height.fixed_value().is_some() {
+        return size;
     }
-    let index = branch.and_then(|root| document_root_branch_index(store, root));
-    (depth, index)
+    let text_height = |text: &str, font: f32, width: f32| {
+        painter
+            .layout(
+                text.to_owned(),
+                FontId::proportional(font),
+                Color32::WHITE,
+                width.max(1.),
+            )
+            .size()
+            .y
+    };
+    let card = &node.data;
+    let width = size.width - 2. * style.padding_x_px;
+    let mut height = 2. * style.padding_y_px;
+    if style.shape == NodeShape::Card {
+        // Match the frame border, accent stripe, title/citation row and inset excerpt.
+        let content = (width - 2.).max(40.);
+        height += 2. + 3.5 + 4. + text_height(&card.title, style.font_size_px, content);
+        if !card.citation.is_empty() {
+            height += text_height(&card.citation, 9., content);
+        }
+        if !card.excerpt.is_empty() {
+            height += 3. + 12. + text_height(&card.excerpt, 10.5, content - 12.);
+        }
+        let spacing = painter.ctx().global_style().spacing.clone();
+        let mut rows = 1;
+        let mut used = 0.;
+        for tag in &card.tags {
+            let label =
+                painter.layout_no_wrap(format!("#{tag}"), FontId::proportional(9.), Color32::WHITE);
+            let button = label.size().x + 2. * spacing.button_padding.x;
+            if used + button > content {
+                rows += 1;
+                used = 0.;
+            }
+            used += button + spacing.item_spacing.x;
+        }
+        height +=
+            4. + rows as f32 * spacing.interact_size.y + (rows + 5) as f32 * spacing.item_spacing.y;
+    } else {
+        // Reserve the fold control even when merging the first children into a leaf.
+        height += text_height(&card.title, style.font_size_px, width - 20.);
+    }
+    sizing.resolve(
+        Some(CanvasSize::new(size.width, height.ceil())),
+        geometry.default_node_size,
+    )
+}
+
+pub(super) fn paint_flat_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    lod: NodeLod,
+    accent: Color32,
+    highlighted: bool,
+    underline: Option<f32>,
+) {
+    if lod == NodeLod::Overview {
+        let height = rect.height().clamp(3.0, 8.0);
+        let bar = Rect::from_center_size(rect.center(), vec2(rect.width().max(6.0), height));
+        painter.rect_filled(
+            bar,
+            4,
+            accent.gamma_multiply(if highlighted { 1.0 } else { 0.78 }),
+        );
+    }
+    if highlighted {
+        painter.rect_filled(rect, 3, accent.gamma_multiply(0.16));
+        let marker = Rect::from_min_size(rect.min, vec2(2.5, rect.height().max(4.0)));
+        painter.rect_filled(marker, 1, accent);
+    }
+    if let Some(width) = underline {
+        painter.line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(width, accent),
+        );
+    }
 }
 
 pub(super) fn node_style(
+    cache: &shared::PaletteCache,
     theme: &MindmapTheme,
     store: &StudyStore,
     id: NodeId,
 ) -> ResolvedNodeTheme {
-    let (depth, index) = branch_position(store, id);
-    if store.graph().nodes[&id].branch_summary.is_some() {
-        theme.resolve_summary_style(depth, index).node
-    } else {
-        theme.resolve_node_style(depth, index)
-    }
+    shared::card_style(cache, store, theme, id).0
 }
 
 pub(super) fn edge_style(
+    cache: &shared::PaletteCache,
     theme: &MindmapTheme,
     store: &StudyStore,
     target: EdgeStyleTarget,
 ) -> EdgeStyle {
     let index =
-        |branch: Option<NodeId>| branch.and_then(|id| document_root_branch_index(store, id));
+        |branch: Option<NodeId>| branch.and_then(|id| shared::palette_index(cache, store, id));
     let style = EdgeStyle::default();
     match target {
         EdgeStyleTarget::Edge {

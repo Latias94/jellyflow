@@ -9,9 +9,10 @@ use std::rc::Rc;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window,
-    div, hsla, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Entity, Focusable as _, FontWeight, InputPreference,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, prelude::FluentBuilder as _,
+    px,
 };
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DropIntent, EdgeId, EdgeKind,
@@ -307,7 +308,9 @@ impl StudyCanvasWorkspace {
         .detach();
         let window_id = window.window_handle().window_id();
         cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle().window_id() == window_id {
+            if window.window_handle().window_id() == window_id
+                && event.input_preference != InputPreference::CharacterInput
+            {
                 let _ = weak_self.update(cx, |this, cx| {
                     this.on_shortcut(&event.keystroke, window, cx)
                 });
@@ -467,7 +470,6 @@ impl StudyCanvasWorkspace {
         {
             let mode = self.layout.borrow().mode;
             self.apply_mindmap_layout(mode, false, window, cx);
-            self.reposition_synthesis_frame_below_map(cx);
             self.store.update(cx, |s, src_cx| {
                 s.document_mut().clear_history();
                 src_cx.notify();
@@ -541,64 +543,6 @@ impl StudyCanvasWorkspace {
         }
     }
 
-    fn reposition_synthesis_frame_below_map(&mut self, cx: &mut Context<Self>) {
-        let shift_changes = {
-            let c = self.canvas.read(cx);
-            let eng = c.engine();
-            let store = self.store.read(cx);
-            let mut tree_bottom = f32::NEG_INFINITY;
-            let mut tree_left = f32::INFINITY;
-            let mut tree_right = f32::NEG_INFINITY;
-            let mut frame_top = f32::INFINITY;
-            let mut frame_left = f32::INFINITY;
-            let mut frame_right = f32::NEG_INFINITY;
-            let mut frame_nodes = Vec::new();
-            for (&id, node) in &store.graph().nodes {
-                let rect = eng.view().node_rect(store, id);
-                let on_tree = id == self.root_id || node.hierarchy_parent().is_some();
-                if node.is_container || (node.container.is_some() && !on_tree) {
-                    frame_nodes.push((id, node.pos));
-                    if let Some(r) = rect {
-                        frame_top = frame_top.min(r.top());
-                        frame_left = frame_left.min(r.left());
-                        frame_right = frame_right.max(r.right());
-                    }
-                } else if on_tree && let Some(r) = rect {
-                    tree_bottom = tree_bottom.max(r.bottom());
-                    tree_left = tree_left.min(r.left());
-                    tree_right = tree_right.max(r.right());
-                }
-            }
-            if frame_nodes.is_empty() || !tree_bottom.is_finite() || !frame_top.is_finite() {
-                Vec::new()
-            } else {
-                let desired_top = tree_bottom + 56.0;
-                let tree_cx = (tree_left + tree_right) * 0.5;
-                let frame_cx = (frame_left + frame_right) * 0.5;
-                let dx = tree_cx - frame_cx;
-                let dy = desired_top - frame_top;
-                if dx.abs() < 1.0 && dy.abs() < 1.0 {
-                    Vec::new()
-                } else {
-                    vec![GraphChange::MoveNodes(
-                        frame_nodes
-                            .into_iter()
-                            .map(|(id, p)| (id, CanvasPoint::new(p.x + dx, p.y + dy)))
-                            .collect(),
-                    )]
-                }
-            }
-        };
-        if !shift_changes.is_empty() {
-            self.store.update(cx, |s, src_cx| {
-                if s.document_mut().apply_changes(&shift_changes).is_ok() {
-                    src_cx.notify();
-                }
-            });
-            self.canvas.update(cx, |c, cx| c.sync_now(cx));
-        }
-    }
-
     fn animate_canvas_from_snapshot(
         &mut self,
         before: &FxHashMap<NodeId, CanvasPoint>,
@@ -615,6 +559,10 @@ impl StudyCanvasWorkspace {
     fn refresh_fold_layout(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.canvas.update(cx, |canvas, cx| {
             canvas.sync_now(cx);
+            if self.layout.borrow().mode == ActiveLayout::ShoalDag {
+                canvas.clear_view_layout_overrides(None, false, window, cx);
+                return;
+            }
             let (mut old_roots, folded_roots) = {
                 let engine = canvas.engine();
                 let view = engine.view();
@@ -671,6 +619,7 @@ impl StudyCanvasWorkspace {
         self.canvas.update(cx, |canvas, cx| {
             let mut profile = self.canvas_mode.profile(&self.layout.borrow().preset.theme);
             profile.drop.orientation = mode.orientation();
+            canvas.clear_view_layout_overrides(None, false, window, cx);
             canvas.set_profile(profile, cx);
         });
         let compute = |source: &StudyStore, _: &jellyflow::CanvasView| {
@@ -716,7 +665,29 @@ impl StudyCanvasWorkspace {
                 _ => {}
             }
         }
+        self.refresh_fold_layout(window, cx);
+        if animate {
+            self.fit_layout(34.0, Some(ViewportTransition::FAST), window, cx);
+        }
         cx.notify();
+    }
+
+    fn fit_layout(
+        &self,
+        padding: f32,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.canvas.update(cx, |canvas, cx| {
+            let bounds = canvas
+                .engine()
+                .view()
+                .content_bounds(self.store.read(cx), false);
+            if let Some(bounds) = bounds {
+                canvas.fit_bounds(bounds, padding, transition, window, cx);
+            }
+        });
     }
 
     fn toggle_obstacle_routing(&mut self, cx: &mut Context<Self>) {
@@ -828,6 +799,7 @@ impl StudyCanvasWorkspace {
             let store = self.store.read(cx);
             let mut layout = self.layout.borrow_mut();
             layout.set_preset(preset);
+            layout.sizes.clear();
             // Predict the new wrapping before the next resting Full pass measures it.
             for node in store
                 .graph()
@@ -844,6 +816,20 @@ impl StudyCanvasWorkspace {
         };
         self.canvas.update(cx, |canvas, cx| {
             canvas.set_appearance(preset.appearance(), cx);
+            let store = self.store.read(cx);
+            let size = canvas.viewport_size();
+            let mut profile = self.canvas_mode.profile(&preset.theme);
+            profile.scene.compact_zoom = None;
+            profile.scene.overview_zoom = None;
+            profile.scene.include_unmeasured_offscreen = true;
+            let mut engine = canvas.engine_mut();
+            crate::model::shared::reset_theme(&mut engine, store, profile);
+            let mount = engine.begin_frame(store, size);
+            let layout = self.layout.borrow();
+            let measured = layout.sizes.iter().map(|(&id, &size)| {
+                jellyflow::NodeMeasurement::new(id, size, jellyflow::PortMeasurement::Unreported)
+            });
+            engine.finish_frame(store, mount, measured);
         });
         let modifier = if cfg!(target_os = "macos") {
             "Cmd"
@@ -855,10 +841,6 @@ impl StudyCanvasWorkspace {
             preset.label
         );
         self.apply_mindmap_layout(mode, true, window, cx);
-        self.refresh_fold_layout(window, cx);
-        self.canvas.update(cx, |canvas, cx| {
-            canvas.fit_view(34.0, Some(ViewportTransition::FAST), window, cx);
-        });
     }
 
     fn cycle_grid(&mut self, cx: &mut Context<Self>) {
@@ -1233,9 +1215,7 @@ impl StudyCanvasWorkspace {
                     .child(
                         toolbar_btn("zoom-fit", "Fit", false, dark).on_click(cx.listener(
                             |this, _, window, cx| {
-                                this.canvas.update(cx, |c, cx| {
-                                    c.fit_view(42.0, Some(ViewportTransition::FAST), window, cx);
-                                });
+                                this.fit_layout(42.0, Some(ViewportTransition::FAST), window, cx);
                                 cx.notify();
                             },
                         )),
@@ -1404,6 +1384,7 @@ impl StudyCanvasWorkspace {
                                                     .px(px(5.0)).py(px(2.0)).rounded(px(5.0))
                                                     .text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD)
                                                     .bg(passage.accent.pill_bg(dark)).text_color(stripe)
+                                                    .child("View")
                                                     .cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
                                                         cx.stop_propagation();
                                                         this.canvas.update(cx, |canvas, cx| {
@@ -1420,9 +1401,9 @@ impl StudyCanvasWorkspace {
                                                 .text_size(px(9.5)).font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(hsla(0.0, 0.0, 1.0, 1.0))
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    this.quick_add_excerpt(ix, cx);
+                                                    this.quick_add_excerpt(ix, window, cx);
                                                 }))
                                                 .child("+ Excerpt")),
                                     )
