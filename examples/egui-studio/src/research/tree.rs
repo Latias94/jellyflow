@@ -9,6 +9,8 @@ use jellyflow_layout::{
 use jellyflow_mindmap::{MindmapCommand, MindmapPolicy, plan_mindmap_command};
 
 const CHAPTER: &str = "Chapter 4: Memory Architecture & Systems";
+const REPORT_WIDTH: f32 = 392.;
+const REPORT_MIN_HEIGHT: f32 = 138.;
 const REPORT: &str = "p. 108: Sperling's Partial Report Paradigm";
 const THEMES: [(&str, Color32); 4] = [
     ("1. Sensory Memory", BLUE),
@@ -33,7 +35,7 @@ pub(super) fn build() -> Diagram {
             0,
             "Iconic traces fade rapidly",
             REPORT,
-            "A tone cues one row after the flash.",
+            "A tone cues one row after the flash. The other rows fade within a second.",
             &["Experiment", "Core Model"],
         ),
         (
@@ -83,12 +85,15 @@ pub(super) fn build() -> Diagram {
                 ),
         );
         let mut excerpt = card(
-            "excerpt",
+            if title == REPORT { "report" } else { "excerpt" },
             title,
             detail,
             c,
-            [0., 0., 330., if title == REPORT { 148. } else { 92. }],
+            [0., 0., 330., 92.],
         );
+        if title == REPORT {
+            excerpt.sizing = jellyflow::NodeSizing::fixed_width(REPORT_WIDTH);
+        }
         excerpt.data.tags = tags;
         g.add_node(excerpt.with_branch_parent(parent, 0).with_branch_connector(
             BranchConnectorStyle::new().with_attachment(BranchAttachment::SideCenter),
@@ -99,51 +104,168 @@ pub(super) fn build() -> Diagram {
     profile.scene.keep_selected_full_lod = true;
     profile.scene.lod_hysteresis = 0.04;
     let mut d = Diagram::new(g, profile, render);
-    d.canvas.appearance.theme.background = Color32::from_rgb(247, 247, 242);
+    d.canvas.appearance.theme.background = Color32::from_rgb(252, 249, 241);
+    d.canvas.appearance.theme.grid = Color32::from_rgb(232, 225, 210);
+    d.adorn = Some(fold_button);
+    let id = d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.kind == "report")
+        .unwrap()
+        .id;
+    d.excerpt = Some(Excerpt {
+        id,
+        draft: None,
+        height: REPORT_MIN_HEIGHT,
+        fit_after_edit: false,
+    });
+    reflow(&mut d, REPORT_MIN_HEIGHT);
+    d.store.clear_history();
+    d
+}
+
+pub(super) struct Excerpt {
+    id: NodeId,
+    draft: Option<String>,
+    height: f32,
+    fit_after_edit: bool,
+}
+
+fn reflow(d: &mut Diagram, height: f32) {
+    let mut geometry = LayoutGeometry::sizes_from_view(d.canvas.engine.view());
+    geometry.node_sizes.insert(
+        d.excerpt.as_ref().unwrap().id,
+        CanvasSize::new(REPORT_WIDTH, height),
+    );
     let mut request = LayoutRequest::tree(TreeMode::Right);
     if let LayoutAlgorithm::Tree(t) = &mut request.algorithm {
         t.node_gap = 18.;
         t.rank_gap = 56.;
     }
-    let changes = layout(&d.store, &request)
+    let changes = layout(&d.store, &request.with_geometry(geometry))
         .unwrap()
         .into_changes(&d.store, &LayoutApplyOptions::geometry());
     d.store.apply_changes(&changes).unwrap();
-    d.store.clear_history();
-    d
+    d.canvas.engine.sync(&d.store);
 }
 
-fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
+pub(super) fn report_height(p: &Painter, detail: &str, z: f32) -> f32 {
+    let text = p.layout(
+        detail.into(),
+        FontId::proportional(14. * z),
+        SLATE,
+        232. * z,
+    );
+    (text.size().y + 76. * z).max(REPORT_MIN_HEIGHT * z)
+}
+
+pub(super) fn edit_button(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, r: Rect) -> bool {
+    let rect = Rect::from_min_size(
+        r.right_top() + vec2(-62., 7.) * nc.zoom,
+        vec2(50., 23.) * nc.zoom,
+    );
+    let response = ui.interact(rect, ui.scope_id().with(nc.id()), Sense::click());
+    nc.nodrag_response(&response);
+    badge(
+        ui.painter(),
+        rect,
+        nc.zoom,
+        "Edit",
+        if response.hovered() { INK } else { BLUE },
+    );
+    response.clicked()
+}
+
+pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: bool) {
+    let excerpt = d.excerpt.as_mut().unwrap();
+    let id = excerpt.id;
+    if edit {
+        excerpt.draft = Some(d.store.graph().nodes[&id].data.detail.clone());
+    }
+    if let Some(draft) = &mut excerpt.draft {
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("Edit Sperling excerpt")
+            .open(&mut open)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(draft)
+                        .desired_width(350.)
+                        .desired_rows(6),
+                );
+                save = ui
+                    .add_enabled(!draft.trim().is_empty(), egui::Button::new("Save excerpt"))
+                    .clicked();
+            });
+        if save
+            || !open
+            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            let text = excerpt.draft.take().unwrap();
+            if save {
+                d.store
+                    .update_node_data(id, |card| card.detail = text)
+                    .unwrap();
+                excerpt.fit_after_edit = true;
+            }
+            ctx.request_repaint();
+        }
+    }
+    // Fit once after saving. Font rounding during manual zoom can also
+    // change the measured height and must never pull the camera back to Fit.
+    else if std::mem::take(&mut excerpt.fit_after_edit) {
+        d.fit = true;
+        ctx.request_discard("Fit edited excerpt");
+    }
+    // Only resting full-detail passes publish a new canonical height.
+    if let Some(size) = d.canvas.engine.view().node_size(id)
+        && (size.height - excerpt.height).abs() > 2.
+    {
+        excerpt.height = size.height;
+        reflow(d, size.height);
+        ctx.request_discard("Reflow measured excerpt");
+    }
+}
+
+fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {
+    let p = &ui.painter().clone();
     let c = n.data.accent;
     let area = |x, y, w, h| Rect::from_min_size(r.min + vec2(x, y) * z, vec2(w, h) * z);
     match n.kind.as_str() {
         "chapter" => {
             surface(p, r, z, c, true);
-            badge(p, area(12., 10., 86., 22.), z, "Summary", c);
-            line(
-                p,
-                area(12., 38., 238., 24.),
-                "Chapter 4: Memory",
-                20. * z,
+            let cover = area(14., 14., 52., 62.);
+            p.rect_filled(cover, 4, c);
+            p.vline(
+                cover.left() + 7. * z,
+                cover.y_range(),
+                Stroke::new(z, tint(c, 0.5)),
+            );
+            line(p, cover, "04", 23. * z, WHITE);
+            body(
+                ui,
+                nc,
+                area(74., 13., 194., 28.),
+                "Memory Architecture",
+                18. * z,
                 INK,
             );
-            line(
-                p,
-                area(12., 61., 238., 24.),
-                "Architecture & Systems",
-                20. * z,
-                INK,
-            );
-            line(
-                p,
-                area(10., 92., 264., 20.),
+            body(ui, nc, area(74., 43., 194., 26.), "& Systems", 18. * z, INK);
+            body(
+                ui,
+                nc,
+                area(10., 88., 264., 22.),
                 "• Compare stores and their limits",
                 15. * z,
                 SLATE,
             );
-            line(
-                p,
-                area(10., 115., 264., 20.),
+            body(
+                ui,
+                nc,
+                area(10., 112., 264., 22.),
                 "• Explain when retrieval fails",
                 15. * z,
                 SLATE,
@@ -153,32 +275,52 @@ fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
             if n.kind == "claim" {
                 p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.6 * z, c));
             } else {
-                p.rect_filled(r, (12. * z) as u8, tint(c, 0.2));
+                p.rect_filled(r, (31. * z) as u8, tint(c, 0.16));
             }
-            let mut text = r.shrink2(vec2(7. * z, 0.));
-            text.max.x -= 24. * z;
-            line(p, text, n.data.title, 17. * z, INK);
+            body(
+                ui,
+                nc,
+                r.shrink2(vec2(14. * z, 0.)),
+                n.data.title,
+                16. * z,
+                INK,
+            );
         }
         _ => {
             surface(p, r, z, c, false);
-            line(p, area(10., 9., 310., 22.), n.data.title, 16. * z, INK);
-            line(p, area(10., 33., 310., 20.), n.data.detail, 14. * z, SLATE);
-            if n.data.title == REPORT {
+            let report = n.kind == "report";
+            body(ui, nc, area(10., 8., 310., 22.), n.data.title, 16. * z, INK);
+            let (w, tag_x) = if report { (232., 17.) } else { (310., 64.) };
+            body(
+                ui,
+                nc,
+                area(10., 34., w, r.height() / z - 72.),
+                &n.data.detail,
+                14. * z,
+                SLATE,
+            );
+            if report {
                 for (i, letter) in "KZRTNQSPVHXG".chars().enumerate() {
                     let cell = area(
-                        109. + (i % 4) as f32 * 28.,
-                        55. + (i / 4) as f32 * 19.,
-                        26.,
-                        17.,
+                        256. + (i % 4) as f32 * 30.,
+                        r.height() / z * 0.5 - 27. + (i / 4) as f32 * 25.,
+                        27.,
+                        22.,
                     );
-                    p.rect_filled(cell, 2, tint(c, 0.11));
-                    line(p, cell, &letter.to_string(), 14. * z, INK);
+                    p.rect_filled(cell, 3, if i / 4 == 1 { c } else { tint(c, 0.1) });
+                    line(
+                        p,
+                        cell,
+                        &letter.to_string(),
+                        15. * z,
+                        if i / 4 == 1 { WHITE } else { INK },
+                    );
                 }
             }
             for (i, tag) in n.data.tags.iter().enumerate() {
                 badge(
                     p,
-                    area(64. + i as f32 * 104., r.height() / z - 30., 98., 21.),
+                    area(tag_x + i as f32 * 104., r.height() / z - 30., 98., 21.),
                     z,
                     tag,
                     c,
@@ -188,32 +330,34 @@ fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
     }
 }
 
-pub(super) fn fold_button(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, rect: Rect) -> bool {
-    let z = nc.zoom;
-    let hit = Rect::from_center_size(
-        rect.right_center() - vec2(16. * z, 0.),
-        Vec2::splat(26. * z),
-    );
-    let response = ui.interact(hit, ui.scope_id().with("fold"), Sense::click());
-    nc.nodrag_response(&response);
-    ui.painter().circle(
-        hit.center(),
-        10. * z,
-        if response.hovered() {
-            tint(BLUE, 0.2)
-        } else {
-            WHITE
+pub(super) const FOLD: u32 = 1;
+fn fold_button(_: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornments<'_>) {
+    if !ctx.item.has_branch_children {
+        return;
+    }
+    let c = s.graph().nodes[&ctx.item.id].data.accent;
+    let side = (24. * ctx.zoom).max(22.);
+    art.interactive(
+        FOLD,
+        AdornmentPlacement::right_center(),
+        Vec2::splat(side),
+        |r| {
+            let center = r.center();
+            let stroke = Stroke::new(1.6, c);
+            let mut shapes = vec![
+                Shape::circle_filled(center, side * 0.45, WHITE),
+                Shape::circle_stroke(center, side * 0.45, Stroke::new(1.2, c)),
+            ];
+            for v in [vec2(1., 0.), vec2(0., 1.)]
+                .into_iter()
+                .take(if ctx.item.collapsed { 2 } else { 1 })
+            {
+                let arm = v * side * 0.22;
+                shapes.push(Shape::line_segment([center - arm, center + arm], stroke));
+            }
+            Shape::Vec(shapes)
         },
-        Stroke::new(1., SLATE),
     );
-    line(
-        ui.painter(),
-        hit,
-        if nc.item.collapsed { "+" } else { "−" },
-        17. * z,
-        INK,
-    );
-    response.clicked()
 }
 
 pub(super) struct Review {
@@ -274,7 +418,11 @@ impl Review {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, d: &mut Diagram) {
-        if ui.input(|i| i.key_pressed(egui::Key::Escape))
+        if !d.canvas.engine.has_active_gesture()
+            && !d.canvas.has_text_selection(ui.ctx())
+            && d.excerpt.as_ref().is_none_or(|e| e.draft.is_none())
+            && self.restore.is_some()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             && let Some(restore) = self.restore.take()
         {
             d.canvas.restore_reveal(&d.store, &restore, None);

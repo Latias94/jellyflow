@@ -1,0 +1,360 @@
+use super::*;
+use ResearchArchetype::*;
+use egui::{Event, Key, Modifiers, Pos2, pos2};
+use jellyflow::HitTarget;
+
+struct Fixture {
+    ctx: egui::Context,
+    scene: ResearchScene,
+    time: f64,
+}
+
+impl Fixture {
+    fn new(view: ResearchArchetype) -> Self {
+        let mut fixture = Self {
+            ctx: egui::Context::default(),
+            scene: ResearchScene::new(&format!("#research/{}", view.slug())),
+            time: 0.,
+        };
+        fixture.scene.review.open = false;
+        fixture.step(vec![]);
+        fixture.step(vec![]);
+        fixture
+    }
+    fn diagram(&self) -> &Diagram {
+        &self.scene.diagrams[self.scene.active as usize]
+    }
+    fn step(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        self.time += 0.1;
+        let mut output = self.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 900.))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            },
+            |ui| self.scene.ui_canvas(ui),
+        );
+        output.textures_delta.clear();
+        output
+    }
+    fn pick(&self, point: ViewPoint) -> HitTarget {
+        let d = self.diagram();
+        d.canvas
+            .engine
+            .hit_plan()
+            .unwrap()
+            .pick(d.canvas.engine.view(), &d.store, point)
+    }
+    fn drag(&mut self, start: Pos2, end: Pos2) {
+        self.step(vec![Event::PointerMoved(start)]);
+        self.step(vec![button(start, true)]);
+        self.step(vec![Event::PointerMoved(end)]);
+        self.step(vec![button(end, false)]);
+    }
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+fn key(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn live_cluster_bevel_rejects_corner_and_parallel_arcs_separate() {
+    let f = Fixture::new(KnowledgeGraph);
+    let d = f.diagram();
+    let graph = d.store.graph();
+    let view = d.canvas.engine.view();
+    let groups: Vec<_> = graph.nodes.values().filter(|n| n.is_container).collect();
+    assert_eq!(groups.len(), 4);
+    for group in &groups {
+        assert_eq!(
+            graph
+                .nodes
+                .values()
+                .filter(|n| n.container == Some(group.id))
+                .count(),
+            5
+        );
+    }
+    let c = groups.iter().find(|n| n.data.accent == VIOLET).unwrap();
+    let hull = view.container_hull(c.id).unwrap();
+    assert!(hull.vertices().len() > 4);
+    let corner = CanvasPoint::new(hull.bounds().left() + 20., hull.bounds().top() + 22.);
+    assert!(bounds(c).contains_point(corner) && !hull.contains_point(corner));
+    assert_eq!(
+        f.pick(
+            d.canvas
+                .engine
+                .viewport()
+                .screen_point_for_canvas(corner)
+                .unwrap()
+        ),
+        HitTarget::Background
+    );
+    let [a, b] = ["supports", "contradicts"].map(|text| {
+        let e = graph
+            .edges
+            .values()
+            .find(|e| e.label.as_deref() == Some(text))
+            .unwrap();
+        assert!(matches!(e.route, EdgeRoute::Arc { .. }));
+        view.edge_route(e.id).unwrap().geometry_midpoint
+    });
+    assert!(a.distance_to(b) >= 46.);
+}
+
+#[test]
+fn argument_order_and_matrix_cells() {
+    let f = Fixture::new(ArgumentFlow);
+    let d = f.diagram();
+    let [support, risk] = [GREEN, ROSE].map(|c| {
+        bounds(
+            d.store
+                .graph()
+                .nodes
+                .values()
+                .find(|n| n.is_container && n.data.accent == c)
+                .unwrap(),
+        )
+    });
+    assert!(support.bottom() < risk.top());
+    assert_eq!(
+        f.pick(d.canvas.occluders()[0].center().unwrap()),
+        HitTarget::Occluder
+    );
+    let f = Fixture::new(SynthesisMatrix);
+    let g = f.diagram().store.graph();
+    let mut columns = ["theme", "comparison"].map(|kind| {
+        g.nodes
+            .values()
+            .filter(|n| n.kind == kind)
+            .map(bounds)
+            .collect::<Vec<_>>()
+    });
+    for column in &mut columns {
+        assert_eq!(column.len(), 3);
+        column.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        assert!(
+            column
+                .windows(2)
+                .all(|r| r[0].bottom() < r[1].top() && r[0].left() == r[1].left())
+        );
+    }
+    for (a, b) in columns[0].iter().zip(&columns[1]) {
+        assert!(a.right() < b.left() && a.top() == b.top());
+    }
+    assert_eq!(
+        g.edges
+            .values()
+            .filter(|e| g.nodes[&e.source].kind == "comparison"
+                && g.nodes[&e.target].kind == "comparison"
+                && e.target_marker == EdgeMarkerKind::Circle)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn fold_hit_straddles_border_without_moving_or_resizing_parent() {
+    let mut f = Fixture::new(ExtractionTree);
+    let d = f.diagram();
+    let root = d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.kind == "chapter")
+        .unwrap();
+    let (id, rect) = (root.id, bounds(root));
+    let pt = d
+        .canvas
+        .engine
+        .viewport()
+        .screen_point_for_canvas(CanvasPoint::new(rect.right(), rect.center().unwrap().y))
+        .unwrap();
+    for dx in [-5., 5.] {
+        assert_eq!(
+            f.pick(ViewPoint::new(pt.x + dx, pt.y)),
+            HitTarget::NodeAdornment(id, tree::FOLD)
+        );
+    }
+    let p = pos2(pt.x + 4., pt.y);
+    f.step(vec![Event::PointerMoved(p)]);
+    f.step(vec![button(p, true)]);
+    f.step(vec![button(p, false)]);
+    let d = f.diagram();
+    assert!(d.store.graph().nodes[&id].collapsed);
+    assert_eq!(d.canvas.engine.view().node_rect(&d.store, id), Some(rect));
+    assert!(!d.canvas.engine.has_active_gesture());
+}
+
+#[test]
+fn timeline_scrubs_with_drag_and_keys_then_rests() {
+    let mut f = Fixture::new(GenealogyTimeline);
+    let center = f.diagram().canvas.occluders()[0].center().unwrap();
+    assert_eq!(f.pick(center), HitTarget::Occluder);
+    let start = pos2(center.x, center.y);
+    let before = f.diagram().canvas.engine.viewport();
+    f.drag(start, start + vec2(112., 0.));
+    let dragged = f.diagram().canvas.engine.viewport();
+    assert_ne!(before.pan.x, dragged.pan.x);
+    assert_eq!(before.zoom, dragged.zoom);
+    f.step(vec![key(Key::ArrowLeft)]);
+    let left = f.diagram().canvas.engine.viewport();
+    assert!(left.pan.x > dragged.pan.x);
+    f.step(vec![key(Key::ArrowRight)]);
+    assert!(f.diagram().canvas.engine.viewport().pan.x < left.pan.x);
+    for _ in 0..5 {
+        f.step(vec![]);
+    }
+    assert!(!f.diagram().canvas.engine.needs_tick());
+    assert!(
+        f.step(vec![]).viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .as_secs_f32()
+            > 1.
+    );
+}
+
+#[test]
+fn selected_cards_copy_real_text_without_dragging() {
+    for (view, title) in [
+        (ExtractionTree, "Chunks reduce load"),
+        (KnowledgeGraph, "Feature binding"),
+        (ArgumentFlow, "Risk of error"),
+        (SynthesisMatrix, "Self-attention"),
+        (GenealogyTimeline, "Transformer"),
+    ] {
+        let mut f = Fixture::new(view);
+        let d = &mut f.scene.diagrams[view as usize];
+        let node = d
+            .store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.data.title == title)
+            .unwrap();
+        let (id, pos) = (node.id, node.pos);
+        if view == ExtractionTree {
+            f.scene.review.reveal(d, id);
+        } else {
+            d.canvas.select_node(&d.store, Some(id));
+        }
+        let output = f.step(vec![]);
+        let r = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == title => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        f.drag(
+            r.left_center() + vec2(2., 0.),
+            r.right_center() - vec2(2., 0.),
+        );
+        assert_eq!(f.diagram().store.graph().nodes[&id].pos, pos);
+        assert!(f.diagram().canvas.has_text_selection(&f.ctx), "{view:?}");
+        let copy = f.step(vec![Event::Copy]);
+        let copied=copy.platform_output.commands.iter().any(|cmd| {
+            matches!(cmd, egui::OutputCommand::CopyText(text) if text.len() > 3 && title.contains(text))
+        });
+        assert!(copied, "{view:?}");
+        f.step(vec![key(Key::Escape)]);
+        assert!(!f.diagram().canvas.has_text_selection(&f.ctx));
+        assert!(
+            f.diagram()
+                .canvas
+                .engine
+                .view()
+                .selection()
+                .nodes
+                .contains(&id)
+        );
+    }
+}
+
+#[test]
+fn edited_report_expands_and_reflows_the_next_branch() {
+    let mut f = Fixture::new(ExtractionTree);
+    let d = &mut f.scene.diagrams[ExtractionTree as usize];
+    let report = d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.kind == "report")
+        .unwrap()
+        .id;
+    let next = d
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.data.title.starts_with("p. 115"))
+        .unwrap()
+        .id;
+    let rect = |d: &Diagram, id| d.canvas.engine.view().node_rect(&d.store, id).unwrap();
+    let old = rect(d, report);
+    let first_gap = rect(d, next).top() - old.bottom();
+    d.store
+        .update_node_data(report, |card| {
+            card.detail = "The cue followed the flash. ".repeat(18)
+        })
+        .unwrap();
+    for _ in 0..8 {
+        f.step(vec![]);
+    }
+    let d = f.diagram();
+    let expanded = rect(d, report);
+    assert_eq!(expanded.size.width, old.size.width);
+    assert!(expanded.size.height > old.size.height + 60.);
+    assert!(rect(d, next).top() - expanded.bottom() >= first_gap - 2.);
+    assert!(!d.fit && !d.canvas.engine.needs_tick());
+    assert!(!f.ctx.has_requested_repaint());
+}
+
+#[test]
+fn extra_labels_have_their_own_projected_width() {
+    let mut f = Fixture::new(KnowledgeGraph);
+    let d = &mut f.scene.diagrams[KnowledgeGraph as usize];
+    let mut graph = d.store.graph().clone();
+    let edge = graph
+        .edges
+        .values_mut()
+        .find(|e| e.label.as_deref() == Some("challenges pure connectionism"))
+        .unwrap();
+    let id = edge.id;
+    edge.extra_labels.push(
+        jellyflow::EdgeLabel::new("vs")
+            .with_placement(jellyflow::EdgeLabelPlacement::along_path(0.12)),
+    );
+    d.store = Store::new(graph);
+    for zoom in [0.65, 1.2] {
+        let d = &mut f.scene.diagrams[KnowledgeGraph as usize];
+        d.canvas.center_on(CanvasPoint::new(720., 696.), zoom, None);
+        f.step(vec![]);
+        let hit = f.diagram().canvas.engine.hit_plan().unwrap();
+        let primary = hit.edge_label_bounds_at(id, 0).unwrap();
+        let extra = hit.edge_label_bounds_at(id, 1).unwrap();
+        assert!(extra.size.width < primary.size.width * 0.2);
+        assert!(!primary.intersects(extra));
+        assert_eq!(f.pick(extra.center().unwrap()), HitTarget::Edge(id));
+    }
+}

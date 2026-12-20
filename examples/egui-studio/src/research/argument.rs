@@ -7,10 +7,10 @@ use jellyflow_layout::{
 };
 
 const STAGES: [(&str, Color32); 4] = [
-    ("1. BACKGROUND & PREMISES", BLUE),
+    ("1. PREMISES", BLUE),
     ("2. CORE THESIS", GOLD),
-    ("3. ARGUMENT BRANCHES & EVIDENCE", GREEN),
-    ("4. SYNTHESIS & CONCLUSIONS", VIOLET),
+    ("3. ARGUMENTS & EVIDENCE", GREEN),
+    ("4. SYNTHESIS", VIOLET),
 ];
 
 pub(super) fn build() -> Diagram {
@@ -32,7 +32,7 @@ pub(super) fn build() -> Diagram {
         .with_id(NodeId::from_u64(2)),
     );
     let mut add = |kind, title, detail, color, group| {
-        let mut n = card(kind, title, detail, color, [0., 0., 218., 140.]);
+        let mut n = card(kind, title, detail, color, [0., 0., 196., 158.]);
         n.container = group;
         // Stable IDs keep sibling ranks in the same order after Reset.
         g.add_node(n.with_id(NodeId::from_u64(g.nodes.len() as u64 + 1)))
@@ -75,7 +75,7 @@ pub(super) fn build() -> Diagram {
     );
     let reply = add(
         "evidence",
-        "Corrective feedback",
+        "Rapid feedback",
         "Explain missed items at once",
         ROSE,
         Some(con),
@@ -97,13 +97,13 @@ pub(super) fn build() -> Diagram {
     for (from, to, text, c) in [
         (a, thesis, "leads to", BLUE),
         (b, thesis, "", BLUE),
-        (thesis, claim, "supported by", GREEN),
-        (thesis, risk, "opposed by / counter", ROSE),
+        (thesis, claim, "supports", GREEN),
+        (thesis, risk, "opposed by", ROSE),
         (claim, data, "", GREEN),
         (risk, reply, "rebutted by", ROSE),
-        (data, synthesis, "synthesised into", GREEN),
+        (data, synthesis, "informs", GREEN),
         (reply, synthesis, "", ROSE),
-        (synthesis, outlook, "", VIOLET),
+        (reply, outlook, "", VIOLET),
     ] {
         let mut link = wire(from, to, c);
         if !text.is_empty() {
@@ -114,26 +114,24 @@ pub(super) fn build() -> Diagram {
     let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
     d.canvas.appearance.theme.background = Color32::from_rgb(252, 249, 240);
     d.prepare = Some(solve);
+    d.hud = Some(Hud::Scorecard);
     d.layer = headers;
     d
 }
 
-fn solve(d: &mut Diagram, pill: Vec2) {
-    let sizes = d
-        .store
-        .graph()
-        .edges
-        .values()
-        .filter(|e| e.label.is_some())
-        .map(|e| (e.id, CanvasSize::new(pill.x, pill.y)));
+fn solve(d: &mut Diagram, p: &Painter) {
+    let sizes = d.store.graph().edges.values().filter_map(|e| {
+        let pill = label_extent(p, e.label.as_ref()?, 1., e.data);
+        Some((e.id, CanvasSize::new(pill.x, pill.y)))
+    });
     let mut request = LayoutRequest::shoal()
         .with_geometry(LayoutGeometry::default().with_edge_label_sizes(sizes));
-    request.constraints.group_padding = GroupPadding::new(64., 30., 32., 30.);
+    request.constraints.group_padding = GroupPadding::new(56., 20., 20., 20.);
     if let LayoutAlgorithm::Shoal(options) = &mut request.algorithm {
         options.spacing = LayoutSpacing {
-            nodesep: 80.,
-            ranksep: 52.,
-            edgesep: 24.,
+            nodesep: 42.,
+            ranksep: 26.,
+            edgesep: 16.,
         };
     }
     let mut result = layout(&d.store, &request).expect("valid argument DAG");
@@ -231,7 +229,17 @@ fn headers(p: &Painter, s: &Store, f: &CanvasPaintContext) {
     }
 }
 
-fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
+pub(super) fn scorecard(ui: &Ui, r: Rect) {
+    let p = ui.painter();
+    let column =
+        |x, w| Rect::from_min_size(r.min + vec2(x * r.width(), 8.), vec2(w * r.width(), 28.));
+    line(p, column(0.03, 0.42), "Dialectical Scorecard", 15., INK);
+    badge(p, column(0.48, 0.23), 1., "2 supporting", GREEN);
+    badge(p, column(0.73, 0.24), 1., "1 risk · 1 reply", ROSE);
+}
+
+fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {
+    let p = ui.painter();
     let color = n.data.accent;
     if n.is_container {
         p.rect(
@@ -243,7 +251,16 @@ fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
         );
         let strip = Rect::from_min_size(r.min, vec2(r.width(), 40. * z));
         p.rect_filled(strip, 6, color);
-        line(p, strip, n.data.title, 18. * z, WHITE);
+        let mut header = ui.new_child(egui::UiBuilder::new().max_rect(strip).layout(
+            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+        ));
+        nc.label(
+            &mut header,
+            RichText::new(n.data.title)
+                .strong()
+                .size(18. * z)
+                .color(WHITE),
+        );
     } else {
         let thesis = n.kind == "thesis";
         surface(p, r, z, color, thesis);
@@ -256,21 +273,23 @@ fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
             );
         }
         let title = Rect::from_center_size(
-            r.center() - vec2(0., 30. * z),
+            r.center() - vec2(0., 33. * z),
             vec2(r.width() - 22. * z, 32. * z),
         );
-        line(p, title, n.data.title, 23. * z, INK);
-        let mut job = egui::text::LayoutJob::simple(
-            n.data.detail.into(),
-            FontId::proportional(19. * z),
-            SLATE,
-            r.width() - 34. * z,
+        body(
+            ui,
+            nc,
+            title,
+            n.data.title,
+            19. * z,
+            if thesis { GOLD } else { INK },
         );
-        job.halign = egui::Align::Center;
-        let detail = p.layout_job(job);
-        p.galley(
-            r.center() + vec2(0., 20. * z - detail.size().y / 2.),
-            detail,
+        body(
+            ui,
+            nc,
+            title.translate(vec2(0., 55. * z)).shrink2(vec2(5. * z, 0.)),
+            &n.data.detail,
+            18. * z,
             SLATE,
         );
     }
