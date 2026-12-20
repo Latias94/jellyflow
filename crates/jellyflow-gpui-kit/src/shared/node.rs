@@ -28,6 +28,7 @@ pub struct CanvasPaintContext {
     pub(crate) frame: Rc<jellyflow::FramePlan>,
     pub(crate) hits: Rc<RefCell<FrameHits>>,
     pub(crate) min_hit_size: ViewSize,
+    pub(crate) hit_clip: ViewRect,
     pub layer: CanvasPaintLayer,
     /// Canvas bounds in window-local logical pixels.
     pub bounds: Bounds<Pixels>,
@@ -42,14 +43,9 @@ impl CanvasPaintContext {
     /// Registers a window-local region on this paint layer for the current frame.
     /// Register it again on each paint. The last registration for an ID wins.
     pub fn register_host_part(&self, id: HostPartId, rect: Bounds<Pixels>) {
-        let origin = rect.origin - self.bounds.origin;
-        let rect = ViewRect::new(
-            ViewPoint::new(origin.x.as_f32(), origin.y.as_f32()),
-            ViewSize::new(rect.size.width.as_f32(), rect.size.height.as_f32()),
-        );
-        self.hits
-            .borrow_mut()
-            .push_host_part_with_min_hit(id, rect, self.layer, self.min_hit_size);
+        let visual = local_rect(self.bounds.origin, rect);
+        let hit = clipped_hit_rect(visual, self.hit_clip, self.min_hit_size);
+        self.hits.borrow_mut().push_host_part(id, hit, self.layer);
     }
 
     /// Live hull including this frame's drag, resize and layout previews.
@@ -86,6 +82,43 @@ impl CanvasPaintContext {
             .is_positive_finite()
             .then(|| Bounds::new(origin, size(px(scaled.width), px(scaled.height))))
     }
+}
+
+pub(crate) fn local_rect(origin: Point<Pixels>, rect: Bounds<Pixels>) -> ViewRect {
+    let offset = rect.origin - origin;
+    ViewRect::new(
+        ViewPoint::new(offset.x.as_f32(), offset.y.as_f32()),
+        ViewSize::new(rect.size.width.as_f32(), rect.size.height.as_f32()),
+    )
+}
+
+pub(crate) fn clipped_hit_rect(visual: ViewRect, clip: ViewRect, minimum: ViewSize) -> ViewRect {
+    // Empty registrations remove any earlier hit for the same part or adornment.
+    if !visual.intersects(clip) {
+        return ViewRect::default();
+    }
+    let bounds = visual.expand_to_min_size(minimum);
+    let left = bounds.origin.x.max(clip.origin.x);
+    let top = bounds.origin.y.max(clip.origin.y);
+    let right = (bounds.origin.x + bounds.size.width).min(clip.origin.x + clip.size.width);
+    let bottom = (bounds.origin.y + bounds.size.height).min(clip.origin.y + clip.size.height);
+    ViewRect::new(
+        ViewPoint::new(left, top),
+        ViewSize::new(right - left, bottom - top),
+    )
+}
+
+#[test]
+fn host_part_and_adornment_hit_expansion_requires_visible_ink_and_stays_clipped() {
+    let rect = |x, y, w, h| ViewRect::new(ViewPoint::new(x, y), ViewSize::new(w, h));
+    let clip = rect(0., 5., 100., 80.);
+    let hit = |x, y| clipped_hit_rect(rect(x, y, 4., 4.), clip, ViewSize::new(32., 32.));
+    assert_eq!(hit(-8., 20.), ViewRect::default());
+    assert_eq!(hit(-4., 20.), ViewRect::default());
+    assert_eq!(hit(20., 0.), ViewRect::default());
+    assert_eq!(hit(-2., 3.), rect(0., 5., 16., 16.));
+    assert_eq!(hit(98., 83.), rect(84., 69., 16., 16.));
+    assert_eq!(hit(48., 38.), rect(34., 24., 32., 32.));
 }
 
 /// Paints each layer inside the canvas clip using the current frame's transform.

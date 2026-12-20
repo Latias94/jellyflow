@@ -4,7 +4,7 @@ use crate::backend::{
     linear_gradient, point, px, size,
 };
 use crate::{BackgroundPattern, CanvasAppearance, CanvasBackground, GridStyle};
-use jellyflow::{ViewportTransform, compute_grid_octaves, grid_axis_ticks};
+use jellyflow::{GridOctave, ViewportTransform, compute_grid_octaves};
 
 /// Paints the infinite canvas background color and zoom-adaptive grid pattern.
 pub(crate) fn paint_background_and_grid(
@@ -79,6 +79,27 @@ pub(super) fn vignette_panels(
     }
 }
 
+fn grid_axis(
+    octave: GridOctave,
+    pan: f32,
+    extent: f32,
+    major_every: Option<u32>,
+) -> impl Iterator<Item = (f32, bool)> + Clone {
+    octave
+        .axis_ticks(pan, 0., extent, major_every)
+        .map(|tick| (tick.pos_px, tick.is_major))
+}
+
+#[test]
+fn grid_lines_keep_world_phase_after_extreme_pan() {
+    let [fine, coarse] = compute_grid_octaves(15., 0.98, false, true).unwrap();
+    for octave in [fine, coarse] {
+        let mut axis = grid_axis(octave, -150_000_000., 100., Some(4));
+        assert_eq!(axis.next(), Some((0., true)));
+        assert_eq!(axis.next(), Some((octave.step_px, false)));
+    }
+}
+
 fn paint_grid(
     bounds: Bounds<Pixels>,
     viewport: ViewportTransform,
@@ -117,10 +138,6 @@ fn paint_grid(
         if alpha <= 0. {
             continue;
         }
-        let axis = |pan, extent| {
-            grid_axis_ticks(pan, viewport.zoom, 0., extent, octave.step_px, major_every)
-                .map(|tick| (tick.pos_px, tick.is_major))
-        };
         let color = |major: bool| {
             let mut c = if major {
                 appearance.theme.grid_major
@@ -144,8 +161,8 @@ fn paint_grid(
                 );
             }
         };
-        let xs = axis(viewport.pan.x, w);
-        let ys = axis(viewport.pan.y, h);
+        let xs = grid_axis(octave, viewport.pan.x, w, major_every);
+        let ys = grid_axis(octave, viewport.pan.y, h, major_every);
         if let BackgroundPattern::Lines {
             width, major_width, ..
         } = background.pattern

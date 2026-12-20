@@ -231,7 +231,7 @@ impl Wire {
             .dash
             .unwrap_or_else(|| {
                 self.dash
-                    .or(self.style.animated.then_some(DEFAULT_ANIMATED_DASH_PATTERN))
+                    .or(moving.then_some(DEFAULT_ANIMATED_DASH_PATTERN))
             })
             .and_then(sanitize_dash_pattern);
         let visible_ink = self.color.a > 0.

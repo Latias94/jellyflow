@@ -40,14 +40,7 @@ pub(crate) fn background(painter: &Painter, projection: Projection, appearance: 
         && let Some(octaves) = compute_grid_octaves(spacing, projection.viewport.zoom, legacy, fade)
     {
         for octave in octaves {
-            grid_layer(
-                painter,
-                projection,
-                pattern,
-                appearance.theme,
-                octave.step_px,
-                octave.alpha,
-            );
+            grid_layer(painter, projection, pattern, appearance.theme, octave);
         }
     }
     if let Some(vignette) = appearance.background.and_then(|bg| bg.vignette) {
@@ -60,11 +53,10 @@ fn grid_layer(
     projection: Projection,
     pattern: BackgroundPattern,
     theme: CanvasTheme,
-    step: f32,
-    alpha: f32,
+    octave: GridOctave,
 ) {
-    let alpha = finite_opacity(alpha, 0.0);
-    if !step.is_finite() || alpha == 0.0 {
+    let alpha = finite_opacity(octave.alpha, 0.0);
+    if alpha == 0.0 {
         return;
     }
     let rect = painter.clip_rect();
@@ -97,7 +89,8 @@ fn grid_layer(
     // Anchor ticks at the canvas origin even when a parent clips part of the grid.
     let viewport = projection.viewport;
     let ticks = |pan, origin: f32, min, max: f32| {
-        grid_axis_ticks(pan, viewport.zoom, origin, max - origin, step, Some(every))
+        octave
+            .axis_ticks(pan, origin, max - origin, Some(every))
             .skip_while(move |tick| tick.pos_px < min)
     };
     let xs = ticks(

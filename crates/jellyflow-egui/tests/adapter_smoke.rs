@@ -296,6 +296,102 @@ fn measured_port_moves_and_disappearing_port_clears_anchor_in_the_same_frame() {
 }
 
 #[test]
+fn overlapping_hover_toolbar_receives_click_above_selection() {
+    use jellyflow_egui::{NodeHoverChromeContext, SelectionOverlayContext};
+
+    let ctx = egui::Context::default();
+    let mut store = GraphStore::default();
+    let node = store
+        .add_node(
+            Node::new("card", CanvasPoint::new(180., 10.), ())
+                .with_fixed_size(CanvasSize::new(160., 100.)),
+        )
+        .unwrap();
+    let mut canvas = FlowCanvasState::default();
+    canvas.select_node(&store, Some(node));
+    let mut step = |time, events| {
+        let mut selection = Rect::NOTHING;
+        let mut hover = Rect::NOTHING;
+        let mut selection_clicked = false;
+        let mut hover_clicked = false;
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut selected =
+                |ui: &mut egui::Ui, _: &GraphStore, panel: SelectionOverlayContext| {
+                    selection = panel.rect;
+                    selection_clicked = ui
+                        .add_sized(panel.rect.size(), egui::Button::new("Select"))
+                        .clicked();
+                };
+            let mut hovered = |ui: &mut egui::Ui, _: &GraphStore, panel: NodeHoverChromeContext| {
+                hover = panel.rect;
+                hover_clicked = ui
+                    .add_sized(panel.rect.size(), egui::Button::new("Open"))
+                    .clicked();
+            };
+            let mut render = card;
+            let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+            let size = vec2(120., 24.);
+            callbacks.selection_overlay = Some(ScreenOverlay::new(size, &mut selected));
+            callbacks.node_hover_chrome = Some(ScreenOverlay::new(size, &mut hovered));
+            canvas.show(ui, &mut store, &mut callbacks);
+        });
+        (selection.intersect(hover), selection_clicked, hover_clicked)
+    };
+    let (overlap, _, _) = step(0., vec![Event::PointerMoved(pos2(280., 65.))]);
+    assert!(overlap.is_positive());
+    let pos = overlap.center();
+    step(0.1, vec![Event::PointerMoved(pos)]);
+    step(0.2, vec![button(pos, true)]);
+    assert_eq!(step(0.3, vec![button(pos, false)]), (overlap, false, true));
+}
+
+#[test]
+fn retained_edge_action_tracks_the_animated_wire_midpoint() {
+    let ctx = egui::Context::default();
+    let mut graph = Graph::new();
+    let node = |x| {
+        Node::new("card", CanvasPoint::new(x, 100.), ()).with_fixed_size(CanvasSize::new(120., 80.))
+    };
+    let left = graph.add_node(node(20.));
+    let right = graph.add_node(node(340.));
+    graph.add_edge(Edge::between_nodes(left, right).with_route(EdgeRoute::Straight));
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default();
+    let step = |canvas: &mut FlowCanvasState, store: &mut GraphStore, time, pos| {
+        let mut anchor = None;
+        run_frame(
+            &ctx,
+            raw_frame(time, vec![Event::PointerMoved(pos)]),
+            |ui| {
+                let mut render = card;
+                let mut action =
+                    |_: &mut egui::Ui,
+                     _: &GraphStore,
+                     panel: jellyflow_egui::EdgeHoverActionContext| {
+                        anchor = Some(panel.screen_pos);
+                    };
+                let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+                callbacks.edge_hover_action = Some(ScreenOverlay::new(vec2(36., 36.), &mut action));
+                canvas.show(ui, store, &mut callbacks);
+            },
+        );
+        anchor.expect("edge action")
+    };
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    let midpoint = pos2(240., 140.);
+    assert_point(step(&mut canvas, &mut store, 0.02, midpoint), midpoint);
+    let before = canvas.capture_layout_snapshot(&store);
+    store
+        .move_nodes([(right, CanvasPoint::new(500., 100.))])
+        .unwrap();
+    assert!(canvas.animate_layout_from(&before, &store));
+    let anchor = step(&mut canvas, &mut store, 0.04, midpoint + vec2(0., 12.));
+    let live = canvas.engine.presentation(&store).node_visual_overrides[&right];
+    assert!(live.x > 340. && live.x < 500.);
+    assert_point(anchor, pos2((140. + live.x) * 0.5, 140.));
+}
+
+#[test]
 fn hover_toolbar_survives_the_gap_and_receives_its_click() {
     let mut store = GraphStore::default();
     let node = store
@@ -2550,6 +2646,51 @@ mod camera_input {
     }
 
     #[test]
+    fn modified_wheel_owns_start_through_end_or_timeout_independently_of_pinch() {
+        let canvas = pos2(380., 250.);
+        let widget = pos2(150., 110.);
+        let modified = |pos, phase| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., 6.),
+                    phase,
+                    source: MouseWheelSource::Trackpad,
+                    modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+                },
+            ]
+        };
+        for timeout in [false, true] {
+            let mut lab = Lab::new(|node, rect| node.nowheel(rect));
+            let start = lab.step(modified(canvas, Start));
+            let zoomed = lab.step(modified(canvas, Move));
+            assert!(zoomed.zoom > start.zoom);
+            let continued = lab.step(modified(widget, Move));
+            assert!(continued.zoom > zoomed.zoom);
+            if timeout {
+                lab.time += 2.;
+                lab.step(vec![]);
+                assert!(!lab.ctx.input(|i| i.is_scrolling()));
+            } else {
+                lab.step(modified(widget, End));
+            }
+            // A fresh Start would reset even a leaked wheel owner. Probe with a lone Move.
+            assert_eq!(lab.step(modified(widget, Move)), continued);
+            lab.step(modified(widget, Start));
+            assert_eq!(lab.step(modified(widget, Move)), continued);
+            assert_eq!(lab.step(modified(canvas, Move)), continued);
+            lab.step(modified(canvas, End));
+            lab.step(modified(canvas, Start));
+            let resumed = lab.step(modified(widget, Move));
+            assert!(resumed.zoom > continued.zoom);
+            lab.step(modified(widget, End));
+            lab.start(widget);
+            assert!(lab.spread(widget).zoom > resumed.zoom);
+        }
+    }
+
+    #[test]
     fn wheel_source_and_zero_delta_boundaries_control_the_whole_scroll() {
         let outside = pos2(140., 250.);
         let inside = pos2(280., 250.);
@@ -3575,6 +3716,31 @@ fn safe_camera_spring_and_inertia_settle_on_last_tick() {
 }
 
 #[test]
+fn grid_lines_keep_world_phase_after_extreme_pan() {
+    let ctx = egui::Context::default();
+    let mut store = GraphStore::default();
+    let mut canvas = FlowCanvasState::default();
+    canvas.appearance.grid = GridStyle::Lines;
+    canvas.appearance.grid_spacing = 15.;
+    canvas.engine.set_viewport(ViewportTransform {
+        pan: CanvasPoint::new(-150_000_000., 0.),
+        zoom: 0.98,
+    });
+    let output = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+    });
+    let first = output.shapes.iter().find_map(|entry| match &entry.shape {
+        Shape::LineSegment { points, stroke }
+            if stroke.color == canvas.appearance.theme.grid && points[0].x == points[1].x =>
+        {
+            Some(points[0].x)
+        }
+        _ => None,
+    });
+    assert_eq!(first, Some(0.));
+}
+
+#[test]
 fn grid_tiers_follow_world_pan_and_fade_with_vignette() {
     use jellyflow_egui::{BackgroundPattern, BackgroundVignette, CanvasBackground};
     let ctx = egui::Context::default();
@@ -3968,8 +4134,16 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
     assert_eq!(core_bounds(mesh).x_range(), egui::Rangef::new(144.2, 322.4));
     let marked = style.with_target_marker(EdgeMarkerKind::Circle);
     let unit_scale = draw(0.12, marked.with_marker_scale(1.));
+    assert_eq!(draw(0.12, marked), unit_scale);
+    let no_markers = draw(
+        0.12,
+        style
+            .with_target_marker(EdgeMarkerKind::None)
+            .with_source_marker(EdgeMarkerKind::None),
+    );
+    assert_ne!(unit_scale, no_markers);
     for invalid in [f32::NAN, f32::INFINITY, -2., 0.] {
-        assert_eq!(draw(0.13, marked.with_marker_scale(invalid)), unit_scale);
+        assert_eq!(draw(0.13, marked.with_marker_scale(invalid)), no_markers);
     }
     let unmarked = EdgeStyle::default().with_target_marker(EdgeMarkerKind::None);
     for invalid in [f32::NAN, f32::INFINITY, -2.0, 0.0] {
