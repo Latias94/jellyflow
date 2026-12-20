@@ -32,8 +32,8 @@ use jellyflow_layout::{
 };
 use jellyflow_mindmap::{
     BranchPaletteCache, CollectorTarget, MindmapCommand, MindmapLayoutStrategy, MindmapPolicy,
-    MindmapTheme, NodeShape, RevealReturnStack, plan_ghost_slot, plan_mindmap_command,
-    reveal_node_compacted,
+    MindmapTheme, NodeShape, ReflowAnchorPolicy, RevealReturnStack, plan_ghost_slot,
+    plan_mindmap_command, reveal_node_compacted,
 };
 
 use self::drop::{EXCERPT, commit_drop};
@@ -212,6 +212,7 @@ pub struct StudyScene {
     pub(crate) theme: MindmapTheme,
     pub(crate) palette: RefCell<BranchPaletteCache>,
     topics: bool,
+    pub(crate) changed_topic_folds: BTreeSet<NodeId>,
     viewport_size: ViewSize,
     reveal_return: RevealReturnStack,
     rename: Option<Rename>,
@@ -272,6 +273,7 @@ impl StudyScene {
         Self {
             store,
             topics,
+            changed_topic_folds: BTreeSet::new(),
             canvas,
             dark,
             preset,
@@ -297,6 +299,7 @@ impl StudyScene {
     }
 
     pub fn set_dark(&mut self, dark: bool) {
+        self.suspend_rename();
         self.preset = match (self.preset, dark) {
             (Preset::Organic, true) => Preset::Midnight,
             (Preset::Midnight, false) => Preset::Organic,
@@ -315,10 +318,16 @@ impl StudyScene {
     }
 
     pub(crate) fn set_preset(&mut self, preset: Preset) {
+        self.suspend_rename();
+        let theme = preset.theme();
+        let palette_only = self.theme.skeleton == theme.skeleton;
         self.preset = preset;
-        self.theme = preset.theme();
+        self.theme = theme;
         self.dark = self.theme.palette.surface.dark;
         styles::apply_palette(&mut self.canvas.appearance, &self.theme.palette);
+        if palette_only {
+            return;
+        }
         self.layout_mode = match self.theme.layout_strategy() {
             MindmapLayoutStrategy::Radial(options) => StudyLayoutMode::Radial(options),
             _ if self.theme.skeleton.default_layout == BranchLayoutMode::TopDown => {
@@ -332,11 +341,9 @@ impl StudyScene {
         // Take a full measurement pass even when the previous theme fitted at compact zoom.
         profile.scene.compact_zoom = None;
         profile.scene.overview_zoom = None;
-        self.cancel_rename();
         self.reveal_return.clear();
         self.canvas.reset_profile_preserving_view(profile);
         if self.topics {
-            self.canvas.set_editing_node(None);
             return;
         }
         // Measure at native scale so minimum screen font sizes do not inflate tiny cards.
@@ -514,23 +521,57 @@ impl StudyScene {
         }
     }
 
-    pub(crate) fn cancel_rename(&mut self) {
+    fn cancel_rename(&mut self) {
         self.rename = None;
         self.canvas.set_editing_node(None);
     }
 
+    pub(crate) fn suspend_rename(&mut self) {
+        if let Some(session) = &mut self.rename {
+            session.edit.suspend();
+            session.needs_focus = false;
+            self.canvas.set_editing_node(None);
+        }
+    }
+
+    pub(crate) fn reconcile_rename(&mut self) -> Option<EditReconcile> {
+        let edit = &mut self.rename.as_mut()?.edit;
+        let live = self
+            .store
+            .graph()
+            .nodes
+            .get(&edit.target())
+            .map(|n| &n.data.title);
+        let state = edit.reconcile(self.store.document_key(), live);
+        match state {
+            EditReconcile::WrongDocument => self.cancel_rename(),
+            EditReconcile::Conflicted | EditReconcile::Missing => self.suspend_rename(),
+            _ => {}
+        }
+        Some(state)
+    }
+
     fn start_rename(&mut self, node: NodeId) {
+        self.reconcile_rename();
         let Some(card) = self.store.graph().nodes.get(&node) else {
             return;
         };
         if card.data.is_frame || card.is_container {
             return;
         }
-        if let Some(session) = &self.rename
-            && session.edit.is_dirty()
-        {
-            self.status = "Finish the current rename first.".into();
-            return;
+        if let Some(session) = &mut self.rename {
+            if session.edit.target() == node {
+                if session.edit.conflict().is_none() {
+                    session.needs_focus = true;
+                    self.reveal_node(node, true);
+                    self.promote_rename();
+                }
+                return;
+            }
+            if session.edit.is_dirty() {
+                self.status = "Finish the current rename first.".into();
+                return;
+            }
         }
         self.rename = Some(Rename {
             edit: EditSession::new_pending(
@@ -553,45 +594,41 @@ impl StudyScene {
             return;
         };
         let edit = &mut session.edit;
-        if edit.phase() != EditPhase::Pending {
+        if edit.phase() == EditPhase::Active || !session.needs_focus {
             return;
         }
         let node = edit.target();
-        let live = self
-            .store
-            .graph()
-            .nodes
-            .get(&node)
-            .map(|card| &card.data.title);
-        if full
-            && self.canvas.engine.view().is_node_effectively_visible(node)
-            && edit.reconcile(self.store.document_key(), live) == EditReconcile::Clean
-        {
+        if full && self.canvas.engine.view().is_node_effectively_visible(node) {
             edit.promote_active();
             self.canvas.set_editing_node(Some(node));
         } else {
-            self.cancel_rename();
+            self.suspend_rename();
         }
     }
 
     fn commit_rename(&mut self, commit: bool, painter: &egui::Painter) {
-        let Some(Rename { mut edit, .. }) = self.rename.take() else {
-            return;
-        };
-        self.canvas.set_editing_node(None);
-        let node = edit.target();
-        if !commit || !edit.is_dirty() || edit.draft().trim().is_empty() {
+        if !commit {
+            self.cancel_rename();
             return;
         }
-        let card = self.store.graph().nodes.get(&node);
-        let live = card.map(|n| &n.data.title);
-        let state = edit.reconcile(self.store.document_key(), live);
-        let (Some(card), EditReconcile::Dirty) = (card, state) else {
-            self.status = "The card changed during rename. Rename canceled.".into();
+        if !matches!(
+            self.reconcile_rename(),
+            Some(EditReconcile::Dirty | EditReconcile::Clean)
+        ) {
             return;
-        };
+        }
+        let edit = &self.rename.as_ref().unwrap().edit;
+        let node = edit.target();
+        let card = &self.store.graph().nodes[&node];
         let next = edit.draft().trim();
-        if next == card.data.title {
+        if !edit.is_dirty() || next == card.data.title {
+            self.rename = None;
+            self.canvas.set_editing_node(None);
+            return;
+        }
+        if next.is_empty() {
+            self.suspend_rename();
+            self.status = "Enter a non-empty title.".into();
             return;
         }
         let style = styles::node_style(&self.palette, &self.theme, &self.store, node);
@@ -611,7 +648,9 @@ impl StudyScene {
         };
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         geometry.node_sizes.insert(node, new);
-        let policy = self.policy();
+        let policy = self
+            .policy()
+            .with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
         let outcome = self
             .store
             .try_transaction::<_, jellyflow_mindmap::MindmapError>(|tx| {
@@ -641,13 +680,83 @@ impl StudyScene {
             });
         match outcome {
             Ok(_) => {
+                self.rename = None;
+                self.canvas.set_editing_node(None);
                 self.canvas.engine.sync(&self.store);
                 self.refresh_fold_layout();
                 self.canvas
                     .animate_layout_from_rect_snapshot(&before, &self.store);
                 self.status = "Renamed.".to_owned();
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => {
+                self.suspend_rename();
+                self.status = error.to_string();
+            }
+        }
+    }
+
+    fn overwrite_rename(&mut self, painter: &egui::Painter) {
+        let Some(session) = &mut self.rename else {
+            return;
+        };
+        if let Some(live) = session.edit.conflict().cloned() {
+            session.edit.accept_live_as_baseline(live);
+            self.commit_rename(true, painter);
+        }
+    }
+
+    pub(crate) fn rename_banner(&mut self, ui: &mut Ui) {
+        self.reconcile_rename();
+        let Some(session) = &self.rename else { return };
+        let edit = &session.edit;
+        if edit.phase() != EditPhase::Suspended || session.needs_focus {
+            return;
+        }
+        let node = edit.target();
+        let missing = !self.store.graph().nodes.contains_key(&node);
+        let conflict = edit.conflict();
+        // The canvas normally consumes the next auto ID. Keep keyboard focus on it
+        // when the banner inserts widgets ahead of it (including during F2 resume).
+        let canvas_focused = ui.memory(|m| m.has_focus(ui.next_auto_id()));
+        let (resume, overwrite, discard) = egui::Frame::new()
+            .fill(ui.visuals().panel_fill)
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                let actions = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.strong(if missing {
+                            "Card deleted. Your draft is still available."
+                        } else if conflict.is_some() {
+                            "Title changed while editing."
+                        } else {
+                            "Rename paused."
+                        });
+                        let resume =
+                            !missing && conflict.is_none() && ui.button("Resume editing").clicked();
+                        let overwrite =
+                            conflict.is_some() && ui.button("Overwrite live title").clicked();
+                        if ui.button("Copy draft").clicked() {
+                            ui.ctx().copy_text(edit.draft().clone());
+                        }
+                        (resume, overwrite, ui.button("Discard draft").clicked())
+                    })
+                    .inner;
+                if let Some(live) = conflict {
+                    ui.add(egui::Label::new(format!("Live title · {live}")).truncate());
+                }
+                ui.add(egui::Label::new(format!("Draft · {}", edit.draft())).truncate());
+                actions
+            })
+            .inner;
+        if canvas_focused {
+            ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
+        }
+        if resume {
+            self.start_rename(node);
+        } else if overwrite {
+            self.overwrite_rename(ui.painter());
+        } else if discard {
+            self.cancel_rename();
         }
     }
 
@@ -663,7 +772,7 @@ impl StudyScene {
     pub fn ui_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
-            egui::ComboBox::from_id_salt("study-preset")
+            let presets = egui::ComboBox::from_id_salt("study-preset")
                 .selected_text(self.preset.label())
                 .show_ui(ui, |ui| {
                     for preset in Preset::ALL {
@@ -672,6 +781,10 @@ impl StudyScene {
                         }
                     }
                 });
+            // Opening the popup blurs the editor one click before a preset is chosen.
+            if presets.response.clicked() {
+                self.suspend_rename();
+            }
             for (label, mode) in StudyLayoutMode::tree_modes().into_iter()
                 .chain([("Shoal DAG", StudyLayoutMode::Shoal)]) {
                 if ui
@@ -711,12 +824,13 @@ impl StudyScene {
             }
             for (label, redo) in [("Undo", false), ("Redo", true)] {
                 if ui.button(label).clicked() {
-                    self.cancel_rename();
+                    self.suspend_rename();
                     if if redo { self.store.redo() } else { self.store.undo() } {
                         self.canvas.engine.sync(&self.store);
                         self.refresh_fold_layout();
                         self.status = label.into();
                     }
+                    self.reconcile_rename();
                 }
             }
             if ui.button("Fit").clicked() {
@@ -833,6 +947,11 @@ impl StudyScene {
     }
 
     pub(crate) fn render_canvas(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
+        self.rename_banner(ui);
+        self.render_canvas_body(ctx, ui)
+    }
+
+    pub(crate) fn render_canvas_body(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
         if let Some(menu) = &self.context_menu
             && menu.popup.should_close(ctx, &self.store)
         {
@@ -842,7 +961,7 @@ impl StudyScene {
         let size = ViewSize::new(available.x, available.y);
         let resized = self.viewport_size != size;
         self.viewport_size = size;
-        if self.topics && resized && size.is_positive_finite() {
+        if self.topics && resized && size.is_positive_finite() && self.rename.is_none() {
             self.fit_topics(None);
         }
         self.refresh_emphasis();
@@ -911,7 +1030,8 @@ impl StudyScene {
         let mut rename_commit: Option<bool> = None;
         let mut editor_mounted = false;
         let mut overlay_action: Option<StudyOverlayAction> = None;
-        let mut rename = self.rename.take();
+        let policy = self.policy();
+        let rename = &mut self.rename;
         let mut draw_node = |ui: &mut Ui, store: &StudyStore, nc: &mut NodeRenderContext<'_>| {
             let Some(node) = store.graph().nodes.get(&nc.item.id) else {
                 return;
@@ -984,9 +1104,12 @@ impl StudyScene {
                 let Some(session) = rename.as_mut().filter(|s| s.edit.target() == nc.id()) else {
                     return;
                 };
+                // Removing the recovery banner changes auto IDs on the next frame.
+                let id = egui::Id::unique(("study-rename", session.edit.document(), nc.id()));
                 let edit = ui.put(
                     rect,
                     TextEdit::singleline(session.edit.draft_mut())
+                        .id(id)
                         .font(FontId::proportional(title_size.max(10.0)))
                         .desired_width(rect.width()),
                 );
@@ -1363,7 +1486,6 @@ impl StudyScene {
         } else {
             LayoutGeometry::default()
         };
-        let policy = self.policy();
         let mut added = None;
         let painter = ui.painter().clone();
         let mut handler = |store: &mut StudyStore, request: DropRequest| {
@@ -1402,7 +1524,6 @@ impl StudyScene {
             self.canvas.select_node(&self.store, Some(id));
             self.status = "Added a reading note.".into();
         }
-        self.rename = rename;
         if self.theme_layout_pending {
             self.settle_pass = 2;
             self.apply_layout(self.layout_mode);
@@ -1433,14 +1554,12 @@ impl StudyScene {
         // The adapter may clear editing_node before the old TextEdit gets a blur pass.
         // Defer blur while the pointer is down so toolbar history wins on release.
         if let Some(session) = &mut self.rename
-            && session.edit.phase() != EditPhase::Pending
+            && session.edit.phase() == EditPhase::Active
         {
-            let blurred = !editor_mounted
-                || self.canvas.editing_node() != Some(session.edit.target())
-                || session.edit.phase() == EditPhase::Suspended;
+            let blurred =
+                !editor_mounted || self.canvas.editing_node() != Some(session.edit.target());
             if let Some(commit) = rename_commit.or_else(|| blurred.then_some(true)) {
                 if commit && ctx.input(|i| i.pointer.any_down()) {
-                    session.edit.suspend();
                     self.canvas.set_editing_node(None);
                 } else {
                     self.commit_rename(commit, ui.painter());
@@ -1496,6 +1615,13 @@ impl StudyScene {
                 CanvasEvent::EditRequested(node) | CanvasEvent::NodeDoubleClicked { node, .. } => {
                     self.start_rename(*node);
                     ctx.request_discard("Mount inline editor");
+                }
+                CanvasEvent::NodeFoldToggled {
+                    node,
+                    view_local: true,
+                    ..
+                } if self.topics => {
+                    self.changed_topic_folds.insert(*node);
                 }
                 CanvasEvent::DropCommitted { preview, .. } => {
                     if matches!(

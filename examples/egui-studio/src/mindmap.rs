@@ -55,34 +55,71 @@ fn ocean() -> StudyStore {
 
 // A fold has no GraphStore entry. Keep its position in the same undo sequence as
 // document edits, including implicit unfolds when adding a child to a folded topic.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Presentation {
     preset: Preset,
     layout: StudyLayoutMode,
-    folded: BTreeSet<NodeId>,
 }
 
 impl Presentation {
     fn read(editor: &StudyScene) -> Self {
-        let view = editor.canvas.engine.view();
         Self {
             preset: editor.preset,
             layout: editor.layout_mode,
-            folded: editor
-                .store
-                .graph()
-                .nodes
-                .keys()
-                .copied()
-                .filter(|&id| view.is_collapsed(id))
-                .collect(),
         }
     }
 }
 
 struct Edit {
-    document: bool,
+    revisions: GraphRevisions,
+    folds: Vec<(NodeId, bool)>,
     previous: Presentation,
+}
+
+fn revision_delta(after: GraphRevisions, before: GraphRevisions) -> GraphRevisions {
+    GraphRevisions {
+        topology: after.topology.wrapping_sub(before.topology),
+        geometry: after.geometry.wrapping_sub(before.geometry),
+        content: after.content.wrapping_sub(before.content),
+    }
+}
+
+impl Edit {
+    // GraphStore exposes no stack depth. Each independent transaction advances one or
+    // more axes, and replay advances exactly the same axes, even for a mixed batch.
+    fn replay(&self, store: &mut StudyStore, redo: bool) -> bool {
+        let advance = if redo {
+            StudyStore::redo
+        } else {
+            StudyStore::undo
+        };
+        let rollback = if redo {
+            StudyStore::undo
+        } else {
+            StudyStore::redo
+        };
+        let start = store.revisions();
+        let mut steps = 0;
+        loop {
+            let done = revision_delta(store.revisions(), start);
+            if done == self.revisions {
+                return true;
+            }
+            if done.topology > self.revisions.topology
+                || done.geometry > self.revisions.geometry
+                || done.content > self.revisions.content
+                || !advance(store)
+            {
+                // The bounded store may have evicted part of the oldest group.
+                // Never apply its presentation or leave the graph half restored.
+                for _ in 0..steps {
+                    rollback(store);
+                }
+                return false;
+            }
+            steps += 1;
+        }
+    }
 }
 
 pub struct MindmapScene {
@@ -90,6 +127,7 @@ pub struct MindmapScene {
     undo: VecDeque<Edit>,
     redo: Vec<Edit>,
     previous: Presentation,
+    folded: BTreeSet<NodeId>,
     revisions: GraphRevisions,
     initialized: bool,
 }
@@ -100,6 +138,7 @@ impl MindmapScene {
         editor.status = "Select a topic · Tab adds a child · Enter adds a sibling · F2 renames · Alt-drag merges".into();
         Self {
             previous: Presentation::read(&editor),
+            folded: BTreeSet::new(),
             revisions: editor.store.revisions(),
             editor,
             undo: VecDeque::new(),
@@ -110,17 +149,40 @@ impl MindmapScene {
 
     fn record(&mut self) -> bool {
         let current = Presentation::read(&self.editor);
-        let revisions = self.editor.store.revisions();
-        let document = revisions != self.revisions;
-        if document || current != self.previous {
+        let editor = &mut self.editor;
+        let revisions = revision_delta(editor.store.revisions(), self.revisions);
+        if revisions.topology != 0 {
+            // A removed topic loses its view override without a fold event.
+            editor.changed_topic_folds.extend(
+                self.folded
+                    .iter()
+                    .filter(|id| !editor.store.graph().nodes.contains_key(id)),
+            );
+        }
+        let mut folds = Vec::new();
+        for id in std::mem::take(&mut editor.changed_topic_folds) {
+            let collapsed = editor.store.graph().nodes.contains_key(&id)
+                && editor.canvas.engine.view().is_collapsed(id);
+            let changed = if collapsed {
+                self.folded.insert(id)
+            } else {
+                self.folded.remove(&id)
+            };
+            if changed {
+                folds.push((id, !collapsed));
+            }
+        }
+        if revisions != GraphRevisions::default() || !folds.is_empty() || current != self.previous {
             if self.undo.len() == HISTORY_LIMIT {
                 self.undo.pop_front();
             }
             self.undo.push_back(Edit {
-                document,
+                revisions,
+                folds,
                 previous: std::mem::replace(&mut self.previous, current),
             });
-            self.revisions = revisions;
+            editor.store.seal_undo_group();
+            self.revisions = editor.store.revisions();
             self.redo.clear();
             return true;
         }
@@ -128,7 +190,7 @@ impl MindmapScene {
     }
 
     fn history(&mut self, redo: bool) {
-        self.editor.cancel_rename();
+        self.record();
         let entry = if redo {
             self.redo.pop()
         } else {
@@ -136,14 +198,21 @@ impl MindmapScene {
         };
         let Some(mut entry) = entry else { return };
         let editor = &mut self.editor;
+        editor.suspend_rename();
         let before = editor.canvas.capture_layout_rect_snapshot(&editor.store);
-        if entry.document {
+        if !entry.replay(&mut editor.store, redo) {
+            self.revisions = editor.store.revisions();
             if redo {
-                editor.store.redo();
+                self.redo.push(entry);
+            } else if editor.store.policy().is_read_only() {
+                self.undo.push_back(entry);
             } else {
-                editor.store.undo();
+                self.undo.clear();
             }
+            editor.status = "The full edit is no longer available.".into();
+            return;
         }
+        editor.reconcile_rename();
         let state = &entry.previous;
         let switched = state.preset != editor.preset || state.layout != editor.layout_mode;
         if switched {
@@ -152,10 +221,16 @@ impl MindmapScene {
             editor.sync_topic_profile();
         }
         editor.canvas.engine.sync(&editor.store);
-        for &id in self.previous.folded.symmetric_difference(&state.folded) {
+        for (id, collapsed) in &mut entry.folds {
+            if *collapsed {
+                self.folded.insert(*id);
+            } else {
+                self.folded.remove(id);
+            }
             editor
                 .canvas
-                .set_view_collapsed(&editor.store, id, Some(state.folded.contains(&id)));
+                .set_view_collapsed(&editor.store, *id, Some(*collapsed));
+            *collapsed = !*collapsed;
         }
         editor.refresh_fold_layout();
         editor
@@ -347,6 +422,7 @@ impl MindmapScene {
         // Toolbar buttons take keyboard focus. Hand it back after the pointer release
         // so the new selection immediately accepts Tab, Enter and F2.
         let toolbar_edit = self.record();
+        self.editor.rename_banner(ui);
         if self.editor.canvas.editing_node().is_none()
             && ctx.memory(|m| m.has_focus(ui.next_auto_id()))
             && let Some(redo) = ctx.input_mut(|i| {
@@ -362,7 +438,7 @@ impl MindmapScene {
         {
             self.history(redo);
         }
-        let canvas = self.editor.render_canvas(ctx, ui);
+        let canvas = self.editor.render_canvas_body(ctx, ui);
         if toolbar_edit {
             canvas.response.request_focus();
         }
@@ -415,6 +491,124 @@ mod tests {
             modifiers,
         });
         step(scene, ctx, events.into());
+    }
+
+    #[test]
+    fn two_transactions_and_a_fold_replay_as_one_edit_without_touching_the_previous_edit() {
+        let mut scene = MindmapScene::new();
+        step(&mut scene, &Context::default(), vec![]);
+        let branch = id(&scene, "Coasts");
+        let root = id(&scene, "Blue planet");
+        scene
+            .editor
+            .store
+            .update_node_data(root, |c| c.title = "Earlier".into())
+            .unwrap();
+        assert!(scene.record());
+        let before = scene.editor.store.graph().clone();
+        scene
+            .editor
+            .store
+            .transaction(|tx| {
+                tx.update_node_data(root, |c| c.title = "First".into())?;
+                tx.move_nodes([(root, jellyflow::CanvasPoint::new(135., 246.))])?;
+                Ok(())
+            })
+            .unwrap();
+        scene
+            .editor
+            .store
+            .transaction(|tx| tx.update_node_data(branch, |c| c.title = "Second".into()))
+            .unwrap();
+        scene.editor.toggle_fold(branch);
+        assert!(scene.record());
+        assert_eq!(scene.undo.back().unwrap().folds, [(branch, false)]);
+        let after = scene.editor.store.graph().clone();
+        for _ in 0..2 {
+            scene.history(false);
+            assert_eq!(scene.editor.store.graph(), &before);
+            assert!(!scene.editor.canvas.engine.view().is_collapsed(branch));
+            assert!(scene.editor.store.can_undo());
+            assert!(!scene.record());
+            scene.history(true);
+            assert_eq!(scene.editor.store.graph(), &after);
+            assert!(scene.editor.canvas.engine.view().is_collapsed(branch));
+            assert!(!scene.editor.store.can_redo());
+            assert!(!scene.record());
+        }
+    }
+
+    #[test]
+    fn topic_history_preserves_a_dirty_rename_through_conflict_and_resume() {
+        let ctx = Context::default();
+        let mut scene = MindmapScene::new();
+        scene.editor.canvas.reduce_motion = true;
+        step(&mut scene, &ctx, vec![]);
+        let root = id(&scene, "Blue planet");
+        scene
+            .editor
+            .store
+            .update_node_data(root, |c| c.title = "Oceans".into())
+            .unwrap();
+        scene
+            .editor
+            .canvas
+            .select_node(&scene.editor.store, Some(root));
+        step(&mut scene, &ctx, vec![]);
+        press(&mut scene, &ctx, Key::F2, Modifiers::NONE);
+        step(&mut scene, &ctx, vec![]);
+        step(&mut scene, &ctx, vec![Event::Text(" draft".into())]);
+
+        scene.history(false);
+        assert_eq!(
+            scene.editor.reconcile_rename(),
+            Some(jellyflow::EditReconcile::Conflicted)
+        );
+        assert_eq!(
+            scene.editor.store.graph().nodes[&root].data.title,
+            "Blue planet"
+        );
+        step(&mut scene, &ctx, vec![]);
+        press(&mut scene, &ctx, Key::Y, Modifiers::COMMAND);
+        assert_eq!(
+            scene.editor.reconcile_rename(),
+            Some(jellyflow::EditReconcile::Dirty)
+        );
+        assert_eq!(scene.editor.canvas.editing_node(), None);
+        assert_eq!(scene.editor.store.graph().nodes[&root].data.title, "Oceans");
+        step(&mut scene, &ctx, vec![]);
+        press(&mut scene, &ctx, Key::F2, Modifiers::NONE);
+        step(&mut scene, &ctx, vec![]);
+        assert_eq!(scene.editor.canvas.editing_node(), Some(root));
+        press(&mut scene, &ctx, Key::Enter, Modifiers::NONE);
+        assert!(
+            scene.editor.store.graph().nodes[&root]
+                .data
+                .title
+                .contains("draft")
+        );
+    }
+
+    #[test]
+    fn truncated_group_cannot_partially_undo_a_fold_and_title() {
+        let mut scene = MindmapScene::new();
+        step(&mut scene, &Context::default(), vec![]);
+        let branch = id(&scene, "Coasts");
+        for i in 0..=HISTORY_LIMIT {
+            scene
+                .editor
+                .store
+                .update_node_data(branch, |c| c.title = i.to_string())
+                .unwrap();
+        }
+        scene.editor.toggle_fold(branch);
+        assert!(scene.record());
+        let before = scene.editor.store.graph().clone();
+        scene.history(false);
+        assert_eq!(scene.editor.store.graph(), &before);
+        assert!(scene.editor.canvas.engine.view().is_collapsed(branch));
+        assert!(!scene.editor.store.can_redo());
+        assert!(!scene.record());
     }
 
     #[test]
