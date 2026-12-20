@@ -542,6 +542,20 @@ fn internal_child_drop_and_stale_external_release_are_atomic() {
 }
 
 #[test]
+fn bookmarks_follow_the_document_across_theme_changes_and_reload() {
+    let mut studio = Studio::new();
+    studio.scene.canvas.save_bookmark("Start");
+    let saved = studio.scene.canvas.engine.view().save_state();
+    studio.scene.set_preset(Preset::Organic);
+    studio.step(vec![]);
+    assert_eq!(studio.scene.canvas.bookmarks(), saved.bookmarks);
+    assert_eq!(saved.bookmarks.len(), 1);
+    studio.scene.store = StudyStore::new(studio.scene.store.graph().clone());
+    studio.step(vec![]);
+    assert!(studio.scene.canvas.bookmarks().is_empty());
+}
+
+#[test]
 fn all_presets_drive_layout_surface_and_branch_styles() {
     let mut studio = Studio::new();
     assert_eq!(studio.scene.theme, MindmapTheme::structured_study());
@@ -797,7 +811,8 @@ fn rename_from_overview_zooms_to_full_and_reflows_a_wrapped_title_in_one_undo() 
     }
     assert_eq!(studio.scene.lod(), NodeLod::Full);
     assert_eq!(studio.scene.canvas.editing_node(), Some(RIGHT));
-    studio.scene.rename.as_mut().unwrap().draft = "A title that wraps across many lines ".repeat(9);
+    *studio.scene.rename.as_mut().unwrap().edit.draft_mut() =
+        "A title that wraps across many lines ".repeat(9);
     studio.step(vec![key(Key::Enter, Modifiers::NONE)]);
     studio.step(vec![]);
     let scene = &studio.scene;
@@ -837,6 +852,11 @@ fn navigation_pans_to_an_offscreen_branch_without_changing_zoom() {
         .to_canvas_rect(destination)
         .unwrap();
     assert!(bounds.contains_rect(engine.view().node_rect(&studio.scene.store, RIGHT).unwrap()));
+    studio.step(vec![key(Key::Escape, Modifiers::NONE)]);
+    assert_eq!(
+        studio.scene.canvas.engine.view().selection().nodes,
+        [ROOT].into()
+    );
 }
 
 #[test]
@@ -856,7 +876,16 @@ fn ime_commit_and_enter_keep_the_editor_live_until_the_next_confirm() {
     assert_eq!(studio.scene.canvas.editing_node(), Some(ROOT));
     assert!(studio.ctx.memory(|memory| memory.focused().is_some()));
     studio.step(vec![Event::Text("!".into())]);
-    assert!(studio.scene.rename.as_ref().unwrap().draft.contains('!'));
+    assert!(
+        studio
+            .scene
+            .rename
+            .as_ref()
+            .unwrap()
+            .edit
+            .draft()
+            .contains('!')
+    );
     studio.step(vec![key(Key::Enter, Modifiers::NONE)]);
     assert_eq!(studio.scene.canvas.editing_node(), None);
     assert!(
@@ -1187,11 +1216,11 @@ fn study_escape_clears_excerpt_then_returns_then_deselects() {
     studio.step(vec![Event::PointerMoved(b)]);
     studio.step(vec![button(b, false)]);
     assert!(studio.scene.canvas.has_text_selection(&studio.ctx));
-    assert!(studio.scene.reveal_return.is_some());
+    assert!(!studio.scene.reveal_return.is_empty());
     let escape = || key(Key::Escape, Modifiers::NONE);
     studio.step(vec![escape()]);
     assert!(!studio.scene.canvas.has_text_selection(&studio.ctx));
-    assert!(studio.scene.reveal_return.is_some());
+    assert!(!studio.scene.reveal_return.is_empty());
     studio.step(vec![escape()]);
     assert_eq!(studio.scene.canvas.engine.viewport_destination(), start);
     assert!(
@@ -1326,6 +1355,13 @@ fn menu_escape_keeps_selection_and_mutation_invalidates_the_popup() {
         if escape {
             studio.step(vec![key(Key::Escape, Modifiers::NONE)]);
         } else {
+            studio
+                .scene
+                .store
+                .update_node_data(OTHER, |card| card.title.push('!'))
+                .unwrap();
+            studio.step(vec![]);
+            assert!(studio.scene.context_menu.is_some());
             studio
                 .scene
                 .store

@@ -274,9 +274,7 @@ type Ornament = fn(&Painter, &Store, &NodeAdornmentContext, &mut NodeAdornments<
 
 enum Hud {
     Scorecard,
-    Scrubber {
-        drag_start: Option<jellyflow::ViewportTransform>,
-    },
+    Scrubber,
 }
 
 struct Diagram {
@@ -341,6 +339,13 @@ impl Diagram {
             prepare(self, ui.painter());
         }
         let editing = tree::before_canvas(self, ui);
+        if self.canvas.is_camera_preview_active()
+            && ui.input_mut(|i| {
+                !i.focused || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            })
+        {
+            self.canvas.cancel_camera_preview(None);
+        }
         if !editing
             && !self.canvas.engine.has_active_gesture()
             && !self.canvas.has_text_selection(ui.ctx())
@@ -356,7 +361,7 @@ impl Diagram {
         let hud = self.hud.as_mut().map(|kind| {
             let width: f32 = match kind {
                 Hud::Scorecard => 392.,
-                Hud::Scrubber { .. } => 620.,
+                Hud::Scrubber => 620.,
             };
             let rect = Rect::from_center_size(
                 egui::pos2(available.x * 0.5, available.y - 34.),
@@ -515,12 +520,18 @@ impl Diagram {
             surface(ui.painter(), r, 1., SLATE, false);
             match kind {
                 Hud::Scorecard => argument::scorecard(ui, r),
-                Hud::Scrubber { drag_start } => {
-                    timeline::scrubber(ui, r, &mut self.canvas, size, drag_start)
-                }
+                Hud::Scrubber => timeline::scrubber(ui, r, &mut self.canvas, size),
             }
         }
         if self.excerpt.is_some() {
+            if response.events.iter().any(|event| {
+                matches!(
+                    event,
+                    CanvasEvent::NodeFoldToggled { .. } | CanvasEvent::FocusRootChanged { .. }
+                )
+            }) {
+                tree::reflow(self);
+            }
             tree::update(self, ui.ctx(), edit);
             if editing {
                 return None;
@@ -870,6 +881,7 @@ mod tests {
         out.textures_delta.clear();
         let d = &scene.diagrams[ExtractionTree as usize];
         assert_eq!(start, d.canvas.engine.viewport());
+        assert_eq!(d.canvas.engine.view().selection().nodes, [ids[0]].into());
         assert!(
             ids.into_iter()
                 .all(|id| d.canvas.engine.view().is_collapsed(id))

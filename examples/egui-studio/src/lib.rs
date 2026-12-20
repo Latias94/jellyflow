@@ -80,47 +80,15 @@ fn fold_mark(
 struct CanvasMenu {
     request: jellyflow::ContextMenuRequest,
     pos: egui::Pos2,
-    document: jellyflow::DocumentKey,
-    revisions: Option<jellyflow::GraphRevisions>,
 }
 
 impl CanvasMenu {
-    fn open(
-        source: &impl jellyflow::GraphSource,
-        request: jellyflow::ContextMenuRequest,
-        pos: egui::Pos2,
-    ) -> Self {
-        Self {
-            request,
-            pos,
-            document: source.document_key(),
-            revisions: source.revisions(),
-        }
-    }
-
     fn valid(&self, source: &impl jellyflow::GraphSource) -> bool {
-        use jellyflow::HitTarget::*;
-        self.document == source.document_key()
-            && self.revisions == source.revisions()
-            && match self.request.target {
-                Node(id)
-                | Resize(id, _)
-                | Connect(id, _)
-                | NodeAdornment(id, _)
-                | StructuralBranch(id)
-                | DropBadge(id, _) => source.node(id).is_some(),
-                Edge(id) | Bend(id) | Reconnect(id, _) => source.edge(id).is_some(),
-                _ => true,
-            }
+        self.request.is_valid_for(source)
     }
 
-    fn before_canvas(menu: &mut Option<Self>, ctx: &Context, source: &impl jellyflow::GraphSource) {
-        if let Some(open) = menu
-            && (ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-                || !open.valid(source))
-        {
-            *menu = None;
-        }
+    fn should_close(&self, ctx: &Context, source: &impl jellyflow::GraphSource) -> bool {
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) || !self.valid(source)
     }
 }
 

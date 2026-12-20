@@ -7,9 +7,10 @@ use egui::{
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CommitError,
     ConnectionEndpoint, DropCommitOutcome, DropIntent, DropRequest, Edge, EdgeAnchor, EdgeId,
-    EdgeKind, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphChange, GraphPolicy,
-    GraphSource, GraphStore, HandlePosition, HitTarget, Node, NodeEmphasis, NodeId, NodeLod,
-    NodeSizing, Port, PortCapacity, PortDirection, PortId, ToolMode, ViewSize, ViewportTransition,
+    EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase, EditReconcile, EditSession, EmphasisMode,
+    Graph, GraphChange, GraphPolicy, GraphSource, GraphStore, HandlePosition, HitTarget, Node,
+    NodeEmphasis, NodeId, NodeLod, NodeSizing, Port, PortCapacity, PortDirection, PortId, ToolMode,
+    ViewSize, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget,
@@ -205,8 +206,7 @@ pub struct ShaderScene {
     cached_wgsl: String,
     sphere_rgba: Vec<u8>,
     sphere_texture: Option<TextureHandle>,
-    rename_draft: String,
-    rename_needs_focus: bool,
+    rename: Option<EditSession<String>>,
     context_menu: Option<crate::CanvasMenu>,
     settle_pass: u8,
     spawn_counter: u32,
@@ -241,8 +241,7 @@ impl ShaderScene {
             cached_wgsl,
             sphere_rgba,
             sphere_texture: None,
-            rename_draft: String::new(),
-            rename_needs_focus: false,
+            rename: None,
             context_menu: None,
             settle_pass: 0,
             spawn_counter: 0,
@@ -600,26 +599,39 @@ impl ShaderScene {
             )
             && lod == NodeLod::Full
         {
-            self.rename_draft = n.data.title.clone();
-            self.rename_needs_focus = true;
+            self.rename = Some(EditSession::new_pending(
+                self.store.document_key(),
+                node,
+                n.data.title.clone(),
+            ));
             self.canvas.set_editing_node(Some(node));
         }
     }
 
     fn commit_rename(&mut self, commit: bool) {
-        if let Some(node) = self.canvas.editing_node() {
-            if commit {
-                let next = self.rename_draft.trim().to_owned();
-                if !next.is_empty()
-                    && let Some(n) = self.store.graph().nodes.get(&node)
-                    && n.data.title != next
+        self.canvas.set_editing_node(None);
+        let Some(mut edit) = self.rename.take() else {
+            return;
+        };
+        if !commit || edit.draft().trim().is_empty() {
+            return;
+        }
+        let node = edit.target();
+        let live = self.store.graph().nodes.get(&node).map(|n| &n.data.title);
+        match edit.reconcile(self.store.document_key(), live) {
+            EditReconcile::Dirty => {
+                let next = edit.draft().trim().to_owned();
+                if live != Some(&next)
+                    && self
+                        .store
+                        .update_node_data(node, |d| d.title = next)
+                        .is_ok()
                 {
-                    let _ = self.store.update_node_data(node, |d| d.title = next);
                     self.status = "Renamed shader node (1 Undo).".to_owned();
                 }
             }
-            self.canvas.set_editing_node(None);
-            self.rename_needs_focus = false;
+            EditReconcile::Clean => {}
+            _ => self.status = "The shader node changed during rename. Rename canceled.".into(),
         }
     }
 
@@ -787,11 +799,12 @@ impl ShaderScene {
     }
 
     pub fn ui_canvas(&mut self, ctx: &Context, ui: &mut Ui) {
-        crate::CanvasMenu::before_canvas(&mut self.context_menu, ctx, &self.store);
+        self.context_menu = self
+            .context_menu
+            .filter(|m| !m.should_close(ctx, &self.store));
         self.refresh_outputs(ctx);
         let animate_flow = self.animate_flow;
-        let mut rename_draft = self.rename_draft.clone();
-        let mut rename_needs_focus = self.rename_needs_focus;
+        let rename = &mut self.rename;
         let mut rename_commit: Option<bool> = None;
         let mut editor_mounted = false;
         let mut overlay_action: Option<ShaderOverlayAction> = None;
@@ -955,18 +968,21 @@ impl ShaderScene {
                                 .inner_margin(vec2((6.0 * zoom).max(2.0), (4.0 * zoom).max(1.5)))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    if nc.is_editing() {
+                                    if nc.is_editing()
+                                        && let Some(session) =
+                                            rename.as_mut().filter(|s| s.target() == nc.id())
+                                    {
                                         let edit = ui.add(
-                                            TextEdit::singleline(&mut rename_draft)
+                                            TextEdit::singleline(session.draft_mut())
                                                 .font(FontId::proportional((11.0 * zoom).max(9.5)))
                                                 .desired_width(ui.available_width()),
                                         );
                                         nc.nodrag_response(&edit);
                                         if !ui.is_sizing_pass() {
                                             editor_mounted = true;
-                                            if rename_needs_focus {
+                                            if session.phase() == EditPhase::Pending {
                                                 edit.request_focus();
-                                                rename_needs_focus = false;
+                                                session.promote_active();
                                             } else if edit.lost_focus() {
                                                 rename_commit =
                                                     Some(ui.input(|i| i.key_pressed(Key::Enter)));
@@ -1212,8 +1228,6 @@ impl ShaderScene {
         callbacks.edge_hover_action = Some(ScreenOverlay::new(vec2(24.0, 24.0), &mut edge_hover));
 
         let resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
-        self.rename_draft = rename_draft;
-        self.rename_needs_focus = rename_needs_focus;
 
         if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
             if self.settle_pass == 1 {
@@ -1239,7 +1253,7 @@ impl ShaderScene {
                 resp.response.request_focus();
             }
             ctx.request_repaint();
-        } else if !editor_mounted && self.canvas.editing_node().is_some() {
+        } else if !editor_mounted && self.rename.is_some() {
             self.commit_rename(false);
         }
         if let Some(eid) = insert_reroute {
@@ -1285,14 +1299,11 @@ impl ShaderScene {
         }
         if let Some(menu) = resp.context_menu() {
             let pos = resp.response.rect.min + vec2(menu.view_pos.x, menu.view_pos.y);
-            self.context_menu = Some(crate::CanvasMenu::open(&self.store, menu, pos));
+            self.context_menu = Some(crate::CanvasMenu { request: menu, pos });
         }
 
         self.context_menu = self.context_menu.filter(|m| m.valid(&self.store));
-        if let Some(crate::CanvasMenu {
-            request: menu, pos, ..
-        }) = self.context_menu
-        {
+        if let Some(crate::CanvasMenu { request: menu, pos }) = self.context_menu {
             let mut close = false;
             egui::Area::new(ui.make_persistent_id("shader-context-menu"))
                 .order(Order::Foreground)
@@ -1874,6 +1885,21 @@ mod tests {
     use jellyflow::CommitError;
 
     use super::*;
+
+    #[test]
+    fn rename_preserves_a_concurrent_title_change() {
+        let mut scene = ShaderScene::new();
+        let id = scene.color_ramp_node;
+        scene.start_rename(id);
+        scene.rename.as_mut().unwrap().draft_mut().push('!');
+        scene
+            .store
+            .update_node_data(id, |card| card.title = "Updated".into())
+            .unwrap();
+        scene.commit_rename(true);
+        assert_eq!(scene.store.graph().nodes[&id].data.title, "Updated");
+        assert!(scene.rename.is_none());
+    }
 
     #[test]
     fn splice_prefers_free_ports_and_rejects_replacing_an_unrelated_wire() {

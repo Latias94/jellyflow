@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use egui::{Context, Event, Id, ImeEvent, Key};
 use jellyflow::{
     ApplyOutcome, CanvasSize, EdgeRoute, KeySample, LogicalKey, ModifiersState, NodeId, NodeSizing,
@@ -7,7 +5,7 @@ use jellyflow::{
 use jellyflow_layout::LayoutGeometry;
 use jellyflow_mindmap::{
     CollectorTarget, FocusScope, MindmapCommand, MindmapKeyIntent, PendingNodeSpec,
-    apply_mindmap_command, compact_view_for_fold, navigate_branch, resolve_mindmap_key,
+    apply_mindmap_command, navigate_branch, resolve_mindmap_key, sync_fold_compaction,
 };
 
 use super::{StudyCard, StudyScene};
@@ -49,49 +47,10 @@ impl StudyScene {
             engine.clear_view_layout_overrides(None, false);
             return;
         }
-        let view = engine.view();
-        let roots: BTreeSet<_> = self
-            .store
-            .graph()
-            .nodes
-            .keys()
-            .copied()
-            .filter(|&id| {
-                view.is_node_effectively_visible(id)
-                    && view.is_collapsed(id)
-                    && view.has_branch_children(id)
-            })
-            .map(|id| {
-                view.focus_root()
-                    .or_else(|| view.ancestors(id).last().copied())
-                    .unwrap_or(id)
-            })
-            .collect();
-        let stale: Vec<_> = view
-            .view_layout_overrides()
-            .keys()
-            .filter(|id| !roots.contains(id))
-            .copied()
-            .collect();
-        for root in stale {
-            engine.clear_view_layout_overrides(Some(root), true);
-        }
-        for root in roots {
-            match compact_view_for_fold(
-                &self.store,
-                engine.view(),
-                &policy,
-                root,
-                &mut self.layout_scratch,
-            ) {
-                Ok(map) => {
-                    engine.set_view_layout_overrides(root, map, true);
-                }
-                Err(error) => {
-                    engine.clear_view_layout_overrides(Some(root), true);
-                    self.status = error.to_string();
-                }
-            }
+        if let Err(error) =
+            sync_fold_compaction(&self.store, engine, &policy, &mut self.layout_scratch, true)
+        {
+            self.status = error.to_string();
         }
     }
 
@@ -141,34 +100,16 @@ impl StudyScene {
     }
 
     pub(crate) fn add_summary(&mut self) {
-        let nodes = &self.store.graph().nodes;
-        let mut targets: Vec<_> = self
-            .canvas
-            .engine
-            .view()
-            .selection()
-            .nodes
-            .iter()
-            .copied()
-            .collect();
-        let parent = targets.first().and_then(|id| nodes.get(id)?.branch_parent);
-        let Some(parent) = parent.filter(|&parent| {
-            targets.iter().all(|id| {
-                nodes
-                    .get(id)
-                    .is_some_and(|n| !n.is_container && n.branch_parent == Some(parent))
-            })
-        }) else {
+        let selection = &self.canvas.engine.view().selection().nodes;
+        let Some(command) = MindmapCommand::add_summary_from_selection_with_spec(
+            &self.store,
+            selection.iter().copied(),
+            self.pending_card(),
+        ) else {
             self.status = "Select one branch or adjacent siblings under the same parent.".into();
             return;
         };
-        // The command validates contiguity and wing membership in document order.
-        targets.sort_by_key(|id| (nodes[id].sibling_order, *id));
-        if self.apply_edit(MindmapCommand::AddSummary {
-            parent,
-            targets,
-            node: self.pending_card(),
-        }) {
+        if self.apply_edit(command) {
             self.status = "Added summary. Press F2 to rename it.".into();
         }
     }
@@ -182,7 +123,7 @@ impl StudyScene {
             self.status = "Select one branch to change its connectors.".into();
             return;
         };
-        let connector = super::shared::next_connector(&self.store, &self.theme, node);
+        let connector = self.theme.cycle_branch_connector_style(&self.store, node);
         let label = match connector.and_then(|style| style.route) {
             Some(EdgeRoute::ForkSpine { .. }) => "Fork spine",
             Some(_) => "Curved underline",
@@ -358,8 +299,8 @@ impl StudyScene {
         if let MindmapKeyIntent::Navigate(direction) = intent {
             if let Some(next) = navigate_branch(&self.store, view, &self.policy(), node, direction)
             {
-                self.canvas.select_node(&self.store, Some(next));
                 self.reveal_node(next, false);
+                self.canvas.select_node(&self.store, Some(next));
             }
             return;
         }

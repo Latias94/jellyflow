@@ -277,6 +277,32 @@ fn forty_scrubber_moves_preserve_the_previous_navigation_step() {
 }
 
 #[test]
+fn escape_cancels_scrubbing_through_release_without_consuming_history() {
+    let mut f = Fixture::new(GenealogyTimeline);
+    let center = f.diagram().canvas.occluders()[0].center().unwrap();
+    let start = pos2(center.x, center.y);
+    let end = start + vec2(120., 0.);
+    let d = &mut f.scene.diagrams[GenealogyTimeline as usize];
+    d.set_filter(1);
+    let earlier = d.canvas.engine.viewport();
+    let mut before = earlier;
+    before.pan.x += 120.;
+    d.canvas.navigate_to(before, None);
+    f.step(vec![Event::PointerMoved(start)]);
+    f.step(vec![button(start, true)]);
+    f.step(vec![Event::PointerMoved(end)]);
+    assert!(f.diagram().canvas.is_camera_preview_active());
+    f.step(vec![key(Key::Escape)]);
+    f.step(vec![button(end, false)]);
+    let d = &mut f.scene.diagrams[GenealogyTimeline as usize];
+    assert_eq!(d.filter, 1);
+    assert!(!d.canvas.is_camera_preview_active());
+    assert_eq!(d.canvas.engine.viewport(), before);
+    assert!(d.canvas.navigate_back(None));
+    assert_eq!(d.canvas.engine.viewport(), earlier);
+}
+
+#[test]
 fn timeline_scrubs_with_drag_and_keys_then_rests() {
     let mut f = Fixture::new(GenealogyTimeline);
     let center = f.diagram().canvas.occluders()[0].center().unwrap();
@@ -481,6 +507,14 @@ fn edited_report_expands_and_reflows_the_next_branch() {
     assert!((rect(d, report).size.height - expanded.size.height).abs() < 2.);
     assert!(rect(d, next).top() - rect(d, report).bottom() >= first_gap - 2.);
     assert!(!d.canvas.engine.needs_tick() && !f.ctx.has_requested_repaint());
+
+    let parent = d.store.graph().nodes[&report].branch_parent.unwrap();
+    let d = &mut f.scene.diagrams[ExtractionTree as usize];
+    f.scene.review.fold(d, parent);
+    assert!(!d.canvas.engine.view().is_node_effectively_visible(report));
+    f.scene.review.reveal(d, report);
+    assert!(d.canvas.engine.view().is_node_effectively_visible(report));
+    assert!(rect(d, next).top() - rect(d, report).bottom() >= first_gap - 2.);
 }
 
 #[test]
