@@ -345,6 +345,128 @@ fn study_mindmap_parity() {
 }
 
 #[test]
+fn external_root_insert_clears_the_target_and_nearby_cards() {
+    let mut graph = Graph::new();
+    let root = graph.add_node(topic(1, 200., 300.));
+    graph.add_node(topic(2, 200., 180.));
+    let mut store = StudyStore::new(graph.clone());
+    let passage = &model::build_initial_study_workspace().passages[0];
+    let intent = DropIntent::InsertSibling {
+        side: None,
+        parent: None,
+        before_node: None,
+        after_node: Some(root),
+        sibling_order: -1,
+        indicator_start: CanvasPoint::new(200., 296.),
+        indicator_end: CanvasPoint::new(320., 296.),
+    };
+    let request = DropRequest::new(
+        DropPreview::new(intent, Some(root), None),
+        vec![],
+        vec![],
+        CanvasPoint::default(),
+        CanvasPoint::default(),
+        Some(passage.id.clone()),
+        ChangeBatch::default(),
+    );
+    let result = store.handle_drop(
+        request,
+        &StudyLayout::new(root),
+        std::slice::from_ref(passage),
+        |_| CanvasSize::new(256., 120.),
+    );
+    assert!(
+        matches!(result, DropCommitOutcome::Committed { .. }),
+        "{result:?}"
+    );
+    let note = store
+        .graph()
+        .nodes
+        .values()
+        .find(|node| !graph.nodes.contains_key(&node.id))
+        .unwrap();
+    assert_eq!(note.pos.x, 200.);
+    assert!(note.pos.y + 120. < 180.);
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+}
+
+#[test]
+fn linked_reader_pill_includes_view_label() {
+    let reader = include_str!("app.rs");
+    let (_, actions) = reader.split_once(r#".id(("view-excerpt", ix))"#).unwrap();
+    let (pill, _) = actions.split_once(r#".id(("excerpt-btn", ix))"#).unwrap();
+    assert!(pill.contains(r#".child("View")"#));
+}
+
+#[test]
+fn preset_and_layout_changes_clear_offsets_and_keep_the_frame_below_the_tree() {
+    let seed = model::build_initial_study_workspace();
+    let mut layout = StudyLayout::new(seed.root_id);
+    for mode in [
+        None,
+        Some(ActiveLayout::Right),
+        Some(ActiveLayout::ShoalDag),
+    ] {
+        let mut graph = seed.store.graph().clone();
+        graph
+            .nodes
+            .get_mut(&seed.foldable_branch_id)
+            .unwrap()
+            .branch_offset = CanvasPoint::new(500., 730.);
+        let mut store = StudyStore::new(graph.clone());
+        layout.set_preset(&StudyPreset::all()[5]);
+        if let Some(mode) = mode {
+            layout.mode = mode;
+        }
+        let changes = layout.layout_changes(store.graph(), None, None).unwrap();
+        store.document_mut().apply_changes(&changes).unwrap();
+        let nodes = &store.graph().nodes;
+        let frame = nodes.values().find(|node| node.is_container).unwrap();
+        for node in nodes.values() {
+            assert_eq!(node.branch_offset, CanvasPoint::default());
+            if node.container.is_none() && !node.is_container {
+                let size = node
+                    .sizing
+                    .resolve(None, layout.mode.policy().default_card_size);
+                assert!(
+                    node.pos.y + size.height + 55. <= frame.pos.y,
+                    "{mode:?} {:?}",
+                    node.data.title
+                );
+            }
+        }
+        assert!(store.undo());
+        assert_eq!(store.graph(), &graph);
+        assert!(!store.document().can_undo());
+    }
+}
+
+#[test]
+fn reset_theme_discards_old_heights_and_preserves_focus_and_selection() {
+    let (store, layout) = theme_fixture();
+    let profile = CanvasMode::Mindmap.profile(&layout.preset.theme);
+    let mut engine = CanvasEngine::new(profile);
+    let mount = engine.begin_frame(&store, SCREEN);
+    engine.finish_frame(
+        &store,
+        mount,
+        [jellyflow::NodeMeasurement::new(
+            id(3),
+            SIZE,
+            jellyflow::PortMeasurement::Unreported,
+        )],
+    );
+    assert_eq!(engine.view().node_size(id(3)), Some(SIZE));
+    engine.set_focus_root(&store, Some(id(3)));
+    engine.select_node(&store, Some(id(3)));
+    model::shared::reset_theme(&mut engine, &store, profile);
+    assert!(engine.view().node_size(id(3)).is_none());
+    assert_eq!(engine.view().focus_root(), Some(id(3)));
+    assert!(engine.view().selection().nodes.contains(&id(3)));
+}
+
+#[test]
 fn external_excerpt_is_created_or_merged_exactly_once() {
     let mut graph = Graph::new();
     let root = graph.add_node(topic(1, 400., 180.));
@@ -551,16 +673,18 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         match layout.mode {
             ActiveLayout::TopDown => assert!(left.y > root.y && right.y > root.y),
             ActiveLayout::Radial(_) => {
-                // Adding the summary changes sector angles, including axis-aligned placements.
                 let radius = |n| {
                     let delta = graph.nodes[&id(n)].pos - root;
                     delta.x.hypot(delta.y)
                 };
                 let ring = radius(8);
                 assert!(ring > 0.);
-                for child in [3, 4, 5, 7] {
+                for child in [3, 4, 5] {
                     assert!((radius(child) - ring).abs() < 0.001);
                 }
+                // Summary 7 occupies the next ring outside its leaf targets 4 and 5.
+                assert!(radius(7) > ring);
+                assert!((radius(7) - radius(6)).abs() < 0.001);
                 assert!(radius(6) > ring);
             }
             _ => assert!(left.x < root.x && right.x > root.x),
@@ -600,7 +724,7 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
             selected: false,
             hovered: false,
             proxied: false,
-            marked_for_cut: false,
+            marked_for_cut: true,
             splice_target: false,
             emphasis: edge.emphasis,
         };
@@ -631,6 +755,11 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         assert_eq!(style.stroke_width, Some(expected.stroke_width_px));
         assert_eq!(style.end_width, None);
         assert_eq!(model::node_style(&store, active, id(7)), expected.node);
+        let (_, underline) = model::shared::card_style(&store.palette, &store, active, id(7));
+        assert_eq!(
+            underline,
+            expected.node.underlined.then_some(expected.stroke_width_px)
+        );
     }
 }
 

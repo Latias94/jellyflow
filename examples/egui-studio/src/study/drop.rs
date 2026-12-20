@@ -1,6 +1,6 @@
 use jellyflow::{
-    CanvasPoint, CanvasSize, DropCommitOutcome, DropIntent, DropRequest, GraphSource,
-    GraphTransaction, MergeTopologyOptions, NodeSizing,
+    CanvasPoint, CanvasSize, CommitError, DropCommitOutcome, DropIntent, DropRequest, GraphSource,
+    MergeTopologyOptions, Node, NodeSizing,
 };
 use jellyflow_layout::{LayoutGeometry, LayoutScratch};
 use jellyflow_mindmap::{MindmapError, MindmapPolicy, handle_mindmap_drop};
@@ -16,6 +16,7 @@ pub(super) fn commit_drop(
     mut request: DropRequest,
     note_number: u32,
     note_size: CanvasSize,
+    measure: impl FnOnce(&StudyStore, &Node<StudyCard>) -> CanvasSize,
 ) -> DropCommitOutcome {
     if let Some(payload) = &request.external_payload_id {
         if payload != EXCERPT {
@@ -25,6 +26,51 @@ pub(super) fn commit_drop(
             *pos = *pos - CanvasPoint::new(note_size.width * 0.5, note_size.height * 0.5);
         }
     }
+    if let Err(error) = request.default_batch.validate(store) {
+        return DropCommitOutcome::Rejected(error);
+    }
+    let mut measured;
+    let mut merged = None;
+    let geometry = if let DropIntent::MergeInto { target } = request.preview.intent {
+        let card = |id| {
+            store
+                .graph()
+                .nodes
+                .get(&id)
+                .filter(|n| !n.is_container && !n.data.is_frame)
+        };
+        let incoming = if request.external_payload_id.is_some() {
+            Some(StudyCard::excerpt(note_number).data)
+        } else if let [source] = request.drag_roots.as_slice() {
+            card(*source).map(|n| n.data.clone())
+        } else {
+            None
+        };
+        let (Some(mut node), Some(incoming)) = (card(target).cloned(), incoming) else {
+            return DropCommitOutcome::Rejected(CommitError::Validation(
+                "Select one study card to merge into another.".into(),
+            ));
+        };
+        merge_card(&mut node.data, incoming);
+        measured = geometry.clone();
+        measured.node_sizes.insert(target, measure(store, &node));
+        merged = Some((target, node.data));
+        &measured
+    } else {
+        geometry
+    };
+    let root_pos = if request.external_payload_id.is_some() {
+        super::shared::root_drop_position(
+            store,
+            &request.preview,
+            geometry,
+            policy.default_card_size,
+            note_size,
+            policy.spacing.nodesep,
+        )
+    } else {
+        None
+    };
     let frame_pos = if request.external_payload_id.is_some()
         && let DropIntent::InsideContainer { container } = request.preview.intent
     {
@@ -56,60 +102,45 @@ pub(super) fn commit_drop(
         geometry,
         &mut LayoutScratch::default(),
         request,
-        |tx, request| merge_card(tx, request, note_number),
+        |tx, request| {
+            let (target, data) = merged.ok_or(MindmapError::Invalid("Expected a merge target."))?;
+            if request.external_payload_id.is_none() {
+                tx.merge_node_topology(
+                    request.drag_roots[0],
+                    target,
+                    MergeTopologyOptions::default(),
+                )?;
+            }
+            tx.update_node_data(target, |card| *card = data)?;
+            Ok(())
+        },
         |_| {
             let mut node = StudyCard::excerpt(note_number);
             if let Some(pos) = frame_pos {
                 node.pos = pos;
                 node.sizing = NodeSizing::fixed_width(215.0);
+            } else if let Some(pos) = root_pos {
+                node.pos = pos;
             }
             Some(node)
         },
     )
 }
 
-fn merge_card(
-    tx: &mut GraphTransaction<'_, StudyCard, String, ()>,
-    request: &DropRequest,
-    note_number: u32,
-) -> Result<(), MindmapError> {
-    let DropIntent::MergeInto { target } = request.preview.intent else {
-        return Err(MindmapError::Invalid("Expected a merge target."));
-    };
-    let card = |id| {
-        tx.graph()
-            .nodes
-            .get(&id)
-            .filter(|node| !node.is_container && !node.data.is_frame)
-            .ok_or(MindmapError::Invalid("Merge requires study cards."))
-    };
-    card(target)?;
-    let incoming = if request.external_payload_id.is_some() {
-        StudyCard::excerpt(note_number).data
-    } else {
-        let [source] = request.drag_roots.as_slice() else {
-            return Err(MindmapError::Invalid("Select one card to merge."));
-        };
-        let data = card(*source)?.data.clone();
-        tx.merge_node_topology(*source, target, MergeTopologyOptions::default())?;
-        data
-    };
-    tx.update_node_data(target, |merged| {
-        if !merged.excerpt.is_empty() {
-            merged.excerpt.push_str("\n\n");
+fn merge_card(merged: &mut StudyCard, incoming: StudyCard) {
+    if !merged.excerpt.is_empty() {
+        merged.excerpt.push_str("\n\n");
+    }
+    merged.excerpt.push_str(&incoming.title);
+    for text in [&incoming.citation, &incoming.excerpt] {
+        if !text.is_empty() {
+            merged.excerpt.push('\n');
+            merged.excerpt.push_str(text);
         }
-        merged.excerpt.push_str(&incoming.title);
-        for text in [&incoming.citation, &incoming.excerpt] {
-            if !text.is_empty() {
-                merged.excerpt.push('\n');
-                merged.excerpt.push_str(text);
-            }
+    }
+    for tag in incoming.tags {
+        if !merged.tags.contains(&tag) {
+            merged.tags.push(tag);
         }
-        for tag in incoming.tags {
-            if !merged.tags.contains(&tag) {
-                merged.tags.push(tag);
-            }
-        }
-    })?;
-    Ok(())
+    }
 }

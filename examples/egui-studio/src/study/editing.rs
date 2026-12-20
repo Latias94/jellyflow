@@ -2,8 +2,7 @@ use std::collections::BTreeSet;
 
 use egui::{Context, Event, Id, ImeEvent, Key};
 use jellyflow::{
-    ApplyOutcome, BranchAttachment, BranchConnectorStyle, CanvasSize, EdgeRoute, KeySample,
-    LogicalKey, ModifiersState, NodeId, NodeSizing,
+    ApplyOutcome, CanvasSize, EdgeRoute, KeySample, LogicalKey, ModifiersState, NodeId, NodeSizing,
 };
 use jellyflow_layout::LayoutGeometry;
 use jellyflow_mindmap::{
@@ -38,6 +37,10 @@ impl StudyScene {
 
     pub(super) fn refresh_fold_layout(&mut self) {
         let engine = &mut self.canvas.engine;
+        if self.layout_mode == super::StudyLayoutMode::Shoal {
+            engine.clear_view_layout_overrides(None, false);
+            return;
+        }
         let view = engine.view();
         let roots: BTreeSet<_> = self
             .store
@@ -173,27 +176,11 @@ impl StudyScene {
             self.status = "Select one branch to change its connectors.".into();
             return;
         };
-        let current = self.store.graph().nodes[&node].branch_connector;
-        let (connector, label) = match current.and_then(|style| style.route) {
-            None => {
-                let mut fork = BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine());
-                if matches!(
-                    self.theme.skeleton.branch.attachment,
-                    BranchAttachment::Floating(_)
-                ) {
-                    fork = fork.with_attachment(BranchAttachment::SideCenter);
-                }
-                (Some(fork), "Fork spine")
-            }
-            Some(EdgeRoute::ForkSpine { .. }) => (
-                Some(
-                    BranchConnectorStyle::new()
-                        .with_route(EdgeRoute::mindmap_branch())
-                        .with_attachment(BranchAttachment::bottom_underline(1)),
-                ),
-                "Curved underline",
-            ),
-            _ => (None, "Inherited connectors"),
+        let connector = super::shared::next_connector(&self.store, &self.theme, node);
+        let label = match connector.and_then(|style| style.route) {
+            Some(EdgeRoute::ForkSpine { .. }) => "Fork spine",
+            Some(_) => "Curved underline",
+            None => "Inherited connectors",
         };
         if self.apply_edit(MindmapCommand::SetBranchConnector { node, connector }) {
             self.status = label.into();
@@ -304,17 +291,17 @@ impl StudyScene {
                 else {
                     return true;
                 };
-                if !composing
-                    && !repeat
-                    && *m == egui::Modifiers::SHIFT
-                    && matches!(key, Key::S | Key::C)
-                {
-                    intents.push(if *key == Key::S {
-                        Action::Summary
-                    } else {
-                        Action::Connector
-                    });
-                    return false;
+                if !composing && !repeat && m.shift && !m.alt {
+                    let command = m.command || m.ctrl || m.mac_cmd;
+                    let shortcut = match (*key, command) {
+                        (Key::S, _) => Some(Action::Summary),
+                        (Key::B, true) | (Key::C, false) => Some(Action::Connector),
+                        _ => None,
+                    };
+                    if let Some(action) = shortcut {
+                        intents.push(action);
+                        return false;
+                    }
                 }
                 let logical = match key {
                     Key::Enter => LogicalKey::Enter,
@@ -361,6 +348,7 @@ impl StudyScene {
                 direction,
             ) {
                 self.canvas.select_node(&self.store, Some(next));
+                self.reveal_node(next, false);
             }
             return;
         }

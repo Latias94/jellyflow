@@ -1,12 +1,9 @@
 use std::sync::LazyLock;
 
 use gpui_kit::{Hsla, rgba};
-use jellyflow::{BranchAttachment, GraphSource, NodeId};
+use jellyflow::NodeId;
 use jellyflow_gpui_kit::{CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, GridStyle};
-use jellyflow_mindmap::{
-    MindmapTheme, NodeShape, ResolvedNodeTheme, ThemeColor, ThemeGridKind,
-    document_root_branch_index,
-};
+use jellyflow_mindmap::{MindmapTheme, ResolvedNodeTheme, ThemeColor, ThemeGridKind};
 
 use super::StudyStore;
 
@@ -83,53 +80,19 @@ pub fn color(value: ThemeColor) -> Hsla {
     rgba(u32::from_be_bytes([value.r, value.g, value.b, value.a])).into()
 }
 
-pub fn node_style(store: &impl GraphSource, theme: &MindmapTheme, id: NodeId) -> ResolvedNodeTheme {
-    // Walk the document hierarchy, including summary owners, even when focus hides ancestors.
-    let mut depth = 0_u16;
-    let mut root_branch = None;
-    let mut attachment = None;
-    let mut current = id;
-    while let Some(node) = store.node(current) {
-        attachment =
-            attachment.or_else(|| node.branch_connector.and_then(|style| style.attachment));
-        let Some(parent) = node.hierarchy_parent() else {
-            break;
-        };
-        depth = depth.saturating_add(1);
-        root_branch = Some(current);
-        current = parent;
-    }
-    let index = root_branch.and_then(|branch| document_root_branch_index(store, branch));
-    if store
-        .node(id)
-        .is_some_and(|node| node.branch_summary.is_some())
-    {
-        return theme.resolve_summary_style(depth, index).node;
-    }
-    let mut style = theme.resolve_node_style(depth, index);
-    // A branch override can put an underline beneath an otherwise opaque study card.
-    if let Some(BranchAttachment::BottomUnderline { min_depth, .. }) = attachment
-        && depth >= min_depth
-    {
-        style.shape = NodeShape::Underline;
-        style.underlined = true;
-        style.fill = style.fill.with_alpha(0);
-        style.border = style.border.with_alpha(0);
-        style.border_width_px = 0.;
-        style.radius_px = 0.;
-    }
-    style
+pub fn node_style(store: &StudyStore, theme: &MindmapTheme, id: NodeId) -> ResolvedNodeTheme {
+    super::shared::card_style(&store.palette, store, theme, id).0
 }
 
 pub fn edge_style(store: &StudyStore, theme: &MindmapTheme, target: &EdgeStyleTarget) -> EdgeStyle {
-    let index =
-        |branch: Option<NodeId>| branch.and_then(|id| document_root_branch_index(store, id));
+    let index = |branch: Option<NodeId>| {
+        branch.and_then(|id| super::shared::palette_index(&store.palette, store, id))
+    };
     let style = EdgeStyle::default();
     match *target {
         EdgeStyleTarget::Edge {
             branch_depth,
             root_branch,
-            marked_for_cut: false,
             ..
         } if target.is_derived_structural() => {
             let edge =

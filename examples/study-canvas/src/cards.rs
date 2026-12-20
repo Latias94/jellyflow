@@ -16,7 +16,7 @@ use gpui_kit::{
 use jellyflow::{CanvasSize, DropIntent, Node, NodeId, NodeLod};
 use jellyflow_gpui_kit::{ExternalDragPayload, NodeRenderContext, NodeRenderer, node_renderer};
 
-use crate::model::{AccentColor, StudyCard, StudyLayout, StudyStore, color, node_style};
+use crate::model::{AccentColor, StudyCard, StudyLayout, StudyStore, color, shared::card_style};
 use jellyflow_mindmap::{NodeShape, ResolvedNodeTheme};
 
 /// Shared active tag filter highlighted across cards when the user clicks a `#tag` pill.
@@ -171,7 +171,8 @@ pub fn build_study_card_renderer(
             // Keep Full-LOD typography strictly proportional to actual `ctx.zoom` (no upper clamp)
             // so zooming up to 400% never alters canonical wrapped card height.
             let zoom = ctx.zoom.max(0.05);
-            let Some(node) = store.read(cx).graph().nodes.get(&item.id) else {
+            let store = store.read(cx);
+            let Some(node) = store.graph().nodes.get(&item.id) else {
                 return div().into_any_element();
             };
             let card = &node.data;
@@ -181,20 +182,28 @@ pub fn build_study_card_renderer(
                 return render_container_frame(card, ctx, dark, zoom, editor);
             }
 
-            let style = node_style(store.read(cx), theme, item.id);
-            let active_tag = interactions.active_tag.borrow().clone();
+            let (style, underline) = card_style(&store.palette, store, theme, item.id);
+            let active_tag = interactions.active_tag.borrow();
+            let matches_tag = active_tag
+                .as_ref()
+                .is_some_and(|tag| card.tags.contains(tag));
+            let dimmed = (ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed
+                || (active_tag.is_some() && !matches_tag))
+                && !item.selected;
+            let shell =
+                card_shell(ctx, style, matches_tag, underline).opacity(card_opacity(ctx, dimmed));
             match item.lod {
                 NodeLod::Full => render_full_card(
                     card,
                     ctx,
                     dark,
                     style,
-                    active_tag.as_deref(),
+                    shell,
                     &interactions,
                     editor.map(|title| (title, &note_input)),
                 ),
                 NodeLod::Compact | NodeLod::Overview => {
-                    render_compact_card(card, ctx, style, dark, active_tag.as_deref())
+                    render_compact_card(card, ctx, style, dark, shell)
                 }
             }
         },
@@ -326,7 +335,12 @@ fn format_card_clipboard_text(card: &StudyCard) -> String {
     out
 }
 
-fn card_shell(ctx: &NodeRenderContext, style: ResolvedNodeTheme, matches_tag: bool) -> Div {
+fn card_shell(
+    ctx: &NodeRenderContext,
+    style: ResolvedNodeTheme,
+    matches_tag: bool,
+    underline: Option<f32>,
+) -> Div {
     let zoom = ctx.zoom.max(0.05);
     let flat = matches!(style.shape, NodeShape::Underline | NodeShape::Borderless);
     let emphasis = ctx.item.selected || ctx.is_drop_target() || matches_tag;
@@ -349,6 +363,18 @@ fn card_shell(ctx: &NodeRenderContext, style: ResolvedNodeTheme, matches_tag: bo
                 .border(px(style.border_width_px * zoom))
                 .border_color(border)
         })
+        .when_some(underline, |card, width| {
+            // Summary braces replace the incoming branch that normally draws this line.
+            card.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(width))
+                    .bg(accent),
+            )
+        })
         .when(emphasis, |card| {
             let marker = div().absolute();
             card.child(if flat {
@@ -370,7 +396,7 @@ fn render_full_card(
     ctx: &NodeRenderContext,
     dark: bool,
     style: ResolvedNodeTheme,
-    active_tag: Option<&str>,
+    shell: Div,
     interactions: &CardInteractions,
     editors: Option<(&Entity<InputState>, &Entity<InputState>)>,
 ) -> AnyElement {
@@ -378,10 +404,7 @@ fn render_full_card(
     let node_id = item.id;
     let zoom = ctx.zoom.max(0.05);
     let stripe = color(style.accent);
-    let matches_tag = active_tag.is_some_and(|t| card.tags.iter().any(|ct| ct == t));
-    let dimmed_by_filter = (ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed
-        || (active_tag.is_some() && !matches_tag))
-        && !item.selected;
+    let active_tag = interactions.active_tag.borrow();
     let title_color = color(style.text);
     let muted_color = Hsla {
         a: 0.8,
@@ -402,8 +425,7 @@ fn render_full_card(
     let cit_el_id = ElementId::Name(SharedString::from(format!("study-cit-{node_id}")));
     let fold_el_id = ElementId::Name(SharedString::from(format!("study-fold-{node_id}")));
 
-    card_shell(ctx, style, matches_tag)
-        .opacity(card_opacity(ctx, dimmed_by_filter))
+    shell
         .flex()
         .flex_col()
         .when(style.shape == NodeShape::Card, |card| {
@@ -526,7 +548,7 @@ fn render_full_card(
                         .gap(px((4.0 * zoom).max(1.5)))
                         .children(state_badges(ctx, dark, (9.0 * zoom).max(4.0)))
                         .children(card.tags.iter().enumerate().map(|(ix, tag)| {
-                            let is_active = active_tag == Some(tag.as_str());
+                            let is_active = active_tag.as_deref() == Some(tag.as_str());
                             let tag_owned = tag.clone();
                             let on_tag = interactions.on_tag_click.clone();
                             let tag_id = ElementId::Name(SharedString::from(format!(
@@ -643,13 +665,10 @@ fn render_compact_card(
     ctx: &NodeRenderContext,
     style: ResolvedNodeTheme,
     dark: bool,
-    active_tag: Option<&str>,
+    shell: Div,
 ) -> AnyElement {
     let item = ctx.item;
-    let matches_tag = active_tag.is_some_and(|t| card.tags.iter().any(|ct| ct == t));
-    let dimmed = (ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed
-        || (active_tag.is_some() && !matches_tag))
-        && !item.selected;
+
     // Abbreviated LODs use the exact screen bounds of the canonical card.
     let h = item.screen_size.height.max(1.0);
     let compact = item.lod == NodeLod::Compact;
@@ -659,9 +678,8 @@ fn render_compact_card(
         (h * 0.42).clamp(5.5, 8.0)
     };
     let text = color(style.text);
-    card_shell(ctx, style, matches_tag)
+    shell
         .h(px(h))
-        .opacity(card_opacity(ctx, dimmed))
         .px(px((style.padding_x_px * ctx.zoom).max(4.0)))
         .flex()
         .items_center()

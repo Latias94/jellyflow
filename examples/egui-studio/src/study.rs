@@ -1,5 +1,7 @@
 mod drop;
 mod editing;
+#[path = "../../study-canvas/src/study_shared.rs"]
+mod shared;
 mod styles;
 
 #[cfg(test)]
@@ -15,8 +17,8 @@ use egui::{
 };
 use jellyflow::{
     ApplyOutcome, BranchLayoutMode, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile,
-    CanvasSize, CanvasView, ChangeBatch, ContextMenuRequest, DropCommitOutcome, DropIntent,
-    DropMergeMode, DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
+    CanvasSize, CanvasView, ContextMenuRequest, DropCommitOutcome, DropIntent, DropMergeMode,
+    DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange,
     GraphPolicy, GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, ViewSize,
     ViewportBookmark, ViewportTransition,
 };
@@ -31,7 +33,7 @@ use jellyflow_layout::{
 };
 use jellyflow_mindmap::{
     CollectorTarget, MindmapCommand, MindmapLayoutStrategy, MindmapPolicy, MindmapTheme, NodeShape,
-    apply_mindmap_command, plan_ghost_slot,
+    plan_ghost_slot, plan_mindmap_command,
 };
 
 use self::drop::{EXCERPT, commit_drop};
@@ -165,6 +167,9 @@ pub struct StudyScene {
     pub dark: bool,
     preset: Preset,
     theme: MindmapTheme,
+    palette: shared::PaletteCache,
+    viewport_size: ViewSize,
+    pending_rename: Option<NodeId>,
     theme_layout_pending: bool,
     pub layout_mode: StudyLayoutMode,
     pub search_query: String,
@@ -215,6 +220,9 @@ impl StudyScene {
             preset,
             theme,
             theme_layout_pending: false,
+            palette: Default::default(),
+            viewport_size: ViewSize::default(),
+            pending_rename: None,
             layout_mode: StudyLayoutMode::Bilateral,
             search_query: String::new(),
             active_tag: None,
@@ -267,7 +275,13 @@ impl StudyScene {
         // Take a full measurement pass even when the previous theme fitted at compact zoom.
         profile.scene.compact_zoom = None;
         profile.scene.overview_zoom = None;
-        self.canvas.engine.set_profile(profile);
+        self.pending_rename = None;
+        self.rename_needs_focus = false;
+        shared::reset_theme(&mut self.canvas.engine, &self.store, profile);
+        // Measure at native scale so minimum screen font sizes do not inflate tiny cards.
+        self.canvas
+            .engine
+            .set_viewport(jellyflow::ViewportTransform::default());
         self.theme_layout_pending = true;
     }
 
@@ -308,45 +322,117 @@ impl StudyScene {
         profile.scene.overview_zoom = Some(OVERVIEW_ZOOM);
         self.canvas.engine.set_profile(profile);
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
-        if apply_mindmap_layout(&mut self.store, Some(self.canvas.engine.view()), mode) {
-            self.canvas.engine.sync(&self.store);
+        self.canvas.engine.clear_view_layout_overrides(None, false);
+        let changed = apply_mindmap_layout(&mut self.store, Some(self.canvas.engine.view()), mode);
+        self.canvas.engine.sync(&self.store);
+        self.refresh_fold_layout();
+        if changed {
             self.canvas
                 .animate_layout_from_rect_snapshot(&before, &self.store);
-            if !switching_theme {
-                self.canvas
-                    .fit_view(&self.store, 48.0, Some(ViewportTransition::millis(220)));
-                self.status = format!("Applied {mode:?} layout.");
-            }
         }
-        self.refresh_fold_layout();
+        self.fit_layout(
+            46.0,
+            (!switching_theme).then_some(ViewportTransition::millis(220)),
+        );
+        self.status = format!("Applied {mode:?} layout.");
+    }
+
+    fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
+        if let Some(bounds) = self.canvas.engine.view().content_bounds(&self.store, false) {
+            self.canvas.fit_bounds(bounds, padding, transition);
+        }
+    }
+
+    fn reveal_node(&mut self, node: NodeId, editing: bool) {
+        let engine = &self.canvas.engine;
+        let Some(rect) = engine.view().node_rect(&self.store, node) else {
+            return;
+        };
+        let viewport = engine.viewport();
+        let visible = engine
+            .safe_viewport_rect(self.viewport_size)
+            .to_canvas_rect(viewport)
+            .is_some_and(|bounds| bounds.contains_rect(rect));
+        let zoom_in = editing && self.lod() != NodeLod::Full;
+        if (!visible || zoom_in)
+            && let Some(center) = rect.center()
+        {
+            let zoom = if zoom_in { 1.0 } else { viewport.zoom };
+            self.canvas
+                .center_on(center, zoom, Some(ViewportTransition::FAST));
+        }
     }
 
     fn start_rename(&mut self, node: NodeId) {
         if let Some(n) = self.store.graph().nodes.get(&node)
             && !n.data.is_frame
             && !n.is_container
-            && self.lod() == NodeLod::Full
         {
             self.rename_draft = n.data.title.clone();
+            self.reveal_node(node, true);
+            if self.canvas.engine.is_viewport_moving() {
+                self.pending_rename = Some(node);
+                return;
+            }
+            self.pending_rename = None;
             self.rename_needs_focus = true;
             self.canvas.set_editing_node(Some(node));
         }
     }
 
-    fn commit_rename(&mut self, commit: bool) {
-        if let Some(node) = self.canvas.editing_node() {
-            if commit {
-                let next = self.rename_draft.trim().to_owned();
-                if !next.is_empty()
-                    && let Some(n) = self.store.graph().nodes.get(&node)
-                    && n.data.title != next
-                {
-                    let _ = self.store.update_node_data(node, |d| d.title = next);
-                    self.status = "Renamed card in 1 atomic Undo step.".to_owned();
+    fn commit_rename(&mut self, commit: bool, painter: &egui::Painter) {
+        let Some(node) = self.canvas.editing_node() else {
+            return;
+        };
+        self.canvas.set_editing_node(None);
+        self.rename_needs_focus = false;
+        let Some(card) = self.store.graph().nodes.get(&node) else {
+            return;
+        };
+        let next = self.rename_draft.trim();
+        if !commit || next.is_empty() || next == card.data.title {
+            return;
+        }
+
+        let style = styles::node_style(&self.palette, &self.theme, &self.store, node);
+        let mut geometry = LayoutGeometry::sizes_from_view(self.canvas.engine.view());
+        let old = styles::measure_card(painter, card, style, &geometry);
+        let mut renamed = card.clone();
+        renamed.data.title = next.to_owned();
+        let new = styles::measure_card(painter, &renamed, style, &geometry);
+        geometry.node_sizes.insert(node, new);
+        let policy = self.layout_mode.policy();
+        let outcome = self
+            .store
+            .try_transaction::<_, jellyflow_mindmap::MindmapError>(|tx| {
+                tx.update_node_data(node, |card| card.title = renamed.data.title)?;
+                if old.height != new.height {
+                    let changes = if self.layout_mode == StudyLayoutMode::Shoal {
+                        shoal_changes(&tx.as_source(), geometry, branch_roots(tx.graph()))?
+                    } else {
+                        plan_mindmap_command(
+                            &tx.as_source(),
+                            &policy,
+                            &geometry,
+                            &mut self.layout_scratch,
+                            &MindmapCommand::ReflowOnSizeChange {
+                                changed_nodes: vec![node],
+                                anchor: Some(node),
+                            },
+                        )?
+                        .changes
+                    };
+                    tx.apply_changes(&changes)?;
                 }
+                Ok(())
+            });
+        match outcome {
+            Ok(_) => {
+                self.canvas.engine.sync(&self.store);
+                self.refresh_fold_layout();
+                self.status = "Renamed card in 1 atomic Undo step.".to_owned();
             }
-            self.canvas.set_editing_node(None);
-            self.rename_needs_focus = false;
+            Err(error) => self.status = error.to_string(),
         }
     }
 
@@ -399,14 +485,14 @@ impl StudyScene {
             }
             if ui
                 .button("Add Summary")
-                .on_hover_text("Summarize adjacent siblings (Shift+S)")
+                .on_hover_text("Summarize adjacent siblings (Ctrl/Cmd+Shift+S or Shift+S)")
                 .clicked()
             {
                 self.add_summary();
             }
             if ui
                 .button("Subtree Connector")
-                .on_hover_text("Cycle fork, underline and inherited connectors (Shift+C)")
+                .on_hover_text("Cycle subtree connectors (Ctrl/Cmd+Shift+B or Shift+C)")
                 .clicked()
             {
                 self.cycle_connector();
@@ -422,9 +508,7 @@ impl StudyScene {
                 self.status = "Redo".to_owned();
             }
             if ui.button("Fit").clicked() {
-                let _ =
-                    self.canvas
-                        .fit_view(&self.store, 48.0, Some(ViewportTransition::millis(220)));
+                self.fit_layout(48.0, Some(ViewportTransition::millis(220)));
             }
             ui.add_enabled_ui(self.canvas.can_navigate_back(), |ui| {
                 if ui
@@ -496,7 +580,28 @@ impl StudyScene {
     }
 
     fn render_canvas(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
+        let available = ui.available_size();
+        self.viewport_size = ViewSize::new(available.x, available.y);
+        if !self.canvas.engine.is_viewport_moving()
+            && let Some(node) = self.pending_rename.take()
+            && self.lod() == NodeLod::Full
+            && self.canvas.engine.view().is_node_effectively_visible(node)
+        {
+            self.rename_needs_focus = true;
+            self.canvas.set_editing_node(Some(node));
+        }
         let composing = self.handle_keys(ctx, ui.next_auto_id());
+        let drop_target = if self.canvas.engine.captured_button().is_some()
+            || self.canvas.active_external_drag().is_some()
+        {
+            self.canvas
+                .engine
+                .presentation(&self.store)
+                .drop_preview
+                .and_then(|drop| drop.target_node)
+        } else {
+            None
+        };
         let note_size = self.note_size();
         let theme = &self.theme;
         let dark = self.dark;
@@ -560,7 +665,7 @@ impl StudyScene {
                 return;
             }
 
-            let style = styles::node_style(theme, store, node.id);
+            let (style, underline) = shared::card_style(&self.palette, store, theme, node.id);
             let accent = color(style.accent);
             let surface = color(style.fill).gamma_multiply(alpha);
             let text_col = color(style.text).gamma_multiply(alpha);
@@ -589,8 +694,13 @@ impl StudyScene {
                     if rename_needs_focus {
                         edit.request_focus();
                         rename_needs_focus = false;
-                    } else if edit.lost_focus() && !composing {
-                        rename_commit = Some(ui.input(|i| i.key_pressed(Key::Enter)));
+                    } else if edit.lost_focus() && composing {
+                        edit.request_focus();
+                        rename_needs_focus = true;
+                    } else if !edit.has_focus() && !composing {
+                        rename_commit = Some(!ui.input(|i| i.key_pressed(Key::Escape)));
+                    } else if !composing && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        rename_commit = Some(false);
                     }
                 }
             };
@@ -633,16 +743,16 @@ impl StudyScene {
                         Stroke::new(stroke, border_col),
                         StrokeKind::Inside,
                     );
-                } else if style.underlined && node.branch_summary.is_some() {
-                    // A summary has a brace in place of the ordinary incoming branch.
-                    let (depth, index) = styles::branch_position(store, node.id);
-                    let summary = theme.resolve_summary_style(depth, index);
-                    ui.painter().line_segment(
-                        [rect.left_bottom(), rect.right_bottom()],
-                        Stroke::new(
-                            summary.stroke_width_px,
-                            color(summary.stroke_color).gamma_multiply(alpha),
-                        ),
+                } else {
+                    let highlighted =
+                        nc.item.selected || nc.item.hovered || drop_target == Some(node.id);
+                    styles::paint_flat_card(
+                        ui.painter(),
+                        rect,
+                        nc.item.lod,
+                        accent.gamma_multiply(alpha),
+                        highlighted,
+                        underline,
                     );
                 }
                 if nc.item.lod == NodeLod::Overview {
@@ -867,10 +977,12 @@ impl StudyScene {
             }
         };
 
-        let mut edge_style = |store: &StudyStore, target| styles::edge_style(theme, store, target);
+        let mut edge_style =
+            |store: &StudyStore, target| styles::edge_style(&self.palette, theme, store, target);
         let mut minimap_style = |store: &StudyStore, target: MiniMapNodeTarget| {
-            MiniMapNodeStyle::default()
-                .with_fill(color(styles::node_style(theme, store, target.node).accent))
+            MiniMapNodeStyle::default().with_fill(color(
+                styles::node_style(&self.palette, theme, store, target.node).accent,
+            ))
         };
 
         let mut sel_overlay = |ui: &mut Ui, store: &StudyStore, sc: SelectionOverlayContext| {
@@ -934,6 +1046,7 @@ impl StudyScene {
         };
         let policy = self.layout_mode.policy();
         let mut added = None;
+        let painter = ui.painter().clone();
         let mut handler = |store: &mut StudyStore, request: DropRequest| {
             let external = request.external_payload_id.is_some();
             let outcome = commit_drop(
@@ -943,6 +1056,10 @@ impl StudyScene {
                 request,
                 self.spawn_counter + 1,
                 note_size,
+                |store, card| {
+                    let style = styles::node_style(&self.palette, theme, store, card.id);
+                    styles::measure_card(&painter, card, style, &geometry)
+                },
             );
             if external && let DropCommitOutcome::Committed { receipt, .. } = &outcome {
                 self.spawn_counter += 1;
@@ -969,7 +1086,6 @@ impl StudyScene {
             self.settle_pass = 2;
             self.apply_layout(self.layout_mode);
             self.status = format!("Applied {}.", self.preset.label());
-            self.canvas.fit_view(&self.store, 46.0, None);
             ctx.request_repaint();
         } else if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
             if self.settle_pass == 1 {
@@ -992,13 +1108,13 @@ impl StudyScene {
         }
 
         if let Some(commit) = rename_commit {
-            self.commit_rename(commit);
-            if commit || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.commit_rename(commit, ui.painter());
+            if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
                 resp.response.request_focus();
             }
             ctx.request_repaint();
         } else if !editor_mounted && self.canvas.editing_node().is_some() {
-            self.commit_rename(false);
+            self.commit_rename(false, ui.painter());
         }
         if let Some(tag) = clicked_tag {
             self.active_tag = if self.active_tag.as_deref() == Some(tag.as_str()) {
@@ -1117,11 +1233,7 @@ impl StudyScene {
                                 if ui.button("Focus Subtree").clicked() {
                                     self.canvas.set_focus_root(&self.store, Some(nid));
                                     self.refresh_fold_layout();
-                                    let _ = self.canvas.fit_view(
-                                        &self.store,
-                                        48.0,
-                                        Some(ViewportTransition::millis(220)),
-                                    );
+                                    self.fit_layout(48.0, Some(ViewportTransition::millis(220)));
                                     close = true;
                                 }
                                 if ui.button("Exit Focus").clicked() {
@@ -1152,11 +1264,7 @@ impl StudyScene {
                                     close = true;
                                 }
                                 if ui.button("Fit View").clicked() {
-                                    let _ = self.canvas.fit_view(
-                                        &self.store,
-                                        48.0,
-                                        Some(ViewportTransition::millis(220)),
-                                    );
+                                    self.fit_layout(48.0, Some(ViewportTransition::millis(220)));
                                     close = true;
                                 }
                             }
@@ -1169,6 +1277,9 @@ impl StudyScene {
             if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.context_menu = None;
             }
+        }
+        if self.canvas.engine.needs_tick() || self.pending_rename.is_some() {
+            ctx.request_repaint();
         }
         resp
     }
@@ -1432,6 +1543,36 @@ fn build_seed_study_store() -> StudyStore {
         .with_edge_defaults(EdgeRoute::reference_link(), jellyflow::EdgeMarkerKind::None)
 }
 
+fn branch_roots(graph: &StudyGraph) -> Vec<NodeId> {
+    let parents: BTreeSet<_> = graph
+        .nodes
+        .values()
+        .filter_map(Node::hierarchy_parent)
+        .collect();
+    parents
+        .into_iter()
+        .filter(|id| graph.nodes[id].hierarchy_parent().is_none())
+        .collect()
+}
+
+fn shoal_changes(
+    source: &impl jellyflow::GraphSource,
+    geometry: LayoutGeometry,
+    roots: Vec<NodeId>,
+) -> Result<Vec<GraphChange>, jellyflow_layout::LayoutError> {
+    let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
+    options.spacing = LayoutSpacing {
+        nodesep: 32.0,
+        ranksep: 72.0,
+        edgesep: 22.0,
+    };
+    let request = LayoutRequest::new(LayoutAlgorithm::Shoal(options))
+        .with_geometry(geometry)
+        .with_edge_routes(false)
+        .with_scope(LayoutScope::Branches(roots));
+    Ok(layout(source, &request)?.into_changes(source, &LayoutApplyOptions::geometry()))
+}
+
 fn apply_mindmap_layout(
     store: &mut StudyStore,
     view: Option<&CanvasView>,
@@ -1442,61 +1583,74 @@ fn apply_mindmap_layout(
         .map(LayoutGeometry::sizes_from_view)
         .unwrap_or_default()
         .with_default_node_size(policy.default_card_size);
-    let branch_roots = || {
-        let parents: BTreeSet<_> = store
-            .graph()
-            .nodes
-            .values()
-            .filter_map(|n| n.hierarchy_parent())
-            .collect();
-        parents
-            .into_iter()
-            .filter(|id| store.graph().nodes[id].hierarchy_parent().is_none())
-            .collect()
-    };
-    if mode != StudyLayoutMode::Shoal {
-        let command = if matches!(mode, StudyLayoutMode::Radial(_)) {
-            // Radial packing translates components. Only place trees, leaving loose notes
-            // and spatial frame members in their authored positions.
-            MindmapCommand::ReflowOnSizeChange {
-                changed_nodes: branch_roots(),
-                anchor: None,
-            }
+    let roots = branch_roots(store.graph());
+    let offsets: Vec<_> = store
+        .graph()
+        .nodes
+        .values()
+        .filter(|node| node.branch_offset != CanvasPoint::default())
+        .map(|node| GraphChange::SetBranchOffset {
+            node: node.id,
+            offset: CanvasPoint::default(),
+        })
+        .collect();
+    let result = store.try_transaction_receipt::<jellyflow_mindmap::MindmapError>(|tx| {
+        tx.apply_changes(&offsets)?;
+        let source = tx.as_source();
+        let changes = if mode == StudyLayoutMode::Shoal {
+            shoal_changes(&source, geometry.clone(), roots)?
         } else {
-            MindmapCommand::TidyAllForest {
-                clear_manual_offsets: true,
-                rebalance_wings: false,
-            }
-        };
-        return matches!(
-            apply_mindmap_command(
-                store,
+            // Radial packing translates components, so exclude loose cards and frame members.
+            let command = if matches!(mode, StudyLayoutMode::Radial(_)) {
+                MindmapCommand::ReflowOnSizeChange {
+                    changed_nodes: roots,
+                    anchor: None,
+                }
+            } else {
+                MindmapCommand::TidyAllForest {
+                    clear_manual_offsets: false,
+                    rebalance_wings: false,
+                }
+            };
+            plan_mindmap_command(
+                &source,
                 &policy,
                 &geometry,
                 &mut LayoutScratch::default(),
                 &command,
-                |_| unreachable!(),
-            ),
-            Ok(ApplyOutcome::Applied(_))
-        );
-    }
-
-    let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
-    options.spacing = LayoutSpacing {
-        nodesep: 32.0,
-        ranksep: 72.0,
-        edgesep: 22.0,
-    };
-    let request = LayoutRequest::new(LayoutAlgorithm::Shoal(options))
-        .with_geometry(geometry)
-        .with_edge_routes(false)
-        .with_scope(LayoutScope::Branches(branch_roots()));
-    let Ok(result) = layout(store, &request) else {
-        return false;
-    };
-    let changes = result.into_changes(store, &LayoutApplyOptions::geometry());
-    matches!(
-        store.apply_change_batch(&ChangeBatch::new(changes)),
-        ApplyOutcome::Applied(_)
-    )
+            )?
+            .changes
+        };
+        tx.apply_changes(&changes)?;
+        // Keep the synthesis frame and its free notes above the outermost ring.
+        let graph = tx.graph();
+        if let Some(frame) = graph.nodes.values().find(|n| n.data.is_frame)
+            && let Some(top) = graph
+                .nodes
+                .values()
+                .filter(|n| !n.is_container && n.container.is_none())
+                .map(|n| n.pos.y)
+                .min_by(f32::total_cmp)
+        {
+            let size = frame.sizing.resolve(
+                geometry.node_sizes.get(&frame.id).copied(),
+                policy.default_card_size,
+            );
+            let dy = top - 48.0 - size.height - frame.pos.y;
+            if dy.abs() > 0.5 {
+                let moves = graph
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        n.id == frame.id
+                            || (n.container == Some(frame.id) && n.hierarchy_parent().is_none())
+                    })
+                    .map(|n| (n.id, n.pos + CanvasPoint::new(0.0, dy)))
+                    .collect();
+                tx.apply_changes(&[GraphChange::MoveNodes(moves)])?;
+            }
+        }
+        Ok(())
+    });
+    matches!(result, Ok(ApplyOutcome::Applied(_)))
 }

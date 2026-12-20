@@ -1,6 +1,7 @@
 //! Exercise the Study contract through the same input path used by the native and web hosts.
 use egui::{Event, Modifiers, PointerButton, RawInput};
-use jellyflow::{GraphSource, ToolMode};
+use jellyflow::{ChangeBatch, GraphSource, ToolMode};
+use jellyflow_mindmap::apply_mindmap_command;
 
 use super::*;
 
@@ -23,6 +24,7 @@ impl StudyScene {
             request,
             1,
             note_size,
+            |_, _| note_size,
         );
         assert!(
             matches!(outcome, DropCommitOutcome::Committed { .. }),
@@ -459,6 +461,42 @@ fn alt_merge_promotes_children_preserves_references_and_undoes_once() {
 }
 
 #[test]
+fn alt_merge_reflows_a_long_excerpt_before_committing() {
+    let mut studio = Studio::new();
+    let mut graph = studio.scene.store.graph().clone();
+    graph.nodes.get_mut(&LEFT).unwrap().data.excerpt =
+        "Another line of reading notes.\n".repeat(22);
+    graph.nodes.get_mut(&RIGHT).unwrap().sizing = NodeSizing::fixed_width(140.);
+    let sibling = graph.add_node(
+        StudyCard::excerpt(5)
+            .with_branch_parent(ROOT, 20)
+            .with_branch_side(BranchSide::Right),
+    );
+    graph.nodes.get_mut(&sibling).unwrap().pos = CanvasPoint::new(740., 420.);
+    studio.scene.store = StudyStore::new(graph.clone());
+    studio.scene.canvas.reduce_motion = true;
+    studio.step(vec![]);
+    studio.press(pos2(170., 251.));
+    let at = pos2(810., 280.);
+    studio.step(vec![Event::PointerMoved(at)]);
+    let response = studio.step(vec![Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::ALT,
+    }]);
+    assert!(response.drop_committed(), "{:?}", response.events);
+    studio.step(vec![]);
+    let scene = &studio.scene;
+    let view = scene.canvas.engine.view();
+    let merged = view.node_rect(&scene.store, RIGHT).unwrap();
+    let other = view.node_rect(&scene.store, sibling).unwrap();
+    assert!(merged.size.height > 300.);
+    assert!(merged.bottom() < other.top(), "{merged:?} {other:?}");
+    studio.undo_exactly_once(&graph);
+}
+
+#[test]
 fn internal_child_drop_and_stale_external_release_are_atomic() {
     let mut studio = Studio::new();
     let initial = studio.scene.store.graph().clone();
@@ -542,11 +580,12 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
         for (id, index) in [(ROOT, None), (LEFT, Some(0)), (RIGHT, Some(1))] {
             let depth = u16::from(index.is_some());
             assert_eq!(
-                styles::node_style(&scene.theme, &scene.store, id),
+                styles::node_style(&scene.palette, &scene.theme, &scene.store, id),
                 theme.resolve_node_style(depth, index)
             );
         }
         let edge = styles::edge_style(
+            &scene.palette,
             &scene.theme,
             &scene.store,
             EdgeStyleTarget::Edge {
@@ -606,7 +645,12 @@ fn summary_shortcut_creates_a_bracket_and_undo_restores_the_range() {
             .canvas
             .engine
             .set_selection(&studio.scene.store, selection);
-        studio.step(vec![key(Key::S, Modifiers::SHIFT)]);
+        let mods = if count == 1 {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::COMMAND | Modifiers::SHIFT
+        };
+        studio.step(vec![key(Key::S, mods)]);
         let scene = &mut studio.scene;
         let engine = &mut scene.canvas.engine;
         let id = *engine.view().selection().nodes.first().unwrap();
@@ -623,6 +667,7 @@ fn summary_shortcut_creates_a_bracket_and_undo_restores_the_range() {
         assert_eq!((bracket.parent, bracket.summary_node), (ROOT, id));
         let theme = MindmapTheme::organic_underline_dark();
         let stroke = styles::edge_style(
+            &scene.palette,
             &theme,
             &scene.store,
             EdgeStyleTarget::SummaryBracket {
@@ -719,6 +764,281 @@ fn connector_shortcut_changes_only_the_selected_subtree_and_undoes_once() {
         studio.undo_exactly_once(&before);
         assert!(studio.scene.store.redo());
         studio.scene.canvas.engine.sync(&studio.scene.store);
+    }
+}
+
+#[test]
+fn rename_from_overview_zooms_to_full_and_reflows_a_wrapped_title_in_one_undo() {
+    let mut studio = Studio::new();
+    let mut graph = studio.scene.store.graph().clone();
+    graph.nodes.get_mut(&RIGHT).unwrap().sizing = NodeSizing::fixed_width(140.);
+    let sibling = graph.add_node(
+        StudyCard::excerpt(5)
+            .with_branch_parent(ROOT, 20)
+            .with_branch_side(BranchSide::Right),
+    );
+    studio.scene.store = StudyStore::new(graph);
+    studio.scene.canvas.reduce_motion = true;
+    studio.step(vec![]);
+    studio.scene.apply_layout(StudyLayoutMode::Bilateral);
+    studio.scene.store.clear_history();
+    let initial = studio.scene.store.graph().clone();
+    studio.scene.canvas.reduce_motion = false;
+    studio.scene.canvas.zoom_by(0.1, None);
+    assert_eq!(studio.scene.lod(), NodeLod::Overview);
+    studio.scene.start_rename(RIGHT);
+    assert!(studio.scene.canvas.engine.needs_tick());
+    for _ in 0..12 {
+        studio.step(vec![]);
+    }
+    assert_eq!(studio.scene.lod(), NodeLod::Full);
+    assert_eq!(studio.scene.canvas.editing_node(), Some(RIGHT));
+    studio.scene.rename_draft = "A title that wraps across many lines ".repeat(9);
+    studio.step(vec![key(Key::Enter, Modifiers::NONE)]);
+    studio.step(vec![]);
+    let scene = &studio.scene;
+    let view = scene.canvas.engine.view();
+    let renamed = view.node_rect(&scene.store, RIGHT).unwrap();
+    let other = view.node_rect(&scene.store, sibling).unwrap();
+    assert_ne!(
+        scene.store.graph().nodes[&sibling].pos,
+        initial.nodes[&sibling].pos
+    );
+    assert!(!renamed.intersects(other), "{renamed:?}, {other:?}");
+    studio.undo_exactly_once(&initial);
+}
+
+#[test]
+fn navigation_pans_to_an_offscreen_branch_without_changing_zoom() {
+    let mut studio = Studio::new();
+    let p = pos2(470., 290.);
+    studio.press(p);
+    studio.step(vec![button(p, false)]);
+    studio.scene.canvas.engine.command(
+        &mut studio.scene.store,
+        vec![GraphChange::MoveNodes(vec![(
+            RIGHT,
+            CanvasPoint::new(3000., 240.),
+        )])],
+    );
+    let zoom = studio.scene.canvas.engine.viewport().zoom;
+    studio.step(vec![key(Key::ArrowRight, Modifiers::NONE)]);
+    let engine = &studio.scene.canvas.engine;
+    assert!(engine.view().selection().nodes.contains(&RIGHT));
+    assert!(engine.is_viewport_moving());
+    let destination = engine.viewport_destination();
+    assert_eq!(destination.zoom, zoom);
+    let bounds = engine
+        .safe_viewport_rect(studio.scene.viewport_size)
+        .to_canvas_rect(destination)
+        .unwrap();
+    assert!(bounds.contains_rect(engine.view().node_rect(&studio.scene.store, RIGHT).unwrap()));
+}
+
+#[test]
+fn ime_commit_and_enter_keep_the_editor_live_until_the_next_confirm() {
+    let mut studio = Studio::new();
+    studio.scene.start_rename(ROOT);
+    studio.step(vec![]);
+    studio.step(vec![Event::Ime(egui::ImeEvent::Preedit {
+        text: "go".into(),
+        active_range_chars: None,
+    })]);
+    studio.step(vec![
+        Event::Ime(egui::ImeEvent::Commit("語".into())),
+        key(Key::Enter, Modifiers::NONE),
+    ]);
+    studio.step(vec![]);
+    assert_eq!(studio.scene.canvas.editing_node(), Some(ROOT));
+    assert!(studio.ctx.memory(|memory| memory.focused().is_some()));
+    studio.step(vec![Event::Text("!".into())]);
+    assert!(studio.scene.rename_draft.contains('!'));
+    studio.step(vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(studio.scene.canvas.editing_node(), None);
+    assert!(
+        studio.scene.store.graph().nodes[&ROOT]
+            .data
+            .title
+            .contains('!')
+    );
+    assert_eq!(studio.scene.store.graph().nodes.len(), 4);
+}
+
+#[test]
+fn flat_overview_paints_an_accent_bar_and_selection() {
+    let ctx = Context::default();
+    let accent = Color32::from_rgb(24, 160, 94);
+    for highlighted in [false, true] {
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            styles::paint_flat_card(
+                ui.painter(),
+                Rect::from_min_size(pos2(30., 50.), vec2(40., 10.)),
+                NodeLod::Overview,
+                accent,
+                highlighted,
+                None,
+            );
+        });
+        output.textures_delta.clear();
+        let shapes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Rect(rect) = &shape.shape
+                    && rect.rect.left() == 30.
+                    && rect.fill != Color32::TRANSPARENT
+                {
+                    Some(rect)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| shape.rect.width() == 40. && shape.rect.height() > 0.)
+        );
+        assert_eq!(
+            shapes.iter().any(|shape| shape.rect.width() == 2.5),
+            highlighted
+        );
+    }
+}
+
+#[test]
+fn fork_presets_switch_to_transparent_inherited_underline_on_first_click() {
+    for preset in [Preset::Study, Preset::OrgChart] {
+        let mut studio = Studio::new();
+        let point = pos2(810., 290.);
+        studio.press(point);
+        studio.step(vec![button(point, false)]);
+        let child = studio
+            .scene
+            .store
+            .add_node(StudyCard::excerpt(5).with_branch_parent(RIGHT, 0))
+            .unwrap();
+        studio.scene.set_preset(preset);
+        studio.step(vec![]);
+        studio.step(vec![key(Key::B, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        let scene = &studio.scene;
+        assert_eq!(scene.status, "Curved underline");
+        let style = styles::node_style(&scene.palette, &scene.theme, &scene.store, child);
+        assert_eq!(style.shape, NodeShape::Underline);
+        assert_eq!(style.fill.a, 0);
+        assert!(style.underlined);
+    }
+}
+
+#[test]
+fn animated_fold_requests_repaint_and_shoal_clears_tree_overrides() {
+    let mut studio = Studio::new();
+    studio.scene = StudyScene::new(false);
+    for _ in 0..5 {
+        studio.step(vec![]);
+    }
+    let branch = studio
+        .scene
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|node| node.data.title == "FlexTree & Semantic LOD")
+        .unwrap()
+        .id;
+    studio.scene.toggle_fold(branch);
+    assert!(studio.scene.canvas.engine.needs_tick());
+    studio.step(vec![]);
+    assert!(studio.ctx.has_requested_repaint());
+    studio.scene.apply_layout(StudyLayoutMode::Shoal);
+    assert!(
+        studio
+            .scene
+            .canvas
+            .engine
+            .view()
+            .view_layout_overrides()
+            .is_empty()
+    );
+    studio.scene.toggle_fold(branch);
+    studio.scene.toggle_fold(branch);
+    assert!(
+        studio
+            .scene
+            .canvas
+            .engine
+            .view()
+            .view_layout_overrides()
+            .is_empty()
+    );
+}
+
+#[test]
+fn radial_switch_clears_offsets_and_fits_destination_during_animation() {
+    let mut studio = Studio::new();
+    for preset in [Preset::Radial, Preset::Study] {
+        studio.scene.canvas.engine.command(
+            &mut studio.scene.store,
+            vec![GraphChange::SetBranchOffset {
+                node: RIGHT,
+                offset: CanvasPoint::new(1100., 800.),
+            }],
+        );
+        studio.scene.set_preset(preset);
+        studio.step(vec![]);
+        let scene = &studio.scene;
+        assert_eq!(
+            scene.store.graph().nodes[&RIGHT].branch_offset,
+            CanvasPoint::default()
+        );
+        let bounds = scene
+            .canvas
+            .engine
+            .view()
+            .content_bounds(&scene.store, false)
+            .unwrap();
+        let viewport = scene.canvas.engine.viewport_destination();
+        let visible = scene
+            .canvas
+            .engine
+            .safe_viewport_rect(scene.viewport_size)
+            .to_canvas_rect(viewport)
+            .unwrap();
+        assert!(visible.contains_rect(bounds), "{visible:?} {bounds:?}");
+    }
+}
+
+#[test]
+fn external_root_bands_place_notes_outside_existing_cards() {
+    for above in [true, false] {
+        let mut studio = Studio::new();
+        let scene = &mut studio.scene;
+        let y = if above { 236. } else { 344. };
+        let before = scene.store.graph().clone();
+        scene.apply_test_excerpt(DropIntent::InsertSibling {
+            side: None,
+            parent: None,
+            before_node: (!above).then_some(ROOT),
+            after_node: above.then_some(ROOT),
+            sibling_order: 1,
+            indicator_start: CanvasPoint::new(400., y),
+            indicator_end: CanvasPoint::new(540., y),
+        });
+        let note = scene
+            .store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| !before.nodes.contains_key(&n.id))
+            .unwrap();
+        assert!(note.hierarchy_parent().is_none());
+        assert_eq!(note.pos.x, 400.);
+        if above {
+            assert!(note.pos.y + scene.note_size().height < 240.);
+        } else {
+            assert!(note.pos.y > 340.);
+        }
+        studio.undo_exactly_once(&before);
     }
 }
 

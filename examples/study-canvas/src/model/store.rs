@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
 
 use jellyflow::{
-    ApplyOutcome, BranchAttachment, BranchConnectorStyle, CanvasPoint, CanvasSize, ChangeBatch,
-    CommitError, ConnectionEndpoint, DropCommitOutcome, DropIntent, DropRequest, EdgeFacts, EdgeId,
-    EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, GraphChange, GraphCommandTarget, GraphId,
-    GraphIndexCapabilities, GraphPolicy, GraphRevisions, GraphSource, GraphStore,
-    MergeSelfLoopPolicy, MergeTopologyOptions, Node, NodeFacts, NodeId, PasteOutcome, PortFacts,
-    PortId,
+    ApplyOutcome, CanvasPoint, CanvasSize, ChangeBatch, CommitError, ConnectionEndpoint,
+    DropCommitOutcome, DropIntent, DropRequest, EdgeFacts, EdgeId, EdgeKind, EdgeMarkerKind,
+    EdgeRoute, Graph, GraphChange, GraphCommandTarget, GraphId, GraphIndexCapabilities,
+    GraphPolicy, GraphRevisions, GraphSource, GraphStore, MergeSelfLoopPolicy,
+    MergeTopologyOptions, Node, NodeFacts, NodeId, PasteOutcome, PortFacts, PortId,
 };
 use jellyflow_layout::LayoutScratch;
 use jellyflow_mindmap::{
@@ -19,11 +18,13 @@ use super::{ReaderPassage, StudyCard, StudyLayout};
 /// The typed Study document, participating in the same command and undo path as the canvas.
 pub struct StudyStore {
     document: GraphStore<StudyCard>,
+    pub(crate) palette: super::shared::PaletteCache,
 }
 
 impl StudyStore {
     pub fn new(graph: Graph<StudyCard>) -> Self {
         Self {
+            palette: Default::default(),
             document: GraphStore::new(graph)
                 .with_edge_defaults(EdgeRoute::reference_link(), EdgeMarkerKind::ArrowClosed),
         }
@@ -84,32 +85,8 @@ impl StudyStore {
                 "Select one branch to change its connector.",
             ));
         };
-        let card = self.card(node)?;
-        let mut parent = card.hierarchy_parent();
-        let mut inherited = theme.skeleton.branch.route;
-        while let Some(ancestor) = parent.and_then(|id| self.graph().nodes.get(&id)) {
-            if let Some(route) = ancestor.branch_connector.and_then(|style| style.route) {
-                inherited = route;
-                break;
-            }
-            parent = ancestor.hierarchy_parent();
-        }
-        let underline = BranchConnectorStyle::new()
-            .with_route(EdgeRoute::mindmap_branch())
-            .with_attachment(BranchAttachment::bottom_underline(1));
-        let fork = BranchConnectorStyle::new()
-            .with_route(EdgeRoute::fork_spine())
-            .with_attachment(BranchAttachment::SideCenter);
-        let (first, second) = if matches!(inherited, EdgeRoute::ForkSpine { .. }) {
-            (underline, fork)
-        } else {
-            (fork, underline)
-        };
-        let connector = match card.branch_connector {
-            None => Some(first),
-            Some(style) if style == first => Some(second),
-            _ => None,
-        };
+        self.card(node)?;
+        let connector = super::shared::next_connector(self, theme, node);
         Ok(MindmapCommand::SetBranchConnector { node, connector })
     }
 
@@ -128,36 +105,28 @@ impl StudyStore {
                 return DropCommitOutcome::Unhandled;
             };
             let mut node = passage.excerpt_node(CanvasPoint::default());
-            match request.preview.intent {
-                DropIntent::InsideContainer { container } => {
-                    let Some(frame) = self
-                        .graph()
-                        .nodes
-                        .get(&container)
-                        .filter(|n| n.is_container && !n.hidden)
-                    else {
-                        return DropCommitOutcome::Rejected(CommitError::Validation(
-                            "Unavailable frame".into(),
-                        ));
-                    };
-                    // Frame intents carry a frame ID. Append below its current members.
-                    let mut y = frame.pos.y + 60.0;
-                    self.for_each_container_child(container, &mut |id| {
-                        let member = &self.graph().nodes[&id];
-                        let size = member
-                            .sizing
-                            .resolve(layout.sizes.get(&id).copied(), CanvasSize::new(256., 120.));
-                        y = y.max(member.pos.y + size.height + 16.);
-                    });
-                    node.pos = CanvasPoint::new(frame.pos.x + 24., y);
-                    node.expand_container = true;
-                }
-                DropIntent::InsertSibling {
-                    parent: None,
-                    indicator_start,
-                    ..
-                } => node.pos = indicator_start,
-                _ => {}
+            if let DropIntent::InsideContainer { container } = request.preview.intent {
+                let Some(frame) = self
+                    .graph()
+                    .nodes
+                    .get(&container)
+                    .filter(|n| n.is_container && !n.hidden)
+                else {
+                    return DropCommitOutcome::Rejected(CommitError::Validation(
+                        "Unavailable frame".into(),
+                    ));
+                };
+                // Frame intents carry a frame ID. Append below its current members.
+                let mut y = frame.pos.y + 60.0;
+                self.for_each_container_child(container, &mut |id| {
+                    let member = &self.graph().nodes[&id];
+                    let size = member
+                        .sizing
+                        .resolve(layout.sizes.get(&id).copied(), CanvasSize::new(256., 120.));
+                    y = y.max(member.pos.y + size.height + 16.);
+                });
+                node.pos = CanvasPoint::new(frame.pos.x + 24., y);
+                node.expand_container = true;
             }
             Some(node)
         } else {
@@ -186,7 +155,19 @@ impl StudyStore {
         } else {
             if let Some(node) = &mut external {
                 node.data.note = "Excerpted via cross-pane drag".into();
-                geometry.node_sizes.insert(node.id, measure(node));
+                let size = measure(node);
+                let policy = layout.mode.policy();
+                if let Some(pos) = super::shared::root_drop_position(
+                    self,
+                    &request.preview,
+                    &geometry,
+                    policy.default_card_size,
+                    size,
+                    policy.spacing.nodesep,
+                ) {
+                    node.pos = pos;
+                }
+                geometry.node_sizes.insert(node.id, size);
             }
             None
         };

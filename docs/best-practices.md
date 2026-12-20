@@ -96,18 +96,21 @@ let canvas = FlowCanvas::new("study-canvas", store, renderer, cx)
 let request = LayoutRequest::tree(TreeMode::Bilateral)
     .with_geometry(LayoutGeometry::from_view(src, view));
 let result = layout(src, &request)?;
+let padding = GroupPadding::new(24.0, 24.0, 24.0, 24.0);
 let changes = result.into_changes(
     src,
-    &LayoutApplyOptions::fitted(ContainerFitOptions::new(GroupPadding::uniform(24.0))),
+    &LayoutApplyOptions::fitted(
+        &request.geometry,
+        ContainerFitOptions::new(ContainerFitMode::Tight, padding),
+    ),
 );
 
 // Non-shrinking frame refit after a user drags/resizes a card:
 let fit = fit_containers(
     src,
     &ContainerFitGeometry::from_view(src, view),
-    &ContainerFitOptions::new(GroupPadding::uniform(24.0))
-        .with_mode(ContainerFitMode::ExpandOnly),
-)?;
+    &ContainerFitOptions::new(ContainerFitMode::ExpandOnly, padding),
+);
 ```
 
 ### Shader Graph / Blueprint Host (`jellyflow-gpui` or `jellyflow-gpui-kit`)

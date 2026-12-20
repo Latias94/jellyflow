@@ -30,7 +30,7 @@ env:
 jobs:
   preflight:
     name: release-preflight
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -152,7 +152,7 @@ jobs:
   publish:
     name: publish-crates
     needs: preflight
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: crates.io
     permissions:
@@ -234,7 +234,7 @@ jobs:
     name: create-github-release
     needs: [preflight, publish]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
