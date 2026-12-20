@@ -91,6 +91,12 @@ impl CanvasEngine {
         self.hit_stamp = Some(self.frame_hit_stamp());
         self.saved_hits = Arc::default();
         self.view.clear_drop_labels();
+        self.awaiting_drop_label_publish = self.awaiting_drop_label(source);
+        if self.awaiting_drop_label_publish {
+            // Clearing the previous hits must not invalidate this frame on the
+            // next input. Publication advances the generation again.
+            self.probed_labels = self.view.label_generation;
+        }
         if let Some(HeldPointer::Adornment { node, .. }) = self.pointer
             && !frame
                 .foreground_nodes
@@ -131,16 +137,17 @@ impl CanvasEngine {
     }
 
     pub(super) fn awaiting_drop_label<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
-        self.view.drop_label_hits(source).is_none()
-            && self.controller.active_drop().is_some_and(|(p, _)| {
-                matches!(
-                    p.intent,
-                    crate::DropIntent::AttachToEdge {
-                        label_slot: Some(_),
-                        ..
-                    }
-                )
-            })
+        self.awaiting_drop_label_publish
+            || self.view.drop_label_hits(source).is_none()
+                && self.controller.active_drop().is_some_and(|(p, _)| {
+                    matches!(
+                        p.intent,
+                        crate::DropIntent::AttachToEdge {
+                            label_slot: Some(_),
+                            ..
+                        }
+                    )
+                })
     }
 
     pub(super) fn refresh_drop_preview<S: GraphSource + ?Sized>(&mut self, source: &S) {
@@ -368,6 +375,7 @@ impl CanvasEngine {
             self.synced_revisions,
             self.profile().scene.include_unlabeled_edge_labels,
         );
+        self.awaiting_drop_label_publish = false;
         if lost_hover {
             self.controller.on_pointer_leave();
             frame.presentation.hovered_part = None;
@@ -439,6 +447,7 @@ impl CanvasEngine {
         Arc::make_mut(hits).push_label(edge, index, bounds);
         self.view
             .set_drop_labels(hits, self.synced_revisions, include_empty);
+        self.awaiting_drop_label_publish = false;
     }
 
     /// The latest hit plan, if the scene has not been invalidated since it was built.

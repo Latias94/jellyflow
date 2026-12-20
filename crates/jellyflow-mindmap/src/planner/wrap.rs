@@ -1,7 +1,7 @@
 use super::{Draft, Editor, Error, Result, finite, placement::document_sizes};
 use crate::{MindmapPolicy, PendingNodeSpec};
 use crate::{
-    ordering::{descendants, facts, wrap_roots},
+    ordering::{BranchIndex, Measurements, descendants, facts, wrap_roots},
     queries::solve,
 };
 use jellyflow::{
@@ -137,19 +137,33 @@ pub(super) fn solve_at_selection(
             );
         }
     }
-    let mut fixed = HierarchicalSpatialIndex::default();
+    let mut obstacles = HierarchicalSpatialIndex::default();
+    let mut old_roots = FxHashMap::default();
     if !old.is_empty() {
+        let mut branches = BranchIndex::new(source, policy, Measurements::Layout(geometry));
         for (&id, &r) in &authored {
-            if !old.contains_key(&id) {
-                fixed.upsert(id, r);
-                if !fixed.contains(id) {
-                    return Err(StoreError::InvalidGeometry.into());
-                }
+            let rect = if let Some(&candidate) = old.get(&id) {
+                old_roots.insert(id, branches.get(id)?.root);
+                candidate
+            } else {
+                r
+            };
+            obstacles.upsert(id, rect);
+            if !obstacles.contains(id) {
+                return Err(StoreError::InvalidGeometry.into());
             }
         }
     }
     let keep_old = old.iter().any(|(id, &r)| {
-        authored[id] != r && fixed.any_in_rect(r, |other| overlaps(r, authored[&other]))
+        authored[id] != r
+            && obstacles.any_in_rect(r, |other| {
+                let Some(&candidate) = old.get(&other) else {
+                    return overlaps(r, authored[&other]);
+                };
+                old_roots[id] != old_roots[&other]
+                    && overlaps(r, candidate)
+                    && !overlaps(authored[id], authored[&other])
+            })
     });
     let only_parent = [parent.id];
     let roots = if keep_old {
@@ -186,7 +200,7 @@ pub(super) fn solve_at_selection(
     Ok(result)
 }
 
-fn overlaps(a: CanvasRect, b: CanvasRect) -> bool {
+pub(super) fn overlaps(a: CanvasRect, b: CanvasRect) -> bool {
     a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
 }
 

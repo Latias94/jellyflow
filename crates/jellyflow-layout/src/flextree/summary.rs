@@ -226,7 +226,7 @@ impl SummaryGroups {
                     && (self.links.contains_key(&child)
                         || options.balance_policy != BilateralBalancePolicy::RebalanceAll))
                     || (options.balance_policy == BilateralBalancePolicy::KeepExistingSide
-                        && !self.ranges.contains_key(&child));
+                        && !input.summaries.contains_key(&node.id));
                 for &side in self
                     .forced
                     .get(&child)

@@ -371,7 +371,12 @@ impl RevealPlan {
     /// view pixels. Visibility and clipping describe the final phase.
     #[must_use]
     pub fn compose_two_phase(mut initial: Self, final_plan: Self) -> Self {
-        if !initial.restore.merge(&final_plan.restore) {
+        if initial.outcome == RevealOutcome::Stale
+            || final_plan.outcome == RevealOutcome::Stale
+            || initial.document_key() != final_plan.document_key()
+            || initial.revisions != final_plan.revisions
+            || !initial.restore.merge(&final_plan.restore)
+        {
             initial.outcome = RevealOutcome::Stale;
             return initial;
         }

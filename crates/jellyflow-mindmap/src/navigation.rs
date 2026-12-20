@@ -58,6 +58,12 @@ pub fn reveal_node_compacted<S: GraphSource + ?Sized>(
         effects.redraw |= more.redraw;
         effects.needs_tick = staged.needs_tick();
         effects.events.extend(more.events);
+    } else {
+        // The pending mount token belongs to the live engine. Apply this
+        // single-phase plan there so an unchanged reveal keeps the token.
+        engine.sync(source);
+        effects = engine.apply_reveal(source, &plan, transition);
+        return Ok(Some((plan, effects)));
     }
     *engine = staged;
     Ok(Some((plan, effects)))

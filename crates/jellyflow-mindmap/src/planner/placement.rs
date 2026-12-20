@@ -148,7 +148,7 @@ pub(crate) fn finish_layout(
             source,
             policy,
             &sizes,
-            &mut result.nodes,
+            &mut result,
             new_node.id,
             matches!(
                 command,
@@ -248,47 +248,43 @@ fn finalize_placements(plan: &mut MindmapPlan) {
     }
 }
 
-// A newly created leaf has no authored routes. Move only that leaf, before
-// fitting frames, leaving all manual offsets and the edit anchor intact.
+// Orient the sibling axis in the direction of insertion. A before-insertion
+// pushes earlier siblings toward smaller coordinates, keeping the anchor fixed.
 fn clear_insertion(
     source: &Draft<'_>,
     policy: &MindmapPolicy,
     sizes: &LayoutGeometry,
-    nodes: &mut [LayoutNodePosition],
+    result: &mut jellyflow_layout::LayoutResult,
     id: NodeId,
     before: bool,
 ) -> Result<()> {
-    let index = nodes
-        .iter()
-        .position(|p| p.node == id)
-        .ok_or(Error::Invalid("missing inserted node"))?;
-    let placed = nodes[index];
-    let node = facts(source, id)?;
-    let parent = node
+    use crate::ordering::{BranchIndex, Measurements, children, descendants};
+
+    let parent = facts(source, id)?
         .branch_parent
         .ok_or(Error::Invalid("missing insertion parent"))?;
-    let mode =
-        crate::ordering::BranchIndex::new(source, policy, crate::ordering::Measurements::Authored)
-            .get(parent)?
-            .mode;
-    let horizontal = mode.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
+    let mut branches = BranchIndex::new(source, policy, Measurements::Layout(sizes));
+    let branch = branches.get(parent)?;
+    let horizontal = branch.mode.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
     let project = |r: CanvasRect| {
-        if horizontal {
+        let (left, right, start, end) = if horizontal {
             (r.top(), r.bottom(), r.left(), r.right())
         } else {
             (r.left(), r.right(), r.top(), r.bottom())
+        };
+        if before {
+            (left, right, -end, -start)
+        } else {
+            (left, right, start, end)
         }
     };
-    let rect = node_bounds_checked(placed.pos, placed.size, node.origin)
-        .ok_or(StoreError::InvalidGeometry)?;
-    let (left, right, top, bottom) = project(rect);
-    let mut intervals = Vec::new();
-    // The solver only visits affected branches. Include independent cards at
-    // their measured resting bounds when finding a free slot for the new leaf.
-    let solved: FxHashMap<_, _> = nodes.iter().map(|p| (p.node, p)).collect();
+
+    // Include independent cards at their measured resting bounds.
+    let solved: FxHashMap<_, _> = result.nodes.iter().map(|p| (p.node, p)).collect();
+    let mut rects = FxHashMap::default();
     let mut valid = true;
     source.for_each_node(&mut |other| {
-        if other.id == id || other.is_container || other.hidden {
+        if other.id != id && (other.is_container || other.hidden) {
             return;
         }
         let (pos, size) = match solved.get(&other.id) {
@@ -301,56 +297,139 @@ fn clear_insertion(
                 ),
             ),
         };
-        let Some(r) = node_bounds_checked(pos, size, other.origin) else {
+        if let Some(rect) = node_bounds_checked(pos, size, other.origin) {
+            rects.insert(other.id, rect);
+        } else {
             valid = false;
-            return;
-        };
-        let (a, b, start, end) = project(r);
-        if left < b && a < right {
-            intervals.push((start, end));
         }
     });
     if !valid {
         return Err(StoreError::InvalidGeometry.into());
     }
+    let rect = *rects
+        .get(&id)
+        .ok_or(Error::Invalid("missing inserted node"))?;
     let gap = policy.spacing.nodesep;
-    if !intervals
+    // Radial siblings are ordered by angle and have no linear order bounds.
+    let mut peers = match policy.layout_strategy {
+        crate::MindmapLayoutStrategy::Tree => children(source, Some(parent)),
+        crate::MindmapLayoutStrategy::Radial(_) => vec![id],
+    };
+    if before {
+        peers.reverse();
+    }
+    if branch.splits() {
+        let mut wing = |node| {
+            result
+                .resolved_sides
+                .get(&node)
+                .copied()
+                .or_else(|| branches.side_of(node))
+        };
+        let side = wing(id);
+        peers.retain(|&peer| wing(peer) == side);
+    }
+    let slot = peers
         .iter()
-        .any(|&(a, b)| top < b + gap && a < bottom + gap)
-    {
+        .position(|&peer| peer == id)
+        .ok_or(Error::Invalid("missing insertion slot"))?;
+    let following = &peers[slot + 1..];
+    let previous_end = peers[..slot]
+        .iter()
+        .filter_map(|peer| rects.get(peer))
+        .map(|&r| project(r).3)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let next_start = following
+        .iter()
+        .filter_map(|peer| rects.get(peer))
+        .map(|&r| project(r).2)
+        .fold(f32::INFINITY, f32::min);
+
+    let mut moving = FxHashSet::from_iter([id]);
+    let (_, _, start, end) = project(rect);
+    let minimum = (previous_end + gap - start).max(0.);
+    let translation = |shift: f32| {
+        let distance = if before { -shift } else { shift };
+        if horizontal {
+            CanvasPoint::new(distance, 0.)
+        } else {
+            CanvasPoint::new(0., distance)
+        }
+    };
+    let clearance = |bounds, moving: &FxHashSet<_>| {
+        let (left, right, top, bottom) = project(bounds);
+        let mut intervals = Vec::new();
+        for (&other, &r) in &rects {
+            if !moving.contains(&other) {
+                let (a, b, start, end) = project(r);
+                if left < b && a < right {
+                    intervals.push((start, end));
+                }
+            }
+        }
+        let mut shift = minimum;
+        if !intervals
+            .iter()
+            .any(|&(a, b)| top + shift < b + gap && a < bottom + shift + gap)
+        {
+            return shift;
+        }
+        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for (a, b) in intervals {
+            if top + shift < b + gap && a < bottom + shift + gap {
+                shift = b - top + gap;
+            }
+        }
+        shift
+    };
+    let mut shift = clearance(rect, &moving);
+    let mut extra = 0.;
+    if end + shift + gap > next_start {
+        // No in-order slot fits. Translate the downstream subtrees as a block
+        // so their descendants retain their offsets and clear fixed cards too.
+        extra = (end + gap - next_start).max(0.);
+        let mut bounds = rect;
+        for peer in descendants(source, following) {
+            if let Some(&r) = rects.get(&peer) {
+                let r = r
+                    .translated(translation(extra))
+                    .ok_or(StoreError::InvalidGeometry)?;
+                bounds = bounds.union(r).ok_or(StoreError::InvalidGeometry)?;
+            }
+            moving.insert(peer);
+        }
+        shift = clearance(bounds, &moving);
+    }
+    if shift == 0. && extra == 0. {
         return Ok(());
     }
-    intervals.sort_unstable_by(|a, b| {
-        if before {
-            b.1.total_cmp(&a.1)
-        } else {
-            a.0.total_cmp(&b.0)
-        }
-    });
-    let mut shift = 0.;
-    for &(a, b) in &intervals {
-        if top + shift < b + gap && a < bottom + shift + gap {
-            shift = if before {
-                a - bottom - gap
-            } else {
-                b - top + gap
-            };
+    let mut placed = rect;
+    for p in &mut result.nodes {
+        if moving.contains(&p.node) {
+            p.pos = p.pos + translation(if p.node == id { shift } else { shift + extra });
+            let r = node_bounds_checked(p.pos, p.size, facts(source, p.node)?.origin)
+                .ok_or(StoreError::InvalidGeometry)?;
+            p.center = r.center().ok_or(StoreError::InvalidGeometry)?;
+            if p.node == id {
+                placed = r;
+            }
+            rects.insert(p.node, r);
         }
     }
-    let pos = placed.pos
-        + if horizontal {
-            CanvasPoint::new(shift, 0.)
-        } else {
-            CanvasPoint::new(0., shift)
-        };
-    let rect =
-        node_bounds_checked(pos, placed.size, node.origin).ok_or(StoreError::InvalidGeometry)?;
-    let (_, _, top, bottom) = project(rect);
-    if intervals.iter().any(|&(a, b)| top < b && a < bottom) {
+    // Check the actual rounded anchor, including the order of siblings at
+    // different depths that would not appear in the same obstacle interval.
+    let (_, _, start, end) = project(placed);
+    if start < previous_end
+        || following
+            .iter()
+            .filter_map(|peer| rects.get(peer))
+            .any(|&r| project(r).2 < end)
+        || rects
+            .iter()
+            .any(|(&other, &r)| other != id && wrap::overlaps(placed, r))
+    {
         return Err(Error::Invalid("inserted card overlaps an existing card"));
     }
-    nodes[index].pos = pos;
-    nodes[index].center = rect.center().ok_or(StoreError::InvalidGeometry)?;
     Ok(())
 }
 

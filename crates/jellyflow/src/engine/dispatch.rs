@@ -273,6 +273,7 @@ impl CanvasEngine {
     }
 
     pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
+        self.awaiting_drop_label_publish = false;
         self.camera_owners.clear();
         let mut effects = self.controller.cancel();
         self.preview_slot = None;
@@ -404,6 +405,7 @@ impl CanvasEngine {
             | ExternalDragInput::Drop(sample) => *sample,
             ExternalDragInput::Leave | ExternalDragInput::Cancel => {
                 if self.controller.is_external_dragging() {
+                    self.awaiting_drop_label_publish = false;
                     self.last_sample = None;
                 }
                 let mut effects = self.controller.on_external_drag_cancel();
@@ -440,6 +442,12 @@ impl CanvasEngine {
                 self.last_sample = (!blocked).then_some((sample, context.minimap_rect));
                 if blocked {
                     return self.controller.pause_external_drag(None);
+                }
+                if self.awaiting_drop_label(target) {
+                    return CanvasEffects {
+                        consumed: true,
+                        ..Default::default()
+                    };
                 }
                 let layout = self.animated_hit_geometry(target);
                 self.controller

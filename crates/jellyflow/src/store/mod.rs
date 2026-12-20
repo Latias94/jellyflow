@@ -714,6 +714,8 @@ pub struct MergeTopologyReport {
 pub struct GraphTransaction<'a, N, E, P> {
     store: &'a mut GraphStore<N, E, P>,
     touched_summary_parents: rustc_hash::FxHashSet<NodeId>,
+    // Per-owner indices into ops for detachments and superseding explicit edits.
+    summary_edits: std::collections::BTreeMap<NodeId, Vec<usize>>,
     ops: Vec<UndoOp<N, E, P>>,
 }
 

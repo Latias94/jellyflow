@@ -458,6 +458,12 @@ impl CanvasEngine {
         self.set_viewport_size(sample.viewport_size);
         self.clicks.moved(sample);
         self.last_sample = Some((sample, ctx.minimap_rect));
+        if self.awaiting_drop_label(target) {
+            return CanvasEffects {
+                consumed: true,
+                ..Default::default()
+            };
+        }
         match self.pointer {
             Some(HeldPointer::MiniMap(projection)) => return self.pan_minimap(projection, sample),
             Some(HeldPointer::RightClickOrPan(start)) => {
