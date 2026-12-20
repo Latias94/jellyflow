@@ -9,15 +9,17 @@ use jellyflow::{
     ContextMenuRequest, DropIntent, DropPreview, EmphasisMode, FramePlan, GraphCommandTarget,
     GraphId, GraphSource, HandlePosition, HitTarget, InputBindings, InputPreset,
     InteractionPresentation, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
-    PortMeasurement, SceneSettings, ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize,
-    ViewportBookmark, ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
+    PortMeasurement, RevealOptions, RevealPlan, RevealRestore, RevealTarget, SceneSettings,
+    ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark, ViewportTransform,
+    ViewportTransition, WireDrop, build_minimap_scene,
 };
 use rustc_hash::FxHashMap;
 
 use crate::input::{self, NativeInput, WidgetRegions};
 use crate::node::{
-    EdgeHoverActionContext, EdgeLabelContext, FlowCanvasCallbacks, NodeHoverChromeContext,
-    NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    CanvasPaintContext, CanvasPaintLayer, EdgeHoverActionContext, EdgeLabelContext,
+    FlowCanvasCallbacks, NodeHoverChromeContext, NodeRenderContext, ScreenOverlay,
+    SelectionOverlayContext,
 };
 use crate::paint::{self, EdgePainter, Projection};
 use crate::theme::{CanvasAppearance, MiniMapPlacement};
@@ -269,6 +271,15 @@ impl FlowCanvasState {
         self.engine.lod()
     }
 
+    /// Override one node's presentation tier, or pass `None` to follow the viewport again.
+    pub fn set_node_lod_override(&mut self, node: NodeId, lod: Option<NodeLod>) -> bool {
+        self.engine.set_node_lod_override(node, lod)
+    }
+
+    pub fn clear_node_lod_overrides(&mut self) {
+        self.engine.clear_node_lod_overrides();
+    }
+
     pub fn set_tool_mode(&mut self, mode: ToolMode) {
         self.engine.set_tool_mode(mode);
     }
@@ -355,6 +366,50 @@ impl FlowCanvasState {
     ) {
         self.sync_reduce_motion();
         self.engine.restore_bookmark(source, bookmark, transition);
+    }
+
+    /// Reveal a node using the last shown viewport. Returns `None` before the first frame.
+    pub fn reveal_node<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+    ) -> Option<RevealPlan> {
+        self.reveal_target(source, RevealTarget::Node(node), options, transition)
+    }
+
+    /// Apply a reveal and return the plan, including the camera and visibility state to restore.
+    pub fn reveal_target<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        target: RevealTarget,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+    ) -> Option<RevealPlan> {
+        let size = self.camera_size()?;
+        let plan = self.engine.plan_reveal(source, target, size, options)?;
+        let effects = self.engine.apply_reveal(source, &plan, transition);
+        self.pending_motion_events.extend(effects.events);
+        Some(plan)
+    }
+
+    /// Undo the temporary fold, focus and camera changes recorded by a reveal.
+    pub fn restore_reveal<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        restore: &RevealRestore,
+        transition: Option<ViewportTransition>,
+    ) {
+        self.sync_reduce_motion();
+        let effects = self.engine.restore_reveal(source, restore, transition);
+        self.pending_motion_events.extend(effects.events);
+    }
+
+    /// Offset a world-space layout shift so the shifted content stays in place on screen.
+    pub fn compensate_world_shift(&mut self, world_delta: CanvasPoint) {
+        let effects = self.engine.compensate_world_shift(world_delta);
+        self.pending_motion_events.extend(effects.events);
     }
 
     /// Bounds of the last painted minimap in canvas-local screen points.
@@ -732,7 +787,27 @@ impl FlowCanvasState {
         let mut widgets = WidgetRegions::default();
         let mut measurements = Vec::new();
         let painter = ui.painter_at(rect);
+        let lod = mount.lod;
+        let paint_layer = |callbacks: &mut FlowCanvasCallbacks<'_, T>, layer| {
+            if let Some(paint) = &mut callbacks.paint_layer {
+                paint(
+                    &painter,
+                    target,
+                    &CanvasPaintContext {
+                        layer,
+                        rect,
+                        viewport: projection.viewport,
+                        viewport_size: projection.size(),
+                        lod,
+                        visible_canvas: projection
+                            .local_rect(rect)
+                            .to_canvas_rect(projection.viewport),
+                    },
+                );
+            }
+        };
         paint::background(&painter, projection, self.appearance);
+        paint_layer(callbacks, CanvasPaintLayer::BehindBackdrop);
         for item in &mount.backdrop_nodes {
             measurements.extend(card_painter.render(
                 ui,
@@ -742,6 +817,7 @@ impl FlowCanvasState {
                 Some(&mut widgets),
             ));
         }
+        paint_layer(callbacks, CanvasPaintLayer::AboveBackdrop);
         let edge_slot = painter.add(Shape::Noop);
         for item in &mount.foreground_nodes {
             measurements.extend(card_painter.render(
@@ -773,10 +849,21 @@ impl FlowCanvasState {
         );
         painter.set(edge_slot, Shape::Vec(edge_shapes));
 
+        let mut overlays = OverlayPainter {
+            ui,
+            canvas_id: response.id,
+            projection,
+            engine: &mut self.engine,
+            widgets: &mut widgets,
+        };
+        overlays.paint_edge_labels(target, &frame, callbacks);
+        paint_layer(callbacks, CanvasPaintLayer::AboveForeground);
         let hovered = input.hover_pos.map_or(HitTarget::Background, |pos| {
-            frame
-                .hit_plan
-                .pick(self.engine.view(), target, projection.local(pos))
+            overlays.engine.hit_plan().unwrap_or(&frame.hit_plan).pick(
+                overlays.engine.view(),
+                target,
+                projection.local(pos),
+            )
         });
         animated |= edge_painter.wire(&painter, target, &frame.presentation, callbacks);
         paint::interaction(
@@ -785,16 +872,9 @@ impl FlowCanvasState {
             self.appearance,
             &frame,
             hovered,
-            self.engine.profile().connection,
+            overlays.engine.profile().connection,
         );
-        OverlayPainter {
-            ui,
-            canvas_id: response.id,
-            projection,
-            engine: &mut self.engine,
-            widgets: &mut widgets,
-        }
-        .paint_frame(target, &frame, callbacks);
+        overlays.paint_chrome(target, &frame, callbacks);
 
         let minimap = frame.minimap_projection;
         self.minimap_bounds = minimap.map(|map| map.panel_rect);
@@ -996,7 +1076,7 @@ impl FlowCanvasState {
 }
 
 impl OverlayPainter<'_> {
-    fn paint_frame<T: GraphSource + ?Sized>(
+    fn paint_edge_labels<T: GraphSource + ?Sized>(
         &mut self,
         source: &T,
         frame: &FramePlan,
@@ -1004,28 +1084,65 @@ impl OverlayPainter<'_> {
     ) {
         let projection = self.projection;
         let zoom = frame.viewport.zoom;
-        if let Some(overlay) = callbacks.edge_label.as_mut() {
-            for item in &frame.edge_labels {
-                let center = projection.screen(item.screen_pos);
-                let rect = clamp_overlay(
-                    Rect::from_center_size(center, overlay.size),
-                    projection.rect,
-                    4.0,
-                );
-                self.paint(
-                    ("edge-label", item.edge),
-                    rect,
-                    OverlayInput::Child,
-                    source,
-                    overlay,
-                    EdgeLabelContext {
-                        item: *item,
-                        rect,
-                        zoom,
-                    },
-                );
+        let Some(overlay) = callbacks.edge_label.as_mut() else {
+            return;
+        };
+        for &item in &frame.edge_labels {
+            let center = projection.screen(item.screen_pos);
+            let rect = clamp_overlay(
+                Rect::from_center_size(center, overlay.size),
+                projection.rect,
+                4.0,
+            );
+            let id = self.canvas_id.with(("edge-label", item.edge));
+            let Some(mut child) = self.overlay_ui(id, rect) else {
+                continue;
+            };
+            // A callback that just observes the anchor must leave its bend handle hittable.
+            let layer = child.layer_id();
+            let paint_position = || {
+                self.ui
+                    .ctx()
+                    .graphics(|g| g.get(layer).map(|list| list.next_idx()))
+            };
+            let before = item.has_bend_handle.then(paint_position);
+            (overlay.render)(&mut child, source, EdgeLabelContext { item, rect, zoom });
+            if before.is_none_or(|start| start != paint_position()) {
+                self.engine
+                    .register_edge_label_bounds(item.edge, projection.local_rect(rect));
             }
+            self.track_label_widgets(&child);
         }
+    }
+
+    // Passive space selects the edge. Only interactive widgets added by the label own clicks.
+    fn track_label_widgets(&mut self, child: &Ui) {
+        let clip = child.clip_rect();
+        child.ctx().viewport(|viewport| {
+            let widgets = &viewport.this_pass.widgets;
+            let Some((layer, start)) = widgets.order(child.unique_id()) else {
+                return;
+            };
+            let Some((_, entries)) = widgets.layers().find(|(id, _)| **id == layer) else {
+                return;
+            };
+            for widget in &entries[start + 1..] {
+                if widget.enabled && widget.sense.interactive() {
+                    self.widgets
+                        .push(widget.interact_rect.intersect(clip), Some(widget.id), false);
+                }
+            }
+        });
+    }
+
+    fn paint_chrome<T: GraphSource + ?Sized>(
+        &mut self,
+        source: &T,
+        frame: &FramePlan,
+        callbacks: &mut FlowCanvasCallbacks<'_, T>,
+    ) {
+        let projection = self.projection;
+        let zoom = frame.viewport.zoom;
         if frame.presentation.has_active_gesture() {
             return;
         }
@@ -1269,6 +1386,20 @@ enum OverlayInput {
 }
 
 impl OverlayPainter<'_> {
+    fn overlay_ui(&mut self, id: Id, rect: Rect) -> Option<Ui> {
+        let clip = rect
+            .intersect(self.projection.rect)
+            .intersect(self.ui.clip_rect());
+        if !clip.is_positive() {
+            return None;
+        }
+        let mut child = self
+            .ui
+            .new_child(UiBuilder::new().id_salt(id).max_rect(rect));
+        child.set_clip_rect(clip);
+        Some(child)
+    }
+
     fn paint<S: GraphSource + ?Sized, C>(
         &mut self,
         salt: impl egui::AsIdSalt,
@@ -1279,12 +1410,10 @@ impl OverlayPainter<'_> {
         context: C,
     ) {
         let id = self.canvas_id.with(salt);
-        let clip = rect
-            .intersect(self.projection.rect)
-            .intersect(self.ui.clip_rect());
-        if !clip.is_positive() {
+        let Some(mut child) = self.overlay_ui(id, rect) else {
             return;
-        }
+        };
+        let clip = child.clip_rect();
         match input {
             OverlayInput::Canvas(owner) => self.engine.register_overlay(
                 OverlayId::new(id.value()),
@@ -1293,10 +1422,6 @@ impl OverlayPainter<'_> {
             ),
             OverlayInput::Child => self.widgets.push(clip, None, false),
         }
-        let mut child = self
-            .ui
-            .new_child(UiBuilder::new().id_salt(id).max_rect(rect));
-        child.set_clip_rect(clip);
         (overlay.render)(&mut child, source, context);
     }
 }

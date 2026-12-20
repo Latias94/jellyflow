@@ -1,4 +1,5 @@
 mod mindmap;
+mod styling;
 
 use egui::{
     Color32, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Sense, Shape,

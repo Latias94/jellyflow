@@ -560,8 +560,24 @@ impl EdgePainter {
             return animated;
         }
         for (index, mut remaining, color, kind) in [
-            (0, start, ink.start, ink.style.source_marker),
-            (1, target_backoff, ink.end, ink.style.target_marker),
+            (
+                0,
+                start,
+                ink.style
+                    .source_marker_color
+                    .or(ink.marker_color)
+                    .unwrap_or(ink.start),
+                ink.style.source_marker,
+            ),
+            (
+                1,
+                target_backoff,
+                ink.style
+                    .target_marker_color
+                    .or(ink.marker_color)
+                    .unwrap_or(ink.end),
+                ink.style.target_marker,
+            ),
         ] {
             let kind = kind.unwrap_or(ink.markers[index]);
             if kind == EdgeMarkerKind::None {
@@ -576,15 +592,15 @@ impl EdgePainter {
                 }];
                 if remaining <= len {
                     let (tip, inside) = if index == 0 { (a, b) } else { (b, a) };
-                    marker(
-                        shapes,
+                    shapes.extend(marker(
                         self.clip,
                         kind,
                         segment_point(tip, inside, remaining / len),
                         tip - inside,
-                        ink.marker_color.unwrap_or(color),
+                        color,
                         scale,
-                    );
+                        self.appearance.theme.background,
+                    ));
                     break;
                 }
                 remaining -= len;
@@ -645,7 +661,16 @@ impl Ink {
             if let Some(halo) = &mut self.halo {
                 halo.color = halo.color.gamma_multiply(opacity);
             }
-            self.marker_color = self.marker_color.map(|color| color.gamma_multiply(opacity));
+            for color in [
+                &mut self.marker_color,
+                &mut self.style.source_marker_color,
+                &mut self.style.target_marker_color,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                *color = color.gamma_multiply(opacity);
+            }
         }
     }
 }
@@ -694,16 +719,16 @@ fn clip_segment(from: Pos2, to: Pos2, rect: Rect) -> Option<(f64, f64)> {
 }
 
 fn marker(
-    shapes: &mut Vec<Shape>,
     clip: Rect,
     kind: EdgeMarkerKind,
     tip: Pos2,
     direction: Vec2,
     color: Color32,
     scale: f32,
-) {
+    bg_fill: Color32,
+) -> Option<Shape> {
     if kind == EdgeMarkerKind::None || !clip.expand(17.0 * scale).contains(tip) {
-        return;
+        return None;
     }
     let unit = direction.normalized() * scale;
     let back = tip - unit * 9.0;
@@ -717,14 +742,31 @@ fn marker(
             Shape::convex_polygon(vec![tip, back + wing, back - wing], color, Stroke::NONE)
         }
         EdgeMarkerKind::Circle => Shape::circle_filled(tip - unit * 3.5, 3.5 * scale, color),
-        EdgeMarkerKind::Diamond => Shape::convex_polygon(
-            vec![tip, back + wing, back - unit * 7.0, back - wing],
-            color,
-            Stroke::NONE,
-        ),
-        _ => return,
+        EdgeMarkerKind::CircleOpen => Shape::Circle(egui::epaint::CircleShape {
+            center: tip,
+            radius: 3.8 * scale,
+            fill: bg_fill,
+            stroke: Stroke::new(1.6 * scale, color),
+        }),
+        EdgeMarkerKind::Diamond | EdgeMarkerKind::DiamondOpen => {
+            let (fill, stroke) = if kind == EdgeMarkerKind::DiamondOpen {
+                (bg_fill, Stroke::new(1.5 * scale, color))
+            } else {
+                (color, Stroke::NONE)
+            };
+            Shape::convex_polygon(
+                vec![tip, back + wing, back - unit * 7.0, back - wing],
+                fill,
+                stroke,
+            )
+        }
+        EdgeMarkerKind::Bar => {
+            let perp = vec2(-unit.y, unit.x) * 5.2;
+            Shape::line_segment([tip + perp, tip - perp], Stroke::new(1.8 * scale, color))
+        }
+        _ => return None,
     };
-    shapes.push(shape);
+    Some(shape)
 }
 
 pub(crate) fn interaction(
@@ -1089,7 +1131,7 @@ fn connect_handle(
     }
 }
 
-fn project_rect(projection: Projection, world: jellyflow::CanvasRect) -> Option<Rect> {
+pub(crate) fn project_rect(projection: Projection, world: jellyflow::CanvasRect) -> Option<Rect> {
     Some(Rect::from_min_max(
         projection.canvas(world.origin)?,
         projection.canvas(world.checked_max()?)?,

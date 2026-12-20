@@ -2,12 +2,67 @@ use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
 use jellyflow::{
     CanvasPoint, CanvasRect, CanvasSize, CanvasView, DropCommitOutcome, DropPreview, DropRequest,
     EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, MeasuredPort,
-    MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, PortId, PortMeasurement, ViewEdgeId,
-    ViewportTransform,
+    MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId, PortMeasurement,
+    ViewEdgeId, ViewSize, ViewportTransform,
 };
 use rustc_hash::FxHashMap;
 
 use crate::input::WidgetRegions;
+use crate::paint::Projection;
+
+/// Z-order layer for host-supplied world-space custom canvas drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CanvasPaintLayer {
+    /// After the built-in background and grid, before backdrop containers (`z_index < 0`).
+    BehindBackdrop,
+    /// After backdrop containers, before edges and foreground nodes.
+    AboveBackdrop,
+    /// After foreground nodes and edge labels, before interaction overlays and minimap.
+    AboveForeground,
+}
+
+/// Frame context passed to a [`CanvasLayerPainter`] during [`show`](crate::FlowCanvasState::show).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CanvasPaintContext {
+    pub layer: CanvasPaintLayer,
+    /// Canvas bounds in egui screen points.
+    pub rect: Rect,
+    pub viewport: ViewportTransform,
+    pub viewport_size: ViewSize,
+    pub lod: NodeLod,
+    /// World-space bounds of the full viewport, before clipping by the parent UI.
+    pub visible_canvas: Option<CanvasRect>,
+}
+
+impl CanvasPaintContext {
+    pub const fn layer(&self) -> CanvasPaintLayer {
+        self.layer
+    }
+
+    pub const fn zoom(&self) -> f32 {
+        self.viewport.zoom
+    }
+
+    fn projection(&self) -> Projection {
+        Projection {
+            rect: self.rect,
+            viewport: self.viewport,
+        }
+    }
+
+    pub fn canvas_to_screen(&self, point: CanvasPoint) -> Option<Pos2> {
+        self.projection().canvas(point)
+    }
+
+    pub fn canvas_rect_to_screen(&self, rect: CanvasRect) -> Option<Rect> {
+        crate::paint::project_rect(self.projection(), rect)
+    }
+}
+
+/// Draws into the canvas clip in egui screen points using the current world projection.
+pub type CanvasLayerPainter<'a, S> = dyn FnMut(&egui::Painter, &S, &CanvasPaintContext) + 'a;
 
 /// Cards use egui screen points. Scale card dimensions by `zoom` and pass the
 /// resulting socket rectangles to `track_port`.
@@ -236,6 +291,10 @@ pub struct EdgeStyle {
     pub target_marker: Option<EdgeMarkerKind>,
     pub marker_scale: Option<f32>,
     pub marker_color: Option<Color32>,
+    /// Overrides the shared marker color at the source.
+    pub source_marker_color: Option<Color32>,
+    /// Overrides the shared marker color at the target.
+    pub target_marker_color: Option<Color32>,
     pub source_backoff_px: f32,
     pub target_backoff_px: f32,
     /// `None` inherits the canvas style, `Some(None)` forces a solid stroke.
@@ -287,6 +346,16 @@ impl EdgeStyle {
 
     pub const fn with_marker_color(mut self, value: Color32) -> Self {
         self.marker_color = Some(value);
+        self
+    }
+
+    pub const fn with_source_marker_color(mut self, value: Color32) -> Self {
+        self.source_marker_color = Some(value);
+        self
+    }
+
+    pub const fn with_target_marker_color(mut self, value: Color32) -> Self {
+        self.target_marker_color = Some(value);
         self
     }
 
@@ -481,6 +550,7 @@ pub struct EdgeHoverActionContext {
 #[non_exhaustive]
 pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub node: &'a mut NodeRenderer<'a, S>,
+    pub paint_layer: Option<&'a mut CanvasLayerPainter<'a, S>>,
     pub edge_style: Option<&'a mut EdgeStyleResolver<'a, S>>,
     pub minimap_style: Option<&'a mut MiniMapStyleResolver<'a, S>>,
     pub edge_splice: Option<&'a mut EdgeSpliceResolver<'a, S>>,
@@ -498,6 +568,7 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
     pub fn new(node: &'a mut NodeRenderer<'a, S>) -> Self {
         Self {
             node,
+            paint_layer: None,
             edge_style: None,
             minimap_style: None,
             edge_splice: None,
@@ -508,6 +579,11 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             node_hover_chrome: None,
             edge_hover_action: None,
         }
+    }
+
+    pub fn on_paint_layer(&mut self, painter: &'a mut CanvasLayerPainter<'a, S>) -> &mut Self {
+        self.paint_layer = Some(painter);
+        self
     }
 
     pub fn on_drop_handler(&mut self, handler: &'a mut DropHandler<'a, S>) -> &mut Self {

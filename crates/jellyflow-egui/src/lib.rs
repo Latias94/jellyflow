@@ -12,14 +12,15 @@ pub use canvas::{
     ExternalDragPayload, ExternalDrop, FlowCanvasResponse, FlowCanvasState, ViewportSettled,
 };
 pub use jellyflow::{
-    self, CanvasProfile, DropCommitOutcome, DropRequest, EmphasisMode, InputPreset, ToolMode,
-    ViewEdgeId,
+    self, CanvasProfile, DropCommitOutcome, DropRequest, EmphasisMode, InputPreset, RevealOptions,
+    RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy, ToolMode, ViewEdgeId,
 };
 pub use node::{
-    DragPreviewHandler, DropHandler, EdgeHalo, EdgeHoverActionContext, EdgeLabelContext,
-    EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks,
-    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapStyleResolver, NodeHoverChromeContext,
-    NodeRenderContext, NodeRenderer, ScreenOverlay, SelectionOverlayContext, StrokeCap,
+    CanvasLayerPainter, CanvasPaintContext, CanvasPaintLayer, DragPreviewHandler, DropHandler,
+    EdgeHalo, EdgeHoverActionContext, EdgeLabelContext, EdgeSpliceResolver, EdgeStyle,
+    EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks, MiniMapNodeStyle, MiniMapNodeTarget,
+    MiniMapStyleResolver, NodeHoverChromeContext, NodeRenderContext, NodeRenderer, ScreenOverlay,
+    SelectionOverlayContext, StrokeCap,
 };
 pub use theme::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,
