@@ -214,7 +214,7 @@ fn tint(c: Color32, f: f32) -> Color32 {
 
 type Document = Graph<Card, EdgeStyle>;
 type Store = GraphStore<Card, EdgeStyle>;
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Card {
     title: &'static str,
     detail: String,
@@ -272,10 +272,11 @@ fn bounds(node: &Node<Card>) -> CanvasRect {
 type CardRenderer = fn(&mut Ui, &mut NodeRenderContext<'_>, &Node<Card>, Rect, f32);
 type Ornament = fn(&Painter, &Store, &NodeAdornmentContext, &mut NodeAdornments<'_>);
 
-#[derive(Clone, Copy)]
 enum Hud {
     Scorecard,
-    Scrubber,
+    Scrubber {
+        drag_start: Option<jellyflow::ViewportTransform>,
+    },
 }
 
 struct Diagram {
@@ -337,10 +338,10 @@ impl Diagram {
         if let Some(prepare) = self.prepare.take() {
             prepare(self, ui.painter());
         }
-        let hud = self.hud.map(|kind| {
+        let hud = self.hud.as_mut().map(|kind| {
             let width: f32 = match kind {
                 Hud::Scorecard => 392.,
-                Hud::Scrubber => 620.,
+                Hud::Scrubber { .. } => 620.,
             };
             let rect = Rect::from_center_size(
                 egui::pos2(available.x * 0.5, available.y - 34.),
@@ -371,7 +372,7 @@ impl Diagram {
                 self.fit = false;
             }
         }
-        let mut edit = false;
+        let mut edit = None;
         let mut draw = |ui: &mut Ui, store: &Store, nc: &mut NodeRenderContext<'_>| {
             let node = &store.graph().nodes[&nc.id()];
             nc.set_accessible_label(node.data.title);
@@ -385,8 +386,8 @@ impl Diagram {
                 ui.set_opacity(0.32);
             }
             (self.render)(ui, nc, node, rect, z);
-            if node.kind == "report" && !ui.is_sizing_pass() {
-                edit |= tree::edit_button(ui, nc, rect);
+            if node.kind == "report" && !ui.is_sizing_pass() && tree::edit_button(ui, nc, rect) {
+                edit = Some(nc.id());
             }
             let p = ui.painter();
             if !node.is_container && (nc.item.selected || nc.item.hovered) {
@@ -465,7 +466,9 @@ impl Diagram {
             surface(ui.painter(), r, 1., SLATE, false);
             match kind {
                 Hud::Scorecard => argument::scorecard(ui, r),
-                Hud::Scrubber => timeline::scrubber(ui, r, &mut self.canvas, size),
+                Hud::Scrubber { drag_start } => {
+                    timeline::scrubber(ui, r, &mut self.canvas, size, drag_start)
+                }
             }
         }
         if self.excerpt.is_some() {

@@ -632,6 +632,9 @@ fn render_adornments(
         .font_weight(FontWeight::BOLD)
         .shadow_xs();
     let (placement, layer, interactive, element) = if item.has_branch_children || item.collapsed {
+        if !item.accepts_canonical_measurement() {
+            return Vec::new();
+        }
         (
             AdornmentPlacement::right_center(),
             NodeLayer::Foreground,
@@ -870,6 +873,12 @@ impl Research {
             }
             canvas
         });
+        if kind == ExtractionTree {
+            cx.observe_in(&store, window, |this, _, window, cx| {
+                tree::reconcile_editor(this, window, cx);
+            })
+            .detach();
+        }
         cx.subscribe_in(&canvas, window, |this, _, event, window, cx| match event {
             FlowCanvasEvent::Engine(CanvasEvent::NodeAdornmentClicked {
                 node,
@@ -899,8 +908,11 @@ impl Research {
                 tree::reflow(this, window, cx);
                 cx.notify();
             }
-            FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { .. })
-            | FlowCanvasEvent::GraphMutated => cx.notify(),
+            FlowCanvasEvent::GraphMutated => {
+                tree::reconcile_editor(this, window, cx);
+                cx.notify();
+            }
+            FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { .. }) => cx.notify(),
             _ => {}
         })
         .detach();
@@ -1536,6 +1548,16 @@ mod tests {
             .find(|item| item.id == id)
             .unwrap();
         assert!(item.collapsed);
+        for lod in [jellyflow::NodeLod::Compact, jellyflow::NodeLod::Overview] {
+            let mut preview = *item;
+            preview.lod = lod;
+            assert!(
+                render_adornments(&parent.data, &preview, frame.viewport.zoom, None).is_empty()
+            );
+        }
+        let mut moving = *item;
+        moving.moving = true;
+        assert!(render_adornments(&parent.data, &moving, frame.viewport.zoom, None).is_empty());
         let badges = render_adornments(
             &store.graph().nodes[&id].data,
             item,

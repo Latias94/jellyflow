@@ -261,6 +261,10 @@ impl StudyStore {
 }
 
 impl GraphSource for StudyStore {
+    fn instance_id(&self) -> Option<u64> {
+        self.document.instance_id()
+    }
+
     fn index_capabilities(&self) -> GraphIndexCapabilities {
         self.document.index_capabilities()
     }
@@ -347,6 +351,22 @@ impl GraphCommandTarget for StudyStore {
 
     fn redo(&mut self) -> bool {
         self.document_mut().redo()
+    }
+
+    fn has_graph_clipboard(&self) -> bool {
+        self.document.has_graph_clipboard()
+    }
+
+    fn cut_selection(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+        self.document.cut_selection(batch)
+    }
+
+    fn duplicate_selection_outcome(
+        &mut self,
+        nodes: &[NodeId],
+        offset: CanvasPoint,
+    ) -> PasteOutcome {
+        self.document.duplicate_selection_outcome(nodes, offset)
     }
 
     fn copy_selection(&mut self, nodes: &[NodeId]) -> bool {

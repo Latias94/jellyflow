@@ -20,8 +20,8 @@ use jellyflow::{
     CanvasRect, CanvasSize, CanvasView, ContextMenuRequest, DropCommitOutcome, DropIntent,
     DropMergeMode, DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
     GraphChange, GraphPolicy, GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod,
-    NodeSizing, TextDragPolicy, ViewInsets, ViewRect, ViewSize, ViewportBookmark,
-    ViewportTransition,
+    NodeSizing, RevealOptions, RevealRestore, TextDragPolicy, ViewInsets, ViewRect, ViewSize,
+    ViewportBookmark, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
@@ -227,6 +227,7 @@ pub struct StudyScene {
     pub(crate) palette: shared::PaletteCache,
     topics: bool,
     viewport_size: ViewSize,
+    reveal_return: Option<RevealRestore>,
     pending_rename: Option<NodeId>,
     theme_layout_pending: bool,
     pub layout_mode: StudyLayoutMode,
@@ -293,6 +294,7 @@ impl StudyScene {
             theme_layout_pending: false,
             palette: Default::default(),
             viewport_size: ViewSize::default(),
+            reveal_return: None,
             pending_rename: None,
             layout_mode: StudyLayoutMode::Bilateral,
             search_query: String::new(),
@@ -467,6 +469,18 @@ impl StudyScene {
     }
 
     fn reveal_node(&mut self, node: NodeId, editing: bool) {
+        if !self.topics && !editing {
+            if let Some(plan) = self.canvas.reveal_node(
+                &self.store,
+                node,
+                RevealOptions::default(),
+                Some(ViewportTransition::FAST),
+            ) && (plan.moved || !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root)
+            {
+                self.reveal_return = Some(plan.restore);
+            }
+            return;
+        }
         let engine = &self.canvas.engine;
         let Some(rect) = engine.view().node_rect(&self.store, node) else {
             return;
@@ -746,11 +760,12 @@ impl StudyScene {
             && self.canvas.editing_node().is_none()
             && self.context_menu.is_none()
             && self.canvas.active_external_drag().is_none()
-            && self.canvas.can_navigate_back()
+            && self.reveal_return.is_some()
             && ctx.memory(|m| m.focused().is_none() || m.has_focus(ui.next_auto_id()))
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            && let Some(restore) = self.reveal_return.take()
         {
-            self.canvas.navigate_back(None);
+            self.canvas.restore_reveal(&self.store, &restore, None);
         }
         let composing = self.handle_keys(ctx, ui.next_auto_id());
         let drop_target = if self.canvas.engine.captured_button().is_some()
