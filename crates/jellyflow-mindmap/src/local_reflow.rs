@@ -1,6 +1,6 @@
 //! Single-card reflow on the authored tree. All speculative translations stay
 //! here until the complete set of rounded canvas positions passes clearance checks.
-use crate::{MindmapLayoutStrategy, MindmapPolicy};
+use crate::{MindmapCommand, MindmapLayoutStrategy, MindmapPolicy};
 use jellyflow::{
     BranchAxis, BranchLayoutMode as Mode, BranchSide, CanvasPoint, CanvasRect, GraphSource,
     NodeExtent, NodeId, model::normalized_origin,
@@ -69,8 +69,18 @@ pub(crate) fn placements(
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     root: NodeId,
-    target: NodeId,
+    anchor: NodeId,
+    command: &MindmapCommand,
 ) -> Option<Vec<(NodeId, CanvasPoint)>> {
+    let target = match command {
+        MindmapCommand::ReflowOnSizeChange { changed_nodes, .. } if changed_nodes == &[anchor] => {
+            anchor
+        }
+        MindmapCommand::InsertChild { new_node, .. }
+        | MindmapCommand::InsertSibling { new_node, .. } => new_node.id,
+        _ => return None,
+    };
+    let inserting = target != anchor;
     let gap = policy.spacing.nodesep;
     let rank_gap = policy.spacing.ranksep;
     if policy.layout_strategy != MindmapLayoutStrategy::Tree
@@ -143,13 +153,17 @@ pub(crate) fn placements(
                     match node.branch_side {
                         BranchSide::Left => true,
                         BranchSide::Right => false,
+                        // The full solver owns the load calculation for undecided wings.
+                        BranchSide::Auto if inserting => return None,
                         BranchSide::Auto => card.end().x <= owner.start().x,
                     }
                 } else {
                     owner.reverse
                 };
             }
-            card.clear_parent(owner, owner.id == target, rank_gap)?;
+            if !inserting || id != target {
+                card.clear_parent(owner, owner.id == target, rank_gap)?;
+            }
         }
         cards.push(card);
         let first = pending.len();
@@ -160,13 +174,69 @@ pub(crate) fn placements(
         let p = cards[i].parent?;
         cards[p].subtree_end = cards[p].subtree_end.max(cards[i].subtree_end);
     }
-    push_siblings(&mut cards, focus?, gap, outline)?;
+    let focus = focus?;
+    let pinned = if inserting {
+        let index = cards.iter().position(|c| c.id == anchor)?;
+        insert_card(&mut cards, focus, index, outline, policy)?;
+        Some((index, cards[index].pos))
+    } else {
+        None
+    };
+    push_siblings(&mut cards, focus, gap, outline)?;
+    if pinned.is_some_and(|(index, pos)| cards[index].pos != pos) {
+        return None;
+    }
     Some(
         cards
             .into_iter()
             .map(|c| (c.id, orient(c.pos, transpose)))
             .collect(),
     )
+}
+
+// The draft supplies the final document slot but the new card still has its
+// parent's position. Seed it before computing depth bands and testing clearance.
+fn insert_card(
+    cards: &mut [Card],
+    focus: usize,
+    anchor: usize,
+    outline: bool,
+    policy: &MindmapPolicy,
+) -> Option<()> {
+    let card = &cards[focus];
+    let p = card.parent?;
+    let parent = &cards[p];
+    let gap = policy.spacing.nodesep;
+    let rank = policy.spacing.ranksep;
+    let x = if outline {
+        parent.start().x + rank
+    } else if card.reverse {
+        parent.start().x - rank - card.size.x
+    } else {
+        parent.end().x + rank
+    };
+    let peer = |c: &Card| c.parent == Some(p) && c.reverse == card.reverse;
+    if anchor != p && !peer(&cards[anchor]) {
+        // Explicit cross-wing insertion needs a fresh wing layout.
+        return None;
+    }
+    let y = if focus < anchor {
+        cards[anchor].start().y - gap - card.size.y
+    } else if outline {
+        cards[focus - 1].end().y + gap
+    } else if let Some(prev) = cards[..focus].iter().rfind(|c| peer(c)) {
+        prev.end().y + gap
+    } else if let Some(next) = cards[focus + 1..].iter().find(|c| peer(c)) {
+        next.start().y - gap - card.size.y
+    } else {
+        parent.start().y + (parent.size.y - card.size.y) * 0.5
+    };
+    cards[focus].pos = CanvasPoint::new(x, y) + card.inset;
+    if !outline {
+        let (previous, rest) = cards.split_at_mut(focus);
+        rest[0].clear_parent(&previous[p], false, rank)?;
+    }
+    Some(())
 }
 
 // Split depth at actual rectangle edges. A band sees exactly the cards whose

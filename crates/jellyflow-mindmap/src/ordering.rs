@@ -1,7 +1,7 @@
-use crate::{MindmapError, MindmapPolicy};
+use crate::{MindmapError, MindmapPolicy, PendingNodeSpec};
 use jellyflow::{
-    BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, CanvasView, GraphSource,
-    NodeFacts, NodeId, StoreError,
+    BranchAxis, BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, CanvasView,
+    GraphSource, NodeFacts, NodeId, StoreError,
 };
 use jellyflow_layout::LayoutGeometry;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -249,11 +249,62 @@ pub(crate) fn selected_roots(
     source: &dyn GraphSource,
     nodes: &[NodeId],
 ) -> Result<Vec<NodeId>, MindmapError> {
-    let set: FxHashSet<_> = nodes.iter().copied().collect();
+    let mut ordered = top_level(source, nodes.iter().copied(), |n| {
+        Ok((n.branch_parent, n.sibling_order, n.id))
+    })?;
+    ordered.sort_unstable();
+    Ok(ordered.into_iter().map(|(_, _, id)| id).collect())
+}
+
+pub(crate) fn wrap_roots<S: GraphSource + ?Sized>(
+    source: &S,
+    targets: impl IntoIterator<Item = NodeId>,
+    parent: &PendingNodeSpec,
+    mode: Mode,
+) -> Result<Vec<NodeId>, MindmapError> {
+    if source.node(parent.id).is_some() {
+        return Err(StoreError::DuplicateNode(parent.id).into());
+    }
+    if parent.branch_summary.is_some() {
+        return Err(MindmapError::Invalid(
+            "a wrapping parent cannot be a summary",
+        ));
+    }
+    let horizontal = mode.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
+    let mut ordered = top_level(source, targets, |n| {
+        if n.is_container || n.branch_summary.is_some() || n.hidden {
+            return Err(MindmapError::Invalid("expected visible, ordinary cards"));
+        }
+        let (x, y) = (n.pos.x, n.pos.y);
+        Ok(if horizontal {
+            (x, y, n.id)
+        } else {
+            (y, x, n.id)
+        })
+    })?;
+    if ordered.is_empty() {
+        return Err(MindmapError::Invalid("wrapping requires at least one card"));
+    }
+    ordered.sort_unstable_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then(a.1.total_cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    Ok(ordered.into_iter().map(|(_, _, id)| id).collect())
+}
+
+fn top_level<S: GraphSource + ?Sized, T>(
+    source: &S,
+    nodes: impl IntoIterator<Item = NodeId>,
+    key: impl Fn(&NodeFacts<'_>) -> Result<T, MindmapError>,
+) -> Result<Vec<T>, MindmapError> {
+    let set: FxHashSet<_> = nodes.into_iter().collect();
     let mut ordered = vec![];
     let mut covered = FxHashMap::default();
     for &id in &set {
         let n = facts(source, id)?;
+        // Validate even cards covered by another selected ancestor.
+        let item = key(&n)?;
         let mut next = n.hierarchy_parent();
         let mut path = Vec::new();
         let mut seen = FxHashSet::default();
@@ -274,11 +325,10 @@ pub(crate) fn selected_roots(
             covered.insert(parent, selected);
         }
         if !selected {
-            ordered.push((n.branch_parent, n.sibling_order, id));
+            ordered.push(item);
         }
     }
-    ordered.sort_unstable();
-    Ok(ordered.into_iter().map(|(_, _, id)| id).collect())
+    Ok(ordered)
 }
 pub(crate) fn descendants<S: GraphSource + ?Sized>(source: &S, roots: &[NodeId]) -> Vec<NodeId> {
     walk_descendants(source, roots, true)

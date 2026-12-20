@@ -111,7 +111,7 @@ pub fn plan_ghost_slot(
         external.then(|| "preview".into()),
         ChangeBatch::default(),
     ));
-    let (draft, mut plan) = prepare(source, policy, &geometry, scratch, &command).ok()?;
+    let (mut draft, mut plan) = prepare(source, policy, &geometry, scratch, &command).ok()?;
     // The destination is visible, so only its own fold can hide newly attached children.
     if view.is_collapsed(target) {
         let visible = geometry.visible_nodes.as_mut()?;
@@ -125,7 +125,7 @@ pub fn plan_ghost_slot(
         .get(hovered)
         .ok()?
         .mode;
-    finish(&draft, &local, geometry, scratch, &command, &mut plan).ok()?;
+    finish(&mut draft, &local, geometry, scratch, &command, &mut plan).ok()?;
     if external {
         plan.preview_positions.remove(&moving[0]);
     }

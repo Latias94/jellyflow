@@ -34,7 +34,7 @@ pub enum ReflowAnchorPolicy {
     KeepRoot,
     /// Pin the command's focal node, falling back to the first resized card.
     KeepEditedNode,
-    /// Pin the focal node and consume sibling slack on eligible single-card resizes.
+    /// Pin the focal node and consume sibling slack on eligible single-card resizes and inserts.
     LocalSlackFirst,
 }
 

@@ -27,15 +27,11 @@ fn round_trip(
 ) -> MindmapPlan {
     let before = s.graph().clone();
     let expected = preview(s, p, sizes, cmd);
-    let (actual, outcome) = apply_mindmap_command_with_plan(
-        s,
-        p,
-        sizes,
-        &mut LayoutScratch::default(),
-        cmd,
-        |_| unreachable!(),
-    )
-    .unwrap();
+    let (actual, outcome) =
+        apply_mindmap_command_with_plan(s, p, sizes, &mut LayoutScratch::default(), cmd, |_| {
+            Node::new("topic", CanvasPoint::default(), ())
+        })
+        .unwrap();
     assert_eq!(actual, expected);
     for (&node, &position) in &actual.preview_positions {
         assert_eq!(s.node(node).unwrap().pos, position);
@@ -50,6 +46,360 @@ fn round_trip(
         assert_eq!(s.graph(), &after);
     }
     actual
+}
+
+fn placed(i: u64, parent: u64, x: f32, y: f32) -> Node {
+    let mut node = card(i, parent, Auto);
+    node.pos = CanvasPoint::new(x, y);
+    node
+}
+
+fn fixed_spec(i: u64) -> PendingNodeSpec {
+    let mut node = spec(i);
+    node.sizing = NodeSizing::fixed_size(node.size_hint);
+    node
+}
+
+#[test]
+fn r03_wrap_freeform_cards_preserves_the_image_and_round_trips_once() {
+    let mut image = placed(3, 0, 800.25, 65.5);
+    image.kind = "image".into();
+    let mut s = GraphStore::new(graph([
+        placed(1, 0, 400., 300.).with_branch_offset(CanvasPoint::new(24., 42.)),
+        placed(2, 0, 450., 100.),
+        image.clone(),
+    ]));
+    let before = s.graph().clone();
+    let mut parent = fixed_spec(4);
+    parent.origin = (0.5, 0.5);
+    let cmd = Cmd::wrap_selection(&s, [id(1), id(2), id(1)], parent, None).unwrap();
+    assert!(matches!(&cmd, Cmd::WrapSelection { targets, .. } if targets == &[id(2), id(1)]));
+    let plan = check(&mut s, cmd);
+    assert_eq!(plan.affected_roots, [id(4)]);
+    assert_eq!(plan.anchor_node, Some(id(4)));
+    assert_eq!(plan.edit_target, Some(id(4)));
+    assert_eq!(plan.next_selection, Some(vec![id(4)]));
+    assert!(!plan.preview_positions.contains_key(&id(3)));
+    assert_eq!(s.graph().nodes[&id(3)], image);
+    assert_eq!(pos(&s, 4), CanvasPoint::new(264., 240.));
+    assert_eq!(children(&s, 4), [id(2), id(1)]);
+    for (i, order) in [(2, 0), (1, 10)] {
+        let n = s.node(id(i)).unwrap();
+        assert_eq!(n.branch_parent, Some(id(4)));
+        assert_eq!(n.branch_side, Right);
+        assert_eq!(n.branch_offset, CanvasPoint::default());
+        assert_eq!(n.sibling_order, order);
+    }
+    assert!(pos(&s, 2).y < pos(&s, 1).y);
+    check_board(&s);
+    let after = s.graph().clone();
+    undo(&mut s, &before);
+    assert!(!s.undo());
+    assert!(s.redo());
+    assert_eq!(s.graph(), &after);
+}
+
+fn check_board(s: &GraphStore) {
+    for (i, a) in s.graph().nodes.values().enumerate() {
+        for b in s.graph().nodes.values().skip(i + 1) {
+            let rect =
+                |n: &Node| n.rect_with_fallback(None, MindmapPolicy::default().default_card_size);
+            assert!(
+                !rect(a).intersects(rect(b)),
+                "{:?} overlaps {:?}",
+                rect(a),
+                rect(b)
+            );
+        }
+    }
+}
+
+#[test]
+fn wrapping_rechecks_raw_commands_and_keeps_selected_subtrees_intact() {
+    let mut s = GraphStore::new(graph([
+        placed(1, 0, 0., 0.),
+        placed(2, 1, 186., 0.),
+        placed(3, 2, 372., 0.),
+        placed(4, 1, 186., 300.),
+        placed(5, 0, 900., 0.),
+    ]));
+    let targets = [id(3), id(2), id(3)];
+    assert!(
+        matches!(Cmd::wrap_selection(&s, targets, fixed_spec(6), Some(Left)),
+        Some(Cmd::WrapSelection { targets, .. }) if targets == [id(2)])
+    );
+    let cmd = Cmd::WrapSelection {
+        targets: targets.to_vec(),
+        parent: fixed_spec(6),
+        side: Some(Left),
+    };
+    let plan = round_trip(&mut s, &MindmapPolicy::default(), &Default::default(), &cmd);
+    assert_eq!(plan.affected_roots, [id(1), id(6)]);
+    assert_eq!(children(&s, 6), [id(2)]);
+    assert_eq!(children(&s, 2), [id(3)]);
+    assert_eq!(children(&s, 1), [id(4)]);
+    assert_eq!(pos(&s, 4).y, 0.);
+    assert_eq!(pos(&s, 5), CanvasPoint::new(900., 0.));
+    assert!(s.node(id(2)).unwrap().branch_side_locked);
+    assert!(pos(&s, 6).x > pos(&s, 2).x);
+    check_board(&s);
+}
+
+#[test]
+fn wrapping_rejects_invalid_targets_and_parent_identity_even_when_covered() {
+    let mut frame = card(4, 0, Auto);
+    frame.is_container = true;
+    let summary = BranchSummary::new(id(1), [id(2)]);
+    let s = GraphStore::new(graph([
+        card(1, 0, Auto),
+        card(2, 1, Right),
+        card(3, 0, Auto).with_branch_summary(summary.clone()),
+        frame,
+    ]));
+    for (targets, parent) in [
+        (vec![], spec(6)),
+        (vec![id(1), id(3)], spec(6)),
+        (vec![id(2), id(4)], spec(6)),
+        (vec![id(1), id(99)], spec(6)),
+        (vec![id(1)], spec(2)),
+        (vec![id(1)], spec(6).with_branch_summary(summary)),
+    ] {
+        assert!(Cmd::wrap_selection(&s, targets.iter().copied(), parent.clone(), None).is_none());
+        let cmd = Cmd::WrapSelection {
+            targets,
+            parent,
+            side: None,
+        };
+        assert!(
+            plan_mindmap_command(
+                &s,
+                &Default::default(),
+                &Default::default(),
+                &mut Default::default(),
+                &cmd
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn wrap_breaks_visual_ties_by_coordinate_then_id_and_rejects_cyclic_sources() {
+    let mut g = graph([
+        placed(1, 0, 300., 100.),
+        placed(2, 0, 100., 100.),
+        placed(3, 0, 100., 100.),
+    ]);
+    for selection in [[1, 2, 3], [3, 1, 2]] {
+        let cmd = Cmd::wrap_selection(&g, selection.map(id), spec(4), None).unwrap();
+        assert!(
+            matches!(cmd, Cmd::WrapSelection { targets, .. } if targets == [id(2), id(3), id(1)])
+        );
+    }
+    g.nodes.get_mut(&id(1)).unwrap().branch_parent = Some(id(2));
+    g.nodes.get_mut(&id(2)).unwrap().branch_parent = Some(id(1));
+    assert!(Cmd::wrap_selection(&g, [id(1), id(2)], spec(4), None).is_none());
+}
+
+#[test]
+fn wrapping_uses_live_vertical_order_and_measured_bounds() {
+    for mode in [Mode::TopDown, Mode::BottomUp] {
+        let mut a = placed(1, 0, 400., 40.).with_sizing(NodeSizing::auto());
+        a.origin = (0.5, 0.5);
+        let mut s = GraphStore::new(graph([a, placed(2, 0, 100., 180.)]));
+        let mut sizes = LayoutGeometry::default();
+        sizes.node_sizes.insert(id(1), CanvasSize::new(140., 80.));
+        let cmd = Cmd::wrap_selection(&s, [id(1), id(2)], fixed_spec(3), None).unwrap();
+        let plan = round_trip(&mut s, &policy(mode), &sizes, &cmd);
+        assert_eq!(children(&s, 3), [id(2), id(1)]);
+        assert!(pos(&s, 2).x < pos(&s, 1).x);
+        let y = if mode == Mode::TopDown { -166. } else { 346. };
+        assert_eq!(pos(&s, 3), CanvasPoint::new(235., y));
+        check_clearance(&s, &plan, &sizes, 34.);
+    }
+}
+
+#[test]
+fn wrap_clears_an_occupied_parent_slot_without_moving_freeform_neighbors() {
+    let mut s = GraphStore::new(graph([
+        placed(1, 0, 186., 0.),
+        placed(2, 0, 186., 114.),
+        placed(3, 0, 0., 57.),
+        placed(4, 0, 0., 180.),
+    ]));
+    let cmd = Cmd::wrap_selection(&s, [id(2), id(1)], fixed_spec(5), None).unwrap();
+    let plan = round_trip(&mut s, &policy(Mode::Right), &Default::default(), &cmd);
+    assert_eq!(plan.affected_roots, [id(5)]);
+    assert_eq!(pos(&s, 3), CanvasPoint::new(0., 57.));
+    assert_eq!(pos(&s, 4), CanvasPoint::new(0., 180.));
+    assert!(pos(&s, 5).y < 0.);
+    check_board(&s);
+}
+
+fn insert_board(y: f32) -> GraphStore {
+    GraphStore::new(graph([
+        placed(1, 0, 0., 200.),
+        placed(2, 1, 186., 80.),
+        placed(3, 2, 372., 0.),
+        placed(4, 2, 372., y),
+        placed(5, 4, 558., y),
+        placed(6, 1, 186., 520.),
+        placed(7, 6, 372., 520.),
+    ]))
+}
+
+#[test]
+fn inserts_consume_only_missing_slack_and_leave_the_other_branch_stationary() {
+    let p = policy(Mode::Right);
+    for (cmd, y, expected, push) in [
+        (
+            Cmd::InsertChild {
+                parent: id(2),
+                new_node: fixed_spec(8),
+                side: None,
+            },
+            160.,
+            274.,
+            0.,
+        ),
+        (
+            Cmd::InsertSibling {
+                anchor: id(3),
+                position: SiblingPosition::After,
+                new_node: fixed_spec(8),
+                side: None,
+            },
+            240.,
+            114.,
+            0.,
+        ),
+        (
+            Cmd::InsertSibling {
+                anchor: id(4),
+                position: SiblingPosition::Before,
+                new_node: fixed_spec(8),
+                side: None,
+            },
+            240.,
+            126.,
+            0.,
+        ),
+        (
+            Cmd::InsertSibling {
+                anchor: id(3),
+                position: SiblingPosition::After,
+                new_node: fixed_spec(8),
+                side: None,
+            },
+            160.,
+            114.,
+            68.,
+        ),
+    ] {
+        let mut s = insert_board(y);
+        let before = GraphStore::new(s.graph().clone());
+        let plan = round_trip(&mut s, &p, &Default::default(), &cmd);
+        let impact = plan.reflow_impact(&before);
+        assert!(impact.used_local_slack);
+        assert_eq!(impact.focal_displacement_px, 0.);
+        assert_eq!(impact.moved_unrelated_nodes, 0);
+        assert_eq!(impact.moved_nodes, if push > 0. { 2 } else { 0 });
+        assert_eq!(pos(&s, 8), CanvasPoint::new(372., expected));
+        for i in 1..=7 {
+            let dy = if matches!(i, 4 | 5) { push } else { 0. };
+            assert_eq!(pos(&s, i), pos(&before, i) + CanvasPoint::new(0., dy));
+        }
+        check_clearance(&s, &plan, &Default::default(), p.spacing.nodesep);
+    }
+}
+
+#[test]
+fn first_child_uses_pending_measurement_origin_and_resolved_growth_direction() {
+    for (mode, center) in [
+        (Mode::Right, (216., 40.)),
+        (Mode::Left, (-116., 40.)),
+        (Mode::TopDown, (50., 186.)),
+        (Mode::BottomUp, (50., -106.)),
+        (Mode::IndentOutline, (116., 134.)),
+        (Mode::Bilateral, (-116., 40.)),
+    ] {
+        let mut s = GraphStore::new(graph([placed(1, 0, 0., 0.)]));
+        let mut new_node = PendingNodeSpec::new(id(2), CanvasSize::new(60., 40.));
+        new_node.origin = (0.5, 0.5);
+        let cmd = Cmd::InsertChild {
+            parent: id(1),
+            new_node,
+            side: (mode == Mode::Bilateral).then_some(Left),
+        };
+        let plan = round_trip(&mut s, &policy(mode), &Default::default(), &cmd);
+        assert!(plan.used_local_slack, "{mode:?}");
+        assert_eq!(plan.displaced_nodes, 0);
+        assert_eq!(pos(&s, 2), CanvasPoint::new(center.0, center.1));
+    }
+}
+
+#[test]
+fn constrained_inserts_match_the_full_anchored_solver() {
+    for case in [
+        "before",
+        "summary",
+        "container",
+        "radial",
+        "balance",
+        "scope",
+    ] {
+        let mut p = policy(Mode::Right);
+        let mut g = insert_board(114.).graph().clone();
+        let mut cmd = Cmd::InsertChild {
+            parent: id(2),
+            new_node: fixed_spec(8),
+            side: None,
+        };
+        match case {
+            "before" => {
+                cmd = Cmd::InsertSibling {
+                    anchor: id(4),
+                    position: SiblingPosition::Before,
+                    new_node: fixed_spec(8),
+                    side: None,
+                }
+            }
+            "summary" => {
+                g.add_node(
+                    card(9, 0, Auto).with_branch_summary(BranchSummary::new(id(2), [id(3), id(4)])),
+                );
+            }
+            "container" => {
+                let mut frame = card(9, 0, Auto);
+                frame.is_container = true;
+                g.add_node(frame);
+                g.nodes.get_mut(&id(3)).unwrap().container = Some(id(9));
+            }
+            "radial" => p.layout_strategy = MindmapLayoutStrategy::Radial(Default::default()),
+            "balance" => {
+                p.default_layout = Mode::Bilateral;
+                cmd = Cmd::InsertChild {
+                    parent: id(1),
+                    new_node: fixed_spec(8),
+                    side: None,
+                };
+            }
+            "scope" => p.reflow_scope = ReflowScopePolicy::FullTree,
+            _ => unreachable!(),
+        }
+        let mut s = GraphStore::new(g);
+        let full = preview(
+            &s,
+            &p.clone().with_reflow_anchor(KeepEditedNode),
+            &Default::default(),
+            &cmd,
+        );
+        let plan = round_trip(&mut s, &p, &Default::default(), &cmd);
+        assert!(!plan.used_local_slack, "{case}");
+        assert_eq!(plan, full);
+        assert_eq!(plan.anchor_world_delta, CanvasPoint::default());
+        check_clearance(&s, &plan, &Default::default(), 0.);
+    }
 }
 
 fn check_clearance(s: &GraphStore, plan: &MindmapPlan, sizes: &LayoutGeometry, gap: f32) {
