@@ -581,15 +581,15 @@ fn missing_branch_roots_are_charged_once_and_before_lookup() {
 #[test]
 fn non_hierarchical_algorithms_keep_branch_scope_local() {
     let (graph, [_, _, a, _, _]) = summary_group();
-    for request in [
-        LayoutRequest::freeform(),
-        #[cfg(feature = "shoal")]
-        LayoutRequest::grid(),
-        #[cfg(feature = "shoal")]
-        LayoutRequest::shoal(),
-    ] {
+    let assert_local = |request: LayoutRequest| {
         let result = layout(&graph, &request.with_scope(LayoutScope::Branches(vec![a]))).unwrap();
         assert_eq!(result.nodes.iter().map(|n| n.node).collect::<Vec<_>>(), [a]);
+    };
+    assert_local(LayoutRequest::freeform());
+    #[cfg(feature = "shoal")]
+    {
+        assert_local(LayoutRequest::grid());
+        assert_local(LayoutRequest::shoal());
     }
 }
 
