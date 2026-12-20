@@ -289,6 +289,19 @@ fn tracked_ports_flush_distinct_vertical_anchors_before_phase_b(cx: &mut TestApp
     });
     let top = top_geom.expect("top port measured");
     let bot = bot_geom.expect("bottom port measured");
+    vcx.read(|cx| {
+        for port in [top, bot] {
+            let anchor = port.anchor.point;
+            let pos = point(px(anchor.x), px(anchor.y));
+            assert_eq!(
+                canvas.read(cx).pick_detail(pos).unwrap().part,
+                jellyflow::CanvasPart::Port {
+                    node: node_id,
+                    port: port.id
+                }
+            );
+        }
+    });
     assert!(
         bot.anchor.point.y - top.anchor.point.y > 50.0,
         "stacked right-side ports must have distinct vertical anchors: top={:?}, bot={:?}",
@@ -2470,7 +2483,7 @@ fn viewport_settled_and_moving_signals_cover_pan_animation_wheel_debounce_and_do
     // 5. Wheel zoom burst debounces cleanly; unrelated hover does NOT fire settle early.
     let wheel = gpui::ScrollEvent {
         position: point(px(450.0), px(320.0)),
-        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+        delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
         modifiers: Modifiers::default(),
         touch_phase: gpui::TouchPhase::Moved,
         source: gpui::ScrollSource::default(),
@@ -2541,6 +2554,13 @@ fn custom_layers_project_world_geometry_inside_the_canvas_clip(cx: &mut TestAppC
     let observed = frames.clone();
     let painter: CanvasLayerPainter<GraphStore> = canvas_layer_painter(move |_, ctx, window, _| {
         assert_eq!(window.content_mask().bounds, ctx.bounds);
+        if ctx.layer == CanvasPaintLayer::AboveForeground {
+            let rect = CanvasRect::new(CanvasPoint::new(13., 8.), CanvasSize::new(7., 9.));
+            ctx.register_host_part(
+                jellyflow::HostPartId(42),
+                ctx.canvas_rect_to_window(rect).unwrap(),
+            );
+        }
         observed.borrow_mut().push(ctx.clone());
     });
     let canvas = cx.new(|cx| {
@@ -2552,6 +2572,19 @@ fn custom_layers_project_world_geometry_inside_the_canvas_clip(cx: &mut TestAppC
         canvas
     });
     let (_, mut vcx, _) = mount_with_side_pane(cx, canvas.clone());
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        assert!(c.pick_detail(point(px(10.), px(30.))).is_none());
+        let detail = c.pick_detail(point(px(130.), px(30.))).unwrap();
+        assert_eq!(
+            detail.part,
+            jellyflow::CanvasPart::Host(jellyflow::HostPartId(42))
+        );
+        assert_eq!(
+            detail.bounds.unwrap().origin,
+            jellyflow::ViewPoint::new(6., 26.)
+        );
+    });
     let painted = frames.take();
     assert!(!painted.is_empty());
     for pass in painted.chunks(3) {
@@ -3102,7 +3135,7 @@ mod wave2 {
             let origin = if entry == "input" {
                 vcx.simulate_event(gpui::ScrollEvent {
                     position: point(px(450.0), px(320.0)),
-                    delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+                    delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
                     modifiers: Modifiers::default(),
                     touch_phase: gpui::TouchPhase::Moved,
                     source: gpui::ScrollSource::default(),
@@ -4103,6 +4136,333 @@ mod measured_canvas {
     fn command(key: &str) -> Keystroke {
         secondary_keystroke(key, false)
     }
+    use jellyflow_gpui::{CanvasPart, HostPartId, RevealOutcome};
+
+    fn observe_events(
+        vcx: &mut VisualTestContext,
+        canvas: &Entity<FlowCanvas<GraphStore>>,
+    ) -> Rc<RefCell<Vec<FlowCanvasEvent>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        vcx.update(|_, cx| {
+            let events = events.clone();
+            cx.subscribe(canvas, move |_, event: &FlowCanvasEvent, _| {
+                events.borrow_mut().push(event.clone())
+            })
+            .detach();
+        });
+        events
+    }
+
+    #[gpui::test]
+    fn label_clicks_and_menus_preserve_the_measured_slot(cx: &mut TestAppContext) {
+        use jellyflow::{EdgeLabel, EdgeLabelPlacement};
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(Node::new("a", CanvasPoint::new(20., 100.), ()));
+        let b = graph.add_node(Node::new("b", CanvasPoint::new(640., 100.), ()));
+        let anchor = |x| EdgeLabelPlacement::canvas_point(CanvasPoint::new(x, 240.));
+        let edge = graph.add_edge(
+            Edge::between_nodes(a, b)
+                .with_label("first")
+                .with_label_placement(anchor(280.))
+                .with_extra_label(EdgeLabel::new("second").with_placement(anchor(480.))),
+        );
+        let source = cx.new(|_| GraphStore::new(graph));
+        let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
+            FlowCanvas::new(
+                "label-slots",
+                source,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_context_menu(true)
+            .with_edge_label_renderer(edge_label_renderer(|_, _, _, _| {
+                div().w(px(60.)).h(px(24.))
+            }))
+        });
+        let events = observe_events(&mut vcx, &canvas);
+        for (slot, x) in [300., 500.].into_iter().enumerate() {
+            let pos = point(px(x), px(240.));
+            let part = CanvasPart::EdgeLabel { edge, slot };
+            vcx.simulate_mouse_move(pos, None, Modifiers::default());
+            vcx.refresh().unwrap();
+            vcx.read(|cx| {
+                let c = canvas.read(cx);
+                assert_eq!(c.hovered_part(), Some(part));
+                let hit = c.pick_detail(pos).unwrap();
+                assert_eq!(hit.part, part);
+                assert_eq!(hit.bounds.unwrap().size.width, 60.);
+            });
+            events.borrow_mut().clear();
+            let mods = Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                vcx.simulate_click(pos, mods);
+                vcx.refresh().unwrap();
+            }
+            vcx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+            vcx.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+            let events = events.borrow();
+            let clicks: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    FlowCanvasEvent::EdgeLabelClicked {
+                        edge,
+                        slot,
+                        canvas_pos,
+                        modifiers,
+                    } => Some((*edge, *slot, *canvas_pos, modifiers.shift)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(clicks, [(edge, slot, CanvasPoint::new(x, 240.), true); 2]);
+            assert!(events.iter().any(|e| matches!(
+                e,
+                FlowCanvasEvent::EdgeLabelDoubleClicked { edge: id, slot: index, .. }
+                    if *id == edge && *index == slot
+            )));
+            assert!(events.iter().any(|e| matches!(
+                e,
+                FlowCanvasEvent::ContextMenu(request)
+                    if request.part == part && request.target == jellyflow::HitTarget::Edge(edge)
+            )));
+        }
+    }
+
+    #[gpui::test]
+    fn host_parts_share_frame_order_and_survive_press_redraw(cx: &mut TestAppContext) {
+        let mut graph: Graph = Graph::new();
+        let node = graph.add_node(
+            Node::new("card", CanvasPoint::new(100., 100.), ())
+                .with_sizing(NodeSizing::fixed(200., 100.)),
+        );
+        let source = cx.new(|_| GraphStore::new(graph));
+        let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
+            FlowCanvas::new(
+                "host-parts",
+                source,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_layer_painter(canvas_layer_painter(|_, ctx, _, _| {
+                let (id, x) = match ctx.layer {
+                    CanvasPaintLayer::AboveBackdrop => (HostPartId(10), 50.),
+                    CanvasPaintLayer::AboveForeground => (HostPartId(20), 200.),
+                    _ => return,
+                };
+                let rect = gpui::Bounds::new(
+                    ctx.bounds.origin + point(px(x), px(120.)),
+                    size(px(250.), px(60.)),
+                );
+                ctx.register_host_part(id, rect);
+            }))
+        });
+        let events = observe_events(&mut vcx, &canvas);
+        let at = |x| point(px(x), px(150.));
+        assert_eq!(
+            vcx.read(|cx| canvas.read(cx).pick_detail(at(150.)).unwrap().part),
+            CanvasPart::Node(node)
+        );
+        for (x, id) in [(75., HostPartId(10)), (250., HostPartId(20))] {
+            let pos = at(x);
+            vcx.simulate_mouse_move(pos, None, Modifiers::default());
+            vcx.refresh().unwrap();
+            vcx.read(|cx| {
+                let c = canvas.read(cx);
+                assert_eq!(c.hovered_part(), Some(CanvasPart::Host(id)));
+                assert_eq!(c.pick_detail(pos).unwrap().part, CanvasPart::Host(id));
+            });
+            events.borrow_mut().clear();
+            for _ in 0..2 {
+                vcx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+                vcx.refresh().unwrap();
+                vcx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+                vcx.refresh().unwrap();
+            }
+            let events = events.borrow();
+            let clicks = events.iter().filter(|e| {
+                matches!(
+                    e,
+                    FlowCanvasEvent::HostPartClicked { part, canvas_pos, .. }
+                        if *part == id && *canvas_pos == CanvasPoint::new(x, 150.)
+                )
+            });
+            assert_eq!(clicks.count(), 2);
+            assert!(events.iter().any(|e| matches!(
+                e, FlowCanvasEvent::HostPartDoubleClicked { part, .. } if *part == id
+            )));
+        }
+        vcx.update(|_, cx| canvas.update(cx, |c, cx| c.set_layer_painter(None, cx)));
+        vcx.refresh().unwrap();
+        vcx.read(|cx| {
+            let c = canvas.read(cx);
+            assert_eq!(
+                c.pick_detail(at(250.)).unwrap().part,
+                CanvasPart::Node(node)
+            );
+            assert_ne!(c.hovered_part(), Some(CanvasPart::Host(HostPartId(20))));
+        });
+    }
+
+    #[gpui::test]
+    fn wheel_sources_keep_the_start_owner_until_end_or_blur(cx: &mut TestAppContext) {
+        use gpui::{
+            ScrollDelta, ScrollEvent,
+            TouchPhase::{Ended, Moved, Started},
+        };
+        use jellyflow::{ViewPoint, ViewRect, ViewSize};
+        let source: Entity<GraphStore> = cx.new(|_| GraphStore::new(Graph::new()));
+        let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
+            let mut profile = jellyflow::CanvasProfile::default();
+            profile.camera.wheel_zoom_smoothing_secs = 0.;
+            FlowCanvas::new("wheel", source, node_renderer(|_, _, _, _| div()), cx)
+                .with_profile(profile)
+        });
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.focus(&canvas.read(cx).focus_handle(cx), cx);
+            canvas.update(cx, |c, cx| {
+                c.set_occluders(
+                    vec![ViewRect::new(
+                        ViewPoint::default(),
+                        ViewSize::new(160., 400.),
+                    )],
+                    cx,
+                )
+            });
+        });
+        vcx.refresh().unwrap();
+        let panel = point(px(60.), px(150.));
+        let free = point(px(300.), px(150.));
+        let wheel = |position, touch_phase, delta| ScrollEvent {
+            position,
+            touch_phase,
+            delta,
+            modifiers: Modifiers::default(),
+            source: gpui::ScrollSource::default(),
+        };
+        let pixels = |y| ScrollDelta::Pixels(point(px(0.), px(y)));
+        let viewport = |vcx: &VisualTestContext| vcx.read(|cx| canvas.read(cx).viewport());
+        let initial = viewport(&vcx);
+        vcx.simulate_event(wheel(panel, Started, pixels(0.)));
+        vcx.simulate_event(wheel(free, Moved, pixels(10.)));
+        assert_eq!(viewport(&vcx), initial);
+        vcx.simulate_event(wheel(free, Ended, pixels(0.)));
+        vcx.simulate_event(wheel(free, Started, pixels(10.)));
+        vcx.simulate_event(wheel(panel, Moved, pixels(15.)));
+        assert_eq!(viewport(&vcx).pan.y, 25.);
+        assert_eq!(viewport(&vcx).zoom, initial.zoom);
+        vcx.simulate_event(wheel(panel, Ended, pixels(0.)));
+        vcx.simulate_event(wheel(panel, Moved, pixels(10.)));
+        assert_eq!(viewport(&vcx).pan.y, 25.);
+        vcx.update(|window, cx| window.blur(cx));
+        vcx.refresh().unwrap();
+        vcx.simulate_event(wheel(free, Moved, ScrollDelta::Lines(point(0., 1.))));
+        assert!(viewport(&vcx).zoom > initial.zoom);
+
+        let zoomed = viewport(&vcx);
+        vcx.deactivate_window();
+        vcx.simulate_event(wheel(panel, Moved, pixels(10.)));
+        assert_eq!(viewport(&vcx), zoomed);
+    }
+
+    #[gpui::test]
+    fn child_wheel_and_pinch_blocks_are_independent(cx: &mut TestAppContext) {
+        use gpui::{PinchEvent, ScrollDelta, ScrollEvent, TouchPhase};
+        let mut graph: Graph = Graph::new();
+        let first = graph.add_node(
+            Node::new("first", CanvasPoint::new(80., 100.), ())
+                .with_sizing(NodeSizing::fixed(160., 80.)),
+        );
+        graph.add_node(
+            Node::new("second", CanvasPoint::new(350., 100.), ())
+                .with_sizing(NodeSizing::fixed(160., 80.)),
+        );
+        let source = cx.new(|_| GraphStore::new(graph));
+        let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
+            FlowCanvas::new(
+                "child-axes",
+                source,
+                node_renderer(move |_, ctx, _, _| {
+                    let body = div().w(px(160.)).h(px(80.));
+                    if ctx.id() == first {
+                        ctx.nowheel(body)
+                    } else {
+                        ctx.nopinch(body)
+                    }
+                }),
+                cx,
+            )
+        });
+        let a = point(px(150.), px(140.));
+        let b = point(px(420.), px(140.));
+        let wheel = |position, touch_phase| ScrollEvent {
+            position,
+            touch_phase,
+            delta: ScrollDelta::Pixels(point(px(0.), px(5.))),
+            modifiers: Modifiers::default(),
+            source: gpui::ScrollSource::default(),
+        };
+        let pinch = |position, phase| PinchEvent {
+            position,
+            phase,
+            delta: 0.1,
+            modifiers: Modifiers::default(),
+        };
+        vcx.simulate_event(wheel(a, TouchPhase::Started));
+        vcx.simulate_event(wheel(b, TouchPhase::Moved));
+        vcx.simulate_event(wheel(b, TouchPhase::Ended));
+        assert_eq!(vcx.read(|cx| canvas.read(cx).viewport().pan.y), 0.);
+        vcx.simulate_event(wheel(b, TouchPhase::Started));
+        vcx.simulate_event(wheel(a, TouchPhase::Ended));
+        assert_eq!(vcx.read(|cx| canvas.read(cx).viewport().pan.y), 10.);
+        vcx.simulate_event(pinch(b, TouchPhase::Started));
+        vcx.simulate_event(pinch(a, TouchPhase::Ended));
+        assert_eq!(vcx.read(|cx| canvas.read(cx).viewport().zoom), 1.);
+        vcx.simulate_event(pinch(a, TouchPhase::Started));
+        vcx.simulate_event(pinch(b, TouchPhase::Ended));
+        assert!((vcx.read(|cx| canvas.read(cx).viewport().zoom) - 1.21).abs() < 0.001);
+    }
+
+    #[gpui::test]
+    fn checked_reveal_rejects_a_stale_camera_without_moving_it(cx: &mut TestAppContext) {
+        let mut graph: Graph = Graph::new();
+        let node = graph.add_node(
+            Node::new("distant", CanvasPoint::new(1600., 120.), ())
+                .with_sizing(NodeSizing::fixed(140., 60.)),
+        );
+        let source = cx.new(|_| GraphStore::new(graph));
+        let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
+            FlowCanvas::new(
+                "checked-reveal",
+                source,
+                node_renderer(|_, _, _, _| div()),
+                cx,
+            )
+        });
+        vcx.update(|window, cx| {
+            canvas.update(cx, |c, cx| {
+                let target = jellyflow::RevealTarget::Node(node);
+                let plan = c.plan_reveal(target, Default::default(), cx).unwrap();
+                c.set_zoom(1.2, None, window, cx);
+                let before = c.viewport();
+                assert_eq!(
+                    c.apply_reveal_checked(&plan, None, cx),
+                    RevealOutcome::Stale
+                );
+                assert_eq!(c.viewport(), before);
+                let fresh = c.plan_reveal(target, Default::default(), cx).unwrap();
+                assert_eq!(
+                    c.apply_reveal_checked(&fresh, None, cx),
+                    RevealOutcome::Revealed
+                );
+                assert_eq!(c.viewport(), fresh.target_viewport);
+            })
+        });
+    }
+
     #[gpui::test]
     fn measured_labels_and_knockout_share_the_final_frame(cx: &mut TestAppContext) {
         use jellyflow::{EdgeLabel, EdgeLabelPlacement, ViewPoint};

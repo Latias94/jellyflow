@@ -10,7 +10,7 @@ use jellyflow::{
 use rustc_hash::FxHashMap;
 
 use crate::backend::{prelude::FluentBuilder as _, *};
-use crate::shared::node::PortRecorder;
+use crate::shared::node::{InputRegions, PortRecorder};
 use crate::shared::paint::{
     ResolvedEdgeStyles, paint_background_and_grid, paint_edges, paint_minimap, paint_overlays,
     view_to_window,
@@ -85,7 +85,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             edge_style_resolver: self.edge_style_resolver.clone(),
             minimap_style_resolver: self.minimap_style_resolver.clone(),
             viewport_bounds: self.viewport_bounds.clone(),
-            mounted_nodes: self.mounted_nodes.clone(),
+            pick_source: self.pick_source.clone(),
             edge_anim_scheduled: self.edge_anim_scheduled.clone(),
             edge_anim_phase: self.edge_anim_phase.clone(),
             last_edge_anim_at: self.last_edge_anim_at.clone(),
@@ -112,8 +112,6 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                 .on_any_mouse_down(cx.listener(Self::handle_mouse_down))
                 .on_hover(cx.listener(Self::handle_hover))
                 .on_mouse_move(cx.listener(Self::handle_mouse_move))
-                .on_scroll(cx.listener(Self::handle_scroll))
-                .on_pinch(cx.listener(Self::handle_pinch))
                 .on_key_down(cx.listener(Self::handle_key_down))
                 .on_key_up(cx.listener(Self::handle_key_up))
                 .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
@@ -141,7 +139,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     edge_style_resolver: Option<EdgeStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
-    mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
+    pick_source: Rc<RefCell<super::picking::PickSource>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
@@ -162,6 +160,9 @@ struct ViewportPrepaintState {
     show_default_drop_preview: bool,
     chrome: Vec<AnyElement>,
     frame: Option<Rc<FramePlan>>,
+    hits: Option<Rc<RefCell<FrameHits>>>,
+    camera_hitbox: Option<Hitbox>,
+    input_regions: InputRegions,
 }
 
 impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
@@ -202,7 +203,9 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let size = ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
         sync_minimap_override(&mut self.engine.borrow_mut(), size, &self.appearance);
         if !size.is_positive_finite() {
-            self.mounted_nodes.borrow_mut().clear();
+            let mut source = self.pick_source.borrow_mut();
+            source.mounted.clear();
+            source.frame_rev = None;
             return ViewportPrepaintState::default();
         }
         if previous_size != bounds.size {
@@ -211,6 +214,8 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 self.viewport_settle_pending = canvas.viewport_settle.is_pending();
             });
         }
+        let camera_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let input_regions = InputRegions::default();
         let mask = ContentMask { bounds };
         let (mount, selected_count, editing_node, port_compat) = {
             let mut engine = self.engine.borrow_mut();
@@ -273,6 +278,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     ..self.appearance.theme.edge_selected
                 },
                 self.press_over_child.clone(),
+                input_regions.clone(),
                 editing_node == Some(item.id),
             );
             let content = (self.renderer)(&self.source, &context, window, cx);
@@ -358,20 +364,19 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             self.engine
                 .borrow_mut()
                 .finish_frame(self.source.read(cx), mount, measurements);
-        {
-            let mut nodes = self.mounted_nodes.borrow_mut();
-            nodes.clear();
-            nodes.extend(
-                frame
-                    .backdrop_nodes
-                    .iter()
-                    .chain(&frame.foreground_nodes)
-                    .map(|item| item.id),
-            );
-        }
+        self.pick_source.borrow_mut().refresh(
+            self.source.read(cx),
+            frame
+                .backdrop_nodes
+                .iter()
+                .chain(&frame.foreground_nodes)
+                .map(|item| item.id),
+        );
         let mut state = ViewportPrepaintState {
             backdrop,
             foreground,
+            camera_hitbox: Some(camera_hitbox),
+            input_regions,
             ..Default::default()
         };
         let mut hits = FrameHits::default();
@@ -380,9 +385,12 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         (state.drop_preview, state.show_default_drop_preview) =
             self.prepaint_drop_preview(&frame, mask, window, cx);
         state.chrome = self.prepaint_screen_chrome(&frame, mask, window, cx);
-        self.engine
-            .borrow_mut()
-            .publish_frame_hits(&mut frame, hits);
+        if self.layer_painter.is_some() {
+            // Publishing a partial set here would cancel a held host press on every redraw.
+            state.hits = Some(Rc::new(RefCell::new(hits)));
+        } else {
+            self.publish_hits(&mut frame, hits);
+        }
         if frame.geometry_measured {
             let weak = self.canvas.clone();
             window.on_next_frame(move |_, cx| {
@@ -406,9 +414,12 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(frame) = &state.frame else {
+        let Some(frame) = &mut state.frame else {
             return;
         };
+        if let Some(hitbox) = state.camera_hitbox.take() {
+            self.install_camera_listeners(window, hitbox, &state.input_regions);
+        }
         let edge_styles = self.resolve_edge_styles(frame, cx);
         let minimap_styles = self.resolve_minimap_styles(frame, cx);
         let phase = self.edge_anim_phase.get();
@@ -416,9 +427,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             ViewRect::new(ViewPoint::default(), frame.viewport_size).to_canvas_rect(frame.viewport)
         });
         let paint_layer = |layer, window: &mut Window, cx: &mut App| {
-            if let Some(paint) = &self.layer_painter {
+            if let (Some(paint), Some(hits)) = (&self.layer_painter, &state.hits) {
                 let context = CanvasPaintContext {
                     frame: frame.clone(),
+                    hits: hits.clone(),
                     layer,
                     bounds,
                     viewport: frame.viewport,
@@ -489,6 +501,9 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             }
             edges_animated || preview_animated
         });
+        if let Some(hits) = state.hits.take() {
+            self.publish_hits(Rc::make_mut(frame), hits.take());
+        }
         self.schedule_edge_animation(animated, window, cx);
         self.text_selection_host.paint(bounds, window);
         self.install_capture_listeners(window, cx);
@@ -496,6 +511,12 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
 }
 
 impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
+    fn publish_hits(&self, frame: &mut FramePlan, hits: FrameHits) {
+        if self.engine.borrow_mut().publish_frame_hits(frame, hits) {
+            self.pick_source.borrow_mut().frame_rev = Some(frame.frame_rev);
+        }
+    }
+
     fn prepaint_adornments(
         &self,
         frame: &FramePlan,
@@ -934,6 +955,52 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             });
             phase.set((phase.get() + dt).rem_euclid(10_000.0));
             let _ = weak.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    fn install_camera_listeners(
+        &self,
+        window: &mut Window,
+        hitbox: Hitbox,
+        regions: &InputRegions,
+    ) {
+        // Observe blocked regions during capture so native children can consume the bubble
+        // without hiding gesture starts and ends. Elsewhere preserve native bubble priority.
+        let weak = self.canvas.clone();
+        let wheel = regions.wheel.clone();
+        let wheel_hitbox = hitbox.clone();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if wheel_hitbox.bounds.contains(&event.position) {
+                let allow = wheel_hitbox.should_handle_scroll(window)
+                    && !wheel
+                        .borrow()
+                        .iter()
+                        .any(|id| id.should_handle_scroll(window));
+                let _ = weak.update(cx, |canvas, cx| {
+                    let context = canvas
+                        .camera_context(event.position)
+                        .with_allow_wheel(allow);
+                    if phase.capture() == (!allow || context.over_occluder) {
+                        canvas.handle_scroll(event, context, window, cx);
+                    }
+                });
+            }
+        });
+        let weak = self.canvas.clone();
+        let pinch = regions.pinch.clone();
+        window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+            if hitbox.bounds.contains(&event.position) {
+                let allow = hitbox.is_hovered(window)
+                    && !pinch.borrow().iter().any(|id| id.is_hovered(window));
+                let _ = weak.update(cx, |canvas, cx| {
+                    let context = canvas
+                        .camera_context(event.position)
+                        .with_allow_pinch(allow);
+                    if phase.capture() == (!allow || context.over_occluder) {
+                        canvas.handle_pinch(event, context, window, cx);
+                    }
+                });
+            }
         });
     }
 

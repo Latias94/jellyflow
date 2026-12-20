@@ -1,8 +1,8 @@
 use jellyflow::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CursorHint, DropCommitOutcome,
-    DropPreview, ExternalDragInput, FocusEffect, GraphCommandTarget, InputContext, ModifiersState,
-    PinchSample, PointerButton, PointerCaptureEffect, PointerSample, ViewDelta, ViewPoint,
-    WheelSample,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasPart, CursorHint,
+    DropCommitOutcome, DropPreview, ExternalDragInput, FocusEffect, GesturePhase,
+    GraphCommandTarget, InputContext, ModifiersState, PinchSample, PointerButton,
+    PointerCaptureEffect, PointerSample, ViewDelta, ViewPoint, WheelSample, WheelSource,
 };
 
 use crate::ExternalDragPayload;
@@ -62,6 +62,44 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             let event = match event {
                 CanvasEvent::WireDropped(wire) => FlowCanvasEvent::WireDropped(wire),
                 CanvasEvent::ContextMenuRequested(request) => FlowCanvasEvent::ContextMenu(request),
+                CanvasEvent::PartClicked {
+                    part: CanvasPart::EdgeLabel { edge, slot },
+                    canvas_pos,
+                    modifiers,
+                } => FlowCanvasEvent::EdgeLabelClicked {
+                    edge,
+                    slot,
+                    canvas_pos,
+                    modifiers,
+                },
+                CanvasEvent::PartDoubleClicked {
+                    part: CanvasPart::EdgeLabel { edge, slot },
+                    canvas_pos,
+                    modifiers,
+                } => FlowCanvasEvent::EdgeLabelDoubleClicked {
+                    edge,
+                    slot,
+                    canvas_pos,
+                    modifiers,
+                },
+                CanvasEvent::PartClicked {
+                    part: CanvasPart::Host(part),
+                    canvas_pos,
+                    modifiers,
+                } => FlowCanvasEvent::HostPartClicked {
+                    part,
+                    canvas_pos,
+                    modifiers,
+                },
+                CanvasEvent::PartDoubleClicked {
+                    part: CanvasPart::Host(part),
+                    canvas_pos,
+                    modifiers,
+                } => FlowCanvasEvent::HostPartDoubleClicked {
+                    part,
+                    canvas_pos,
+                    modifiers,
+                },
                 CanvasEvent::MutationRejected(error) => FlowCanvasEvent::MutationRejected(error),
                 CanvasEvent::ClipboardCopied => {
                     self.record_graph_copy(cx);
@@ -171,7 +209,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn handle_focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_focus = None;
         self.suppress_external_drag();
-        self.forward(CanvasInput::FocusLost, InputContext::default(), window, cx);
+        self.forward(CanvasInput::WindowBlur, InputContext::default(), window, cx);
     }
 
     fn capture_lost_focus(&self, window: &Window) -> bool {
@@ -180,7 +218,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .is_some_and(|focus| !focus.is_focused(window))
     }
 
-    fn local_point(&self, pos: Point<Pixels>) -> ViewPoint {
+    pub(super) fn local_point(&self, pos: Point<Pixels>) -> ViewPoint {
         let origin = self.viewport_bounds.get().origin;
         ViewPoint::new((pos.x - origin.x).as_f32(), (pos.y - origin.y).as_f32())
     }
@@ -237,9 +275,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         let focus_before_press = self.focus_before_press.take();
-        if self.over_hud(event.position) {
-            return;
-        }
         let Some(button) = convert_mouse_button(event.button) else {
             return;
         };
@@ -257,6 +292,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             context.over_interactive_child |= !context.has_keyboard_focus
                 && window.focused(cx) != focus_before_press
                 && self.focus_handle.contains_focused(window, cx);
+        }
+        // Leave the child override unset for native presses. The engine gives Space-pan,
+        // Hand, Lasso and Cut priority over nodrag, even when a child has taken focus.
+        context = context.with_over_occluder(self.over_hud(event.position));
+        if context.over_occluder || !context.over_interactive_child {
+            context = context.with_allow_drag(!context.over_occluder);
         }
         self.forward(CanvasInput::PointerDown(sample), context, window, cx);
         if context.over_interactive_child || self.tool_mode() == jellyflow::ToolMode::Passthrough {
@@ -455,23 +496,33 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .any(|r| r.contains_point(point))
     }
 
+    pub(super) fn camera_context(&self, position: Point<Pixels>) -> InputContext {
+        InputContext::default().with_over_occluder(self.over_hud(position))
+    }
+
     pub(super) fn handle_scroll(
         &mut self,
         event: &ScrollEvent,
+        context: InputContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.over_hud(event.position) {
-            return;
-        }
+        // Pixels are precise. Lines and gpui-fast page steps are discrete wheel input.
+        let source = if event.delta.precise() {
+            WheelSource::Precision
+        } else {
+            WheelSource::MouseWheel
+        };
         let delta = event.delta.pixel_delta(window.line_height());
-        let input = CanvasInput::Wheel(WheelSample::new(
+        let sample = WheelSample::new(
             self.local_point(event.position),
             ViewDelta::new(delta.x.as_f32(), delta.y.as_f32()),
             convert_modifiers(event.modifiers, cx),
             self.viewport_size(),
-        ));
-        if self.forward(input, InputContext::default(), window, cx) {
+        )
+        .with_source(source)
+        .with_phase(gesture_phase(event.touch_phase));
+        if self.forward(CanvasInput::Wheel(sample), context, window, cx) {
             cx.stop_propagation();
         }
     }
@@ -479,18 +530,18 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn handle_pinch(
         &mut self,
         event: &PinchEvent,
+        context: InputContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.over_hud(event.position) {
-            return;
-        }
-        let input = CanvasInput::Pinch(PinchSample::new(
+        // GPUI supplies a focal point and incremental magnification, with no pan delta.
+        let sample = PinchSample::new(
             self.local_point(event.position),
             1.0 + event.delta,
             self.viewport_size(),
-        ));
-        if self.forward(input, InputContext::default(), window, cx) {
+        )
+        .with_phase(gesture_phase(event.phase));
+        if self.forward(CanvasInput::Pinch(sample), context, window, cx) {
             cx.stop_propagation();
         }
     }
@@ -710,6 +761,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         };
         self.apply_effects(effects, window, cx);
         accepted
+    }
+}
+
+fn gesture_phase(phase: TouchPhase) -> GesturePhase {
+    match phase {
+        TouchPhase::Started => GesturePhase::Start,
+        TouchPhase::Moved => GesturePhase::Update,
+        TouchPhase::Ended | TouchPhase::Cancelled => GesturePhase::End,
     }
 }
 

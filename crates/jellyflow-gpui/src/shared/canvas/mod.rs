@@ -3,6 +3,7 @@
 mod actions;
 mod element;
 mod input;
+mod picking;
 mod viewport;
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
@@ -12,9 +13,9 @@ use std::time::{Duration, Instant};
 use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, ChangeOrigin,
     CommitError, ContextMenuRequest, CursorHint, DocumentKey, DropCommitOutcome, DropIntent,
-    DropPreview, DropRequest, EmphasisMode, GraphCommandTarget, InputBindings, InputPreset,
-    InteractionPresentation, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect,
-    ViewSize, ViewportSettleTracker, ViewportTransform, WireDrop,
+    DropPreview, DropRequest, EdgeId, EmphasisMode, GraphCommandTarget, HostPartId, InputBindings,
+    InputPreset, InteractionPresentation, ModifiersState, NodeId, NodeLod, RenderLayoutOptions,
+    ToolMode, ViewPoint, ViewRect, ViewSize, ViewportSettleTracker, ViewportTransform, WireDrop,
 };
 use rustc_hash::FxHashMap;
 
@@ -76,6 +77,28 @@ pub enum FlowCanvasEvent {
     WireDropped(WireDrop),
     /// A context menu request at the current hit target.
     ContextMenu(ContextMenuRequest),
+    EdgeLabelClicked {
+        edge: EdgeId,
+        slot: usize,
+        canvas_pos: CanvasPoint,
+        modifiers: ModifiersState,
+    },
+    EdgeLabelDoubleClicked {
+        edge: EdgeId,
+        slot: usize,
+        canvas_pos: CanvasPoint,
+        modifiers: ModifiersState,
+    },
+    HostPartClicked {
+        part: HostPartId,
+        canvas_pos: CanvasPoint,
+        modifiers: ModifiersState,
+    },
+    HostPartDoubleClicked {
+        part: HostPartId,
+        canvas_pos: CanvasPoint,
+        modifiers: ModifiersState,
+    },
     /// A Full LOD frame reported updated canonical node or port geometry.
     GeometryMeasured,
     /// The command target applied an undoable change.
@@ -142,7 +165,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     focus_before_press: Option<FocusHandle>,
     press_over_child: Rc<Cell<bool>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
-    mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
+    pick_source: Rc<RefCell<picking::PickSource>>,
     tick_scheduled: Rc<Cell<bool>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
@@ -178,10 +201,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) -> Self {
         let mut engine = CanvasEngine::default();
         engine.sync(source.read(cx));
+        let last_document = source.read(cx).document_key();
         let source_subscription = cx.observe(&source, |this, _, cx| this.sync_now(cx));
         Self {
             id: id.into(),
-            last_document: engine.document_key(),
+            last_document: Some(last_document),
             source,
             engine: Rc::new(RefCell::new(engine)),
             appearance: CanvasAppearance::default(),
@@ -205,7 +229,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             focus_before_press: None,
             press_over_child: Rc::new(Cell::new(false)),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
-            mounted_nodes: Rc::new(RefCell::new(Vec::new())),
+            pick_source: Rc::new(RefCell::new(picking::PickSource::new(last_document))),
             tick_scheduled: Rc::new(Cell::new(false)),
             edge_anim_scheduled: Rc::new(Cell::new(false)),
             edge_anim_phase: Rc::new(Cell::new(0.0)),
@@ -650,7 +674,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// IDs of the cards mounted on the most recent frame, including overscan.
     #[must_use]
     pub fn visible_node_ids(&self) -> Vec<NodeId> {
-        self.mounted_nodes.borrow().clone()
+        self.pick_source.borrow().mounted.clone()
     }
 
     /// Clamps the top-left of a screen-space overlay inside the viewport.
