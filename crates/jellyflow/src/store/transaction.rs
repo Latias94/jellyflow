@@ -1037,6 +1037,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         second.source_anchor = out_anchor;
         second.waypoints = wp_second;
         second.label = None;
+        second.label_placement = EdgeLabelPlacement::Auto;
+        second.extra_labels.clear();
 
         // Validate against the prospective topology. The second half sees the first as well as
         // any permitted replacements, so cycle checks and domain validators see the combined edit.
@@ -1301,6 +1303,16 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
             }
             GraphChange::DissolveNode { node } => {
                 self.dissolve_node(*node)?;
+            }
+            GraphChange::SetEdgeExtraLabels { edge, labels } => {
+                if let Some(op) = self.store.exec_set_edge_extra_labels(*edge, labels)? {
+                    self.ops.push(op);
+                }
+            }
+            GraphChange::TranslateEdgeExtraLabels { edge, delta } => {
+                if let Some(op) = self.store.exec_translate_edge_extra_labels(*edge, *delta)? {
+                    self.ops.push(op);
+                }
             }
             GraphChange::SetEdgeLabelPlacement { edge, placement } => {
                 self.set_edge_label_placement(*edge, *placement)?;

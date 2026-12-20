@@ -22,8 +22,10 @@ use crate::{
 
 pub(crate) use self::frame::minimap_panel;
 pub use self::frame::{FramePlan, MountPlan, NodeMeasurement, PortMeasurement};
-pub use self::hit::{HitPlan, HitTarget, NodeConnectHandleItem, OverlayId};
-pub(crate) use self::hit::{LabelBounds, project_rect};
+pub(crate) use self::hit::project_rect;
+pub use self::hit::{
+    AdornmentPlacement, FrameHits, HitPlan, HitTarget, NodeConnectHandleItem, OverlayId,
+};
 
 /// The topmost canvas target, in visual layer order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -268,6 +270,7 @@ pub struct ResizeHandleItem {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeLabelItem {
+    pub label_index: usize,
     pub canvas_pos: CanvasPoint,
     pub tangent: CanvasPoint,
     pub kind: EdgeKind,
@@ -665,7 +668,11 @@ impl CanvasView {
             let hovered = presentation.hovered_edge == Some(edge);
             let has_label = options.include_unlabeled_edge_labels
                 || facts.label.as_deref().is_some_and(|text| !text.is_empty());
-            if !(selected || has_label || (show_chrome && hovered)) {
+            if !(selected
+                || has_label
+                || !facts.extra_labels.is_empty()
+                || (show_chrome && hovered))
+            {
                 continue;
             }
             let route = match live {
@@ -702,16 +709,24 @@ impl CanvasView {
                     });
                 }
             }
-            if has_label
-                && let Some(screen_pos) = viewport.screen_point_for_canvas(route.path.label.point)
-                && view_rect.contains_point(screen_pos)
-            {
+            for (label_index, anchor) in route.label_anchors.iter().enumerate() {
+                if !options.include_unlabeled_edge_labels
+                    && facts
+                        .label_at(label_index)
+                        .is_none_or(|(text, _)| text.is_empty())
+                {
+                    continue;
+                }
+                let Some(screen_pos) = viewport
+                    .screen_point_for_canvas(anchor.point)
+                    .filter(|p| view_rect.contains_point(*p))
+                else {
+                    continue;
+                };
                 plan.edge_labels.push(EdgeLabelItem {
-                    canvas_pos: route.path.label.point,
-                    tangent: crate::routing::label_tangent(
-                        &route.flattened,
-                        route.path.label.point,
-                    ),
+                    label_index,
+                    canvas_pos: anchor.point,
+                    tangent: anchor.tangent,
                     kind: facts.kind,
                     edge,
                     screen_pos,
@@ -1026,6 +1041,7 @@ impl CanvasView {
         }
         let nodes = self.live_node_overrides(presentation);
         LiveGeometry {
+            hulls: self.frame_hulls(&nodes),
             structural: self.live_structural(presentation, &nodes),
             nodes,
             edges,

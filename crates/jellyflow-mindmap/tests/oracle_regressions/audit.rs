@@ -935,3 +935,69 @@ fn semantic_drop_translates_canvas_labels_once_with_or_without_waypoints() {
         undo(&mut store, &before);
     }
 }
+
+#[test]
+fn extra_labels_follow_the_final_subtree_delta_in_one_semantic_drop() {
+    let mut g = graph([
+        card(1, 0, Auto),
+        card(2, 1, Right),
+        card(3, 2, Right),
+        card(4, 1, Right),
+    ]);
+    let fixed = CanvasPoint::new(123., 456.);
+    let [inside, cross] = [3, 1].map(|target| {
+        g.add_edge(Edge::reference(id(2), id(target)).with_extra_label(
+            EdgeLabel::new("absolute").with_placement(EdgeLabelPlacement::CanvasPoint(fixed)),
+        ))
+    });
+    let mut fixture = GraphStore::new(g);
+    apply(&mut fixture, &tidy());
+    let before = fixture.graph().clone();
+    let mut store = GraphStore::new(before.clone());
+    let mut drop = request(
+        &[2],
+        DropIntent::AsChild {
+            parent: id(4),
+            side: Right,
+        },
+    );
+    drop.dragging_nodes = vec![id(2), id(3)];
+    drop.drag_delta = CanvasPoint::new(13., 17.);
+    drop.default_batch = ChangeBatch::new(
+        [inside, cross]
+            .map(|edge| GraphChange::TranslateEdgeExtraLabels {
+                edge,
+                delta: drop.drag_delta,
+            })
+            .to_vec(),
+    );
+    let rev = store.revisions();
+    let mut stale = drop.clone();
+    stale.default_batch = stale
+        .default_batch
+        .with_expected_geometry_rev(rev.geometry + 1);
+    assert!(matches!(
+        drop_commit(&mut store, stale),
+        DropCommitOutcome::Rejected(_)
+    ));
+    assert_eq!(store.graph(), &before);
+    assert_eq!(store.revisions(), rev);
+    assert!(!store.undo());
+    let preview = plan(&store, &MindmapPolicy::default(), &Cmd::Drop(drop.clone()));
+    let delta = |i| preview.preview_positions[&id(i)] - before.nodes[&id(i)].pos;
+    assert_ne!(delta(2), drop.drag_delta);
+    assert_ne!(delta(2), CanvasPoint::default());
+    assert_eq!(delta(2), delta(3));
+    assert!(matches!(
+        drop_commit(&mut store, drop),
+        DropCommitOutcome::Committed { .. }
+    ));
+    for (edge, point) in [(inside, fixed + delta(2)), (cross, fixed)] {
+        assert_eq!(
+            store.graph().edges[&edge].extra_labels[0].placement,
+            EdgeLabelPlacement::CanvasPoint(point)
+        );
+    }
+    undo(&mut store, &before);
+    assert!(!store.undo());
+}

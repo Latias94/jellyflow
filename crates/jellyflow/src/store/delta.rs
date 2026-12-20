@@ -198,6 +198,19 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 self.restore_edges(removed);
             }
             UndoOp::RemoveEdge(edge) => self.restore_edges(std::slice::from_ref(edge)),
+            UndoOp::SetEdgeExtraLabels { edge, before, .. } => {
+                if let Some(facts) = self.edge(*edge) {
+                    facts.extra_labels = Cow::Borrowed(before);
+                }
+            }
+            UndoOp::TranslateEdgeExtraLabels { edge, points } => {
+                if let Some(facts) = self.edge(*edge) {
+                    let labels = facts.extra_labels.to_mut();
+                    for &(index, point, _) in points {
+                        labels[index].placement = crate::EdgeLabelPlacement::CanvasPoint(point);
+                    }
+                }
+            }
             UndoOp::SetEdgeLabelPlacement { edge, before, .. } => {
                 if let Some(facts) = self.edge(*edge) {
                     facts.label_placement = *before;
@@ -358,6 +371,10 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     revisions.geometry |= before.route != after.route
                         || before.waypoints != after.waypoints
                         || before.label_placement != after.label_placement;
+                    let labels = RevisionChanges::labels(&before.extra_labels, &after.extra_labels);
+                    revisions.content |= labels.content;
+                    revisions.geometry |= labels.geometry;
+                    before.extra_labels = after.extra_labels.clone();
                     before.label_placement = after.label_placement;
                     before.route = after.route;
                     before.waypoints = after.waypoints.clone();

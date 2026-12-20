@@ -231,6 +231,8 @@ impl Default for ConnectionPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TextDragPolicy {
+    /// Yield ordinary text presses only on cards already selected at press time.
+    SelectWhenSelected,
     #[default]
     SelectText,
     DragCardUnlessEditing,

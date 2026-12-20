@@ -112,6 +112,14 @@ pub struct FramePlan {
     pub hit_plan: HitPlan,
 }
 
+impl FramePlan {
+    /// Final outline using this frame's drag, resize and layout presentation.
+    #[must_use]
+    pub fn container_hull(&self, container: NodeId) -> Option<&crate::RoundedHull> {
+        self.hit_plan.hulls().get(container)
+    }
+}
+
 impl CanvasView {
     pub(crate) fn mount_plan<S: GraphSource + ?Sized>(
         &mut self,
@@ -178,7 +186,7 @@ impl CanvasView {
                 PortMeasurement::Empty => Some(&[][..]),
                 PortMeasurement::Measured(ports) => Some(ports.as_slice()),
             };
-            changed |= self.set_node_geometry(
+            changed |= self.update_node_geometry(
                 source,
                 measurement.node,
                 CanvasRect::new(CanvasPoint::default(), measurement.size),
@@ -186,6 +194,7 @@ impl CanvasView {
                 MeasurementKind::Canonical,
             );
         }
+        self.refresh_hulls([]);
         changed
     }
 

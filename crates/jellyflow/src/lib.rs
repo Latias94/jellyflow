@@ -12,9 +12,11 @@
 pub mod animation;
 pub mod engine;
 pub mod geometry;
+pub mod hull;
 pub mod ids;
 pub(crate) mod input;
 pub(crate) mod interaction;
+pub mod knockout;
 pub mod model;
 pub mod policy;
 pub mod profile;
@@ -30,6 +32,7 @@ pub use engine::CanvasEngine;
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
+pub use hull::{HullOptions, RoundedHull, compute_rounded_hull};
 pub use ids::{EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
 pub use input::{
     CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput, FocusEffect, HostShortcut,
@@ -43,12 +46,13 @@ pub use interaction::{
     DropPolicy, DropPreview, DropRequest, DropSideBadge, EdgeBendPreview, InteractionPresentation,
     NodeResizePreview, ResizeHandle, ToolMode, WireDrop, evaluate_drop_zone, fit_container_rect,
 };
+pub use knockout::{knockout_polyline_spans, visible_segment_intervals_outside_rects};
 pub use model::{
     AxisSize, BranchAttachment, BranchAxes, BranchAxis, BranchConnectorStyle, BranchLayoutMode,
-    BranchSide, BranchSummary, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeLabelPlacement,
-    EdgeMarkerKind, EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph, GraphValidationError,
-    HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity, PortDirection,
-    StructuralConnectorMode,
+    BranchSide, BranchSummary, Edge, EdgeAnchor, EdgeEndpoint, EdgeKind, EdgeLabel,
+    EdgeLabelPlacement, EdgeMarkerKind, EdgeReconnectable, EdgeRoute, FloatingStrategy, Graph,
+    GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
+    PortDirection, StructuralConnectorMode,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
@@ -69,11 +73,12 @@ pub use routing::{
     smoothstep_edge_path, straight_edge_path,
 };
 pub use scene::{
-    BendHandleItem, CanvasHitTarget, EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef,
-    ForkTrunkPaintItem, FramePlan, HitPlan, HitTarget, MiniMapNodeRect, MiniMapOptions,
-    MiniMapProjection, MiniMapScene, MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem,
-    NodeLod, NodeMeasurement, OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions,
-    RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem, build_minimap_scene,
+    AdornmentPlacement, BendHandleItem, CanvasHitTarget, EdgeLabelItem, EdgePaintItem,
+    EdgePaintPlan, EdgePathRef, ForkTrunkPaintItem, FrameHits, FramePlan, HitPlan, HitTarget,
+    MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene, MountPlan,
+    NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
+    PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
+    SummaryBracketPaintItem, build_minimap_scene,
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{

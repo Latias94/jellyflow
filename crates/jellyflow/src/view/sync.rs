@@ -93,6 +93,8 @@ impl CanvasView {
             bounds_dirty = true;
             let mut lost_focus = false;
             for &id in &dead_nodes {
+                self.hulls.mark(self.nodes[&id].container);
+                self.hulls.remove(id);
                 self.nodes.remove(&id);
                 self.fold_overrides.remove(&id);
                 if self.focus_root == Some(id) {
@@ -195,6 +197,7 @@ impl CanvasView {
         // Parallel siblings need fresh offsets whenever group cardinality changes.
         self.invalidate_parallel_routes(pair_members_changed);
 
+        self.refresh_hulls(moved_or_changed_nodes);
         self.refresh_all_structural();
         self.prune_edge_selection();
         if scene_dirty || hierarchy_dirty {
@@ -285,6 +288,13 @@ impl CanvasView {
         existing.sibling_order = node.sibling_order;
         existing.branch_side = node.branch_side;
         existing.doc_collapsed = node.collapsed;
+        if existing.container != node.container {
+            self.hulls.mark(existing.container);
+            self.hulls.mark(node.container);
+        }
+        if !node.is_container {
+            self.hulls.remove(node.id);
+        }
         existing.container = node.container;
         existing.is_container = node.is_container;
         existing.doc_hidden = node.hidden;
@@ -378,7 +388,9 @@ impl CanvasView {
         }
         for &id in &delta.removed_nodes {
             self.node_lod_overrides.remove(&id);
+            self.hulls.remove(id);
             if let Some(old) = self.nodes.remove(&id) {
+                self.hulls.mark(old.container);
                 self.effectively_visible_nodes -= usize::from(old.effectively_visible);
                 self.decrement_proxy(old.visibility_block.and_then(VisibilityBlock::folded));
                 self.node_index.remove(id);
@@ -500,6 +512,7 @@ impl CanvasView {
             self.dirty_edges
                 .extend(self.node_route_edges.get(id).into_iter().flatten().copied());
         }
+        self.refresh_hulls(geometry.iter().chain(&changed).copied());
         self.refresh_structural_nodes(
             affected
                 .into_iter()
@@ -698,8 +711,10 @@ impl CanvasView {
         self.routes.clear();
         self.edge_fingerprints.clear();
         self.edge_pairs.clear();
+        self.parallel_ranks.clear();
         self.edge_pair_of.clear();
         self.node_route_edges.clear();
+        self.hulls = Default::default();
         self.node_index.clear();
         self.edge_index.clear();
         self.dirty_edges.clear();

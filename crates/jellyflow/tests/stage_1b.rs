@@ -685,7 +685,10 @@ fn measured_labels_yield_to_handles_and_keep_their_wings() {
             ViewPoint::new(point.x - 90., point.y - 16.),
             ViewSize::new(180., 32.),
         );
-        frame.hit_plan.register_edge_label_bounds(edge, label);
+        let mut hits = FrameHits::default();
+        hits.push_adornment(a, 0, label);
+        hits.push_label(edge, 0, Some(label));
+        assert!(engine.publish_frame_hits(&mut frame, hits));
         assert_eq!(frame.hit_plan.pick(engine.view(), &store, point), expected);
         let wing = ViewPoint::new(point.x - 70., point.y + 12.);
         assert_eq!(

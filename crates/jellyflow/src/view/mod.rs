@@ -1,5 +1,7 @@
 mod geometry;
 mod hierarchy;
+mod hulls;
+pub(crate) use hulls::FrameHulls;
 mod overrides;
 mod queries;
 mod routes;
@@ -40,6 +42,7 @@ pub(crate) type LiveNodeRects = FxHashMap<NodeId, Option<CanvasRect>>;
 pub(crate) type LiveEdgeRoutes = FxHashMap<EdgeId, Option<CachedEdgeRoute>>;
 
 pub(crate) struct LiveGeometry {
+    pub hulls: FrameHulls,
     pub structural: LiveStructuralRoutes,
     pub nodes: LiveNodeRects,
     pub edges: LiveEdgeRoutes,
@@ -190,6 +193,8 @@ struct CachedPortGeometry {
 pub struct CachedEdgeRoute {
     /// Bend and hover anchor before applying any label placement.
     pub geometry_midpoint: CanvasPoint,
+    /// Primary anchor followed by all extra slots, independent of label text.
+    pub label_anchors: Vec<crate::EdgePathSample>,
     pub edge: EdgeId,
     /// Effective source node (differs from `edge.source` when redirected to a collapsed ancestor).
     pub effective_source: NodeId,
@@ -242,6 +247,7 @@ struct EdgeRouteFingerprint {
     target_anchor: EdgeAnchor,
     route: EdgeRoute,
     label_placement: crate::EdgeLabelPlacement,
+    extra_placements: Vec<crate::EdgeLabelPlacement>,
     waypoints: Vec<CanvasPoint>,
     interaction_width: Option<f32>,
     hidden: bool,
@@ -287,10 +293,12 @@ pub struct CanvasView {
     min_node_hit_size: Option<f32>,
     routes: FxHashMap<EdgeId, CachedEdgeRoute>,
     edge_fingerprints: FxHashMap<EdgeId, EdgeRouteFingerprint>,
-    edge_pairs: FxHashMap<ParallelPair, Vec<EdgeId>>,
+    edge_pairs: FxHashMap<ParallelPair, FxHashSet<EdgeId>>,
+    parallel_ranks: FxHashMap<EdgeId, f64>,
     edge_pair_of: FxHashMap<EdgeId, ParallelPair>,
     node_route_edges: FxHashMap<NodeId, FxHashSet<EdgeId>>,
     max_edge_interaction_width: f32,
+    hulls: hulls::HullCache,
     node_index: HierarchicalSpatialIndex<NodeId>,
     edge_index: HierarchicalSpatialIndex<EdgeId>,
     dirty_edges: FxHashSet<EdgeId>,
@@ -345,9 +353,11 @@ impl CanvasView {
             routes: FxHashMap::default(),
             edge_fingerprints: FxHashMap::default(),
             edge_pairs: FxHashMap::default(),
+            parallel_ranks: FxHashMap::default(),
             edge_pair_of: FxHashMap::default(),
             node_route_edges: FxHashMap::default(),
             max_edge_interaction_width: DEFAULT_EDGE_INTERACTION_WIDTH,
+            hulls: Default::default(),
             node_index: HierarchicalSpatialIndex::default(),
             edge_index: HierarchicalSpatialIndex::default(),
             dirty_edges: FxHashSet::default(),

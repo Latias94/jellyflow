@@ -21,6 +21,9 @@ use jellyflow::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
+#[path = "stateful_v1/styling.rs"]
+mod styling;
+
 const VIEWPORT: ViewSize = ViewSize::new(1000.0, 800.0);
 
 fn card(id: u64, x: f32, y: f32) -> Node {
@@ -2025,6 +2028,7 @@ impl<S: GraphSource> GraphSource for ObservedSource<'_, S> {
 }
 
 struct RecordingTarget {
+    edge_scans: Cell<usize>,
     store: GraphStore,
     last_batch: Option<ChangeBatch>,
     versioned: bool,
@@ -2035,6 +2039,7 @@ impl RecordingTarget {
         Self {
             store,
             last_batch: None,
+            edge_scans: Cell::new(0),
             versioned: true,
         }
     }
@@ -2071,6 +2076,7 @@ impl GraphSource for RecordingTarget {
     }
 
     fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
+        self.edge_scans.set(self.edge_scans.get() + 1);
         self.store.for_each_edge(f);
     }
 }

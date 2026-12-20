@@ -974,9 +974,13 @@ fn primary_press_suppression_follows_canvas_ownership_over_native_children() {
         (ToolMode::Select, false, true, false, CARD_POINT, false),
         (ToolMode::Select, false, false, true, CARD_POINT, false),
         (ToolMode::Select, true, true, false, CARD_POINT, true),
+        (ToolMode::Select, true, false, true, CARD_POINT, true),
         (ToolMode::Hand, false, true, false, CARD_POINT, true),
+        (ToolMode::Hand, false, false, true, CARD_POINT, true),
         (ToolMode::Cut, false, true, false, CARD_POINT, true),
+        (ToolMode::Cut, false, false, true, CARD_POINT, true),
         (ToolMode::Lasso, false, true, false, CARD_POINT, true),
+        (ToolMode::Lasso, false, false, true, CARD_POINT, true),
     ] {
         let mut graph = Graph::new();
         graph.add_node(card(100.0, 100.0));

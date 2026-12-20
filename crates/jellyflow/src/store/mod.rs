@@ -117,6 +117,7 @@ pub struct EdgeFacts<'a> {
     pub target_marker: EdgeMarkerKind,
     pub label: Option<Cow<'a, str>>,
     pub label_placement: EdgeLabelPlacement,
+    pub extra_labels: Cow<'a, [crate::EdgeLabel]>,
     pub hidden: bool,
     pub selectable: Option<bool>,
     pub deletable: Option<bool>,
@@ -345,6 +346,15 @@ pub enum GraphChange {
     /// and container members to the dissolved node's parent/container).
     DissolveNode {
         node: NodeId,
+    },
+    SetEdgeExtraLabels {
+        edge: EdgeId,
+        labels: Vec<crate::EdgeLabel>,
+    },
+    /// Translate absolute extra anchors using the current document at commit time.
+    TranslateEdgeExtraLabels {
+        edge: EdgeId,
+        delta: CanvasPoint,
     },
     SetEdgeLabelPlacement {
         edge: EdgeId,

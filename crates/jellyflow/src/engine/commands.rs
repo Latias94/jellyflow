@@ -29,6 +29,7 @@ fn changes_geometry(batch: &ChangeBatch) -> bool {
                 | GraphChange::ReparentBranch { .. }
                 | GraphChange::SetEdgeRoute { .. }
                 | GraphChange::SetEdgeLabelPlacement { .. }
+                | GraphChange::TranslateEdgeExtraLabels { .. }
         )
     })
 }

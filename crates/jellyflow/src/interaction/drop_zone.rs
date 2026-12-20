@@ -523,6 +523,11 @@ fn probe_drop<S: GraphSource + ?Sized>(
         slots
     };
     let mut candidates = view.live_nodes_in_rect(probe, overrides);
+    // The supplied layout excludes pointer translation and speculative drag previews.
+    let hulls = live.map(|geometry| &geometry.hulls);
+    candidates.extend(view.hull_candidates(probe, hulls));
+    candidates.sort_unstable();
+    candidates.dedup();
     view.sort_nodes_for_paint(&mut candidates);
 
     let mut foreground_hit = None;
@@ -555,12 +560,19 @@ fn probe_drop<S: GraphSource + ?Sized>(
             continue;
         };
         if facts.is_container || facts.z_index < 0 {
+            let hull = match hulls {
+                Some(hulls) => hulls.get(id),
+                None => view.container_hull(id),
+            };
             if config.enable_container_drop
                 && facts.is_container
                 && (container_hit.is_none() || explicit_container == Some(id))
                 && !container_excluded.contains(&id)
                 && !subject.nodes().contains(&id)
-                && rect.contains_point(canvas_pos)
+                && hull.map_or_else(
+                    || rect.contains_point(canvas_pos),
+                    |h| h.contains_point(canvas_pos),
+                )
                 && container_drop_allowed(
                     source,
                     facts.container,
@@ -568,7 +580,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
                     subject.nodes(),
                 )
             {
-                container_hit = Some((id, rect));
+                container_hit = Some((id, hull.map_or(rect, crate::RoundedHull::bounds)));
             }
         } else if foreground_hit.is_none() && !branch_excludes(id) {
             let parent = facts.branch_parent;

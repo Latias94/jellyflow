@@ -1,7 +1,8 @@
 use crate::{
-    EdgeId, FramePlan, GraphSource, HitPlan, HitTarget, InputContext, MiniMapProjection, MountPlan,
-    NodeId, NodeMeasurement, OverlayId, ViewPoint, ViewRect, ViewSize,
+    EdgeId, FrameHits, FramePlan, GraphSource, HitPlan, HitTarget, InputContext, MiniMapProjection,
+    MountPlan, NodeId, NodeMeasurement, OverlayId, ViewPoint, ViewRect, ViewSize,
 };
+use std::sync::Arc;
 
 use super::{CanvasEngine, HeldPointer};
 
@@ -23,6 +24,7 @@ impl CanvasEngine {
         self.set_viewport_size(viewport_size);
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.pending_frame = Some(self.frame_rev);
+        self.last_frame_rev = None;
         self.mount(source, viewport_size)
     }
 
@@ -49,10 +51,10 @@ impl CanvasEngine {
         measurements: impl IntoIterator<Item = NodeMeasurement>,
     ) -> FramePlan {
         self.sync(source);
-        let mount = if self.pending_frame == Some(mount.frame_rev())
+        let current = self.pending_frame == Some(mount.frame_rev())
             && mount.document() == source.source_id()
-            && mount.revisions() == source.revisions()
-        {
+            && mount.revisions() == source.revisions();
+        let mount = if current {
             self.pending_frame = None;
             if self.view.flush_measurements(source, &mount, measurements) {
                 self.refresh_drop_preview(source);
@@ -74,8 +76,18 @@ impl CanvasEngine {
         );
         frame.hit_plan.occluders.clone_from(&self.occluders);
         self.overlays.clear();
-        self.edge_label_bounds.clear();
-        self.edge_label_bounds_stamp = self.label_bounds_stamp();
+        self.last_frame_rev = current.then_some(frame.frame_rev);
+        self.hit_stamp = Some(self.frame_hit_stamp());
+        self.saved_hits = Arc::default();
+        if let Some(HeldPointer::Adornment(node, _)) = self.pointer
+            && !frame
+                .foreground_nodes
+                .iter()
+                .chain(&frame.backdrop_nodes)
+                .any(|item| item.id == node && item.accepts_canonical_measurement())
+        {
+            self.cancel_gesture();
+        }
         self.hit_plan = Some(frame.hit_plan.clone());
         frame
     }
@@ -177,7 +189,10 @@ impl CanvasEngine {
         if self.frozen_minimap().is_some() {
             self.cancel_gesture();
         }
-        self.hit_plan = None;
+        if let Some(plan) = self.hit_plan.take() {
+            self.saved_hits = plan.hits;
+        }
+        self.last_frame_rev = None;
         self.refresh_occlusion();
     }
 
@@ -239,36 +254,84 @@ impl CanvasEngine {
         }
     }
 
-    fn label_bounds_stamp(&self) -> Option<super::LabelBoundsStamp> {
-        let (document, revisions) = self.spatial_stamp?;
-        Some((
-            document,
-            revisions,
-            self.view.scene_rev(),
-            self.view.viewport(),
-        ))
+    fn frame_hit_stamp(&self) -> super::FrameHitStamp {
+        super::FrameHitStamp {
+            document: self.document,
+            instance: self.instance,
+            revisions: self.synced_revisions,
+            scene: self.view.scene_rev(),
+            viewport: self.view.viewport(),
+            size: self.viewport_size,
+            presentation_active: !self.controller.is_idle() || self.is_layout_animating(),
+        }
     }
 
-    /// Register a canvas label hit target until the next completed frame.
+    /// Atomically replace the native hit regions of the most recent completed frame.
+    pub fn publish_frame_hits(&mut self, frame: &mut FramePlan, mut hits: FrameHits) -> bool {
+        if self.last_frame_rev != Some(frame.frame_rev)
+            || self.hit_stamp != Some(self.frame_hit_stamp())
+            || !self
+                .hit_plan
+                .as_ref()
+                .is_some_and(|p| p.same_frame(&frame.hit_plan))
+        {
+            return false;
+        }
+        hits.validate_owners(frame);
+        if let Some(HeldPointer::Adornment(node, slot)) = self.pointer
+            && !hits.has_adornment(node, slot)
+        {
+            self.cancel_gesture();
+        }
+        let plan = self.hit_plan.as_mut().unwrap();
+        plan.hits = Arc::new(hits);
+        frame.hit_plan = plan.clone();
+        true
+    }
+
     pub fn register_edge_label_bounds(&mut self, edge: EdgeId, bounds: ViewRect) {
-        self.record_label_hit(edge, Some(bounds));
+        self.register_edge_label_bounds_at(edge, 0, bounds);
     }
 
-    /// Skip radius picking for a label the host deliberately left empty this frame.
+    pub fn register_edge_label_bounds_at(&mut self, edge: EdgeId, index: usize, bounds: ViewRect) {
+        self.record_label_hit(edge, index, Some(bounds));
+    }
+
     pub fn suppress_edge_label_hit(&mut self, edge: EdgeId) {
-        self.record_label_hit(edge, None);
+        self.suppress_edge_label_hit_at(edge, 0);
     }
 
-    fn record_label_hit(&mut self, edge: EdgeId, bounds: Option<ViewRect>) {
-        let stamp = self.label_bounds_stamp();
-        if self.edge_label_bounds_stamp != stamp {
-            self.edge_label_bounds.clear();
-            self.edge_label_bounds_stamp = stamp;
+    pub fn suppress_edge_label_hit_at(&mut self, edge: EdgeId, index: usize) {
+        self.record_label_hit(edge, index, None);
+    }
+
+    #[must_use]
+    pub fn edge_label_bounds(&self, edge: EdgeId) -> Option<ViewRect> {
+        self.edge_label_bounds_at(edge, 0)
+    }
+
+    #[must_use]
+    pub fn edge_label_bounds_at(&self, edge: EdgeId, index: usize) -> Option<ViewRect> {
+        if self.hit_stamp != Some(self.frame_hit_stamp()) {
+            return None;
         }
-        self.edge_label_bounds.register(edge, bounds);
-        if let Some(plan) = &mut self.hit_plan {
-            plan.edge_label_bounds.register(edge, bounds);
+        self.hit_plan
+            .as_ref()
+            .map_or(&self.saved_hits, |p| &p.hits)
+            .bounds(edge, index)
+    }
+
+    fn record_label_hit(&mut self, edge: EdgeId, index: usize, bounds: Option<ViewRect>) {
+        let stamp = self.frame_hit_stamp();
+        let hits = self
+            .hit_plan
+            .as_mut()
+            .map_or(&mut self.saved_hits, |plan| &mut plan.hits);
+        if self.hit_stamp != Some(stamp) {
+            *hits = Arc::default();
+            self.hit_stamp = Some(stamp);
         }
+        Arc::make_mut(hits).push_label(edge, index, bounds);
     }
 
     /// The latest hit plan, if the scene has not been invalidated since it was built.
@@ -291,8 +354,11 @@ impl CanvasEngine {
                 minimap,
             );
             plan.occluders.clone_from(&self.occluders);
-            if self.edge_label_bounds_stamp == self.label_bounds_stamp() {
-                plan.edge_label_bounds.clone_from(&self.edge_label_bounds);
+            if self.hit_stamp == Some(self.frame_hit_stamp()) {
+                plan.hits = std::mem::take(&mut self.saved_hits);
+            } else {
+                self.saved_hits = Arc::default();
+                self.hit_stamp = None;
             }
             for overlay in &self.overlays {
                 let owner = overlay

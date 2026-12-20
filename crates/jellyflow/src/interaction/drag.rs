@@ -336,7 +336,11 @@ pub(super) fn detached_containers<S: GraphSource + ?Sized>(
             let frame = view.node_rect(source, container)?;
             let final_rect = view.node_rect(source, id)?.translated(delta)?;
             let center = final_rect.center()?;
-            (frame.is_positive_finite() && !frame.contains_point(center)).then_some((id, None))
+            let inside = view.container_hull(container).map_or_else(
+                || frame.contains_point(center),
+                |hull| hull.contains_point(center),
+            );
+            (frame.is_positive_finite() && !inside).then_some((id, None))
         })
         .collect()
 }
@@ -569,6 +573,9 @@ pub(super) fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
                 route: next_route,
                 waypoints: next_waypoints,
             });
+        }
+        if edge.has_absolute_extra_label() {
+            changes.push(GraphChange::TranslateEdgeExtraLabels { edge: eid, delta });
         }
         if let EdgeLabelPlacement::CanvasPoint(point) = edge.label_placement {
             let shifted = point + delta;

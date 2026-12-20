@@ -340,64 +340,74 @@ impl EdgePath {
         }
 
         let flattened = flatten_edge_path(self, options)?;
-        sample_flattened(self, &flattened, progress)
+        PathLengths::new(&flattened).sample(self, progress)
     }
 }
 
-/// Samples a validated progress value using the route's existing segments.
-pub(crate) fn sample_flattened(
-    path: &EdgePath,
-    flattened: &FlattenedEdgePath,
-    progress: f32,
-) -> Result<EdgePathSample, EdgePathSampleError> {
-    let total_length: f64 = flattened
-        .segments
-        .iter()
-        .map(|seg| segment_length(*seg))
-        .sum();
-    if total_length <= f64::EPSILON {
-        let first_point = command_endpoint(
-            path.commands
-                .first()
-                .ok_or(EdgePathSampleError::EmptyPath)?,
-        );
-        return Ok(EdgePathSample {
-            point: first_point,
-            tangent: endpoint_tangent(path, progress).unwrap_or(DEFAULT_TANGENT),
-        });
+/// Prefix distances shared by all samples of a resolved route.
+pub(crate) struct PathLengths<'a> {
+    segments: &'a [EdgePathSegment],
+    ends: Vec<f64>,
+}
+
+impl<'a> PathLengths<'a> {
+    pub(crate) fn new(path: &'a FlattenedEdgePath) -> Self {
+        let mut length = 0.0;
+        let ends = path
+            .segments
+            .iter()
+            .map(|segment| {
+                length += segment_length(*segment);
+                length
+            })
+            .collect();
+        Self {
+            segments: &path.segments,
+            ends,
+        }
     }
 
-    let target_length = f64::from(progress) * total_length;
-    let mut traversed = 0.0;
-    let mut last_non_degenerate = None;
-    for &segment in &flattened.segments {
-        let length = segment_length(segment);
-        if length <= f64::EPSILON {
-            continue;
+    pub(crate) fn sample(
+        &self,
+        path: &EdgePath,
+        progress: f32,
+    ) -> Result<EdgePathSample, EdgePathSampleError> {
+        let total = self.ends.last().copied().unwrap_or_default();
+        if total <= f64::EPSILON {
+            return Ok(EdgePathSample {
+                point: command_endpoint(
+                    path.commands
+                        .first()
+                        .ok_or(EdgePathSampleError::EmptyPath)?,
+                ),
+                tangent: endpoint_tangent(path, progress).unwrap_or(DEFAULT_TANGENT),
+            });
         }
-        last_non_degenerate = Some(segment);
-        let segment_end = traversed + length;
-        if target_length < segment_end || progress <= 0.0 {
-            let amount = ((target_length - traversed) / length).clamp(0.0, 1.0);
-            let point = interpolate_f64(segment.from, segment.to, amount);
-            let tangent = if progress <= 0.0 {
-                source_tangent(path)
-            } else {
-                unit_tangent(segment.from, segment.to)
-            }
-            .unwrap_or(DEFAULT_TANGENT);
-            return Ok(EdgePathSample { point, tangent });
-        }
-        traversed = segment_end;
+        let distance = f64::from(progress) * total;
+        let index = if progress >= 1.0 {
+            self.ends.partition_point(|&end| end < total)
+        } else {
+            self.ends.partition_point(|&end| end <= distance)
+        };
+        let segment = self.segments[index];
+        let start = if index == 0 {
+            0.0
+        } else {
+            self.ends[index - 1]
+        };
+        let amount = ((distance - start) / (self.ends[index] - start)).clamp(0.0, 1.0);
+        let tangent = if progress <= 0.0 || progress >= 1.0 {
+            endpoint_tangent(path, progress)
+        } else {
+            None
+        };
+        Ok(EdgePathSample {
+            point: interpolate_f64(segment.from, segment.to, amount),
+            tangent: tangent
+                .or_else(|| unit_tangent(segment.from, segment.to))
+                .unwrap_or(DEFAULT_TANGENT),
+        })
     }
-
-    let last = last_non_degenerate.ok_or(EdgePathSampleError::EmptyPath)?;
-    Ok(EdgePathSample {
-        point: last.to,
-        tangent: target_tangent(path)
-            .or_else(|| unit_tangent(last.from, last.to))
-            .unwrap_or(DEFAULT_TANGENT),
-    })
 }
 
 /// Resolves an [`EdgeRoute`] into a concrete [`EdgePath`].
@@ -438,6 +448,9 @@ pub fn resolve_edge_path_ex(
         }
     } else {
         match route {
+            EdgeRoute::Arc { curvature } => {
+                arc_path(endpoints, curvature, f64::from(parallel_offset))?
+            }
             EdgeRoute::Straight => {
                 if offset != 0.0 {
                     offset_curve_edge_path(endpoints.source, endpoints.target, offset)?
@@ -691,6 +704,50 @@ pub fn straight_edge_path(
         ],
         label,
     })
+}
+
+pub(crate) fn arc_path(endpoints: EdgePosition, curvature: f32, offset: f64) -> Option<EdgePath> {
+    if !EdgeRoute::arc(curvature).is_valid() {
+        return None;
+    }
+    let from = endpoints.source.point;
+    let to = endpoints.target.point;
+    let dx = f64::from(to.x) - f64::from(from.x);
+    let dy = f64::from(to.y) - f64::from(from.y);
+    let length = dx.hypot(dy);
+    if length <= 1e-4 {
+        return straight_edge_path(endpoints.source, endpoints.target);
+    }
+    let bulge = f64::from(curvature) * length + 2.0 * offset;
+    // Degree elevation of a quadratic with control at mid + normal * bulge.
+    let coordinate = |a: f32, b: f32, normal: f64| {
+        let (a, b) = (f64::from(a), f64::from(b));
+        let mid = (a + b) * 0.5;
+        let q = mid + normal * bulge;
+        (
+            (a + (2.0 / 3.0) * (q - a)) as f32,
+            (b + (2.0 / 3.0) * (q - b)) as f32,
+            (mid + 0.5 * normal * bulge) as f32,
+        )
+    };
+    let (x1, x2, x) = coordinate(from.x, to.x, -dy / length);
+    let (y1, y2, y) = coordinate(from.y, to.y, dx / length);
+    let path = EdgePath {
+        commands: vec![
+            PathCommand::MoveTo(from),
+            PathCommand::CubicTo {
+                control1: CanvasPoint::new(x1, y1),
+                control2: CanvasPoint::new(x2, y2),
+                to,
+            },
+        ],
+        label: EdgePathLabel {
+            point: CanvasPoint::new(x, y),
+            offset_x: (x - from.x).abs(),
+            offset_y: (y - from.y).abs(),
+        },
+    };
+    path.is_finite().then_some(path)
 }
 
 fn offset_curve_edge_path(
@@ -2018,7 +2075,7 @@ fn segment_length(seg: EdgePathSegment) -> f64 {
     (f64::from(seg.to.x) - f64::from(seg.from.x)).hypot(f64::from(seg.to.y) - f64::from(seg.from.y))
 }
 
-fn unit_tangent(from: CanvasPoint, to: CanvasPoint) -> Option<CanvasPoint> {
+pub(crate) fn unit_tangent(from: CanvasPoint, to: CanvasPoint) -> Option<CanvasPoint> {
     let dx = f64::from(to.x) - f64::from(from.x);
     let dy = f64::from(to.y) - f64::from(from.y);
     let len = dx.hypot(dy);

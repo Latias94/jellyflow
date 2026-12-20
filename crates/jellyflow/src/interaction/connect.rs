@@ -711,6 +711,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
                 profile.scene.min_node_hit_size_px,
                 overrides,
                 &BTreeSet::new(),
+                &view.frame_hulls(overrides),
                 None,
             )
         } else {

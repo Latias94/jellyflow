@@ -540,11 +540,47 @@ fn is_auto_label(placement: &EdgeLabelPlacement) -> bool {
     placement.is_auto()
 }
 
+/// An independently positioned edge annotation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EdgeLabel {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "is_auto_label")]
+    pub placement: EdgeLabelPlacement,
+}
+
+impl EdgeLabel {
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            placement: EdgeLabelPlacement::Auto,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_placement(mut self, placement: EdgeLabelPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.placement.is_valid()
+    }
+}
+
 /// Visual routing style for an edge.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum EdgeRoute {
     Straight,
+    /// Signed quadratic bulge as a fraction of chord length.
+    Arc {
+        #[serde(default = "default_arc_curvature")]
+        curvature: f32,
+    },
     Bezier {
         #[serde(default = "default_bezier_curvature")]
         curvature: f32,
@@ -732,7 +768,11 @@ const fn default_fork_spine_offset() -> f32 {
     EdgeRoute::DEFAULT_FORK_SPINE_OFFSET
 }
 
-const fn default_bezier_curvature() -> f32 {
+const fn default_arc_curvature() -> f32 {
+    EdgeRoute::DEFAULT_ARC_CURVATURE
+}
+
+fn default_bezier_curvature() -> f32 {
     EdgeRoute::DEFAULT_BEZIER_CURVATURE
 }
 
@@ -767,6 +807,13 @@ impl EdgeRoute {
     }
 
     pub const DEFAULT_FORK_SPINE_OFFSET: f32 = 28.0;
+    pub const DEFAULT_ARC_CURVATURE: f32 = 0.22;
+
+    #[must_use]
+    pub const fn arc(curvature: f32) -> Self {
+        Self::Arc { curvature }
+    }
+
     pub const DEFAULT_BEZIER_CURVATURE: f32 = 0.48;
     pub const DEFAULT_MINDMAP_CURVATURE: f32 = 0.45;
     pub const DEFAULT_ORTHOGONAL_OFFSET: f32 = 20.0;
@@ -860,6 +907,7 @@ impl EdgeRoute {
         match self {
             Self::Orthogonal { center, .. } | Self::SmoothStep { center, .. } => center,
             Self::Straight
+            | Self::Arc { .. }
             | Self::Bezier { .. }
             | Self::MindmapBranch { .. }
             | Self::ForkSpine { .. }
@@ -871,6 +919,7 @@ impl EdgeRoute {
     pub fn is_valid(self) -> bool {
         match self {
             Self::Straight | Self::Polyline => true,
+            Self::Arc { curvature } => curvature.is_finite() && curvature.abs() <= 4.0,
             Self::ForkSpine {
                 spine_offset,
                 border_radius,
@@ -1290,6 +1339,8 @@ pub struct Edge<E = ()> {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "is_auto_label")]
     pub label_placement: EdgeLabelPlacement,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_labels: Vec<EdgeLabel>,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -1366,6 +1417,7 @@ impl<E> Edge<E> {
             target_marker: EdgeMarkerKind::Arrow,
             label: None,
             label_placement: EdgeLabelPlacement::Auto,
+            extra_labels: Vec::new(),
             hidden: false,
             selectable: None,
             deletable: None,
@@ -1409,6 +1461,12 @@ impl<E> Edge<E> {
     #[must_use]
     pub const fn with_target_marker(mut self, marker: EdgeMarkerKind) -> Self {
         self.target_marker = marker;
+        self
+    }
+
+    #[must_use]
+    pub fn with_extra_label(mut self, label: EdgeLabel) -> Self {
+        self.extra_labels.push(label);
         self
     }
 
@@ -1723,7 +1781,9 @@ impl<N, E, P> Graph<N, E, P> {
             if !edge.route.is_valid() || edge.waypoints.iter().any(|p| !p.is_finite()) {
                 errors.push(GraphValidationError::InvalidEdgeRoute(id));
             }
-            if !edge.label_placement.is_valid() {
+            if !edge.label_placement.is_valid()
+                || !edge.extra_labels.iter().all(EdgeLabel::is_valid)
+            {
                 errors.push(GraphValidationError::InvalidEdgeLabelPlacement(id));
             }
         }

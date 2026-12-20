@@ -101,6 +101,22 @@ impl<'a> PortFacts<'a> {
 }
 
 impl<'a> EdgeFacts<'a> {
+    /// Slot zero is reserved even when the primary label is absent.
+    #[must_use]
+    pub fn label_at(&self, index: usize) -> Option<(&str, EdgeLabelPlacement)> {
+        if index == 0 {
+            return Some((self.label.as_deref()?, self.label_placement));
+        }
+        let label = self.extra_labels.get(index - 1)?;
+        Some((&label.text, label.placement))
+    }
+
+    pub(crate) fn has_absolute_extra_label(&self) -> bool {
+        self.extra_labels
+            .iter()
+            .any(|label| matches!(label.placement, EdgeLabelPlacement::CanvasPoint(_)))
+    }
+
     #[must_use]
     pub fn new(id: EdgeId, source: NodeId, target: NodeId) -> Self {
         Self {
@@ -113,6 +129,7 @@ impl<'a> EdgeFacts<'a> {
             route: EdgeRoute::default(),
             waypoints: Cow::Borrowed(&[]),
             label_placement: EdgeLabelPlacement::Auto,
+            extra_labels: Cow::Borrowed(&[]),
             source_marker: EdgeMarkerKind::None,
             target_marker: EdgeMarkerKind::Arrow,
             label: None,
@@ -178,6 +195,7 @@ pub(super) fn edge_to_facts<E>(edge: &Edge<E>) -> EdgeFacts<'_> {
         route: edge.route,
         waypoints: Cow::Borrowed(&edge.waypoints),
         label_placement: edge.label_placement,
+        extra_labels: Cow::Borrowed(&edge.extra_labels),
         source_marker: edge.source_marker,
         target_marker: edge.target_marker,
         label: edge.label.as_deref().map(Cow::Borrowed),

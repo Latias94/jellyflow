@@ -235,6 +235,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             if let EdgeLabelPlacement::CanvasPoint(point) = &mut cloned.label_placement {
                 *point = point.offset(offset);
             }
+            for label in &mut cloned.extra_labels {
+                if let EdgeLabelPlacement::CanvasPoint(point) = &mut label.placement {
+                    *point = point.offset(offset);
+                }
+                if !label.is_valid() {
+                    return Err(StoreError::InvalidGeometry);
+                }
+            }
             if !cloned.label_placement.is_valid() {
                 return Err(StoreError::InvalidGeometry);
             }

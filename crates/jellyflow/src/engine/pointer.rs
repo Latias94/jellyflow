@@ -9,7 +9,71 @@ use crate::{
 
 use super::{CanvasEngine, DocumentStamp, HeldPointer};
 
+#[derive(Clone, Copy, PartialEq)]
+enum PressOwner {
+    Canvas,
+    Child,
+    Editor,
+    Text,
+}
+
 impl CanvasEngine {
+    fn primary_owner(
+        &self,
+        hit: HitTarget,
+        modifiers: crate::ModifiersState,
+        ctx: InputContext,
+    ) -> PressOwner {
+        if self.has_active_gesture()
+            || self.tool_mode() == ToolMode::Passthrough
+            || !matches!(
+                hit,
+                HitTarget::Node(_) | HitTarget::Background | HitTarget::Edge(_)
+            )
+        {
+            return PressOwner::Canvas;
+        }
+        let is_pan = self.space_held || self.tool_mode() == ToolMode::Hand;
+        let canvas_tool = matches!(self.tool_mode(), ToolMode::Lasso | ToolMode::Cut);
+        if is_pan || canvas_tool {
+            return PressOwner::Canvas;
+        }
+        if ctx.over_interactive_child {
+            return PressOwner::Child;
+        }
+        if self.tool_mode() != ToolMode::Select {
+            return PressOwner::Canvas;
+        }
+        if matches!(hit, HitTarget::Node(node) if self.editing_node() == Some(node)) {
+            return PressOwner::Editor;
+        }
+        let selectable = ctx.over_selectable_text
+            && match self.profile().text {
+                TextDragPolicy::SelectWhenSelected => {
+                    !modifiers.shift
+                        && !modifiers.secondary
+                        && matches!(hit, HitTarget::Node(node) if self.view.selection().nodes.contains(&node))
+                }
+                TextDragPolicy::SelectText => true,
+                TextDragPolicy::SelectWithModifier => modifiers.alt,
+                TextDragPolicy::DragCardUnlessEditing => false,
+            };
+        if selectable {
+            PressOwner::Text
+        } else {
+            PressOwner::Canvas
+        }
+    }
+
+    pub(super) fn text_cursor(&self) -> bool {
+        self.text_surface.is_some_and(|(hit, modifiers, ctx)| {
+            matches!(
+                self.primary_owner(hit, modifiers, ctx),
+                PressOwner::Text | PressOwner::Editor
+            )
+        })
+    }
+
     pub(super) fn pointer_down<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &T,
@@ -49,24 +113,23 @@ impl CanvasEngine {
             && sample.modifiers.control
             && profile.bindings.right_ctrl_cut;
         let tool = self.tool_mode();
-        let canvas_tool = primary && matches!(tool, ToolMode::Lasso | ToolMode::Cut);
-        let intercepts_text = is_pan
-            || (primary && matches!(tool, ToolMode::Connect | ToolMode::Lasso | ToolMode::Cut));
-        let selectable_text = primary && ctx.over_selectable_text;
-        let yield_text = selectable_text
-            && (editing_here
-                || (!intercepts_text
-                    && match profile.text {
-                        TextDragPolicy::SelectText => true,
-                        TextDragPolicy::DragCardUnlessEditing => false,
-                        TextDragPolicy::SelectWithModifier => sample.modifiers.alt,
-                    }));
+        self.text_surface = Some((hit, sample.modifiers, ctx));
+        let owner = if primary {
+            self.primary_owner(hit, sample.modifiers, ctx)
+        } else if ctx.over_interactive_child && !is_pan {
+            PressOwner::Child
+        } else {
+            PressOwner::Canvas
+        };
 
         let mut effects = if matches!(hit, HitTarget::Overlay(_) | HitTarget::Occluder)
-            || yield_text
-            || (ctx.over_interactive_child && !is_pan && !canvas_tool && hit != HitTarget::MiniMap)
+            || owner != PressOwner::Canvas
         {
             self.clicks.clear();
+            CanvasEffects::default()
+        } else if primary && let HitTarget::NodeAdornment(node, slot) = hit {
+            self.clicks.clear();
+            self.pointer = Some(HeldPointer::Adornment(node, slot));
             CanvasEffects::default()
         } else if primary && hit == HitTarget::MiniMap {
             self.clicks.clear();
@@ -127,7 +190,10 @@ impl CanvasEngine {
             effects.consumed = true;
             effects.redraw = true;
         }
-        if effects.consumed && primary && !ctx.has_keyboard_focus {
+        if (effects.consumed || (owner == PressOwner::Text && !ctx.over_interactive_child))
+            && primary
+            && !ctx.has_keyboard_focus
+        {
             effects.focus = FocusEffect::RequestCanvas;
         }
         effects.suppress_text_selection = primary && effects.consumed;
@@ -362,7 +428,7 @@ impl CanvasEngine {
                     ..CanvasEffects::default()
                 };
             }
-            Some(HeldPointer::EdgeClick(..)) => {
+            Some(HeldPointer::Adornment(..) | HeldPointer::EdgeClick(..)) => {
                 return CanvasEffects {
                     consumed: true,
                     ..CanvasEffects::default()
@@ -375,6 +441,7 @@ impl CanvasEngine {
         }
         if self.controller.is_idle() {
             let (hit, bridge) = self.input_hit(target, sample.view_pos, ctx);
+            self.text_surface = Some((hit, sample.modifiers, ctx));
             return self
                 .controller
                 .on_hover(target, &self.view, hit, sample.view_pos, bridge);
@@ -419,13 +486,29 @@ impl CanvasEngine {
         }
         self.set_viewport_size(sample.viewport_size);
         self.clicks.moved(sample);
-        let (hit, bridge) =
-            if self.clicks.is_pressed() || matches!(pointer, HeldPointer::Branch { .. }) {
-                self.input_hit(target, sample.view_pos, ctx)
-            } else {
-                (HitTarget::Background, None)
-            };
+        let (hit, bridge) = if self.clicks.is_pressed()
+            || ctx.over_selectable_text
+            || matches!(
+                pointer,
+                HeldPointer::Branch { .. } | HeldPointer::Adornment(..)
+            ) {
+            self.input_hit(target, sample.view_pos, ctx)
+        } else {
+            (HitTarget::Background, None)
+        };
+        self.text_surface = Some((hit, sample.modifiers, ctx));
         let (mut effects, confirmed) = match pointer {
+            HeldPointer::Adornment(node, slot) => {
+                let mut effects = CanvasEffects::default();
+                if hit == HitTarget::NodeAdornment(node, slot)
+                    && self.view.is_node_effectively_visible(node)
+                {
+                    effects
+                        .events
+                        .push(CanvasEvent::NodeAdornmentClicked { node, slot });
+                }
+                (effects, false)
+            }
             HeldPointer::MiniMap(projection) => (self.pan_minimap(projection, sample), false),
             HeldPointer::RightClickOrPan(start) => {
                 if self.promote_right_pan(target, start, sample) {

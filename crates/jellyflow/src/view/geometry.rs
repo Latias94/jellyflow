@@ -34,6 +34,19 @@ impl CanvasView {
         ports: Option<&[MeasuredPort]>,
         kind: MeasurementKind,
     ) -> bool {
+        let changed = self.update_node_geometry(source, node, bounds, ports, kind);
+        self.refresh_hulls([]);
+        changed
+    }
+
+    pub(crate) fn update_node_geometry<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        bounds: CanvasRect,
+        ports: Option<&[MeasuredPort]>,
+        kind: MeasurementKind,
+    ) -> bool {
         if kind == MeasurementKind::PresentationOnly || !bounds.is_positive_finite() {
             return false;
         }
@@ -109,6 +122,7 @@ impl CanvasView {
             };
 
         if changed {
+            self.hulls.mark(facts.container);
             self.cached_content_bounds = None;
             if eff_visible {
                 self.node_index.upsert(node, canonical_rect);
@@ -257,6 +271,7 @@ impl CanvasView {
             }
             changed.push(id);
         }
+        self.refresh_hulls(changed.iter().copied());
         self.refresh_structural_nodes(changed.iter().copied());
         for id in changed {
             self.invalidate_node_ports(id);

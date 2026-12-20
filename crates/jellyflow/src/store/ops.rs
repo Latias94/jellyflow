@@ -834,7 +834,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         added: Edge<E>,
         replaced: &[EdgeId],
     ) -> Result<UndoOp<N, E, P>, StoreError> {
-        if !added.route.is_valid() || !added.label_placement.is_valid() {
+        if !added.route.is_valid()
+            || !added.label_placement.is_valid()
+            || !added.extra_labels.iter().all(crate::EdgeLabel::is_valid)
+        {
             return Err(StoreError::InvalidGeometry);
         }
         let removed = replaced
@@ -915,6 +918,66 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok((edge, op))
     }
 
+    pub(super) fn exec_set_edge_extra_labels(
+        &mut self,
+        edge: EdgeId,
+        labels: &[crate::EdgeLabel],
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        if !labels.iter().all(crate::EdgeLabel::is_valid) {
+            return Err(StoreError::InvalidGeometry);
+        }
+        let before = &self
+            .graph
+            .edges
+            .get(&edge)
+            .ok_or(StoreError::MissingEdge(edge))?
+            .extra_labels;
+        if before == labels {
+            return Ok(None);
+        }
+        let op = UndoOp::SetEdgeExtraLabels {
+            edge,
+            before: before.clone(),
+            after: labels.to_vec(),
+        };
+        self.apply_redo_op(&op);
+        Ok(Some(op))
+    }
+
+    pub(super) fn exec_translate_edge_extra_labels(
+        &mut self,
+        edge: EdgeId,
+        delta: CanvasPoint,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        if !delta.is_finite() {
+            return Err(StoreError::InvalidGeometry);
+        }
+        let labels = &self
+            .graph
+            .edges
+            .get(&edge)
+            .ok_or(StoreError::MissingEdge(edge))?
+            .extra_labels;
+        let mut points = Vec::new();
+        for (index, label) in labels.iter().enumerate() {
+            if let EdgeLabelPlacement::CanvasPoint(before) = label.placement {
+                let after = before + delta;
+                if !after.is_finite() {
+                    return Err(StoreError::InvalidGeometry);
+                }
+                if after != before {
+                    points.push((index, before, after));
+                }
+            }
+        }
+        if points.is_empty() {
+            return Ok(None);
+        }
+        let op = UndoOp::TranslateEdgeExtraLabels { edge, points };
+        self.apply_redo_op(&op);
+        Ok(Some(op))
+    }
+
     pub(super) fn exec_set_edge_label_placement(
         &mut self,
         edge: EdgeId,
@@ -961,7 +1024,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             .ok_or(StoreError::MissingEdge(edge_id))?;
         let before_route = edge.route;
         let before_waypoints = edge.waypoints.clone();
-        let after_waypoints = waypoints.unwrap_or_else(|| before_waypoints.clone());
+        let after_waypoints = waypoints.unwrap_or_else(|| {
+            if matches!(route, EdgeRoute::Arc { .. })
+                && !matches!(before_route, EdgeRoute::Arc { .. })
+            {
+                Vec::new()
+            } else {
+                before_waypoints.clone()
+            }
+        });
         if before_route == route && before_waypoints == after_waypoints {
             return Ok(None);
         }

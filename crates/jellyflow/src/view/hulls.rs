@@ -1,0 +1,160 @@
+use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::{CanvasView, LiveNodeRects};
+use crate::{
+    CanvasRect, HierarchicalSpatialIndex, HullOptions, NodeId, RoundedHull, compute_rounded_hull,
+};
+
+type HullMap = FxHashMap<NodeId, Arc<RoundedHull>>;
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct HullCache {
+    pub(super) options: FxHashMap<NodeId, HullOptions>,
+    pub(super) index: HierarchicalSpatialIndex<NodeId>,
+    resting: Arc<HullMap>,
+    dirty: FxHashSet<NodeId>,
+}
+
+impl HullCache {
+    pub(super) fn mark(&mut self, owner: Option<NodeId>) {
+        if let Some(id) = owner
+            && self.options.contains_key(&id)
+        {
+            self.dirty.insert(id);
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: NodeId) {
+        if self.options.remove(&id).is_some() {
+            self.index.remove(id);
+            Arc::make_mut(&mut self.resting).remove(&id);
+            self.dirty.remove(&id);
+        }
+    }
+}
+
+/// A frame shares resting hulls and replaces only groups with moving members.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct FrameHulls {
+    resting: Arc<HullMap>,
+    moving: FxHashMap<NodeId, Option<RoundedHull>>,
+}
+
+impl FrameHulls {
+    pub(crate) fn get(&self, id: NodeId) -> Option<&RoundedHull> {
+        match self.moving.get(&id) {
+            Some(hull) => hull.as_ref(),
+            None => self.resting.get(&id).map(Arc::as_ref),
+        }
+    }
+}
+
+impl CanvasView {
+    /// Enables a view-local outline derived solely from explicit container membership.
+    pub fn set_container_hull(&mut self, container: NodeId, options: Option<HullOptions>) -> bool {
+        if let Some(options) = options {
+            let Some(options) = options.clamped() else {
+                return false;
+            };
+            if !self.nodes.get(&container).is_some_and(|n| n.is_container)
+                || self.hulls.options.get(&container) == Some(&options)
+            {
+                return false;
+            }
+            self.hulls.options.insert(container, options);
+            self.hulls.mark(Some(container));
+            self.refresh_hulls([]);
+        } else {
+            if !self.hulls.options.contains_key(&container) {
+                return false;
+            }
+            self.hulls.remove(container);
+        }
+        self.touch_scene();
+        true
+    }
+
+    /// Resting geometry for detachment and membership probes.
+    #[must_use]
+    pub fn container_hull(&self, container: NodeId) -> Option<&RoundedHull> {
+        self.hulls.resting.get(&container).map(Arc::as_ref)
+    }
+
+    fn derive_hull(&self, id: NodeId, live: Option<&LiveNodeRects>) -> Option<RoundedHull> {
+        let options = self.hulls.options.get(&id)?;
+        if !self.is_node_effectively_visible(id) {
+            return None;
+        }
+        let rects: Vec<_> = self
+            .container_children(id)
+            .iter()
+            .filter_map(|member| {
+                let node = self.nodes.get(member).filter(|n| n.effectively_visible)?;
+                live.and_then(|nodes| nodes.get(member))
+                    .copied()
+                    .unwrap_or(Some(node.rect))
+            })
+            .collect();
+        compute_rounded_hull(&rects, options.padding, options.corner_radius)
+    }
+
+    pub(crate) fn refresh_hulls(&mut self, changed: impl IntoIterator<Item = NodeId>) {
+        if self.hulls.options.is_empty() {
+            return;
+        }
+        for id in changed {
+            // InternalNode::container is the reverse index of container_children.
+            self.hulls
+                .mark(self.nodes.get(&id).and_then(|node| node.container));
+            self.hulls.mark(Some(id));
+        }
+        for id in std::mem::take(&mut self.hulls.dirty) {
+            if let Some(hull) = self.derive_hull(id, None) {
+                self.hulls.index.upsert(id, hull.bounds());
+                Arc::make_mut(&mut self.hulls.resting).insert(id, Arc::new(hull));
+            } else {
+                self.hulls.index.remove(id);
+                Arc::make_mut(&mut self.hulls.resting).remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn frame_hulls(&self, nodes: &LiveNodeRects) -> FrameHulls {
+        let mut hulls = FrameHulls {
+            resting: self.hulls.resting.clone(),
+            moving: FxHashMap::default(),
+        };
+        if !self.hulls.options.is_empty() {
+            for member in nodes.keys() {
+                if let Some(owner) = self.nodes.get(member).and_then(|node| node.container)
+                    && self.hulls.options.contains_key(&owner)
+                {
+                    hulls
+                        .moving
+                        .entry(owner)
+                        .or_insert_with(|| self.derive_hull(owner, Some(nodes)));
+                }
+            }
+        }
+        hulls
+    }
+
+    pub(crate) fn hull_candidates(
+        &self,
+        query: CanvasRect,
+        live: Option<&FrameHulls>,
+    ) -> Vec<NodeId> {
+        let mut ids = self.hulls.index.query_rect(query);
+        if let Some(live) = live {
+            ids.retain(|id| !live.moving.contains_key(id));
+            ids.extend(live.moving.iter().filter_map(|(&id, hull)| {
+                hull.as_ref()
+                    .filter(|h| h.bounds().intersects(query))
+                    .map(|_| id)
+            }));
+        }
+        ids
+    }
+}

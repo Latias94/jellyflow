@@ -139,6 +139,9 @@ impl CanvasView {
             }
         }
 
+        if self.hulls.options.contains_key(&container) {
+            return out;
+        }
         // Spatial members (higher z_index whose center lies inside container rect).
         let candidates = self.node_index.query_rect(container_rect);
         for id in candidates {
@@ -302,11 +305,15 @@ impl CanvasView {
         let candidates = self.node_index.query_rect(query);
         candidates
             .into_iter()
+            .chain(self.hull_candidates(query, None))
             .filter(|&node_id| {
                 self.nodes.get(&node_id).is_some_and(|n| {
                     n.effectively_visible
                         && pred(n)
-                        && node_hit_contains(n.rect, canvas_pt, min_size)
+                        && self.container_hull(node_id).map_or_else(
+                            || node_hit_contains(n.rect, canvas_pt, min_size),
+                            |h| h.contains_point(canvas_pt),
+                        )
                 })
             })
             .max_by_key(|id| {
@@ -321,6 +328,7 @@ impl CanvasView {
         min_size_px: Option<f32>,
         overrides: &LiveNodeRects,
         dragging: &BTreeSet<NodeId>,
+        hulls: &super::FrameHulls,
         foreground: Option<bool>,
     ) -> Option<NodeId> {
         let point = view_point.to_canvas_point(self.viewport)?;
@@ -334,7 +342,10 @@ impl CanvasView {
         let mut consider = |id, node: &InternalNode, rect| {
             if node.effectively_visible
                 && foreground.is_none_or(|fg| fg == (node.z_index >= 0))
-                && node_hit_contains(rect, point, min_size)
+                && hulls.get(id).map_or_else(
+                    || node_hit_contains(rect, point, min_size),
+                    |h| h.contains_point(point),
+                )
             {
                 let rank = (
                     node.z_index >= 0,
@@ -359,6 +370,11 @@ impl CanvasView {
         for (&id, &rect) in overrides {
             if let (Some(rect), Some(node)) = (rect, self.nodes.get(&id)) {
                 consider(id, node, rect);
+            }
+        }
+        for id in self.hull_candidates(query, Some(hulls)) {
+            if let Some(node) = self.nodes.get(&id) {
+                consider(id, node, node.rect);
             }
         }
         best.map(|(_, _, _, _, id)| id)

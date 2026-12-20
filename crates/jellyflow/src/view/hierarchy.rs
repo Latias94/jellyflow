@@ -478,6 +478,7 @@ impl CanvasView {
         self.cached_content_bounds = None;
         self.prune_node_selection();
 
+        self.refresh_hulls(changed.iter().copied());
         self.refresh_structural_nodes(changed.iter().copied());
         let mut pair_changed = FxHashSet::default();
         let incident: FxHashSet<_> = changed

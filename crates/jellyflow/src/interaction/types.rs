@@ -34,6 +34,7 @@ pub enum ToolMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CursorHint {
+    Text,
     #[default]
     Default,
     Pointer,
@@ -127,6 +128,10 @@ impl DropCommitOutcome {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CanvasEvent {
+    NodeAdornmentClicked {
+        node: NodeId,
+        slot: u32,
+    },
     SelectionChanged {
         selection: Selection,
         origin: ChangeOrigin,

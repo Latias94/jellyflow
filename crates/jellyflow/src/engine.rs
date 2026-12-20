@@ -26,6 +26,7 @@ use self::frame::OverlayRegistration;
 #[derive(Debug, Clone, Copy)]
 enum HeldPointer {
     Gesture(PointerButton),
+    Adornment(NodeId, u32),
     RightClickOrPan(PointerSample),
     EdgeClick(EdgeId, SelectionMode),
     Branch {
@@ -42,7 +43,9 @@ impl HeldPointer {
         match self {
             Self::Gesture(button) => button,
             Self::RightClickOrPan(_) => PointerButton::Right,
-            Self::Branch { .. } | Self::EdgeClick(..) | Self::MiniMap(_) => PointerButton::Left,
+            Self::Adornment(..) | Self::Branch { .. } | Self::EdgeClick(..) | Self::MiniMap(_) => {
+                PointerButton::Left
+            }
         }
     }
 }
@@ -78,7 +81,16 @@ struct EditState {
     collapsed: bool,
 }
 
-type LabelBoundsStamp = (GraphId, Option<(u64, u64)>, u64, crate::ViewportTransform);
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FrameHitStamp {
+    document: Option<GraphId>,
+    instance: Option<u64>,
+    revisions: Option<GraphRevisions>,
+    scene: u64,
+    viewport: crate::ViewportTransform,
+    size: ViewSize,
+    presentation_active: bool,
+}
 
 /// A renderer-neutral canvas. Adapters supply native samples and measurements, then carry out
 /// returned effects; only this engine decides gesture ownership and when to submit a command.
@@ -112,8 +124,11 @@ pub struct CanvasEngine {
     pending_frame: Option<u64>,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
-    edge_label_bounds: crate::scene::LabelBounds,
-    edge_label_bounds_stamp: Option<LabelBoundsStamp>,
+    // While chrome is being rebuilt, move the native data here to preserve valid measurements.
+    saved_hits: std::sync::Arc<crate::FrameHits>,
+    hit_stamp: Option<FrameHitStamp>,
+    last_frame_rev: Option<u64>,
+    text_surface: Option<(crate::HitTarget, crate::ModifiersState, crate::InputContext)>,
     last_lod: Option<NodeLod>,
     occluders: Vec<ViewRect>,
     minimap_override: Option<Option<ViewRect>>,
@@ -170,8 +185,10 @@ impl CanvasEngine {
             pending_frame: None,
             hit_plan: None,
             overlays: Vec::new(),
-            edge_label_bounds: Default::default(),
-            edge_label_bounds_stamp: None,
+            saved_hits: Default::default(),
+            hit_stamp: None,
+            last_frame_rev: None,
+            text_surface: None,
             last_lod: None,
             occluders: Vec::new(),
             minimap_override: None,
@@ -370,8 +387,8 @@ impl CanvasEngine {
             self.edit = None;
             self.space_held = false;
             self.overlays.clear();
-            self.edge_label_bounds.clear();
-            self.edge_label_bounds_stamp = None;
+            self.hit_stamp = None;
+            self.text_surface = None;
             self.last_lod = None;
             if self.document.is_some() {
                 self.view.clear_node_lod_overrides();
@@ -389,6 +406,7 @@ impl CanvasEngine {
         self.view.sync_graph(source);
         if self.spatial_stamp != Some(stamp.spatial_key())
             || self.view.scene_rev() != before
+            || self.synced_revisions != stamp.revisions
             || self.graph_policy != Some(policy)
             || self.drop_probe_dirty
         {
@@ -405,6 +423,11 @@ impl CanvasEngine {
         self.layout_animator.prune_missing(source);
         self.preview_animator.prune_missing(source);
         self.controller.prune_hover(source, &self.view);
+        if let Some(HeldPointer::Adornment(node, _)) = self.pointer
+            && !self.view.is_node_effectively_visible(node)
+        {
+            self.cancel_gesture();
+        }
         self.edit = self.edit.and_then(|edit| {
             let collapsed = self.view.is_collapsed(edit.node);
             (self.view.is_node_effectively_visible(edit.node)
@@ -417,7 +440,16 @@ impl CanvasEngine {
     fn invalidate_frame(&mut self) {
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.pending_frame = None;
-        self.hit_plan = None;
+        self.last_frame_rev = None;
+        if let Some(plan) = self.hit_plan.take() {
+            self.saved_hits = plan.hits;
+        }
+        if self
+            .hit_stamp
+            .is_some_and(|stamp| stamp.presentation_active)
+        {
+            self.hit_stamp = None;
+        }
     }
 
     fn set_viewport_size(&mut self, size: ViewSize) {
@@ -592,6 +624,20 @@ impl CanvasEngine {
             selection.select_node(node, SelectionMode::Replace);
         }
         self.set_selection(source, selection);
+    }
+
+    /// Configure a container after syncing its document. No graph edits or history are created.
+    pub fn set_container_hull(
+        &mut self,
+        container: NodeId,
+        options: Option<crate::HullOptions>,
+    ) -> bool {
+        if !self.view.set_container_hull(container, options) {
+            return false;
+        }
+        self.drop_probe_dirty = true;
+        self.invalidate_frame();
+        true
     }
 
     pub fn set_emphasis_mode(&mut self, mode: EmphasisMode) -> bool {

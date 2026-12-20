@@ -53,6 +53,7 @@ pub enum HitTarget {
     Connect(NodeId, HandlePosition),
     DropBadge(NodeId, BranchSide),
     Port(PortId),
+    NodeAdornment(NodeId, u32),
     Node(NodeId),
     Edge(EdgeId),
     StructuralBranch(NodeId),
@@ -72,13 +73,14 @@ struct OverlayHit {
 struct HitGeometry {
     document: GraphId,
     instance: Option<u64>,
-    source_revision: Option<(u64, u64)>,
+    source_revision: Option<crate::GraphRevisions>,
     scene_rev: u64,
     viewport: ViewportTransform,
     lod: NodeLod,
     options: RenderLayoutOptions,
     minimap: Option<ViewRect>,
     drop_badge: Option<(NodeId, BranchSide, ViewRect)>,
+    hulls: crate::view::FrameHulls,
     node_overrides: LiveNodeRects,
     dragging_nodes: BTreeSet<NodeId>,
     edge_overrides: LiveEdgeRoutes,
@@ -103,60 +105,135 @@ struct DeferredChrome {
     presentation: InteractionPresentation,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct LabelBounds {
-    entries: Vec<(EdgeId, ViewRect)>,
-    // Registration order is independent of storage order for overlapping labels.
-    index: FxHashMap<EdgeId, (usize, u64)>,
-    // An explicitly empty renderer has no anchor hit either.
-    suppressed: FxHashSet<EdgeId>,
-    order: u64,
+/// Screen-space placement independent of canonical node measurement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct AdornmentPlacement {
+    pub anchor: (f32, f32),
+    pub offset_px: ViewPoint,
+    pub align: (f32, f32),
 }
 
-impl LabelBounds {
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.index.clear();
-        self.suppressed.clear();
-        self.order = 0;
+impl AdornmentPlacement {
+    #[must_use]
+    pub fn side(anchor: (f32, f32), align: (f32, f32)) -> Self {
+        Self {
+            anchor,
+            align,
+            offset_px: ViewPoint::default(),
+        }
     }
 
-    pub(crate) fn register(&mut self, edge: EdgeId, bounds: Option<ViewRect>) {
-        let Some(bounds) = bounds else {
-            self.remove(edge);
-            self.suppressed.insert(edge);
+    #[must_use]
+    pub fn right_center() -> Self {
+        Self::side((1.0, 0.5), (0.5, 0.5))
+    }
+
+    #[must_use]
+    pub fn top_right() -> Self {
+        Self::side((1.0, 0.0), (0.5, 0.5))
+    }
+
+    #[must_use]
+    pub const fn with_offset_px(mut self, offset_px: ViewPoint) -> Self {
+        self.offset_px = offset_px;
+        self
+    }
+
+    #[must_use]
+    pub fn resolve_top_left(self, node: ViewRect, size: ViewSize) -> ViewPoint {
+        ViewPoint::new(
+            node.origin.x + self.anchor.0 * node.size.width + self.offset_px.x
+                - self.align.0 * size.width,
+            node.origin.y + self.anchor.1 * node.size.height + self.offset_px.y
+                - self.align.1 * size.height,
+        )
+    }
+}
+
+type LabelKey = (EdgeId, usize);
+
+/// Native hit regions collected after the final layout pass.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct FrameHits {
+    entries: Vec<(EdgeId, ViewRect)>,
+    slots: Vec<usize>,
+    index: FxHashMap<LabelKey, (usize, u64)>,
+    suppressed: FxHashSet<LabelKey>,
+    order: u64,
+    adornments: FxHashMap<(NodeId, u32), (ViewRect, u64)>,
+}
+
+impl FrameHits {
+    /// A missing rectangle explicitly suppresses the anchor fallback.
+    pub fn push_label(&mut self, edge: EdgeId, label_index: usize, rect: Option<ViewRect>) {
+        let key = (edge, label_index);
+        if rect.is_none() {
+            self.suppressed.insert(key);
+        } else {
+            self.suppressed.remove(&key);
+        }
+        let Some(bounds) = rect.filter(|r| r.is_positive_finite()) else {
+            if let Some((slot, _)) = self.index.remove(&key) {
+                self.entries.swap_remove(slot);
+                self.slots.swap_remove(slot);
+                if let Some(&(moved, _)) = self.entries.get(slot) {
+                    self.index.get_mut(&(moved, self.slots[slot])).unwrap().0 = slot;
+                }
+            }
             return;
         };
-        self.suppressed.remove(&edge);
-        if !bounds.is_positive_finite() {
-            self.remove(edge);
-            return;
-        }
         self.order += 1;
-        if let Some((slot, order)) = self.index.get_mut(&edge) {
+        if let Some((slot, order)) = self.index.get_mut(&key) {
             self.entries[*slot].1 = bounds;
             *order = self.order;
         } else {
-            self.index.insert(edge, (self.entries.len(), self.order));
+            self.index.insert(key, (self.entries.len(), self.order));
             self.entries.push((edge, bounds));
+            self.slots.push(label_index);
         }
     }
 
-    fn remove(&mut self, edge: EdgeId) {
-        if let Some((slot, _)) = self.index.remove(&edge) {
-            self.entries.swap_remove(slot);
-            if let Some((moved, _)) = self.entries.get(slot) {
-                self.index.get_mut(moved).unwrap().0 = slot;
-            }
+    pub fn push_adornment(&mut self, node: NodeId, slot: u32, rect: ViewRect) {
+        if rect.is_positive_finite() {
+            self.order += 1;
+            self.adornments.insert((node, slot), (rect, self.order));
+        } else {
+            self.adornments.remove(&(node, slot));
         }
     }
 
-    fn pick(&self, point: ViewPoint) -> Option<EdgeId> {
-        self.entries
+    pub(crate) fn validate_owners(&mut self, frame: &super::FramePlan) {
+        if self.adornments.is_empty() {
+            return;
+        }
+        let eligible: FxHashSet<_> = frame
+            .foreground_nodes
             .iter()
-            .filter(|(_, rect)| rect.contains_point(point))
-            .max_by_key(|(edge, _)| self.index[edge].1)
-            .map(|&(edge, _)| edge)
+            .chain(&frame.backdrop_nodes)
+            .filter(|item| item.accepts_canonical_measurement())
+            .map(|item| item.id)
+            .collect();
+        self.adornments
+            .retain(|(node, _), _| eligible.contains(node));
+    }
+
+    pub(crate) fn has_adornment(&self, node: NodeId, slot: u32) -> bool {
+        self.adornments.contains_key(&(node, slot))
+    }
+
+    fn pick_label(&self, point: ViewPoint) -> Option<EdgeId> {
+        self.index
+            .iter()
+            .filter(|(_, (index, _))| self.entries[*index].1.contains_point(point))
+            .max_by_key(|(_, (_, order))| *order)
+            .map(|(&(edge, _), _)| edge)
+    }
+
+    pub(crate) fn bounds(&self, edge: EdgeId, index: usize) -> Option<ViewRect> {
+        let &(slot, _) = self.index.get(&(edge, index))?;
+        Some(self.entries[slot].1)
     }
 }
 
@@ -168,11 +245,15 @@ pub struct HitPlan {
     geometry: Arc<HitGeometry>,
     deferred: Option<Arc<DeferredChrome>>,
     overlays: Vec<OverlayHit>,
-    pub(crate) edge_label_bounds: LabelBounds,
+    pub(crate) hits: Arc<FrameHits>,
     pub(crate) occluders: Vec<ViewRect>,
 }
 
 impl HitPlan {
+    pub(crate) fn hulls(&self) -> &crate::view::FrameHulls {
+        &self.geometry.hulls
+    }
+
     pub(crate) fn shows_ports(&self, view: &CanvasView, id: NodeId) -> bool {
         let geometry = &self.geometry;
         geometry
@@ -240,13 +321,14 @@ impl HitPlan {
             geometry: Arc::new(HitGeometry {
                 document: source.source_id(),
                 instance: source.instance_id(),
-                source_revision: source.revisions().map(|revisions| revisions.spatial_key()),
+                source_revision: source.revisions(),
                 scene_rev: view.scene_rev(),
                 viewport: layout.viewport,
                 lod: layout.lod,
                 options,
                 minimap,
                 drop_badge,
+                hulls: live.hulls,
                 node_overrides: live.nodes,
                 dragging_nodes: presentation.dragging_nodes.clone(),
                 edge_overrides: live.edges,
@@ -265,7 +347,7 @@ impl HitPlan {
             }),
             deferred: None,
             overlays: Vec::new(),
-            edge_label_bounds: LabelBounds::default(),
+            hits: Arc::default(),
             occluders: Vec::new(),
         }
     }
@@ -316,23 +398,43 @@ impl HitPlan {
     fn matches_source<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
         self.geometry.instance == source.instance_id()
             && self.geometry.document == source.source_id()
-            && self.geometry.source_revision == source.revisions().map(|rev| rev.spatial_key())
+            && self.geometry.source_revision == source.revisions()
     }
 
     /// Replace a label's measured screen bounds. Invalid bounds restore radius picking.
     pub fn register_edge_label_bounds(&mut self, edge: EdgeId, bounds: ViewRect) {
-        self.edge_label_bounds.register(edge, Some(bounds));
+        self.register_edge_label_bounds_at(edge, 0, bounds);
+    }
+
+    pub fn register_edge_label_bounds_at(&mut self, edge: EdgeId, index: usize, bounds: ViewRect) {
+        Arc::make_mut(&mut self.hits).push_label(edge, index, Some(bounds));
+    }
+
+    pub fn suppress_edge_label_hit(&mut self, edge: EdgeId) {
+        self.suppress_edge_label_hit_at(edge, 0);
+    }
+
+    pub fn suppress_edge_label_hit_at(&mut self, edge: EdgeId, index: usize) {
+        Arc::make_mut(&mut self.hits).push_label(edge, index, None);
     }
 
     #[must_use]
     pub fn edge_label_bounds(&self, edge: EdgeId) -> Option<ViewRect> {
-        let &(slot, _) = self.edge_label_bounds.index.get(&edge)?;
-        Some(self.edge_label_bounds.entries[slot].1)
+        self.edge_label_bounds_at(edge, 0)
+    }
+
+    #[must_use]
+    pub fn edge_label_bounds_at(&self, edge: EdgeId, index: usize) -> Option<ViewRect> {
+        self.hits.bounds(edge, index)
     }
 
     #[must_use]
     pub fn all_edge_label_bounds(&self) -> &[(EdgeId, ViewRect)] {
-        &self.edge_label_bounds.entries
+        &self.hits.entries
+    }
+
+    pub(crate) fn same_frame(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.geometry, &other.geometry)
     }
 
     /// Adds or replaces an overlay's hit rectangle. Supply the owner card and its screen rectangle
@@ -386,43 +488,29 @@ impl HitPlan {
         if let Some(chrome) = self.pick_chrome(view, source, point, include_minimap) {
             return chrome;
         }
-        if let Some(&(port, _)) = view
-            .live_ports_near(
+        if let Some(canvas) = point.to_canvas_point(geometry.viewport)
+            && let Some(edge) = view.pick_live_view_edge(
                 source,
-                point,
-                geometry.port_radius,
-                &geometry.node_overrides,
-                |p| self.shows_ports(view, p.node),
+                canvas,
+                geometry.edge_radius,
+                Some(&geometry.edge_overrides),
+                Some(&geometry.structural),
             )
-            .first()
         {
-            return HitTarget::Port(port);
+            return match edge {
+                crate::ViewEdgeId::Authored(id) => HitTarget::Edge(id),
+                crate::ViewEdgeId::Structural(id) => HitTarget::StructuralBranch(id),
+            };
         }
-        let pick_node = |foreground| {
-            view.pick_live_node(
-                point,
-                geometry.min_node_hit_size_px,
-                &geometry.node_overrides,
-                &geometry.dragging_nodes,
-                Some(foreground),
-            )
-            .map(HitTarget::Node)
-        };
-        pick_node(true)
-            .or_else(|| {
-                match view.pick_live_view_edge(
-                    source,
-                    point.to_canvas_point(geometry.viewport)?,
-                    geometry.edge_radius,
-                    Some(&geometry.edge_overrides),
-                    Some(&geometry.structural),
-                )? {
-                    crate::ViewEdgeId::Authored(id) => Some(HitTarget::Edge(id)),
-                    crate::ViewEdgeId::Structural(id) => Some(HitTarget::StructuralBranch(id)),
-                }
-            })
-            .or_else(|| pick_node(false))
-            .unwrap_or(HitTarget::Background)
+        view.pick_live_node(
+            point,
+            geometry.min_node_hit_size_px,
+            &geometry.node_overrides,
+            &geometry.dragging_nodes,
+            &geometry.hulls,
+            Some(false),
+        )
+        .map_or(HitTarget::Background, HitTarget::Node)
     }
 
     fn pick_chrome<S: GraphSource + ?Sized>(
@@ -495,14 +583,51 @@ impl HitPlan {
         {
             return Some(HitTarget::DropBadge(node, side));
         }
-        if let Some(edge) = self.edge_label_bounds.pick(point) {
+        if let Some(edge) = self.hits.pick_label(point) {
             return Some(HitTarget::Edge(edge));
+        }
+        if let Some(&(port, _)) = view
+            .live_ports_near(
+                source,
+                point,
+                geometry.port_radius,
+                &geometry.node_overrides,
+                |p| self.shows_ports(view, p.node),
+            )
+            .first()
+        {
+            return Some(HitTarget::Port(port));
+        }
+        if let Some((&(node, slot), _)) = self
+            .hits
+            .adornments
+            .iter()
+            .filter(|(_, (rect, _))| rect.contains_point(point))
+            .max_by_key(|(_, (_, order))| *order)
+        {
+            return Some(HitTarget::NodeAdornment(node, slot));
+        }
+        if let Some(node) = view.pick_live_node(
+            point,
+            geometry.min_node_hit_size_px,
+            &geometry.node_overrides,
+            &geometry.dragging_nodes,
+            &geometry.hulls,
+            Some(true),
+        ) {
+            return Some(HitTarget::Node(node));
         }
         let unmeasured = labels.iter().filter(|label| {
             (label.screen_pos.x - point.x).abs() <= radius
                 && (label.screen_pos.y - point.y).abs() <= radius
-                && !self.edge_label_bounds.index.contains_key(&label.edge)
-                && !self.edge_label_bounds.suppressed.contains(&label.edge)
+                && !self
+                    .hits
+                    .index
+                    .contains_key(&(label.edge, label.label_index))
+                && !self
+                    .hits
+                    .suppressed
+                    .contains(&(label.edge, label.label_index))
         });
         closest(unmeasured, point, |label| (label.screen_pos, radius))
             .map(|label| HitTarget::Edge(label.edge))
@@ -621,6 +746,7 @@ impl HitPlan {
                 bridged_card().or(Some(node))
             }
             HitTarget::Node(node)
+            | HitTarget::NodeAdornment(node, _)
             | HitTarget::Resize(node, _)
             | HitTarget::Connect(node, _)
             | HitTarget::DropBadge(node, _) => Some(node),

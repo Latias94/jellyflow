@@ -62,6 +62,7 @@ impl CanvasView {
             }
         }
         let changed = self.reposition_resting(ids);
+        self.refresh_hulls(changed.iter().map(|&(id, _, _)| id));
         self.refresh_structural_nodes(changed.iter().map(|&(id, _, _)| id));
         changed
     }

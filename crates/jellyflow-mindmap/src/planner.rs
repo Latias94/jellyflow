@@ -72,8 +72,9 @@ fn preserve_routes(
     };
     let mut routes = Vec::new();
     for change in &request.default_batch.changes {
-        let (Change::SetEdgeRoute { edge, .. } | Change::SetEdgeLabelPlacement { edge, .. }) =
-            change
+        let (Change::SetEdgeRoute { edge, .. }
+        | Change::SetEdgeLabelPlacement { edge, .. }
+        | Change::TranslateEdgeExtraLabels { edge, .. }) = change
         else {
             continue;
         };
@@ -84,6 +85,13 @@ fn preserve_routes(
             continue;
         };
         if shift == CanvasPoint::default() || delta(e.target) != Some(shift) {
+            continue;
+        }
+        if matches!(change, Change::TranslateEdgeExtraLabels { .. }) {
+            routes.push(Change::TranslateEdgeExtraLabels {
+                edge: *edge,
+                delta: shift,
+            });
             continue;
         }
         if matches!(change, Change::SetEdgeLabelPlacement { .. }) {

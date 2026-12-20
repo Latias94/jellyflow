@@ -116,10 +116,12 @@ impl CanvasEngine {
             CanvasInput::PointerMove(sample) => self.pointer_move(target, sample, context),
             CanvasInput::PointerUp(sample) => self.pointer_up(target, sample, context),
             CanvasInput::PointerCancel | CanvasInput::FocusLost => {
+                self.text_surface = None;
                 self.space_held = false;
                 self.cancel_gesture()
             }
             CanvasInput::PointerLeave => {
+                self.text_surface = None;
                 let mut effects = self.controller.on_pointer_leave();
                 if self.controller.is_external_dragging() {
                     self.last_sample = None;
@@ -228,7 +230,11 @@ impl CanvasEngine {
         if effects.redraw && !paint_only {
             self.invalidate_frame();
         }
-        effects.cursor = self.controller.cursor_hint();
+        effects.cursor = if self.text_cursor() {
+            crate::CursorHint::Text
+        } else {
+            self.controller.cursor_hint()
+        };
         if matches!(self.pointer, Some(HeldPointer::MiniMap(_))) {
             effects.cursor = crate::CursorHint::Grabbing;
         }
@@ -373,6 +379,9 @@ impl CanvasEngine {
         if self.tool_mode() == ToolMode::Passthrough {
             return CanvasEffects::default();
         }
+        if let Some((_, current, _)) = &mut self.text_surface {
+            *current = modifiers;
+        }
         let Some((mut sample, panel)) = self.last_sample else {
             return CanvasEffects::default();
         };
@@ -418,6 +427,9 @@ impl CanvasEngine {
         sample: KeySample,
         ctx: InputContext,
     ) -> CanvasEffects {
+        if let Some((_, current, _)) = &mut self.text_surface {
+            *current = sample.modifiers;
+        }
         if sample.key == LogicalKey::Space && !sample.pressed {
             return CanvasEffects {
                 consumed: std::mem::take(&mut self.space_held),

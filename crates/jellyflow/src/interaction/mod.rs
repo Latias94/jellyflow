@@ -372,6 +372,9 @@ impl CanvasController {
         }
         let (node, edge, port, chrome_cursor) = match target {
             HitTarget::Node(node) => (hover_bridge.or(Some(node)), None, None, None),
+            HitTarget::NodeAdornment(node, _) => {
+                (Some(node), None, None, Some(CursorHint::Pointer))
+            }
             HitTarget::DropBadge(node, _) => (Some(node), None, None, None),
             HitTarget::Port(port) => (
                 source.port(port).map(|facts| facts.node),

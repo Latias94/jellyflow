@@ -23,6 +23,20 @@ pub(super) struct RevisionChanges {
 }
 
 impl RevisionChanges {
+    pub(super) fn labels(before: &[crate::EdgeLabel], after: &[crate::EdgeLabel]) -> Self {
+        Self {
+            topology: false,
+            content: before
+                .iter()
+                .map(|l| &l.text)
+                .ne(after.iter().map(|l| &l.text)),
+            geometry: before
+                .iter()
+                .map(|l| l.placement)
+                .ne(after.iter().map(|l| l.placement)),
+        }
+    }
+
     fn includes(self, bump: RevisionBump) -> bool {
         match bump {
             RevisionBump::Topology => self.topology,
@@ -147,6 +161,15 @@ pub(super) enum UndoOp<N, E, P> {
         removed: Vec<Edge<E>>,
     },
     RemoveEdge(Edge<E>),
+    SetEdgeExtraLabels {
+        edge: EdgeId,
+        before: Vec<crate::EdgeLabel>,
+        after: Vec<crate::EdgeLabel>,
+    },
+    TranslateEdgeExtraLabels {
+        edge: EdgeId,
+        points: Vec<(usize, CanvasPoint, CanvasPoint)>,
+    },
     SetEdgeLabelPlacement {
         edge: EdgeId,
         before: EdgeLabelPlacement,
@@ -180,7 +203,11 @@ impl<N, E, P> UndoOp<N, E, P> {
     fn affects_revision(&self, bump: RevisionBump) -> bool {
         match self {
             Self::UpdateNodeData { .. } => bump == RevisionBump::Content,
-            Self::SetBranchOffset { .. }
+            Self::SetEdgeExtraLabels { before, after, .. } => {
+                RevisionChanges::labels(before, after).includes(bump)
+            }
+            Self::TranslateEdgeExtraLabels { .. }
+            | Self::SetBranchOffset { .. }
             | Self::MoveNodes(_)
             | Self::ResizeNode { .. }
             | Self::SetBranchConnector { .. }
@@ -536,6 +563,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 );
             }
             UndoOp::RemoveEdge(edge) => self.remove_edge_raw(edge.id),
+            UndoOp::SetEdgeExtraLabels { edge, after, .. } => {
+                if let Some(e) = self.graph.edges.get_mut(edge) {
+                    e.extra_labels.clone_from(after);
+                }
+            }
+            UndoOp::TranslateEdgeExtraLabels { edge, points } => {
+                if let Some(e) = self.graph.edges.get_mut(edge) {
+                    for &(index, _, point) in points {
+                        e.extra_labels[index].placement = EdgeLabelPlacement::CanvasPoint(point);
+                    }
+                }
+            }
             UndoOp::SetEdgeLabelPlacement { edge, after, .. } => {
                 if let Some(e) = self.graph.edges.get_mut(edge) {
                     e.label_placement = *after;
@@ -753,6 +792,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 }
             }
             UndoOp::RemoveEdge(edge) => self.insert_edge_raw(edge.clone()),
+            UndoOp::SetEdgeExtraLabels { edge, before, .. } => {
+                if let Some(e) = self.graph.edges.get_mut(edge) {
+                    e.extra_labels.clone_from(before);
+                }
+            }
+            UndoOp::TranslateEdgeExtraLabels { edge, points } => {
+                if let Some(e) = self.graph.edges.get_mut(edge) {
+                    for &(index, point, _) in points {
+                        e.extra_labels[index].placement = EdgeLabelPlacement::CanvasPoint(point);
+                    }
+                }
+            }
             UndoOp::SetEdgeLabelPlacement { edge, before, .. } => {
                 if let Some(e) = self.graph.edges.get_mut(edge) {
                     e.label_placement = *before;
