@@ -8,11 +8,11 @@ use crate::backend::{
 };
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, BranchSide, CanvasPoint, CanvasRect, CanvasView, DropIntent,
-    DropPreview, EdgeEndpointPosition, EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintItem,
-    EdgePaintPlan, EdgePath, EdgePathAnchor, FramePlan, GraphSource, HitTarget,
+    DropPreview, EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgePaintPlan,
+    EdgePath, EdgePathAnchor, ForkTrunkPaintItem, FramePlan, GraphSource, HitTarget,
     InteractionPresentation, MiniMapOptions, MiniMapProjection, NodeEmphasis, NodeId, PathCommand,
     SummaryBracketPaintItem, ViewEdgeId, ViewPoint, ViewSize, ViewportTransform,
-    build_minimap_scene, flatten_edge_path, straight_edge_path,
+    build_minimap_scene, flatten_edge_path,
 };
 use rustc_hash::FxHashMap;
 
@@ -274,7 +274,7 @@ pub(super) fn edge_flags(id: ViewEdgeId, presentation: &InteractionPresentation)
             presentation.cut_edges.contains(&edge),
             presentation
                 .drop_preview
-                .is_some_and(|p| p.target_edge == Some(edge)),
+                .is_some_and(|p| matches!(p.intent, DropIntent::SpliceEdge { edge: target, .. } if target == edge)),
         ),
         ViewEdgeId::Structural(child) => {
             (presentation.cut_structural_branches.contains(&child), false)
@@ -283,6 +283,8 @@ pub(super) fn edge_flags(id: ViewEdgeId, presentation: &InteractionPresentation)
 }
 
 const MAX_STROKE_WIDTH_PX: f32 = 256.0;
+const MAX_HALO_WIDTH_PX: f32 = 64.0;
+const MAX_VISIBLE_DASHES: usize = 8192;
 
 fn default_edge_width(appearance: &CanvasAppearance, zoom: f32) -> f32 {
     let width = positive(Some(appearance.edge_stroke_width)).unwrap_or(2.0);
@@ -294,14 +296,7 @@ fn scaled_width(width: f32, zoom: f32) -> f32 {
 }
 
 fn edge_base_width(style: EdgeStyle, zoom: f32, fallback: f32) -> f32 {
-    positive(style.stroke_width).map_or(fallback, |width| {
-        let scaled = scaled_width(width, zoom);
-        if positive(style.end_width).is_some() {
-            scaled
-        } else {
-            scaled.clamp(1.25, 6.0)
-        }
-    })
+    positive(style.stroke_width).map_or(fallback, |width| scaled_width(width, zoom))
 }
 
 fn resting_width(kind: EdgeKind, width: f32) -> f32 {
@@ -330,7 +325,7 @@ fn paint_fork_trunks(
     zoom: f32,
     base_width: f32,
     style: impl Fn(&EdgePaintItem) -> EdgeStyle,
-    mut paint: impl FnMut(&jellyflow::ForkTrunkPaintItem, Hsla, f32),
+    mut paint: impl FnMut(&[ForkTrunkPaintItem], Hsla, f32),
 ) {
     if plan.fork_trunks.is_empty() {
         return;
@@ -346,28 +341,70 @@ fn paint_fork_trunks(
             .stroke_color
             .unwrap_or_else(|| base_color(item.kind, item.proxied, appearance));
         let width = resting_width(item.kind, edge_base_width(style, zoom, base_width));
-        let stroke = wings
+        let (shared, narrowest, dimmed) = wings
             .entry((item.effective_source, item.source_side))
-            .or_insert(Some((color, width)));
-        if let Some((first, narrowest)) = stroke {
-            if *first == color {
-                *narrowest = narrowest.min(width);
-            } else {
-                *stroke = None;
-            }
+            .or_insert((Some(color), width, true));
+        if *shared != Some(color) {
+            *shared = None;
         }
+        *narrowest = narrowest.min(width);
+        *dimmed &= item.emphasis == NodeEmphasis::Dimmed;
     }
+
+    // Preserve first appearance order. One nonzero fill per wing composites
+    // overlapping caps just once, including both arms of a T junction.
+    let mut groups = Vec::<Vec<ForkTrunkPaintItem>>::new();
+    let mut indices = FxHashMap::default();
     for trunk in &plan.fork_trunks {
-        let (color, width) = wings
-            .get(&(trunk.parent, trunk.side))
-            .copied()
-            .flatten()
-            .unwrap_or((
-                appearance.theme.edge_structural,
-                resting_width(EdgeKind::Structural, base_width),
-            ));
-        paint(trunk, color, width);
+        let index = *indices
+            .entry((trunk.parent, trunk.side))
+            .or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+        groups[index].push(*trunk);
     }
+    for group in groups {
+        let key = (group[0].parent, group[0].side);
+        let (shared, width, dimmed) = wings.get(&key).copied().unwrap_or((
+            None,
+            resting_width(EdgeKind::Structural, base_width),
+            false,
+        ));
+        let mut color = shared.unwrap_or(appearance.theme.edge_structural);
+        if dimmed {
+            color.a *= opacity(appearance.chrome.dimmed_edge_opacity);
+        }
+        paint(&group, color, width);
+    }
+}
+
+fn fork_path(
+    trunks: &[ForkTrunkPaintItem],
+    bounds: Bounds<Pixels>,
+    viewport: ViewportTransform,
+    width: f32,
+) -> PathBuilder {
+    let mut builder = ribbon_builder();
+    let clip = bounds.dilate(px(width));
+    for trunk in trunks {
+        let project = |p| canvas_to_window(bounds.origin, viewport, p);
+        let (Some(a), Some(b)) = (project(trunk.start), project(trunk.end)) else {
+            continue;
+        };
+        let length = screen_length(a, b);
+        visible_runs(&[(a, b, length)], clip, None, 0., |run| {
+            ribbon_runs(
+                run,
+                StrokeCap::Round,
+                |_| width * 0.5,
+                |sections| {
+                    builder.add_polygon(&ribbon_outline(sections), true);
+                },
+            );
+        });
+    }
+    builder
 }
 
 #[derive(Default)]
@@ -412,26 +449,9 @@ pub(super) fn paint_edges(
         viewport.zoom,
         base_width,
         style,
-        |trunk, color, width| {
-            let endpoint = |point| EdgeEndpointPosition {
-                point,
-                position: trunk.side,
-            };
-            if let Some(path) = straight_edge_path(endpoint(trunk.start), endpoint(trunk.end)) {
-                Wire {
-                    style: EdgeStyle::default(),
-                    color,
-                    width,
-                    target: None,
-                    end_width: None,
-                    halo: None,
-                    dash: None,
-                    phase: 0.0,
-                    source_marker: EdgeMarkerKind::None,
-                    target_marker: EdgeMarkerKind::None,
-                    target_marker_backoff: 0.0,
-                }
-                .paint(bounds, viewport, &path, window);
+        |trunks, color, width| {
+            if let Ok(path) = fork_path(trunks, bounds, viewport, width).build() {
+                window.paint_path(path, color);
             }
         },
     );
@@ -695,6 +715,11 @@ struct Wire {
 type ScreenPoint = Point<Pixels>;
 type ScreenSegment = (ScreenPoint, ScreenPoint, f64);
 
+fn screen_length(a: ScreenPoint, b: ScreenPoint) -> f64 {
+    (f64::from(b.x.as_f32()) - f64::from(a.x.as_f32()))
+        .hypot(f64::from(b.y.as_f32()) - f64::from(a.y.as_f32()))
+}
+
 fn screen_segments(
     origin: ScreenPoint,
     viewport: ViewportTransform,
@@ -707,7 +732,7 @@ fn screen_segments(
         .filter_map(|segment| {
             let a = canvas_to_window(origin, viewport, segment.from)?;
             let b = canvas_to_window(origin, viewport, segment.to)?;
-            let len = f64::from((b.x - a.x).as_f32()).hypot(f64::from((b.y - a.y).as_f32()));
+            let len = screen_length(a, b);
             (len.is_finite() && len > 1e-5).then_some((a, b, len))
         })
         .collect();
@@ -717,7 +742,15 @@ fn screen_segments(
 impl Wire {
     fn radius_at(&self, distance: f64, total: f64, extra: f32) -> f32 {
         let end = self.end_width.unwrap_or(self.width);
-        (self.width + extra + (end - self.width) * (distance / total) as f32) * 0.5
+        (self.width + (end - self.width) * (distance / total) as f32 + extra)
+            .min(MAX_STROKE_WIDTH_PX)
+            * 0.5
+    }
+
+    fn halo(&self) -> Option<EdgeHalo> {
+        let mut halo = self.style.halo.unwrap_or(self.halo)?;
+        halo.width_px = positive(Some(halo.width_px))?.min(MAX_HALO_WIDTH_PX);
+        Some(halo)
     }
 
     fn paint(
@@ -760,14 +793,11 @@ impl Wire {
         let end = (target != EdgeMarkerKind::None)
             .then(|| endpoint(EdgePathAnchor::Target))
             .flatten();
-        let stroke = |extra: f32,
-                      color: Hsla,
-                      gradient: Option<Hsla>,
-                      dash: Option<(f32, f32)>,
-                      phase: f64,
-                      window: &mut Window| {
-            let width = self.width + extra;
-            let dash = dash
+        let stroke = |extra: f32, color: Hsla, gradient: Option<Hsla>, window: &mut Window| {
+            let width = (self.width + extra).min(MAX_STROKE_WIDTH_PX);
+            let phase = self.phase;
+            let dash = self
+                .dash
                 .filter(|(d, g)| d.is_finite() && g.is_finite())
                 .map(|(d, g)| (d.max(1.0), g.max(1.0)));
             let safe = bounds.dilate(px(4096.0));
@@ -825,7 +855,7 @@ impl Wire {
                 let Some(segments) = screen_segments(bounds.origin, viewport, path) else {
                     return;
                 };
-                let clip = bounds.dilate(px(64.0_f32.max(max_width + extra)));
+                let clip = bounds.dilate(px((max_width + extra).clamp(64., MAX_STROKE_WIDTH_PX)));
                 let total: f64 = segments.iter().map(|s| s.2).sum();
                 visible_runs(&segments, clip, dash, phase, |run| {
                     if ribbon {
@@ -851,15 +881,10 @@ impl Wire {
                 window.paint_path(built, color);
             }
         };
-        if let Some(halo) = self
-            .style
-            .halo
-            .unwrap_or(self.halo)
-            .filter(|h| h.width_px.is_finite() && h.width_px > 0.0)
-        {
-            stroke(halo.width_px, halo.color, None, None, 0.0, window);
+        if let Some(halo) = self.halo() {
+            stroke(halo.width_px, halo.color, None, window);
         }
-        stroke(0.0, self.color, self.target, self.dash, self.phase, window);
+        stroke(0.0, self.color, self.target, window);
         let scale = viewport.zoom.sqrt().clamp(0.75, 1.35)
             * positive(self.style.marker_scale).unwrap_or(1.0);
         if source != EdgeMarkerKind::None
@@ -962,6 +987,7 @@ fn visible_runs(
 ) {
     let mut run = Vec::new();
     let mut dist = 0.0;
+    let mut remaining_dashes = MAX_VISIBLE_DASHES;
     for &(a, b, len) in segments {
         if let Some((t0, t1)) = clip_segment_to_bounds(a, b, clip) {
             let mut cursor = t0 * len;
@@ -975,8 +1001,8 @@ fn visible_runs(
                 }
                 let t = d / len;
                 point(
-                    px((f64::from(a.x.as_f32()) + f64::from((b.x - a.x).as_f32()) * t) as f32),
-                    px((f64::from(a.y.as_f32()) + f64::from((b.y - a.y).as_f32()) * t) as f32),
+                    px((f64::from(a.x.as_f32()) * (1. - t) + f64::from(b.x.as_f32()) * t) as f32),
+                    px((f64::from(a.y.as_f32()) * (1. - t) + f64::from(b.y.as_f32()) * t) as f32),
                 )
             };
             while cursor < end {
@@ -998,6 +1024,12 @@ fn visible_runs(
                         if !run.is_empty() {
                             emit(&run);
                             run.clear();
+                        }
+                        if dash.is_some() {
+                            if remaining_dashes == 0 {
+                                return;
+                            }
+                            remaining_dashes -= 1;
                         }
                         run.push(start);
                     }
@@ -1044,6 +1076,7 @@ fn ribbon_runs(
     let last = run.len() - 1;
     let mut sections = Vec::with_capacity(run.len());
     let ((mut ax, mut ay), mut length) = normal(0);
+    let mut bridge_end = false;
     for (i, &(center, distance)) in run.iter().enumerate() {
         let r = radius(distance);
         if i == 0 || i == last {
@@ -1084,9 +1117,52 @@ fn ribbon_runs(
             center
         };
 
+        // Bound the effect of a collapsed inner corner to one radius on
+        // adjacent straights. Preserve taper and gradient arc distances.
+        let support = |neighbor: usize, normal: (f32, f32), len: f32| {
+            let (p, d) = run[neighbor];
+            let t = r / len;
+            let center = center + (p - center) * t;
+            let distance = distance + (d - distance) * f64::from(t);
+            let offset = point(px(normal.0), px(normal.1)) * radius(distance);
+            Section {
+                center,
+                distance,
+                left: center + offset,
+                right: center - offset,
+                round: false,
+            }
+        };
+        let collapsed = inner == center && dot > -0.2 && (i > 1 || i + 1 < last);
+        if bridge_end {
+            sections.push(support(i + 1, (bx, by), next_length));
+            bridge_end = false;
+            (ax, ay) = (bx, by);
+            length = next_length;
+            continue;
+        }
+        if collapsed && length > 2. * r {
+            sections.push(support(i - 1, (ax, ay), length));
+            // A short step between parallel legs needs a single band.
+            // Opposing fans would notch both sides of the stroke.
+            if i + 1 < last {
+                let ((cx, cy), outgoing) = normal(i + 1);
+                let next_radius = radius(run[i + 1].1);
+                if ax * cx + ay * cy > 0.999
+                    && next_length <= r.min(next_radius)
+                    && outgoing > 2. * next_radius
+                {
+                    bridge_end = true;
+                    (ax, ay) = (bx, by);
+                    length = next_length;
+                    continue;
+                }
+            }
+        }
+
         // A fan has a single inner vertex and one arc-length color, including
         // at a reversal. Only actual dash and path ends receive line caps.
-        let angle = turn.atan2(dot);
+        let angle = (turn + 0.0).atan2(dot);
         let steps = (angle.abs() * r.sqrt() * 1.6).ceil().min(32.) as usize;
         for j in 0..=steps {
             let (nx, ny) = if j == 0 {
@@ -1110,6 +1186,9 @@ fn ribbon_runs(
                 right,
                 round: false,
             });
+        }
+        if collapsed && next_length > 2. * r {
+            sections.push(support(i + 1, (bx, by), next_length));
         }
         (ax, ay) = (bx, by);
         length = next_length;

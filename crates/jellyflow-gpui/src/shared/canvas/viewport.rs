@@ -1,7 +1,7 @@
 use jellyflow::{
-    CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphCommandTarget, NodeId,
-    ViewInsets, ViewRect, ViewSize, ViewportBookmark, ViewportTransform, ViewportTransition,
-    zoom_viewport,
+    CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphCommandTarget,
+    GraphSource, NodeId, ViewInsets, ViewRect, ViewSize, ViewportBookmark, ViewportTransform,
+    ViewportTransition, zoom_viewport,
 };
 
 use crate::backend::*;
@@ -382,33 +382,21 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         self.sync_reduce_motion(cx);
-        let mut unfolded = Vec::new();
-        let center = {
+        let (center, unfolded) = {
             let source = self.source.read(cx);
-            let Some(facts) = source.node(node) else {
+            let mut engine = self.engine.borrow_mut();
+            let Some(unfolded) = unfold_ancestors(&mut engine, source, node) else {
                 return;
             };
-            let mut engine = self.engine.borrow_mut();
-            let mut ancestor = facts.branch_parent;
-            for _ in 0..512 {
-                let Some(id) = ancestor else {
-                    break;
-                };
-                if engine.view().is_collapsed(id)
-                    && engine.set_view_collapsed(source, id, Some(false))
-                {
-                    unfolded.push(id);
-                }
-                ancestor = source.node(id).and_then(|facts| facts.branch_parent);
-            }
             let visible = engine
                 .view()
                 .visible_endpoint_or_proxy(node)
                 .unwrap_or(node);
-            engine
+            let center = engine
                 .view()
                 .node_rect(source, visible)
-                .and_then(|rect| rect.center())
+                .and_then(|rect| rect.center());
+            (center, unfolded)
         };
         if select {
             self.select_node(Some(node), cx);
@@ -578,5 +566,50 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             viewport_size: self.viewport_size(),
             lod,
         });
+    }
+}
+
+fn unfold_ancestors(
+    engine: &mut CanvasEngine,
+    source: &impl GraphSource,
+    node: NodeId,
+) -> Option<Vec<NodeId>> {
+    let facts = source.node(node)?;
+    let mut unfolded = Vec::new();
+    engine.sync(source);
+    let mut ancestor = facts.hierarchy_parent();
+    for _ in 0..512 {
+        let Some(id) = ancestor else { break };
+        if engine.view().is_collapsed(id) && engine.set_view_collapsed(source, id, Some(false)) {
+            unfolded.push(id);
+        }
+        ancestor = source.node(id).and_then(|facts| facts.hierarchy_parent());
+    }
+    Some(unfolded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CanvasEngine, CanvasPoint, unfold_ancestors};
+
+    #[test]
+    fn focus_unfolds_summary_ancestors_and_descendants() {
+        use jellyflow::{BranchSummary, Graph, Node};
+        let mut graph: Graph = Graph::new();
+        let card = || Node::new("topic", CanvasPoint::default(), ());
+        let root = graph.add_node(card().with_collapsed(true));
+        let member = graph.add_node(card().with_branch_parent(root, 0));
+        let summary = graph.add_node(
+            card()
+                .with_branch_summary(BranchSummary::new(root, [member]))
+                .with_collapsed(true),
+        );
+        let child = graph.add_node(card().with_branch_parent(summary, 0));
+        for (target, expected) in [(summary, vec![root]), (child, vec![summary, root])] {
+            let mut engine = CanvasEngine::default();
+            let unfolded = unfold_ancestors(&mut engine, &graph, target).unwrap();
+            assert_eq!(unfolded, expected);
+            assert!(engine.view().is_node_effectively_visible(target));
+        }
     }
 }

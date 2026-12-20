@@ -294,7 +294,7 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                     emphasis,
                 }]
             );
-            let [Shape::Mesh(halo), Shape::Mesh(stroke), ..] = &shapes[3..] else {
+            let [.., Shape::Mesh(halo), Shape::Mesh(stroke)] = shapes.as_slice() else {
                 panic!("missing bracket or halo")
             };
             let start = pos2(276., 40.) * zoom;

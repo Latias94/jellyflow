@@ -209,12 +209,12 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
     let root = graph.add_node(card(20., 220.));
     let upper = graph.add_node(card(220., 120.).with_branch_parent(root, 0));
     graph.add_node(card(220., 320.).with_branch_parent(root, 1));
-    graph.add_node(card(420., 60.).with_branch_parent(upper, 0));
+    let first_child = graph.add_node(card(420., 60.).with_branch_parent(upper, 0));
     graph.add_node(card(420., 180.).with_branch_parent(upper, 1));
     let mut view = CanvasView::new();
     view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::fork_spine()));
     view.sync_graph(&graph);
-    let plan = view.build_edge_paint_plan(
+    let mut plan = view.build_edge_paint_plan(
         &graph,
         ViewSize::new(600., 480.),
         &InteractionPresentation::default(),
@@ -237,17 +237,64 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
                 })
                 .with_width(3.)
         },
-        |trunk, color, width| {
-            let expected = if trunk.parent == root {
-                (appearance.theme.edge_structural, 2.)
+        |trunks, color, width| {
+            let expected = if trunks[0].parent == root {
+                (appearance.theme.edge_structural, 3.)
             } else {
                 (green, 3.)
             };
             assert_eq!((color, width), (expected.0, expected.1 * 1.15));
-            painted.push(*trunk);
+            painted.extend_from_slice(trunks);
         },
     );
-    assert_eq!(painted, plan.fork_trunks);
+    assert_eq!(painted.len(), plan.fork_trunks.len());
+    assert!(painted.iter().all(|t| plan.fork_trunks.contains(t)));
+    for item in &mut plan.resting_edges {
+        item.emphasis = if item.effective_source == root || item.target == first_child {
+            NodeEmphasis::Dimmed
+        } else {
+            NodeEmphasis::Normal
+        };
+    }
+    let bounds = Bounds::new(pt(0., 0.), size(px(600.), px(480.)));
+    let mut groups = 0;
+    paint_fork_trunks(
+        &plan,
+        &appearance,
+        1.,
+        2.,
+        |item| {
+            let color = if item.root_branch == Some(upper) {
+                green
+            } else {
+                rose
+            };
+            EdgeStyle::default()
+                .with_color(Hsla { a: 0.5, ..color })
+                .with_width(6.)
+        },
+        |trunks, color, width| {
+            groups += 1;
+            assert_eq!(trunks.len(), 3);
+            assert_eq!(width, 6. * 1.15);
+            if trunks[0].parent == root {
+                let mut expected = appearance.theme.edge_structural;
+                expected.a *= appearance.chrome.dimmed_edge_opacity;
+                assert_eq!(color, expected);
+            } else {
+                assert_eq!(color.a, 0.5);
+            }
+            let path = fork_path(trunks, bounds, view.viewport(), width)
+                .build()
+                .unwrap();
+            let path = PaintedPath::new(path, 1., ContentMask { bounds }, color.into());
+            let mut paints = Vec::new();
+            path.append_to(&mut paints, &mut vec![], &mut vec![]);
+            assert_eq!(paints.len(), 1);
+            assert!(!paints[0].even_odd.as_bool());
+        },
+    );
+    assert_eq!(groups, 2);
     for parent in [root, upper] {
         let wing: Vec<_> = painted.iter().filter(|t| t.parent == parent).collect();
         assert_eq!(wing.len(), 3);
@@ -339,9 +386,9 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
                     EdgeStyle::default().with_color(other).with_width(2.)
                 }
             },
-            |_, color, width| {
+            |trunks, color, width| {
                 assert_eq!((color, width), (green, 5. * 1.15));
-                painted += 1;
+                painted += trunks.len();
             },
         );
         assert!(painted > 0);
@@ -523,4 +570,108 @@ fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
             );
         }
     }
+}
+
+#[test]
+fn cardinal_reversals_sweep_outward() {
+    for (dx, dy) in [(1., 0.), (-1., 0.), (0., -1.), (0., 1.)] {
+        let joint = pt(100., 100.);
+        let a = pt(100. - 50. * dx, 100. - 50. * dy);
+        let run = [(a, 0.), (joint, 50.), (a, 100.)];
+        ribbon_runs(
+            &run,
+            StrokeCap::Butt,
+            |_| 6.,
+            |sections| {
+                let reach = sections
+                    .iter()
+                    .flat_map(|s| [s.left, s.right])
+                    .map(|p| p - joint)
+                    .map(|v| v.x.as_f32() * dx + v.y.as_f32() * dy)
+                    .fold(0.0_f32, f32::max);
+                assert!((5.9..=6.01).contains(&reach), "{dx} {dy}: {reach}");
+            },
+        );
+    }
+}
+
+#[test]
+fn one_pixel_z_bend_preserves_distant_straights() {
+    let run = [
+        (pt(0., 0.), 0.),
+        (pt(100., 0.), 100.),
+        (pt(100., 1.), 101.),
+        (pt(200., 1.), 201.),
+    ];
+    ribbon_runs(
+        &run,
+        StrokeCap::Butt,
+        |_| 6.,
+        |sections| {
+            assert!(sections.iter().all(|s| s.left.y - s.right.y == px(12.)));
+            for (x, y) in [(94., 0.), (106., 1.)] {
+                assert!(
+                    sections
+                        .iter()
+                        .any(|s| s.left == pt(x, y + 6.) && s.right == pt(x, y - 6.))
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
+    let appearance = CanvasAppearance::default();
+    let bounds = Bounds::new(pt(0., 0.), size(px(200.), px(100.)));
+    for width in [1_000_000., f32::MAX] {
+        let style = EdgeStyle::default()
+            .with_width(220.)
+            .with_dash(1., 1.)
+            .with_animated(3.)
+            .with_halo(appearance.theme.edge_structural, width);
+        let (wire, _) = styled_wire(StrokeState::default(), style, &appearance, 1., 2., 1.);
+        assert_eq!(wire.width, 220.);
+        let extra = wire.halo().unwrap().width_px;
+        assert_eq!(extra, MAX_HALO_WIDTH_PX);
+        assert_eq!(wire.radius_at(1., 2., extra), MAX_STROKE_WIDTH_PX * 0.5);
+        let a = pt(-268_435_456., 50.);
+        let b = pt(1_000_000., 50.);
+        let mut count = 0;
+        visible_runs(
+            &[(a, b, screen_length(a, b))],
+            bounds.dilate(px(MAX_STROKE_WIDTH_PX)),
+            wire.dash,
+            wire.phase,
+            |run| {
+                count += 1;
+                assert_eq!(run[1].0.x - run[0].0.x, px(1.));
+                assert_eq!(run[0].0.x.as_f32().rem_euclid(2.), 1.);
+            },
+        );
+        assert_eq!(count, 356);
+    }
+}
+
+#[test]
+fn splice_intent_identifies_target_without_preview_hint() {
+    use jellyflow::EdgeId;
+    let edge = EdgeId::new();
+    let mut presentation = InteractionPresentation::default();
+    presentation.drop_preview = Some(DropPreview::new(
+        DropIntent::SpliceEdge {
+            edge,
+            canvas_pos: CanvasPoint::default(),
+        },
+        None,
+        None,
+    ));
+    assert_eq!(
+        edge_flags(ViewEdgeId::Authored(edge), &presentation),
+        (false, true)
+    );
+    assert_eq!(
+        edge_flags(ViewEdgeId::Authored(EdgeId::new()), &presentation),
+        (false, false)
+    );
 }

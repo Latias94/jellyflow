@@ -288,116 +288,152 @@ impl EdgePainter {
         };
         // Reserve the back layer so even stateful resolvers run only once per branch.
         shapes.resize(plan.fork_trunks.len(), Shape::Noop);
-        for item in &plan.summary_brackets {
-            let target = EdgeStyleTarget::SummaryBracket {
-                summary_node: item.summary_node,
-                parent: item.parent,
-                branch_depth: item.branch_depth,
-                root_branch: item.root_branch,
-                selected: item.selected,
-                hovered: item.hovered,
-                emphasis: item.emphasis,
-            };
-            let mut ink = resolve(target, theme.structural, false);
-            ink.apply_state(
-                &self.appearance,
-                item.selected,
-                item.hovered,
-                item.emphasis,
-                None,
-            );
-            animated |= self.path(&mut shapes, &item.path, ink);
-        }
         let mut wings = FxHashMap::default();
-        for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
-            let Some(path) = item.path.path(view) else {
-                continue;
-            };
-            let cut = match item.view_edge {
-                ViewEdgeId::Authored(id) => presentation.cut_edges.contains(&id),
-                ViewEdgeId::Structural(child) => {
-                    presentation.cut_structural_branches.contains(&child)
-                }
-            };
-            let splice = presentation.drop_preview.is_some_and(|drop| {
-                matches!(drop.intent, DropIntent::SpliceEdge { edge, .. }
-                    if item.view_edge == ViewEdgeId::Authored(edge))
-            });
-            let target = EdgeStyleTarget::Edge {
-                view_edge: item.view_edge,
-                source: item.source,
-                target: item.target,
-                effective_source: item.effective_source,
-                effective_target: item.effective_target,
-                branch_depth: item.branch_depth,
-                root_branch: item.root_branch,
-                kind: item.kind,
-                proxied: item.proxied,
-                marked_for_cut: cut,
-                splice_target: splice,
-                selected: item.selected,
-                hovered: item.hovered,
-                emphasis: item.emphasis,
-            };
-            let default = if item.proxied {
-                theme.proxied
-            } else {
-                match item.kind {
-                    EdgeKind::Structural => theme.structural,
-                    EdgeKind::Reference => theme.reference,
-                    _ => theme.flow,
-                }
-            };
-            let mut ink = resolve(
-                target,
-                default,
-                item.proxied || item.kind == EdgeKind::Reference,
-            );
-            ink.markers = [item.source_marker, item.target_marker];
-            ink.target_backoff = item.target_marker_backoff_px;
-            if item.has_fork_trunk {
-                let stroke = wings
-                    .entry((item.effective_source, item.source_side))
-                    .or_insert(Some(Stroke::new(ink.width, ink.start)));
-                if let Some(shared) = stroke {
-                    if shared.color == ink.start {
-                        shared.width = shared.width.min(ink.width);
-                    } else {
-                        *stroke = None;
+        for (elevated, edges) in [(false, &plan.resting_edges), (true, &plan.elevated_edges)] {
+            for item in edges {
+                let Some(path) = item.path.path(view) else {
+                    continue;
+                };
+                let cut = match item.view_edge {
+                    ViewEdgeId::Authored(id) => presentation.cut_edges.contains(&id),
+                    ViewEdgeId::Structural(child) => {
+                        presentation.cut_structural_branches.contains(&child)
                     }
+                };
+                let splice = presentation.drop_preview.is_some_and(|drop| {
+                    matches!(drop.intent, DropIntent::SpliceEdge { edge, .. }
+                    if item.view_edge == ViewEdgeId::Authored(edge))
+                });
+                let target = EdgeStyleTarget::Edge {
+                    view_edge: item.view_edge,
+                    source: item.source,
+                    target: item.target,
+                    effective_source: item.effective_source,
+                    effective_target: item.effective_target,
+                    branch_depth: item.branch_depth,
+                    root_branch: item.root_branch,
+                    kind: item.kind,
+                    proxied: item.proxied,
+                    marked_for_cut: cut,
+                    splice_target: splice,
+                    selected: item.selected,
+                    hovered: item.hovered,
+                    emphasis: item.emphasis,
+                };
+                let default = if item.proxied {
+                    theme.proxied
+                } else {
+                    match item.kind {
+                        EdgeKind::Structural => theme.structural,
+                        EdgeKind::Reference => theme.reference,
+                        _ => theme.flow,
+                    }
+                };
+                let mut ink = resolve(
+                    target,
+                    default,
+                    item.proxied || item.kind == EdgeKind::Reference,
+                );
+                ink.markers = [item.source_marker, item.target_marker];
+                ink.target_backoff = item.target_marker_backoff_px;
+                if item.has_fork_trunk {
+                    let (shared, width, dimmed) = wings
+                        .entry((item.effective_source, item.source_side))
+                        .or_insert((Some(ink.start), ink.width, true));
+                    if *shared != Some(ink.start) {
+                        *shared = None;
+                    }
+                    *width = width.min(ink.width);
+                    *dimmed &= item.emphasis == NodeEmphasis::Dimmed;
                 }
+                let preview = if cut {
+                    Some(theme.cut)
+                } else if splice {
+                    Some(theme.valid)
+                } else {
+                    None
+                };
+                ink.apply_state(
+                    &self.appearance,
+                    item.selected,
+                    item.hovered,
+                    item.emphasis,
+                    preview,
+                );
+                animated |= self.path(&mut shapes, path, ink);
             }
-            let preview = if cut {
-                Some(theme.cut)
-            } else if splice {
-                Some(theme.valid)
-            } else {
-                None
-            };
-            ink.apply_state(
-                &self.appearance,
-                item.selected,
-                item.hovered,
-                item.emphasis,
-                preview,
-            );
-            animated |= self.path(&mut shapes, path, ink);
+            for item in &plan.summary_brackets {
+                let raised =
+                    item.selected || item.hovered || item.emphasis == NodeEmphasis::Highlighted;
+                if raised != elevated {
+                    continue;
+                }
+                let target = EdgeStyleTarget::SummaryBracket {
+                    summary_node: item.summary_node,
+                    parent: item.parent,
+                    branch_depth: item.branch_depth,
+                    root_branch: item.root_branch,
+                    selected: item.selected,
+                    hovered: item.hovered,
+                    emphasis: item.emphasis,
+                };
+                let mut ink = resolve(target, theme.structural, false);
+                ink.apply_state(
+                    &self.appearance,
+                    item.selected,
+                    item.hovered,
+                    item.emphasis,
+                    None,
+                );
+                animated |= self.path(&mut shapes, &item.path, ink);
+            }
         }
-        for (slot, trunk) in shapes.iter_mut().zip(&plan.fork_trunks) {
-            let stroke = wings
-                .get(&(trunk.parent, trunk.side))
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| Stroke::new(default_width, theme.structural));
-            if let (Some(a), Some(b)) = (
+        let mut junctions = FxHashMap::default();
+        for (slot, trunk) in plan.fork_trunks.iter().enumerate() {
+            let key = (trunk.parent, trunk.side);
+            let (shared, width, dimmed) =
+                wings
+                    .get(&key)
+                    .copied()
+                    .unwrap_or((None, default_width, false));
+            let mut color = shared.unwrap_or(theme.structural);
+            if dimmed {
+                color = color.gamma_multiply(dimmed_opacity(&self.appearance));
+            }
+            let stroke = Stroke::new(width, color);
+            let (Some(a), Some(b)) = (
                 self.projection.canvas(trunk.start),
                 self.projection.canvas(trunk.end),
-            ) && let Some((start, end)) = clip_segment(a, b, self.clip.expand(stroke.width + 1.))
-                && end > start
-            {
-                *slot = ribbon::trunk(a.lerp(b, start), a.lerp(b, end), stroke);
+            ) else {
+                continue;
+            };
+            let Some((start, end)) = clip_segment(a, b, self.clip.expand(width + 1.)) else {
+                continue;
+            };
+            let (from, to) = (segment_point(a, b, start), segment_point(a, b, end));
+            if from.distance_sq(to) <= 1e-6 {
+                continue;
+            }
+            let horizontal = matches!(trunk.side, HandlePosition::Left | HandlePosition::Right);
+            let stem = horizontal == (a.y == b.y);
+            let joint = if stem { b } else { a };
+            if color.a() < 255 && self.clip.expand(width + 1.).contains(joint) {
+                let (_, fork) = junctions
+                    .entry((key, joint.x.to_bits(), joint.y.to_bits()))
+                    .or_insert_with(|| (slot, ribbon::Fork::new(joint, stroke)));
+                if stem {
+                    fork.stem = Some(from);
+                } else {
+                    fork.arms.push(to);
+                }
+            } else {
+                shapes[slot] = ribbon::trunk(from, to, stroke);
             }
         }
+        for (slot, fork) in junctions.into_values() {
+            shapes[slot] = fork.shape();
+        }
+        shapes.retain(|shape| !matches!(shape, Shape::Noop));
         (shapes, animated)
     }
 
@@ -485,13 +521,14 @@ impl EdgePainter {
             .filter_map(|segment| {
                 let from = self.projection.canvas(segment.from)?;
                 let to = self.projection.canvas(segment.to)?;
-                let length = from.distance(to);
+                let length = segment_length(from, to);
                 (length > 0.001 && length.is_finite()).then_some((from, to, length))
             })
             .collect();
-        let total: f32 = segments.iter().map(|segment| segment.2).sum();
-        let start = ink.style.source_backoff_px.max(0.0);
-        let target_backoff = ink.style.target_backoff_px.max(0.0) + ink.target_backoff.max(0.0);
+        let total: f64 = segments.iter().map(|segment| segment.2).sum();
+        let start = f64::from(ink.style.source_backoff_px.max(0.0));
+        let target_backoff = f64::from(ink.style.target_backoff_px.max(0.0))
+            + f64::from(ink.target_backoff.max(0.0));
         let end = total - target_backoff;
         if !total.is_finite() || start >= end {
             return false;
@@ -511,7 +548,13 @@ impl EdgePainter {
         };
         let has_visible_geometry =
             ribbon::paint(shapes, self.clip, &segments, &ink, start, end, phase);
-        let animated = moving && has_visible_geometry;
+        let animated = moving
+            && has_visible_geometry
+            && (ink.start.a() > 0
+                || ink.end.a() > 0
+                || ink
+                    .halo
+                    .is_some_and(|h| h.color.a() > 0 && h.width_px.is_finite() && h.width_px > 0.));
         let scale = ink.style.marker_scale.unwrap_or(1.0);
         if !scale.is_finite() || scale <= 0.0 {
             return animated;
@@ -537,7 +580,7 @@ impl EdgePainter {
                         shapes,
                         self.clip,
                         kind,
-                        tip.lerp(inside, remaining / len),
+                        segment_point(tip, inside, remaining / len),
                         tip - inside,
                         ink.marker_color.unwrap_or(color),
                         scale,
@@ -562,6 +605,13 @@ struct Ink {
     dash: Option<(f32, f32)>,
     markers: [EdgeMarkerKind; 2],
     target_backoff: f32,
+}
+
+fn dimmed_opacity(appearance: &CanvasAppearance) -> f32 {
+    finite_opacity(
+        appearance.chrome.dimmed_edge_opacity,
+        crate::CanvasChromeStyle::default().dimmed_edge_opacity,
+    )
 }
 
 impl Ink {
@@ -589,10 +639,7 @@ impl Ink {
             self.width += extra_width;
             self.end_width += extra_width;
         } else if emphasis == NodeEmphasis::Dimmed {
-            let opacity = finite_opacity(
-                appearance.chrome.dimmed_edge_opacity,
-                crate::CanvasChromeStyle::default().dimmed_edge_opacity,
-            );
+            let opacity = dimmed_opacity(appearance);
             self.start = self.start.gamma_multiply(opacity);
             self.end = self.end.gamma_multiply(opacity);
             if let Some(halo) = &mut self.halo {
@@ -612,15 +659,28 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     (a * (1.0 - t) + b * t).into()
 }
 
-fn clip_segment(from: Pos2, to: Pos2, rect: Rect) -> Option<(f32, f32)> {
-    let delta = to - from;
-    let mut lo: f32 = 0.0;
-    let mut hi: f32 = 1.0;
+// Subtract in f64 too: a single offscreen segment can be longer than 2^24 pixels.
+fn segment_length(a: Pos2, b: Pos2) -> f64 {
+    (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y))
+}
+
+fn segment_point(a: Pos2, b: Pos2, t: f64) -> Pos2 {
+    let lerp = |x: f32, y: f32| (f64::from(x) * (1. - t) + f64::from(y) * t) as f32;
+    pos2(lerp(a.x, b.x), lerp(a.y, b.y))
+}
+
+fn clip_segment(from: Pos2, to: Pos2, rect: Rect) -> Option<(f64, f64)> {
+    let x = f64::from(from.x);
+    let y = f64::from(from.y);
+    let dx = f64::from(to.x) - x;
+    let dy = f64::from(to.y) - y;
+    let mut lo: f64 = 0.0;
+    let mut hi: f64 = 1.0;
     for (p, q) in [
-        (-delta.x, from.x - rect.left()),
-        (delta.x, rect.right() - from.x),
-        (-delta.y, from.y - rect.top()),
-        (delta.y, rect.bottom() - from.y),
+        (-dx, x - f64::from(rect.left())),
+        (dx, f64::from(rect.right()) - x),
+        (-dy, y - f64::from(rect.top())),
+        (dy, f64::from(rect.bottom()) - y),
     ] {
         if p < 0.0 {
             lo = lo.max(q / p);
@@ -1238,7 +1298,7 @@ mod tests {
         ];
         let segments: Vec<_> = points
             .windows(2)
-            .map(|p| (p[0], p[1], p[0].distance(p[1])))
+            .map(|p| (p[0], p[1], segment_length(p[0], p[1])))
             .collect();
         let ink = Ink {
             style: EdgeStyle::default().with_taper(20., 1.),
@@ -1315,5 +1375,118 @@ mod tests {
             assert!(radius == 0. || (radius - 3.).abs() < 0.001);
         }
         assert!((63.5..=63.651).contains(&mesh.calc_bounds().right()));
+    }
+
+    #[test]
+    fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
+        use jellyflow::{CanvasSize, EdgeRoute, Graph, Node, StructuralConnectorMode};
+        let mut graph: Graph = Graph::new();
+        let card = |x, y| {
+            Node::new("topic", CanvasPoint::new(x, y), ())
+                .with_fixed_size(CanvasSize::new(80., 40.))
+        };
+        let root = graph.add_node(card(20., 120.));
+        let upper = graph.add_node(card(220., 20.).with_branch_parent(root, 0));
+        graph.add_node(card(220., 220.).with_branch_parent(root, 1));
+        let mut view = CanvasView::new();
+        view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::fork_spine()));
+        view.sync_graph(&graph);
+        let presentation = InteractionPresentation::default();
+        let mut plan = view.build_edge_paint_plan(&graph, ViewSize::new(400., 300.), &presentation);
+        assert_eq!(plan.fork_trunks.len(), 3);
+        let joint = plan.fork_trunks[0].end;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
+        let mut painter = EdgePainter {
+            projection: Projection {
+                rect,
+                viewport: ViewportTransform::default(),
+            },
+            clip: rect,
+            appearance: CanvasAppearance::default(),
+            time: 0.,
+            reduce_motion: false,
+        };
+        let blue = Color32::from_rgba_unmultiplied(20, 80, 160, 128);
+        for (mixed, all_dim, opacity) in [
+            (true, true, 0.5),
+            (false, true, 0.5),
+            (false, false, 0.5),
+            (true, true, 0.),
+        ] {
+            painter.appearance.chrome.dimmed_edge_opacity = opacity;
+            for item in &mut plan.resting_edges {
+                item.emphasis = if all_dim || item.target == upper {
+                    NodeEmphasis::Dimmed
+                } else {
+                    NodeEmphasis::Normal
+                };
+            }
+            let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
+            let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+            let mut resolve = |_: &Graph, target| {
+                let first = matches!(target, EdgeStyleTarget::Edge {target, ..} if target == upper);
+                let color = if mixed && first { Color32::RED } else { blue };
+                EdgeStyle::default()
+                    .with_width(if first { 6. } else { 8. })
+                    .with_color(color)
+                    .with_halo(EdgeHalo::new(blue, 3.))
+                    .with_animated(15.)
+            };
+            callbacks.edge_style = Some(&mut resolve);
+            let (shapes, animated) =
+                painter.edges(&graph, &view, &plan, &presentation, &mut callbacks);
+            assert_eq!(animated, opacity > 0.);
+            if opacity == 0. {
+                continue;
+            }
+            let expected = if mixed {
+                painter.appearance.theme.structural
+            } else {
+                blue
+            }
+            .gamma_multiply(if all_dim { opacity } else { 1. });
+            let Shape::Mesh(mesh) = &shapes[0] else {
+                panic!()
+            };
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .all(|v| v.color == expected || v.color == Color32::TRANSPARENT)
+            );
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .any(|v| v.color == expected && v.pos == pos2(joint.x + 3., joint.y))
+            );
+            // A point just off the center avoids sampling a shared triangle boundary.
+            let sample = pos2(joint.x + 0.25, joint.y + 0.125);
+            let coverage = shapes
+                .iter()
+                .map(|shape| {
+                    let Shape::Mesh(mesh) = shape else { panic!() };
+                    mesh.indices
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .filter(|tri| {
+                            let [a, b, c] = tri.map(|i| mesh.vertices[i as usize].pos);
+                            let signs = [(a, b), (b, c), (c, a)]
+                                .map(|(p, q)| (sample - p).dot((q - p).rot90()));
+                            signs.iter().all(|s| *s > 0.) || signs.iter().all(|s| *s < 0.)
+                        })
+                        .count()
+                })
+                .sum::<usize>();
+            assert_eq!(coverage, 1);
+        }
+
+        // Projection and clipping can round both endpoints onto the same pixel.
+        plan.resting_edges.clear();
+        plan.fork_trunks.truncate(1);
+        plan.fork_trunks[0].end = plan.fork_trunks[0].start;
+        let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
+        let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+        let (shapes, _) = painter.edges(&graph, &view, &plan, &presentation, &mut callbacks);
+        assert!(shapes.is_empty());
     }
 }

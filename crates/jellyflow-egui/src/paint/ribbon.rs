@@ -1,6 +1,6 @@
 //! Screen-space stroke tessellation. Measure before clipping so panning does
 //! not change dash phase, taper, or gradient stops.
-use super::{Ink, blend, clip_segment};
+use super::{Ink, blend, clip_segment, segment_point};
 use crate::StrokeCap;
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2};
 
@@ -14,19 +14,19 @@ struct Stop {
 pub(super) fn paint(
     shapes: &mut Vec<Shape>,
     clip: Rect,
-    segments: &[(Pos2, Pos2, f32)],
+    segments: &[(Pos2, Pos2, f64)],
     ink: &Ink,
-    start: f32,
-    end: f32,
+    start: f64,
+    end: f64,
     phase: f64,
 ) -> bool {
     if end <= start {
         return false;
     }
-    let dash = ink.dash;
+    let dash = ink.dash.map(|(on, off)| (f64::from(on), f64::from(off)));
     let phase = dash.map_or(0.0, |(on, off)| {
         if phase.is_finite() {
-            phase.rem_euclid(f64::from(on + off)) as f32
+            phase.rem_euclid(on + off)
         } else {
             0.0
         }
@@ -34,7 +34,8 @@ pub(super) fn paint(
     let cap = ink.style.line_cap.unwrap_or_default();
     let halo = ink
         .halo
-        .filter(|h| h.width_px.is_finite() && h.width_px > 0.0);
+        .filter(|h| h.width_px.is_finite() && h.width_px > 0.0)
+        .map(|h| h.with_width_px(h.width_px.min(MAX_HALO_WIDTH_PX)));
     let clip = clip.expand(ink.width.max(ink.end_width) + halo.map_or(AA, |h| h.width_px.max(AA)));
 
     let mut stroke = Mesh::default();
@@ -49,6 +50,7 @@ pub(super) fn paint(
         }
         run.clear();
     };
+    let mut remaining_dashes = MAX_VISIBLE_DASHES;
     let mut distance = 0.0;
     let mut has_visible_geometry = false;
     for &(from, to, length) in segments {
@@ -60,15 +62,15 @@ pub(super) fn paint(
         let mut cursor = (lo * length).max(start - base);
         let limit = (hi * length).min(end - base);
         has_visible_geometry |= cursor < limit;
-        let stop = |offset: f32| {
-            let t = ((base - start + offset) / (end - start)).clamp(0.0, 1.0);
+        let stop = |offset: f64| {
+            let t = ((base - start + offset) / (end - start)).clamp(0.0, 1.0) as f32;
             Stop {
-                pos: from.lerp(to, offset / length),
+                pos: segment_point(from, to, offset / length),
                 radius: 0.5 * egui::lerp(ink.width.max(0.0)..=ink.end_width.max(0.0), t),
                 color: blend(ink.start, ink.end, t),
             }
         };
-        while cursor < limit {
+        while cursor < limit && remaining_dashes > 0 {
             let (draw, span) = if let Some((on, off)) = dash {
                 let progress = (base - start + cursor - phase).rem_euclid(on + off);
                 if progress < on {
@@ -86,7 +88,7 @@ pub(super) fn paint(
             if draw {
                 let a = stop(cursor);
                 let b = stop(next);
-                if a.pos != b.pos {
+                if a.pos.distance_sq(b.pos) > 1e-6 {
                     if run
                         .last()
                         .is_some_and(|last| last.pos.distance_sq(a.pos) > 1e-6)
@@ -94,9 +96,17 @@ pub(super) fn paint(
                         flush(&mut run);
                     }
                     if run.is_empty() {
+                        if dash.is_some() {
+                            remaining_dashes -= 1;
+                        }
                         run.push(a);
                     }
-                    run.push(b);
+                    if run
+                        .last()
+                        .is_none_or(|last| last.pos.distance_sq(b.pos) > 1e-6)
+                    {
+                        run.push(b);
+                    }
                 }
             } else {
                 flush(&mut run);
@@ -114,6 +124,8 @@ pub(super) fn paint(
 }
 
 const AA: f32 = 0.65;
+const MAX_HALO_WIDTH_PX: f32 = 64.;
+const MAX_VISIBLE_DASHES: usize = 8192;
 
 // A side of a cross-section, from the solid boundary to the transparent fringe.
 #[derive(Clone, Copy)]
@@ -282,15 +294,23 @@ fn inner_joins(run: &[Stop], fringe: f32) -> Vec<Join> {
                     continue;
                 }
             }
-            // A dash may end just a fraction of a pixel from a bend.
-            for (index, dir, outward) in [(first - 1, prev, -prev), (i + 1, next, next)] {
-                let end = run[index];
-                if (join.fade - end.pos).dot(outward)
-                    > -0.02 * end.pos.distance(if index < i { a.pos } else { b.pos })
-                {
-                    join.core = end.pos - dir.rot90() * (sign * end.radius);
-                    join.fade = end.pos - dir.rot90() * (sign * (end.radius + fringe));
-                }
+            // Clamp only against an actual cap. An interior neighbor may itself
+            // turn in the opposite direction, and two short sides have no miter.
+            let before = run[first - 1];
+            let after = run[i + 1];
+            let short_in = (join.fade - before.pos).dot(prev) < 0.02 * a.pos.distance(before.pos);
+            let short_out = (after.pos - join.fade).dot(next) < 0.02 * b.pos.distance(after.pos);
+            let cap = match (short_in, short_out) {
+                (true, false) if first == 1 => Some((before, prev)),
+                (false, true) if i + 2 == run.len() => Some((after, next)),
+                _ => None,
+            };
+            if let Some((end, dir)) = cap {
+                join.core = end.pos - dir.rot90() * (sign * end.radius);
+                join.fade = end.pos - dir.rot90() * (sign * (end.radius + fringe));
+            } else if short_in || short_out {
+                join.core = b.pos;
+                join.fade = b.pos;
             }
             joins.push(join);
             break;
@@ -306,6 +326,26 @@ fn strip(mesh: &mut Mesh, run: &[Stop], cap: StrokeCap, halo: Option<crate::Edge
         mesh.vertices.truncate(vertices);
         mesh.indices.truncate(indices);
     }
+}
+
+// Keep a collapsed inner corner local to the bend, even on a long straight.
+fn support_section(
+    mesh: &mut Mesh,
+    joint: Stop,
+    neighbor: Stop,
+    normal: Vec2,
+    fringe: f32,
+) -> Option<[Edge; 2]> {
+    let t = (joint.radius + fringe) / joint.pos.distance(neighbor.pos);
+    let stop = Stop {
+        pos: joint.pos.lerp(neighbor.pos, t),
+        radius: egui::lerp(joint.radius..=neighbor.radius, t),
+        color: blend(joint.color, neighbor.color, t),
+    };
+    Some([
+        stop.edge(mesh, normal, fringe)?,
+        stop.edge(mesh, -normal, fringe)?,
+    ])
 }
 
 fn try_strip(
@@ -324,7 +364,48 @@ fn try_strip(
     let mut tangent = (run[1].pos - run[0].pos).normalized();
     let [b, a] = endpoint(mesh, layer(run[0]), -tangent, cap, fringe)?;
     let mut start = [a, b];
-    for join in inner_joins(run, fringe) {
+    let mut joins = inner_joins(run, fringe).into_iter().peekable();
+    while let Some(join) = joins.next() {
+        let i = join.first;
+        // Two opposing round fans would cut notches into each other's
+        // contours. Bridge the full-width sections on the parallel legs.
+        if join.last == i
+            && join.core == run[i].pos
+            && let Some(other) = joins.peek()
+            && other.first == i + 1
+            && other.last == i + 1
+            && other.core == run[i + 1].pos
+            && other.sign != join.sign
+        {
+            let outgoing = (run[i + 2].pos - run[i + 1].pos).normalized();
+            if tangent.dot(outgoing) > 0.999
+                && run[i].pos.distance(run[i + 1].pos)
+                    <= run[i].radius.min(run[i + 1].radius) + fringe
+                && run[i].pos.distance(run[i - 1].pos) > 2. * (run[i].radius + fringe)
+                && run[i + 1].pos.distance(run[i + 2].pos) > 2. * (run[i + 1].radius + fringe)
+            {
+                let before = support_section(
+                    mesh,
+                    layer(run[i]),
+                    layer(run[i - 1]),
+                    tangent.rot90(),
+                    fringe,
+                )?;
+                let after = support_section(
+                    mesh,
+                    layer(run[i + 1]),
+                    layer(run[i + 2]),
+                    outgoing.rot90(),
+                    fringe,
+                )?;
+                segment(mesh, start, before);
+                segment(mesh, before, after);
+                start = after;
+                tangent = outgoing;
+                joins.next();
+                continue;
+            }
+        }
         let anchor = Edge {
             core: vertex(mesh, join.core, layer(run[join.first]).color)?,
             fade: vertex(mesh, join.fade, Color32::TRANSPARENT)?,
@@ -335,6 +416,14 @@ fn try_strip(
             let next = (run[i + 1].pos - stop.pos).normalized();
             let turn = cross(tangent, next);
             let dot = tangent.dot(next);
+            let collapsed = join.core == stop.pos && dot > -0.2;
+            let span = 2. * (stop.radius + fringe);
+            if collapsed && stop.pos.distance(run[i - 1].pos) > span {
+                let section =
+                    support_section(mesh, stop, layer(run[i - 1]), tangent.rot90(), fringe)?;
+                segment(mesh, start, section);
+                start = section;
+            }
             let from = tangent.rot90() * join.sign;
             let to = next.rot90() * join.sign;
             let mut end = [anchor; 2];
@@ -349,8 +438,13 @@ fn try_strip(
                     fringe,
                     anchor.core,
                     [end[outer], start[outer]],
-                    turn.atan2(dot),
+                    (turn + 0.0).atan2(dot),
                 )?;
+            }
+            if collapsed && stop.pos.distance(run[i + 1].pos) > span {
+                let section = support_section(mesh, stop, layer(run[i + 1]), next.rot90(), fringe)?;
+                segment(mesh, start, section);
+                start = section;
             }
             tangent = next;
         }
@@ -369,4 +463,216 @@ pub(super) fn trunk(a: Pos2, b: Pos2, stroke: Stroke) -> Shape {
     let mut mesh = Mesh::default();
     strip(&mut mesh, &stops, StrokeCap::Round, None);
     Shape::mesh(mesh)
+}
+
+pub(super) struct Fork {
+    joint: Pos2,
+    stroke: Stroke,
+    pub stem: Option<Pos2>,
+    pub arms: Vec<Pos2>,
+}
+
+impl Fork {
+    pub fn new(joint: Pos2, stroke: Stroke) -> Self {
+        Self {
+            joint,
+            stroke,
+            stem: None,
+            arms: Vec::new(),
+        }
+    }
+
+    pub fn shape(self) -> Shape {
+        let stop = |pos| Stop {
+            pos,
+            radius: self.stroke.width * 0.5,
+            color: self.stroke.color,
+        };
+        let mut mesh = Mesh::default();
+        match (self.stem, self.arms.as_slice()) {
+            (Some(stem), &[a, b]) => {
+                if tee(&mut mesh, stop(self.joint), stem, a, b).is_none() {
+                    return Shape::Noop;
+                }
+            }
+            (Some(stem), &[arm]) => strip(
+                &mut mesh,
+                &[stem, self.joint, arm].map(stop),
+                StrokeCap::Round,
+                None,
+            ),
+            (None, &[a, b]) => return trunk(a, b, self.stroke),
+            (Some(end), []) | (None, &[end]) => return trunk(self.joint, end, self.stroke),
+            _ => return Shape::Noop,
+        }
+        Shape::mesh(mesh)
+    }
+}
+
+// Tile the T with three arms and a central triangle. Shared inner corners
+// keep both the solid fill and the AA fringe single-covered at the junction.
+fn tee(mesh: &mut Mesh, joint: Stop, stem: Pos2, mut a: Pos2, mut b: Pos2) -> Option<()> {
+    let axis = (stem - joint.pos).normalized();
+    let normal = axis.rot90();
+    if (a - joint.pos).dot(normal) < 0. {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let corner = |mesh: &mut Mesh, arm: Pos2, side: Vec2| {
+        let at = |r: f32| {
+            joint.pos
+                + axis * r.min(stem.distance(joint.pos))
+                + side * r.min(arm.distance(joint.pos))
+        };
+        Some(Edge {
+            core: vertex(mesh, at(joint.radius), joint.color)?,
+            fade: vertex(mesh, at(joint.radius + AA), Color32::TRANSPARENT)?,
+        })
+    };
+    let left = corner(mesh, a, normal)?;
+    let right = corner(mesh, b, -normal)?;
+    let back = joint.edge(mesh, -axis, AA)?;
+    mesh.add_triangle(back.core, left.core, right.core);
+    for (pos, dir, start) in [
+        (stem, axis, [left, right]),
+        (a, normal, [back, left]),
+        (b, -normal, [right, back]),
+    ] {
+        let end = endpoint(mesh, Stop { pos, ..joint }, dir, StrokeCap::Round, AA)?;
+        segment(mesh, start, end);
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EdgeStyle;
+    use egui::{pos2, vec2};
+    use jellyflow::EdgeMarkerKind;
+
+    fn ink() -> Ink {
+        Ink {
+            style: EdgeStyle::default().with_line_cap(StrokeCap::Butt),
+            halo: None,
+            marker_color: None,
+            width: 12.,
+            end_width: 12.,
+            start: Color32::BLUE,
+            end: Color32::BLUE,
+            dash: None,
+            markers: [EdgeMarkerKind::None; 2],
+            target_backoff: 0.,
+        }
+    }
+
+    fn draw(points: &[Pos2], clip: Rect, ink: &Ink) -> Vec<Shape> {
+        let segments: Vec<_> = points
+            .windows(2)
+            .map(|p| (p[0], p[1], super::super::segment_length(p[0], p[1])))
+            .collect();
+        let mut shapes = vec![];
+        let total = segments.iter().map(|s| s.2).sum();
+        paint(&mut shapes, clip, &segments, ink, 0., total, 0.);
+        shapes
+    }
+
+    #[test]
+    fn cardinal_reversals_sweep_outward() {
+        let joint = pos2(100., 100.);
+        for dir in [Vec2::X, -Vec2::X, -Vec2::Y, Vec2::Y] {
+            let a = joint - dir * 50.;
+            let shapes = draw(&[a, joint, a], Rect::EVERYTHING, &ink());
+            let [Shape::Mesh(mesh)] = shapes.as_slice() else {
+                panic!()
+            };
+            let reach = mesh
+                .vertices
+                .iter()
+                .filter(|v| v.color.a() != 0)
+                .map(|v| (v.pos - joint).dot(dir))
+                .fold(0.0_f32, f32::max);
+            assert!((5.9..=6.01).contains(&reach), "{dir:?}: {reach}");
+        }
+    }
+
+    #[test]
+    fn short_corners_collapse_locally_and_leave_straights_full_width() {
+        let run = [pos2(-1., 0.), Pos2::ZERO, pos2(0., 1.)].map(|pos| Stop {
+            pos,
+            radius: 6.,
+            color: Color32::BLUE,
+        });
+        let join = &inner_joins(&run, AA)[0];
+        assert_eq!((join.core, join.fade), (Pos2::ZERO, Pos2::ZERO));
+
+        let points = [pos2(0., 0.), pos2(100., 0.), pos2(100., 1.), pos2(200., 1.)];
+        let shapes = draw(&points, Rect::EVERYTHING, &ink());
+        let [Shape::Mesh(mesh)] = shapes.as_slice() else {
+            panic!()
+        };
+        // No inward-facing arc may notch the short transition.
+        assert!(
+            mesh.vertices
+                .iter()
+                .filter(|v| v.color.a() > 0)
+                .all(|v| v.pos.y <= -5. || v.pos.y >= 6.)
+        );
+        for (x, y) in [(100. - 6. - AA, 0.), (100. + 6. + AA, 1.)] {
+            for side in [-6., 6.] {
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .any(|v| v.pos.distance(pos2(x, y + side)) < 0.001)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn huge_halos_clip_before_stepping_and_keep_pixel_dash_phase() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(200., 100.));
+        let points = [pos2(-268_435_456., 50.), pos2(1_000_003., 50.)];
+        for width in [1_000_000., f32::MAX] {
+            let mut ink = ink();
+            ink.dash = Some((1., 1.));
+            ink.halo = Some(crate::EdgeHalo::new(Color32::GOLD, width));
+            let shapes = draw(&points, clip, &ink);
+            let [Shape::Mesh(glow), Shape::Mesh(stroke)] = shapes.as_slice() else {
+                panic!()
+            };
+            for mesh in [glow, stroke] {
+                assert!(mesh.is_valid() && mesh.vertices.len() < 30_000);
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .all(|v| v.pos.is_finite() && clip.expand(150.).contains(v.pos))
+                );
+            }
+            for x in 0..200 {
+                assert!(
+                    stroke
+                        .vertices
+                        .iter()
+                        .any(|v| v.color == Color32::BLUE && (v.pos.x - x as f32).abs() < 0.001)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn near_duplicate_stops_and_subpixel_trunks_do_not_emit_zero_length_segments() {
+        let start = pos2(0., 0.);
+        let joint = pos2(10., 0.);
+        let end = pos2(20., 0.);
+        let expected = draw(&[start, joint, end], Rect::EVERYTHING, &ink());
+        assert_eq!(
+            draw(
+                &[start, joint, pos2(10.0001, 0.), joint, end],
+                Rect::EVERYTHING,
+                &ink()
+            ),
+            expected
+        );
+        assert!(draw(&[start, pos2(0.0005, 0.)], Rect::EVERYTHING, &ink()).is_empty());
+    }
 }
