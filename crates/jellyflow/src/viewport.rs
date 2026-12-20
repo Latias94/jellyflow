@@ -6,6 +6,143 @@ use crate::geometry::{
     CanvasPoint, CanvasRect, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
 use crate::ids::{GraphId, NodeId};
+use crate::{GraphSource, NodeLod, Selection};
+
+pub const DEFAULT_VIEWPORT_SETTLE_DELAY_SECS: f32 = 0.15;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ViewportSettled {
+    pub viewport: ViewportTransform,
+    pub viewport_size: ViewSize,
+    pub lod: NodeLod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum ViewportSettleAction {
+    None,
+    /// Replace the host's outstanding one-shot timer with this delay.
+    ScheduleAfterSecs(f32),
+    Settled(ViewportSettled),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SettleState {
+    Idle,
+    Moving,
+    Pending,
+}
+
+/// Tracks the last observed camera and viewport extent without requesting frame ticks.
+/// Call reconcile after input, layout and programmatic changes. Cancel the host timer
+/// whenever is_pending becomes false.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewportSettleTracker {
+    delay_secs: f32,
+    last: Option<(ViewportTransform, ViewSize)>,
+    state: SettleState,
+}
+
+impl Default for ViewportSettleTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_VIEWPORT_SETTLE_DELAY_SECS)
+    }
+}
+
+impl ViewportSettleTracker {
+    #[must_use]
+    pub fn new(delay_secs: f32) -> Self {
+        let mut tracker = Self {
+            delay_secs: 0.0,
+            last: None,
+            state: SettleState::Idle,
+        };
+        tracker.set_delay_secs(delay_secs);
+        tracker
+    }
+
+    #[must_use]
+    pub const fn delay_secs(&self) -> f32 {
+        self.delay_secs
+    }
+
+    pub fn set_delay_secs(&mut self, delay_secs: f32) {
+        self.delay_secs = if delay_secs.is_finite() {
+            delay_secs.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    pub fn reset(&mut self, viewport: ViewportTransform, size: ViewSize) {
+        self.last = Some((viewport, size));
+        self.state = SettleState::Idle;
+    }
+
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        matches!(self.state, SettleState::Pending)
+    }
+
+    /// The first observation establishes the baseline. Resizes and bursts of input
+    /// debounce, while a completed animation can settle on its final frame.
+    #[must_use]
+    pub fn reconcile(
+        &mut self,
+        viewport: ViewportTransform,
+        size: ViewSize,
+        lod: NodeLod,
+        is_engine_moving: bool,
+        debounce_input: bool,
+    ) -> ViewportSettleAction {
+        let last = self.last.replace((viewport, size));
+        if is_engine_moving {
+            self.state = SettleState::Moving;
+            return ViewportSettleAction::None;
+        }
+        let ended = self.state == SettleState::Moving;
+        let resized = last.is_some_and(|(_, prev)| prev != size);
+        let changed = resized || last.is_some_and(|(prev, _)| prev != viewport);
+        if !ended && !changed && !(self.is_pending() && self.delay_secs == 0.0) {
+            return ViewportSettleAction::None;
+        }
+        if (debounce_input || (resized && !ended)) && self.delay_secs > 0.0 {
+            self.state = SettleState::Pending;
+            return ViewportSettleAction::ScheduleAfterSecs(self.delay_secs);
+        }
+        self.state = SettleState::Idle;
+        ViewportSettleAction::Settled(ViewportSettled {
+            viewport,
+            viewport_size: size,
+            lod,
+        })
+    }
+
+    /// Deliver only the latest scheduled timer. A resumed motion supersedes it.
+    #[must_use]
+    pub fn on_timer_elapsed(
+        &mut self,
+        viewport: ViewportTransform,
+        size: ViewSize,
+        lod: NodeLod,
+        is_engine_moving: bool,
+    ) -> Option<ViewportSettled> {
+        if !self.is_pending() {
+            return None;
+        }
+        self.reset(viewport, size);
+        if is_engine_moving {
+            self.state = SettleState::Moving;
+            return None;
+        }
+        Some(ViewportSettled {
+            viewport,
+            viewport_size: size,
+            lod,
+        })
+    }
+}
 
 /// Geometry to bring into the visible part of a canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +175,7 @@ pub struct RevealOptions {
     pub allow_unfold: bool,
     pub allow_exit_focus_root: bool,
     pub respect_occluders: bool,
+    pub restore_selection: bool,
 }
 
 impl Default for RevealOptions {
@@ -49,11 +187,18 @@ impl Default for RevealOptions {
             allow_unfold: true,
             allow_exit_focus_root: false,
             respect_occluders: true,
+            restore_selection: false,
         }
     }
 }
 
 impl RevealOptions {
+    #[must_use]
+    pub const fn with_restore_selection(mut self, restore: bool) -> Self {
+        self.restore_selection = restore;
+        self
+    }
+
     #[must_use]
     pub const fn with_margin_px(mut self, margin_px: f32) -> Self {
         self.margin_px = margin_px;
@@ -105,6 +250,8 @@ pub struct RevealRestore {
     pub unfolded_ancestors: Vec<NodeId>,
     /// The outer option records whether the reveal changed focus.
     pub previous_focus_root: Option<Option<NodeId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_selection: Option<Selection>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +269,29 @@ pub struct RevealPlan {
 }
 
 impl RevealRestore {
+    #[must_use]
+    pub fn with_previous_selection(mut self, selection: Selection) -> Self {
+        self.previous_selection = Some(selection);
+        self
+    }
+
+    #[must_use]
+    pub fn pruned_previous_selection<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Option<Selection> {
+        if self.document_key() != source.document_key() {
+            return None;
+        }
+        let mut selection = self.previous_selection.clone()?;
+        selection.nodes.retain(|&id| source.node(id).is_some());
+        selection.edges.retain(|&id| source.edge(id).is_some());
+        selection
+            .structural_branches
+            .retain(|&id| crate::HitTarget::StructuralBranch(id).exists_in(source));
+        Some(selection)
+    }
+
     #[must_use]
     pub const fn document_key(&self) -> crate::DocumentKey {
         crate::DocumentKey::new(self.source_id, self.source_instance_id)
@@ -148,6 +318,10 @@ impl RevealRestore {
                 .filter(|&(id, _)| seen.insert(id)),
         );
         self.previous_focus_root = self.previous_focus_root.or(next.previous_focus_root);
+        self.previous_selection = self
+            .previous_selection
+            .take()
+            .or_else(|| next.previous_selection.clone());
         true
     }
 }

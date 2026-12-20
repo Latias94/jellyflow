@@ -61,9 +61,11 @@ impl CanvasEngine {
         let current = self.pending_frame == Some(mount.frame_rev())
             && mount.document == source.document_key()
             && mount.revisions() == source.revisions();
+        let mut geometry_measured = false;
         let mount = if current {
             self.pending_frame = None;
-            if self.view.flush_measurements(source, &mount, measurements) {
+            geometry_measured = self.view.flush_measurements(source, &mount, measurements);
+            if geometry_measured {
                 self.text_surface = None;
                 self.refresh_drop_preview(source);
             }
@@ -71,7 +73,8 @@ impl CanvasEngine {
         } else {
             self.mount(source, self.viewport_size)
         };
-        let frame = self.assemble_frame(source, mount);
+        let mut frame = self.assemble_frame(source, mount);
+        frame.geometry_measured = geometry_measured;
         if !current {
             return frame;
         }

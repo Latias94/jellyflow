@@ -96,6 +96,13 @@ impl CanvasEngine {
             viewport: current,
             unfolded_ancestors: Vec::new(),
             previous_focus_root: None,
+            previous_selection: options.restore_selection.then(|| {
+                if self.document == Some(source.document_key()) {
+                    self.view.selection().clone()
+                } else {
+                    crate::Selection::default()
+                }
+            }),
         };
         let rect = self.reveal_rect(source, target, options, &mut restore)?;
         if !rect.is_positive_finite() {
@@ -243,6 +250,7 @@ impl CanvasEngine {
         if source.document_key() != plan.document_key() {
             return CanvasEffects::default();
         }
+        self.sync(source);
         let mut changed = self.set_reveal_folds(
             source,
             plan.unfolded_ancestors.iter().map(|&id| (id, Some(false))),
@@ -281,6 +289,11 @@ impl CanvasEngine {
             .unfolded_ancestors
             .iter()
             .map(|&id| (id, prior.get(&id).copied().flatten()));
+        let selection_before = restore
+            .previous_selection
+            .as_ref()
+            .map(|_| self.view.selection().clone());
+        self.sync(source);
         let mut changed = self.set_reveal_folds(source, folds);
         if let Some(Some(previous)) = restore.previous_focus_root
             && self.view.focus_root().is_none()
@@ -290,6 +303,20 @@ impl CanvasEngine {
         }
         let mut effects =
             self.move_viewport(restore.viewport, transition, ChangeOrigin::Programmatic);
+        if let Some(selection) = restore.pruned_previous_selection(source) {
+            self.view.selection = selection;
+            self.view.prune_structural_selection();
+        }
+        if selection_before
+            .as_ref()
+            .is_some_and(|before| before != self.view.selection())
+        {
+            changed = true;
+            effects.events.push(CanvasEvent::SelectionChanged {
+                selection: self.view.selection().clone(),
+                origin: ChangeOrigin::Programmatic,
+            });
+        }
         effects.redraw |= changed;
         self.finish_effects(effects)
     }
@@ -299,7 +326,6 @@ impl CanvasEngine {
         source: &S,
         ancestors: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
-        self.sync(source);
         let changed = self.view.set_fold_overrides_batch(source, ancestors);
         if changed {
             self.prune_transients(source);
@@ -316,6 +342,64 @@ impl CanvasEngine {
         let mut viewport = self.viewport();
         viewport.pan = viewport.pan - world_delta;
         self.set_viewport(viewport)
+    }
+
+    /// Start a scrub from the currently displayed camera, interrupting any flight.
+    pub fn begin_camera_preview(&mut self) -> bool {
+        if self.is_camera_preview_active() {
+            return false;
+        }
+        self.animator.cancel();
+        self.camera_preview_start = Some(self.viewport());
+        true
+    }
+
+    #[must_use]
+    pub const fn is_camera_preview_active(&self) -> bool {
+        self.camera_preview_start.is_some()
+    }
+
+    /// Update an active scrub without touching either history stack.
+    pub fn preview_viewport(&mut self, target: ViewportTransform) -> CanvasEffects {
+        if !self.is_camera_preview_active() {
+            return CanvasEffects::default();
+        }
+        self.set_viewport(target)
+    }
+
+    /// Record a single navigation. An explicit transition replays the scrub from its start.
+    pub fn commit_camera_preview(
+        &mut self,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
+        let Some(start) = self.camera_preview_start.take() else {
+            return CanvasEffects::default();
+        };
+        let end = self.viewport();
+        if !start.nearly_equals(end) {
+            if transition.is_some() && !self.reduce_motion() {
+                let origin = ChangeOrigin::Programmatic;
+                let rewind = self.move_viewport(start, None, origin);
+                let mut effects = self.navigate(end, transition, origin);
+                if self.animator.is_active() {
+                    effects.events.extend(rewind.events);
+                }
+                return self.finish_effects(effects);
+            }
+            self.viewport_history.push(start);
+        }
+        self.finish_effects(CanvasEffects::default())
+    }
+
+    pub fn cancel_camera_preview(
+        &mut self,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
+        let Some(start) = self.camera_preview_start.take() else {
+            return CanvasEffects::default();
+        };
+        let effects = self.move_viewport(start, transition, ChangeOrigin::Programmatic);
+        self.finish_effects(effects)
     }
 
     pub fn set_viewport(&mut self, target: ViewportTransform) -> CanvasEffects {
@@ -478,6 +562,35 @@ impl CanvasEngine {
         ViewportBookmark::new(name, self.view.viewport).with_focus_root(self.view.focus_root())
     }
 
+    pub fn save_bookmark(&mut self, name: impl Into<String>) {
+        self.view.save_bookmark(name);
+    }
+
+    pub fn remove_bookmark(&mut self, name: &str) -> bool {
+        self.view.remove_bookmark(name)
+    }
+
+    #[must_use]
+    pub fn bookmark(&self, name: &str) -> Option<&ViewportBookmark> {
+        self.view.bookmark(name)
+    }
+
+    #[must_use]
+    pub fn bookmarks(&self) -> &[ViewportBookmark] {
+        self.view.bookmarks()
+    }
+
+    pub fn goto_bookmark<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        name: &str,
+        transition: Option<ViewportTransition>,
+    ) -> Option<CanvasEffects> {
+        self.sync(source);
+        let bookmark = self.bookmark(name)?.clone();
+        Some(self.restore_bookmark(source, &bookmark, transition))
+    }
+
     pub fn restore_bookmark<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -493,7 +606,13 @@ impl CanvasEngine {
         }
         let changed = self.set_focus_root(source, bookmark.focus_root);
         let mut effects = self.navigate_to(bookmark.viewport, transition);
-        effects.redraw |= changed;
+        if changed {
+            effects.redraw = true;
+            effects.events.push(CanvasEvent::FocusRootChanged {
+                root: self.view.focus_root(),
+                origin: ChangeOrigin::Programmatic,
+            });
+        }
         effects
     }
 
@@ -625,6 +744,83 @@ impl CanvasEngine {
         })
     }
 
+    /// Expand collapsed hierarchy parents, nearest first. The cached ancestor
+    /// walk follows summary parents and visits each node at most once.
+    pub fn unfold_ancestors<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        target: NodeId,
+    ) -> Vec<NodeId> {
+        self.sync(source);
+        self.expand_collapsed(source, self.view.ancestors(target))
+    }
+
+    fn expand_collapsed<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        mut ancestors: Vec<NodeId>,
+    ) -> Vec<NodeId> {
+        ancestors.retain(|&id| self.view.is_collapsed(id));
+        if !ancestors.is_empty() {
+            self.set_reveal_folds(source, ancestors.iter().map(|&id| (id, Some(false))));
+            self.invalidate_frame();
+        }
+        ancestors
+    }
+
+    /// Reveal and center a node in the most recently supplied viewport.
+    pub fn focus_node<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        min_zoom: f32,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
+        self.sync(source);
+        if source.node(node).is_none() {
+            return CanvasEffects::default();
+        }
+        let ancestors = self.view.ancestors(node);
+        let exit_focus = self
+            .view
+            .focus_root()
+            .is_some_and(|root| root != node && !ancestors.contains(&root))
+            && self.set_focus_root(source, None);
+        let unfolded = self.expand_collapsed(source, ancestors);
+        let visible = self.view.visible_endpoint_or_proxy(node).unwrap_or(node);
+        let mut effects = self
+            .view
+            .node_rect(source, visible)
+            .and_then(|rect| rect.center())
+            .and_then(|world| {
+                self.center_effects(
+                    self.viewport_size,
+                    world,
+                    self.viewport().zoom.max(min_zoom),
+                    self.profile().camera.safe_insets,
+                    transition,
+                )
+            })
+            .unwrap_or_default();
+        if exit_focus {
+            effects.events.push(CanvasEvent::FocusRootChanged {
+                root: self.view.focus_root(),
+                origin: ChangeOrigin::Programmatic,
+            });
+        }
+        effects.redraw |= exit_focus || !unfolded.is_empty();
+        effects.events.extend(
+            unfolded
+                .into_iter()
+                .map(|node| CanvasEvent::NodeFoldToggled {
+                    node,
+                    collapsed: false,
+                    view_local: true,
+                }),
+        );
+        self.finish_effects(effects)
+    }
+
     pub fn center_on(
         &mut self,
         viewport_size: ViewSize,
@@ -649,22 +845,30 @@ impl CanvasEngine {
         insets: ViewInsets,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let Some(center) = insets.inset_rect(viewport_size).and_then(ViewRect::center) else {
-            return false;
-        };
+        self.center_effects(viewport_size, world, zoom, insets, transition)
+            .is_some()
+    }
+
+    fn center_effects(
+        &mut self,
+        viewport_size: ViewSize,
+        world: CanvasPoint,
+        zoom: f32,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> Option<CanvasEffects> {
+        let center = insets.inset_rect(viewport_size)?.center()?;
         if !world.is_finite() || !zoom.is_finite() || zoom <= 0.0 {
-            return false;
+            return None;
         }
         let zoom = self.profile().camera.zoom_range.clamp(zoom);
         let pan = CanvasPoint::new(center.x / zoom - world.x, center.y / zoom - world.y);
-        let Some(target) = ViewportTransform::new(pan, zoom)
-            .and_then(|target| self.profile().camera.constrain(target))
-        else {
-            return false;
-        };
+        let target = self
+            .profile()
+            .camera
+            .constrain(ViewportTransform::new(pan, zoom)?)?;
         self.set_viewport_size(viewport_size);
-        self.navigate_anchored(target, Some(center), transition, ChangeOrigin::Programmatic);
-        true
+        Some(self.navigate_anchored(target, Some(center), transition, ChangeOrigin::Programmatic))
     }
 
     pub fn zoom_by(

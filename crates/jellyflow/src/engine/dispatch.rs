@@ -323,7 +323,9 @@ impl CanvasEngine {
             return CanvasEffects::default();
         }
         let policy = target.policy();
-        if policy.is_read_only() && !matches!(&input, ExternalDragInput::Cancel) {
+        if policy.is_read_only()
+            && !matches!(&input, ExternalDragInput::Leave | ExternalDragInput::Cancel)
+        {
             let mut effects = self.cancel_gesture();
             self.report_outcome(&mut effects, ApplyOutcome::Rejected(CommitError::ReadOnly));
             return effects;
@@ -332,7 +334,7 @@ impl CanvasEngine {
             ExternalDragInput::Enter { sample, .. }
             | ExternalDragInput::Move(sample)
             | ExternalDragInput::Drop(sample) => *sample,
-            ExternalDragInput::Cancel => {
+            ExternalDragInput::Leave | ExternalDragInput::Cancel => {
                 if self.controller.is_external_dragging() {
                     self.last_sample = None;
                 }

@@ -97,6 +97,9 @@ impl CanvasView {
             self.forget_overrides(&dead_nodes, lost_focus, &mut moved_or_changed_nodes);
         }
 
+        // A cold profile reset can retain IDs without any cached node to remove.
+        self.fold_overrides.retain(|id, _| live_nodes.contains(id));
+        self.focus_root = self.focus_root.filter(|id| live_nodes.contains(id));
         self.node_lod_overrides
             .retain(|id, _| self.nodes.contains_key(id));
         self.sync_draw_order();

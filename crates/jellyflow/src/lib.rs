@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod animation;
+pub mod edit_session;
 pub mod engine;
 pub mod geometry;
 pub mod hull;
@@ -28,6 +29,7 @@ pub mod view;
 pub mod viewport;
 
 pub use animation::{AnimationSource, LayoutAnimator, LayoutMotionCurve, LayoutSnapshot};
+pub use edit_session::{EditPhase, EditReconcile, EditSession};
 pub use engine::CanvasEngine;
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
@@ -40,6 +42,7 @@ pub use input::{
     PanButtons, PasteRequest, PinchSample, PointerButton, PointerCaptureEffect, PointerSample,
     WheelMode, WheelSample,
 };
+pub use interaction::ExternalDragSession;
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, ChangeOrigin, ChildDropZoneMode,
     ConnectionPreview, CursorHint, DragSubject, DropCommitOutcome, DropIntent, DropMergeMode,
@@ -81,6 +84,7 @@ pub use scene::{
     PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
     SummaryBracketPaintItem, build_minimap_scene,
 };
+pub use scene::{CanvasPaintLayer, MiniMapPlacement, resolve_minimap_panel_rect};
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
     ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, EdgeFacts, GraphChange,
@@ -100,4 +104,8 @@ pub use viewport::{
     ViewportHistory, ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport,
     fit_viewport, fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport,
     reveal_delta, zoom_viewport,
+};
+pub use viewport::{
+    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, ViewportSettleAction, ViewportSettleTracker,
+    ViewportSettled,
 };

@@ -2,6 +2,7 @@ mod connect;
 mod container_fit;
 mod drag;
 mod drop_zone;
+mod external_drag;
 mod keyboard;
 mod pointer_move;
 mod pointer_up;
@@ -33,6 +34,7 @@ pub use self::drop_zone::{
     ChildDropZoneMode, DragSubject, DropIntent, DropMergeMode, DropPolicy, DropPreview,
     DropSideBadge, evaluate_drop_zone,
 };
+pub use self::external_drag::ExternalDragSession;
 use self::snap::{AlignmentSnapLocks, auto_pan_velocity};
 pub use self::types::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, CanvasPressAction, ChangeOrigin,

@@ -9,6 +9,7 @@ use crate::store::{GraphRevisions, GraphSource};
 use crate::view::{CanvasView, MeasuredPort, MeasurementKind};
 use crate::viewport::ViewportTransform;
 
+use super::MiniMapPlacement;
 use super::hit::connect_handles;
 use super::{
     BendHandleItem, EdgeLabelItem, EdgePaintPlan, HitPlan, MiniMapProjection,
@@ -89,6 +90,8 @@ impl MountPlan {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FramePlan {
+    /// This frame's accepted measurements changed canonical geometry.
+    pub geometry_measured: bool,
     pub viewport: ViewportTransform,
     pub viewport_size: ViewSize,
     pub lod: NodeLod,
@@ -112,6 +115,106 @@ pub struct FramePlan {
 }
 
 impl FramePlan {
+    /// Right-align hover chrome above the card, leaving a four-pixel gap.
+    #[must_use]
+    pub fn place_node_hover_chrome(
+        &self,
+        safe: ViewRect,
+        size: ViewSize,
+        margin_px: f32,
+    ) -> Option<(NodeId, ViewRect, ViewRect)> {
+        let (node, rect) = self.hovered_node_rect?;
+        let x = rect.origin.x + rect.size.width - size.width;
+        let chrome = self.place_above(
+            safe,
+            ViewRect::new(ViewPoint::new(x, rect.origin.y), size),
+            margin_px,
+            4.0,
+            |id| id == node,
+        )?;
+        Some((node, rect, chrome))
+    }
+
+    /// Center the selection toolbar above its bounds with an eight-pixel gap.
+    #[must_use]
+    pub fn place_selection_overlay(
+        &self,
+        safe: ViewRect,
+        size: ViewSize,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        let bounds = self.selection_screen_bounds?;
+        let x = bounds.center()?.x - size.width * 0.5;
+        self.place_above(
+            safe,
+            ViewRect::new(ViewPoint::new(x, bounds.origin.y), size),
+            margin_px,
+            8.0,
+            |id| {
+                self.foreground_nodes
+                    .iter()
+                    .chain(&self.backdrop_nodes)
+                    .any(|item| item.id == id && item.selected)
+            },
+        )
+    }
+
+    fn place_above(
+        &self,
+        safe: ViewRect,
+        anchor: ViewRect,
+        margin: f32,
+        gap: f32,
+        owns: impl Fn(NodeId) -> bool,
+    ) -> Option<ViewRect> {
+        if self.presentation.has_active_gesture()
+            || !safe.is_positive_finite()
+            || !anchor.is_positive_finite()
+        {
+            return None;
+        }
+        // Horizontal clamping can move the overlay into a handle's hit area.
+        let mut rect = safe.clamp_child(anchor, margin);
+        let top = anchor.origin.y;
+        let mut bottom = top - gap;
+        for handle in &self.connect_handles {
+            let center = handle.screen_pos;
+            let radius = handle.hit_radius_px;
+            if handle.side == crate::HandlePosition::Top
+                && center.y <= top
+                && center.x + radius >= rect.origin.x
+                && center.x - radius <= rect.origin.x + rect.size.width
+                && owns(handle.node)
+            {
+                bottom = bottom.min(center.y - radius - gap);
+            }
+        }
+        rect.origin.y = bottom - rect.size.height;
+        Some(safe.clamp_child(rect, margin))
+    }
+
+    #[must_use]
+    pub fn place_edge_hover_action(
+        &self,
+        safe: ViewRect,
+        size: ViewSize,
+    ) -> Option<(EdgeId, ViewPoint, ViewRect)> {
+        let (edge, pos) = self.hovered_edge_midpoint?;
+        if self.presentation.has_active_gesture()
+            || !safe.is_positive_finite()
+            || !size.is_positive_finite()
+            || !viewport_rect(self.viewport_size).contains_point(pos)
+        {
+            return None;
+        }
+        let origin = ViewPoint::new(pos.x - size.width * 0.5, pos.y - size.height * 0.5);
+        Some((
+            edge,
+            pos,
+            safe.clamp_child(ViewRect::new(origin, size), 0.0),
+        ))
+    }
+
     /// Final outline using this frame's drag, resize and layout presentation.
     #[must_use]
     pub fn container_hull(&self, container: NodeId) -> Option<&crate::RoundedHull> {
@@ -267,6 +370,7 @@ impl CanvasView {
                 .map(|rect| (id, rect))
         });
         FramePlan {
+            geometry_measured: false,
             viewport: layout.viewport,
             viewport_size: layout.viewport_size,
             lod: layout.lod,
@@ -344,31 +448,58 @@ impl CanvasView {
 }
 
 pub(crate) fn minimap_panel(viewport: ViewSize, settings: SceneSettings) -> Option<ViewRect> {
-    if !viewport.is_positive_finite()
-        || !settings.minimap_size.is_positive_finite()
-        || viewport.width < settings.minimap_min_viewport.width
-        || viewport.height < settings.minimap_min_viewport.height
-        || !settings.minimap_min_viewport.width.is_finite()
-        || !settings.minimap_min_viewport.height.is_finite()
-        || (settings.minimap_insets.is_none() && !settings.minimap_margin_px.is_finite())
+    let insets = settings.minimap_insets.or_else(|| {
+        settings
+            .minimap_margin_px
+            .is_finite()
+            .then(|| crate::ViewInsets::all(settings.minimap_margin_px))
+    })?;
+    resolve_minimap_panel_rect(
+        viewport,
+        MiniMapPlacement::BottomRight,
+        settings.minimap_size,
+        settings.minimap_min_viewport,
+        insets,
+    )
+}
+
+/// Fit the requested panel to the available inset area. A zero minimum disables the threshold.
+#[must_use]
+pub fn resolve_minimap_panel_rect(
+    viewport: ViewSize,
+    placement: MiniMapPlacement,
+    requested: ViewSize,
+    min_viewport: ViewSize,
+    insets: crate::ViewInsets,
+) -> Option<ViewRect> {
+    if placement == MiniMapPlacement::Hidden
+        || !viewport.is_positive_finite()
+        || !requested.is_positive_finite()
+        || !min_viewport.width.is_finite()
+        || !min_viewport.height.is_finite()
+        || viewport.width < min_viewport.width
+        || viewport.height < min_viewport.height
     {
         return None;
     }
-    let insets = settings
-        .minimap_insets
-        .unwrap_or(crate::ViewInsets::all(settings.minimap_margin_px))
-        .sanitized();
-    let safe = insets.inset_rect(viewport)?;
+    let safe = insets.sanitized().inset_rect(viewport)?;
     let size = ViewSize::new(
-        settings.minimap_size.width.min(safe.size.width),
-        settings.minimap_size.height.min(safe.size.height),
+        requested.width.min(safe.size.width),
+        requested.height.min(safe.size.height),
     );
-    let rect = ViewRect::new(
-        ViewPoint::new(
-            viewport.width - size.width - insets.right,
-            viewport.height - size.height - insets.bottom,
-        ),
-        size,
-    );
+    let mut origin = safe.origin;
+    if matches!(
+        placement,
+        MiniMapPlacement::TopRight | MiniMapPlacement::BottomRight
+    ) {
+        origin.x += safe.size.width - size.width;
+    }
+    if matches!(
+        placement,
+        MiniMapPlacement::BottomLeft | MiniMapPlacement::BottomRight
+    ) {
+        origin.y += safe.size.height - size.height;
+    }
+    let rect = ViewRect::new(origin, size);
     rect.is_positive_finite().then_some(rect)
 }
