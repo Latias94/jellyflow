@@ -267,6 +267,56 @@ fn routing_follows_undo_redo_and_preserves_overrides(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn wire_cycle_sets_new_routes_without_managed_wires(cx: &mut TestAppContext) {
+    with_workspace(cx, ShaderDemoState::Default, |app, _, cx| {
+        let edges = &app.store.read(cx).graph().edges;
+        let wire = edges.values().next().unwrap();
+        let (jellyflow::EdgeAnchor::Port(out), jellyflow::EdgeAnchor::Port(input)) =
+            (wire.source_anchor, wire.target_anchor)
+        else {
+            panic!()
+        };
+        let edges = edges.keys().copied().collect::<Vec<_>>();
+        app.store.update(cx, |s, _| s.delete([], edges));
+        app.cycle_wire_style(cx);
+        app.reconcile_document(cx);
+        assert_eq!(app.wire_preset, WireStylePreset::Taut);
+        let edge = app
+            .store
+            .update(cx, |s, _| s.connect_ports(out, input).unwrap().0);
+        assert_eq!(
+            app.store.read(cx).graph().edges[&edge].route,
+            EdgeRoute::shader_taut()
+        );
+        let path = vec![CanvasPoint::new(26., 40.)];
+        app.store.update(cx, |s, _| {
+            s.set_edge_route(edge, EdgeRoute::Polyline, Some(path.clone()))
+                .unwrap()
+        });
+        app.reconcile_document(cx);
+        app.cycle_wire_style(cx);
+        assert_eq!(app.wire_preset, WireStylePreset::Step);
+        assert_eq!(app.store.read(cx).graph().edges[&edge].waypoints, path);
+    });
+}
+
+#[gpui_kit::test]
+fn parameter_step_after_undo_starts_a_new_burst(cx: &mut TestAppContext) {
+    with_workspace(cx, ShaderDemoState::Default, |app, window, cx| {
+        let node = app.color_ramp_node;
+        app.nudge_param(node, false, 1., cx);
+        let first = app.store.read(cx).graph().nodes[&node].data.param_a;
+        app.nudge_param(node, false, -1., cx);
+        assert!(app.canvas.update(cx, |c, cx| c.undo(window, cx)));
+        app.nudge_param(node, false, 1., cx);
+        assert!(!app.store.read(cx).can_redo());
+        assert!(app.store.update(cx, |s, _| s.undo()));
+        assert_eq!(app.store.read(cx).graph().nodes[&node].data.param_a, first);
+        assert!(app.store.read(cx).can_undo());
+    });
+}
+
+#[gpui_kit::test]
 fn parameter_bursts_coalesce_and_bounds_preserve_redo(cx: &mut TestAppContext) {
     with_workspace(cx, ShaderDemoState::Default, |app, _, cx| {
         let node = app.store.read(cx).graph().ports[&app.noise_out_port].node;

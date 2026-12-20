@@ -29,7 +29,7 @@ impl StudyScene {
         }
         self.refresh_emphasis();
         self.reveal_return.sync_document(self.store.document_key());
-        let ime = self.route_keys(ctx, ui);
+        let (ime, keys) = self.route_keys(ctx, ui);
 
         let drop_target = if self.canvas.engine.captured_button().is_some()
             || self.canvas.active_external_drag().is_some()
@@ -128,13 +128,24 @@ impl StudyScene {
 
         let mut callbacks = FlowCanvasCallbacks::new(&mut draw_node);
         let mut label_size =
-            |p: &egui::Painter, _: &StudyStore, ctx: &jellyflow_egui::EdgeLabelContext| {
-                crate::research::label_extent(p, &ctx.text, ctx.zoom, EdgeStyle::default())
+            |p: &egui::Painter, store: &StudyStore, ctx: &jellyflow_egui::EdgeLabelContext| {
+                let text = if ctx.text.is_empty() {
+                    if store
+                        .notes(ctx.item.edge, ctx.item.label_index)
+                        .next()
+                        .is_none()
+                    {
+                        return egui::Vec2::ZERO;
+                    }
+                    "Note"
+                } else {
+                    &ctx.text
+                };
+                crate::research::label_extent(p, text, ctx.zoom, EdgeStyle::default())
             };
         let mut label = |ui: &mut Ui, store: &StudyStore, ctx: jellyflow_egui::EdgeLabelContext| {
-            let edge = &store.graph().edges[&ctx.item.edge];
-            let notes = &store.graph().nodes[&edge.source].data.attachments;
-            let attached = notes.iter().any(|a| a.edge == edge.id);
+            let mut notes = store.notes(ctx.item.edge, ctx.item.label_index).peekable();
+            let attached = notes.peek().is_some();
             ui.painter().rect_filled(
                 ctx.rect,
                 40,
@@ -147,14 +158,16 @@ impl StudyScene {
             ui.painter().text(
                 ctx.rect.center(),
                 Align2::CENTER_CENTER,
-                ctx.text,
+                if ctx.text.is_empty() {
+                    "Note"
+                } else {
+                    &ctx.text
+                },
                 FontId::proportional(15. * ctx.zoom),
                 Color32::WHITE,
             );
             if attached && ctx.item.hovered {
                 let titles = notes
-                    .iter()
-                    .filter(|a| a.edge == edge.id)
                     .map(|a| {
                         a.card
                             .and_then(|id| store.graph().nodes.get(&id))
@@ -238,7 +251,8 @@ impl StudyScene {
         callbacks
             .on_drop_handler(&mut handler)
             .on_drag_preview(&mut preview);
-        let resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        let mut resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        self.finish_keys(keys, &mut resp);
         if let Some(id) = added {
             self.canvas.select_node(&self.store, Some(id));
             self.status = "Added a reading note.".into();

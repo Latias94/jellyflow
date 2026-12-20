@@ -1,4 +1,82 @@
 use super::*;
+
+#[test]
+fn same_frame_cut_undo_paste_uses_the_restored_document() {
+    for paste in [
+        vec![key(Key::V, Modifiers::COMMAND)],
+        vec![Event::Paste(String::new())],
+        vec![key(Key::V, Modifiers::COMMAND), Event::Paste(String::new())],
+    ] {
+        let mut studio = Studio::new();
+        studio
+            .scene
+            .canvas
+            .select_node(&studio.scene.store, Some(LEFT));
+        studio.step(vec![]).response.request_focus();
+        let original = studio.scene.store.graph().clone();
+        let mut events = vec![
+            key(Key::X, Modifiers::COMMAND),
+            Event::Cut,
+            key(Key::Z, Modifiers::COMMAND),
+        ];
+        events.extend(paste);
+        studio.step(events);
+        assert!(studio.scene.store.graph().nodes.contains_key(&LEFT));
+        assert_eq!(
+            studio.scene.store.graph().nodes.len(),
+            original.nodes.len() + 1
+        );
+        studio.step(vec![key(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(studio.scene.store.graph(), &original);
+    }
+}
+
+#[test]
+fn undo_before_cut_in_one_frame_cuts_the_restored_title() {
+    let mut studio = Studio::new();
+    let before = studio.scene.store.graph().clone();
+    studio
+        .scene
+        .store
+        .update_node_data(LEFT, |card| card.title = "Changed".into())
+        .unwrap();
+    studio
+        .scene
+        .canvas
+        .select_node(&studio.scene.store, Some(LEFT));
+    studio.step(vec![]).response.request_focus();
+    studio.step(vec![key(Key::Z, Modifiers::COMMAND), Event::Cut]);
+    assert!(!studio.scene.store.graph().nodes.contains_key(&LEFT));
+    studio.step(vec![key(Key::Z, Modifiers::COMMAND)]);
+    assert_eq!(studio.scene.store.graph(), &before);
+}
+
+#[test]
+fn same_frame_canvas_shortcuts_and_history_follow_input_order() {
+    for (shortcut, modifiers) in [
+        (Key::Delete, Modifiers::NONE),
+        (Key::Backspace, Modifiers::NONE),
+        (Key::D, Modifiers::COMMAND),
+        (Key::X, Modifiers::COMMAND),
+    ] {
+        let mut studio = Studio::new();
+        studio
+            .scene
+            .canvas
+            .select_node(&studio.scene.store, Some(LEFT));
+        studio.step(vec![]).response.request_focus();
+        let before = studio.scene.store.graph().clone();
+        studio.step(vec![
+            key(shortcut, modifiers),
+            key(Key::Z, Modifiers::COMMAND),
+        ]);
+        assert_eq!(studio.scene.store.graph(), &before, "{shortcut:?}");
+        assert_eq!(studio.scene.redo.len(), 1);
+        studio.step(vec![key(Key::Y, Modifiers::COMMAND)]);
+        assert_ne!(studio.scene.store.graph(), &before);
+    }
+}
+
 #[test]
 fn study_mindmap_parity() {
     let mut studio = Studio::new();

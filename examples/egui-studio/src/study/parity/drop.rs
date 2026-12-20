@@ -1,4 +1,137 @@
 use super::*;
+
+#[test]
+fn source_changes_move_only_the_surviving_relations_notes_in_one_edit() {
+    for (topic, reconnect) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut studio = Studio::new();
+        let scene = &mut studio.scene;
+        let mut graph = scene.store.graph().clone();
+        if topic {
+            for id in [LEFT, RIGHT] {
+                graph.nodes.get_mut(&id).unwrap().kind = "topic".into();
+            }
+        }
+        let edge = graph.add_edge(Edge::reference(LEFT, OTHER));
+        let other = graph.add_edge(Edge::reference(ROOT, OTHER));
+        scene.store = StudyStore::new(graph);
+        for id in [edge, other] {
+            scene.apply_test_excerpt(DropIntent::AttachToEdge {
+                edge: id,
+                label_slot: None,
+                position: CanvasPoint::default(),
+            });
+        }
+        let before = scene.store.graph().clone();
+        scene.store.clear_history();
+        if reconnect && topic {
+            scene
+                .store
+                .reconnect(
+                    edge,
+                    jellyflow::EdgeEndpoint::Source,
+                    jellyflow::ConnectionEndpoint::new(RIGHT, jellyflow::EdgeAnchor::default()),
+                )
+                .unwrap();
+        } else if reconnect {
+            let batch = ChangeBatch::new(vec![GraphChange::Reconnect {
+                edge,
+                endpoint: jellyflow::EdgeEndpoint::Source,
+                node: RIGHT,
+                anchor: jellyflow::EdgeAnchor::default(),
+            }]);
+            assert!(matches!(
+                jellyflow::GraphCommandTarget::apply_change_batch(&mut scene.store, &batch),
+                ApplyOutcome::Applied(_)
+            ));
+            assert!(scene.store.graph().nodes[&LEFT].data.attachments.is_empty());
+        } else {
+            let request = DropRequest::new(
+                DropPreview::new(DropIntent::MergeInto { target: RIGHT }, Some(RIGHT), None),
+                vec![LEFT],
+                vec![LEFT],
+                CanvasPoint::default(),
+                CanvasPoint::default(),
+                None,
+                ChangeBatch::default(),
+            );
+            let size = scene.note_size();
+            let outcome = commit_drop(
+                &mut scene.store,
+                &scene.layout_mode.policy(),
+                &LayoutGeometry::default(),
+                request,
+                1,
+                size,
+                |_, _| size,
+            );
+            assert!(
+                matches!(outcome, DropCommitOutcome::Committed { .. }),
+                "{outcome:?}"
+            );
+        }
+        let after = scene.store.graph().clone();
+        assert_eq!(after.edges[&edge].source, RIGHT);
+        assert_eq!(
+            after.nodes[&RIGHT].data.attachments,
+            before.nodes[&LEFT].data.attachments
+        );
+        assert_eq!(
+            after.nodes[&ROOT].data.attachments,
+            before.nodes[&ROOT].data.attachments
+        );
+        assert_eq!(scene.store.notes(edge, 0).count(), 1);
+        studio.undo_exactly_once(&before);
+        assert!(studio.scene.store.redo());
+        assert_eq!(studio.scene.store.graph(), &after);
+    }
+}
+
+#[test]
+fn extra_label_retains_slot_one_without_a_primary_label() {
+    let mut studio = Studio::new();
+    let scene = &mut studio.scene;
+    let mut graph = scene.store.graph().clone();
+    let mut edge = Edge::reference(LEFT, OTHER);
+    edge.extra_labels.push(jellyflow::EdgeLabel::new("Extra"));
+    let edge = graph.add_edge(edge);
+    scene.store = StudyStore::new(graph);
+    let intent = |label_slot| DropIntent::AttachToEdge {
+        edge,
+        label_slot,
+        position: CanvasPoint::default(),
+    };
+    scene.apply_test_excerpt(intent(Some(1)));
+    assert_eq!(scene.store.notes(edge, 1).count(), 1);
+    assert_eq!(scene.store.notes(edge, 0).count(), 0);
+    let size = scene.note_size();
+    for missing in [0, 2] {
+        let request = DropRequest::new(
+            DropPreview::new(intent(Some(missing)), None, None),
+            vec![],
+            vec![],
+            CanvasPoint::default(),
+            CanvasPoint::default(),
+            Some(EXCERPT.into()),
+            ChangeBatch::default(),
+        );
+        assert!(matches!(
+            commit_drop(
+                &mut scene.store,
+                &scene.layout_mode.policy(),
+                &LayoutGeometry::default(),
+                request,
+                1,
+                size,
+                |_, _| size
+            ),
+            DropCommitOutcome::Rejected(_)
+        ));
+    }
+    scene.apply_test_excerpt(intent(None));
+    assert_eq!(scene.store.notes(edge, 0).next().unwrap().slot, None);
+    assert_eq!(scene.store.notes(edge, 1).count(), 1);
+}
+
 #[test]
 fn alt_merge_promotes_children_preserves_references_and_undoes_once() {
     let mut studio = Studio::new();

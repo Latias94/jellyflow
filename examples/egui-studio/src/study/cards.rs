@@ -119,14 +119,7 @@ impl CardRenderer<'_> {
             nc.nodrag_response(&edit);
             if !ui.is_sizing_pass() {
                 events.editor = EditorState::Mounted;
-                if !ime.active
-                    && let Some(confirmed) = session.before_preedit.take()
-                {
-                    // Legacy Disabled does not clear the temporary text in egui.
-                    if !ime.committed {
-                        *session.edit.draft_mut() = confirmed;
-                    }
-                }
+                session.finish_ime(ui.ctx(), id, ime);
                 if session.needs_focus {
                     edit.request_focus();
                     session.needs_focus = false;

@@ -69,6 +69,40 @@ fn command(store: &mut StudyStore, layout: &StudyLayout, command: MindmapCommand
 }
 
 #[test]
+fn presentation_root_survives_delete_cut_merge_and_undo() {
+    let seed = model::build_initial_study_workspace();
+    let mut store = seed.store;
+    let root = seed.root_id;
+    let original = store.graph().clone();
+    let target = store.document_mut().add_node(topic(987, 0., 0.)).unwrap();
+    let delete = ChangeBatch::new(vec![jellyflow::GraphChange::Delete {
+        nodes: vec![root],
+        edges: vec![],
+    }]);
+    store.apply_change_batch(&delete);
+    assert_eq!(store.presentation().unwrap().root, root);
+    store.cut_selection(&delete);
+    assert_eq!(store.presentation().unwrap().root, root);
+    let request = DropRequest::new(
+        DropPreview::new(DropIntent::MergeInto { target }, Some(target), None),
+        vec![root],
+        vec![root],
+        CanvasPoint::default(),
+        CanvasPoint::default(),
+        None,
+        ChangeBatch::default(),
+    );
+    assert!(matches!(
+        store.handle_drop(request, &StudyLayout::new(root), None, |_| SIZE),
+        DropCommitOutcome::Rejected(jellyflow::CommitError::NotDeletable(id)) if id == root
+    ));
+    assert!(store.undo());
+    assert_eq!(store.graph(), &original);
+    assert_eq!(store.presentation().unwrap().root, root);
+    assert!(!store.document().can_undo());
+}
+
+#[test]
 fn study_mindmap_parity() {
     let (root, left, right, other) = (id(1), id(2), id(3), id(4));
     let mut graph = Graph::new();

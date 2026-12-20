@@ -9,6 +9,7 @@ mod rename;
 mod render;
 mod search;
 mod seed;
+mod store;
 pub(crate) mod styles;
 mod toolbar;
 
@@ -54,6 +55,7 @@ use self::history::{Edit, Presentation};
 pub(crate) use self::layout::layout_with_sizes;
 use self::layout::{apply_mindmap_layout, branch_roots, shoal_changes};
 use self::seed::build_seed_study_store;
+pub(crate) use self::store::StudyStore;
 use self::styles::{Preset, color};
 
 const COMPACT_ZOOM: f32 = 0.45;
@@ -71,7 +73,6 @@ struct Attachment {
 }
 
 pub(crate) type StudyGraph = Graph<StudyCard, String, ()>;
-pub(crate) type StudyStore = GraphStore<StudyCard, String, ()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudyAccent {
@@ -311,6 +312,7 @@ impl StudyScene {
         profile.scene.compact_zoom = Some(COMPACT_ZOOM);
         profile.scene.overview_zoom = Some(OVERVIEW_ZOOM);
         profile.scene.include_unmeasured_offscreen = true;
+        profile.scene.include_unlabeled_edge_labels = true;
         let canvas = FlowCanvasState::new(profile)
             .with_context_menu(true)
             .with_appearance(appearance);

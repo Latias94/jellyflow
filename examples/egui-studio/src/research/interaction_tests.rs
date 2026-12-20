@@ -78,6 +78,21 @@ fn key(key: Key) -> Event {
 }
 
 #[test]
+fn all_research_diagrams_disable_edge_drops() {
+    for diagram in ResearchScene::new("").diagrams {
+        assert_eq!(
+            diagram
+                .canvas
+                .engine
+                .profile()
+                .drop
+                .effective_edge_drop_mode(),
+            jellyflow::EdgeDropMode::Disabled
+        );
+    }
+}
+
+#[test]
 fn live_cluster_bevel_rejects_corner_and_parallel_arcs_separate() {
     let f = Fixture::new(KnowledgeGraph);
     let d = f.diagram();

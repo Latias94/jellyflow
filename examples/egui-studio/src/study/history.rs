@@ -36,14 +36,14 @@ impl Edit {
     // more axes, and replay advances exactly the same axes, even for a mixed batch.
     fn replay(&self, store: &mut StudyStore, redo: bool) -> bool {
         let advance = if redo {
-            StudyStore::redo
+            GraphStore::redo
         } else {
-            StudyStore::undo
+            GraphStore::undo
         };
         let rollback = if redo {
-            StudyStore::undo
+            GraphStore::undo
         } else {
-            StudyStore::redo
+            GraphStore::redo
         };
         let start = store.revisions();
         let mut steps = 0;
@@ -137,6 +137,12 @@ impl StudyScene {
     }
 
     pub(crate) fn history(&mut self, redo: bool) {
+        self.history_step(redo);
+        self.reconcile_rename();
+    }
+
+    pub(super) fn history_step(&mut self, redo: bool) {
+        self.suspend_rename();
         self.record();
         let entry = if redo {
             self.redo.pop()
@@ -145,7 +151,6 @@ impl StudyScene {
         };
         let Some(mut entry) = entry else { return };
 
-        self.suspend_rename();
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         if !entry.replay(&mut self.store, redo) {
             self.revisions = self.store.revisions();
@@ -159,7 +164,6 @@ impl StudyScene {
             self.status = "The full edit is no longer available.".into();
             return;
         }
-        self.reconcile_rename();
         self.status = if redo { "Redo" } else { "Undo" }.into();
         let state = &entry.previous;
         let switched = state.preset != self.preset || state.layout != self.layout_mode;

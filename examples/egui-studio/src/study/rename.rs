@@ -9,6 +9,30 @@ pub(super) enum EditorState {
     Cancel,
 }
 
+impl Rename {
+    pub(super) fn finish_ime(&mut self, ctx: &Context, id: egui::Id, ime: crate::input::Ime) {
+        if ime.committed {
+            // TextEdit applies the events in order and selects the entire final
+            // preedit. Removing that range preserves every preceding commit,
+            // including replacements in the middle of a title.
+            let mut confirmed = self.edit.draft().clone();
+            if ime.preedit_after_commit
+                && let Some(range) =
+                    TextEdit::load_state(ctx, id).and_then(|state| state.cursor.char_range())
+            {
+                egui::TextBuffer::delete_char_range(&mut confirmed, range.as_sorted_char_range());
+            }
+            self.before_preedit = Some(confirmed);
+        }
+        if !ime.active
+            && let Some(confirmed) = self.before_preedit.take()
+        {
+            // Legacy Disabled can leave temporary text in the widget.
+            *self.edit.draft_mut() = confirmed;
+        }
+    }
+}
+
 impl StudyScene {
     pub(super) fn cancel_rename(&mut self) {
         self.rename = None;

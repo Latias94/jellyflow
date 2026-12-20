@@ -22,19 +22,19 @@ pub struct StudyStore {
 }
 
 impl StudyStore {
-    pub fn new(graph: Graph<StudyCard>) -> Self {
+    pub fn new(mut graph: Graph<StudyCard>) -> Self {
+        // Delete, cut and merge all consult the document's deletion policy.
+        let root = graph.nodes.values_mut().find_map(|node| {
+            let state = node.data.presentation.as_ref()?;
+            if state.root != node.id {
+                return None;
+            }
+            node.deletable = Some(false);
+            Some(node.id)
+        });
         let mut store = Self {
             palette: Default::default(),
-            root: graph
-                .nodes
-                .values()
-                .find(|n| {
-                    n.data
-                        .presentation
-                        .as_ref()
-                        .is_some_and(|state| state.root == n.id)
-                })
-                .map(|n| n.id),
+            root,
             document: GraphStore::new(graph)
                 .with_edge_defaults(EdgeRoute::reference_link(), EdgeMarkerKind::ArrowClosed),
         };

@@ -44,9 +44,11 @@ pub(super) fn plan(graph: &ShaderGraph) -> Result<Vec<Step>, &'static str> {
         .min()
         .ok_or("Missing PBR output")?;
     let mut inputs = HashMap::<NodeId, [Option<NodeId>; 4]>::new();
+    let mut outputs = HashMap::new();
     for edge in graph.edges.values() {
-        if let (EdgeAnchor::Port(_), EdgeAnchor::Port(target)) =
+        if let (EdgeAnchor::Port(source), EdgeAnchor::Port(target)) =
             (edge.source_anchor, edge.target_anchor)
+            && let Some(output) = graph.ports.get(&source)
             && let Some(port) = graph.ports.get(&target)
             && let Some(input) = inputs
                 .entry(edge.target)
@@ -54,6 +56,7 @@ pub(super) fn plan(graph: &ShaderGraph) -> Result<Vec<Step>, &'static str> {
                 .get_mut(port.data.slot as usize)
         {
             *input = Some(edge.source);
+            outputs.insert(edge.source, output.data.ty);
         }
     }
     let mut steps = Vec::new();
@@ -68,7 +71,7 @@ pub(super) fn plan(graph: &ShaderGraph) -> Result<Vec<Step>, &'static str> {
         let mut sources = inputs.get(&id).copied().unwrap_or_default();
         let kind = if n.muted && id != master {
             sources[1..].fill(None);
-            Reroute(PortType::Vec3)
+            Reroute(outputs[&id])
         } else {
             if n.muted {
                 sources.fill(None);
@@ -111,7 +114,7 @@ pub(super) fn plan(graph: &ShaderGraph) -> Result<Vec<Step>, &'static str> {
     Ok(steps)
 }
 
-fn pixel(steps: &[Step], values: &mut [Rgb], uv: Rgb, normal: Rgb) -> Rgb {
+pub(super) fn pixel(steps: &[Step], values: &mut [Rgb], uv: Rgb, normal: Rgb) -> Rgb {
     use ShaderKind::*;
     for (index, step) in steps.iter().enumerate() {
         let [x, y, z, w] = step.args.map(|arg| match arg {
@@ -134,6 +137,7 @@ fn pixel(steps: &[Step], values: &mut [Rgb], uv: Rgb, normal: Rgb) -> Rgb {
             MixEmission => std::array::from_fn(|i| x[i] * (1. - z[0]) + y[i] * z[0]),
             Multiply => x.map(|v| (v * a).clamp(0., 1.)),
             Invert => x.map(|v| 1. - v),
+            Reroute(PortType::Float) => [x[0]; 3],
             Reroute(_) | CommentGroup => x,
             PbrMaster => {
                 let [nx, ny, nz] = normal;

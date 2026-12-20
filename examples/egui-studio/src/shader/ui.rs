@@ -145,6 +145,9 @@ impl ShaderScene {
             for (response, is_hue, value) in
                 [(&responses[0], true, hue), (&responses[1], false, sat)]
             {
+                if response.drag_started() {
+                    self.store.seal_undo_group();
+                }
                 if response.changed() {
                     self.set_ramp_parameter(
                         is_hue,

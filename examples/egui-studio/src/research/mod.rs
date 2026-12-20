@@ -308,7 +308,9 @@ impl Diagram {
     fn new(graph: Document, mut profile: CanvasProfile, render: CardRenderer) -> Self {
         profile.text = TextDragPolicy::SelectWhenSelected;
         profile.connection.show_node_connect_handles = false;
-        profile.drop.enable_edge_splice = false;
+        profile
+            .drop
+            .set_edge_drop_mode(jellyflow::EdgeDropMode::Disabled);
         profile.scene.show_bend_handles = false;
         profile.scene.show_reconnect_knobs = false;
         let mut canvas = FlowCanvasState::new(profile).with_appearance(crate::canvas_appearance());
