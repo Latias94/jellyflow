@@ -12,14 +12,16 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rgb, rgba,
 };
 use jellyflow::{
-    CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge, EdgeLabelPlacement,
-    EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node, NodeEmphasis, NodeId,
-    RevealOptions, RevealRestore, ViewEdgeId,
+    AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
+    EdgeLabelPlacement, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node,
+    NodeEmphasis, NodeId, NodeLayer, RevealOptions, RevealRestore, ViewEdgeId, ViewPoint, ViewRect,
+    ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasPaintContext, CanvasPaintLayer, EdgeStyle, EdgeStyleTarget, FlowCanvas,
-    FlowCanvasEvent, MiniMapPlacement, NodeRenderContext, canvas_layer_painter,
-    edge_label_renderer, edge_style_resolver, node_renderer,
+    FlowCanvasEvent, MiniMapPlacement, NodeAdornment, NodeAdornmentContext, NodeRenderContext,
+    canvas_layer_painter, edge_label_renderer, edge_style_resolver, node_adornment_renderer,
+    node_renderer,
 };
 use jellyflow_layout::{LayoutApplyOptions, LayoutRequest, layout};
 
@@ -93,10 +95,18 @@ impl WorkspaceKind {
         } else {
             CanvasProfile::spatial_hypertext()
         };
+        p.text = jellyflow::TextDragPolicy::SelectWhenSelected;
         p.scene.compact_zoom = Some(0.29);
         p.scene.overview_zoom = Some(0.16);
         p.scene.lod_hysteresis = 0.04;
         p.scene.keep_selected_full_lod = true;
+        let (top, bottom) = match self {
+            ArgumentFlow => (56., 78.),
+            GenealogyTimeline => (54., 68.),
+            KnowledgeGraph => (14., 54.),
+            _ => (0., 0.),
+        };
+        p.camera.safe_insets = jellyflow::ViewInsets::new(top, 0., bottom, 0.);
         if self == KnowledgeGraph {
             p.scene.parallel_edge_spacing = 46.0;
         }
@@ -131,6 +141,7 @@ enum Face {
     Letters,
     Paper,
     Milestone,
+    Breakthrough,
     Panel,
     Lane,
     Zone,
@@ -138,7 +149,7 @@ enum Face {
 #[derive(Clone)]
 struct Card {
     title: &'static str,
-    body: &'static str,
+    body: String,
     tags: &'static [&'static str],
     color: u32,
     face: Face,
@@ -147,7 +158,7 @@ impl Card {
     fn new(title: &'static str, body: &'static str, color: u32) -> Self {
         Self {
             title,
-            body,
+            body: body.into(),
             color,
             tags: &[],
             face: Face::Card,
@@ -209,8 +220,7 @@ impl Scene {
         }
     }
 }
-fn solve(graph: Document, request: LayoutRequest, routes: bool) -> Document {
-    let result = layout(&graph, &request).expect("valid reference layout");
+fn apply_layout(graph: Document, result: jellyflow_layout::LayoutResult, routes: bool) -> Document {
     let changes = result.into_changes(
         &graph,
         &LayoutApplyOptions::geometry().with_edge_routes(routes),
@@ -327,6 +337,9 @@ fn shape(window: &Window, text: &str, size: f32, color: u32) -> gpui_kit::Shaped
         .text_system()
         .shape_line(text.to_owned().into(), px(size), &[run], None)
 }
+fn relation_id(edge: jellyflow::EdgeId, index: usize) -> String {
+    format!("relation-{edge}-{index}")
+}
 const LABEL_FONT: f32 = 14.;
 fn label_size(window: &Window, text: &str) -> CanvasSize {
     CanvasSize::new(
@@ -335,18 +348,13 @@ fn label_size(window: &Window, text: &str) -> CanvasSize {
     )
 }
 
-fn render_card(
-    kind: WorkspaceKind,
-    card: &Card,
-    ctx: &NodeRenderContext,
-    host: gpui_kit::WeakEntity<Research>,
-) -> Div {
-    let large = kind == ArgumentFlow;
+fn render_card(kind: WorkspaceKind, card: &Card, ctx: &NodeRenderContext) -> Div {
     let z = ctx.zoom;
     let u = |v: f32| px(v * z);
     let (face, c, id) = (card.face, card.color, ctx.item.id);
-    let base = div()
-        .size_full()
+    let mut base = div()
+        .w_full()
+        .when(face != Face::Letters, |d| d.h_full())
         .relative()
         .flex()
         .flex_col()
@@ -355,217 +363,342 @@ fn render_card(
     if face == Face::Zone {
         return base;
     }
-    if face == Face::Panel || face == Face::Lane {
+    if face == Face::Lane {
+        return base
+            .bg(tint(c, 11))
+            .border_1()
+            .border_color(tint(c, 46))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(u(40.))
+                    .bg(rgb(c))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(u(17.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xffffff))
+                    .child(card.body.clone()),
+            )
+            .child(
+                div()
+                    .ml(u(56.))
+                    .when_else(c == TEAL, |d| d.absolute().bottom(u(3.)), |d| d.mt(u(9.)))
+                    .text_size(u(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tint(c, 185))
+                    .child(card.title),
+            );
+    }
+    let large = kind == ArgumentFlow;
+    if face == Face::Panel {
         return base
             .bg(tint(c, 13))
             .border_1()
-            .border_color(tint(c, 50))
+            .border_color(tint(c, 56))
             .overflow_hidden()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .px(u(15.))
-                    .when(face == Face::Lane && c == TEAL, |d| {
-                        d.justify_end().pr(u(125.))
-                    })
+                    .px(u(14.))
                     .h(u(36.))
-                    .bg(tint(c, 21))
-                    .text_size(u(if large {
-                        17.
-                    } else if face == Face::Lane {
-                        15.
-                    } else {
-                        13.
-                    }))
-                    .text_color(rgb(c))
+                    .bg(rgb(c))
+                    .text_size(u(if large { 16. } else { 13. }))
+                    .text_color(rgb(0xffffff))
                     .font_weight(FontWeight::BOLD)
                     .child(card.title),
-            )
-            .when(face == Face::Lane, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(u(7.))
-                        .bg(rgb(c)),
-                )
-            });
+            );
     }
-    let halo = matches!(face, Face::Hub | Face::Gold);
-    let fold = ctx.has_branch_children() || ctx.item.collapsed;
-    let content = div()
-        .size_full()
+    let halo = matches!(face, Face::Hub | Face::Gold | Face::Breakthrough);
+    let year = matches!(face, Face::Milestone | Face::Breakthrough);
+    let edge = if face == Face::Gold { 0xd39520 } else { c };
+    let glow = |blur, spread, alpha| gpui_kit::BoxShadow {
+        inset: false,
+        color: tint(edge, alpha),
+        offset: gpui_kit::point(px(0.), u(2.)),
+        blur_radius: u(blur),
+        spread_radius: u(spread),
+    };
+    base = base
+        .opacity(if ctx.emphasis() == NodeEmphasis::Dimmed {
+            0.3
+        } else {
+            1.
+        })
+        .bg(rgb(if face == Face::Gold {
+            0xfffaeb
+        } else {
+            0xffffff
+        }))
+        .border(u(if halo { 1.5 } else { 1. }))
+        .border_color(tint(edge, if halo { 220 } else { 65 }))
+        .shadow_2xs()
+        .when(halo, |d| {
+            d.shadow(vec![glow(8., 1., 48), glow(24., 3., 42)])
+        })
+        .when(matches!(face, Face::Gold | Face::Breakthrough), |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .inset(u(-5.))
+                    .rounded(u(16.))
+                    .border(u(1.5))
+                    .border_color(tint(edge, 195)),
+            )
+        })
+        .when(matches!(face, Face::Topic | Face::Claim), |d| {
+            d.rounded_full()
+                .bg(rgb(0xffffff))
+                .border_color(tint(c, 125))
+                .child(div().absolute().inset_0().rounded_full().bg(tint(c, 25)))
+        })
+        .when(face == Face::Card, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(u(10.))
+                    .bottom(u(10.))
+                    .w(u(3.5))
+                    .bg(rgb(c))
+                    .rounded_full(),
+            )
+        })
+        .when(ctx.item.selected || ctx.item.hovered, |d| {
+            d.border_color(rgb(c)).child(
+                div()
+                    .absolute()
+                    .inset(u(-2.))
+                    .when_else(
+                        matches!(face, Face::Topic | Face::Claim),
+                        |d| d.rounded_full(),
+                        |d| d.rounded(u(13.)),
+                    )
+                    .border_1()
+                    .border_color(tint(c, 175)),
+            )
+        });
+    if face == Face::Paper {
+        base = base.child(matrix::ribbon(c, z));
+    }
+    if year {
+        base = base.child(
+            div()
+                .flex_none()
+                .rounded_t(u(10.))
+                .bg(rgb(c))
+                .px(u(12.))
+                .py(u(4.))
+                .text_color(rgb(0xffffff))
+                .font_features(tabular())
+                .text_size(u(15.))
+                .line_height(u(19.))
+                .font_weight(FontWeight::BOLD)
+                .child(card.body.clone()),
+        );
+    }
+    let text = |key: &str, value: String| {
+        ctx.selectable_text(SharedString::from(format!("{key}-{id}")), value)
+    };
+    let tags = div()
+        .flex()
+        .gap(u(4.))
+        .children(card.tags.iter().map(|&tag| {
+            div()
+                .rounded_full()
+                .px(u(6.))
+                .py(u(2.))
+                .bg(tint(c, 23))
+                .text_color(rgb(c))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(u(if large { 12. } else { 11. }))
+                .line_height(u(15.))
+                .child(tag)
+        }));
+    let mut body = div().flex().flex_col().min_w_0().gap(u(6.));
+    if !year && !card.body.is_empty() {
+        body = body.child(
+            div()
+                .text_size(u(if large { 15. } else { 13. }))
+                .line_height(u(if large { 19. } else { 17. }))
+                .text_color(rgb(MUTED))
+                .child(text("body", card.body.clone())),
+        );
+    }
+    if !card.tags.is_empty() {
+        body = body.child(tags);
+    }
+    let title = div()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(u(if large {
+            18.
+        } else if halo || face == Face::Chapter {
+            17.
+        } else {
+            15.
+        }))
+        .line_height(u(if large { 22. } else { 19. }))
+        .text_color(rgb(if halo || face == Face::Topic { c } else { INK }))
+        .child(text("title", card.title.to_owned()));
+    let mut content = div()
+        .w_full()
         .flex()
         .flex_col()
         .justify_center()
         .gap(u(6.))
-        .px(u(14.))
-        .when(fold, |d| d.pr(u(34.)))
-        .when(face == Face::Chapter, |d| {
-            d.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .text_color(rgb(c))
-                    .text_size(u(12.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(
-                        div()
-                            .rounded(u(3.))
-                            .bg(rgb(c))
-                            .border_l_4()
-                            .border_color(tint(INK, 100))
-                            .text_color(rgb(0xffffff))
-                            .px(u(5.))
-                            .py(u(6.))
-                            .child("04"),
-                    )
-                    .child("COGNITIVE SCIENCE"),
-            )
-        })
-        .when(face == Face::Milestone, |d| {
-            d.child(
-                div()
-                    .text_size(u(12.))
-                    .line_height(u(14.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(c))
-                    .child(card.body),
-            )
-        })
-        .child(
+        .px(u(if year { 9. } else { 14. }))
+        .when_else(face == Face::Letters, |d| d.py(u(14.)), |d| d.flex_1());
+    if face == Face::Chapter || face == Face::Paper {
+        let cover = face == Face::Chapter;
+        content = content.child(
             div()
-                .text_size(u(if large {
-                    20.
-                } else if halo || face == Face::Chapter {
-                    17.
+                .flex()
+                .items_center()
+                .gap(u(9.))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(u(if cover { 32. } else { 21. }))
+                        .h(u(if cover { 40. } else { 26. }))
+                        .rounded(u(3.))
+                        .bg(rgb(c))
+                        .border_l(u(3.))
+                        .border_color(tint(INK, 95))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(u(3.))
+                        .when_else(
+                            cover,
+                            |d| d.text_size(u(15.)).text_color(rgb(0xffffff)).child("04"),
+                            |d| {
+                                d.children(
+                                    [10., 10., 6.]
+                                        .map(|w| div().w(u(w)).h(u(1.5)).bg(rgb(0xffffff))),
+                                )
+                            },
+                        ),
+                )
+                .text_size(u(12.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(c))
+                .child(if cover {
+                    "COGNITIVE SCIENCE"
                 } else {
-                    15.
-                }))
-                .line_height(u(if large { 24. } else { 19. }))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if face == Face::Topic || halo { c } else { INK }))
-                .child(card.title),
-        )
-        .when(!card.body.is_empty() && face != Face::Milestone, |d| {
-            d.child(
-                div()
-                    .text_size(u(if large { 16. } else { 13. }))
-                    .line_height(u(if large { 21. } else { 17. }))
-                    .text_color(rgb(MUTED))
-                    .child(card.body),
-            )
-        })
-        .when(face == Face::Letters, |d| d.child(tree::letter_grid(z)))
-        .when(!card.tags.is_empty(), |d| {
-            d.child(
-                div()
-                    .flex()
-                    .gap(u(5.))
-                    .children(card.tags.iter().map(|&tag| {
-                        div()
-                            .rounded_full()
-                            .px(u(8.))
-                            .py(u(2.))
-                            .bg(tint(c, 22))
-                            .text_color(rgb(c))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(u(if large { 14. } else { 11. }))
-                            .line_height(u(if large { 18. } else { 14. }))
-                            .child(tag)
-                    })),
-            )
-        });
-    base.opacity(if ctx.emphasis() == NodeEmphasis::Dimmed {
-        0.3
+                    "SOURCE PAPER"
+                }),
+        );
+    }
+    content = content.child(title);
+    if face == Face::Letters {
+        content = content.child(
+            div()
+                .flex()
+                .gap(u(10.))
+                .items_center()
+                .child(body.flex_1())
+                .child(tree::letter_grid(z).flex_none()),
+        );
     } else {
-        1.
-    })
-    .when(face != Face::Claim, |el| {
-        el.bg(rgb(if face == Face::Gold {
-            0xfff9e8
-        } else {
-            0xffffff
-        }))
-        .border_1()
-        .border_color(tint(c, 65))
-        .shadow_2xs()
-    })
-    .when(halo, |el| {
-        el.border_2().border_color(tint(c, 180)).shadow_sm().child(
-            div()
-                .absolute()
-                .inset(u(-5.))
-                .border_color(tint(c, 37))
-                .border_2()
-                .rounded(u(16.)),
-        )
-    })
-    .when(face == Face::Topic, |el| el.rounded_full().bg(tint(c, 32)))
-    .when(face == Face::Card, |el| {
-        el.child(
-            div()
-                .absolute()
-                .top(u(10.))
-                .bottom(u(10.))
-                .left_0()
-                .w(u(4.))
-                .rounded_full()
-                .bg(rgb(c)),
-        )
-    })
-    .when(face == Face::Paper, |el| {
-        el.child(
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .size(u(14.))
-                .rounded_tr(u(10.))
-                .rounded_bl(u(10.))
-                .bg(rgb(c)),
-        )
-    })
-    .when(ctx.item.selected || ctx.item.hovered, |el| {
-        el.border_2().border_color(rgb(c))
-    })
-    .child(content)
-    .when(fold, |el| {
-        el.child(
-            ctx.nodrag(
-                div()
-                    .id(SharedString::from(format!("fold-{id}")))
-                    .absolute()
-                    .right(u(5.))
-                    .top(u((ctx.item.known_size.height - 26.) / 2.))
-                    .size(u(26.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(tint(c, 90))
-                    .bg(rgb(0xffffff))
-                    .text_color(rgb(c))
-                    .text_size(u(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(tint(c, 45)))
-                    .child(if ctx.item.collapsed { "+" } else { "−" })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let _ = host.update(cx, |this, cx| this.fold(id, window, cx));
-                    }),
-            ),
-        )
-    })
+        content = content.child(body);
+    }
+    base.child(content)
 }
 
-pub(crate) fn can_restore(gesture: bool, pending_drag: bool) -> bool {
-    !gesture && !pending_drag
+const FOLD_SLOT: u32 = 1;
+fn adornments(card: &Card, ctx: &NodeAdornmentContext) -> Vec<NodeAdornment> {
+    render_adornments(card, &ctx.item, ctx.zoom, ctx.hull_top_right)
+}
+fn render_adornments(
+    card: &Card,
+    item: &jellyflow::NodeLayoutItem,
+    zoom: f32,
+    hull_top_right: Option<ViewPoint>,
+) -> Vec<NodeAdornment> {
+    let c = card.color;
+    let u = |n: f32| px(n * zoom);
+    let badge = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .font_weight(FontWeight::BOLD)
+        .shadow_xs();
+    let (placement, layer, interactive, element) = if item.has_branch_children || item.collapsed {
+        (
+            AdornmentPlacement::right_center(),
+            NodeLayer::Foreground,
+            true,
+            badge
+                .size(px(24.))
+                .border_1()
+                .border_color(tint(c, 155))
+                .bg(rgb(0xffffff))
+                .text_color(rgb(c))
+                .text_size(px(16.))
+                .cursor_pointer()
+                .child(if item.collapsed { "+" } else { "−" }),
+        )
+    } else if card.face == Face::Zone {
+        let placement = hull_top_right.map_or_else(
+            || AdornmentPlacement::side((0.86, 0.), (0.5, 0.5)),
+            |point| {
+                let origin = item.screen_top_left;
+                AdornmentPlacement::side((0., 0.), (0.5, 0.5))
+                    .with_offset_px(ViewPoint::new(point.x - origin.x, point.y - origin.y))
+            },
+        );
+        (
+            placement,
+            NodeLayer::Backdrop,
+            false,
+            badge
+                .px(u(15.))
+                .h(u(30.))
+                .bg(rgb(c))
+                .text_color(rgb(0xffffff))
+                .text_size(u(14.))
+                .child(card.title),
+        )
+    } else if card.face == Face::Breakthrough {
+        (
+            AdornmentPlacement::top_right(),
+            NodeLayer::Foreground,
+            false,
+            badge
+                .size(u(32.))
+                .bg(rgb(0xffcf50))
+                .border_2()
+                .border_color(rgb(0xffffff))
+                .text_size(u(21.))
+                .text_color(rgb(0x74450a))
+                .child("★"),
+        )
+    } else {
+        return vec![];
+    };
+    vec![NodeAdornment {
+        slot: FOLD_SLOT,
+        placement,
+        layer,
+        interactive,
+        element: element.into_any_element(),
+    }]
+}
+
+pub(crate) fn can_restore(
+    gesture: bool,
+    pending_drag: bool,
+    owns_text: impl FnOnce() -> bool,
+) -> bool {
+    !gesture && !pending_drag && !owns_text()
 }
 
 pub(crate) struct Research {
@@ -578,6 +711,10 @@ pub(crate) struct Research {
     initial_fit: bool,
     returns: Vec<(RevealRestore, Option<NodeId>)>,
     review: Option<NodeId>,
+    editor: Option<tree::Editor>,
+    era: Option<usize>,
+    scrubbing: bool,
+    sizes: std::collections::BTreeMap<NodeId, CanvasSize>,
 }
 impl Research {
     pub fn new(kind: WorkspaceKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -595,13 +732,12 @@ impl Research {
             store.set_policy(policy);
             store
         });
-        let host = cx.weak_entity();
-        let labels = host.clone();
+        let labels = cx.weak_entity();
         let canvas = cx.new(|cx| {
             let mut appearance = CanvasAppearance::default();
             appearance.minimap = MiniMapPlacement::Hidden;
             appearance.theme.background = rgb(match kind {
-                ExtractionTree | SynthesisMatrix => 0xf7f7f2,
+                ExtractionTree | SynthesisMatrix => 0xf9f8f4,
                 ArgumentFlow => 0xfbf9f2,
                 _ => 0xf8fafd,
             })
@@ -615,10 +751,15 @@ impl Research {
                     .graph()
                     .nodes
                     .get(&ctx.item.id)
-                    .map_or_else(div, |n| render_card(kind, &n.data, ctx, host.clone()))
+                    .map_or_else(div, |n| render_card(kind, &n.data, ctx))
             });
-            FlowCanvas::new(kind.slug(), store.clone(), renderer, cx)
+            let mut canvas = FlowCanvas::new(kind.slug(), store.clone(), renderer, cx)
                 .with_profile(kind.profile())
+                .with_node_adornment_renderer(node_adornment_renderer(
+                    |store: &Entity<Store>, ctx, _, cx| {
+                        adornments(&store.read(cx).graph().nodes[&ctx.item.id].data, ctx)
+                    },
+                ))
                 .with_appearance(appearance)
                 .with_layer_painter(canvas_layer_painter(
                     move |store: &Entity<Store>, frame, window, cx| {
@@ -641,7 +782,7 @@ impl Research {
                     },
                 ))
                 .with_edge_style_resolver(edge_style_resolver(
-                    |store: &Entity<Store>, target, cx| {
+                    move |store: &Entity<Store>, target, cx| {
                         let graph = store.read(cx).graph();
                         let EdgeStyleTarget::Edge {
                             view_edge,
@@ -663,6 +804,11 @@ impl Research {
                             .with_color(tint(wire.map_or(b, |w| w.color), 193))
                             .with_source_marker_color(rgb(a).into())
                             .with_target_marker_color(rgb(b).into());
+                        let style = match kind {
+                            KnowledgeGraph => style.with_label_knockout(6.),
+                            GenealogyTimeline => style.with_label_knockout(5.),
+                            _ => style,
+                        };
                         if wire.is_some_and(|w| w.dashed) {
                             style.with_dash(7., 5.)
                         } else {
@@ -678,20 +824,25 @@ impl Research {
                         let e = &store.read(cx).graph().edges[&ctx.item.edge];
                         let (a, b, c) = (e.source, e.target, e.data.color);
                         let z = ctx.zoom;
-                        let size = label_size(window, label);
+                        let size = if kind == ArgumentFlow {
+                            label_size(window, label)
+                        } else {
+                            CanvasSize::new(
+                                f32::from(shape(window, label, LABEL_FONT, INK).width).ceil() + 4.,
+                                18.,
+                            )
+                        };
                         let host = labels.clone();
                         div()
-                            .id(SharedString::from(format!("relation-{}", e.id)))
+                            .id(SharedString::from(relation_id(e.id, ctx.item.label_index)))
                             .flex()
                             .items_center()
                             .justify_center()
                             .w(px(size.width * z))
                             .h(px(size.height * z))
-                            .rounded_full()
-                            .shadow_2xs()
-                            .bg(rgb(if kind == ArgumentFlow { c } else { 0xffffff }))
-                            .border_1()
-                            .border_color(tint(c, 125))
+                            .when(kind == ArgumentFlow, |d| {
+                                d.rounded_full().shadow_2xs().bg(rgb(c))
+                            })
                             .text_size(px(LABEL_FONT * z))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(if kind == ArgumentFlow { 0xffffff } else { c }))
@@ -702,7 +853,7 @@ impl Research {
                             })
                             .child(label.to_owned())
                             .cursor_pointer()
-                            .hover(move |s| s.border_color(rgb(c)))
+                            .hover(move |s| s.underline())
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 let _ = host.update(cx, |this, cx| {
@@ -713,16 +864,42 @@ impl Research {
                             })
                             .into_any_element()
                     },
-                ))
+                ));
+            if let Some(id) = graph::cluster_c(store.read(cx).graph()) {
+                canvas.set_container_hull(id, Some(jellyflow::HullOptions::new(26., 20.)), cx);
+            }
+            canvas
         });
-        cx.subscribe(&canvas, |this, _, event, cx| match event {
+        cx.subscribe_in(&canvas, window, |this, _, event, window, cx| match event {
+            FlowCanvasEvent::Engine(CanvasEvent::NodeAdornmentClicked {
+                node,
+                slot: FOLD_SLOT,
+                ..
+            }) if this.kind == ExtractionTree => this
+                .canvas
+                .update(cx, |canvas, cx| canvas.toggle_collapse(*node, window, cx)),
+            FlowCanvasEvent::ViewportSettled { .. }
+                if matches!(this.kind, ArgumentFlow | GenealogyTimeline | KnowledgeGraph) =>
+            {
+                this.sync_hud(cx)
+            }
+            FlowCanvasEvent::GeometryMeasured if this.kind == ExtractionTree => {
+                tree::measured(this, window, cx)
+            }
+            FlowCanvasEvent::Engine(
+                CanvasEvent::EditRequested(id) | CanvasEvent::NodeDoubleClicked { node: id, .. },
+            ) if this.kind == ExtractionTree => tree::edit(this, *id, window, cx),
             FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged { selection, .. }) => {
                 this.review = selection.nodes.first().copied();
                 cx.notify();
             }
-            FlowCanvasEvent::Engine(
-                CanvasEvent::ViewportChanged { .. } | CanvasEvent::NodeFoldToggled { .. },
-            )
+            FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled { .. })
+                if this.kind == ExtractionTree =>
+            {
+                tree::reflow(this, window, cx);
+                cx.notify();
+            }
+            FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { .. })
             | FlowCanvasEvent::GraphMutated => cx.notify(),
             _ => {}
         })
@@ -737,42 +914,109 @@ impl Research {
             initial_fit: true,
             returns: vec![],
             review: None,
+            era: None,
+            scrubbing: false,
+            editor: None,
+            sizes: Default::default(),
         }
     }
-    fn fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_hud(&self, cx: &mut Context<Self>) {
         self.canvas.update(cx, |canvas, cx| {
-            let top = if matches!(self.kind, ArgumentFlow | GenealogyTimeline) {
-                56.
-            } else {
-                0.
+            let size = canvas.viewport_size();
+            let panel = |x: f32, w, h| {
+                ViewRect::new(
+                    ViewPoint::new(x, size.height - h - 14.),
+                    ViewSize::new(w, h),
+                )
             };
-            canvas.set_safe_insets(
-                jellyflow::ViewInsets::new(
-                    top,
-                    0.,
-                    if self.filters.is_empty() { 0. } else { 40. },
-                    0.,
-                ),
+            let rects = match self.kind {
+                ArgumentFlow => vec![panel(16., 288., 60.), panel(size.width - 304., 288., 60.)],
+                GenealogyTimeline => vec![panel(
+                    (size.width - timeline::WIDTH) / 2.,
+                    timeline::WIDTH,
+                    48.,
+                )],
+                KnowledgeGraph => vec![panel((size.width - 450.) / 2., 450., 40.)],
+                _ => vec![],
+            };
+            canvas.set_occluders(rects, cx);
+        });
+    }
+    fn fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_hud(cx);
+        self.era = None;
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.fit_view(
+                if self.kind == ArgumentFlow { 16. } else { 24. },
+                None,
+                window,
                 cx,
             );
-            canvas.fit_view(36., None, window, cx);
         });
         cx.notify();
     }
-    fn fold(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        tree::toggle(self, id, window, cx);
-    }
-    fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    fn reveal(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(plan) = self.canvas.update(cx, |canvas, cx| {
             canvas.reveal_node(id, RevealOptions::default(), None, cx)
         }) {
+            if !plan.unfolded_ancestors.is_empty() {
+                tree::reflow(self, window, cx);
+                self.canvas.update(cx, |canvas, cx| {
+                    canvas.reveal_node(id, RevealOptions::default(), None, cx)
+                });
+            }
             self.returns.push((plan.restore, self.review));
             self.review = Some(id);
             cx.notify();
         }
     }
-    pub fn restore(&mut self, cx: &mut Context<Self>) -> bool {
-        if !can_restore(self.canvas.read(cx).has_active_gesture(), false) {
+    pub fn shortcut(
+        &mut self,
+        key: &gpui_kit::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(editor) = &self.editor {
+            if editor.input.read(cx).is_composing() {
+                return false;
+            }
+            if key.key == "escape" {
+                tree::finish(self, false, window, cx);
+                return true;
+            }
+            if key.key == "enter" && (key.modifiers.control || key.modifiers.platform) {
+                tree::finish(self, true, window, cx);
+                return true;
+            }
+            return false;
+        }
+        if self.kind == ExtractionTree
+            && key.key == "f2"
+            && let Some(id) = self
+                .store
+                .read(cx)
+                .graph()
+                .nodes
+                .values()
+                .find(|n| n.data.face == Face::Letters)
+                .map(|n| n.id)
+        {
+            tree::edit(self, id, window, cx);
+            return true;
+        }
+        if self.kind == GenealogyTimeline && timeline::step(self, key, window, cx) {
+            return true;
+        }
+        if key.key != "escape"
+            || !can_restore(
+                self.canvas.read(cx).has_active_gesture(),
+                cx.has_active_drag(),
+                || {
+                    self.canvas
+                        .update(cx, |c, cx| c.has_text_selection(window, cx))
+                },
+            )
+        {
             return false;
         }
         let Some((stop, previous)) = self.returns.pop() else {
@@ -781,6 +1025,9 @@ impl Research {
         self.review = previous;
         self.canvas
             .update(cx, |canvas, cx| canvas.restore_reveal(&stop, None, cx));
+        if self.kind == ExtractionTree {
+            tree::reflow(self, window, cx);
+        }
         cx.notify();
         true
     }
@@ -839,7 +1086,11 @@ impl Render for Research {
                             .relative()
                             .overflow_hidden()
                             .child(self.canvas.clone())
-                            .when(!self.filters.is_empty(), |d| {
+                            .when(self.kind == ArgumentFlow, |d| d.children(argument::hud()))
+                            .when(self.kind == GenealogyTimeline, |d| {
+                                d.child(timeline::scrubber(self, cx))
+                            })
+                            .when(self.kind == KnowledgeGraph, |d| {
                                 d.child(
                                     div()
                                         .absolute()
@@ -892,10 +1143,23 @@ impl Render for Research {
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
                             .child(div().flex_1().min_w_0().truncate().child(self.legend))
+                            .when(self.kind == GenealogyTimeline, |d| {
+                                d.children(self.filters.iter().enumerate().map(|(i, (name, _))| {
+                                    button(name, self.active == i).on_click(
+                                        cx.listener(move |this, _, _, cx| this.filter(i, cx)),
+                                    )
+                                }))
+                            })
                             .child(button("−", false).on_click(cx.listener(|this, _, w, cx| {
                                 this.canvas.update(cx, |c, cx| c.zoom_by(0.8, None, w, cx))
                             })))
-                            .child(format!("{:.0}%", 100. * zoom))
+                            .child(
+                                div()
+                                    .w(px(48.))
+                                    .text_center()
+                                    .font_features(tabular())
+                                    .child(format!("{:.0}%", 100. * zoom)),
+                            )
                             .child(button("+", false).on_click(cx.listener(|this, _, w, cx| {
                                 this.canvas.update(cx, |c, cx| c.zoom_by(1.25, None, w, cx))
                             })))
@@ -963,7 +1227,7 @@ pub(crate) fn assert_drag_before_return(
     assert!(engine.has_active_gesture());
     assert!(engine.presentation(store).dragging_nodes.contains(&node));
     let escape = |engine: &mut CanvasEngine, stops: &mut Vec<RevealRestore>| {
-        if can_restore(engine.has_active_gesture(), false) {
+        if can_restore(engine.has_active_gesture(), false, || false) {
             stops.pop()
         } else {
             None
@@ -1000,6 +1264,10 @@ mod tests {
     #[test]
     fn reference_graphs_validate_and_fit_at_full_lod() {
         for kind in WorkspaceKind::all().into_iter().skip(1) {
+            assert_eq!(
+                kind.profile().text,
+                jellyflow::TextDragPolicy::SelectWhenSelected
+            );
             let scene = kind.build(measure);
             let g = scene.graph;
             assert!(g.validate().is_ok(), "{kind:?} {:?}", g.validate());
@@ -1023,7 +1291,7 @@ mod tests {
         }
     }
     #[test]
-    fn routed_pills_clear_cards_and_each_other_at_initial_fit() {
+    fn routed_labels_clear_cards_and_each_other_at_initial_fit() {
         for kind in [KnowledgeGraph, ArgumentFlow, GenealogyTimeline] {
             let graph = kind.build(measure).graph;
             let screen = jellyflow::ViewSize::new(1480., 780.);
@@ -1156,6 +1424,30 @@ mod tests {
         let (a, b) = (link("contradicts"), link("supports"));
         assert_eq!((a.source, a.target), (b.source, b.target));
         assert_ne!(a.data.color, b.data.color);
+        assert!(
+            matches!(a.route, EdgeRoute::Arc { .. }) && matches!(b.route, EdgeRoute::Arc { .. })
+        );
+        let mut engine = jellyflow::CanvasEngine::new(KnowledgeGraph.profile());
+        for screen in [ViewSize::new(920., 620.), ViewSize::new(1840., 1240.)] {
+            engine.fit_view(&g, screen, 24., None);
+            let mount = engine.begin_frame(&g, screen);
+            let frame = engine.finish_frame(&g, mount, []);
+            let midpoint = |id| {
+                frame
+                    .edge_plan
+                    .resting_edges
+                    .iter()
+                    .find(|e| e.authored_edge() == Some(id))
+                    .unwrap()
+                    .path
+                    .path(engine.view())
+                    .unwrap()
+                    .sample(jellyflow::EdgePathAnchor::Center)
+                    .unwrap()
+                    .point
+            };
+            assert!((midpoint(a.id) - midpoint(b.id)).length() >= 46.);
+        }
         assert_eq!(
             jellyflow::CanvasEngine::new(KnowledgeGraph.profile())
                 .view()
@@ -1172,6 +1464,30 @@ mod tests {
     #[test]
     fn citation_labels_follow_cross_lane_arcs() {
         let g = timeline::build().graph;
+        let mut engine = CanvasEngine::new(GenealogyTimeline.profile());
+        engine.fit_view(&g, SCREEN, 24., None);
+        let mount = engine.begin_frame(&g, SCREEN);
+        let frame = engine.finish_frame(&g, mount, []);
+        for item in &frame.edge_plan.resting_edges {
+            let path = item.path.path(engine.view()).unwrap();
+            for step in 1..64 {
+                let point = path
+                    .sample(jellyflow::EdgePathAnchor::Progress(step as f32 / 64.))
+                    .unwrap()
+                    .point;
+                for card in g
+                    .nodes
+                    .values()
+                    .filter(|n| !n.is_container && n.id != item.source && n.id != item.target)
+                {
+                    assert!(
+                        !bounds(card).contains_point(point),
+                        "citation crosses {}",
+                        card.data.title
+                    );
+                }
+            }
+        }
         let mut labels = 0;
         for edge in g.edges.values().filter(|e| e.label.is_some()) {
             assert_ne!(
@@ -1181,8 +1497,277 @@ mod tests {
             assert!(
                 matches!(edge.label_placement,EdgeLabelPlacement::AlongPath{progress,normal_offset,..} if (0.1..0.9).contains(&progress)&&normal_offset!=0.)
             );
+            assert!(matches!(edge.route, EdgeRoute::Arc { .. }));
             labels += 1;
         }
         assert!(labels >= 4);
+    }
+
+    use jellyflow::{
+        CanvasEngine, CanvasInput, InputContext, NodeMeasurement, PointerButton, PointerSample,
+        PortMeasurement,
+    };
+    const SCREEN: ViewSize = ViewSize::new(1480., 816.);
+    fn pointer(at: ViewPoint, time: f64) -> PointerSample {
+        PointerSample::new(at, PointerButton::Left, Default::default(), SCREEN, time, 1)
+    }
+    #[test]
+    fn exterior_plus_click_preserves_canonical_size_and_position() {
+        let mut store = Store::new(tree::build().graph);
+        let parent = store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.data.face == Face::Topic)
+            .unwrap();
+        let (id, pos, size) = (parent.id, parent.pos, bounds(parent).size);
+        let mut engine = CanvasEngine::new(ExtractionTree.profile());
+        engine.set_view_collapsed(&store, id, Some(true));
+        engine.fit_view(&store, SCREEN, 24., None);
+        let mount = engine.begin_frame(&store, SCREEN);
+        let mut frame = engine.finish_frame(
+            &store,
+            mount,
+            [NodeMeasurement::new(id, size, PortMeasurement::Unreported)],
+        );
+        let item = frame
+            .foreground_nodes
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap();
+        assert!(item.collapsed);
+        let badges = render_adornments(
+            &store.graph().nodes[&id].data,
+            item,
+            frame.viewport.zoom,
+            None,
+        );
+        let [badge] = badges.as_slice() else {
+            panic!("expected one fold control")
+        };
+        assert!(badge.interactive && badge.layer == NodeLayer::Foreground);
+        assert_eq!(badge.placement, AdornmentPlacement::right_center());
+        let badge_size = ViewSize::new(24., 24.);
+        let origin = badge
+            .placement
+            .resolve_top_left(item.screen_rect(), badge_size);
+        let at = ViewPoint::new(origin.x + 20., origin.y + 12.);
+        assert!(!item.screen_rect().contains_point(at));
+        let mut hits = jellyflow::FrameHits::default();
+        hits.push_adornment(id, badge.slot, ViewRect::new(origin, badge_size));
+        assert!(engine.publish_frame_hits(&mut frame, hits));
+        let before = engine.view().measured_node_sizes();
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(at, 0.)),
+            InputContext::default(),
+        );
+        assert!(engine.presentation(&store).dragging_nodes.is_empty());
+        let result = engine.dispatch(
+            &mut store,
+            CanvasInput::PointerUp(pointer(at, 0.1)),
+            InputContext::default(),
+        );
+        assert!(result.events.iter().any(
+            |e| matches!(e,CanvasEvent::NodeAdornmentClicked{node,slot:FOLD_SLOT,..} if *node==id)
+        ));
+        assert_eq!(store.graph().nodes[&id].pos, pos);
+        assert_eq!(engine.view().measured_node_sizes(), before);
+        assert_eq!(engine.view().node_size(id), Some(size));
+        assert!(!store.can_undo());
+    }
+    #[test]
+    fn excerpt_reflows_in_both_directions_from_resting_measurements() {
+        let mut store = Store::new(tree::build().graph);
+        let leaf = store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.data.face == Face::Letters)
+            .unwrap()
+            .id;
+        assert_eq!(
+            store.graph().nodes[&leaf].sizing,
+            jellyflow::NodeSizing::fixed_width(340.)
+        );
+        let sibling = store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.data.title.starts_with("p. 115"))
+            .unwrap()
+            .id;
+        let mut engine = CanvasEngine::new(ExtractionTree.profile());
+        let mut gaps = vec![];
+        for height in [130., 260., 130.] {
+            store
+                .update_node_data(leaf, |card| {
+                    card.body = "A takeaway. ".repeat((height / 10.) as usize)
+                })
+                .unwrap();
+            engine.fit_view(&store, SCREEN, 24., None);
+            let mount = engine.begin_frame(&store, SCREEN);
+            engine.finish_frame(
+                &store,
+                mount,
+                [NodeMeasurement::new(
+                    leaf,
+                    CanvasSize::new(340., height),
+                    PortMeasurement::Unreported,
+                )],
+            );
+            assert_eq!(engine.view().node_size(leaf).unwrap().height, height);
+            let (root, map) = tree::positions(&store, &engine).unwrap();
+            let gap = map[&sibling].y - map[&leaf].y;
+            assert!(gap >= height);
+            gaps.push(gap);
+            engine.set_view_layout_overrides(root, map, false);
+        }
+        assert!(gaps[1] > gaps[0]);
+        assert_eq!(gaps[0], gaps[2]);
+    }
+    #[test]
+    fn live_cluster_chamfer_misses_and_follows_dragged_member() {
+        let mut store = Store::new(graph::build().graph);
+        let g = store.graph();
+        let owner = graph::cluster_c(g).unwrap();
+        assert_eq!(
+            g.nodes
+                .values()
+                .filter(|n| n.is_container
+                    && g.nodes
+                        .values()
+                        .filter(|m| m.container == Some(n.id))
+                        .count()
+                        >= 3)
+                .count(),
+            4
+        );
+        let mut engine = CanvasEngine::new(KnowledgeGraph.profile());
+        engine.sync(&store);
+        engine.set_container_hull(owner, Some(jellyflow::HullOptions::new(26., 20.)));
+        let mount = engine.begin_frame(&store, SCREEN);
+        let frame = engine.finish_frame(&store, mount, []);
+        let hull = frame.container_hull(owner).unwrap();
+        let outside = CanvasPoint::new(525., 420.);
+        assert!(hull.bounds().contains_point(outside) && !hull.contains_point(outside));
+        let at = engine.viewport().screen_point_for_canvas(outside).unwrap();
+        assert_ne!(
+            frame.hit_plan.pick(engine.view(), &store, at),
+            jellyflow::HitTarget::Node(owner)
+        );
+        let start = ViewPoint::new(100., 460.);
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(start, 0.)),
+            InputContext::default(),
+        );
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(ViewPoint::new(150., 365.), 0.1)),
+            InputContext::default(),
+        );
+        let mount = engine.begin_frame(&store, SCREEN);
+        let live = engine.finish_frame(&store, mount, []);
+        assert_ne!(live.container_hull(owner), Some(hull));
+        assert_eq!(engine.view().container_hull(owner), Some(hull));
+    }
+    #[test]
+    fn supporting_lane_precedes_risks_with_distinct_relation_slots() {
+        let mut g = argument::build(measure).graph;
+        let lane = |c| {
+            bounds(
+                g.nodes
+                    .values()
+                    .find(|n| n.is_container && n.data.color == c)
+                    .unwrap(),
+            )
+        };
+        assert!(lane(TEAL).bottom() <= lane(ROSE).top());
+        let edge = *g.edges.keys().next().unwrap();
+        g.edges.get_mut(&edge).unwrap().extra_labels.push(
+            jellyflow::EdgeLabel::new("source")
+                .with_placement(EdgeLabelPlacement::along_path(0.18)),
+        );
+        let mut engine = CanvasEngine::new(ArgumentFlow.profile());
+        engine.fit_view(&g, SCREEN, 16., None);
+        let mount = engine.begin_frame(&g, SCREEN);
+        let frame = engine.finish_frame(&g, mount, []);
+        let ids: std::collections::BTreeSet<_> = frame
+            .edge_labels
+            .iter()
+            .map(|item| relation_id(item.edge, item.label_index))
+            .collect();
+        assert_eq!(ids.len(), 10);
+        assert!(ids.contains(&relation_id(edge, 0)) && ids.contains(&relation_id(edge, 1)));
+        assert!(engine.viewport().zoom >= 0.80, "{:?}", engine.viewport());
+    }
+    #[test]
+    fn six_synthesis_cells_form_two_vertical_dot_chains() {
+        let g = matrix::build().graph;
+        let panel = g
+            .nodes
+            .values()
+            .find(|n| n.is_container && n.data.color == TEAL)
+            .unwrap();
+        let mut cells: Vec<_> = g
+            .nodes
+            .values()
+            .filter(|n| n.container == Some(panel.id))
+            .collect();
+        cells.sort_by_key(|n| (n.pos.x as i32, n.pos.y as i32));
+        assert_eq!(cells.len(), 6);
+        for i in 0..3 {
+            assert_eq!(cells[i].pos.y, cells[i + 3].pos.y);
+            assert!(cells[i].pos.x < cells[i + 3].pos.x);
+        }
+        for column in cells.as_chunks::<3>().0 {
+            for pair in column.windows(2) {
+                assert_eq!(pair[0].pos.x, pair[1].pos.x);
+                assert!(g.edges.values().any(|e| e.source == pair[0].id
+                    && e.target == pair[1].id
+                    && e.source_marker == EdgeMarkerKind::Circle
+                    && e.target_marker == EdgeMarkerKind::Circle));
+            }
+        }
+    }
+    #[test]
+    fn scrubber_steps_pan_to_era_and_stop_ticking() {
+        let mut store = Store::new(timeline::build().graph);
+        let profile = GenealogyTimeline.profile();
+        let mut engine = CanvasEngine::new(profile);
+        engine.fit_view(&store, SCREEN, 24., None);
+        let mut era = None;
+        for right in [true, true, true, true, false] {
+            let index = timeline::next(era, right);
+            era = Some(index);
+            let before = engine.viewport();
+            let target = timeline::center(index);
+            engine.center_on_with_insets(
+                SCREEN,
+                target,
+                before.zoom,
+                profile.camera.safe_insets,
+                Some(jellyflow::ViewportTransition::FAST),
+            );
+            assert!(engine.needs_tick());
+            for _ in 0..24 {
+                if !engine.needs_tick() {
+                    break;
+                }
+                engine.dispatch(
+                    &mut store,
+                    CanvasInput::Tick { dt_secs: 1. / 60. },
+                    InputContext::default(),
+                );
+            }
+            assert!(!engine.needs_tick());
+            assert_ne!(engine.viewport().pan, before.pan);
+            assert!(
+                (engine.viewport().screen_point_for_canvas(target).unwrap().x - SCREEN.width / 2.)
+                    .abs()
+                    < 0.01
+            );
+        }
     }
 }

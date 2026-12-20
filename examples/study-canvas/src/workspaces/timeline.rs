@@ -11,20 +11,19 @@ const PITCH: f32 = 202.;
 pub(super) fn build() -> Scene {
     let mut g = Document::new();
     let lanes: Vec<_> = [
-        ("TRACK 1: Representation Foundations", BLUE),
-        ("TRACK 2: Architectural Breakthroughs", TEAL),
-        ("TRACK 3: Pre-training & Scale", PURPLE),
-        ("TRACK 4: Reasoning & Cognitive Synthesis", ROSE),
+        ("Representation Foundations", BLUE),
+        ("Architectural Breakthroughs", TEAL),
+        ("Pre-training & Scale", PURPLE),
+        ("Reasoning & Cognitive Synthesis", ROSE),
     ]
     .into_iter()
     .enumerate()
     .map(|(i, (title, color))| {
-        g.add_node(Card::new(title, "", color).face(Face::Lane).at(rect(
-            0.,
-            i as f32 * PITCH,
-            1830.,
-            186.,
-        )))
+        g.add_node(
+            Card::new(title, ["T1", "T2", "T3", "T4"][i], color)
+                .face(Face::Lane)
+                .at(rect(0., i as f32 * PITCH, 1830., 186.)),
+        )
     })
     .collect();
     let mut add = |lane: usize, x: f32, w: f32, card: Card| {
@@ -40,14 +39,14 @@ pub(super) fn build() -> Scene {
     };
     let word = add(
         0,
-        18.,
-        140.,
+        52.,
+        122.,
         milestone("Word2Vec", "2013", BLUE, &["Mikolov et al."]),
     );
     let glove = add(
         0,
-        184.,
-        130.,
+        194.,
+        126.,
         milestone("GloVe", "2014", BLUE, &["Pennington et al."]),
     );
     let seq = add(
@@ -66,8 +65,8 @@ pub(super) fn build() -> Scene {
         1,
         510.,
         180.,
-        Card::new("2017 Transformer Breakthrough", "", GOLD)
-            .face(Face::Gold)
+        Card::new("Transformer", "2017", PURPLE)
+            .face(Face::Breakthrough)
             .tags(&["Vaswani et al."]),
     );
     let elmo = add(
@@ -150,7 +149,7 @@ pub(super) fn build() -> Scene {
     );
     for (a, b, label, progress, normal, dashed) in [
         (word, glove, "", 0.5, 0., false),
-        (word, seq, "pioneered", 0.52, -36., false),
+        (word, seq, "pioneered", 0.30, -4., false),
         (seq, att, "", 0.5, 0., false),
         (att, transformer, "", 0.5, 0., false),
         (glove, elmo, "", 0.5, 0., true),
@@ -159,18 +158,28 @@ pub(super) fn build() -> Scene {
         (contrast, embed, "", 0.5, 0., false),
         (transformer, sparse, "", 0.5, 0., true),
         (sparse, flash, "", 0.5, 0., false),
-        (transformer, bert, "cited by 12k+", 0.37, 24., true),
-        (transformer, gpt, "paradigm shift", 0.36, 24., false),
-        (bert, sentence, "derived from", 0.62, 52., true),
+        (transformer, bert, "cited by 12k+", 0.37, 5., true),
+        (transformer, gpt, "paradigm shift", 0.36, 4., false),
+        (bert, sentence, "derived from", 0.62, 5., true),
         (gpt, scale, "", 0.5, 0., false),
         (scale, instruct, "", 0.5, 0., false),
-        (scale, chain, "prompting", 0.48, 30., true),
-        (instruct, reasoning, "alignment", 0.6, -24., true),
+        (scale, chain, "prompting", 0.68, 4., true),
+        (instruct, reasoning, "alignment", 0.6, -5., true),
         (chain, tree, "", 0.5, 0., false),
         (tree, reasoning, "", 0.5, 0., false),
     ] {
         let mut edge = wire(a, b, g.nodes[&a].data.color);
-        if a == transformer && b == gpt {
+        if !label.is_empty() {
+            let curvature = match label {
+                "pioneered" => 0.18,
+                "cited by 12k+" => 0.15,
+                "derived from" => 0.14,
+                "alignment" => -0.16,
+                _ => -0.12,
+            };
+            edge = edge.with_route(EdgeRoute::Arc { curvature });
+        }
+        if (a == transformer && b == gpt) || b == reasoning && a == instruct {
             edge.target_anchor = jellyflow::EdgeAnchor::side(jellyflow::HandlePosition::Top);
         }
         edge.data.dashed = dashed;
@@ -203,6 +212,9 @@ pub(super) fn build() -> Scene {
         for (x, end, label) in ERAS {
             if x > 0. {
                 p.line((x, -12.), (x, PITCH * 4. - 16.), tint(MUTED, 130), true);
+                let callout = rect(x - 69., -12., 138., 26.);
+                p.panel(callout, rgb(PURPLE).into(), 13.);
+                p.text("Paradigm Shift", callout, 13., 0xffffff);
             }
             p.path(
                 &[
@@ -219,4 +231,128 @@ pub(super) fn build() -> Scene {
         }
     };
     scene
+}
+
+pub(super) const WIDTH: f32 = 544.;
+pub(super) fn center(index: usize) -> CanvasPoint {
+    let (from, to, _) = ERAS[index];
+    CanvasPoint::new((from + to) / 2., PITCH * 2. - 8.)
+}
+pub(super) fn next(era: Option<usize>, right: bool) -> usize {
+    if right {
+        era.map_or(0, |i| (i + 1).min(ERAS.len() - 1))
+    } else {
+        era.map_or(ERAS.len() - 1, |i| i.saturating_sub(1))
+    }
+}
+fn activate(this: &mut Research, index: usize, window: &mut Window, cx: &mut Context<Research>) {
+    this.era = Some(index);
+    this.canvas.update(cx, |canvas, cx| {
+        canvas.center_on_with_insets(
+            center(index),
+            canvas.viewport().zoom,
+            canvas.safe_insets(),
+            Some(jellyflow::ViewportTransition::FAST),
+            window,
+            cx,
+        );
+    });
+    cx.notify();
+}
+pub(super) fn step(
+    this: &mut Research,
+    key: &gpui_kit::Keystroke,
+    window: &mut Window,
+    cx: &mut Context<Research>,
+) -> bool {
+    if key.modifiers != Default::default() || this.canvas.read(cx).has_active_gesture() {
+        return false;
+    }
+    let index = match key.key.as_str() {
+        "right" => next(this.era, true),
+        "left" => next(this.era, false),
+        "escape" if this.scrubbing => {
+            this.scrubbing = false;
+            return true;
+        }
+        _ => return false,
+    };
+    activate(this, index, window, cx);
+    true
+}
+pub(super) fn scrubber(this: &Research, cx: &mut Context<Research>) -> Div {
+    use gpui_kit::MouseButton;
+    div()
+        .absolute()
+        .bottom(px(14.))
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id("eras")
+                .w(px(WIDTH))
+                .h(px(48.))
+                .flex()
+                .items_center()
+                .p(px(5.))
+                .occlude()
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(tint(INK, 32))
+                .shadow_sm()
+                .rounded(px(14.))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.scrubbing = false),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.scrubbing = false),
+                )
+                .children(ERAS.iter().enumerate().map(|(i, &(_, _, name))| {
+                    let active = this.era == Some(i);
+                    div()
+                        .id(("era", i))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .items_center()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .bg(if active { rgb(PURPLE) } else { rgb(0xffffff) })
+                        .text_color(rgb(if active { 0xffffff } else { INK }))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_features(tabular())
+                        .hover(move |s| s.bg(rgb(if active { PURPLE } else { 0xf0ecfa })))
+                        .child(name)
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(3.))
+                                .bg(tint(if active { 0xffffff } else { PURPLE }, 95)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.scrubbing = true;
+                                activate(this, i, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(
+                            move |this, event: &gpui_kit::MouseMoveEvent, w, cx| {
+                                if this.scrubbing
+                                    && this.era != Some(i)
+                                    && event.pressed_button == Some(MouseButton::Left)
+                                {
+                                    activate(this, i, w, cx);
+                                }
+                            },
+                        ))
+                })),
+        )
 }

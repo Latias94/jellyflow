@@ -15,9 +15,9 @@ use gpui_kit::{
     px,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DropIntent, EdgeId, EdgeKind,
-    EdgeRoute, EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, ToolMode,
-    ViewportTransition,
+    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasRect, ContextMenuRequest, DropIntent, EdgeId,
+    EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, ToolMode,
+    ViewInsets, ViewRect, ViewSize, ViewportTransition,
 };
 use jellyflow_gpui_kit::{
     ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle,
@@ -177,19 +177,14 @@ struct ReturnStop {
     previous_reveal: Option<NodeId>,
     previous_selection: Option<Vec<NodeId>>,
     previous_active_node: Option<NodeId>,
-    outline_node: Option<NodeId>,
+    activated_node: Option<NodeId>,
 }
 
 impl ReturnStop {
-    fn activate_outline(
-        &mut self,
-        node: NodeId,
-        previous: Vec<NodeId>,
-        active: &mut Option<NodeId>,
-    ) {
+    fn activate(&mut self, node: NodeId, previous: Vec<NodeId>, active: &mut Option<NodeId>) {
         self.previous_selection = Some(previous);
         self.previous_active_node = active.replace(node);
-        self.outline_node = Some(node);
+        self.activated_node = Some(node);
     }
 
     fn selection_to_restore(
@@ -197,7 +192,7 @@ impl ReturnStop {
         current: &jellyflow::Selection,
         store: &StudyStore,
     ) -> Option<Vec<NodeId>> {
-        let node = self.outline_node?;
+        let node = self.activated_node?;
         if outline_target(Some(node), current).is_none() || !store.graph().nodes.contains_key(&node)
         {
             return None;
@@ -305,7 +300,7 @@ pub struct StudyCanvasWorkspace {
     active_node: Option<NodeId>,
     outline_focus: gpui_kit::FocusHandle,
     active_tag: ActiveTagCell,
-    context_menu: Option<ContextMenuRequest>,
+    context_menu: Option<(ContextMenuRequest, String)>,
     search_input: Entity<InputState>,
     search: Option<CardSearch>,
     title_input: Entity<InputState>,
@@ -317,6 +312,36 @@ pub struct StudyCanvasWorkspace {
     status_banner: String,
     initial_layout_pending: bool,
     demo_state: DemoState,
+}
+
+fn fit_content_avoiding_panel(
+    bounds: CanvasRect,
+    viewport: ViewSize,
+    base: ViewInsets,
+    panel: Option<ViewRect>,
+    padding: f32,
+) -> ViewInsets {
+    let Some(panel) = panel else {
+        return base.expanded(padding);
+    };
+    let mut bottom = base;
+    bottom.bottom = base.bottom.max(viewport.height - panel.origin.y);
+    let mut right = base;
+    right.right = base.right.max(viewport.width - panel.origin.x);
+    let zoom = |insets: ViewInsets| {
+        insets
+            .expanded(padding)
+            .inset_rect(viewport)
+            .map_or(0., |area| {
+                (area.size.width / bounds.size.width).min(area.size.height / bounds.size.height)
+            })
+    };
+    if zoom(bottom) >= zoom(right) {
+        bottom
+    } else {
+        right
+    }
+    .expanded(padding)
 }
 
 impl StudyCanvasWorkspace {
@@ -381,15 +406,6 @@ impl StudyCanvasWorkspace {
                             this.status_banner = format!("Source · {}", this.passages[ix].title);
                             cx.notify();
                         }
-                    });
-                }
-            }),
-            on_copied: Rc::new({
-                let weak = weak_self.clone();
-                move |title, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.status_banner = format!("Copied card \"{title}\" to clipboard.");
-                        cx.notify();
                     });
                 }
             }),
@@ -653,26 +669,29 @@ impl StudyCanvasWorkspace {
         }
     }
 
-    fn switcher(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+    fn switcher(&self, window: &Window, cx: &mut Context<Self>) -> gpui_kit::Div {
         let dark = self.kind == WorkspaceKind::Clusters && self.dark();
+        let narrow = window.viewport_size().width < px(1040.);
         div()
             .flex_none()
-            .h(px(48.))
+            .h(px(42.))
             .flex()
             .items_center()
-            .gap(px(16.))
-            .px(px(16.))
+            .gap(px(8.))
+            .px(px(12.))
             .bg(gpui_kit::rgb(if dark { 0x1b2030 } else { 0xffffff }))
             .border_b_1()
             .border_color(gpui_kit::rgba(0x8692ae38))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(gpui_kit::rgb(if dark { 0xd5d9ff } else { 0x364273 }))
-                    .child("Study Studio"),
-            )
+            .when(!narrow, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(gpui_kit::rgb(if dark { 0xd5d9ff } else { 0x364273 }))
+                        .child("Study Studio"),
+                )
+            })
             .child(
                 segmented_track(dark)
                     .flex_none()
@@ -681,9 +700,8 @@ impl StudyCanvasWorkspace {
                             .h(px(26.))
                             .flex()
                             .items_center()
-                            .px(px(12.))
+                            .px(px(8.))
                             .hover(|s| s.bg(gpui_kit::rgba(0x94a4dc36)))
-                            .active(|s| s.bg(gpui_kit::rgba(0x94a4dc58)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.kind == kind {
                                     return;
@@ -714,27 +732,18 @@ impl StudyCanvasWorkspace {
                     .child(self.kind.subtitle()),
             )
             .when(self.kind == WorkspaceKind::Clusters, |bar| {
-                bar.child(
-                    toolbar_btn(
-                        "palette",
-                        if dark {
-                            "Light palette"
-                        } else {
-                            "Dark palette"
-                        },
-                        false,
-                        dark,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.swap_palette(
-                            if dark {
-                                StudyPreset::study_cards()
-                            } else {
-                                StudyPreset::midnight_dark()
-                            },
-                            cx,
-                        )
-                    })),
+                bar.child(self.camera_strip(dark, cx)).child(
+                    toolbar_btn("palette", if dark { "Light" } else { "Dark" }, false, dark)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.swap_palette(
+                                if dark {
+                                    StudyPreset::study_cards()
+                                } else {
+                                    StudyPreset::midnight_dark()
+                                },
+                                cx,
+                            )
+                        })),
                 )
             })
     }
@@ -793,7 +802,16 @@ impl StudyCanvasWorkspace {
         match event {
             FlowCanvasEvent::ContextMenu(req) => {
                 self.finish_title_edit(EditExitMode::Suspend, window, cx);
-                self.context_menu = Some(*req);
+                // Capture before the menu's own mouse-down replaces the native selection.
+                let owned = self
+                    .canvas
+                    .update(cx, |canvas, cx| canvas.has_text_selection(window, cx));
+                let text = if owned {
+                    gpui_kit::base::TextSelection::selected_text(window, cx)
+                } else {
+                    String::new()
+                };
+                self.context_menu = Some((*req, text));
                 cx.notify();
             }
             FlowCanvasEvent::Engine(
@@ -819,7 +837,7 @@ impl StudyCanvasWorkspace {
                 {
                     return;
                 }
-                // A later manual selection supersedes earlier outline return targets.
+                // A later manual selection supersedes earlier reveal targets.
                 for stop in &mut self.return_stack {
                     stop.previous_selection = None;
                 }
@@ -875,23 +893,21 @@ impl StudyCanvasWorkspace {
 
         match self.demo_state {
             DemoState::Full | DemoState::Dark => {
-                self.canvas.update(cx, |c, cx| {
-                    c.fit_view(36.0, None, window, cx);
-                });
+                self.fit_layout(24., None, window, cx);
             }
             DemoState::Folded => {
                 let branch = self.foldable_branch_id;
                 self.canvas.update(cx, |c, cx| {
                     c.toggle_collapse(branch, window, cx);
-                    c.fit_view(28.0, None, window, cx);
                 });
+                self.fit_layout(24., None, window, cx);
                 self.status_banner =
                     "Folded the layout notes and their summary. The reference link now points to the parent."
                         .into();
             }
             DemoState::Compact => {
+                self.fit_layout(24., None, window, cx);
                 self.canvas.update(cx, |c, cx| {
-                    c.fit_view(28.0, None, window, cx);
                     c.set_zoom(0.34, None, window, cx);
                 });
                 self.status_banner =
@@ -899,8 +915,8 @@ impl StudyCanvasWorkspace {
                         .into();
             }
             DemoState::Overview => {
+                self.fit_layout(24., None, window, cx);
                 self.canvas.update(cx, |c, cx| {
-                    c.fit_view(28.0, None, window, cx);
                     c.set_zoom(0.18, None, window, cx);
                 });
                 self.status_banner =
@@ -1057,7 +1073,14 @@ impl StudyCanvasWorkspace {
                 .view()
                 .content_bounds(self.store.read(cx), false);
             if let Some(bounds) = bounds {
-                canvas.fit_bounds(bounds, padding, transition, window, cx);
+                let insets = fit_content_avoiding_panel(
+                    bounds,
+                    canvas.viewport_size(),
+                    canvas.safe_insets(),
+                    canvas.minimap_bounds(),
+                    padding,
+                );
+                canvas.fit_bounds_with_insets(bounds, insets, transition, window, cx);
             }
         });
     }
@@ -1252,15 +1275,26 @@ impl StudyCanvasWorkspace {
         }
     }
 
-    fn select_outline_row(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate_card(
+        &mut self,
+        node: NodeId,
+        passage: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let previous = self.canvas.read(cx).selection().nodes.into_iter().collect();
-        window.focus(&self.outline_focus, cx);
-        if self.reveal(node, None, window, cx) {
+        if passage.is_none() {
+            window.focus(&self.outline_focus, cx);
+        } else {
+            use gpui_kit::Focusable as _;
+            window.focus(&self.canvas.read(cx).focus_handle(cx), cx);
+        }
+        if self.reveal(node, passage, window, cx) {
             let stop = self
                 .return_stack
                 .last_mut()
                 .expect("successful reveal pushed a stop");
-            stop.activate_outline(node, previous, &mut self.active_node);
+            stop.activate(node, previous, &mut self.active_node);
             if self
                 .canvas
                 .update(cx, |canvas, cx| canvas.select_node(Some(node), cx))
@@ -1294,7 +1328,7 @@ impl StudyCanvasWorkspace {
                 previous_reveal: self.revealed.replace(Some(node)),
                 previous_selection: None,
                 previous_active_node: None,
-                outline_node: None,
+                activated_node: None,
             });
             self.show_passage(
                 passage.or_else(|| self.occurrences.passages.get(&node)?.first().copied()),
@@ -1313,7 +1347,7 @@ impl StudyCanvasWorkspace {
     fn view_excerpt(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.occurrences.cards.get(&ix) {
             Some(ids) if ids.len() == 1 => {
-                self.reveal(*ids.first().unwrap(), Some(ix), window, cx);
+                self.activate_card(*ids.first().unwrap(), Some(ix), window, cx);
             }
             Some(_) => {
                 self.chooser = (self.chooser != Some(ix)).then_some(ix);
@@ -1374,475 +1408,192 @@ impl StudyCanvasWorkspace {
                                 )))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.reveal(id, Some(ix), window, cx);
+                                    this.activate_card(id, Some(ix), window, cx);
                                 })),
                         )
                     }),
             )
     }
 
+    fn camera_strip(&self, dark: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let store = self.store.read(cx).document();
+        let (can_undo, can_redo) = (store.can_undo(), store.can_redo());
+        let zoom = self.canvas.read(cx).viewport().zoom;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                toolbar_btn("undo", "Undo", false, dark)
+                    .opacity(if can_undo { 1.0 } else { 0.4 })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.canvas.update(cx, |c, cx| {
+                            let _ = c.undo(window, cx);
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                toolbar_btn("redo", "Redo", false, dark)
+                    .opacity(if can_redo { 1.0 } else { 0.4 })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.canvas.update(cx, |c, cx| {
+                            let _ = c.redo(window, cx);
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(self.render_camera_tools(dark, cx))
+            .child(
+                div()
+                    .w(px(48.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .font_features(tabular())
+                    .text_color(gpui_kit::rgb(if dark { 0xd5d9ff } else { 0x364273 }))
+                    .child(format!("{:.0}%", zoom * 100.)),
+            )
+            .child(
+                toolbar_btn("zoom-out", "−", false, dark).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.canvas.update(cx, |c, cx| {
+                            c.zoom_by(1.0 / 1.25, Some(ViewportTransition::FAST), window, cx);
+                        });
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                toolbar_btn("zoom-fit", "Fit", false, dark).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.fit_layout(28.0, Some(ViewportTransition::FAST), window, cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                toolbar_btn("zoom-in", "+", false, dark).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.canvas.update(cx, |c, cx| {
+                            c.zoom_by(1.25, Some(ViewportTransition::FAST), window, cx);
+                        });
+                        cx.notify();
+                    },
+                )),
+            )
+    }
     fn render_toolbar(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
         let dark = self.dark();
-        let bar_bg = if dark {
-            hsla(0.62, 0.20, 0.13, 1.0)
-        } else {
-            hsla(0.0, 0.0, 1.0, 1.0)
-        };
-        let border = if dark {
-            hsla(0.62, 0.16, 0.24, 1.0)
-        } else {
-            hsla(0.60, 0.16, 0.88, 1.0)
-        };
-        let text = if dark {
-            hsla(0.0, 0.0, 0.93, 1.0)
-        } else {
-            hsla(0.62, 0.26, 0.18, 1.0)
-        };
-
-        let (tool_mode, zoom, lod, focus_root, can_undo, can_redo) = {
-            let c = self.canvas.read(cx);
-            let eng = c.engine();
-            let store = self.store.read(cx);
-            let zoom = c.viewport().zoom;
-            (
-                eng.tool_mode(),
-                zoom,
-                eng.lod(),
-                eng.view().focus_root(),
-                store.document().can_undo(),
-                store.document().can_redo(),
-            )
-        };
-        let lod_label = match lod {
-            NodeLod::Full => "FULL",
-            NodeLod::Compact => "COMPACT",
-            NodeLod::Overview => "OVERVIEW",
-        };
-        let focus_title = focus_root.and_then(|id| {
-            self.store
-                .read(cx)
-                .graph()
-                .nodes
-                .get(&id)
-                .map(|n| n.data.title.clone())
-        });
-
-        let active_tag = self.active_tag.borrow().clone();
+        let canvas = self.canvas.read(cx);
+        let tool_mode = canvas.engine().tool_mode();
+        let focus_root = canvas.engine().view().focus_root();
         let active_layout = self.layout.borrow().mode;
-
-        let strip_bg = if dark {
-            hsla(0.62, 0.20, 0.115, 1.0)
-        } else {
-            hsla(0.60, 0.16, 0.975, 1.0)
-        };
-        let sep = || div().w(px(1.0)).h(px(16.0)).bg(border).mx(px(2.0));
-
+        let border = gpui_kit::rgba(0x8692ae38);
+        let sep = || div().flex_none().w(px(1.)).h(px(16.)).bg(border);
         div()
-            .w_full()
             .flex_none()
-            .flex()
-            .flex_col()
+            .h(px(40.))
             .border_b_1()
             .border_color(border)
-            // Row 1: Primary workspace bar
+            .bg(gpui_kit::rgb(if dark { 0x181d2a } else { 0xf8f9fc }))
             .child(
                 div()
-                    .min_h(px(40.0))
-                    .w_full()
-                    .bg(bar_bg)
-                    .border_b_1()
-                    .border_color(border)
-                    .px(px(14.0))
-                    .py(px(5.0))
+                    .id("tool-strip")
+                    .size_full()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    // Left: Restrained wordmark + active filter/focus badges
+                    .px(px(12.))
+                    .overflow_x_scroll()
+                    .gap(px(6.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(
-                                        div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .rounded_full()
-                                            .bg(hsla(0.64, 0.72, 0.54, 1.0)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(text)
-                                            .child("Reading tools"),
-                                    ),
-                            )
-                            .when_some(active_tag, |row, tag| {
-                                let tag_click = tag.clone();
-                                row.child(
-                                    div()
-                                        .id("clear-tag-filter")
-                                        .px(px(7.5))
-                                        .py(px(2.5))
-                                        .rounded(px(99.0))
-                                        .bg(hsla(0.50, 0.65, 0.42, 1.0))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(hsla(0.0, 0.0, 1.0, 1.0))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.toggle_tag_filter(tag_click.clone(), window, cx);
-                                        }))
-                                        .child(format!("#{tag} ×")),
-                                )
-                            })
-                            .when_some(focus_title, |row, title| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .max_w(px(144.0))
-                                                .text_ellipsis()
-                                                .text_size(px(11.5))
-                                                .text_color(hsla(0.62, 0.14, 0.55, 1.0))
-                                                .child(format!("Focus / {title}")),
-                                        )
-                                        .child(
-                                            toolbar_btn("exit-focus", "Exit Focus", true, dark)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.canvas.update(cx, |c, cx| {
-                                                        c.set_focus_root(None, true, window, cx);
-                                                    });
-                                                    this.status_banner =
-                                                        "Exited focus hoist mode.".into();
-                                                    cx.notify();
-                                                })),
-                                        ),
+                        segmented_track(dark).children(
+                            [
+                                ("mode-spatial", "Spatial", CanvasMode::SpatialHypertext),
+                                ("mode-mindmap", "Mindmap", CanvasMode::Mindmap),
+                            ]
+                            .map(|(id, label, mode)| {
+                                segmented_btn(id, label, self.canvas_mode == mode, dark).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_canvas_mode(mode, cx)
+                                    }),
                                 )
                             }),
+                        ),
                     )
-                    // Center: Segmented mode, tool & layout tracks + core actions
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                segmented_track(dark).children(
-                                    [
-                                        ("mode-spatial", "Spatial", CanvasMode::SpatialHypertext),
-                                        ("mode-mindmap", "Mindmap", CanvasMode::Mindmap),
-                                    ]
-                                    .map(
-                                        |(id, label, mode)| {
-                                            segmented_btn(id, label, self.canvas_mode == mode, dark)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_canvas_mode(mode, cx)
-                                                }))
-                                        },
-                                    ),
-                                ),
-                            )
-                            .child(
-                                segmented_track(dark)
-                                    .child(
-                                        segmented_btn(
-                                            "tool-select",
-                                            "Select",
-                                            tool_mode == ToolMode::Select,
-                                            dark,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.canvas.update(cx, |c, cx| {
-                                                    c.set_tool_mode(ToolMode::Select, cx)
-                                                });
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_btn(
-                                            "tool-hand",
-                                            "Hand",
-                                            tool_mode == ToolMode::Hand,
-                                            dark,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.canvas.update(cx, |c, cx| {
-                                                    c.set_tool_mode(ToolMode::Hand, cx)
-                                                });
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_btn(
-                                            "tool-connect",
-                                            "Link",
-                                            tool_mode == ToolMode::Connect,
-                                            dark,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.canvas.update(cx, |c, cx| {
-                                                    c.set_tool_mode(ToolMode::Connect, cx)
-                                                });
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_btn(
-                                            "tool-lasso",
-                                            "Lasso",
-                                            tool_mode == ToolMode::Lasso,
-                                            dark,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.canvas.update(cx, |c, cx| {
-                                                    c.set_tool_mode(ToolMode::Lasso, cx)
-                                                });
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                segmented_track(dark)
-                                    .child(
-                                        segmented_btn(
-                                            "layout-bilateral",
-                                            "Bilateral",
-                                            active_layout == ActiveLayout::Bilateral,
-                                            dark,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.apply_mindmap_layout(
-                                                    ActiveLayout::Bilateral,
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_btn(
-                                            "layout-right",
-                                            "Right",
-                                            active_layout == ActiveLayout::Right,
-                                            dark,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.apply_mindmap_layout(
-                                                    ActiveLayout::Right,
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_btn(
-                                            "layout-outline",
-                                            "Outline",
-                                            active_layout == ActiveLayout::Outline,
-                                            dark,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.apply_mindmap_layout(
-                                                    ActiveLayout::Outline,
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_btn(
-                                            "layout-shoal",
-                                            "Shoal",
-                                            active_layout == ActiveLayout::ShoalDag,
-                                            dark,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.apply_mindmap_layout(
-                                                    ActiveLayout::ShoalDag,
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(sep())
-                            .child(
-                                toolbar_btn(
-                                    "route-obstacles",
-                                    "Ortho",
-                                    self.obstacle_routing_on,
-                                    dark,
+                        segmented_track(dark).children(
+                            [
+                                ("tool-select", "Select", ToolMode::Select),
+                                ("tool-hand", "Hand", ToolMode::Hand),
+                                ("tool-connect", "Link", ToolMode::Connect),
+                                ("tool-lasso", "Lasso", ToolMode::Lasso),
+                            ]
+                            .map(|(id, label, tool)| {
+                                segmented_btn(id, label, tool_mode == tool, dark).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.canvas.update(cx, |c, cx| c.set_tool_mode(tool, cx));
+                                        cx.notify();
+                                    }),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.toggle_obstacle_routing(cx);
-                                    },
-                                )),
-                            )
-                            .child(toolbar_btn("action-fold", "Fold", false, dark).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    let target =
-                                        this.active_node.unwrap_or(this.foldable_branch_id);
-                                    this.canvas.update(cx, |c, cx| {
-                                        c.toggle_collapse(target, window, cx);
-                                    });
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                toolbar_btn("action-focus", "Focus", focus_root.is_some(), dark)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let next = if focus_root.is_some() {
-                                            None
-                                        } else {
-                                            Some(this.active_node.unwrap_or(this.focus_demo_id))
-                                        };
-                                        this.canvas.update(cx, |c, cx| {
-                                            c.set_focus_root(next, true, window, cx);
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(sep())
-                            .child(
-                                toolbar_btn("undo", "Undo", false, dark)
-                                    .opacity(if can_undo { 1.0 } else { 0.4 })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.canvas.update(cx, |c, cx| {
-                                            let _ = c.undo(window, cx);
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                toolbar_btn("redo", "Redo", false, dark)
-                                    .opacity(if can_redo { 1.0 } else { 0.4 })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.canvas.update(cx, |c, cx| {
-                                            let _ = c.redo(window, cx);
-                                        });
-                                        cx.notify();
-                                    })),
-                            ),
+                            }),
+                        ),
                     )
-                    // Right: Camera navigation & Search
-                    .child(self.render_camera_tools(dark, cx)),
-            )
-            // Row 2: Theme presets strip + Zoom / LOD telemetry
-            .child(
-                div()
-                    .min_h(px(34.0))
-                    .w_full()
-                    .bg(strip_bg)
-                    .px(px(14.0))
-                    .py(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
+                    .child(
+                        segmented_track(dark).children(
+                            [
+                                ("layout-bilateral", "Bilateral", ActiveLayout::Bilateral),
+                                ("layout-right", "Right", ActiveLayout::Right),
+                                ("layout-outline", "Outline", ActiveLayout::Outline),
+                                ("layout-shoal", "Shoal", ActiveLayout::ShoalDag),
+                            ]
+                            .map(|(id, label, mode)| {
+                                segmented_btn(id, label, mode == active_layout, dark).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.apply_mindmap_layout(mode, true, window, cx)
+                                    }),
+                                )
+                            }),
+                        ),
+                    )
+                    .child(sep())
+                    .child(
+                        toolbar_btn("route-obstacles", "Ortho", self.obstacle_routing_on, dark)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_obstacle_routing(cx);
+                            })),
+                    )
+                    .child(
+                        toolbar_btn("action-fold", "Fold", false, dark).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                let target = this.active_node.unwrap_or(this.foldable_branch_id);
+                                this.canvas.update(cx, |c, cx| {
+                                    c.toggle_collapse(target, window, cx);
+                                });
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        toolbar_btn("action-focus", "Focus", focus_root.is_some(), dark).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                let next = if focus_root.is_some() {
+                                    None
+                                } else {
+                                    Some(this.active_node.unwrap_or(this.focus_demo_id))
+                                };
+                                this.canvas.update(cx, |c, cx| {
+                                    c.set_focus_root(next, true, window, cx);
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(sep())
                     .child(self.render_theme_tools(dark, cx))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(6.0))
-                                    .bg(if dark {
-                                        hsla(0.62, 0.18, 0.19, 1.0)
-                                    } else {
-                                        hsla(0.60, 0.18, 0.93, 1.0)
-                                    })
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(text)
-                                    .child(format!(
-                                        "{lod_label} · {}%",
-                                        (zoom * 100.0).round() as i32
-                                    )),
-                            )
-                            .child(
-                                toolbar_btn("zoom-out", "−", false, dark).on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.canvas.update(cx, |c, cx| {
-                                            c.zoom_by(
-                                                1.0 / 1.25,
-                                                Some(ViewportTransition::FAST),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(toolbar_btn("zoom-fit", "Fit", false, dark).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.fit_layout(
-                                        28.0,
-                                        Some(ViewportTransition::FAST),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                toolbar_btn("zoom-in", "+", false, dark).on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.canvas.update(cx, |c, cx| {
-                                            c.zoom_by(
-                                                1.25,
-                                                Some(ViewportTransition::FAST),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(sep())
-                            .child(
-                                toolbar_btn("grid", "Grid", false, dark).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.cycle_grid(cx);
-                                    },
-                                )),
-                            ),
+                        toolbar_btn("grid", "Grid", false, dark)
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_grid(cx))),
                     ),
             )
     }
@@ -2302,6 +2053,15 @@ impl StudyCanvasWorkspace {
             let graph = store.graph();
             let mut rows = Vec::new();
             let mut visited = FxHashSet::default();
+            let mut grouped = FxHashMap::default();
+            for member in graph.nodes.values() {
+                if let Some(owner) = member.container {
+                    grouped
+                        .entry(owner)
+                        .or_insert_with(Vec::new)
+                        .push((member.sibling_order, member.id));
+                }
+            }
             for row in &outline {
                 let Some(node) = graph.nodes.get(&row.node) else {
                     continue;
@@ -2322,12 +2082,7 @@ impl StudyCanvasWorkspace {
                     node.is_container,
                 ));
                 if node.is_container && !row.collapsed {
-                    let mut members: Vec<_> = graph
-                        .nodes
-                        .values()
-                        .filter(|m| m.container == Some(row.node))
-                        .map(|m| (m.sibling_order, m.id))
-                        .collect();
+                    let mut members = grouped.remove(&row.node).unwrap_or_default();
                     members.sort_unstable();
                     for (_, member_id) in members {
                         if visited.insert(member_id) {
@@ -2439,7 +2194,7 @@ impl StudyCanvasWorkspace {
                                     .gap(px(5.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_outline_row(node_id, window, cx);
+                                        this.activate_card(node_id, None, window, cx);
                                     }))
                                     .child(
                                         div()
@@ -2609,6 +2364,13 @@ impl StudyCanvasWorkspace {
                     .truncate()
                     .child(self.status_banner.clone()),
             )
+            .when_some(self.active_tag.borrow().clone(), |row, tag| {
+                row.child(
+                    toolbar_btn("clear-tags", "Clear filter", true, dark).on_click(cx.listener(
+                        move |this, _, window, cx| this.toggle_tag_filter(tag.clone(), window, cx),
+                    )),
+                )
+            })
             .when(self.edit.active.is_some(), |row| {
                 row.children(
                     [
@@ -2651,7 +2413,7 @@ impl Render for StudyCanvasWorkspace {
             .flex_col()
             .overflow_hidden()
             .font_features(tabular())
-            .child(self.switcher(cx));
+            .child(self.switcher(window, cx));
         if let Some(view) = self.research.get(&self.kind) {
             return shell.child(div().flex_1().min_h_0().child(view.clone()));
         }
@@ -2712,8 +2474,8 @@ impl Render for StudyCanvasWorkspace {
                                     .when_some(self.search.as_ref(), |pane, search| {
                                         pane.child(self.render_search(search, cx))
                                     })
-                                    .when_some(self.context_menu, |pane, req| {
-                                        pane.child(self.render_context_menu(req, cx))
+                                    .when_some(self.context_menu.as_ref(), |pane, (req, _)| {
+                                        pane.child(self.render_context_menu(*req, cx))
                                     }),
                             ),
                         )
@@ -2733,6 +2495,7 @@ fn segmented_track(dark: bool) -> gpui_kit::Div {
     div()
         .flex()
         .items_center()
+        .flex_none()
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(7.0))
@@ -2751,8 +2514,12 @@ fn segmented_btn(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
-        .px(px(8.0))
-        .py(px(3.0))
+        .flex_none()
+        .px(px(7.))
+        .h(px(25.))
+        .flex()
+        .items_center()
+        .active(|s| s.bg(gpui_kit::rgba(0x94a4dc58)))
         .rounded(px(5.0))
         .bg(if active {
             if dark {
@@ -2793,8 +2560,12 @@ fn toolbar_btn(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
-        .px(px(7.5))
-        .py(px(3.5))
+        .flex_none()
+        .px(px(7.))
+        .h(px(26.))
+        .flex()
+        .items_center()
+        .active(|s| s.bg(gpui_kit::rgba(0x94a4dc58)))
         .rounded(px(6.0))
         .bg(if active {
             hsla(0.64, 0.68, 0.52, if dark { 0.26 } else { 0.14 })
@@ -3023,8 +2794,8 @@ mod tests {
         let profile = CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme);
         crate::workspaces::assert_drag_before_return(&mut store, profile, node);
         assert!(!store.document().can_undo());
-        assert!(!crate::workspaces::can_restore(false, true));
-        assert!(!crate::workspaces::can_restore(true, true));
+        assert!(!crate::workspaces::can_restore(false, true, || false));
+        assert!(!crate::workspaces::can_restore(true, true, || false));
     }
 
     #[test]
@@ -3056,11 +2827,37 @@ mod tests {
             previous_reveal: None,
             previous_selection: None,
             previous_active_node: None,
-            outline_node: None,
+            activated_node: None,
         };
-        stop.activate_outline(b, previous, &mut active);
+        stop.activate(b, previous, &mut active);
         engine.select_node(&store, active);
         assert_eq!(active, Some(b));
+        let screen = ViewSize::new(600., 400.);
+        let mount = engine.begin_frame(&store, screen);
+        engine.finish_frame(&store, mount, []);
+        let at = engine
+            .viewport()
+            .screen_point_for_canvas(
+                engine
+                    .view()
+                    .node_rect(&store, b)
+                    .unwrap()
+                    .center()
+                    .unwrap(),
+            )
+            .unwrap();
+        let sample = PointerSample::new(at, PointerButton::Left, Default::default(), screen, 0., 1);
+        let mut text = InputContext::default();
+        text.over_selectable_text = true;
+        assert_eq!(
+            engine
+                .dispatch(&mut store, CanvasInput::PointerMove(sample), text)
+                .cursor,
+            jellyflow::CursorHint::Text
+        );
+        let press = engine.dispatch(&mut store, CanvasInput::PointerDown(sample), text);
+        assert!(!press.consumed && !press.suppress_text_selection);
+        assert!(!engine.has_active_gesture());
         let selection = engine.view().selection();
         assert_eq!(selection.nodes, [b].into());
         assert_eq!(outline_target(Some(a), selection), None);
@@ -3961,5 +3758,99 @@ mod interaction_tests {
             offset
         );
         assert!(!store.document().can_undo());
+    }
+
+    #[test]
+    fn fit_avoids_minimap_on_both_aspect_ratios_without_accumulating_padding() {
+        let viewport = ViewSize::new(840., 640.);
+        let panel = ViewRect::new(
+            jellyflow::ViewPoint::new(630., 490.),
+            ViewSize::new(192., 132.),
+        );
+        let base = ViewInsets::new(8., 12., 18., 16.);
+        for (w, h, expected) in [
+            (1400., 500., ViewInsets::new(8., 12., 150., 16.)),
+            (410., 1200., ViewInsets::new(8., 210., 18., 16.)),
+        ] {
+            let bounds = CanvasRect::new(
+                CanvasPoint::new(-55., 80.),
+                jellyflow::CanvasSize::new(w, h),
+            );
+            let insets = fit_content_avoiding_panel(bounds, viewport, base, Some(panel), 24.);
+            assert_eq!(insets, expected.expanded(24.));
+            let transform =
+                jellyflow::fit_viewport_with_insets(bounds, viewport, insets, 0.01, 5.).unwrap();
+            let corner = transform
+                .screen_point_for_canvas(CanvasPoint::new(bounds.right(), bounds.bottom()))
+                .unwrap();
+            assert!(corner.x <= panel.origin.x || corner.y <= panel.origin.y);
+        }
+    }
+    #[test]
+    fn escape_defers_return_to_drag_then_native_selection() {
+        let mut stack = vec![1];
+        for (gesture, pending, text) in [
+            (true, false, true),
+            (false, true, true),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            if crate::workspaces::can_restore(gesture, pending, || {
+                assert!(!gesture && !pending);
+                text
+            }) {
+                stack.pop();
+            }
+            assert_eq!(stack.is_empty(), !text);
+        }
+    }
+
+    #[test]
+    fn fitted_study_chapters_clear_the_minimap() {
+        let seed = build_initial_study_workspace();
+        let mut store = seed.store;
+        let layout = StudyLayout::new(seed.root_id);
+        let changes = layout.layout_changes(store.graph(), None, None).unwrap();
+        store.document_mut().apply_changes(&changes).unwrap();
+        let mut e = jellyflow::CanvasEngine::new(CanvasMode::Mindmap.profile(&layout.preset.theme));
+        let size = ViewSize::new(840., 760.);
+        e.fit_view(&store, size, 24., None);
+        let m = e.begin_frame(&store, size);
+        e.finish_frame(
+            &store,
+            m,
+            store
+                .graph()
+                .nodes
+                .values()
+                .filter(|n| !n.is_container)
+                .map(|n| {
+                    jellyflow::NodeMeasurement::new(
+                        n.id,
+                        n.sizing
+                            .resolve(None, layout.mode.policy().default_card_size),
+                        jellyflow::PortMeasurement::Unreported,
+                    )
+                }),
+        );
+        let panel = e.minimap_panel_rect().unwrap();
+        let bounds = e.view().content_bounds(&store, false).unwrap();
+        e.fit_bounds_with_insets(
+            bounds,
+            size,
+            fit_content_avoiding_panel(bounds, size, ViewInsets::ZERO, Some(panel), 24.),
+            None,
+        );
+        let m = e.begin_frame(&store, size);
+        let f = e.finish_frame(&store, m, []);
+        let chapters: Vec<_> = f.backdrop_nodes.iter().filter(|n| n.is_container).collect();
+        assert_eq!(chapters.len(), 4);
+        for node in chapters {
+            let r = node.screen_rect();
+            assert!(
+                r.origin.x + r.size.width <= panel.origin.x
+                    || r.origin.y + r.size.height <= panel.origin.y
+            );
+        }
     }
 }

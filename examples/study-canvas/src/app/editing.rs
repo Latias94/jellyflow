@@ -21,27 +21,19 @@ impl StudyCanvasWorkspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.research.get(&self.kind) {
-            if key.key == "escape" && view.update(cx, |view, cx| view.restore(cx)) {
+            if view.update(cx, |view, cx| view.shortcut(key, window, cx)) {
                 cx.stop_propagation();
                 window.prevent_default();
             }
             return;
         }
-        if key.key == "escape"
-            && !crate::workspaces::can_restore(
-                self.canvas.read(cx).has_active_gesture(),
-                self.pending_drag.borrow().is_some(),
-            )
+        if key.key == "escape" && self.search.is_some() && self.search_input.read(cx).is_composing()
         {
-            self.pending_drag.borrow_mut().take();
-            // Leave Escape available to the canvas and the native drag handler.
             return;
         }
         let mods = key.modifiers;
         if key.key == "f" && (mods.control || mods.platform) && !mods.alt && !mods.shift {
             self.toggle_search(window, cx);
-        } else if key.key == "escape" && self.context_menu.take().is_some() {
-            cx.notify();
         } else if self.editor_focused(window, cx) {
             let ime_composing =
                 self.title_input.read(cx).is_composing() || self.note_input.read(cx).is_composing();
@@ -51,6 +43,8 @@ impl StudyCanvasWorkspace {
             }
             self.finish_title_edit(EditExitMode::Suspend, window, cx);
             window.focus(&self.canvas.read(cx).focus_handle(cx), cx);
+        } else if key.key == "escape" && self.context_menu.take().is_some() {
+            cx.notify();
         } else if key.key == "escape"
             && self.search.is_some()
             && !self.search_input.read(cx).is_composing()
@@ -58,6 +52,18 @@ impl StudyCanvasWorkspace {
             self.toggle_search(window, cx);
         } else if key.key == "escape" && self.chooser.take().is_some() {
             cx.notify();
+        } else if key.key == "escape"
+            && !crate::workspaces::can_restore(
+                self.canvas.read(cx).has_active_gesture(),
+                self.pending_drag.borrow().is_some() || cx.has_active_drag(),
+                || {
+                    self.canvas
+                        .update(cx, |canvas, cx| canvas.has_text_selection(window, cx))
+                },
+            )
+        {
+            self.pending_drag.borrow_mut().take();
+            return;
         } else if key.key == "escape"
             && self.search.is_none()
             && let Some(stop) = self.return_stack.pop()

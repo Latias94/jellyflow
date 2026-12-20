@@ -334,12 +334,13 @@ impl StudyLayout {
                     }
                 }
                 ActiveLayout::Outline => {
-                    let all: Vec<_> = left_clusters
+                    let mut all: Vec<_> = left_clusters
                         .iter()
                         .chain(&right_clusters)
                         .copied()
                         .collect();
-                    let x = root_pos.x + 56.0;
+                    all.sort_unstable_by_key(|&(order, id, _)| (order, id));
+                    let x = root_pos.x + 56.;
                     let mut y = root_pos.y + root_size.height + 24.0;
                     for (_, id, sz) in all {
                         let next = CanvasPoint::new(x, y);

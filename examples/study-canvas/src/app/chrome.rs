@@ -21,6 +21,7 @@ pub(super) struct CardSearch {
 
 #[derive(Clone, Copy)]
 pub(super) enum StudyAction {
+    CopyText,
     AddChild,
     AddSummary,
     ChangeConnector,
@@ -226,10 +227,28 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.context_menu = None;
+        let menu = self.context_menu.take();
         let node = nodes.first().copied();
         let transition = Some(ViewportTransition::FAST);
         match action {
+            StudyAction::CopyText => {
+                if let Some(card) = node.and_then(|id| self.store.read(cx).graph().nodes.get(&id)) {
+                    let text = menu
+                        .map(|(_, s)| s)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            [&card.data.title, &card.data.excerpt, &card.data.note]
+                                .into_iter()
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n\n")
+                        });
+                    self.status_banner = format!("Copied text from {}", card.data.title);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                    cx.notify();
+                }
+            }
             StudyAction::AddChild => {
                 if let Some(parent) = node {
                     self.add_branch(parent, None, window, cx);
@@ -470,10 +489,19 @@ impl StudyCanvasWorkspace {
             .gap(px(8.0))
             .child(
                 segmented_track(dark).children(StudyPreset::all().iter().map(|preset| {
-                    segmented_btn(preset.label, preset.label, preset.label == active, dark)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.switch_preset(preset, window, cx)
-                        }))
+                    segmented_btn(
+                        preset.label,
+                        preset
+                            .label
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or(preset.label),
+                        preset.label == active,
+                        dark,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_preset(preset, window, cx)
+                    }))
                 })),
             )
             .child(
@@ -634,6 +662,7 @@ impl StudyCanvasWorkspace {
                 (
                     card.data.title.clone(),
                     vec![
+                        ("Copy Text", StudyAction::CopyText, true),
                         ("Add Child", StudyAction::AddChild, !card.is_container),
                         ("Rename   F2", StudyAction::Rename, true),
                         (
