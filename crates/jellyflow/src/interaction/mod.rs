@@ -734,6 +734,12 @@ impl CanvasController {
                 .hovered_structural_branch()
                 .filter(|&id| view.structural_route(id).is_some()),
             hovered_port,
+            hovered_adornment: match self.hovered_target {
+                HitTarget::NodeAdornment(node, slot) if hovered_node == Some(node) => {
+                    Some((node, slot))
+                }
+                _ => None,
+            },
             cursor: self.cursor_hint(),
             ..InteractionPresentation::default()
         };

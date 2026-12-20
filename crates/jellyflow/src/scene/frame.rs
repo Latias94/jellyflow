@@ -117,6 +117,12 @@ impl FramePlan {
     pub fn container_hull(&self, container: NodeId) -> Option<&crate::RoundedHull> {
         self.hit_plan.hulls().get(container)
     }
+
+    /// Returns the hovered foreground adornment slot for `node` on this frame, if any.
+    #[must_use]
+    pub fn hovered_adornment_slot(&self, node: NodeId) -> Option<u32> {
+        self.presentation.hovered_adornment_slot(node)
+    }
 }
 
 impl CanvasView {

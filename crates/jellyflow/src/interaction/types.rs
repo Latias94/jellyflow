@@ -423,6 +423,8 @@ pub struct InteractionPresentation {
     pub hovered_edge: Option<EdgeId>,
     pub hovered_structural_branch: Option<NodeId>,
     pub hovered_port: Option<PortId>,
+    /// Active hovered `(node, slot)` when the pointer rests over a published foreground adornment.
+    pub hovered_adornment: Option<(NodeId, u32)>,
     pub node_visual_overrides: BTreeMap<NodeId, CanvasPoint>,
     /// Active interpolated visual sizes (e.g. smooth container frame reflow transitions).
     pub node_size_overrides: BTreeMap<NodeId, CanvasSize>,
@@ -435,6 +437,15 @@ pub struct InteractionPresentation {
 }
 
 impl InteractionPresentation {
+    /// Returns the hovered foreground adornment slot for `node`, if any.
+    #[must_use]
+    pub fn hovered_adornment_slot(&self, node: NodeId) -> Option<u32> {
+        match self.hovered_adornment {
+            Some((id, slot)) if id == node => Some(slot),
+            _ => None,
+        }
+    }
+
     /// Whether a pointer gesture owns the canvas, including panning and pending drags.
     #[must_use]
     pub fn has_active_gesture(&self) -> bool {
