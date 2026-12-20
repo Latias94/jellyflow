@@ -867,3 +867,84 @@ fn multi_clip_backdrop_preserves_late_foreground_shape_updates() {
         [Color32::RED, Color32::GREEN, Color32::BLUE, Color32::WHITE]
     );
 }
+
+#[test]
+fn named_bookmarks_and_focus_forward_events_once_across_profile_reset() {
+    let (mut store, left, _) = scene(EdgeLabelPlacement::Auto);
+    let mut canvas = FlowCanvasState::default();
+    let ctx = egui::Context::default();
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    canvas.save_bookmark("all");
+    let initial = canvas.engine.viewport();
+    assert!(canvas.set_focus_root(&store, Some(left)));
+    canvas.focus_node(&store, left, 1.5, None);
+    let focused = canvas.engine.viewport();
+    assert_eq!(focused.zoom, 1.5);
+    assert_eq!(
+        viewport_changes(&step_canvas(&ctx, &mut canvas, &mut store, 0.1, vec![])),
+        [focused]
+    );
+    canvas.save_bookmark("one");
+    canvas.reset_profile_preserving_view(jellyflow::CanvasProfile::mindmap());
+    assert_eq!(canvas.bookmarks().len(), 2);
+    assert_eq!(canvas.bookmark("one").unwrap().focus_root, Some(left));
+    assert!(!canvas.goto_bookmark(&store, "missing", None));
+    assert!(canvas.goto_bookmark(&store, "all", None));
+    let response = step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![]);
+    assert_eq!(viewport_changes(&response), [initial]);
+    assert_eq!(
+        response
+            .events
+            .iter()
+            .filter(|e| matches!(e, CanvasEvent::FocusRootChanged { root: None, .. }))
+            .count(),
+        1
+    );
+    let idle = step_canvas(&ctx, &mut canvas, &mut store, 0.3, vec![]);
+    assert!(!idle.events.iter().any(|e| matches!(
+        e,
+        CanvasEvent::FocusRootChanged { .. } | CanvasEvent::ViewportChanged { .. }
+    )));
+    assert!(canvas.remove_bookmark("one"));
+    assert!(canvas.bookmark("one").is_none());
+}
+
+#[test]
+fn preview_cancellation_restores_the_camera_and_commit_records_one_navigation() {
+    let (mut store, _, _) = scene(EdgeLabelPlacement::Auto);
+    let mut canvas = FlowCanvasState::default();
+    let ctx = egui::Context::default();
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    let initial = canvas.engine.viewport();
+    let preview = ViewportTransform::new(CanvasPoint::new(42., 12.), 2.).unwrap();
+    assert!(canvas.begin_camera_preview());
+    assert!(canvas.is_camera_preview_active());
+    canvas.preview_viewport(preview);
+    canvas.cancel_camera_preview(None);
+    assert!(!canvas.is_camera_preview_active());
+    assert!(!canvas.can_navigate_back());
+    assert_eq!(
+        viewport_changes(&step_canvas(&ctx, &mut canvas, &mut store, 0.1, vec![])),
+        [preview, initial]
+    );
+    assert!(canvas.begin_camera_preview());
+    canvas.preview_viewport(preview);
+    canvas.commit_camera_preview(None);
+    assert_eq!(canvas.engine.viewport(), preview);
+    assert!(canvas.navigate_back(None));
+    assert_eq!(canvas.engine.viewport(), initial);
+    assert!(!canvas.can_navigate_back());
+}
+
+#[test]
+fn focus_before_show_only_delivers_the_new_documents_camera_events() {
+    let (mut first, node, _) = scene(EdgeLabelPlacement::Auto);
+    let (mut second, other, _) = scene(EdgeLabelPlacement::Auto);
+    let mut canvas = FlowCanvasState::default();
+    let ctx = egui::Context::default();
+    step_canvas(&ctx, &mut canvas, &mut first, 0., vec![]);
+    canvas.focus_node(&first, node, 1.5, None);
+    canvas.focus_node(&second, other, 2., None);
+    let response = step_canvas(&ctx, &mut canvas, &mut second, 0.1, vec![]);
+    assert_eq!(viewport_changes(&response), [canvas.engine.viewport()]);
+}

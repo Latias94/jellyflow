@@ -5116,3 +5116,64 @@ fn sibling_cards_keep_drag_local_and_graph_paste_clears_native_range() {
             .has_selection()
     );
 }
+
+#[test]
+fn external_drag_cannot_resume_in_a_replacement_document_after_leaving() {
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    let mut first = GraphStore::new(Graph::new());
+    let mut second = GraphStore::new(Graph::new());
+    let inside = pos2(280., 160.);
+    let outside = pos2(700., 160.);
+    let payload = jellyflow_egui::ExternalDragPayload::new("item", "Item");
+    step_canvas(&ctx, &mut canvas, &mut first, 0., vec![]);
+    canvas.begin_external_drag(payload.clone());
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut first,
+        0.1,
+        vec![button(inside, true)],
+    );
+    assert!(canvas.engine.presentation(&first).drop_preview.is_some());
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut first,
+        0.2,
+        vec![Event::PointerMoved(outside)],
+    );
+    assert!(canvas.engine.presentation(&first).drop_preview.is_none());
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut second,
+        0.3,
+        vec![Event::PointerMoved(inside)],
+    );
+    assert!(canvas.engine.presentation(&second).drop_preview.is_none());
+    let blocked = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut second,
+        0.4,
+        vec![button(inside, false)],
+    );
+    assert!(blocked.external_drop().is_none());
+    assert!(
+        !blocked
+            .events
+            .iter()
+            .any(|e| matches!(e, CanvasEvent::DropRequested { .. }))
+    );
+    assert!(canvas.active_external_drag().is_none());
+    canvas.begin_external_drag(payload.clone());
+    let next = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut second,
+        0.5,
+        vec![button(inside, true), button(inside, false)],
+    );
+    assert_eq!(next.external_drop().unwrap().payload, payload);
+}

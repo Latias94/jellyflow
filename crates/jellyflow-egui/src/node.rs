@@ -1,26 +1,14 @@
 use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, CanvasView, DropCommitOutcome, DropPreview, DropRequest,
-    EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, EdgeMarkerKind, HandlePosition, MeasuredPort,
-    MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId, PortMeasurement,
-    ViewEdgeId, ViewSize, ViewportTransform,
+    CanvasPaintLayer, CanvasPoint, CanvasRect, CanvasSize, CanvasView, DropCommitOutcome,
+    DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, EdgeMarkerKind,
+    HandlePosition, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod,
+    PortId, PortMeasurement, StrokeCap, ViewEdgeId, ViewSize, ViewportTransform,
 };
 use rustc_hash::FxHashMap;
 
 use crate::input::WidgetRegions;
 use crate::paint::Projection;
-
-/// Z-order layer for host-supplied world-space custom canvas drawing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum CanvasPaintLayer {
-    /// After the built-in background and grid, before backdrop containers (`z_index < 0`).
-    BehindBackdrop,
-    /// After backdrop containers, before edges and foreground nodes.
-    AboveBackdrop,
-    /// After foreground nodes and edge labels, before interaction overlays and minimap.
-    AboveForeground,
-}
 
 /// Frame context passed to a [`CanvasLayerPainter`] during [`show`](crate::FlowCanvasState::show).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -274,15 +262,6 @@ impl NodeRenderContext<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum StrokeCap {
-    #[default]
-    Round,
-    Butt,
-    Square,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeHalo {
@@ -305,6 +284,9 @@ impl EdgeHalo {
     }
 }
 
+/// Edge widths, taper endpoints, halo, backoffs and dashes use logical egui points.
+/// Zoom changes the projected path length while the shaft stays legible at a fixed
+/// screen width. Marker geometry follows [jellyflow::marker_metrics] at the current zoom.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeStyle {

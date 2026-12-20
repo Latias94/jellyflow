@@ -6,10 +6,10 @@ use egui::{
 };
 use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
-    DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput, FocusEffect, GraphChange,
-    GraphCommandTarget, HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey,
-    ModifiersState, PinchSample, PointerButton, PointerCaptureEffect, PointerSample, ToolMode,
-    ViewDelta, ViewportTransform, WheelSample, pan_viewport,
+    DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput, ExternalDragSession,
+    FocusEffect, GraphChange, GraphCommandTarget, HostShortcut, InputContext, KeyBinding,
+    KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton, PointerCaptureEffect,
+    PointerSample, ToolMode, ViewDelta, ViewportTransform, WheelSample, pan_viewport,
 };
 
 use crate::{ExternalDragPayload, FlowCanvasCallbacks, paint::Projection};
@@ -200,11 +200,6 @@ impl WidgetRegions {
     }
 }
 
-struct DragPayload {
-    payload: ExternalDragPayload,
-    entered: bool,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CanvasOwner {
     widget: Id,
@@ -235,8 +230,9 @@ fn touch_owner(
 pub(crate) struct NativeInput {
     widgets: WidgetRegions,
     pub captured_minimap: bool,
-    external: Option<DragPayload>,
-    cancel_external: bool,
+    external: Option<ExternalDragPayload>,
+    drag_session: ExternalDragSession<String>,
+    pending_drag_cancel: Option<CanvasInput>,
     last_capture: Option<(PointerSample, ViewportTransform)>,
     last_modifiers: Option<ModifiersState>,
     time: Option<f64>,
@@ -331,20 +327,19 @@ impl NativeInput {
     }
 
     pub fn begin_external_drag(&mut self, payload: ExternalDragPayload) {
-        self.cancel_external |= self.external.is_some();
-        self.external = Some(DragPayload {
-            payload,
-            entered: false,
-        });
+        self.cancel_external_drag();
+        self.external = Some(payload);
     }
 
     pub fn cancel_external_drag(&mut self) {
         self.external = None;
-        self.cancel_external = true;
+        if let Some(cancel) = self.drag_session.cancel() {
+            self.pending_drag_cancel = Some(cancel);
+        }
     }
 
     pub fn active_external_drag(&self) -> Option<&ExternalDragPayload> {
-        self.external.as_ref().map(|drag| &drag.payload)
+        self.external.as_ref()
     }
 
     pub fn reset_document(&mut self, response: &Response) {
@@ -368,8 +363,6 @@ impl NativeInput {
         self.last_modifiers = None;
         self.time = None;
         self.reset_capture(response);
-        self.external = None;
-        self.cancel_external = false;
         self.copy_key = false;
         self.cut_key = false;
     }
@@ -461,6 +454,9 @@ impl NativeInput {
             frame.send(CanvasInput::FocusLost, InputContext::default());
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             self.reset_window(response);
+            self.external = None;
+            self.pending_drag_cancel = None;
+            frame.send_drag_cleanup(self.drag_session.end());
             response.surrender_focus();
             frame.effects.hover_pos = None;
             return frame.effects;
@@ -522,9 +518,8 @@ impl NativeInput {
         } else if self.last_capture.is_some() {
             self.reset_capture(response);
         }
-        if std::mem::take(&mut self.cancel_external) {
-            frame.cancel_external_drag();
-        }
+        frame.send_drag_cleanup(self.pending_drag_cancel.take());
+        frame.send_drag_cleanup(self.drag_session.sync_document(canvas.document));
 
         let can_claim_touch = !touch_canceled
             && frame.engine.tool_mode() != ToolMode::Passthrough
@@ -543,7 +538,7 @@ impl NativeInput {
         if touch_canceled {
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             if self.external.take().is_some() {
-                frame.cancel_external_drag();
+                frame.send_drag_cleanup(self.drag_session.cancel());
             }
             frame.effects.hover_pos = None;
         } else if let Some(touch) = touch.filter(|_| {
@@ -553,7 +548,7 @@ impl NativeInput {
                 frame.send(CanvasInput::PointerCancel, InputContext::default());
                 self.reset_capture(response);
                 if self.external.take().is_some() {
-                    frame.cancel_external_drag();
+                    frame.send_drag_cleanup(self.drag_session.cancel());
                 }
                 response.request_focus();
             }
@@ -753,9 +748,7 @@ impl NativeInput {
 
     fn lose_focus<T: GraphCommandTarget + ?Sized>(&mut self, frame: &mut Dispatch<'_, '_, T>) {
         frame.send(CanvasInput::FocusLost, InputContext::default());
-        if let Some(drag) = &mut self.external {
-            drag.entered = false;
-        }
+        frame.send_drag_cleanup(self.drag_session.leave());
         self.reset_capture(frame.response);
         self.copy_key = false;
         self.cut_key = false;
@@ -849,7 +842,7 @@ impl NativeInput {
         pointer: Option<Pos2>,
         mods: ModifiersState,
     ) {
-        let Some(mut drag) = self.external.take() else {
+        let Some(payload) = self.external.take() else {
             return;
         };
         let mut release = None;
@@ -877,7 +870,7 @@ impl NativeInput {
                     phase: egui::TouchPhase::Cancel,
                     ..
                 } => {
-                    frame.cancel_external_drag();
+                    frame.send_drag_cleanup(self.drag_session.cancel());
                     return;
                 }
                 _ => {}
@@ -888,45 +881,41 @@ impl NativeInput {
         let pos = release.or_else(|| pointer.filter(|_| held).map(|pos| (pos, mods)));
         if let Some((pos, mods)) = pos.filter(|&(pos, _)| frame.inside_layer(pos)) {
             let sample = frame.sample(pos, PointerButton::Left, mods);
-            if drag.entered {
-                if release.is_none() {
-                    frame.send(
-                        CanvasInput::ExternalDrag(ExternalDragInput::Move(sample)),
-                        context,
-                    );
+            let document = frame.target.document_key();
+            if release.is_some() {
+                for input in self
+                    .drag_session
+                    .drop_at(document, payload.id.clone(), sample)
+                {
+                    let dropping =
+                        matches!(input, CanvasInput::ExternalDrag(ExternalDragInput::Drop(_)));
+                    if !frame.send(input, context) {
+                        break;
+                    }
+                    if dropping
+                        && !frame.effects.drop_handled
+                        && let Some(pos) = sample.view_pos.to_canvas_point(frame.engine.viewport())
+                    {
+                        frame.effects.external_release = Some((payload, pos));
+                        break;
+                    }
                 }
-            } else {
-                drag.entered = frame.send(
-                    CanvasInput::ExternalDrag(ExternalDragInput::Enter {
-                        payload_id: drag.payload.id.clone(),
-                        sample,
-                    }),
-                    context,
-                );
-            }
-            if release.is_some()
-                && drag.entered
-                && let Some(canvas_pos) = sample.view_pos.to_canvas_point(frame.engine.viewport())
-            {
-                frame.send(
-                    CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
-                    context,
-                );
-                if !frame.effects.drop_handled {
-                    frame.effects.external_release = Some((drag.payload, canvas_pos));
-                }
+                frame.send_drag_cleanup(self.drag_session.end());
                 return;
             }
-            if release.is_some() {
-                frame.cancel_external_drag();
+            for input in self
+                .drag_session
+                .hover(document, payload.id.clone(), sample)
+            {
+                frame.send(input, context);
             }
+        } else if held && release.is_none() {
+            frame.send_drag_cleanup(self.drag_session.leave());
         } else {
-            frame.cancel_external_drag();
-            drag.entered = false;
+            frame.send_drag_cleanup(self.drag_session.end());
+            return;
         }
-        if held && release.is_none() {
-            self.external = Some(drag);
-        }
+        self.external = Some(payload);
     }
 
     fn context_at_focus<T: GraphCommandTarget + ?Sized>(
@@ -1010,11 +999,10 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
         panned
     }
 
-    fn cancel_external_drag(&mut self) {
-        self.send(
-            CanvasInput::ExternalDrag(ExternalDragInput::Cancel),
-            InputContext::default(),
-        );
+    fn send_drag_cleanup(&mut self, input: Option<CanvasInput>) {
+        if let Some(input) = input {
+            self.send(input, InputContext::default());
+        }
     }
 
     fn occluded(&self, pos: jellyflow::ViewPoint) -> bool {
