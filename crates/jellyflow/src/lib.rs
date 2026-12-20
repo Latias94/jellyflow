@@ -12,6 +12,7 @@
 pub mod animation;
 pub mod engine;
 pub mod geometry;
+pub mod grid;
 pub mod hull;
 pub mod ids;
 pub(crate) mod input;
@@ -24,6 +25,7 @@ pub mod routing;
 pub mod scene;
 pub mod spatial;
 pub mod store;
+pub mod stroke;
 pub mod view;
 pub mod viewport;
 
@@ -31,6 +33,9 @@ pub use animation::{AnimationSource, LayoutAnimator, LayoutMotionCurve, LayoutSn
 pub use engine::CanvasEngine;
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
+};
+pub use grid::{
+    GridAxisTicks, GridOctave, GridStyle, GridTick, compute_grid_octaves, grid_axis_ticks,
 };
 pub use hull::{HullOptions, RoundedHull, compute_rounded_hull};
 pub use ids::{DocumentKey, EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
@@ -88,6 +93,15 @@ pub use store::{
     GraphSource, GraphStore, GraphTransaction, MergeSelfLoopPolicy, MergeTopologyOptions,
     MergeTopologyReport, NodeFacts, PasteOutcome, PortFacts, ReadOnly, StoreError,
     TransactionSource,
+};
+pub use stroke::{
+    DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, ForkWingAccumulator, ForkWingStyle,
+    MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, RibbonJoin, RibbonJoinGroup,
+    RibbonSection, StrokeCap, StrokeSample, clip_segment_to_rect_f64, expand_knockout_rects,
+    knockout_margin_px, ribbon_outer_arc_steps, ribbon_outline_polygon, sanitize_dash_pattern,
+    sanitize_dash_pattern_min, segments_intersect_rect, solve_ribbon_inner_joins,
+    solve_ribbon_joins_with_fringe, solve_ribbon_sections,
+    visible_segment_intervals_outside_rects_f64, walk_visible_stroke_runs,
 };
 pub use view::{
     CachedEdgeRoute, CachedStructuralRoute, CanvasView, EmphasisMode, MeasuredPort,

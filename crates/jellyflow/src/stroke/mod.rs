@@ -1,0 +1,672 @@
+//! Screen-space stroke geometry. All distances use the original, untrimmed path.
+
+pub mod ribbon;
+
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+
+pub use crate::knockout::visible_segment_intervals_outside_rects_f64;
+use crate::{EdgePaintItem, HandlePosition, NodeEmphasis, NodeId, ViewPoint, ViewRect, ViewSize};
+pub use ribbon::{
+    RibbonJoin, RibbonJoinGroup, RibbonSection, ribbon_outer_arc_steps, ribbon_outline_polygon,
+    solve_ribbon_inner_joins, solve_ribbon_joins_with_fringe, solve_ribbon_sections,
+};
+
+pub const MAX_STROKE_WIDTH_PX: f32 = 256.0;
+pub const MAX_HALO_WIDTH_PX: f32 = 64.0;
+pub const MAX_VISIBLE_DASHES: usize = 8192;
+pub const DEFAULT_ANIMATED_DASH_PATTERN: (f32, f32) = (8.0, 6.0);
+pub const DEFAULT_AS_CHILD_STUB_PX: f32 = 28.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StrokeCap {
+    #[default]
+    Round,
+    Butt,
+    Square,
+}
+
+/// A vertex and its absolute arc length, including clipped and hidden portions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrokeSample {
+    pub point: ViewPoint,
+    pub distance_px: f64,
+}
+
+/// Liang-Barsky parameter interval inside a positive finite rectangle.
+/// A corner touch has zero extent. A stationary point inside covers [0, 1].
+#[must_use]
+pub fn clip_segment_to_rect_f64(a: ViewPoint, b: ViewPoint, clip: ViewRect) -> Option<(f64, f64)> {
+    if !a.is_finite() || !b.is_finite() || !clip.is_positive_finite() {
+        return None;
+    }
+    let mut enter = 0.0_f64;
+    let mut exit = 1.0_f64;
+    for (start, end, origin, size) in [
+        (a.x, b.x, clip.origin.x, clip.size.width),
+        (a.y, b.y, clip.origin.y, clip.size.height),
+    ] {
+        let delta = f64::from(end) - f64::from(start);
+        let lo = f64::from(origin) - f64::from(start);
+        let hi = lo + f64::from(size);
+        if delta == 0.0 {
+            if lo > 0.0 || hi < 0.0 {
+                return None;
+            }
+        } else {
+            let (t0, t1) = (lo / delta, hi / delta);
+            enter = enter.max(t0.min(t1));
+            exit = exit.min(t0.max(t1));
+            if enter >= exit {
+                return None;
+            }
+        }
+    }
+    Some((enter, exit))
+}
+
+/// Label clearance including the stroke, halo, projecting cap and one AA pixel.
+#[must_use]
+pub fn knockout_margin_px(
+    padding_px: f32,
+    half_width_px: f32,
+    halo_width_px: f32,
+    cap: StrokeCap,
+) -> f32 {
+    let allowance = if cap == StrokeCap::Butt {
+        0.0
+    } else {
+        half_width_px
+    };
+    let margin = padding_px + half_width_px + halo_width_px + allowance + 1.0;
+    if margin.is_finite() { margin } else { 0.0 }
+}
+
+#[must_use]
+pub fn expand_knockout_rects(rects: &[ViewRect], margin_px: f32) -> Vec<ViewRect> {
+    let margin = margin_px.max(0.0);
+    rects
+        .iter()
+        .copied()
+        .filter(|r| r.is_positive_finite())
+        .map(|r| {
+            ViewRect::new(
+                ViewPoint::new(r.origin.x - margin, r.origin.y - margin),
+                ViewSize::new(r.size.width + 2.0 * margin, r.size.height + 2.0 * margin),
+            )
+        })
+        .filter(|r| r.is_positive_finite())
+        .collect()
+}
+
+#[must_use]
+pub fn sanitize_dash_pattern(dash: (f32, f32)) -> Option<(f32, f32)> {
+    sanitize_dash_pattern_min(dash, 1.0)
+}
+
+/// Allow callers drawing fine paths to choose a subpixel lower bound.
+#[must_use]
+pub fn sanitize_dash_pattern_min((on, off): (f32, f32), min_px: f32) -> Option<(f32, f32)> {
+    const MAX: f32 = 4096.0;
+    if !min_px.is_finite()
+        || min_px <= 0.0
+        || min_px > MAX
+        || !on.is_finite()
+        || on <= 0.0
+        || !off.is_finite()
+        || off <= 0.0
+    {
+        return None;
+    }
+    Some((on.clamp(min_px, MAX), off.clamp(min_px, MAX)))
+}
+
+type Segment = (ViewPoint, ViewPoint, f64);
+
+fn sample((a, b, length): Segment, base: f64, offset: f64) -> StrokeSample {
+    let t = offset / length;
+    let lerp = |x, y| (f64::from(x) * (1.0 - t) + f64::from(y) * t) as f32;
+    StrokeSample {
+        point: ViewPoint::new(lerp(a.x, b.x), lerp(a.y, b.y)),
+        distance_px: base + offset,
+    }
+}
+
+// Work in segment-local pixels. The visitor can stop as soon as it finds ink
+// or exhausts its budget, even on a path with a very long hidden suffix.
+fn visit_intervals(
+    segments: &[Segment],
+    extent: Range<f64>,
+    clip: ViewRect,
+    knockouts: &[ViewRect],
+    mut visit: impl FnMut(Segment, f64, Range<f64>) -> bool,
+) -> bool {
+    if extent.is_empty() || !clip.is_positive_finite() {
+        return false;
+    }
+    let mut distance = 0.0;
+    let mut intervals = Vec::new();
+    for &segment @ (a, b, length) in segments {
+        if distance >= extent.end {
+            break;
+        }
+        if !length.is_finite() || length < 0.0 {
+            break;
+        }
+        let base = distance;
+        distance += length;
+        if length == 0.0 || a == b || distance <= extent.start {
+            continue;
+        }
+        let Some((lo, hi)) = clip_segment_to_rect_f64(a, b, clip) else {
+            continue;
+        };
+        let start = (lo * length).max(extent.start - base);
+        let end = (hi * length).min(extent.end - base);
+        if start >= end {
+            continue;
+        }
+        if knockouts.is_empty() {
+            if visit(segment, base, start..end) {
+                return true;
+            }
+            continue;
+        }
+        visible_segment_intervals_outside_rects_f64(a, b, knockouts, &mut intervals);
+        for &(from, to) in &intervals {
+            let visible = start.max(from * length)..end.min(to * length);
+            if !visible.is_empty() && visit(segment, base, visible) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Test the solid shaft, including trims and label holes, regardless of dash phase.
+#[must_use]
+pub fn segments_intersect_rect(
+    segments: &[Segment],
+    extent_px: Range<f64>,
+    clip: ViewRect,
+    knockouts: &[ViewRect],
+) -> bool {
+    visit_intervals(segments, extent_px, clip, knockouts, |_, _, _| true)
+}
+
+/// Walk already flattened `(from, to, length_px)` segments in order. Returns
+/// true exactly when a non-degenerate run was emitted. A positive phase shifts
+/// ink forward: a sample at distance `d` is on when
+/// `(d - phase_px).rem_euclid(on + off) < on`.
+///
+/// Pass a pattern from [`sanitize_dash_pattern`] or [`sanitize_dash_pattern_min`].
+/// Invalid patterns give a solid stroke. The budget counts visible dashed runs
+/// across the whole path, including runs split by holes, and ignores solid ink.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_visible_stroke_runs(
+    segments: &[Segment],
+    extent_px: Range<f64>,
+    clip: ViewRect,
+    knockouts: &[ViewRect],
+    dash: Option<(f32, f32)>,
+    phase_px: f64,
+    max_dashes: usize,
+    mut emit: impl FnMut(&[StrokeSample]),
+) -> bool {
+    let pattern = dash.and_then(|(on, off)| {
+        let (on, off) = (f64::from(on), f64::from(off));
+        let period = on + off;
+        if on <= 0.0 || off <= 0.0 || !period.is_finite() {
+            return None;
+        }
+        let phase = if phase_px.is_finite() {
+            phase_px.rem_euclid(period)
+        } else {
+            0.0
+        };
+        Some((on, period, phase))
+    });
+    if pattern.is_some() && max_dashes == 0 {
+        return false;
+    }
+    let mut remaining = max_dashes;
+    let mut run = Vec::new();
+    let mut emitted = false;
+    visit_intervals(
+        segments,
+        extent_px,
+        clip,
+        knockouts,
+        |segment, base, span| {
+            let mut append = |from, to| {
+                let start = sample(segment, base, from);
+                let end = sample(segment, base, to);
+                if start.point == end.point {
+                    return false;
+                }
+                // Both coordinates and absolute distance must match across a join.
+                if from != 0.0 || run.last() != Some(&start) {
+                    if !run.is_empty() {
+                        emit(&run);
+                        emitted = true;
+                        run.clear();
+                    }
+                    if pattern.is_some() {
+                        if remaining == 0 {
+                            return true;
+                        }
+                        remaining -= 1;
+                    }
+                    run.push(start);
+                }
+                run.push(end);
+                false
+            };
+            let Some((on, period, phase)) = pattern else {
+                return append(span.start, span.end);
+            };
+            // Jump directly to the first potentially visible dash. Step locally
+            // so the offscreen prefix never consumes the budget or the step.
+            let mut cursor = -(base + span.start - phase).rem_euclid(period);
+            let visible = span.end - span.start;
+            // Also bound work when tiny dashes round to identical f32 points.
+            // The first period can start in a gap or continue an existing run.
+            for _ in 0..max_dashes.saturating_add(2) {
+                if cursor >= visible {
+                    break;
+                }
+                let from = cursor.max(0.0);
+                let to = (cursor + on).min(visible);
+                let end = if to == visible {
+                    span.end
+                } else {
+                    span.start + to
+                };
+                if from < to && append(span.start + from, end) {
+                    return true;
+                }
+                let next = cursor + period;
+                if next <= cursor {
+                    break;
+                }
+                cursor = next;
+            }
+            false
+        },
+    );
+    if !run.is_empty() {
+        emit(&run);
+        emitted = true;
+    }
+    emitted
+}
+
+/// Base paint shared by a parent and side across all edge paint layers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ForkWingStyle<C> {
+    pub shared_color: Option<C>,
+    pub min_width: f32,
+    pub all_dimmed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForkWingAccumulator<C> {
+    wings: FxHashMap<(NodeId, HandlePosition), ForkWingStyle<C>>,
+}
+
+impl<C> Default for ForkWingAccumulator<C> {
+    fn default() -> Self {
+        Self {
+            wings: FxHashMap::default(),
+        }
+    }
+}
+
+impl<C: Copy + PartialEq> ForkWingAccumulator<C> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(
+        &mut self,
+        parent: NodeId,
+        side: HandlePosition,
+        color: C,
+        width: f32,
+        dimmed: bool,
+    ) {
+        self.wings
+            .entry((parent, side))
+            .and_modify(|wing| {
+                if wing.shared_color != Some(color) {
+                    wing.shared_color = None;
+                }
+                wing.min_width = wing.min_width.min(width);
+                wing.all_dimmed &= dimmed;
+            })
+            .or_insert(ForkWingStyle {
+                shared_color: Some(color),
+                min_width: width,
+                all_dimmed: dimmed,
+            });
+    }
+
+    pub fn record_edge_item(&mut self, item: &EdgePaintItem, color: C, width: f32) {
+        if item.has_fork_trunk {
+            self.record(
+                item.effective_source,
+                item.source_side,
+                color,
+                width,
+                item.emphasis == NodeEmphasis::Dimmed,
+            );
+        }
+    }
+
+    #[must_use]
+    pub fn resolve(
+        &self,
+        parent: NodeId,
+        side: HandlePosition,
+        fallback_color: C,
+        fallback_width: f32,
+    ) -> (C, f32, bool) {
+        match self.wings.get(&(parent, side)) {
+            Some(wing) => (
+                wing.shared_color.unwrap_or(fallback_color),
+                wing.min_width,
+                wing.all_dimmed,
+            ),
+            None => (fallback_color, fallback_width, false),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(x: f32) -> ViewPoint {
+        ViewPoint::new(x, 0.)
+    }
+
+    fn rect(x: f32, width: f32) -> ViewRect {
+        ViewRect::new(ViewPoint::new(x, -1.), ViewSize::new(width, 2.))
+    }
+
+    #[test]
+    fn clipping_excludes_tangencies_and_keeps_stationary_points() {
+        let clip = rect(0., 2.);
+        assert_eq!(
+            clip_segment_to_rect_f64(p(3.), p(-1.), clip),
+            Some((0.25, 0.75))
+        );
+        assert_eq!(clip_segment_to_rect_f64(p(1.), p(1.), clip), Some((0., 1.)));
+        for (a, b) in [
+            (p(-1.), p(0.)),
+            (p(-1.), p(-1.)),
+            (p(f32::NAN), p(1.)),
+            (ViewPoint::new(-1., 0.), ViewPoint::new(1., 2.)),
+        ] {
+            assert_eq!(clip_segment_to_rect_f64(a, b, clip), None);
+        }
+        let mut intervals = vec![(0., 1.)];
+        visible_segment_intervals_outside_rects_f64(
+            p(0.),
+            p(8.),
+            &[rect(4., 2.), rect(1., 4.), rect(0., -1.)],
+            &mut intervals,
+        );
+        assert_eq!(intervals, [(0., 0.125), (0.75, 1.)]);
+        visible_segment_intervals_outside_rects_f64(p(0.), p(0.), &[clip], &mut intervals);
+        assert!(intervals.is_empty());
+    }
+
+    #[test]
+    fn label_clearance_and_pattern_bounds() {
+        for (cap, margin) in [
+            (StrokeCap::Round, 11.),
+            (StrokeCap::Square, 11.),
+            (StrokeCap::Butt, 8.),
+        ] {
+            assert_eq!(knockout_margin_px(2., 3., 2., cap), margin);
+            assert_eq!(knockout_margin_px(0., f32::INFINITY, 2., cap), 0.);
+        }
+        let rects = [rect(1., 3.), rect(0., 0.), rect(f32::NAN, 2.)];
+        assert_eq!(expand_knockout_rects(&rects, -1.), [rects[0]]);
+        assert_eq!(
+            expand_knockout_rects(&rects, 2.),
+            [ViewRect::new(
+                ViewPoint::new(-1., -3.),
+                ViewSize::new(7., 6.)
+            )]
+        );
+        assert_eq!(sanitize_dash_pattern((0.01, f32::MAX)), Some((1., 4096.)));
+        assert_eq!(
+            sanitize_dash_pattern_min((0.01, 0.5), 0.25),
+            Some((0.25, 0.5))
+        );
+        for bad in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(sanitize_dash_pattern((bad, 1.)), None);
+            assert_eq!(sanitize_dash_pattern((1., bad)), None);
+            assert_eq!(sanitize_dash_pattern_min((1., 1.), bad), None);
+        }
+    }
+
+    #[test]
+    fn long_prefix_keeps_subpixel_holes_and_forward_phase() {
+        let prefix = 33_554_432.0;
+        let segments = [(p(-prefix), p(0.), f64::from(prefix)), (p(0.), p(20.), 20.)];
+        let prefix = f64::from(prefix);
+        let mut runs = Vec::new();
+        assert!(walk_visible_stroke_runs(
+            &segments,
+            prefix + 0.125..prefix + 13.,
+            rect(0., 16.),
+            &[rect(0.25, 0.5)],
+            Some((6., 4.)),
+            2.,
+            3,
+            |run| runs.push(run.to_vec()),
+        ));
+        assert_eq!(runs.len(), 3);
+        for (run, expected) in runs.iter().zip([[0.125, 0.25], [0.75, 6.], [10., 13.]]) {
+            assert_eq!(run.len(), 2);
+            for (sample, x) in run.iter().zip(expected) {
+                assert_eq!(sample.point, p(x));
+                assert_eq!(sample.distance_px, prefix + f64::from(x));
+            }
+        }
+    }
+
+    #[test]
+    fn huge_single_segment_steps_only_visible_ink() {
+        let segments = [(p(-268_435_456.), p(1_000_003.), 269_435_459.)];
+        let mut count = 0;
+        assert!(walk_visible_stroke_runs(
+            &segments,
+            0.0..f64::INFINITY,
+            rect(0., 20.),
+            &[rect(4.25, 0.5)],
+            Some((1., 1.)),
+            0.,
+            20,
+            |run| {
+                let (a, b) = (run[0].point.x, run[1].point.x);
+                assert!(a >= -0.0001 && b <= 20.0001);
+                assert!(b <= 4.2501 || a >= 4.7499);
+                assert!(
+                    (a - [0., 2., 4., 4.75, 6., 8., 10., 12., 14., 16., 18.][count]).abs() < 0.0001
+                );
+                count += 1;
+            }
+        ));
+        assert_eq!(count, 11);
+    }
+
+    #[test]
+    fn solid_trims_preserve_vertices_but_never_connect_jumps() {
+        let segments = [
+            (p(0.), p(4.), 4.),
+            (p(4.), p(10.), 6.),
+            (p(20.), p(24.), 4.),
+        ];
+        let mut runs = Vec::new();
+        assert!(walk_visible_stroke_runs(
+            &segments,
+            2.0..13.,
+            rect(0., 30.),
+            &[],
+            None,
+            0.,
+            0,
+            |run| {
+                runs.push(
+                    run.iter()
+                        .map(|s| (s.point.x, s.distance_px))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        ));
+        assert_eq!(
+            runs,
+            [
+                vec![(2., 2.), (4., 4.), (10., 10.)],
+                vec![(20., 10.), (23., 13.)]
+            ]
+        );
+        assert!(segments_intersect_rect(
+            &segments,
+            2.0..13.,
+            rect(3., 1.),
+            &[]
+        ));
+        assert!(!segments_intersect_rect(
+            &segments,
+            2.0..13.,
+            rect(3., 1.),
+            &[rect(2., 2.)]
+        ));
+        assert!(!segments_intersect_rect(
+            &segments,
+            2.0..13.,
+            rect(23., 1.),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn subpixel_dashes_that_round_to_one_point_do_bounded_work() {
+        assert!(!walk_visible_stroke_runs(
+            &[(p(1e9), p(1e9 + 128.), 128.)],
+            0.0..128.,
+            rect(1e9, 128.),
+            &[],
+            Some((1e-20, 1e-20)),
+            0.,
+            4,
+            |_| panic!()
+        ));
+    }
+
+    #[test]
+    fn budget_caps_visible_dashes_across_holes_and_preserves_the_last_corner() {
+        let mut count = 0;
+        assert!(walk_visible_stroke_runs(
+            &[(p(0.), p(1e6), 1e6)],
+            0.0..1e6,
+            rect(0., 1e6),
+            &[rect(20., 5.)],
+            Some((0.25, 0.25)),
+            0.,
+            MAX_VISIBLE_DASHES,
+            |run| {
+                assert_eq!(run.len(), 2);
+                count += 1;
+            }
+        ));
+        assert_eq!(count, MAX_VISIBLE_DASHES);
+        let corner = [(p(0.), p(2.), 2.), (p(2.), ViewPoint::new(2., 8.), 8.)];
+        let clip = ViewRect::new(p(0.), ViewSize::new(10., 10.));
+        assert!(walk_visible_stroke_runs(
+            &corner,
+            0.0..10.,
+            clip,
+            &[],
+            Some((4., 2.)),
+            0.,
+            1,
+            |run| {
+                assert_eq!(run.len(), 3);
+                assert_eq!(run[2].point, ViewPoint::new(2., 2.));
+            }
+        ));
+        for (extent, budget) in [(0.0..10., 0), (4.0..6., 1), (5.0..5., 1)] {
+            assert!(!walk_visible_stroke_runs(
+                &corner,
+                extent,
+                clip,
+                &[],
+                Some((4., 2.)),
+                0.,
+                budget,
+                |_| panic!()
+            ));
+        }
+    }
+
+    #[test]
+    fn wing_color_requires_consensus_and_width_is_independent_of_dimming() {
+        let parent = NodeId::from_u64(1);
+        let side = HandlePosition::Right;
+        let mut wings = ForkWingAccumulator::new();
+        wings.record(parent, side, 7, 4., true);
+        wings.record(parent, side, 7, 2., true);
+        assert_eq!(wings.resolve(parent, side, 9, 3.), (7, 2., true));
+        wings.record(parent, side, 8, 5., false);
+        wings.record(parent, side, 7, 3., true);
+        assert_eq!(wings.resolve(parent, side, 9, 3.), (9, 2., false));
+        assert_eq!(
+            wings.resolve(parent, HandlePosition::Left, 9, 3.),
+            (9, 3., false)
+        );
+    }
+
+    #[test]
+    fn fork_edges_use_effective_parent_and_skip_unshared_edges() {
+        let parent = NodeId::from_u64(1);
+        let child = NodeId::from_u64(2);
+        let side = HandlePosition::Top;
+        let mut item = EdgePaintItem {
+            has_fork_trunk: false,
+            view_edge: crate::ViewEdgeId::Structural(child),
+            source: NodeId::from_u64(3),
+            target: child,
+            effective_source: parent,
+            effective_target: child,
+            branch_depth: 1,
+            root_branch: None,
+            source_side: side,
+            kind: crate::EdgeKind::Structural,
+            proxied: true,
+            selected: false,
+            hovered: false,
+            emphasis: NodeEmphasis::Dimmed,
+            source_marker: crate::EdgeMarkerKind::None,
+            target_marker: crate::EdgeMarkerKind::None,
+            target_marker_backoff_px: 0.,
+            path: crate::EdgePathRef::Structural(child),
+        };
+        let mut wings = ForkWingAccumulator::new();
+        wings.record_edge_item(&item, 1, 1.);
+        item.has_fork_trunk = true;
+        wings.record_edge_item(&item, 2, 2.);
+        assert_eq!(wings.resolve(parent, side, 3, 3.), (2, 2., true));
+        assert_eq!(wings.resolve(item.source, side, 3, 3.), (3, 3., false));
+    }
+}

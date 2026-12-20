@@ -1,0 +1,201 @@
+//! Adaptive screen-space grid layers and world-aligned tick positions.
+
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GridStyle {
+    None,
+    #[default]
+    Dots,
+    Lines,
+    Cross,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct GridOctave {
+    pub step_px: f32,
+    pub alpha: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct GridTick {
+    pub pos_px: f32,
+    pub is_major: bool,
+}
+
+/// Fine and coarse layers, in paint order. The coarse layer becomes the fine
+/// layer at the next zoom threshold, including its major tick indices.
+#[must_use]
+pub fn compute_grid_octaves(
+    base_spacing: f32,
+    zoom: f32,
+    legacy_clamp: bool,
+    fade_at_low_zoom: bool,
+) -> Option<[GridOctave; 2]> {
+    if !base_spacing.is_finite() || base_spacing <= 0.0 {
+        return None;
+    }
+    let spacing = if legacy_clamp {
+        base_spacing.max(8.0)
+    } else {
+        base_spacing
+    };
+    let mut step = spacing * zoom;
+    if !step.is_finite() || step <= 0.0 {
+        return None;
+    }
+    while step < 14.0 {
+        step *= 2.0;
+    }
+    if legacy_clamp {
+        while step > 96.0 {
+            step *= 0.5;
+        }
+    }
+    let blend = if fade_at_low_zoom {
+        let t = ((28.0 - step) / 14.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        0.0
+    };
+    Some([
+        GridOctave {
+            step_px: step,
+            alpha: 1.0 - blend,
+        },
+        GridOctave {
+            step_px: step * 2.0,
+            alpha: blend,
+        },
+    ])
+}
+
+/// Cloneable so a renderer can reuse the same axis for every row or column.
+#[derive(Debug, Clone)]
+pub struct GridAxisTicks {
+    indices: Range<usize>,
+    first: f64,
+    start: f64,
+    step: f64,
+    origin: f32,
+    major_every: Option<f64>,
+}
+
+impl Iterator for GridAxisTicks {
+    type Item = GridTick;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = self.indices.next()? as f64;
+        Some(GridTick {
+            pos_px: self.origin + (self.start + self.step * i) as f32,
+            is_major: self
+                .major_every
+                .is_some_and(|n| (self.first + i).rem_euclid(n) == 0.0),
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+}
+
+/// Ticks in the half-open local extent, translated by `origin_offset_px` for painting.
+/// A zero major interval disables major ticks.
+#[must_use]
+pub fn grid_axis_ticks(
+    pan_canvas: f32,
+    zoom: f32,
+    origin_offset_px: f32,
+    extent_px: f32,
+    step_px: f32,
+    major_every: Option<u32>,
+) -> GridAxisTicks {
+    let offset = f64::from(pan_canvas) * f64::from(zoom);
+    let step = f64::from(step_px);
+    let valid = offset.is_finite()
+        && origin_offset_px.is_finite()
+        && extent_px.is_finite()
+        && extent_px > 0.0
+        && step.is_finite()
+        && step > 0.0;
+    let start = offset.rem_euclid(step);
+    let count = if valid {
+        ((f64::from(extent_px) - start) / step).ceil() as usize
+    } else {
+        0
+    };
+    GridAxisTicks {
+        indices: 0..count,
+        first: -(offset / step).floor(),
+        start,
+        step,
+        origin: origin_offset_px,
+        major_every: major_every.filter(|&n| n > 0).map(f64::from),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoothstep_crossfades_at_the_octave_boundary() {
+        for (spacing, blend) in [(14., 1.), (17.5, 0.84375), (21., 0.5), (28., 0.)] {
+            let [fine, coarse] = compute_grid_octaves(spacing, 1., false, true).unwrap();
+            assert_eq!((fine.step_px, coarse.step_px), (spacing, spacing * 2.));
+            assert_eq!((fine.alpha, coarse.alpha), (1. - blend, blend));
+        }
+        let [fine, _] = compute_grid_octaves(13.999, 1., false, true).unwrap();
+        assert!((fine.step_px - 28.).abs() < 0.003 && fine.alpha > 0.999);
+    }
+
+    #[test]
+    fn legacy_clamps_before_and_after_zoom() {
+        for (spacing, zoom, legacy, expected) in [
+            (3., 2., true, 16.),
+            (3., 2., false, 24.),
+            (96., 4., true, 96.),
+            (96., 4., false, 384.),
+        ] {
+            let [fine, coarse] = compute_grid_octaves(spacing, zoom, legacy, false).unwrap();
+            assert_eq!((fine.step_px, fine.alpha, coarse.alpha), (expected, 1., 0.));
+        }
+    }
+
+    #[test]
+    fn signed_indices_survive_translation_and_negative_pan() {
+        for (pan, expected) in [
+            (-12.5, [true, false, false, true]),
+            (12.5, [false, false, true, false]),
+        ] {
+            let ticks = grid_axis_ticks(pan, 2., 7., 45., 10., Some(3));
+            assert_eq!(
+                ticks.clone().map(|t| t.pos_px).collect::<Vec<_>>(),
+                [12., 22., 32., 42.]
+            );
+            assert_eq!(ticks.map(|t| t.is_major).collect::<Vec<_>>(), expected);
+        }
+        assert!(
+            !grid_axis_ticks(0., 1., 0., 1., 1., Some(0))
+                .next()
+                .unwrap()
+                .is_major
+        );
+        assert!(grid_axis_ticks(7., 1., 0., 5., 10., None).next().is_none());
+    }
+
+    #[test]
+    fn invalid_grid_inputs_yield_no_marks() {
+        for value in [f32::NAN, f32::INFINITY, -1., 0.] {
+            assert!(compute_grid_octaves(value, 1., true, true).is_none());
+            assert!(compute_grid_octaves(8., value, true, true).is_none());
+            assert_eq!(grid_axis_ticks(0., 1., 0., 10., value, None).next(), None);
+            assert_eq!(grid_axis_ticks(0., 1., 0., value, 10., None).next(), None);
+        }
+    }
+}
