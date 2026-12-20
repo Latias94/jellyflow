@@ -17,11 +17,11 @@ pub use jellyflow::{
     ViewportSettled, WheelSource,
 };
 pub use node::{
-    CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler, EdgeHalo,
-    EdgeHoverActionContext, EdgeLabelContext, EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver,
-    EdgeStyleTarget, FlowCanvasCallbacks, LabelSizeResolver, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapStyleResolver, NodeAdornment, NodeAdornmentContext, NodeAdornments,
-    NodeHoverChromeContext, NodeRenderContext, NodeRenderer, ScreenOverlay,
+    CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler, DropPreviewContext,
+    DropPreviewPainter, EdgeHalo, EdgeHoverActionContext, EdgeLabelContext, EdgeSpliceResolver,
+    EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks, LabelSizeResolver,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapStyleResolver, NodeAdornment, NodeAdornmentContext,
+    NodeAdornments, NodeHoverChromeContext, NodeRenderContext, NodeRenderer, ScreenOverlay,
     SelectionOverlayContext,
 };
 pub use theme::{

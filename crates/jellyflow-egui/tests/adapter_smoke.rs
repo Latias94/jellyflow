@@ -1,4 +1,5 @@
 mod mindmap;
+mod parity;
 mod styling;
 
 use egui::{
@@ -3912,18 +3913,30 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
             .iter()
             .any(|vertex| vertex.color == Color32::GREEN)
     );
-    assert_eq!(glow.calc_bounds().height(), 22.0);
-    // Source Circle (radius 7.6) and target ArrowClosed (trim 13.6) shorten the painted shaft
-    // cleanly into each marker's base while preserving the gradient colors and marker endpoints.
-    for (color, expected) in [
-        (Color32::RED, pos2(157.6, 156.0)),
-        (Color32::BLUE, pos2(306.4, 152.0)),
-    ] {
+    // Both trims and marker chords consume part of the original 200-point gradient.
+    let interval = jellyflow::resolve_edge_stroke_interval(
+        200.,
+        10.,
+        20.,
+        1.,
+        2.,
+        EdgeMarkerKind::Circle,
+        EdgeMarkerKind::ArrowClosed,
+    )
+    .unwrap();
+    let radius = |d| 6. - 4. * interval.progress(d) as f32;
+    assert!((glow.calc_bounds().height() - (radius(interval.shaft.start) + 5.) * 2.).abs() < 0.001);
+    for d in [interval.shaft.start, interval.shaft.end] {
+        let t = interval.progress(d) as f32;
+        let color: Color32 = (egui::Rgba::from(Color32::RED) * (1. - t)
+            + egui::Rgba::from(Color32::BLUE) * t)
+            .into();
+        let expected = pos2(140. + d as f32, 150. + radius(d));
         assert!(
             stroke
                 .vertices
                 .iter()
-                .any(|vertex| vertex.color == color && vertex.pos.distance(expected) < 0.05)
+                .any(|v| v.color == color && v.pos.distance(expected) < 0.001)
         );
     }
     assert_point(source.center, pos2(157.6, 150.0));
@@ -3952,7 +3965,12 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
         }
         rect
     };
-    assert_eq!(core_bounds(mesh).x_range(), egui::Rangef::new(144.0, 322.0));
+    assert_eq!(core_bounds(mesh).x_range(), egui::Rangef::new(144.2, 322.4));
+    let marked = style.with_target_marker(EdgeMarkerKind::Circle);
+    let unit_scale = draw(0.12, marked.with_marker_scale(1.));
+    for invalid in [f32::NAN, f32::INFINITY, -2., 0.] {
+        assert_eq!(draw(0.13, marked.with_marker_scale(invalid)), unit_scale);
+    }
     let unmarked = EdgeStyle::default().with_target_marker(EdgeMarkerKind::None);
     for invalid in [f32::NAN, f32::INFINITY, -2.0, 0.0] {
         let uniform = draw(0.15, unmarked.with_taper(8.0, invalid));

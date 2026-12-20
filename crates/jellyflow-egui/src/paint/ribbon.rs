@@ -21,7 +21,7 @@ pub(super) fn paint(
     clip: Rect,
     segments: &[(ViewPoint, ViewPoint, f64)],
     ink: &Ink,
-    extent: std::ops::Range<f64>,
+    interval: &jellyflow::EdgeStrokeInterval,
     phase: f64,
     labels: &[ViewRect],
     origin: Pos2,
@@ -55,15 +55,13 @@ pub(super) fn paint(
         }
     }
     let clip = screen_clip(clip);
-    let length = extent.end - extent.start;
-    // The egui pattern starts at the trimmed shaft, while core distances start at the path origin.
     let emitted = walk_visible_stroke_runs(
         segments,
-        extent.clone(),
+        interval.shaft.clone(),
         clip,
         &holes,
         ink.dash,
-        extent.start + phase,
+        phase,
         MAX_VISIBLE_DASHES,
         |samples| {
             run.clear();
@@ -75,10 +73,10 @@ pub(super) fn paint(
                 {
                     continue;
                 }
-                let t = ((sample.distance_px - extent.start) / length).clamp(0., 1.) as f32;
+                let t = interval.progress(sample.distance_px) as f32;
                 run.push(Stop {
                     pos,
-                    radius: 0.5 * egui::lerp(ink.width..=ink.end_width, t),
+                    radius: 0.5 * (ink.width + (ink.end_width - ink.width) * t),
                     color: blend(ink.start, ink.end, t),
                 });
             }
@@ -99,7 +97,7 @@ pub(super) fn paint(
     emitted
         || (ink.style.animated
             && ink.dash.is_some()
-            && segments_intersect_rect(segments, extent, clip, &holes))
+            && segments_intersect_rect(segments, interval.shaft.clone(), clip, &holes))
 }
 
 const AA: f32 = 0.65;
@@ -469,7 +467,7 @@ mod tests {
             clip,
             &segments,
             ink,
-            0.0..total,
+            &super::super::tests::untrimmed(total),
             0.,
             &[],
             Pos2::ZERO,
@@ -478,27 +476,36 @@ mod tests {
     }
 
     #[test]
-    fn forward_dash_phase_starts_at_the_trimmed_shaft_and_keeps_gaps_animated() {
+    fn forward_dash_phase_starts_at_the_path_origin_and_keeps_gaps_animated() {
         let mut ink = ink();
         ink.dash = Some(jellyflow::DEFAULT_ANIMATED_DASH_PATTERN);
         ink.style = ink.style.with_animated(1.);
         let segments = [super::super::stroke_segment(Pos2::ZERO, pos2(40., 0.))];
-        let render = |end| {
+        let render = |start, end| {
             let mut shapes = Vec::new();
             assert!(paint(
                 &mut shapes,
                 Rect::EVERYTHING,
                 &segments,
                 &ink,
-                5.0..end,
+                &jellyflow::resolve_edge_stroke_interval(
+                    40.,
+                    start,
+                    40. - end,
+                    1.,
+                    1.,
+                    EdgeMarkerKind::None,
+                    EdgeMarkerKind::None
+                )
+                .unwrap(),
                 3.,
                 &[],
                 Pos2::ZERO
             ));
             shapes
         };
-        assert!(render(7.).is_empty());
-        let shapes = render(21.);
+        assert!(render(12., 16.).is_empty());
+        let shapes = render(5., 21.);
         let [Shape::Mesh(mesh)] = shapes.as_slice() else {
             panic!()
         };
@@ -508,7 +515,7 @@ mod tests {
             .filter(|v| v.color == ink.start)
             .map(|v| v.pos.x)
             .collect();
-        assert_eq!(xs, [8., 8., 16., 16.]);
+        assert_eq!(xs, [5., 5., 11., 11., 17., 17., 21., 21.]);
     }
 
     #[test]

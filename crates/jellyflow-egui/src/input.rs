@@ -437,6 +437,15 @@ impl NativeInput {
         }
     }
 
+    /// Core already cancelled the gesture. A delayed cancel must not reach a new drag.
+    pub fn reset_after_gesture_cancel(&mut self) {
+        self.external = None;
+        self.drag_session = ExternalDragSession::new();
+        self.pending_drag_cancel = None;
+        self.captured_minimap = false;
+        // Keep last_capture until handle can release the egui drag using its Response.
+    }
+
     pub fn active_external_drag(&self) -> Option<&ExternalDragPayload> {
         self.external.as_ref()
     }
@@ -1063,7 +1072,22 @@ impl NativeInput {
         let held = frame.response.ctx.input(|i| i.pointer.primary_down());
         let context = self.context_at_focus(frame);
         let pos = release.or_else(|| pointer.filter(|_| held).map(|pos| (pos, mods)));
-        if let Some((pos, mods)) = pos.filter(|&(pos, _)| frame.inside_layer(pos)) {
+        // Leave the core drag while over native chrome. Its widgets must remain
+        // mounted until release, and a blocked release cannot fall back to a canvas drop.
+        if let Some((pos, mods)) = pos.filter(|&(pos, _)| {
+            frame.inside_layer(pos)
+                && !frame.engine.hit_plan().is_some_and(|plan| {
+                    matches!(
+                        plan.pick_detail(
+                            frame.engine.view(),
+                            frame.target,
+                            frame.projection.local(pos)
+                        )
+                        .part,
+                        jellyflow::CanvasPart::Overlay(_)
+                    )
+                })
+        }) {
             let sample = frame.sample(pos, PointerButton::Left, mods);
             let document = frame.target.document_key();
             if release.is_some() {
