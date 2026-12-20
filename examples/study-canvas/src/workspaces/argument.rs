@@ -201,7 +201,36 @@ fn header(graph: &Document, p: &mut Painter<'_>) {
     }
 }
 
-pub(super) fn hud() -> [Div; 2] {
+pub(super) fn panels(size: ViewSize) -> Vec<ViewRect> {
+    if size.width < 320. || size.height < 74. {
+        return vec![];
+    }
+    let width = ((size.width - 44.) * 0.5).min(288.);
+    [16., size.width - width - 16.]
+        .map(|x| {
+            ViewRect::new(
+                ViewPoint::new(x, size.height - 74.),
+                ViewSize::new(width, 60.),
+            )
+        })
+        .into()
+}
+
+#[test]
+fn hud_panels_share_the_available_width() {
+    for width in [300., 320., 512., 619., 620., 900.] {
+        let rects = panels(ViewSize::new(width, 420.));
+        if width < 320. {
+            assert!(rects.is_empty());
+            continue;
+        }
+        assert_eq!(rects.len(), 2);
+        assert!(!rects[0].intersects(rects[1]));
+        assert_eq!(rects[1].origin.x + rects[1].size.width, width - 16.);
+    }
+}
+
+pub(super) fn hud(size: ViewSize) -> impl Iterator<Item = Div> {
     [
         (
             "Source Excerpt Stream",
@@ -214,13 +243,15 @@ pub(super) fn hud() -> [Div; 2] {
             TEAL,
         ),
     ]
-    .map(|(name, detail, c)| {
+    .into_iter()
+    .zip(panels(size))
+    .map(|((name, detail, c), rect)| {
         div()
             .absolute()
-            .bottom(px(14.))
-            .when_else(c == BLUE, |d| d.left(px(16.)), |d| d.right(px(16.)))
-            .w(px(288.))
-            .h(px(60.))
+            .top(px(rect.origin.y))
+            .left(px(rect.origin.x))
+            .w(px(rect.size.width))
+            .h(px(rect.size.height))
             .occlude()
             .flex()
             .flex_col()
@@ -234,7 +265,7 @@ pub(super) fn hud() -> [Div; 2] {
             .text_size(px(13.))
             .line_height(px(19.))
             .text_color(rgb(c))
-            .child(div().font_weight(FontWeight::BOLD).child(name))
-            .child(div().text_color(rgb(MUTED)).child(detail))
+            .child(div().truncate().font_weight(FontWeight::BOLD).child(name))
+            .child(div().truncate().text_color(rgb(MUTED)).child(detail))
     })
 }

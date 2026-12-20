@@ -122,7 +122,8 @@ pub(super) fn build() -> Scene {
                 let ratio = if a == 0 { 0.8 } else { 0.2 };
                 link.source_anchor = EdgeAnchor::side_at(Right, ratio);
                 link.target_anchor = EdgeAnchor::side_at(Left, 1. - ratio);
-                link.label_placement = EdgeLabelPlacement::along_path(0.24);
+                link.label_placement =
+                    EdgeLabelPlacement::along_path(if a == 2 { 0.28 } else { 0.24 });
             }
             (0, 2) => link.target_anchor = EdgeAnchor::side_at(Top, 0.56),
             (1, 3) => {

@@ -1,7 +1,10 @@
 //! A variable-height extraction tree. Only branch_parent defines the teaching order.
 use super::*;
+use gpui_kit::Focusable as _;
 use gpui_kit::base::input::{Textarea, TextareaState};
-use jellyflow::{BranchAttachment, BranchLayoutMode, StructuralConnectorMode};
+use jellyflow::{
+    BranchAttachment, BranchLayoutMode, DocumentKey, GraphSource, StructuralConnectorMode,
+};
 use jellyflow_layout::{LayoutAlgorithm, LayoutScratch, TreeMode, TreeOptions};
 use jellyflow_mindmap::{MindmapPolicy, compact_view_for_fold};
 
@@ -142,11 +145,68 @@ pub(super) fn letter_grid(z: f32) -> Div {
 pub(super) struct Editor<T = Entity<TextareaState>> {
     pub node: NodeId,
     pub input: T,
+    document: DocumentKey,
+    baseline: String,
+}
+
+impl<T> Editor<T> {
+    fn new(store: &Store, node: NodeId, input: T) -> Self {
+        Self {
+            node,
+            input,
+            document: store.document_key(),
+            baseline: store.graph().nodes[&node].data.body.clone(),
+        }
+    }
+
+    fn conflicted(&self, store: &Store) -> bool {
+        self.document != store.document_key()
+            || store
+                .graph()
+                .nodes
+                .get(&self.node)
+                .is_none_or(|n| n.data.body != self.baseline)
+    }
+
+    fn save(&self, store: &mut Store, value: String, overwrite: bool) -> bool {
+        if self.document != store.document_key() || (!overwrite && self.conflicted(store)) {
+            return false;
+        }
+        let Some(node) = store.graph().nodes.get(&self.node) else {
+            return false;
+        };
+        node.data.body == value
+            || store
+                .update_node_data(self.node, |card| card.body = value)
+                .is_ok()
+    }
+}
+
+pub(super) fn edit_target(
+    graph: &Document,
+    selection: &jellyflow::Selection,
+    review: Option<NodeId>,
+    report: Option<NodeId>,
+) -> Option<NodeId> {
+    selection
+        .nodes
+        .iter()
+        .copied()
+        .chain(review)
+        .chain(report)
+        .find(|id| {
+            graph
+                .nodes
+                .get(id)
+                .is_some_and(|n| n.data.face == Face::Letters)
+        })
 }
 
 fn discard_missing<T>(editor: &mut Option<Editor<T>>, store: &Store) -> bool {
     editor
-        .take_if(|e| !store.graph().nodes.contains_key(&e.node))
+        .take_if(|e| {
+            e.document != store.document_key() || !store.graph().nodes.contains_key(&e.node)
+        })
         .is_some()
 }
 
@@ -156,21 +216,9 @@ pub(super) fn reconcile_editor(
     cx: &mut Context<Research>,
 ) {
     if discard_missing(&mut this.editor, this.store.read(cx)) {
-        this.canvas
-            .update(cx, |canvas, cx| canvas.end_edit(window, cx));
-        cx.notify();
+        window.focus(&this.canvas.read(cx).focus_handle(cx), cx);
     }
-}
-
-fn save_excerpt(store: &mut Store, node: NodeId, value: String) -> bool {
-    store
-        .graph()
-        .nodes
-        .get(&node)
-        .is_some_and(|n| n.data.body != value)
-        && store
-            .update_node_data(node, |card| card.body = value)
-            .is_ok()
+    cx.notify();
 }
 
 pub(super) fn edit(
@@ -195,34 +243,65 @@ pub(super) fn edit(
         input.set_value(value, window, cx);
         input.focus(window, cx);
     });
-    this.canvas
-        .update(cx, |canvas, cx| canvas.set_editing_node(Some(id), cx));
-    this.editor = Some(Editor { node: id, input });
+    // This is a sidebar draft. Registering it as an inline canvas editor would
+    // intercept Escape and Undo even after focus returns to the canvas.
+    this.editor = Some(Editor::new(this.store.read(cx), id, input));
     cx.notify();
 }
-pub(super) fn finish(
+pub(super) fn close(this: &mut Research, window: &mut Window, cx: &mut Context<Research>) {
+    this.editor = None;
+    window.focus(&this.canvas.read(cx).focus_handle(cx), cx);
+    cx.notify();
+}
+pub(super) fn save_draft(
     this: &mut Research,
-    save: bool,
+    overwrite: bool,
     window: &mut Window,
     cx: &mut Context<Research>,
 ) {
-    let Some(Editor { node, input }) = this.editor.take() else {
-        return;
-    };
-    if save {
-        let value = input.read(cx).value().to_string();
-        this.store.update(cx, |store, cx| {
-            if save_excerpt(store, node, value) {
-                cx.notify();
-            }
-        });
+    let Some(editor) = &this.editor else { return };
+    let value = editor.input.read(cx).value().to_string();
+    if this.store.update(cx, |store, cx| {
+        let saved = editor.save(store, value, overwrite);
+        if saved {
+            cx.notify();
+        }
+        saved
+    }) {
+        close(this, window, cx);
+    } else {
+        cx.notify();
     }
-    this.canvas
-        .update(cx, |canvas, cx| canvas.end_edit(window, cx));
-    cx.notify();
 }
+
 #[test]
-fn undo_duplicate_discards_editor_and_ignores_late_save() {
+fn draft_detects_undo_redo_and_document_replacement() {
+    let mut store = Store::new(build().graph);
+    let id = store
+        .graph()
+        .nodes
+        .values()
+        .find(|n| n.data.face == Face::Letters)
+        .unwrap()
+        .id;
+    store
+        .update_node_data(id, |c| c.body = "changed".into())
+        .unwrap();
+    let draft = Editor::new(&store, id, "draft");
+    assert!(store.undo());
+    let undone = Editor::new(&store, id, "another draft");
+    assert!(!draft.save(&mut store, draft.input.into(), false));
+    assert!(store.redo());
+    assert!(!undone.save(&mut store, undone.input.into(), false));
+    assert_eq!(store.graph().nodes[&id].data.body, "changed");
+    let mut other = Store::new(store.graph().clone());
+    assert!(!draft.save(&mut other, draft.input.into(), true));
+    assert!(undone.save(&mut store, undone.input.into(), true));
+    assert_eq!(store.graph().nodes[&id].data.body, undone.input);
+}
+
+#[test]
+fn f2_targets_selected_duplicate_and_undo_discards_its_editor() {
     let mut store = Store::new(build().graph);
     let original = store
         .graph()
@@ -235,15 +314,32 @@ fn undo_duplicate_discards_editor_and_ignores_late_save() {
         .duplicate_nodes([original], CanvasPoint::new(10., 10.))
         .unwrap();
     let node = copies[0];
-    let mut editor = Some(Editor {
-        node,
-        input: String::from("draft"),
-    });
+    let mut selection = jellyflow::Selection::default();
+    selection.nodes.insert(node);
+    assert_eq!(
+        edit_target(store.graph(), &selection, Some(original), Some(original)),
+        Some(node)
+    );
+    assert_eq!(
+        edit_target(
+            store.graph(),
+            &Default::default(),
+            Some(node),
+            Some(original)
+        ),
+        Some(node)
+    );
+    assert_eq!(
+        edit_target(store.graph(), &Default::default(), None, Some(original)),
+        Some(original)
+    );
+    let late = Editor::new(&store, node, "late save");
+    let mut editor = Some(Editor::new(&store, node, "draft"));
     assert!(!discard_missing(&mut editor, &store));
     assert!(store.undo());
     assert!(discard_missing(&mut editor, &store));
     assert!(editor.is_none());
-    assert!(!save_excerpt(&mut store, node, "late save".into()));
+    assert!(!late.save(&mut store, late.input.into(), true));
     assert!(store.can_redo());
 }
 
@@ -357,19 +453,19 @@ pub(super) fn outline(this: &Research, cx: &mut Context<Research>) -> Div {
         )
         .child(heading("ACTIVE REVIEW"))
         .when_some(this.editor.as_ref(), |d, editor| {
-            d.child(Textarea::new(&editor.input)).child(
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(
-                        button("Save", true)
-                            .on_click(cx.listener(|this, _, w, cx| finish(this, true, w, cx))),
+            let conflict = editor.conflicted(this.store.read(cx));
+            let save = button(if conflict { "Overwrite" } else { "Save" }, true)
+                .on_click(cx.listener(move |this, _, w, cx| save_draft(this, conflict, w, cx)));
+            let cancel = button("Cancel", false)
+                .on_click(cx.listener(|this, _, w, cx| close(this, w, cx)));
+            d.child(Textarea::new(&editor.input))
+                .when(conflict, |d| {
+                    d.child(
+                        div().text_size(px(12.)).text_color(rgb(ROSE))
+                            .child("The excerpt changed. Overwrite it with your draft or cancel to keep the current text."),
                     )
-                    .child(
-                        button("Cancel", false)
-                            .on_click(cx.listener(|this, _, w, cx| finish(this, false, w, cx))),
-                    ),
-            )
+                })
+                .child(div().flex().gap(px(6.)).child(save).child(cancel))
         })
         .when_some(review.filter(|_| this.editor.is_none()), |d, n| {
             d.when(n.data.face == Face::Letters, |d| {

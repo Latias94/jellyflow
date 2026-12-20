@@ -1,6 +1,7 @@
 //! Horizontal tracks share one year axis. The epoch grid is a world layer,
 //! independent of citation routing and the cards' container membership.
 use super::*;
+use jellyflow::{CanvasEngine, ViewportTransform};
 const ERAS: [(f32, f32, &str); 4] = [
     (0., 330., "[2012–2014]"),
     (330., 706., "[2015–2017]"),
@@ -27,8 +28,10 @@ pub(super) fn build() -> Scene {
     })
     .collect();
     let mut add = |lane: usize, x: f32, w: f32, card: Card| {
+        // T2 carries its caption below the cards, the other lanes above them.
+        let offset = if lane == 1 { 44. } else { 56. };
         g.add_node(
-            card.at(rect(x, lane as f32 * PITCH + 56., w, 108.))
+            card.at(rect(x, lane as f32 * PITCH + offset, w, 108.))
                 .with_container(lanes[lane]),
         )
     };
@@ -245,8 +248,78 @@ pub(super) fn next(era: Option<usize>, right: bool) -> usize {
         era.map_or(ERAS.len() - 1, |i| i.saturating_sub(1))
     }
 }
-fn activate(this: &mut Research, index: usize, window: &mut Window, cx: &mut Context<Research>) {
-    this.era = Some(index);
+pub(super) fn camera_era(engine: &CanvasEngine, size: ViewSize) -> Option<usize> {
+    let x = engine
+        .safe_viewport_rect(size)
+        .center()?
+        .to_canvas_point(engine.viewport_destination())?
+        .x;
+    Some(
+        ERAS.partition_point(|&(_, end, _)| end <= x)
+            .min(ERAS.len() - 1),
+    )
+}
+
+fn preview(engine: &mut CanvasEngine, size: ViewSize, index: usize) {
+    let Some(anchor) = engine.safe_viewport_rect(size).center() else {
+        return;
+    };
+    let mut target = engine.viewport();
+    target.pan = CanvasPoint::new(anchor.x / target.zoom, anchor.y / target.zoom) - center(index);
+    engine.set_viewport(target);
+}
+
+fn finish_scrub(engine: &mut CanvasEngine, start: ViewportTransform, commit: bool) {
+    let end = engine.viewport();
+    // Rebase inside one update so only the final move enters navigation history.
+    engine.set_viewport(start);
+    if commit {
+        engine.navigate_to(end, None);
+    }
+}
+
+fn scrub(this: &mut Research, index: usize, cx: &mut Context<Research>) {
+    this.canvas.update(cx, |canvas, cx| {
+        this.scrub_start.get_or_insert_with(|| canvas.viewport());
+        preview(&mut canvas.engine_mut(), canvas.viewport_size(), index);
+        cx.notify();
+    });
+    cx.notify();
+}
+
+fn finish(this: &mut Research, commit: bool, cx: &mut Context<Research>) {
+    if let Some(start) = this.scrub_start.take() {
+        this.canvas.update(cx, |canvas, cx| {
+            finish_scrub(&mut canvas.engine_mut(), start, commit);
+            cx.notify();
+        });
+        cx.notify();
+    }
+}
+
+pub(super) fn step(
+    this: &mut Research,
+    key: &gpui_kit::Keystroke,
+    window: &mut Window,
+    cx: &mut Context<Research>,
+) -> bool {
+    if this.scrub_start.is_some() {
+        if key.key == "escape" {
+            finish(this, false, cx);
+        }
+        return matches!(key.key.as_str(), "escape" | "left" | "right");
+    }
+    let canvas = this.canvas.read(cx);
+    if key.modifiers != Default::default()
+        || canvas.has_active_gesture()
+        || !matches!(key.key.as_str(), "left" | "right")
+    {
+        return false;
+    }
+    let index = next(
+        camera_era(&canvas.engine(), canvas.viewport_size()),
+        key.key == "right",
+    );
     this.canvas.update(cx, |canvas, cx| {
         canvas.center_on_with_insets(
             center(index),
@@ -258,30 +331,12 @@ fn activate(this: &mut Research, index: usize, window: &mut Window, cx: &mut Con
         );
     });
     cx.notify();
-}
-pub(super) fn step(
-    this: &mut Research,
-    key: &gpui_kit::Keystroke,
-    window: &mut Window,
-    cx: &mut Context<Research>,
-) -> bool {
-    if key.modifiers != Default::default() || this.canvas.read(cx).has_active_gesture() {
-        return false;
-    }
-    let index = match key.key.as_str() {
-        "right" => next(this.era, true),
-        "left" => next(this.era, false),
-        "escape" if this.scrubbing => {
-            this.scrubbing = false;
-            return true;
-        }
-        _ => return false,
-    };
-    activate(this, index, window, cx);
     true
 }
 pub(super) fn scrubber(this: &Research, cx: &mut Context<Research>) -> Div {
     use gpui_kit::MouseButton;
+    let canvas = this.canvas.read(cx);
+    let era = camera_era(&canvas.engine(), canvas.viewport_size());
     div()
         .absolute()
         .bottom(px(14.))
@@ -304,20 +359,20 @@ pub(super) fn scrubber(this: &Research, cx: &mut Context<Research>) -> Div {
                 .rounded(px(14.))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.scrubbing = false),
+                    cx.listener(|this, _, _, cx| finish(this, true, cx)),
                 )
                 .on_mouse_up_out(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.scrubbing = false),
+                    cx.listener(|this, _, _, cx| finish(this, true, cx)),
                 )
                 .children(ERAS.iter().enumerate().map(|(i, &(_, _, name))| {
-                    let active = this.era == Some(i);
+                    let active = era == Some(i);
                     div()
                         .id(("era", i))
                         .flex_1()
                         .h_full()
                         .flex()
-                        .flex_col()
+                        .relative()
                         .justify_center()
                         .items_center()
                         .rounded(px(8.))
@@ -325,34 +380,68 @@ pub(super) fn scrubber(this: &Research, cx: &mut Context<Research>) -> Div {
                         .bg(if active { rgb(PURPLE) } else { rgb(0xffffff) })
                         .text_color(rgb(if active { 0xffffff } else { INK }))
                         .text_size(px(12.))
+                        .line_height(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .font_features(tabular())
                         .hover(move |s| s.bg(rgb(if active { PURPLE } else { 0xf0ecfa })))
                         .child(name)
                         .child(
                             div()
-                                .w_full()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
                                 .h(px(3.))
                                 .bg(tint(if active { 0xffffff } else { PURPLE }, 95)),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.scrubbing = true;
-                                activate(this, i, window, cx);
+                            cx.listener(move |this, _, _, cx| {
+                                scrub(this, i, cx);
                                 cx.stop_propagation();
                             }),
                         )
                         .on_mouse_move(cx.listener(
-                            move |this, event: &gpui_kit::MouseMoveEvent, w, cx| {
-                                if this.scrubbing
-                                    && this.era != Some(i)
+                            move |this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                                if this.scrub_start.is_some()
                                     && event.pressed_button == Some(MouseButton::Left)
                                 {
-                                    activate(this, i, w, cx);
+                                    let canvas = this.canvas.read(cx);
+                                    if camera_era(&canvas.engine(), canvas.viewport_size())
+                                        != Some(i)
+                                    {
+                                        scrub(this, i, cx);
+                                    }
                                 }
                             },
                         ))
                 })),
         )
+}
+
+#[test]
+fn scrub_coalesces_history_and_escape_preserves_prior_stop() {
+    let size = ViewSize::new(780., 460.);
+    for commit in [true, false] {
+        let mut engine = CanvasEngine::new(GenealogyTimeline.profile());
+        let prior = engine.viewport();
+        engine.center_on(size, center(1), 1.25, None);
+        let start = engine.viewport();
+        assert_eq!(camera_era(&engine, size), Some(1));
+        for i in 0..40 {
+            preview(&mut engine, size, i % 4);
+            assert_eq!(camera_era(&engine, size), Some(i % 4));
+        }
+        let end = engine.viewport();
+        finish_scrub(&mut engine, start, commit);
+        if commit {
+            assert_eq!(engine.viewport(), end);
+            engine.navigate_back(None);
+        }
+        assert_eq!(engine.viewport(), start);
+        engine.navigate_back(None);
+        assert_eq!(engine.viewport(), prior);
+        assert!(!engine.can_navigate_back());
+        assert!(!engine.needs_tick());
+    }
 }

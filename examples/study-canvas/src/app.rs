@@ -15,13 +15,14 @@ use gpui_kit::{
     px,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasRect, ContextMenuRequest, DropIntent, EdgeId,
-    EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, ToolMode,
-    ViewInsets, ViewRect, ViewSize, ViewportTransition,
+    ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DropIntent, EdgeId, EdgeKind,
+    EdgeRoute, EmphasisMode, Graph, GraphChange, Node, NodeId, NodeLod, ToolMode,
+    ViewportTransition, fit_viewport_avoiding_panel,
 };
 use jellyflow_gpui_kit::{
     ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle,
-    edge_label_renderer, edge_style_resolver, minimap_style_resolver, selection_overlay_renderer,
+    edge_label_renderer, edge_style_resolver, minimap_style_resolver, node_hover_chrome_renderer,
+    selection_overlay_renderer,
 };
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
 use jellyflow_mindmap::{
@@ -217,21 +218,30 @@ impl ReturnStop {
 
     fn restore_selection(
         &self,
-        engine: &mut jellyflow::CanvasEngine,
+        view: &jellyflow::CanvasView,
         store: &StudyStore,
-        mut previous: jellyflow::Selection,
+        mut selection: jellyflow::Selection,
     ) -> (jellyflow::Selection, Option<NodeId>) {
-        engine.sync(store);
-        previous
+        selection
             .nodes
-            .retain(|&id| engine.view().is_node_effectively_visible(id));
-        engine.set_selection(store, previous);
-        let selection = engine.view().selection();
+            .retain(|&id| view.is_node_effectively_visible(id));
+        // The first frame after a reveal may not have populated the route cache yet.
+        selection.edges.retain(|&id| {
+            jellyflow::GraphSource::edge(store, id).is_some_and(|edge| {
+                !edge.hidden
+                    && view
+                        .resolve_edge_with_route(store, &edge, edge.route)
+                        .is_some()
+            })
+        });
+        selection
+            .structural_branches
+            .retain(|&id| view.is_node_effectively_visible(id));
         let active = self
             .previous_active_node
             .filter(|id| selection.nodes.contains(id))
             .or_else(|| selection.nodes.first().copied());
-        (selection.clone(), active)
+        (selection, active)
     }
 }
 
@@ -339,36 +349,6 @@ pub struct StudyCanvasWorkspace {
     status_banner: String,
     initial_layout_pending: bool,
     demo_state: DemoState,
-}
-
-fn fit_content_avoiding_panel(
-    bounds: CanvasRect,
-    viewport: ViewSize,
-    base: ViewInsets,
-    panel: Option<ViewRect>,
-    padding: f32,
-) -> ViewInsets {
-    let Some(panel) = panel else {
-        return base.expanded(padding);
-    };
-    let mut bottom = base;
-    bottom.bottom = base.bottom.max(viewport.height - panel.origin.y);
-    let mut right = base;
-    right.right = base.right.max(viewport.width - panel.origin.x);
-    let zoom = |insets: ViewInsets| {
-        insets
-            .expanded(padding)
-            .inset_rect(viewport)
-            .map_or(0., |area| {
-                (area.size.width / bounds.size.width).min(area.size.height / bounds.size.height)
-            })
-    };
-    if zoom(bottom) >= zoom(right) {
-        bottom
-    } else {
-        right
-    }
-    .expanded(padding)
 }
 
 impl StudyCanvasWorkspace {
@@ -491,6 +471,9 @@ impl StudyCanvasWorkspace {
         let canvas = cx.new(|cx| {
             let mut canvas = FlowCanvas::new("study-flow-canvas", store.clone(), renderer, cx)
                 .with_profile(canvas_mode.measurement_profile(&preset.theme))
+                .with_node_hover_chrome_renderer(node_hover_chrome_renderer(|_, ctx, _, _| {
+                    crate::workspaces::branch_tip(&ctx.item, None)
+                }))
                 .with_edge_style_resolver(edge_style_resolver(
                     move |store: &Entity<StudyStore>, edge, cx| {
                         edge_style(store.read(cx), &edge_layout.borrow().preset.theme, edge)
@@ -519,12 +502,15 @@ impl StudyCanvasWorkspace {
                         let border = accent.frame_border(dark);
                         div()
                             .px(px(8.0))
-                            .py(px(2.5))
+                            .flex()
+                            .items_center()
+                            .h(px(18.))
                             .rounded_full()
                             .bg(fill)
                             .border_1()
                             .border_color(border)
                             .text_size(px(10.0))
+                            .line_height(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink)
                             .child(label.clone())
@@ -637,7 +623,20 @@ impl StudyCanvasWorkspace {
         cx.observe_in(&store, window, |this, _, window, cx| {
             this.occurrences = Occurrences::index(this.store.read(cx).graph(), &this.passages);
             this.refresh_fold_layout(window, cx);
+            this.context_menu = None;
+            this.chooser = this.chooser.filter(|ix| {
+                this.occurrences
+                    .cards
+                    .get(ix)
+                    .is_some_and(|ids| ids.len() > 1)
+            });
             this.refresh_search(cx);
+            if let Some(tag) = this.active_tag.borrow().as_ref() {
+                let matches = this.tag_matches(tag, cx);
+                this.canvas.update(cx, |c, cx| {
+                    c.set_emphasis_mode(EmphasisMode::custom_nodes(matches), cx)
+                });
+            }
             cx.notify();
         })
         .detach();
@@ -714,6 +713,7 @@ impl StudyCanvasWorkspace {
                     div()
                         .flex_none()
                         .text_size(px(14.))
+                        .line_height(px(14.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(gpui_kit::rgb(if dark { 0xd5d9ff } else { 0x364273 }))
                         .child("Study Studio"),
@@ -755,6 +755,7 @@ impl StudyCanvasWorkspace {
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.))
+                    .line_height(px(12.))
                     .text_color(gpui_kit::rgb(if dark { 0xa1adc2 } else { 0x687586 }))
                     .child(self.kind.subtitle()),
             )
@@ -775,6 +776,17 @@ impl StudyCanvasWorkspace {
             })
     }
 
+    fn tag_matches(&self, tag: &str, cx: &App) -> Vec<NodeId> {
+        self.store
+            .read(cx)
+            .graph()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.data.tags.iter().any(|t| t == tag))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
     fn toggle_tag_filter(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.is_some() {
             self.toggle_search(window, cx);
@@ -790,15 +802,7 @@ impl StudyCanvasWorkspace {
             }
         };
         if let Some(active) = next {
-            let matches: Vec<NodeId> = self
-                .store
-                .read(cx)
-                .graph()
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.data.tags.iter().any(|t| t == &active))
-                .map(|(&id, _)| id)
-                .collect();
+            let matches = self.tag_matches(&active, cx);
             self.canvas.update(cx, |c, cx| {
                 let _ = c.select_nodes(matches.iter().copied(), cx);
                 c.set_emphasis_mode(EmphasisMode::custom_nodes(matches.iter().copied()), cx);
@@ -1023,6 +1027,12 @@ impl StudyCanvasWorkspace {
         });
     }
 
+    fn clear_reveals(&mut self) {
+        self.return_stack.clear();
+        self.reveal_selection = None;
+        self.revealed.set(None);
+    }
+
     fn apply_mindmap_layout(
         &mut self,
         mode: ActiveLayout,
@@ -1030,6 +1040,7 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_reveals();
         self.layout.borrow_mut().mode = mode;
         self.canvas.update(cx, |canvas, cx| {
             let mut profile = self.canvas_mode.profile(&self.layout.borrow().preset.theme);
@@ -1099,15 +1110,61 @@ impl StudyCanvasWorkspace {
                 .engine()
                 .view()
                 .content_bounds(self.store.read(cx), false);
-            if let Some(bounds) = bounds {
-                let insets = fit_content_avoiding_panel(
-                    bounds,
-                    canvas.viewport_size(),
-                    canvas.safe_insets(),
-                    canvas.minimap_bounds(),
+            let Some(bounds) = bounds else { return };
+            let size = canvas.viewport_size();
+            let camera = canvas.profile().camera;
+            let panel = canvas.minimap_bounds();
+            let fit = |rect| {
+                fit_viewport_avoiding_panel(
+                    rect,
+                    size,
+                    camera.safe_insets,
+                    panel,
                     padding,
+                    camera.zoom_range.min(),
+                    camera.zoom_range.max(),
+                    camera.constraints,
+                )
+            };
+            let Some(mut target) = fit(bounds) else {
+                return;
+            };
+            let safe = canvas.engine().safe_viewport_rect(size);
+            // A minimum zoom can leave a sparse document centered over empty space.
+            if let Some(area) = safe.to_canvas_rect(target)
+                && let Some(center) = area.center()
+            {
+                let engine = canvas.engine();
+                let view = engine.view();
+                let store = self.store.read(cx);
+                let cards = view
+                    .draw_order()
+                    .iter()
+                    .filter_map(|&id| view.node_rect(store, id));
+                if !cards.clone().any(|r| r.intersects(area))
+                    && let Some(nearest) = cards.min_by(|a, b| {
+                        let distance = |r: &jellyflow::CanvasRect| {
+                            r.center().map_or(f32::INFINITY, |p| p.distance_to(center))
+                        };
+                        distance(a).total_cmp(&distance(b))
+                    })
+                    && let Some(fallback) = fit(nearest)
+                {
+                    target = fallback;
+                }
+            }
+            if let Some(world) = safe
+                .center()
+                .and_then(|point| point.to_canvas_point(target))
+            {
+                canvas.center_on_with_insets(
+                    world,
+                    target.zoom,
+                    camera.safe_insets,
+                    transition,
+                    window,
+                    cx,
                 );
-                canvas.fit_bounds_with_insets(bounds, insets, transition, window, cx);
             }
         });
     }
@@ -1217,6 +1274,7 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_reveals();
         if self.layout.borrow().preset.theme.skeleton == preset.theme.skeleton {
             {
                 let mut layout = self.layout.borrow_mut();
@@ -1343,11 +1401,15 @@ impl StudyCanvasWorkspace {
             .canvas
             .update(cx, |canvas, cx| canvas.reveal_node(node, options, None, cx));
         if let Some(plan) = plan {
-            let original_restore = plan.restore;
+            let mut original_restore = plan.restore;
             if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
                 self.refresh_fold_layout_with_motion(false, window, cx);
-                self.canvas
-                    .update(cx, |canvas, cx| canvas.reveal_node(node, options, None, cx));
+                if let Some(next) = self
+                    .canvas
+                    .update(cx, |canvas, cx| canvas.reveal_node(node, options, None, cx))
+                {
+                    original_restore.merge(&next.restore);
+                }
             }
             self.return_stack.push(ReturnStop {
                 reveal: original_restore,
@@ -1477,19 +1539,18 @@ impl StudyCanvasWorkspace {
                     .w(px(48.))
                     .text_center()
                     .text_size(px(12.))
+                    .line_height(px(12.))
                     .font_features(tabular())
                     .text_color(gpui_kit::rgb(if dark { 0xd5d9ff } else { 0x364273 }))
                     .child(format!("{:.0}%", zoom * 100.)),
             )
             .child(
-                toolbar_btn("zoom-out", "−", false, dark).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.canvas.update(cx, |c, cx| {
-                            c.zoom_by(1.0 / 1.25, Some(ViewportTransition::FAST), window, cx);
-                        });
-                        cx.notify();
-                    },
-                )),
+                chrome::zoom_button(false, dark).on_click(cx.listener(|this, _, window, cx| {
+                    this.canvas.update(cx, |c, cx| {
+                        c.zoom_by(1.0 / 1.25, Some(ViewportTransition::FAST), window, cx);
+                    });
+                    cx.notify();
+                })),
             )
             .child(
                 toolbar_btn("zoom-fit", "Fit", false, dark).on_click(cx.listener(
@@ -1500,14 +1561,12 @@ impl StudyCanvasWorkspace {
                 )),
             )
             .child(
-                toolbar_btn("zoom-in", "+", false, dark).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.canvas.update(cx, |c, cx| {
-                            c.zoom_by(1.25, Some(ViewportTransition::FAST), window, cx);
-                        });
-                        cx.notify();
-                    },
-                )),
+                chrome::zoom_button(true, dark).on_click(cx.listener(|this, _, window, cx| {
+                    this.canvas.update(cx, |c, cx| {
+                        c.zoom_by(1.25, Some(ViewportTransition::FAST), window, cx);
+                    });
+                    cx.notify();
+                })),
             )
     }
     fn render_toolbar(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -1754,8 +1813,6 @@ impl StudyCanvasWorkspace {
                                     .py(px(4.0))
                                     .rounded(px(4.0))
                                     .bg(AccentColor::Indigo.frame_fill(dark))
-                                    .border_l_2()
-                                    .border_color(AccentColor::Indigo.stripe(dark))
                                     .text_size(px(10.0))
                                     .line_height(px(14.0))
                                     .text_color(title_col)
@@ -1774,8 +1831,6 @@ impl StudyCanvasWorkspace {
                                     .py(px(4.0))
                                     .rounded(px(4.0))
                                     .bg(AccentColor::Teal.frame_fill(dark))
-                                    .border_l_2()
-                                    .border_color(AccentColor::Teal.stripe(dark))
                                     .text_size(px(10.0))
                                     .line_height(px(14.0))
                                     .text_color(title_col)
@@ -1972,6 +2027,7 @@ impl StudyCanvasWorkspace {
                                 .min_h(px(24.))
                                 .rounded(px(4.5))
                                 .text_size(px(9.0))
+                                .line_height(px(9.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .bg(passage.accent.pill_bg(dark))
                                 .text_color(stripe)
@@ -1999,6 +2055,7 @@ impl StudyCanvasWorkspace {
                             .border_1()
                             .border_color(Hsla { a: 0.32, ..stripe })
                             .text_size(px(9.0))
+                            .line_height(px(9.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(stripe)
                             .cursor_pointer()
@@ -2279,6 +2336,7 @@ impl StudyCanvasWorkspace {
                                                 .rounded(px(99.0))
                                                 .bg(hsla(0.08, 0.86, 0.50, 1.0))
                                                 .text_size(px(8.5))
+                                                .line_height(px(8.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(hsla(0.0, 0.0, 1.0, 1.0))
                                                 .child(format!("+{folded_count}")),
@@ -2321,6 +2379,7 @@ impl StudyCanvasWorkspace {
                                         .child(
                                             div()
                                                 .text_size(px(9.0))
+                                                .line_height(px(9.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(muted)
                                                 .child("ACTIVE TOPIC"),
@@ -2333,6 +2392,7 @@ impl StudyCanvasWorkspace {
                                                     .rounded(px(4.0))
                                                     .bg(accent.pill_bg(dark))
                                                     .text_size(px(8.5))
+                                                    .line_height(px(8.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(stripe)
                                                     .child(badge),
@@ -2486,13 +2546,12 @@ impl Render for StudyCanvasWorkspace {
                                                     dark,
                                                 )
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.canvas.update(cx, |canvas, cx| {
-                                                        canvas.back_to_content(
-                                                            Some(ViewportTransition::FAST),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
+                                                    this.fit_layout(
+                                                        28.,
+                                                        Some(ViewportTransition::FAST),
+                                                        window,
+                                                        cx,
+                                                    );
                                                     cx.notify();
                                                 })),
                                             ),
@@ -2559,6 +2618,7 @@ fn segmented_btn(
         })
         .when(active, |el| el.shadow_2xs())
         .text_size(px(11.0))
+        .line_height(px(11.))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -2581,7 +2641,7 @@ fn segmented_btn(
 
 fn toolbar_btn(
     id: &'static str,
-    label: &'static str,
+    label: impl IntoElement,
     active: bool,
     dark: bool,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -2607,6 +2667,7 @@ fn toolbar_btn(
             })
         })
         .text_size(px(11.0))
+        .line_height(px(11.))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -2774,6 +2835,8 @@ mod tests {
         use jellyflow::{GraphSource, PasteOutcome};
         let mut graph = Graph::new();
         let id = graph.add_node(card("Source", 0., 0.));
+        let ported = graph.add_node(card("Ported", 0., 200.));
+        graph.add_port(Port::new(ported, "out", PortDirection::Out));
         let mut store = StudyStore::new(graph);
         assert!(store.instance_id().is_some());
         assert_eq!(store.instance_id(), store.document().instance_id());
@@ -2784,6 +2847,8 @@ mod tests {
         let PasteOutcome::Inserted { nodes, .. } = store.paste_clipboard(offset) else {
             panic!("expected a pasted card");
         };
+        assert!(store.paste_is_insert_only());
+        assert!(!store.pasted_nodes_have_ports(&nodes));
         let pasted = nodes[0];
         let batch = ChangeBatch::new(vec![GraphChange::Delete {
             nodes,
@@ -2800,6 +2865,11 @@ mod tests {
             panic!("expected a duplicate");
         };
         assert_eq!(store.graph().nodes[&nodes[0]].data.title, "Source");
+        assert!(store.copy_selection(&[ported]));
+        let PasteOutcome::Inserted { nodes, .. } = store.paste_clipboard(offset) else {
+            panic!("expected a pasted ported card");
+        };
+        assert!(store.pasted_nodes_have_ports(&nodes));
     }
 
     #[test]
@@ -2841,8 +2911,15 @@ mod tests {
             .unwrap();
         engine.restore_reveal(&store, &stop.reveal, None);
         assert_eq!(
-            stop.restore_selection(&mut engine, &store, saved),
+            stop.restore_selection(engine.view(), &store, saved.clone()),
             (previous, None)
+        );
+        engine.set_focus_root(&store, Some(root));
+        assert!(
+            stop.restore_selection(engine.view(), &store, saved)
+                .0
+                .edges
+                .is_empty()
         );
     }
 
@@ -2896,7 +2973,7 @@ mod tests {
         let node = graph.add_node(card("Drag", 900., 120.));
         let mut store = StudyStore::new(graph);
         let profile = CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme);
-        crate::workspaces::assert_drag_before_return(&mut store, profile, node);
+        crate::workspaces::assert_drag_before_return(&mut store, profile, node, false);
         assert!(!store.document().can_undo());
         assert!(!crate::workspaces::can_restore(false, true, || false));
         assert!(!crate::workspaces::can_restore(true, true, || false));
@@ -3463,6 +3540,7 @@ mod interaction_tests {
         BranchLayoutMode, BranchSide, CanvasSize, ChangeBatch, DropCommitOutcome, DropPreview,
         DropRequest,
     };
+    use jellyflow::{CanvasRect, ViewInsets, ViewRect, ViewSize};
     #[test]
     fn suspended_inputs_are_isolated_and_discard_is_explicit() {
         let seed = build_initial_study_workspace();
@@ -3870,18 +3948,22 @@ mod interaction_tests {
             ViewSize::new(192., 132.),
         );
         let base = ViewInsets::new(8., 12., 18., 16.);
-        for (w, h, expected) in [
-            (1400., 500., ViewInsets::new(8., 12., 150., 16.)),
-            (410., 1200., ViewInsets::new(8., 210., 18., 16.)),
-        ] {
+        for (w, h) in [(1400., 500.), (410., 1200.)] {
             let bounds = CanvasRect::new(
                 CanvasPoint::new(-55., 80.),
                 jellyflow::CanvasSize::new(w, h),
             );
-            let insets = fit_content_avoiding_panel(bounds, viewport, base, Some(panel), 24.);
-            assert_eq!(insets, expected.expanded(24.));
-            let transform =
-                jellyflow::fit_viewport_with_insets(bounds, viewport, insets, 0.01, 5.).unwrap();
+            let transform = fit_viewport_avoiding_panel(
+                bounds,
+                viewport,
+                base,
+                Some(panel),
+                24.,
+                0.01,
+                5.,
+                Default::default(),
+            )
+            .unwrap();
             let corner = transform
                 .screen_point_for_canvas(CanvasPoint::new(bounds.right(), bounds.bottom()))
                 .unwrap();
@@ -3937,12 +4019,7 @@ mod interaction_tests {
         );
         let panel = e.minimap_panel_rect().unwrap();
         let bounds = e.view().content_bounds(&store, false).unwrap();
-        e.fit_bounds_with_insets(
-            bounds,
-            size,
-            fit_content_avoiding_panel(bounds, size, ViewInsets::ZERO, Some(panel), 24.),
-            None,
-        );
+        e.fit_bounds_avoiding_panel(bounds, size, Some(panel), 24., None);
         let m = e.begin_frame(&store, size);
         let f = e.finish_frame(&store, m, []);
         let chapters: Vec<_> = f.backdrop_nodes.iter().filter(|n| n.is_container).collect();
