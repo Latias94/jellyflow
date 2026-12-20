@@ -306,8 +306,7 @@ pub struct CanvasView {
     emphasis_cache: selection::EmphasisCache,
     cached_content_bounds: Option<Option<CanvasRect>>,
     projection_dirty: bool,
-    instance: Option<u64>,
-    last_sync: Option<(GraphId, Option<(u64, u64)>)>,
+    last_sync: Option<(crate::DocumentKey, Option<(u64, u64)>)>,
 }
 
 impl Default for CanvasView {
@@ -365,7 +364,6 @@ impl CanvasView {
             emphasis_cache: Default::default(),
             cached_content_bounds: None,
             projection_dirty: false,
-            instance: None,
             last_sync: None,
         }
     }
@@ -473,7 +471,7 @@ impl CanvasView {
         let fold_overrides: BTreeMap<NodeId, bool> =
             self.fold_overrides.iter().map(|(&k, &v)| (k, v)).collect();
         ViewState {
-            source_id: self.last_sync.map(|(id, _)| id),
+            source_id: self.last_sync.map(|(key, _)| key.source_id()),
             viewport: self.viewport,
             selection: self.selection.clone(),
             draw_order: self.draw_order.clone(),
@@ -486,11 +484,11 @@ impl CanvasView {
     /// Restores view state and prunes any IDs missing from `source`.
     pub fn restore_state<S: GraphSource + ?Sized>(&mut self, state: ViewState, source: &S) {
         self.sync_graph(source);
-        self.set_viewport(state.viewport);
         let state = if state.source_id.is_some_and(|id| id != source.source_id()) {
             self.clear_node_lod_overrides();
             ViewState::default()
         } else {
+            self.set_viewport(state.viewport);
             state
         };
         self.selection = state.selection;
@@ -599,6 +597,7 @@ impl CanvasView {
     }
 
     pub(crate) fn touch_scene(&mut self) {
+        self.cached_content_bounds = None;
         self.scene_rev = self.scene_rev.wrapping_add(1);
     }
 }
@@ -616,6 +615,7 @@ mod tests {
         let b =
             graph.add_node(Node::new("b", CanvasPoint::new(400., 0.), ()).with_branch_parent(a, 0));
         let e = graph.add_edge(Edge::between_nodes(a, b));
+        let mut graph = crate::GraphStore::new(graph);
         let mut view = CanvasView::new();
         view.sync_graph(&graph);
         view.selection_mut().select_node(a, SelectionMode::Replace);
@@ -629,7 +629,12 @@ mod tests {
         assert!(!view.cached_emphasis(&graph).unwrap().nodes.contains(&b));
         view.set_view_collapsed(&graph, a, None);
         assert!(view.cached_emphasis(&graph).unwrap().nodes.contains(&b));
-        graph.remove_edge(e);
+        let mut raw = graph.graph().clone();
+        let initial = view.cached_emphasis(&raw).unwrap();
+        assert!(initial.nodes.contains(&b));
+        raw.remove_edge(e);
+        assert!(!view.cached_emphasis(&raw).unwrap().nodes.contains(&b));
+        graph.delete([], [e]);
         view.sync_graph(&graph);
         assert!(!view.cached_emphasis(&graph).unwrap().nodes.contains(&b));
         view.selection_mut().select_node(b, SelectionMode::Replace);
@@ -683,7 +688,41 @@ mod tests {
 
         graph.edges.get_mut(&first).unwrap().label_placement = EdgeLabelPlacement::along_path(0.2);
         view.sync_graph(&graph);
-        assert_eq!(view.dirty_edges.into_iter().collect::<Vec<_>>(), [first]);
+        assert_eq!(
+            view.dirty_edges.iter().copied().collect::<Vec<_>>(),
+            [first]
+        );
+        view.refresh_routes(&graph);
+        for point in [CanvasPoint::new(120., 20.), CanvasPoint::new(150., 40.)] {
+            let edge = graph.edges.get_mut(&first).unwrap();
+            edge.route = EdgeRoute::orthogonal().with_center(Some(point));
+            edge.waypoints = vec![point];
+            view.sync_graph(&graph);
+            assert_eq!(
+                view.dirty_edges.iter().copied().collect::<Vec<_>>(),
+                [first]
+            );
+            view.refresh_routes(&graph);
+        }
+    }
+
+    #[test]
+    fn high_vertex_hull_crosses_a_thin_selection_band() {
+        let members: Vec<_> = (0..512)
+            .map(|i| {
+                let angle = std::f32::consts::TAU * i as f32 / 512.;
+                CanvasRect::new(
+                    CanvasPoint::new(10000. * angle.cos(), 10000. * angle.sin()),
+                    CanvasSize::new(2., 2.),
+                )
+            })
+            .collect();
+        let hull = crate::compute_rounded_hull(&members, 5., 2.).unwrap();
+        assert!(hull.vertices().len() > 256);
+        assert!(CanvasView::new().hull_crosses_region(
+            &hull,
+            &[CanvasPoint::default(), CanvasPoint::new(12000., 0.)]
+        ));
     }
 
     #[test]

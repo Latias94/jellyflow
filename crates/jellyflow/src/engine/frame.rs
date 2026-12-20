@@ -50,19 +50,55 @@ impl CanvasEngine {
         mount: MountPlan,
         measurements: impl IntoIterator<Item = NodeMeasurement>,
     ) -> FramePlan {
+        // A late completion must not sync an older source into the published scene.
+        if self.pending_frame != Some(mount.frame_rev()) && self.last_frame_rev.is_some() {
+            let mut detached = self.clone();
+            detached.sync(source);
+            let mount = detached.mount(source, detached.viewport_size);
+            return detached.assemble_frame(source, mount);
+        }
         self.sync(source);
         let current = self.pending_frame == Some(mount.frame_rev())
-            && mount.document() == source.source_id()
+            && mount.document == source.document_key()
             && mount.revisions() == source.revisions();
         let mount = if current {
             self.pending_frame = None;
             if self.view.flush_measurements(source, &mount, measurements) {
+                self.text_surface = None;
                 self.refresh_drop_preview(source);
             }
             mount
         } else {
             self.mount(source, self.viewport_size)
         };
+        let frame = self.assemble_frame(source, mount);
+        if !current {
+            return frame;
+        }
+        self.overlays.clear();
+        self.last_frame_rev = Some(frame.frame_rev);
+        self.hit_stamp = Some(self.frame_hit_stamp());
+        self.saved_hits = Arc::default();
+        if let Some(HeldPointer::Adornment { node, .. }) = self.pointer
+            && !frame
+                .foreground_nodes
+                .iter()
+                .chain(&frame.backdrop_nodes)
+                .any(|item| item.id == node && item.accepts_canonical_measurement())
+        {
+            self.cancel_gesture();
+        }
+        if self.last_frame_rev == Some(frame.frame_rev) {
+            self.hit_plan = Some(frame.hit_plan.clone());
+        }
+        frame
+    }
+
+    fn assemble_frame<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        mount: MountPlan,
+    ) -> FramePlan {
         let presentation = self.presentation(source);
         let profile = *self.profile();
         let minimap = self.minimap_projection(source, &presentation, None);
@@ -75,20 +111,6 @@ impl CanvasEngine {
             minimap,
         );
         frame.hit_plan.occluders.clone_from(&self.occluders);
-        self.overlays.clear();
-        self.last_frame_rev = current.then_some(frame.frame_rev);
-        self.hit_stamp = Some(self.frame_hit_stamp());
-        self.saved_hits = Arc::default();
-        if let Some(HeldPointer::Adornment(node, _)) = self.pointer
-            && !frame
-                .foreground_nodes
-                .iter()
-                .chain(&frame.backdrop_nodes)
-                .any(|item| item.id == node && item.accepts_canonical_measurement())
-        {
-            self.cancel_gesture();
-        }
-        self.hit_plan = Some(frame.hit_plan.clone());
         frame
     }
 
@@ -257,7 +279,6 @@ impl CanvasEngine {
     fn frame_hit_stamp(&self) -> super::FrameHitStamp {
         super::FrameHitStamp {
             document: self.document,
-            instance: self.instance,
             revisions: self.synced_revisions,
             scene: self.view.scene_rev(),
             viewport: self.view.viewport(),
@@ -267,24 +288,31 @@ impl CanvasEngine {
         }
     }
 
-    /// Atomically replace the native hit regions of the most recent completed frame.
-    pub fn publish_frame_hits(&mut self, frame: &mut FramePlan, mut hits: FrameHits) -> bool {
+    fn publication_plan(&mut self, frame: &FramePlan) -> Option<&mut HitPlan> {
         if self.last_frame_rev != Some(frame.frame_rev)
             || self.hit_stamp != Some(self.frame_hit_stamp())
-            || !self
-                .hit_plan
-                .as_ref()
-                .is_some_and(|p| p.same_frame(&frame.hit_plan))
         {
-            return false;
+            return None;
         }
+        self.hit_plan
+            .as_mut()
+            .filter(|plan| plan.same_frame(&frame.hit_plan))
+    }
+
+    /// Atomically replace the native hit regions of the most recent completed frame.
+    pub fn publish_frame_hits(&mut self, frame: &mut FramePlan, mut hits: FrameHits) -> bool {
         hits.validate_owners(frame);
-        if let Some(HeldPointer::Adornment(node, slot)) = self.pointer
+        if let Some(HeldPointer::Adornment { node, slot, .. }) = self.pointer
             && !hits.has_adornment(node, slot)
         {
+            if self.publication_plan(frame).is_none() {
+                return false;
+            }
             self.cancel_gesture();
         }
-        let plan = self.hit_plan.as_mut().unwrap();
+        let Some(plan) = self.publication_plan(frame) else {
+            return false;
+        };
         plan.hits = Arc::new(hits);
         frame.hit_plan = plan.clone();
         true

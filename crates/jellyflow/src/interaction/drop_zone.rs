@@ -399,7 +399,10 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
                 }
             }
         }
-        DropIntent::InsideContainer { .. } | DropIntent::MergeInto { .. } => {}
+        DropIntent::InsideContainer { .. } => {
+            rect = view.active_bounds(id, live.map(|geometry| &geometry.hulls), rect);
+        }
+        DropIntent::MergeInto { .. } => {}
         _ => return current,
     }
     if !rect.is_positive_finite() {
@@ -543,7 +546,8 @@ fn probe_drop<S: GraphSource + ?Sized>(
                     .is_some_and(|node| node.container == Some(container))
             })
         });
-    let branch_excludes = |id| branch_excluded.contains(&id) || subject.nodes().contains(&id);
+    let subject_set: FxHashSet<_> = subject.nodes().iter().copied().collect();
+    let branch_excludes = |id| branch_excluded.contains(&id) || subject_set.contains(&id);
 
     for &id in candidates.iter().rev() {
         let Some(facts) = source.node(id) else {
@@ -557,25 +561,17 @@ fn probe_drop<S: GraphSource + ?Sized>(
             continue;
         };
         if facts.is_container || facts.z_index < 0 {
-            let hull = match hulls {
-                Some(hulls) => hulls.get(id),
-                None => view.container_hull(id),
-            };
+            let hull = view.active_hull(id, hulls);
             if config.enable_container_drop
                 && facts.is_container
                 && (container_hit.is_none() || explicit_container == Some(id))
                 && !container_excluded.contains(&id)
-                && !subject.nodes().contains(&id)
+                && !subject_set.contains(&id)
                 && hull.map_or_else(
                     || rect.contains_point(canvas_pos),
                     |h| h.contains_point(canvas_pos),
                 )
-                && container_drop_allowed(
-                    source,
-                    facts.container,
-                    container_excluded,
-                    subject.nodes(),
-                )
+                && container_drop_allowed(source, facts.container, container_excluded, &subject_set)
             {
                 container_hit = Some((id, hull.map_or(rect, crate::RoundedHull::bounds)));
             }
@@ -746,6 +742,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
             let pos = oriented_point(canvas_pos, rotate);
             let siblings = view.branch_children(parent);
             let miss = |r: CanvasRect| (r.left() - pos.x).max(pos.x - r.right()).max(0.0);
+            let mut gaps = Vec::new();
             for (&above, &upper) in nearby {
                 if upper.bottom() >= pos.y {
                     continue;
@@ -769,14 +766,28 @@ fn probe_drop<S: GraphSource + ?Sized>(
                 }
                 let left = f32::midpoint(upper.left(), lower.left());
                 let right = f32::midpoint(upper.right(), lower.right());
-                if nearby.values().any(|r| {
-                    r.left() < right
-                        && r.right() > left
-                        && r.top() < lower.top()
-                        && r.bottom() > upper.bottom()
-                }) {
-                    continue;
-                }
+                gaps.push(SiblingGap {
+                    above,
+                    below,
+                    left,
+                    right,
+                    top: upper.bottom(),
+                    bottom: lower.top(),
+                });
+            }
+            remove_occluded_gaps(&mut gaps, nearby, pos.y);
+            for SiblingGap {
+                above,
+                below,
+                left,
+                right,
+                top,
+                bottom,
+            } in gaps
+            {
+                let upper = nearby[&above];
+                let lower = nearby[&below];
+                let gap = bottom - top;
                 let score = (miss(upper) + miss(lower), gap, above, below);
                 if best.as_ref().is_none_or(|(best, _)| score < *best) {
                     let mid = f32::midpoint(upper.bottom(), lower.top());
@@ -945,11 +956,68 @@ impl BadgeGeometry {
     }
 }
 
+struct SiblingGap {
+    above: NodeId,
+    below: NodeId,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
+// Every gap straddles the pointer. Sweep by right edge, activating rectangles whose
+// left edge precedes it. A Fenwick tree over descending right edges then gives the
+// closest blockers above and below the pointer in O(log n) per gap.
+fn remove_occluded_gaps(
+    gaps: &mut Vec<SiblingGap>,
+    nearby: &FxHashMap<NodeId, CanvasRect>,
+    y: f32,
+) {
+    if gaps.len() <= 1 {
+        gaps.retain(|g| {
+            !nearby.values().any(|r| {
+                r.left() < g.right && r.right() > g.left && r.top() < g.bottom && r.bottom() > g.top
+            })
+        });
+        return;
+    }
+    let mut rects: Vec<_> = nearby.values().copied().collect();
+    rects.sort_unstable_by(|a, b| a.left().total_cmp(&b.left()));
+    gaps.sort_unstable_by(|a, b| a.right.total_cmp(&b.right));
+    let mut rights: Vec<_> = rects.iter().map(|r| r.right()).collect();
+    rights.sort_unstable_by(|a, b| b.total_cmp(a));
+    let mut blockers = vec![(f32::NEG_INFINITY, f32::INFINITY); rights.len() + 1];
+    let mut pending = rects.into_iter().peekable();
+    gaps.retain(|gap| {
+        while let Some(rect) = pending.next_if(|r| r.left() < gap.right) {
+            let mut index = 1 + rights.partition_point(|&x| x > rect.right());
+            while index < blockers.len() {
+                let (above, below) = &mut blockers[index];
+                if rect.top() <= y {
+                    *above = above.max(rect.bottom());
+                } else {
+                    *below = below.min(rect.top());
+                }
+                index += index & index.wrapping_neg();
+            }
+        }
+        let mut index = rights.partition_point(|&x| x > gap.left);
+        while index > 0 {
+            let (above, below) = blockers[index];
+            if above > gap.top || below < gap.bottom {
+                return false;
+            }
+            index &= index - 1;
+        }
+        true
+    });
+}
+
 fn container_drop_allowed<S: GraphSource + ?Sized>(
     source: &S,
     mut ancestor: Option<NodeId>,
     excluded: &FxHashSet<NodeId>,
-    subject: &[NodeId],
+    subject: &FxHashSet<NodeId>,
 ) -> bool {
     let mut visited = FxHashSet::default();
     while let Some(id) = ancestor {
@@ -1020,5 +1088,49 @@ fn compute_sibling_order<S: GraphSource + ?Sized>(
         (Some(a), None) => a.saturating_add(10),
         (None, Some(b)) => b.saturating_sub(10),
         (None, None) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_gap_sweep_matches_strict_rectangle_intersection() {
+        let nearby: FxHashMap<_, _> = (0..1024)
+            .map(|i| {
+                (
+                    NodeId::from_u64(i),
+                    CanvasRect::new(
+                        CanvasPoint::new((i % 64) as f32 * 8., (i / 64) as f32 * 10.),
+                        CanvasSize::new(5., 5.),
+                    ),
+                )
+            })
+            .collect();
+        let mut gaps: Vec<_> = (0..1024)
+            .map(|i| SiblingGap {
+                above: NodeId::from_u64(i),
+                below: NodeId::from_u64(i + 1),
+                left: i as f32,
+                right: i as f32 + 2.,
+                top: 75. - (i % 3) as f32,
+                bottom: 80. + (i % 2) as f32,
+            })
+            .collect();
+        let expected: Vec<_> = gaps
+            .iter()
+            .filter(|g| {
+                !nearby.values().any(|r| {
+                    r.left() < g.right
+                        && r.right() > g.left
+                        && r.top() < g.bottom
+                        && r.bottom() > g.top
+                })
+            })
+            .map(|g| g.above)
+            .collect();
+        remove_occluded_gaps(&mut gaps, &nearby, 77.);
+        assert_eq!(gaps.iter().map(|g| g.above).collect::<Vec<_>>(), expected);
     }
 }

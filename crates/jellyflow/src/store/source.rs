@@ -592,7 +592,15 @@ impl<S: GraphSource> GraphSource for super::ReadOnly<S> {
     }
 
     fn policy(&self) -> GraphPolicy {
-        GraphPolicy::read_only()
+        GraphPolicy {
+            read_only: true,
+            replace_on_single_capacity: false,
+            default_draggable: false,
+            default_deletable: false,
+            default_resizable: false,
+            default_reconnectable: crate::EdgeReconnectable::None,
+            ..self.0.policy()
+        }
     }
 
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {

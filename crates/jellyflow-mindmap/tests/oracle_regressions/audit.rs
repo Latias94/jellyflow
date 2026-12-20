@@ -1004,29 +1004,31 @@ fn extra_labels_follow_the_final_subtree_delta_in_one_semantic_drop() {
 
 #[test]
 fn fractional_translation_of_distant_roots_preserves_route() {
-    let mut g = graph([card(1, 0, Auto), card(2, 0, Auto)]);
-    g.nodes.get_mut(&id(1)).unwrap().pos = CanvasPoint::default();
-    g.nodes.get_mut(&id(2)).unwrap().pos = CanvasPoint::new(1024., 0.);
-    let bend = CanvasPoint::new(300., 200.);
-    let edge = g.add_edge(
-        Edge::reference(id(1), id(2))
-            .with_route(EdgeRoute::Polyline)
-            .with_waypoints(vec![bend]),
-    );
-    let mut store = GraphStore::new(g);
-    let mut r = request(
-        &[1, 2],
-        DropIntent::Canvas {
-            pos: CanvasPoint::default(),
-        },
-    );
-    r.drag_delta = CanvasPoint::new(12.1, 0.);
-    let expected = bend + r.drag_delta;
-    r.default_batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
-        edge,
-        route: EdgeRoute::Polyline,
-        waypoints: Some(vec![expected]),
-    }]);
-    check(&mut store, Cmd::Drop(r));
-    assert_eq!(store.graph().edges[&edge].waypoints, [expected]);
+    for (from, to, distance) in [(1, 2, 1024.), (1, 2, 67_108_864.), (2, 1, 67_108_864.)] {
+        let mut g = graph([card(1, 0, Auto), card(2, 0, Auto)]);
+        g.nodes.get_mut(&id(1)).unwrap().pos = CanvasPoint::default();
+        g.nodes.get_mut(&id(2)).unwrap().pos = CanvasPoint::new(distance, 0.);
+        let bend = CanvasPoint::new(300., 200.);
+        let edge = g.add_edge(
+            Edge::reference(id(from), id(to))
+                .with_route(EdgeRoute::Polyline)
+                .with_waypoints(vec![bend]),
+        );
+        let mut store = GraphStore::new(g);
+        let mut r = request(
+            &[1, 2],
+            DropIntent::Canvas {
+                pos: CanvasPoint::default(),
+            },
+        );
+        r.drag_delta = CanvasPoint::new(12.1, 0.);
+        let expected = bend + r.drag_delta;
+        r.default_batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
+            edge,
+            route: EdgeRoute::Polyline,
+            waypoints: Some(vec![expected]),
+        }]);
+        check(&mut store, Cmd::Drop(r));
+        assert_eq!(store.graph().edges[&edge].waypoints, [expected]);
+    }
 }

@@ -35,6 +35,46 @@ impl ParallelAnchor {
 
 pub(super) type ParallelPair = (ParallelAnchor, ParallelAnchor);
 
+/// Pair membership is tracked separately. Only direction and effective curve class
+/// affect the ordering of peers within a pair.
+#[derive(Clone, Copy, PartialEq)]
+struct ParallelRankKey {
+    direction: f64,
+    curvature: Option<f64>,
+}
+
+impl ParallelRankKey {
+    fn new(
+        pair: ParallelPair,
+        source: ParallelAnchor,
+        route: EdgeRoute,
+        waypoints: &[CanvasPoint],
+    ) -> Self {
+        let direction = if source == pair.0 { 1.0 } else { -1.0 };
+        let curvature = match route {
+            EdgeRoute::Arc { curvature } if waypoints.is_empty() && curvature.abs() > 1e-4 => {
+                Some(direction * f64::from(curvature))
+            }
+            _ => None,
+        };
+        Self {
+            direction,
+            curvature,
+        }
+    }
+}
+
+impl EdgeRouteFingerprint {
+    fn rank_key(&self, pair: ParallelPair) -> ParallelRankKey {
+        let source = ParallelAnchor::effective(
+            self.effective_source.unwrap_or(self.source),
+            self.source,
+            self.source_anchor,
+        );
+        ParallelRankKey::new(pair, source, self.route, &self.waypoints)
+    }
+}
+
 impl CanvasView {
     pub(crate) fn incident_route_ids(
         &self,
@@ -225,8 +265,8 @@ impl CanvasView {
                     normal_offset,
                     tangent_offset,
                 } if placement.is_valid() => {
-                    let table = lengths.get_or_insert_with(|| PathLengths::new(&flattened));
-                    if let Ok(sample) = table.sample(&path, progress) {
+                    let table = lengths.get_or_insert_with(|| PathLengths::new(&path, &flattened));
+                    if let Ok(sample) = table.sample(progress) {
                         let tangent = sample.tangent;
                         let normal = CanvasPoint::new(-tangent.y, tangent.x);
                         anchor.point = sample.point
@@ -447,15 +487,15 @@ impl CanvasView {
             has_bends_or_canvas_label(edge.route, &edge.waypoints, edge.label_placement)
                 || edge.has_absolute_extra_label(),
         );
-        if let Some(pair) = pair
-            && self.edge_fingerprints.get(&edge.id).is_some_and(|fp| {
-                fp.route != edge.route
-                    || fp.waypoints.is_empty() != edge.waypoints.is_empty()
-                    || fp.effective_source != endpoints.map(|p| p.0)
-                    || fp.source_anchor != edge.source_anchor
-            })
+        if let (Some(pair), Some((src, _)), Some(previous)) =
+            (pair, endpoints, self.edge_fingerprints.get(&edge.id))
         {
-            changed.insert(pair);
+            let source = ParallelAnchor::effective(src, edge.source, edge.source_anchor);
+            if previous.rank_key(pair)
+                != ParallelRankKey::new(pair, source, edge.route, &edge.waypoints)
+            {
+                changed.insert(pair);
+            }
         }
         self.update_edge_pair(edge.id, pair, changed);
         self.update_route_nodes(edge.id, next_nodes);
@@ -548,20 +588,11 @@ impl CanvasView {
             let mut arcs = Vec::new();
             let mut others = Vec::new();
             for &id in group {
-                let fp = &self.edge_fingerprints[&id];
-                let source = ParallelAnchor::effective(
-                    fp.effective_source.unwrap(),
-                    fp.source,
-                    fp.source_anchor,
-                );
-                let sign = if source == pair.0 { 1.0 } else { -1.0 };
-                if let EdgeRoute::Arc { curvature } = fp.route
-                    && fp.waypoints.is_empty()
-                {
-                    let signed = sign * f64::from(curvature);
-                    arcs.push((signed + 0.0, id, sign));
+                let key = self.edge_fingerprints[&id].rank_key(pair);
+                if let Some(curvature) = key.curvature {
+                    arcs.push((curvature, id, key.direction));
                 } else {
-                    others.push((0.0, id, sign));
+                    others.push((0.0, id, key.direction));
                 }
             }
             for peers in [&mut arcs, &mut others] {

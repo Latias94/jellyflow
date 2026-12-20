@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::geometry::{CanvasRect, ViewPoint, ViewRect, ViewSize};
-use crate::ids::{EdgeId, GraphId, NodeId, PortId};
+use crate::ids::{EdgeId, NodeId, PortId};
 use crate::interaction::{DropIntent, InteractionPresentation, ResizeHandle};
 use crate::model::{BranchSide, EdgeEndpoint, HandlePosition};
 use crate::policy::GraphPolicy;
@@ -71,8 +71,7 @@ struct OverlayHit {
 
 #[derive(Debug, PartialEq)]
 struct HitGeometry {
-    document: GraphId,
-    instance: Option<u64>,
+    document: crate::DocumentKey,
     source_revision: Option<crate::GraphRevisions>,
     scene_rev: u64,
     viewport: ViewportTransform,
@@ -234,6 +233,10 @@ impl FrameHits {
             .retain(|(node, _), _| eligible.contains(node));
     }
 
+    pub(crate) fn adornment_rect(&self, node: NodeId, slot: u32) -> Option<ViewRect> {
+        self.adornments.get(&(node, slot)).map(|&(rect, _)| rect)
+    }
+
     pub(crate) fn has_adornment(&self, node: NodeId, slot: u32) -> bool {
         self.adornments.contains_key(&(node, slot))
     }
@@ -273,16 +276,14 @@ impl HitPlan {
         if self.hits.adornments.is_empty() {
             return;
         }
-        let g = &self.geometry;
+        let geometry = &self.geometry;
         Arc::make_mut(&mut self.hits)
             .adornments
-            .retain(|&(id, _), _| {
-                view.is_node_effectively_visible(id)
-                    && !g.node_overrides.contains_key(&id)
-                    && g.options
-                        .item_lod(view, id, g.lod, view.selection().nodes.contains(&id))
-                        == NodeLod::Full
-            });
+            .retain(|&(id, _), _| geometry.adornment_owner(view, id));
+    }
+
+    pub(crate) fn adornment_owner(&self, view: &CanvasView, id: NodeId) -> bool {
+        self.geometry.adornment_owner(view, id)
     }
 
     pub(crate) fn shows_ports(&self, view: &CanvasView, id: NodeId) -> bool {
@@ -350,8 +351,7 @@ impl HitPlan {
         });
         Self {
             geometry: Arc::new(HitGeometry {
-                document: source.source_id(),
-                instance: source.instance_id(),
+                document: source.document_key(),
                 source_revision: source.revisions(),
                 scene_rev: view.scene_rev(),
                 viewport: layout.viewport,
@@ -422,13 +422,15 @@ impl HitPlan {
         self.geometry.viewport.screen_point_for_canvas(first.from)
     }
 
-    pub(crate) fn live_node_overrides(&self, document: GraphId) -> Option<&LiveNodeRects> {
+    pub(crate) fn live_node_overrides(
+        &self,
+        document: crate::DocumentKey,
+    ) -> Option<&LiveNodeRects> {
         (self.geometry.document == document).then_some(&self.geometry.node_overrides)
     }
 
     fn matches_source<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
-        self.geometry.instance == source.instance_id()
-            && self.geometry.document == source.source_id()
+        self.geometry.document == source.document_key()
             && self.geometry.source_revision == source.revisions()
     }
 
@@ -919,4 +921,15 @@ fn bridge_between(card: ViewRect, chrome: ViewRect) -> ViewRect {
         chrome.size.height,
     );
     ViewRect::new(ViewPoint::new(x, y), ViewSize::new(width, height))
+}
+
+impl HitGeometry {
+    fn adornment_owner(&self, view: &CanvasView, id: NodeId) -> bool {
+        view.is_node_effectively_visible(id)
+            && !self.node_overrides.contains_key(&id)
+            && self
+                .options
+                .item_lod(view, id, self.lod, view.selection().nodes.contains(&id))
+                == NodeLod::Full
+    }
 }

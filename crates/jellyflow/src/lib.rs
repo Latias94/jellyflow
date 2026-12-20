@@ -33,7 +33,7 @@ pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
 pub use hull::{HullOptions, RoundedHull, compute_rounded_hull};
-pub use ids::{EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
+pub use ids::{DocumentKey, EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
 pub use input::{
     CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput, FocusEffect, HostShortcut,
     InputBindings, InputContext, InputPreset, KeyBinding, KeySample, LogicalKey, ModifiersState,
@@ -97,5 +97,6 @@ pub use viewport::{
     CameraCurve, PanInertia, RevealOptions, RevealPlan, RevealRestore, RevealTarget,
     RevealZoomPolicy, TranslateExtent, ViewportAnimator, ViewportBookmark, ViewportConstraints,
     ViewportHistory, ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport,
-    fit_viewport, fit_viewport_with_insets, pan_viewport, reveal_delta, zoom_viewport,
+    fit_viewport, fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport,
+    reveal_delta, zoom_viewport,
 };

@@ -147,8 +147,13 @@ impl CanvasView {
         live: Option<&FrameHulls>,
     ) -> Vec<NodeId> {
         let mut ids = self.hulls.index.query_rect(query);
+        ids.retain(|id| {
+            live.is_none_or(|live| !live.moving.contains_key(id))
+                && self
+                    .container_hull(*id)
+                    .is_some_and(|h| h.bounds().intersects(query))
+        });
         if let Some(live) = live {
-            ids.retain(|id| !live.moving.contains_key(id));
             ids.extend(live.moving.iter().filter_map(|(&id, hull)| {
                 hull.as_ref()
                     .filter(|h| h.bounds().intersects(query))

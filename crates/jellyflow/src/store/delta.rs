@@ -336,7 +336,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             match (before, self.graph.node(id)) {
                 (None, Some(_)) => delta.added_nodes.push(id),
                 (Some(_), None) => delta.removed_nodes.push(id),
-                (Some(mut before), Some(after)) if before != after => {
+                (Some(before), Some(after)) if before != after => {
                     delta.dirty_nodes.push(id);
                     delta.hierarchy_changed |= before.branch_parent != after.branch_parent
                         || before.branch_summary != after.branch_summary
@@ -347,16 +347,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                         || before.container != after.container
                         || before.collapsed != after.collapsed
                         || before.hidden != after.hidden;
-                    // Compare the remaining facts independently of canceled geometry edits.
-                    revisions.geometry |= before.pos != after.pos
-                        || before.sizing != after.sizing
-                        || before.branch_connector != after.branch_connector
-                        || before.branch_offset != after.branch_offset;
-                    before.branch_connector = after.branch_connector;
-                    before.pos = after.pos;
-                    before.sizing = after.sizing;
-                    before.branch_offset = after.branch_offset;
-                    revisions.topology |= before != after;
+                    revisions.compare_node(before, after);
                 }
                 _ => {}
             }
@@ -366,19 +357,9 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             match (before, self.graph.edge(id)) {
                 (None, Some(_)) => delta.added_edges.push(id),
                 (Some(_), None) => delta.removed_edges.push(id),
-                (Some(mut before), Some(after)) if before != after => {
+                (Some(before), Some(after)) if before != after => {
                     delta.dirty_edges.push(id);
-                    revisions.geometry |= before.route != after.route
-                        || before.waypoints != after.waypoints
-                        || before.label_placement != after.label_placement;
-                    let labels = RevisionChanges::labels(&before.extra_labels, &after.extra_labels);
-                    revisions.content |= labels.content;
-                    revisions.geometry |= labels.geometry;
-                    before.extra_labels = after.extra_labels.clone();
-                    before.label_placement = after.label_placement;
-                    before.route = after.route;
-                    before.waypoints = after.waypoints.clone();
-                    revisions.topology |= before != after;
+                    revisions.compare_edge(before, after);
                 }
                 _ => {}
             }
@@ -388,5 +369,66 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             || !delta.added_edges.is_empty()
             || !delta.removed_edges.is_empty();
         (delta, revisions)
+    }
+}
+
+impl RevisionChanges {
+    fn compare_node(&mut self, mut before: NodeFacts<'_>, after: NodeFacts<'_>) {
+        // Compare the remaining facts independently of canceled geometry edits.
+        self.geometry |= before.pos != after.pos
+            || before.sizing != after.sizing
+            || before.branch_connector != after.branch_connector
+            || before.branch_offset != after.branch_offset;
+        before.branch_connector = after.branch_connector;
+        before.pos = after.pos;
+        before.sizing = after.sizing;
+        before.branch_offset = after.branch_offset;
+        self.topology |= before != after;
+    }
+
+    fn compare_edge<'a>(&mut self, mut before: EdgeFacts<'a>, after: EdgeFacts<'a>) {
+        self.geometry |= before.route != after.route
+            || before.waypoints != after.waypoints
+            || before.label_placement != after.label_placement;
+        let labels = RevisionChanges::labels(&before.extra_labels, &after.extra_labels);
+        self.content |= labels.content;
+        self.geometry |= labels.geometry;
+        before.extra_labels = after.extra_labels.clone();
+        before.label_placement = after.label_placement;
+        before.route = after.route;
+        before.waypoints = after.waypoints.clone();
+        self.topology |= before != after;
+    }
+
+    pub(super) fn between<N: PartialEq, E: PartialEq, P: PartialEq>(
+        before: &Graph<N, E, P>,
+        after: &Graph<N, E, P>,
+    ) -> Self {
+        let mut changes = Self {
+            topology: before.id != after.id
+                || before.nodes.keys().ne(after.nodes.keys())
+                || before.edges.keys().ne(after.edges.keys())
+                || before.ports.keys().ne(after.ports.keys()),
+            ..Self::default()
+        };
+        for (id, old) in &before.nodes {
+            if let Some(new) = after.nodes.get(id) {
+                changes.content |= old.data != new.data;
+                changes.compare_node(node_to_facts(old), node_to_facts(new));
+            }
+        }
+        for (id, old) in &before.edges {
+            if let Some(new) = after.edges.get(id) {
+                changes.content |= old.data != new.data;
+                changes.compare_edge(edge_to_facts(old), edge_to_facts(new));
+            }
+        }
+        for (id, old) in &before.ports {
+            if let Some(new) = after.ports.get(id) {
+                changes.content |= old.data != new.data;
+                changes.topology |= port_to_facts(old) != port_to_facts(new);
+            }
+        }
+        changes
     }
 }

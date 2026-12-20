@@ -316,13 +316,14 @@ pub(super) fn delete_selection<S: GraphSource + ?Sized>(
             }
         }
     }
-    detach.retain(|id| !nodes.contains(id));
+    let deleted: rustc_hash::FxHashSet<_> = nodes.iter().copied().collect();
+    detach.retain(|id| !deleted.contains(id));
     if !detach.is_empty() {
         let mut roots: Vec<_> = view
             .branch_children(None)
             .iter()
             .copied()
-            .filter(|id| !nodes.contains(id))
+            .filter(|id| !deleted.contains(id))
             .collect();
         let mut order = roots
             .last()

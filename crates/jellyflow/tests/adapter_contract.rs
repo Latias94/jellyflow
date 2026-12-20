@@ -93,6 +93,10 @@ impl GraphSource for Workflow {
 }
 
 impl GraphCommandTarget for Workflow {
+    fn paste_is_insert_only(&self) -> bool {
+        true
+    }
+
     fn copy_selection(&mut self, ids: &[NodeId]) -> bool {
         self.clipboard = ids.to_vec();
         !ids.is_empty()
@@ -124,6 +128,17 @@ impl GraphCommandTarget for Workflow {
         let base = self.revisions.unwrap_or_default();
         let mut delta = GraphDelta::default();
         match batch.changes.as_slice() {
+            [GraphChange::Delete { nodes, .. }] => {
+                for &id in nodes {
+                    if self
+                        .node(id)
+                        .is_some_and(|n| self.policy().node_deletable(&n))
+                    {
+                        self.document.remove_node(id);
+                        delta.removed_nodes.push(id);
+                    }
+                }
+            }
             [GraphChange::MoveNodes(moves)] => {
                 for &(node, pos) in moves {
                     self.document.nodes.get_mut(&node).unwrap().data = pos;
@@ -571,4 +586,30 @@ fn legacy_clipboard_paste_is_incremental_without_per_node_port_probes() {
     assert_eq!(receipt.delta.added_nodes.len(), 32);
     assert_eq!(target.node_walks.get(), walks);
     assert_eq!(target.port_probes.get(), 0);
+}
+
+#[test]
+fn legacy_cut_copies_only_deletable_nodes_before_applying_the_batch() {
+    let mut doc = Document::new();
+    let first = doc.add_node(Node::new("first", START, START));
+    let mut locked = Node::new("locked", START, START);
+    locked.deletable = Some(false);
+    let second = doc.add_node(locked);
+    let mut target = Workflow::new(doc);
+    let delete = |nodes| {
+        ChangeBatch::new(vec![GraphChange::Delete {
+            nodes,
+            edges: vec![],
+        }])
+    };
+    assert!(matches!(
+        target.cut_selection(&delete(vec![second])),
+        ApplyOutcome::Noop
+    ));
+    assert!(matches!(
+        target.cut_selection(&delete(vec![first, second])),
+        ApplyOutcome::Applied(_)
+    ));
+    assert_eq!(target.clipboard, [first]);
+    assert!(target.node(first).is_none() && target.node(second).is_some());
 }

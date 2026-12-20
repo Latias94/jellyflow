@@ -774,3 +774,169 @@ fn unstamped_and_legacy_serialized_changes_remain_readable() {
         }]
     ));
 }
+
+#[test]
+fn splice_dissolve_round_trip_preserves_the_complete_edge() {
+    use jellyflow::{EdgeLabel, EdgeMarkerKind};
+    let mut graph: Graph = Graph::new();
+    let [a, m, b] = [0., 200., 400.].map(|x| node(&mut graph, x));
+    let mut edge = Edge::between_nodes(a, b)
+        .with_route(EdgeRoute::Polyline)
+        .with_waypoints(vec![
+            CanvasPoint::new(80., 70.),
+            CanvasPoint::new(350., -50.),
+        ])
+        .with_label("main")
+        .with_label_progress(0.25)
+        .with_extra_label(EdgeLabel::new("extra"));
+    edge.source_marker = EdgeMarkerKind::Circle;
+    edge.target_marker = EdgeMarkerKind::Diamond;
+    edge.interaction_width = Some(23.);
+    edge.selectable = Some(false);
+    edge.deletable = Some(true);
+    edge.reconnectable = Some(EdgeReconnectable::None);
+    edge.hidden = true;
+    edge.z_index = Some(42);
+    let original = graph.add_edge(edge);
+    let mut store = GraphStore::new(graph.clone());
+    store
+        .splice_node_onto_edge(original, m, EdgeAnchor::default(), EdgeAnchor::default())
+        .unwrap();
+    let split = store.graph().clone();
+    let bridge = store.dissolve_node(m).unwrap()[0];
+    let mut expected = graph.edges[&original].clone();
+    expected.id = bridge;
+    assert_eq!(store.graph().edges[&bridge], expected);
+    let joined = store.graph().clone();
+    for state in [&split, &graph] {
+        assert!(store.undo());
+        assert_eq!(store.graph(), state);
+    }
+    for state in [&split, &joined] {
+        assert!(store.redo());
+        assert_eq!(store.graph(), state);
+    }
+}
+
+#[test]
+fn dissolve_merges_both_label_sets_per_kind() {
+    use jellyflow::{EdgeLabel, EdgeLabelPlacement};
+    let mut graph: Graph = Graph::new();
+    let [a, m, b] = [0., 200., 400.].map(|x| node(&mut graph, x));
+    for kind in [EdgeKind::Flow, EdgeKind::Structural] {
+        graph.add_edge(
+            Edge::between_nodes(a, m)
+                .with_kind(kind)
+                .with_label("first")
+                .with_extra_label(EdgeLabel::new("left")),
+        );
+        graph.add_edge(
+            Edge::between_nodes(m, b)
+                .with_kind(kind)
+                .with_label("second")
+                .with_label_progress(0.75)
+                .with_extra_label(EdgeLabel::new("right")),
+        );
+    }
+    let mut store = GraphStore::new(graph);
+    let bridges = store.dissolve_node(m).unwrap();
+    assert_eq!(bridges.len(), 2);
+    for id in bridges {
+        let edge = &store.graph().edges[&id];
+        assert_eq!(edge.label.as_deref(), Some("first"));
+        assert_eq!(
+            edge.extra_labels,
+            [
+                EdgeLabel::new("left"),
+                EdgeLabel::new("right"),
+                EdgeLabel::new("second").with_placement(EdgeLabelPlacement::along_path(0.75))
+            ]
+        );
+    }
+}
+
+#[test]
+fn clone_panic_during_dissolve_replay_preserves_document_indexes_and_both_stacks() {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    thread_local! { static COUNTDOWN: Cell<usize> = const { Cell::new(0) }; }
+    #[derive(Debug, PartialEq)]
+    struct Payload;
+    impl Clone for Payload {
+        fn clone(&self) -> Self {
+            COUNTDOWN.with(|count| {
+                let n = count.get();
+                count.set(n.saturating_sub(1));
+                assert_ne!(n, 1, "injected payload failure");
+            });
+            Self
+        }
+    }
+    let mut graph: Graph<(), Payload> = Graph::new();
+    let [a, m, b] =
+        [0., 200., 400.].map(|x| graph.add_node(Node::new("node", CanvasPoint::new(x, 0.), ())));
+    for (from, to) in [(a, m), (m, b)] {
+        graph.add_edge(Edge::with_anchors(
+            from,
+            EdgeAnchor::default(),
+            to,
+            EdgeAnchor::default(),
+            Payload,
+        ));
+    }
+    let mut store = GraphStore::new(graph.clone());
+    store.dissolve_node(m).unwrap();
+    let joined = store.graph().clone();
+    for undo in [true, false] {
+        let revisions = store.revisions();
+        let before = store.graph().clone();
+        COUNTDOWN.with(|n| n.set(2));
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| if undo {
+                store.undo()
+            } else {
+                store.redo()
+            }))
+            .is_err()
+        );
+        assert_eq!(store.revisions(), revisions);
+        assert_eq!(store.graph(), &before);
+        assert_eq!((store.can_undo(), store.can_redo()), (undo, !undo));
+        for node in [a, m, b] {
+            let mut actual = Vec::new();
+            store.for_each_node_edge(node, &mut |id| actual.push(id));
+            actual.sort();
+            let expected: Vec<_> = before
+                .edges
+                .values()
+                .filter(|e| e.source == node || e.target == node)
+                .map(|e| e.id)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        if undo {
+            assert!(store.undo());
+            assert_eq!(store.graph(), &graph);
+        } else {
+            assert!(store.redo());
+            assert_eq!(store.graph(), &joined);
+        }
+    }
+}
+
+#[test]
+fn payload_snapshot_preserves_spatial_revisions_and_read_only_preserves_selection_policy() {
+    let mut graph: Graph<u32> = Graph::new();
+    let id = graph.add_node(Node::new("node", CanvasPoint::default(), 1));
+    let mut store = GraphStore::new(graph).with_policy(GraphPolicy::dag().with_selectable(false));
+    store
+        .mutate(|g| g.nodes.get_mut(&id).unwrap().data = 2)
+        .unwrap();
+    assert!(store.undo());
+    assert!(store.redo());
+    let rev = store.revisions();
+    assert_eq!((rev.topology, rev.geometry, rev.content), (0, 0, 3));
+    let policy = jellyflow::ReadOnly::new(store).policy();
+    assert!(policy.is_read_only());
+    assert!(!policy.allow_cycles && !policy.default_selectable && !policy.default_draggable);
+}

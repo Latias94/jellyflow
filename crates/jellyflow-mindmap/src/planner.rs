@@ -89,10 +89,18 @@ fn preserve_routes(
             let scale = a.abs().max(b.abs()).max(x.abs()).max(y.abs()).max(1.0);
             (x - y).abs() <= 2.0 * f32::EPSILON * scale
         };
-        if shift == CanvasPoint::default()
-            || !same(a.x, b.x, shift.x, other.x)
-            || !same(a.y, b.y, shift.y, other.y)
+        // Prefer the requested translation when both rounded destinations confirm it.
+        // A layout operation may instead have moved the whole branch by another delta.
+        let shift = if a + request.drag_delta == plan.preview_positions[&e.source]
+            && b + request.drag_delta == plan.preview_positions[&e.target]
         {
+            request.drag_delta
+        } else if same(a.x, b.x, shift.x, other.x) && same(a.y, b.y, shift.y, other.y) {
+            shift
+        } else {
+            continue;
+        };
+        if shift == CanvasPoint::default() {
             continue;
         }
         if matches!(change, Change::TranslateEdgeExtraLabels { .. }) {

@@ -857,11 +857,14 @@ impl CanvasView {
         hull: &crate::RoundedHull,
         region: &[CanvasPoint],
     ) -> bool {
-        let Some(options) =
+        let Some(mut options) =
             crate::routing::EdgeFlattenOptions::new(0.1).for_zoom(self.viewport.zoom)
         else {
             return false;
         };
+        options.max_segments = options
+            .max_segments
+            .max(hull.vertices().len().saturating_mul(8));
         crate::routing::flatten_commands(hull.path(), options).is_ok_and(|path| {
             region
                 .iter()
@@ -905,12 +908,11 @@ impl CanvasView {
             live.is_some_and(|live| live.intersects(rect)).then_some(id)
         }));
         if self.has_container_hulls() {
-            out.retain(|&id| {
-                hulls
-                    .map_or_else(|| self.container_hull(id), |h| h.get(id))
-                    .is_none()
-            });
-            out.extend(self.hull_candidates(rect, hulls));
+            out.retain(|&id| self.active_hull(id, hulls).is_none());
+            out.extend(self.hull_candidates(rect, hulls).into_iter().filter(|&id| {
+                self.active_hull(id, hulls)
+                    .is_some_and(|h| h.bounds().intersects(rect))
+            }));
         }
         out.sort();
         out

@@ -450,29 +450,43 @@ impl CanvasView {
         if only_selected {
             return self.visible_node_bounds(source, self.selection.nodes.iter().copied());
         }
+        self.all_node_bounds()
+    }
+
+    pub(crate) fn active_hull<'a>(
+        &'a self,
+        id: NodeId,
+        hulls: Option<&'a super::FrameHulls>,
+    ) -> Option<&'a crate::RoundedHull> {
+        hulls.map_or_else(|| self.container_hull(id), |live| live.get(id))
+    }
+
+    pub(crate) fn active_bounds(
+        &self,
+        id: NodeId,
+        hulls: Option<&super::FrameHulls>,
+        fallback: CanvasRect,
+    ) -> CanvasRect {
+        self.active_hull(id, hulls)
+            .map_or(fallback, crate::RoundedHull::bounds)
+    }
+
+    fn all_node_bounds(&self) -> Option<CanvasRect> {
         if let Some(cached) = self.cached_content_bounds {
             return cached;
         }
         let mut union = None;
-        for internal in self.nodes.values() {
+        for (&id, internal) in &self.nodes {
             if internal.effectively_visible {
-                include_canvas_rect(&mut union, internal.rect);
+                include_canvas_rect(&mut union, self.active_bounds(id, None, internal.rect));
             }
         }
         union
     }
 
-    /// Refreshes and caches the full content bounds (`O(1)` subsequent calls).
+    /// Refreshes and caches the full content bounds.
     pub fn ensure_content_bounds_cached(&mut self) -> Option<CanvasRect> {
-        if let Some(cached) = self.cached_content_bounds {
-            return cached;
-        }
-        let mut union = None;
-        for internal in self.nodes.values() {
-            if internal.effectively_visible {
-                include_canvas_rect(&mut union, internal.rect);
-            }
-        }
+        let union = self.all_node_bounds();
         self.cached_content_bounds = Some(union);
         union
     }
@@ -537,7 +551,7 @@ impl CanvasView {
             if self.is_node_effectively_visible(id)
                 && let Some(rect) = self.node_rect(source, id)
             {
-                include_canvas_rect(&mut union, rect);
+                include_canvas_rect(&mut union, self.active_bounds(id, None, rect));
             }
         }
         union

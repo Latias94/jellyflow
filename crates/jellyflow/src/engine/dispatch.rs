@@ -97,6 +97,7 @@ impl CanvasEngine {
             _ => current,
         };
         let old_capture = self.captured_button();
+        let keyboard = matches!(input, CanvasInput::Key(_));
         let selection_before = matches!(
             input,
             CanvasInput::PointerUp(_)
@@ -160,6 +161,15 @@ impl CanvasEngine {
         if let Some(before) = selection_before {
             let selection = &self.view.selection;
             let mut emit = before != *selection;
+            if keyboard
+                && context.has_text_selection
+                && effects.consumed
+                && (emit
+                    || matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(ref receipt))
+                    if !receipt.delta.removed_nodes.is_empty() || !receipt.delta.added_nodes.is_empty()))
+            {
+                effects.clear_text_selection = true;
+            }
             effects.redraw |= emit;
             effects.events.retain_mut(|event| match event {
                 CanvasEvent::SelectionChanged {
@@ -266,6 +276,7 @@ impl CanvasEngine {
         let layout_changed =
             self.layout_animator.advance(dt_secs) | self.preview_animator.advance(dt_secs);
         if layout_changed {
+            self.text_surface = None;
             self.invalidate_frame();
         }
         if layout_was_active && !self.is_layout_animating() {
@@ -386,8 +397,8 @@ impl CanvasEngine {
         if self.tool_mode() == ToolMode::Passthrough {
             return CanvasEffects::default();
         }
-        if let Some((_, current, _)) = &mut self.text_surface {
-            *current = modifiers;
+        if let Some(surface) = &mut self.text_surface {
+            surface.modifiers = modifiers;
         }
         let Some((mut sample, panel)) = self.last_sample else {
             return CanvasEffects::default();
@@ -434,8 +445,8 @@ impl CanvasEngine {
         sample: KeySample,
         ctx: InputContext,
     ) -> CanvasEffects {
-        if let Some((_, current, _)) = &mut self.text_surface {
-            *current = sample.modifiers;
+        if let Some(surface) = &mut self.text_surface {
+            surface.modifiers = sample.modifiers;
         }
         if sample.key == LogicalKey::Space && !sample.pressed {
             return CanvasEffects {
@@ -471,6 +482,20 @@ impl CanvasEngine {
                 return CanvasEffects::default();
             }
             KeyBinding::Shortcut(shortcut) => self.shortcut(target, shortcut),
+            KeyBinding::Action(CanvasKeyAction::Escape)
+                if ctx.has_text_selection
+                    && self.pointer.is_none()
+                    && self.controller.is_idle()
+                    && !self.animator.is_active() =>
+            {
+                self.space_held = false;
+                self.clicks.clear();
+                CanvasEffects {
+                    clear_text_selection: true,
+                    redraw: true,
+                    ..Default::default()
+                }
+            }
             KeyBinding::Action(action) => self.key_action(target, action),
         };
         if !matches!(

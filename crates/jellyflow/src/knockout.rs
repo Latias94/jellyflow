@@ -9,6 +9,23 @@ pub fn visible_segment_intervals_outside_rects(
     knockouts: &[ViewRect],
     out: &mut Vec<(f32, f32)>,
 ) {
+    let mut precise = Vec::new();
+    visible_intervals(a, b, knockouts, &mut precise);
+    out.clear();
+    out.extend(
+        precise
+            .into_iter()
+            .map(|(lo, hi)| (lo as f32, hi as f32))
+            .filter(|(lo, hi)| lo < hi),
+    );
+}
+
+fn visible_intervals(
+    a: ViewPoint,
+    b: ViewPoint,
+    knockouts: &[ViewRect],
+    out: &mut Vec<(f64, f64)>,
+) {
     out.clear();
     if !a.is_finite() || !b.is_finite() {
         return;
@@ -37,13 +54,13 @@ pub fn visible_segment_intervals_outside_rects(
             enter = enter.max(t0.min(t1));
             exit = exit.min(t0.max(t1));
         }
-        if (enter as f32) < exit as f32 {
-            out.push((enter as f32, exit as f32));
+        if enter < exit {
+            out.push((enter, exit));
         }
     }
     out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     // Write the complement over the processed prefix, reusing the caller's buffer.
-    let mut cursor = 0.0_f32;
+    let mut cursor = 0.0_f64;
     let mut count = 0;
     for i in 0..out.len() {
         let (start, end) = out[i];
@@ -80,13 +97,14 @@ pub fn knockout_polyline_spans(
     for (pair, lengths) in points.windows(2).zip(distances.windows(2)) {
         let (a, b) = (pair[0], pair[1]);
         if a == b {
+            if lengths[0] != lengths[1] && !strip.0.is_empty() {
+                spans.push(std::mem::take(&mut strip));
+            }
             continue;
         }
-        visible_segment_intervals_outside_rects(a, b, knockouts, &mut intervals);
-        let append = |strip: &mut (Vec<ViewPoint>, Vec<f32>), t: f32| {
-            let lerp = |a: f32, b: f32| {
-                ((1.0 - f64::from(t)) * f64::from(a) + f64::from(t) * f64::from(b)) as f32
-            };
+        visible_intervals(a, b, knockouts, &mut intervals);
+        let append = |strip: &mut (Vec<ViewPoint>, Vec<f32>), t: f64| {
+            let lerp = |a: f32, b: f32| ((1.0 - t) * f64::from(a) + t * f64::from(b)) as f32;
             strip.0.push(ViewPoint::new(lerp(a.x, b.x), lerp(a.y, b.y)));
             strip.1.push(lerp(lengths[0], lengths[1]));
         };

@@ -176,11 +176,13 @@ impl CanvasView {
         source: &S,
         node: NodeId,
     ) -> bool {
-        if !self.nodes.contains_key(&node) {
-            return false;
-        }
-        let next = !self.is_collapsed(node);
-        self.set_view_collapsed(source, node, Some(next))
+        self.next_fold_state(node)
+            .is_some_and(|next| self.set_view_collapsed(source, node, Some(next)))
+    }
+
+    pub(crate) fn next_fold_state(&self, node: NodeId) -> Option<bool> {
+        let collapsed = self.is_collapsed(node);
+        (collapsed || self.has_branch_children(node)).then_some(!collapsed)
     }
 
     /// Clears all view-local fold overrides so every branch inherits document defaults.
@@ -358,6 +360,42 @@ impl CanvasView {
             .get(&container)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Share ancestry checks across all roots of a single selection.
+    pub(crate) fn selected_ancestor<'a>(
+        &'a self,
+        selected: &'a FxHashSet<NodeId>,
+    ) -> impl FnMut(NodeId) -> bool + 'a {
+        let mut memo = FxHashMap::default();
+        let mut path = Vec::new();
+        move |id| {
+            let mut current = id;
+            let found = loop {
+                let Some(parent) = self
+                    .nodes
+                    .get(&current)
+                    .and_then(super::InternalNode::hierarchy_parent)
+                else {
+                    break false;
+                };
+                if parent == id || path.len() >= self.nodes.len() {
+                    break false;
+                }
+                if selected.contains(&parent) {
+                    break true;
+                }
+                if let Some(&answer) = memo.get(&parent) {
+                    break answer;
+                }
+                path.push(parent);
+                current = parent;
+            };
+            for node in path.drain(..) {
+                memo.insert(node, found);
+            }
+            found
+        }
     }
 
     /// Returns the branch ancestor chain starting from `node`'s immediate `branch_parent` up to

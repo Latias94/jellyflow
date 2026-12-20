@@ -172,6 +172,10 @@ pub trait GraphSource {
         None
     }
 
+    fn document_key(&self) -> crate::DocumentKey {
+        crate::DocumentKey::new(self.source_id(), self.instance_id())
+    }
+
     /// Optional split revision counters enabling `O(1)` no-op syncs and content-only fast paths.
     fn revisions(&self) -> Option<GraphRevisions>;
 
@@ -502,13 +506,30 @@ pub trait GraphCommandTarget: GraphSource {
         false
     }
 
-    /// Publish the copied nodes only after the deletion commits successfully.
-    fn cut_selection(&mut self, _batch: &ChangeBatch) -> ApplyOutcome {
-        if self.policy().is_read_only() {
-            ApplyOutcome::Rejected(CommitError::ReadOnly)
-        } else {
-            ApplyOutcome::Noop
+    /// Opt into incremental receipts only when paste and duplication exclusively insert fresh items.
+    fn paste_is_insert_only(&self) -> bool {
+        false
+    }
+
+    /// Legacy targets copy first. Override to publish the clipboard atomically with deletion.
+    fn cut_selection(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+        let policy = self.policy();
+        if policy.is_read_only() {
+            return ApplyOutcome::Rejected(CommitError::ReadOnly);
         }
+        let mut deletable = Vec::new();
+        for change in &batch.changes {
+            if let GraphChange::Delete { nodes, .. } = change {
+                deletable.extend(nodes.iter().copied().filter(|&id| {
+                    self.node(id)
+                        .is_some_and(|facts| policy.node_deletable(&facts))
+                }));
+            }
+        }
+        if deletable.is_empty() || !self.copy_selection(&deletable) {
+            return ApplyOutcome::Noop;
+        }
+        self.apply_change_batch(batch)
     }
 
     /// Preserves rejection details for targets that support fallible duplication.

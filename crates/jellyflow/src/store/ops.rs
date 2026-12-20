@@ -835,6 +835,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         replaced: &[EdgeId],
     ) -> Result<UndoOp<N, E, P>, StoreError> {
         if !added.route.is_valid()
+            || !added.waypoints.iter().all(|p| p.is_finite())
             || !added.label_placement.is_valid()
             || !added.extra_labels.iter().all(crate::EdgeLabel::is_valid)
         {

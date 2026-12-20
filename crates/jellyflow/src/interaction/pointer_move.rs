@@ -489,12 +489,8 @@ impl NodeDrag {
             // Collapse selected branch descendants whose ancestor is already being carried so
             // `drag_roots` and single-root reparent/merge guards reflect subtree roots cleanly.
             let selected_roots: FxHashSet<_> = primary_nodes.iter().copied().collect();
-            primary_nodes.retain(|&id| {
-                !view
-                    .ancestors(id)
-                    .iter()
-                    .any(|ancestor| selected_roots.contains(ancestor))
-            });
+            let mut has_selected_ancestor = view.selected_ancestor(&selected_roots);
+            primary_nodes.retain(|&id| !has_selected_ancestor(id));
         }
         if carry_members {
             expand_drag_carry(source, view, policy, settings, &mut moving);

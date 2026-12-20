@@ -161,6 +161,8 @@ impl From<StoreError> for CommitError {
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     /// Runs a trusted maintenance mutation with structural validation. An unchanged graph leaves
     /// history and revisions intact. The closure's result is returned in both cases.
+    /// For panic-safe snapshots, cloning a payload must produce independent mutable state.
+    /// Mutations through shared interior state cannot be rolled back.
     pub fn mutate<R>(&mut self, f: impl FnOnce(&mut Graph<N, E, P>) -> R) -> Result<R, StoreError>
     where
         N: PartialEq,
@@ -175,10 +177,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if self.graph == after {
             return Ok(out);
         }
+        let revisions = super::history::RevisionChanges::between(&self.graph, &after);
         let index = GraphIndex::rebuild(&after);
         let before = std::mem::replace(&mut self.graph, after.clone());
         self.index = index;
         let op = UndoOp::Snapshot {
+            revisions,
             before: Box::new(before),
             after: Box::new(after),
         };
@@ -944,7 +948,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     fn rollback_to(&mut self, checkpoint: usize) {
         while self.ops.len() > checkpoint {
             if let Some(op) = self.ops.pop() {
-                self.store.apply_undo_op(&op);
+                self.store.replay_undo(op);
             }
         }
     }
@@ -1157,22 +1161,37 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                         Ok(_) | Err(StoreError::ConnectionRejected(_)) => continue,
                         Err(other) => return Err(other),
                     };
-                    let mut edge =
-                        self.store
-                            .new_connection_edge(src, dst, e_in.kind, e_in.data.clone());
-                    if incoming.len() == 1 && outgoing.len() == 1 {
-                        let labels = if e_in.label.is_some() || !e_in.extra_labels.is_empty() {
-                            e_in
-                        } else {
-                            e_out
-                        };
-                        edge.label.clone_from(&labels.label);
-                        edge.label_placement = labels.label_placement;
-                        edge.extra_labels.clone_from(&labels.extra_labels);
-                    }
+                    let single_pair = incoming.iter().filter(|e| e.kind == e_in.kind).count() == 1
+                        && outgoing.iter().filter(|e| e.kind == e_in.kind).count() == 1;
+                    let edge = if single_pair {
+                        // Keep all incoming style and payload fields, replacing the terminal end.
+                        let mut edge = e_in.clone();
+                        edge.id = EdgeId::new();
+                        edge.source = src.node;
+                        edge.source_anchor = src.anchor;
+                        edge.target = dst.node;
+                        edge.target_anchor = dst.anchor;
+                        edge.target_marker = e_out.target_marker;
+                        edge.waypoints.extend_from_slice(&e_out.waypoints);
+                        edge.extra_labels.extend_from_slice(&e_out.extra_labels);
+                        if edge.label.is_none() {
+                            edge.label.clone_from(&e_out.label);
+                            edge.label_placement = e_out.label_placement;
+                        } else if let Some(label) = &e_out.label {
+                            edge.extra_labels.push(
+                                crate::EdgeLabel::new(label).with_placement(e_out.label_placement),
+                            );
+                        }
+                        edge
+                    } else {
+                        let mut edge =
+                            self.store
+                                .new_connection_edge(src, dst, e_in.kind, e_in.data.clone());
+                        edge.route = e_in.route;
+                        edge
+                    };
                     let id = edge.id;
                     self.ops.push(self.store.exec_insert_connection(edge, &[])?);
-                    self.set_edge_route(id, e_in.route, None)?;
                     bridged.push(id);
                     break;
                 }
@@ -1382,6 +1401,10 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphCommandTarget for GraphStore<N
 
     fn redo(&mut self) -> bool {
         GraphStore::redo(self)
+    }
+
+    fn paste_is_insert_only(&self) -> bool {
+        true
     }
 
     fn pasted_nodes_have_ports(&self, nodes: &[NodeId]) -> bool {

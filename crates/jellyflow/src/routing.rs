@@ -340,7 +340,7 @@ impl EdgePath {
         }
 
         let flattened = flatten_edge_path(self, options)?;
-        PathLengths::new(&flattened).sample(self, progress)
+        PathLengths::new(self, &flattened).sample(progress)
     }
 }
 
@@ -348,10 +348,11 @@ impl EdgePath {
 pub(crate) struct PathLengths<'a> {
     segments: &'a [EdgePathSegment],
     ends: Vec<f64>,
+    endpoints: Option<[EdgePathSample; 2]>,
 }
 
 impl<'a> PathLengths<'a> {
-    pub(crate) fn new(path: &'a FlattenedEdgePath) -> Self {
+    pub(crate) fn new(route: &EdgePath, path: &'a FlattenedEdgePath) -> Self {
         let mut length = 0.0;
         let ends = path
             .segments
@@ -364,31 +365,41 @@ impl<'a> PathLengths<'a> {
         Self {
             segments: &path.segments,
             ends,
+            endpoints: route
+                .commands
+                .first()
+                .zip(route.commands.last())
+                .map(|(first, last)| {
+                    let start = source_tangent(route);
+                    let end = target_tangent(route);
+                    [
+                        EdgePathSample {
+                            point: command_endpoint(first),
+                            tangent: start.or(end).unwrap_or(DEFAULT_TANGENT),
+                        },
+                        EdgePathSample {
+                            point: command_endpoint(last),
+                            tangent: end.or(start).unwrap_or(DEFAULT_TANGENT),
+                        },
+                    ]
+                }),
         }
     }
 
-    pub(crate) fn sample(
-        &self,
-        path: &EdgePath,
-        progress: f32,
-    ) -> Result<EdgePathSample, EdgePathSampleError> {
+    pub(crate) fn sample(&self, progress: f32) -> Result<EdgePathSample, EdgePathSampleError> {
+        let [start, end] = self.endpoints.ok_or(EdgePathSampleError::EmptyPath)?;
+        if progress <= 0.0 {
+            return Ok(start);
+        }
+        if progress >= 1.0 {
+            return Ok(end);
+        }
         let total = self.ends.last().copied().unwrap_or_default();
         if total <= f64::EPSILON {
-            return Ok(EdgePathSample {
-                point: command_endpoint(
-                    path.commands
-                        .first()
-                        .ok_or(EdgePathSampleError::EmptyPath)?,
-                ),
-                tangent: endpoint_tangent(path, progress).unwrap_or(DEFAULT_TANGENT),
-            });
+            return Ok(start);
         }
         let distance = f64::from(progress) * total;
-        let index = if progress >= 1.0 {
-            self.ends.partition_point(|&end| end < total)
-        } else {
-            self.ends.partition_point(|&end| end <= distance)
-        };
+        let index = self.ends.partition_point(|&end| end <= distance);
         let segment = self.segments[index];
         let start = if index == 0 {
             0.0
@@ -396,16 +407,9 @@ impl<'a> PathLengths<'a> {
             self.ends[index - 1]
         };
         let amount = ((distance - start) / (self.ends[index] - start)).clamp(0.0, 1.0);
-        let tangent = if progress <= 0.0 || progress >= 1.0 {
-            endpoint_tangent(path, progress)
-        } else {
-            None
-        };
         Ok(EdgePathSample {
             point: interpolate_f64(segment.from, segment.to, amount),
-            tangent: tangent
-                .or_else(|| unit_tangent(segment.from, segment.to))
-                .unwrap_or(DEFAULT_TANGENT),
+            tangent: unit_tangent(segment.from, segment.to).unwrap_or(DEFAULT_TANGENT),
         })
     }
 }
@@ -448,9 +452,7 @@ pub fn resolve_edge_path_ex(
         }
     } else {
         match route {
-            EdgeRoute::Arc { curvature } => {
-                arc_path(endpoints, curvature, f64::from(parallel_offset))?
-            }
+            EdgeRoute::Arc { curvature } => arc_path(endpoints, curvature, f64::from(offset))?,
             EdgeRoute::Straight => {
                 if offset != 0.0 {
                     offset_curve_edge_path(endpoints.source, endpoints.target, offset)?
@@ -1331,6 +1333,8 @@ pub(crate) fn flatten_commands(
         .iter()
         .filter(|c| matches!(c, PathCommand::CubicTo { .. }))
         .count();
+    // Explicit commands always have a slot, even when subdivision exhausts its budget.
+    options.max_segments = options.max_segments.max(remaining_curves);
     for command in commands {
         match *command {
             PathCommand::MoveTo(to) => {
@@ -1940,21 +1944,17 @@ fn distance_to_segment(
     a: CanvasPoint,
     b: CanvasPoint,
 ) -> Result<f32, EdgePathFlattenError> {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
+    let dx = f64::from(b.x) - f64::from(a.x);
+    let dy = f64::from(b.y) - f64::from(a.y);
+    let px = f64::from(point.x) - f64::from(a.x);
+    let py = f64::from(point.y) - f64::from(a.y);
     let len_sq = dx * dx + dy * dy;
-    if !len_sq.is_finite() {
-        return Err(EdgePathFlattenError::InvalidGeometry);
-    }
-    if len_sq <= f32::EPSILON {
-        return checked_distance(point, a);
-    }
-    let t = (((point.x - a.x) * dx + (point.y - a.y) * dy) / len_sq).clamp(0.0, 1.0);
-    checked_distance(point, CanvasPoint::new(a.x + t * dx, a.y + t * dy))
-}
-
-fn checked_distance(a: CanvasPoint, b: CanvasPoint) -> Result<f32, EdgePathFlattenError> {
-    let d = (b.x - a.x).hypot(b.y - a.y);
+    let t = if len_sq == 0.0 {
+        0.0
+    } else {
+        ((px * dx + py * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    let d = (px - t * dx).hypot(py - t * dy) as f32;
     d.is_finite()
         .then_some(d)
         .ok_or(EdgePathFlattenError::InvalidGeometry)
@@ -2007,14 +2007,6 @@ fn command_endpoint(command: &PathCommand) -> CanvasPoint {
     match *command {
         PathCommand::MoveTo(p) | PathCommand::LineTo(p) => p,
         PathCommand::CubicTo { to, .. } => to,
-    }
-}
-
-fn endpoint_tangent(path: &EdgePath, progress: f32) -> Option<CanvasPoint> {
-    if progress <= 0.5 {
-        source_tangent(path).or_else(|| target_tangent(path))
-    } else {
-        target_tangent(path).or_else(|| source_tangent(path))
     }
 }
 

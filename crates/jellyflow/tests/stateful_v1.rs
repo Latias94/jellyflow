@@ -24,6 +24,9 @@ use serde::{Serialize, de::DeserializeOwned};
 #[path = "stateful_v1/styling.rs"]
 mod styling;
 
+#[path = "contracts/frame_input.rs"]
+mod frame_input;
+
 const VIEWPORT: ViewSize = ViewSize::new(1000.0, 800.0);
 
 fn card(id: u64, x: f32, y: f32) -> Node {

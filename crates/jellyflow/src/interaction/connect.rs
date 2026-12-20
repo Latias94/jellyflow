@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use rustc_hash::FxHashSet;
 
-use crate::ids::{EdgeId, GraphId, NodeId, PortId};
+use crate::ids::{EdgeId, NodeId, PortId};
 use crate::input::{CanvasEffects, PointerSample};
 use crate::model::{
     EdgeAnchor, EdgeEndpoint, EdgeKind, FloatingStrategy, PortCapacity, PortDirection,
@@ -23,7 +23,7 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub(super) struct CycleReachCache {
-    document: GraphId,
+    document: crate::DocumentKey,
     topology_rev: u64,
     uses_reference_edges: bool,
     ancestors: FxHashSet<NodeId>,
@@ -441,7 +441,7 @@ fn build_cycle_reach_cache<S: GraphSource + ?Sized>(
     }
 
     Some(CycleReachCache {
-        document: source.source_id(),
+        document: source.document_key(),
         topology_rev,
         uses_reference_edges: edge_participates_in_cycle_check(EdgeKind::Reference, policy),
         ancestors,
@@ -482,7 +482,7 @@ fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
         |from_node, to_node, replaced| {
             if replaced.is_empty()
                 && let Some(cache) = cycle_cache
-                && cache.document == source.source_id()
+                && cache.document == source.document_key()
                 && cache.uses_reference_edges
                     == edge_participates_in_cycle_check(EdgeKind::Reference, policy)
                 && source.revisions().map(|r| r.topology) == Some(cache.topology_rev)
@@ -618,7 +618,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             |plan| plan.shows_ports(view, id),
         )
     };
-    let live = hit_plan.and_then(|plan| plan.live_node_overrides(source.source_id()));
+    let live = hit_plan.and_then(|plan| plan.live_node_overrides(source.document_key()));
     let node_rect = |node| match live.and_then(|rects| rects.get(&node)) {
         Some(rect) => *rect,
         None => view.node_rect(source, node),

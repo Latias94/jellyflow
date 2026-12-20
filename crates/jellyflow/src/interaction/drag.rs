@@ -379,28 +379,21 @@ pub(super) fn branch_drop_changes<S: GraphSource + ?Sized>(
     side: Option<BranchSide>,
 ) -> Vec<GraphChange> {
     let selected: FxHashSet<_> = primary_nodes.iter().copied().collect();
-    if parent.is_some_and(|parent| {
-        selected.contains(&parent)
-            || view
-                .ancestors(parent)
-                .iter()
-                .any(|id| selected.contains(id))
-    }) || selected.iter().any(|&id| {
-        source
-            .node(id)
-            .is_some_and(|node| node.branch_summary.is_some())
-    }) {
+    let mut has_selected_ancestor = view.selected_ancestor(&selected);
+    if parent.is_some_and(|parent| selected.contains(&parent) || has_selected_ancestor(parent))
+        || selected.iter().any(|&id| {
+            source
+                .node(id)
+                .is_some_and(|node| node.branch_summary.is_some())
+        })
+    {
         primary_nodes.clear();
         return Vec::new();
     }
     let mut dragged: Vec<_> = primary_nodes
         .iter()
         .copied()
-        .filter(|&id| {
-            Some(id) != parent
-                && (selected.len() < 2
-                    || !view.ancestors(id).iter().any(|id| selected.contains(id)))
-        })
+        .filter(|&id| Some(id) != parent && (selected.len() < 2 || !has_selected_ancestor(id)))
         .filter_map(|id| source.node(id))
         .collect();
     dragged.sort_by_key(|node| (node.branch_parent, node.sibling_order, node.id));
@@ -574,7 +567,12 @@ pub(super) fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
                 waypoints: next_waypoints,
             });
         }
-        if edge.has_absolute_extra_label() {
+        if edge.has_absolute_extra_label()
+            && edge.extra_labels.iter().all(|label| match label.placement {
+                EdgeLabelPlacement::CanvasPoint(point) => (point + delta).is_finite(),
+                _ => true,
+            })
+        {
             changes.push(GraphChange::TranslateEdgeExtraLabels { edge: eid, delta });
         }
         if let EdgeLabelPlacement::CanvasPoint(point) = edge.label_placement {
@@ -593,6 +591,24 @@ pub(super) fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
 #[cfg(test)]
 mod tests {
     use crate::{BranchSummary, CanvasPoint, CanvasView, Graph, GraphChange, GraphStore, Node};
+
+    #[test]
+    fn overflowing_extra_label_translation_is_omitted() {
+        let mut graph: Graph = Graph::new();
+        let [a, b] =
+            [0., 100.].map(|x| graph.add_node(Node::new("card", CanvasPoint::new(x, 0.), ())));
+        let delta = CanvasPoint::new(f32::MAX, 0.);
+        graph.add_edge(
+            crate::Edge::between_nodes(a, b).with_extra_label(
+                crate::EdgeLabel::new("label")
+                    .with_placement(crate::EdgeLabelPlacement::CanvasPoint(delta)),
+            ),
+        );
+        assert!(
+            super::shifted_bent_edge_changes(&graph, &[a, b].into_iter().collect(), delta)
+                .is_empty()
+        );
+    }
 
     #[test]
     fn normalization_stages_new_siblings_beyond_existing_ranges() {

@@ -39,26 +39,9 @@ fn reveal_area(
                 insert(area);
                 continue;
             }
-            let ViewPoint { x, y } = area.origin;
-            let ViewSize { width, height } = area.size;
-            let right = panel.origin.x + panel.size.width;
-            let bottom = panel.origin.y + panel.size.height;
-            insert(ViewRect::new(
-                area.origin,
-                ViewSize::new(panel.origin.x - x, height),
-            ));
-            insert(ViewRect::new(
-                ViewPoint::new(right, y),
-                ViewSize::new(x + width - right, height),
-            ));
-            insert(ViewRect::new(
-                area.origin,
-                ViewSize::new(width, panel.origin.y - y),
-            ));
-            insert(ViewRect::new(
-                ViewPoint::new(x, bottom),
-                ViewSize::new(width, y + height - bottom),
-            ));
+            for strip in crate::viewport::panel_strips(area, panel) {
+                insert(strip);
+            }
         }
         areas = next;
     }
@@ -141,7 +124,7 @@ impl CanvasEngine {
             source_instance_id: source.instance_id(),
             target_viewport: zoomed,
             pan_delta_view: ViewPoint::default(),
-            moved: false,
+            moved: !current.nearly_equals(zoomed),
             oversized: false,
             unfolded_ancestors: restore.unfolded_ancestors.clone(),
             exit_focus_root: restore.previous_focus_root.is_some(),
@@ -184,8 +167,7 @@ impl CanvasEngine {
             RevealTarget::Node(id) | RevealTarget::NodeSubRect { node: id, .. } => id,
         };
         let node = source.node(id).filter(|node| !node.hidden)?;
-        let same_document =
-            self.document == Some(source.source_id()) && self.instance == source.instance_id();
+        let same_document = self.document == Some(source.document_key());
         let focus = self.view.focus_root().filter(|_| same_document);
         let mut visited = FxHashSet::default();
         let authored = (!same_document).then(|| self.view.authored_node_rect(&node));
@@ -258,7 +240,7 @@ impl CanvasEngine {
         plan: &RevealPlan,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        if source.source_id() != plan.source_id || source.instance_id() != plan.source_instance_id {
+        if source.document_key() != plan.document_key() {
             return CanvasEffects::default();
         }
         let mut changed = self.set_reveal_folds(
@@ -284,9 +266,7 @@ impl CanvasEngine {
         restore: &RevealRestore,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        if source.source_id() != restore.source_id
-            || source.instance_id() != restore.source_instance_id
-        {
+        if source.document_key() != restore.document_key() {
             return CanvasEffects::default();
         }
         // Hosts can accumulate subsequent reveals by appending ancestor IDs. Missing
@@ -409,6 +389,7 @@ impl CanvasEngine {
         if target == self.view.viewport {
             return CanvasEffects::default();
         }
+        self.text_surface = None;
         self.view.viewport = target;
         self.drop_probe_dirty = true;
         self.invalidate_frame();
@@ -543,6 +524,36 @@ impl CanvasEngine {
         })
     }
 
+    /// Fit around an optional panel in viewport coordinates, using the active camera profile.
+    pub fn fit_bounds_avoiding_panel(
+        &mut self,
+        bounds: CanvasRect,
+        viewport_size: ViewSize,
+        panel: Option<ViewRect>,
+        padding_px: f32,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.set_viewport_size(viewport_size);
+        let camera = self.profile().camera;
+        let Some(target) = crate::fit_viewport_avoiding_panel(
+            bounds,
+            viewport_size,
+            camera.safe_insets,
+            panel,
+            padding_px,
+            camera.zoom_range.min(),
+            camera.zoom_range.max(),
+            camera.constraints,
+        ) else {
+            return false;
+        };
+        let anchor = bounds
+            .center()
+            .and_then(|p| target.screen_point_for_canvas(p));
+        self.navigate_anchored(target, anchor, transition, ChangeOrigin::Programmatic);
+        true
+    }
+
     /// Explicit insets include any desired padding and override the profile for this move.
     pub fn fit_bounds_with_insets(
         &mut self,
@@ -608,12 +619,7 @@ impl CanvasEngine {
     ) -> bool {
         self.sync(source);
         self.set_viewport_size(viewport_size);
-        let mut bounds = None;
-        for &id in nodes {
-            if let Some(rect) = self.live_node_rect(id) {
-                include_canvas_rect(&mut bounds, rect);
-            }
-        }
+        let bounds = self.live_bounds(source, nodes);
         bounds.is_some_and(|bounds| {
             self.fit_bounds_with_insets(bounds, viewport_size, insets, transition)
         })
@@ -800,10 +806,25 @@ impl CanvasEngine {
         if !self.has_live_geometry() {
             return self.view.content_bounds(source, false);
         }
+        self.live_bounds(source, self.view.draw_order())
+    }
+
+    fn live_bounds<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        nodes: &[NodeId],
+    ) -> Option<CanvasRect> {
+        let hulls = self.view.has_container_hulls().then(|| {
+            let live = self.view.live_node_overrides(&self.presentation(source));
+            self.view.frame_hulls(&live)
+        });
         let mut bounds = None;
-        for &node in self.view.draw_order() {
+        for &node in nodes {
             if let Some(rect) = self.live_node_rect(node) {
-                include_canvas_rect(&mut bounds, rect);
+                include_canvas_rect(
+                    &mut bounds,
+                    self.view.active_bounds(node, hulls.as_ref(), rect),
+                );
             }
         }
         bounds

@@ -192,8 +192,12 @@ impl CanvasController {
                     }
                 } else {
                     container.filter(|&node| {
-                        view.node_rect(source, node)
-                            .is_some_and(|rect| rect.contains_point(canvas_pos))
+                        view.node_rect(source, node).is_some_and(|rect| {
+                            view.container_hull(node).map_or_else(
+                                || rect.contains_point(canvas_pos),
+                                |h| h.contains_point(canvas_pos),
+                            )
+                        })
                     })
                 };
                 let before = view.selection.clone();

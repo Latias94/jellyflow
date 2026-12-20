@@ -242,11 +242,20 @@ impl CanvasRect {
         let min_y = self.origin.y.min(other.origin.y);
         let max_x = a_max.x.max(b_max.x);
         let max_y = a_max.y.max(b_max.y);
+        fn extent(min: f32, max: f32) -> f32 {
+            let exact = f64::from(max) - f64::from(min);
+            let width = exact as f32;
+            if f64::from(width) < exact || min + width < max {
+                width.next_up()
+            } else {
+                width
+            }
+        }
         let rect = Self {
             origin: CanvasPoint::new(min_x, min_y),
-            size: CanvasSize::new(max_x - min_x, max_y - min_y),
+            size: CanvasSize::new(extent(min_x, max_x), extent(min_y, max_y)),
         };
-        rect.is_finite().then_some(rect)
+        rect.checked_max().map(|_| rect)
     }
 
     #[must_use]

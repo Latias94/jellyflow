@@ -121,6 +121,44 @@ pub struct RevealPlan {
     pub restore: RevealRestore,
 }
 
+impl RevealRestore {
+    #[must_use]
+    pub const fn document_key(&self) -> crate::DocumentKey {
+        crate::DocumentKey::new(self.source_id, self.source_instance_id)
+    }
+
+    /// Extend a restore point, keeping the first state observed for each ancestor.
+    pub fn merge(&mut self, next: &Self) -> bool {
+        if self.document_key() != next.document_key() {
+            return false;
+        }
+        let mut seen: rustc_hash::FxHashSet<_> = self.unfolded_ancestors.iter().copied().collect();
+        self.unfolded_ancestors.extend(
+            next.unfolded_ancestors
+                .iter()
+                .copied()
+                .filter(|id| seen.insert(*id)),
+        );
+        seen.clear();
+        seen.extend(self.previous_fold_overrides.iter().map(|&(id, _)| id));
+        self.previous_fold_overrides.extend(
+            next.previous_fold_overrides
+                .iter()
+                .copied()
+                .filter(|&(id, _)| seen.insert(id)),
+        );
+        self.previous_focus_root = self.previous_focus_root.or(next.previous_focus_root);
+        true
+    }
+}
+
+impl RevealPlan {
+    #[must_use]
+    pub const fn document_key(&self) -> crate::DocumentKey {
+        crate::DocumentKey::new(self.source_id, self.source_instance_id)
+    }
+}
+
 /// Minimum screen translation to reveal a target, aligning oversized axes at the start.
 #[must_use]
 pub fn reveal_delta(target: ViewRect, safe: ViewRect) -> Option<ViewPoint> {
@@ -1081,6 +1119,69 @@ pub fn fit_viewport_with_insets(
         CanvasPoint::new(anchor.x / zoom - center.x, anchor.y / zoom - center.y),
         zoom,
     )
+}
+
+pub(crate) fn panel_strips(area: ViewRect, panel: ViewRect) -> [ViewRect; 4] {
+    let ViewPoint { x, y } = area.origin;
+    let ViewSize { width, height } = area.size;
+    let right = panel.origin.x + panel.size.width;
+    let bottom = panel.origin.y + panel.size.height;
+    [
+        ViewRect::new(area.origin, ViewSize::new(panel.origin.x - x, height)),
+        ViewRect::new(
+            ViewPoint::new(right, y),
+            ViewSize::new(x + width - right, height),
+        ),
+        ViewRect::new(area.origin, ViewSize::new(width, panel.origin.y - y)),
+        ViewRect::new(
+            ViewPoint::new(x, bottom),
+            ViewSize::new(width, y + height - bottom),
+        ),
+    ]
+}
+
+/// Fit into the largest usable zoom beside a panel, preferring less off-center fits.
+/// A panel covering the whole safe area falls back to the original padded fit.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn fit_viewport_avoiding_panel(
+    bounds: CanvasRect,
+    viewport_size: ViewSize,
+    base_insets: ViewInsets,
+    panel: Option<ViewRect>,
+    padding_px: f32,
+    min_zoom: f32,
+    max_zoom: f32,
+    constraints: ViewportConstraints,
+) -> Option<ViewportTransform> {
+    let base = base_insets.expanded(padding_px);
+    let safe = base.inset_rect(viewport_size)?;
+    let center = safe.center()?;
+    let fit = |insets| {
+        constrain_viewport(
+            fit_viewport_with_insets(bounds, viewport_size, insets, min_zoom, max_zoom)?,
+            constraints,
+        )
+    };
+    let Some(panel) = panel.filter(|p| p.is_positive_finite() && p.intersects(safe)) else {
+        return fit(base);
+    };
+    panel_strips(safe, panel)
+        .into_iter()
+        .filter_map(|area| {
+            let anchor = area.center()?;
+            let insets = ViewInsets::new(
+                area.origin.y,
+                viewport_size.width - area.origin.x - area.size.width,
+                viewport_size.height - area.origin.y - area.size.height,
+                area.origin.x,
+            );
+            let distance = (anchor.x - center.x).hypot(anchor.y - center.y);
+            Some((fit(insets)?, distance))
+        })
+        .max_by(|(a, da), (b, db)| a.zoom.total_cmp(&b.zoom).then_with(|| db.total_cmp(da)))
+        .map(|(target, _)| target)
+        .or_else(|| fit(base))
 }
 
 const fn valid_zoom(zoom: f32) -> bool {

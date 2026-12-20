@@ -1,7 +1,7 @@
 use super::hierarchy::VisibilityBlock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::ids::{EdgeId, GraphId, NodeId};
+use crate::ids::{EdgeId, NodeId};
 use crate::model::normalized_origin;
 use crate::routing::DEFAULT_EDGE_INTERACTION_WIDTH;
 use crate::store::{GraphDelta, GraphSource, NodeFacts};
@@ -14,26 +14,23 @@ impl CanvasView {
     /// Synchronizes view caches, hierarchy projections, draw order, and selection with `source`.
     ///
     /// - `O(1)` no-op when `source.revisions()` returns `Some(revs)` whose `(topology, geometry)`
-    ///   key and `source.source_id()` match the last sync — content-only text edits cost zero!
+    ///   key and `source.document_key()` match the last sync — content-only text edits cost zero!
     /// - Document swaps with matching revision numbers (e.g. both at `0`) always trigger a full
     ///   resync when the document ID or runtime instance changes.
     /// - Cold sync runs in `O(V + E)` even on unindexed custom `GraphSource` implementations.
     pub fn sync_graph<S: GraphSource + ?Sized>(&mut self, source: &S) {
-        let source_id = source.source_id();
+        let document = source.document_key();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
-        if self.instance == source.instance_id()
-            && spatial_key.is_some()
-            && self.last_sync == Some((source_id, spatial_key))
-        {
+        if spatial_key.is_some() && self.last_sync == Some((document, spatial_key)) {
             return;
         }
-        self.sync_full(source, source_id, spatial_key);
+        self.sync_full(source, document, spatial_key);
     }
 
     pub(crate) fn resync_graph<S: GraphSource + ?Sized>(&mut self, source: &S) {
         self.sync_full(
             source,
-            source.source_id(),
+            source.document_key(),
             source.revisions().map(|rev| rev.spatial_key()),
         );
     }
@@ -41,21 +38,18 @@ impl CanvasView {
     fn sync_full<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        source_id: GraphId,
+        document: crate::DocumentKey,
         spatial_key: Option<(u64, u64)>,
     ) {
         self.projection_dirty = false;
-        let switching_document = self.last_sync.is_some_and(|(prev_id, _)| {
-            prev_id != source_id || self.instance != source.instance_id()
-        });
-        self.instance = source.instance_id();
+        let switching_document = self.last_sync.is_some_and(|(prev, _)| prev != document);
         if switching_document {
             self.reset_document_caches();
         }
         let mut live_nodes = FxHashSet::default();
         let mut moved_or_changed_nodes = FxHashSet::default();
         let mut hierarchy_dirty = switching_document || self.last_sync.is_none();
-        self.last_sync = Some((source_id, spatial_key));
+        self.last_sync = Some((document, spatial_key));
         let mut bounds_dirty = switching_document;
         let mut scene_dirty = hierarchy_dirty;
 
@@ -314,15 +308,11 @@ impl CanvasView {
     /// sync on document switches, cycles, focus root removal, or port mutations.
     /// An empty delta on an already synced, versionless document means there are no changes.
     pub fn sync_delta<S: GraphSource + ?Sized>(&mut self, source: &S, delta: &GraphDelta) {
-        let source_id = source.source_id();
+        let document = source.document_key();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
-        if self.instance != source.instance_id() {
-            self.sync_full(source, source_id, spatial_key);
-            return;
-        }
         if self.projection_dirty || delta.is_empty() {
-            if self.projection_dirty || self.last_sync != Some((source_id, spatial_key)) {
-                self.sync_full(source, source_id, spatial_key);
+            if self.projection_dirty || self.last_sync != Some((document, spatial_key)) {
+                self.sync_full(source, document, spatial_key);
             }
             return;
         }
@@ -331,9 +321,9 @@ impl CanvasView {
             || self
                 .focus_root
                 .is_some_and(|root| delta.removed_nodes.contains(&root))
-            || self.last_sync.is_none_or(|(id, _)| id != source_id)
+            || self.last_sync.is_none_or(|(id, _)| id != document)
         {
-            self.sync_full(source, source_id, spatial_key);
+            self.sync_full(source, document, spatial_key);
             return;
         }
         let mut dirty_nodes = Vec::new();
@@ -353,7 +343,7 @@ impl CanvasView {
             dirty_nodes.push(node);
         }
         hierarchy.extend(delta.removed_nodes.iter().copied());
-        self.last_sync = Some((source_id, spatial_key));
+        self.last_sync = Some((document, spatial_key));
         self.invalidate_emphasis();
         self.touch_scene();
         let mut changed = FxHashSet::default();
@@ -395,6 +385,7 @@ impl CanvasView {
         if !delta.removed_nodes.is_empty() {
             self.forget_overrides(&delta.removed_nodes, false, &mut geometry);
         }
+        let mut added = Vec::new();
         for node in &dirty_nodes {
             if self.nodes.contains_key(&node.id) {
                 if self.update_synced_node(node) {
@@ -402,6 +393,7 @@ impl CanvasView {
                 }
             } else {
                 self.insert_synced_node(node);
+                added.push(node.id);
                 self.nodes.get_mut(&node.id).unwrap().effectively_visible = false;
                 changed.insert(node.id);
             }
@@ -409,8 +401,7 @@ impl CanvasView {
         if !delta.removed_nodes.is_empty() {
             self.draw_order.retain(|id| self.nodes.contains_key(id));
         }
-        if !delta.added_nodes.is_empty() {
-            let mut added = delta.added_nodes.clone();
+        if !added.is_empty() {
             added.sort_unstable();
             for id in added {
                 self.nodes.get_mut(&id).unwrap().draw_rank = self.next_draw_rank;
@@ -596,38 +587,45 @@ impl CanvasView {
             }
         }
         let mut stack = Vec::new();
+        // Resolve each shared trunk once. A cached None denotes a nested root.
+        let mut contexts = FxHashMap::default();
+        let mut path = Vec::new();
         for &id in roots {
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
             let mut parent = node.hierarchy_parent();
-            let mut proxy = None;
-            // The number of ancestors is bounded even for an untrusted source.
-            let mut remaining = self.nodes.len();
-            let mut nested = false;
-            let mut scope = self.focus_root.is_none() || self.focus_root == Some(id);
+            let mut context = Some((self.focus_root.is_none(), None));
             while let Some(p) = parent {
-                if remaining == 0 || p == id {
-                    return false;
-                }
-                remaining -= 1;
                 if roots.contains(&p) {
-                    nested = true;
+                    context = None;
+                    break;
+                }
+                if let Some(&cached) = contexts.get(&p) {
+                    context = cached;
                     break;
                 }
                 let Some(ancestor) = self.nodes.get(&p) else {
                     return false;
                 };
-                scope |= self.focus_root == Some(p);
-                if proxy.is_none() {
-                    proxy = ancestor.visibility_block.or_else(|| {
+                if path.len() >= self.nodes.len() {
+                    return false;
+                }
+                path.push(p);
+                parent = ancestor.hierarchy_parent();
+            }
+            while let Some(p) = path.pop() {
+                context = context.map(|(scope, inherited)| {
+                    let ancestor = &self.nodes[&p];
+                    let block = ancestor.visibility_block.or_else(|| {
                         (ancestor.effectively_visible && self.is_collapsed(p))
                             .then_some(VisibilityBlock::Folded(p))
                     });
-                }
-                parent = ancestor.hierarchy_parent();
+                    (scope || self.focus_root == Some(p), block.or(inherited))
+                });
+                contexts.insert(p, context);
             }
-            if !nested {
+            if let Some((scope, proxy)) = context {
                 stack.push((id, scope, proxy));
             }
         }

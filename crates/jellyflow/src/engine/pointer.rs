@@ -65,10 +65,25 @@ impl CanvasEngine {
         }
     }
 
+    fn record_text_surface(
+        &mut self,
+        hit: HitTarget,
+        sample: PointerSample,
+        context: InputContext,
+    ) {
+        self.text_surface = Some(super::TextSurface {
+            hit,
+            modifiers: sample.modifiers,
+            context,
+            scene: self.view.scene_rev(),
+            viewport: self.viewport(),
+        });
+    }
+
     pub(super) fn text_cursor(&self) -> bool {
-        self.text_surface.is_some_and(|(hit, modifiers, ctx)| {
+        self.text_surface.is_some_and(|surface| {
             matches!(
-                self.primary_owner(hit, modifiers, ctx),
+                self.primary_owner(surface.hit, surface.modifiers, surface.context),
                 PressOwner::Text | PressOwner::Editor
             )
         })
@@ -92,6 +107,15 @@ impl CanvasEngine {
         self.animator.cancel();
         self.set_viewport_size(sample.viewport_size);
         let (hit, hover_owner) = self.input_hit(target, sample.view_pos, ctx);
+        // Closing an inline editor can immediately invalidate native hit regions.
+        let adornment = match hit {
+            HitTarget::NodeAdornment(node, slot) => self
+                .hit_plan
+                .as_ref()
+                .and_then(|plan| plan.hits.adornment_rect(node, slot))
+                .map(|rect| HeldPointer::Adornment { node, slot, rect }),
+            _ => None,
+        };
         let primary = sample.button == PointerButton::Left;
         let editing_here = self.editing_node().is_some_and(|node| {
             hit_node(target, hit) == Some(node)
@@ -113,7 +137,7 @@ impl CanvasEngine {
             && sample.modifiers.control
             && profile.bindings.right_ctrl_cut;
         let tool = self.tool_mode();
-        self.text_surface = Some((hit, sample.modifiers, ctx));
+        self.record_text_surface(hit, sample, ctx);
         let owner = if primary {
             self.primary_owner(hit, sample.modifiers, ctx)
         } else if ctx.over_interactive_child && !is_pan {
@@ -126,10 +150,6 @@ impl CanvasEngine {
             || owner != PressOwner::Canvas
         {
             self.clicks.clear();
-            CanvasEffects::default()
-        } else if primary && let HitTarget::NodeAdornment(node, slot) = hit {
-            self.clicks.clear();
-            self.pointer = Some(HeldPointer::Adornment(node, slot));
             CanvasEffects::default()
         } else if primary && hit == HitTarget::MiniMap {
             self.clicks.clear();
@@ -173,6 +193,14 @@ impl CanvasEngine {
                 &policy,
                 hit,
             )
+        } else if primary
+            && tool == ToolMode::Select
+            && !self.controller.is_connecting()
+            && let Some(press) = adornment
+        {
+            self.clicks.clear();
+            self.pointer = Some(press);
+            CanvasEffects::default()
         } else if primary {
             self.primary_press(target, sample, hit, editing_here)
         } else {
@@ -354,6 +382,11 @@ impl CanvasEngine {
             .node(node)
             .is_some_and(|facts| facts.is_container || facts.z_index < 0)
             && self.live_node_rect(node).is_some_and(|rect| {
+                let rect = self.view.active_bounds(
+                    node,
+                    self.hit_plan.as_ref().map(crate::HitPlan::hulls),
+                    rect,
+                );
                 !geometry.hits_container_drag_handle(rect, sample.view_pos, self.view.viewport)
                     || (sample.modifiers.shift && geometry.container_drag_header_height.is_none())
             })
@@ -428,7 +461,7 @@ impl CanvasEngine {
                     ..CanvasEffects::default()
                 };
             }
-            Some(HeldPointer::Adornment(..) | HeldPointer::EdgeClick(..)) => {
+            Some(HeldPointer::Adornment { .. } | HeldPointer::EdgeClick(..)) => {
                 return CanvasEffects {
                     consumed: true,
                     ..CanvasEffects::default()
@@ -441,10 +474,15 @@ impl CanvasEngine {
         }
         if self.controller.is_idle() {
             let (hit, bridge) = self.input_hit(target, sample.view_pos, ctx);
-            self.text_surface = Some((hit, sample.modifiers, ctx));
-            return self
-                .controller
-                .on_hover(target, &self.view, hit, sample.view_pos, bridge);
+            self.record_text_surface(hit, sample, ctx);
+            return self.controller.on_hover(
+                target,
+                &self.view,
+                hit,
+                sample.view_pos,
+                bridge,
+                self.hit_plan.as_ref().map(crate::HitPlan::hulls),
+            );
         }
         let pointer_occluded =
             self.pointer_occluded(sample.view_pos, sample.viewport_size, ctx.minimap_rect);
@@ -490,18 +528,30 @@ impl CanvasEngine {
             || ctx.over_selectable_text
             || matches!(
                 pointer,
-                HeldPointer::Branch { .. } | HeldPointer::Adornment(..)
+                HeldPointer::Branch { .. } | HeldPointer::Adornment { .. }
             ) {
             self.input_hit(target, sample.view_pos, ctx)
         } else {
             (HitTarget::Background, None)
         };
-        self.text_surface = Some((hit, sample.modifiers, ctx));
+        self.record_text_surface(hit, sample, ctx);
         let (mut effects, confirmed) = match pointer {
-            HeldPointer::Adornment(node, slot) => {
+            HeldPointer::Adornment { node, slot, rect } => {
                 let mut effects = CanvasEffects::default();
-                if hit == HitTarget::NodeAdornment(node, slot)
-                    && self.view.is_node_effectively_visible(node)
+                let fallback = self.hit_stamp.is_none()
+                    && !matches!(
+                        hit,
+                        HitTarget::Overlay(_)
+                            | HitTarget::Occluder
+                            | HitTarget::MiniMap
+                            | HitTarget::NodeAdornment(..)
+                    )
+                    && rect.contains_point(sample.view_pos);
+                if (hit == HitTarget::NodeAdornment(node, slot) || fallback)
+                    && self
+                        .hit_plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.adornment_owner(&self.view, node))
                 {
                     effects
                         .events
@@ -524,9 +574,14 @@ impl CanvasEngine {
                 can_reparent,
                 mode,
             } => {
-                let mut effects =
-                    self.controller
-                        .on_hover(target, &self.view, hit, sample.view_pos, bridge);
+                let mut effects = self.controller.on_hover(
+                    target,
+                    &self.view,
+                    hit,
+                    sample.view_pos,
+                    bridge,
+                    self.hit_plan.as_ref().map(crate::HitPlan::hulls),
+                );
                 if self.view.structural_route(child).is_some() {
                     let dragging = start.distance_to(sample.view_pos)
                         >= self.profile().gestures.connection_drag_threshold_px;

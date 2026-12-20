@@ -194,6 +194,7 @@ pub(super) enum UndoOp<N, E, P> {
         revisions: RevisionChanges,
     },
     Snapshot {
+        revisions: RevisionChanges,
         before: Box<Graph<N, E, P>>,
         after: Box<Graph<N, E, P>>,
     },
@@ -213,9 +214,9 @@ impl<N, E, P> UndoOp<N, E, P> {
             | Self::SetBranchConnector { .. }
             | Self::SetEdgeLabelPlacement { .. }
             | Self::SetEdgeRoute { .. } => bump == RevisionBump::Geometry,
-            Self::Batch { revisions, .. } => revisions.includes(bump),
-            // Trusted snapshot edits can change topology, geometry, and payloads together.
-            Self::Snapshot { .. } => true,
+            Self::Batch { revisions, .. } | Self::Snapshot { revisions, .. } => {
+                revisions.includes(bump)
+            }
             _ => bump == RevisionBump::Topology,
         }
     }
@@ -291,10 +292,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if self.policy.is_read_only() {
             return false;
         }
-        let Some(entry) = self.undo_stack.pop_back() else {
+        // Stage the entire operation while both stacks and the document are untouched.
+        let Some(op) = self.undo_stack.back().map(|entry| entry.op.clone()) else {
             return false;
         };
-        self.apply_undo_op(&entry.op);
+        self.replay_undo(op);
+        let entry = self
+            .undo_stack
+            .pop_back()
+            .expect("replay preserves history");
         self.bump_revisions_for(&entry.op);
         self.redo_stack.push(UndoEntry {
             op: entry.op,
@@ -308,10 +314,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if self.policy.is_read_only() {
             return false;
         }
-        let Some(entry) = self.redo_stack.pop() else {
+        // Stage the entire operation while both stacks and the document are untouched.
+        let Some(op) = self.redo_stack.last().map(|entry| entry.op.clone()) else {
             return false;
         };
-        self.apply_redo_op(&entry.op);
+        self.replay_redo(op);
+        let entry = self.redo_stack.pop().expect("replay preserves history");
         self.bump_revisions_for(&entry.op);
         if self.undo_stack.len() >= self.max_history {
             self.undo_stack.pop_front();
@@ -405,22 +413,26 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     }
 
     pub(super) fn apply_redo_op(&mut self, op: &UndoOp<N, E, P>) {
+        self.replay_redo(op.clone());
+    }
+
+    fn replay_redo(&mut self, op: UndoOp<N, E, P>) {
         match op {
             UndoOp::MoveNodes(records) => {
-                for &(id, _, after) in records {
+                for (id, _, after) in records {
                     if let Some(node) = self.graph.nodes.get_mut(&id) {
                         node.pos = after;
                     }
                 }
             }
             UndoOp::ResizeNode { node, after, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.sizing = *after;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.sizing = after;
                 }
             }
             UndoOp::UpdateNodeData { node, after, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.data = after.clone();
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.data = after;
                 }
             }
             UndoOp::ReparentBranch {
@@ -430,57 +442,57 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 new_side,
                 ..
             } => {
-                self.set_node_branch_raw(*node, *new_parent, *new_order, *new_side);
+                self.set_node_branch_raw(node, new_parent, new_order, new_side);
             }
             UndoOp::ReorderSiblings { parent, records } => {
-                for &(node_id, _, after_order) in records {
+                for (node_id, _, after_order) in records {
                     let side = self
                         .graph
                         .nodes
                         .get(&node_id)
                         .map_or(BranchSide::Auto, |n| n.branch_side);
-                    self.set_node_branch_raw(node_id, *parent, after_order, side);
+                    self.set_node_branch_raw(node_id, parent, after_order, side);
                 }
             }
             UndoOp::SetContainer { node, after, .. } => {
-                self.set_node_container_raw(*node, *after);
+                self.set_node_container_raw(node, after);
             }
             UndoOp::SetBranchOffset { node, after, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.branch_offset = *after;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.branch_offset = after;
                 }
             }
             UndoOp::SetBranchSummary { node, after, .. } => {
-                if let Some(record) = self.graph.nodes.get_mut(node) {
+                if let Some(record) = self.graph.nodes.get_mut(&node) {
                     self.index.remove_node_hierarchy(record);
-                    record.branch_summary.clone_from(after);
+                    record.branch_summary = after;
                     self.index.insert_node_hierarchy(record);
                 }
             }
             UndoOp::SetBranchConnector { node, after, .. } => {
-                if let Some(record) = self.graph.nodes.get_mut(node) {
-                    record.branch_connector = *after;
+                if let Some(record) = self.graph.nodes.get_mut(&node) {
+                    record.branch_connector = after;
                 }
             }
             UndoOp::SetBranchLayout { node, after, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.branch_layout = *after;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.branch_layout = after;
                 }
             }
             UndoOp::SetBranchSideLocked { node, after, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.branch_side_locked = *after;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.branch_side_locked = after;
                 }
             }
             UndoOp::SetCollapsed { node, after, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.collapsed = *after;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.collapsed = after;
                 }
             }
             UndoOp::SetNodesMuted { nodes, muted } => {
                 for id in nodes {
-                    if let Some(node) = self.graph.nodes.get_mut(id) {
-                        node.muted = *muted;
+                    if let Some(node) = self.graph.nodes.get_mut(&id) {
+                        node.muted = muted;
                     }
                 }
             }
@@ -498,13 +510,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 edges,
             } => {
                 for n in nodes {
-                    self.insert_node_raw(n.clone());
+                    self.insert_node_raw(n);
                 }
                 for p in ports {
-                    self.insert_port_raw(p.clone());
+                    self.insert_port_raw(p);
                 }
                 for e in edges {
-                    self.insert_edge_raw(e.clone());
+                    self.insert_edge_raw(e);
                 }
             }
             UndoOp::TransferPort {
@@ -512,8 +524,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 target,
                 new_key,
                 ..
-            } => self.transfer_port_raw(*port, *target, new_key),
-            UndoOp::AddPort(port) => self.insert_port_raw(port.clone()),
+            } => self.transfer_port_raw(port, target, &new_key),
+            UndoOp::AddPort(port) => self.insert_port_raw(port),
             UndoOp::RemovePort { port, edges } => {
                 for e in edges {
                     self.remove_edge_raw(e.id);
@@ -524,7 +536,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 for e in removed {
                     self.remove_edge_raw(e.id);
                 }
-                self.insert_edge_raw(added.clone());
+                self.insert_edge_raw(added);
             }
             UndoOp::Reconnect {
                 edge,
@@ -542,42 +554,42 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     self.remove_edge_raw(e.id);
                 }
                 self.index.remove_edge(
-                    *edge,
-                    *old_source,
-                    *old_target,
-                    *old_source_anchor,
-                    *old_target_anchor,
+                    edge,
+                    old_source,
+                    old_target,
+                    old_source_anchor,
+                    old_target_anchor,
                 );
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    e.source = *new_source;
-                    e.source_anchor = *new_source_anchor;
-                    e.target = *new_target;
-                    e.target_anchor = *new_target_anchor;
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.source = new_source;
+                    e.source_anchor = new_source_anchor;
+                    e.target = new_target;
+                    e.target_anchor = new_target_anchor;
                 }
                 self.index.insert_edge(
-                    *edge,
-                    *new_source,
-                    *new_target,
-                    *new_source_anchor,
-                    *new_target_anchor,
+                    edge,
+                    new_source,
+                    new_target,
+                    new_source_anchor,
+                    new_target_anchor,
                 );
             }
             UndoOp::RemoveEdge(edge) => self.remove_edge_raw(edge.id),
             UndoOp::SetEdgeExtraLabels { edge, after, .. } => {
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    e.extra_labels.clone_from(after);
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.extra_labels = after;
                 }
             }
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    for &(index, _, point) in points {
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    for (index, _, point) in points {
                         e.extra_labels[index].placement = EdgeLabelPlacement::CanvasPoint(point);
                     }
                 }
             }
             UndoOp::SetEdgeLabelPlacement { edge, after, .. } => {
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    e.label_placement = *after;
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.label_placement = after;
                 }
             }
             UndoOp::SetEdgeRoute {
@@ -586,9 +598,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 after_waypoints,
                 ..
             } => {
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    e.route = *after_route;
-                    e.waypoints = after_waypoints.clone();
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.route = after_route;
+                    e.waypoints = after_waypoints;
                 }
             }
             UndoOp::Delete {
@@ -604,7 +616,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 for p in ports {
                     self.remove_port_raw(p.id);
                 }
-                for &(nid, _, after_parent) in reparented_branches {
+                for (nid, _, after_parent) in reparented_branches {
                     if let Some((ord, side)) = self
                         .graph
                         .nodes
@@ -614,7 +626,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                         self.set_node_branch_raw(nid, after_parent, ord, side);
                     }
                 }
-                for &(nid, _, after_container) in reparented_containers {
+                for (nid, _, after_container) in reparented_containers {
                     self.set_node_container_raw(nid, after_container);
                 }
                 for n in nodes {
@@ -623,33 +635,33 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             }
             UndoOp::Batch { ops, .. } => {
                 for sub in ops {
-                    self.apply_redo_op(sub);
+                    self.replay_redo(sub);
                 }
             }
             UndoOp::Snapshot { after, .. } => {
-                self.graph = (**after).clone();
+                self.graph = *after;
                 self.index = GraphIndex::rebuild(&self.graph);
             }
         }
     }
 
-    pub(super) fn apply_undo_op(&mut self, op: &UndoOp<N, E, P>) {
+    pub(super) fn replay_undo(&mut self, op: UndoOp<N, E, P>) {
         match op {
             UndoOp::MoveNodes(records) => {
-                for &(id, before, _) in records {
+                for (id, before, _) in records {
                     if let Some(node) = self.graph.nodes.get_mut(&id) {
                         node.pos = before;
                     }
                 }
             }
             UndoOp::ResizeNode { node, before, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.sizing = *before;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.sizing = before;
                 }
             }
             UndoOp::UpdateNodeData { node, before, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.data = before.clone();
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.data = before;
                 }
             }
             UndoOp::ReparentBranch {
@@ -659,56 +671,56 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 old_side,
                 ..
             } => {
-                self.set_node_branch_raw(*node, *old_parent, *old_order, *old_side);
+                self.set_node_branch_raw(node, old_parent, old_order, old_side);
             }
             UndoOp::ReorderSiblings { parent, records } => {
-                for &(node_id, before_order, _) in records {
+                for (node_id, before_order, _) in records {
                     let side = self
                         .graph
                         .nodes
                         .get(&node_id)
                         .map_or(BranchSide::Auto, |n| n.branch_side);
-                    self.set_node_branch_raw(node_id, *parent, before_order, side);
+                    self.set_node_branch_raw(node_id, parent, before_order, side);
                 }
             }
             UndoOp::SetContainer { node, before, .. } => {
-                self.set_node_container_raw(*node, *before);
+                self.set_node_container_raw(node, before);
             }
             UndoOp::SetBranchOffset { node, before, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.branch_offset = *before;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.branch_offset = before;
                 }
             }
             UndoOp::SetBranchSummary { node, before, .. } => {
-                if let Some(record) = self.graph.nodes.get_mut(node) {
+                if let Some(record) = self.graph.nodes.get_mut(&node) {
                     self.index.remove_node_hierarchy(record);
-                    record.branch_summary.clone_from(before);
+                    record.branch_summary = before;
                     self.index.insert_node_hierarchy(record);
                 }
             }
             UndoOp::SetBranchConnector { node, before, .. } => {
-                if let Some(record) = self.graph.nodes.get_mut(node) {
-                    record.branch_connector = *before;
+                if let Some(record) = self.graph.nodes.get_mut(&node) {
+                    record.branch_connector = before;
                 }
             }
             UndoOp::SetBranchLayout { node, before, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.branch_layout = *before;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.branch_layout = before;
                 }
             }
             UndoOp::SetBranchSideLocked { node, before, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.branch_side_locked = *before;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.branch_side_locked = before;
                 }
             }
             UndoOp::SetCollapsed { node, before, .. } => {
-                if let Some(n) = self.graph.nodes.get_mut(node) {
-                    n.collapsed = *before;
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.collapsed = before;
                 }
             }
             UndoOp::SetNodesMuted { nodes, muted } => {
                 for id in nodes {
-                    if let Some(node) = self.graph.nodes.get_mut(id) {
+                    if let Some(node) = self.graph.nodes.get_mut(&id) {
                         node.muted = !muted;
                     }
                 }
@@ -741,18 +753,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 source,
                 old_key,
                 ..
-            } => self.transfer_port_raw(*port, *source, old_key),
+            } => self.transfer_port_raw(port, source, &old_key),
             UndoOp::AddPort(port) => self.remove_port_raw(port.id),
             UndoOp::RemovePort { port, edges } => {
-                self.insert_port_raw(port.clone());
+                self.insert_port_raw(port);
                 for e in edges {
-                    self.insert_edge_raw(e.clone());
+                    self.insert_edge_raw(e);
                 }
             }
             UndoOp::Connect { added, removed } => {
                 self.remove_edge_raw(added.id);
                 for e in removed {
-                    self.insert_edge_raw(e.clone());
+                    self.insert_edge_raw(e);
                 }
             }
             UndoOp::Reconnect {
@@ -768,45 +780,45 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 removed,
             } => {
                 self.index.remove_edge(
-                    *edge,
-                    *new_source,
-                    *new_target,
-                    *new_source_anchor,
-                    *new_target_anchor,
+                    edge,
+                    new_source,
+                    new_target,
+                    new_source_anchor,
+                    new_target_anchor,
                 );
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    e.source = *old_source;
-                    e.source_anchor = *old_source_anchor;
-                    e.target = *old_target;
-                    e.target_anchor = *old_target_anchor;
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.source = old_source;
+                    e.source_anchor = old_source_anchor;
+                    e.target = old_target;
+                    e.target_anchor = old_target_anchor;
                 }
                 self.index.insert_edge(
-                    *edge,
-                    *old_source,
-                    *old_target,
-                    *old_source_anchor,
-                    *old_target_anchor,
+                    edge,
+                    old_source,
+                    old_target,
+                    old_source_anchor,
+                    old_target_anchor,
                 );
                 for e in removed {
-                    self.insert_edge_raw(e.clone());
+                    self.insert_edge_raw(e);
                 }
             }
-            UndoOp::RemoveEdge(edge) => self.insert_edge_raw(edge.clone()),
+            UndoOp::RemoveEdge(edge) => self.insert_edge_raw(edge),
             UndoOp::SetEdgeExtraLabels { edge, before, .. } => {
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    e.extra_labels.clone_from(before);
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.extra_labels = before;
                 }
             }
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    for &(index, point, _) in points {
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    for (index, point, _) in points {
                         e.extra_labels[index].placement = EdgeLabelPlacement::CanvasPoint(point);
                     }
                 }
             }
             UndoOp::SetEdgeLabelPlacement { edge, before, .. } => {
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    e.label_placement = *before;
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.label_placement = before;
                 }
             }
             UndoOp::SetEdgeRoute {
@@ -815,9 +827,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 before_waypoints,
                 ..
             } => {
-                if let Some(e) = self.graph.edges.get_mut(edge) {
-                    e.route = *before_route;
-                    e.waypoints = before_waypoints.clone();
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.route = before_route;
+                    e.waypoints = before_waypoints;
                 }
             }
             UndoOp::Delete {
@@ -828,9 +840,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 reparented_containers,
             } => {
                 for n in nodes {
-                    self.insert_node_raw(n.clone());
+                    self.insert_node_raw(n);
                 }
-                for &(nid, before_parent, _) in reparented_branches {
+                for (nid, before_parent, _) in reparented_branches {
                     if let Some((ord, side)) = self
                         .graph
                         .nodes
@@ -840,23 +852,23 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                         self.set_node_branch_raw(nid, before_parent, ord, side);
                     }
                 }
-                for &(nid, before_container, _) in reparented_containers {
+                for (nid, before_container, _) in reparented_containers {
                     self.set_node_container_raw(nid, before_container);
                 }
                 for p in ports {
-                    self.insert_port_raw(p.clone());
+                    self.insert_port_raw(p);
                 }
                 for e in edges {
-                    self.insert_edge_raw(e.clone());
+                    self.insert_edge_raw(e);
                 }
             }
             UndoOp::Batch { ops, .. } => {
-                for sub in ops.iter().rev() {
-                    self.apply_undo_op(sub);
+                for sub in ops.into_iter().rev() {
+                    self.replay_undo(sub);
                 }
             }
             UndoOp::Snapshot { before, .. } => {
-                self.graph = (**before).clone();
+                self.graph = *before;
                 self.index = GraphIndex::rebuild(&self.graph);
             }
         }

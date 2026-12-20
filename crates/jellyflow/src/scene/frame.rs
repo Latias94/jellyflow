@@ -58,8 +58,7 @@ pub struct MountPlan {
     pub visible_edges: Vec<EdgeId>,
     pub presentation: InteractionPresentation,
     pub(crate) frame_rev: u64,
-    pub(crate) document: GraphId,
-    instance: Option<u64>,
+    pub(crate) document: crate::DocumentKey,
     pub(crate) revisions: Option<GraphRevisions>,
     scene_rev: u64,
     options: RenderLayoutOptions,
@@ -68,7 +67,7 @@ pub struct MountPlan {
 impl MountPlan {
     #[must_use]
     pub const fn document(&self) -> GraphId {
-        self.document
+        self.document.source_id()
     }
 
     #[must_use]
@@ -142,8 +141,7 @@ impl CanvasView {
             visible_edges,
             presentation,
             frame_rev,
-            document: source.source_id(),
-            instance: source.instance_id(),
+            document: source.document_key(),
             revisions: source.revisions(),
             scene_rev: self.scene_rev(),
             options,
@@ -156,8 +154,7 @@ impl CanvasView {
         mount: &MountPlan,
         measurements: impl IntoIterator<Item = NodeMeasurement>,
     ) -> bool {
-        if mount.instance != source.instance_id()
-            || mount.document != source.source_id()
+        if mount.document != source.document_key()
             || mount.revisions != source.revisions()
             || mount.viewport != self.viewport()
             || mount.scene_rev() != self.scene_rev()

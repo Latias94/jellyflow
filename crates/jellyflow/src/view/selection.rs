@@ -134,9 +134,8 @@ impl Clone for EmphasisCache {
 
 #[derive(Debug)]
 struct EmphasisEntry {
-    document: crate::GraphId,
-    instance: Option<u64>,
-    topology: Option<u64>,
+    document: crate::DocumentKey,
+    topology: u64,
     selection: Selection,
     mode: EmphasisMode,
     reach: Option<std::sync::Arc<SubgraphReach>>,
@@ -399,12 +398,12 @@ impl CanvasView {
         if self.emphasis_mode == EmphasisMode::None {
             return None;
         }
-        let document = source.source_id();
-        let instance = source.instance_id();
-        let topology = source.revisions().map(|r| r.topology);
+        let document = source.document_key();
+        let Some(topology) = source.revisions().map(|r| r.topology) else {
+            return self.compute_emphasis(source).map(std::sync::Arc::new);
+        };
         if let Some(entry) = self.emphasis_cache.0.read().unwrap().as_ref()
             && entry.document == document
-            && entry.instance == instance
             && entry.topology == topology
             && entry.selection == self.selection
             && entry.mode == self.emphasis_mode
@@ -414,7 +413,6 @@ impl CanvasView {
         let reach = self.compute_emphasis(source).map(std::sync::Arc::new);
         *self.emphasis_cache.0.write().unwrap() = Some(EmphasisEntry {
             document,
-            instance,
             topology,
             selection: self.selection.clone(),
             mode: self.emphasis_mode.clone(),

@@ -125,7 +125,13 @@ fn subrect_is_relative_to_the_card_and_zoom_policy_respects_limits() {
             .unwrap();
         assert_eq!(zoomed.target_viewport.zoom, expected);
         assert_eq!(zoomed.pan_delta_view, ViewPoint::default());
-        assert!(!zoomed.moved);
+        assert_eq!(zoomed.moved, expected != 1.);
+        let mut camera = engine.clone();
+        assert_eq!(
+            camera.apply_reveal(&store, &zoomed, None).redraw,
+            zoomed.moved
+        );
+        assert_eq!(camera.viewport().zoom, expected);
         let center = zoomed
             .target_viewport
             .screen_point_for_canvas(CanvasPoint::new(500., 350.))
@@ -857,4 +863,75 @@ fn accumulated_reveals_restore_appended_document_folds() {
     assert!(store.undo());
     engine.sync(&store);
     assert!(!engine.view().is_collapsed(second));
+}
+
+#[test]
+fn restore_chain_preserves_first_overrides_and_rejects_reloads() {
+    let mut store = GraphStore::new(Graph::<()>::new());
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    let plan = engine
+        .plan_reveal(
+            &store,
+            rect(100., 100., 30., 30.),
+            SIZE,
+            RevealOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        engine.document_key(),
+        Some(DocumentKey::from_source(&store))
+    );
+    assert_eq!(engine.document_key(), Some(plan.document_key()));
+    let mut first = plan.restore;
+    let [a, b] = [1, 2].map(NodeId::from_u64);
+    first.previous_focus_root = Some(None);
+    first.previous_fold_overrides = vec![(a, None)];
+    first.unfolded_ancestors = vec![a];
+    let mut next = first.clone();
+    next.viewport.zoom = 2.;
+    next.previous_focus_root = Some(Some(a));
+    next.previous_fold_overrides = vec![(a, Some(false)), (b, Some(true))];
+    next.unfolded_ancestors.push(b);
+    assert!(first.merge(&next));
+    assert_eq!(first.unfolded_ancestors, [a, b]);
+    assert_eq!(first.previous_fold_overrides, [(a, None), (b, Some(true))]);
+    assert_eq!(first.viewport, engine.viewport());
+    assert_eq!(first.previous_focus_root, Some(None));
+    store.reload_graph(store.graph().clone()).unwrap();
+    next.source_instance_id = store.instance_id();
+    let before = first.clone();
+    assert!(!first.merge(&next));
+    assert_eq!(first, before);
+}
+
+#[test]
+fn panel_fit_uses_largest_strip_and_falls_back_under_full_occlusion() {
+    let bounds = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(100., 100.));
+    let fit = |panel| {
+        fit_viewport_avoiding_panel(
+            bounds,
+            SIZE,
+            ViewInsets::ZERO,
+            panel,
+            0.,
+            0.01,
+            10.,
+            ViewportConstraints::unconstrained(),
+        )
+        .unwrap()
+    };
+    for (x, y) in [(0., 0.), (800., 0.), (0., 500.), (800., 500.), (400., 250.)] {
+        let panel = ViewRect::new(ViewPoint::new(x, y), ViewSize::new(200., 200.));
+        let target = fit(Some(panel));
+        assert_eq!(target.zoom, if x == 400. { 4. } else { 7. });
+        let at = target
+            .screen_point_for_canvas(CanvasPoint::new(50., 50.))
+            .unwrap();
+        assert!(!panel.contains_point(at));
+    }
+    assert_eq!(
+        fit(Some(ViewRect::new(ViewPoint::default(), SIZE))),
+        fit(None)
+    );
 }

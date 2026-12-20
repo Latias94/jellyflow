@@ -359,13 +359,14 @@ impl CanvasController {
         }
     }
 
-    pub fn on_hover<S: GraphSource + ?Sized>(
+    pub(crate) fn on_hover<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &CanvasView,
         target: HitTarget,
         pos: ViewPoint,
         hover_bridge: Option<NodeId>,
+        hulls: Option<&crate::view::FrameHulls>,
     ) -> CanvasEffects {
         if !self.is_idle() {
             return self.idle_output();
@@ -398,6 +399,7 @@ impl CanvasController {
                     .node(node)
                     .is_some_and(|node| node.is_container || node.z_index < 0)
                     && view.node_rect(source, node).is_some_and(|rect| {
+                        let rect = view.active_bounds(node, hulls, rect);
                         !self
                             .profile
                             .gestures

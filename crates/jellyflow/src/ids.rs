@@ -117,3 +117,35 @@ impl ViewEdgeId {
         }
     }
 }
+
+/// Persistent document identity paired with the optional runtime loading identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DocumentKey {
+    source_id: GraphId,
+    instance_id: Option<u64>,
+}
+
+impl DocumentKey {
+    #[must_use]
+    pub const fn new(source_id: GraphId, instance_id: Option<u64>) -> Self {
+        Self {
+            source_id,
+            instance_id,
+        }
+    }
+
+    #[must_use]
+    pub fn from_source<S: crate::GraphSource + ?Sized>(source: &S) -> Self {
+        source.document_key()
+    }
+
+    #[must_use]
+    pub const fn source_id(self) -> GraphId {
+        self.source_id
+    }
+
+    #[must_use]
+    pub const fn instance_id(self) -> Option<u64> {
+        self.instance_id
+    }
+}
