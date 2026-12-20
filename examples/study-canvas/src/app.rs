@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, FontWeight, InputPreference,
+    App, AppContext as _, Context, Entity, Focusable as _, FontWeight, Hsla, InputPreference,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla, prelude::FluentBuilder as _,
     px,
@@ -21,7 +21,7 @@ use jellyflow::{
 };
 use jellyflow_gpui_kit::{
     ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle,
-    edge_style_resolver, minimap_style_resolver, selection_overlay_renderer,
+    edge_label_renderer, edge_style_resolver, minimap_style_resolver, selection_overlay_renderer,
 };
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
 use jellyflow_mindmap::{
@@ -165,7 +165,10 @@ impl StudyCanvasWorkspace {
                 let Some(node) = src.read(cx).graph().nodes.get(&target.node) else {
                     return MiniMapNodeStyle::default();
                 };
-                let accent = if target.is_container {
+                let accent = if target.is_container
+                    || theme.skeleton.branch.color_mode
+                        == jellyflow_mindmap::BranchColorMode::ByDepth
+                {
                     node.data.accent.stripe(dark)
                 } else {
                     color(node_style(src.read(cx), theme, target.node).accent)
@@ -192,6 +195,7 @@ impl StudyCanvasWorkspace {
         let chrome_layout = layout.clone();
         let selection_host = weak_self.clone();
         let edge_layout = layout.clone();
+        let edge_label_layout = layout.clone();
         let drop_layout = layout.clone();
         let preview_layout = layout.clone();
         let drop_passages = passages.clone();
@@ -202,6 +206,41 @@ impl StudyCanvasWorkspace {
                 .with_edge_style_resolver(edge_style_resolver(
                     move |store: &Entity<StudyStore>, edge, cx| {
                         edge_style(store.read(cx), &edge_layout.borrow().preset.theme, edge)
+                    },
+                ))
+                .with_edge_label_renderer(edge_label_renderer(
+                    move |store: &Entity<StudyStore>, ctx, _window, cx| {
+                        let Some(label) = ctx.label.as_ref() else {
+                            return div().into_any_element();
+                        };
+                        let dark = edge_label_layout.borrow().preset.theme.palette.surface.dark;
+                        let store_ref = store.read(cx);
+                        let accent = store_ref
+                            .graph()
+                            .edges
+                            .get(&ctx.item.edge)
+                            .and_then(|e| store_ref.graph().nodes.get(&e.target))
+                            .map(|n| n.data.accent)
+                            .unwrap_or(AccentColor::Indigo);
+                        let ink = accent.stripe(dark);
+                        let fill = if dark {
+                            Hsla { a: 0.28, ..ink }
+                        } else {
+                            accent.frame_fill(false)
+                        };
+                        let border = accent.frame_border(dark);
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded_full()
+                            .bg(fill)
+                            .border_1()
+                            .border_color(border)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink)
+                            .child(label.clone())
+                            .into_any_element()
                     },
                 ))
                 .with_appearance(preset.appearance())
@@ -471,14 +510,14 @@ impl StudyCanvasWorkspace {
         match self.demo_state {
             DemoState::Full | DemoState::Dark => {
                 self.canvas.update(cx, |c, cx| {
-                    c.fit_view(34.0, None, window, cx);
+                    c.fit_view(48.0, None, window, cx);
                 });
             }
             DemoState::Folded => {
                 let branch = self.foldable_branch_id;
                 self.canvas.update(cx, |c, cx| {
                     c.toggle_collapse(branch, window, cx);
-                    c.fit_view(34.0, None, window, cx);
+                    c.fit_view(28.0, None, window, cx);
                 });
                 self.status_banner =
                     "Folded the layout notes and their summary. The reference link now points to the parent."
@@ -486,20 +525,20 @@ impl StudyCanvasWorkspace {
             }
             DemoState::Compact => {
                 self.canvas.update(cx, |c, cx| {
-                    c.fit_view(34.0, None, window, cx);
-                    c.set_zoom(0.46, None, window, cx);
+                    c.fit_view(28.0, None, window, cx);
+                    c.set_zoom(0.34, None, window, cx);
                 });
                 self.status_banner =
-                    "Compact LOD (46% zoom): cards condense to clean headers while canonical measurements remain locked."
+                    "Compact LOD (34% zoom): cards condense to clean headers while canonical measurements remain locked."
                         .into();
             }
             DemoState::Overview => {
                 self.canvas.update(cx, |c, cx| {
-                    c.fit_view(34.0, None, window, cx);
-                    c.set_zoom(0.24, None, window, cx);
+                    c.fit_view(28.0, None, window, cx);
+                    c.set_zoom(0.18, None, window, cx);
                 });
                 self.status_banner =
-                    "Overview LOD (24% zoom): bird's-eye semantic blocks preserve spatial orientation."
+                    "Overview LOD (18% zoom): bird's-eye semantic blocks preserve spatial orientation."
                         .into();
             }
             DemoState::Focus => {
@@ -925,308 +964,421 @@ impl StudyCanvasWorkspace {
         let active_tag = self.active_tag.borrow().clone();
         let active_layout = self.layout.borrow().mode;
 
+        let strip_bg = if dark {
+            hsla(0.62, 0.20, 0.115, 1.0)
+        } else {
+            hsla(0.60, 0.16, 0.975, 1.0)
+        };
+        let sep = || div().w(px(1.0)).h(px(16.0)).bg(border).mx(px(2.0));
+
         div()
-            .min_h(px(46.0))
             .w_full()
             .flex_none()
-            .bg(bar_bg)
+            .flex()
+            .flex_col()
             .border_b_1()
             .border_color(border)
-            .px(px(14.0))
-            .py(px(6.0))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            // Left: Brand + Active Tag Filter / Focus Breadcrumb
+            // Row 1: Primary workspace bar
             .child(
                 div()
+                    .min_h(px(40.0))
+                    .w_full()
+                    .bg(bar_bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .px(px(14.0))
+                    .py(px(5.0))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(px(10.0))
+                    // Left: Restrained wordmark + active filter/focus badges
                     .child(
                         div()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(hsla(0.64, 0.72, 0.52, 1.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla(0.0, 0.0, 1.0, 1.0))
-                            .child("Jellyflow Study Studio"),
-                    )
-                    .when_some(active_tag, |row, tag| {
-                        let tag_click = tag.clone();
-                        row.child(
-                            div()
-                                .id("clear-tag-filter")
-                                .px(px(7.5))
-                                .py(px(3.0))
-                                .rounded(px(99.0))
-                                .bg(hsla(0.50, 0.65, 0.42, 1.0))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(hsla(0.0, 0.0, 1.0, 1.0))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_tag_filter(tag_click.clone(), window, cx);
-                                }))
-                                .child(format!("#{tag} ×")),
-                        )
-                    })
-                    .when_some(focus_title, |row, title| {
-                        row.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded_full()
+                                            .bg(hsla(0.64, 0.72, 0.54, 1.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(text)
+                                            .child("Jellyflow Study Studio"),
+                                    ),
+                            )
+                            .when_some(active_tag, |row, tag| {
+                                let tag_click = tag.clone();
+                                row.child(
                                     div()
-                                        .max_w(px(144.0))
-                                        .text_ellipsis()
-                                        .text_size(px(11.5))
-                                        .text_color(hsla(0.62, 0.14, 0.55, 1.0))
-                                        .child(format!("Focus / {title}")),
+                                        .id("clear-tag-filter")
+                                        .px(px(7.5))
+                                        .py(px(2.5))
+                                        .rounded(px(99.0))
+                                        .bg(hsla(0.50, 0.65, 0.42, 1.0))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hsla(0.0, 0.0, 1.0, 1.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.toggle_tag_filter(tag_click.clone(), window, cx);
+                                        }))
+                                        .child(format!("#{tag} ×")),
                                 )
-                                .child(
-                                    toolbar_btn("exit-focus", "Exit Focus", true, dark).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.canvas.update(cx, |c, cx| {
-                                                c.set_focus_root(None, true, window, cx);
-                                            });
-                                            this.status_banner = "Exited focus hoist mode.".into();
-                                            cx.notify();
-                                        }),
+                            })
+                            .when_some(focus_title, |row, title| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .max_w(px(144.0))
+                                                .text_ellipsis()
+                                                .text_size(px(11.5))
+                                                .text_color(hsla(0.62, 0.14, 0.55, 1.0))
+                                                .child(format!("Focus / {title}")),
+                                        )
+                                        .child(
+                                            toolbar_btn("exit-focus", "Exit Focus", true, dark)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.canvas.update(cx, |c, cx| {
+                                                        c.set_focus_root(None, true, window, cx);
+                                                    });
+                                                    this.status_banner =
+                                                        "Exited focus hoist mode.".into();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Center: Segmented mode, tool & layout tracks + core actions
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                segmented_track(dark).children(
+                                    [
+                                        ("mode-spatial", "Spatial", CanvasMode::SpatialHypertext),
+                                        ("mode-mindmap", "Mindmap", CanvasMode::Mindmap),
+                                    ]
+                                    .map(
+                                        |(id, label, mode)| {
+                                            segmented_btn(id, label, self.canvas_mode == mode, dark)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_canvas_mode(mode, cx)
+                                                }))
+                                        },
                                     ),
                                 ),
-                        )
-                    }),
+                            )
+                            .child(
+                                segmented_track(dark)
+                                    .child(
+                                        segmented_btn(
+                                            "tool-select",
+                                            "Select",
+                                            tool_mode == ToolMode::Select,
+                                            dark,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.canvas.update(cx, |c, cx| {
+                                                    c.set_tool_mode(ToolMode::Select, cx)
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_btn(
+                                            "tool-hand",
+                                            "Hand",
+                                            tool_mode == ToolMode::Hand,
+                                            dark,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.canvas.update(cx, |c, cx| {
+                                                    c.set_tool_mode(ToolMode::Hand, cx)
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_btn(
+                                            "tool-connect",
+                                            "Link",
+                                            tool_mode == ToolMode::Connect,
+                                            dark,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.canvas.update(cx, |c, cx| {
+                                                    c.set_tool_mode(ToolMode::Connect, cx)
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_btn(
+                                            "tool-lasso",
+                                            "Lasso",
+                                            tool_mode == ToolMode::Lasso,
+                                            dark,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.canvas.update(cx, |c, cx| {
+                                                    c.set_tool_mode(ToolMode::Lasso, cx)
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                segmented_track(dark)
+                                    .child(
+                                        segmented_btn(
+                                            "layout-bilateral",
+                                            "Bilateral",
+                                            active_layout == ActiveLayout::Bilateral,
+                                            dark,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.apply_mindmap_layout(
+                                                    ActiveLayout::Bilateral,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_btn(
+                                            "layout-right",
+                                            "Right",
+                                            active_layout == ActiveLayout::Right,
+                                            dark,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.apply_mindmap_layout(
+                                                    ActiveLayout::Right,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_btn(
+                                            "layout-outline",
+                                            "Outline",
+                                            active_layout == ActiveLayout::Outline,
+                                            dark,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.apply_mindmap_layout(
+                                                    ActiveLayout::Outline,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_btn(
+                                            "layout-shoal",
+                                            "Shoal",
+                                            active_layout == ActiveLayout::ShoalDag,
+                                            dark,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.apply_mindmap_layout(
+                                                    ActiveLayout::ShoalDag,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(sep())
+                            .child(
+                                toolbar_btn(
+                                    "route-obstacles",
+                                    "Ortho",
+                                    self.obstacle_routing_on,
+                                    dark,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_obstacle_routing(cx);
+                                    },
+                                )),
+                            )
+                            .child(toolbar_btn("action-fold", "Fold", false, dark).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let target =
+                                        this.active_node.unwrap_or(this.foldable_branch_id);
+                                    this.canvas.update(cx, |c, cx| {
+                                        c.toggle_collapse(target, window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                toolbar_btn("action-focus", "Focus", focus_root.is_some(), dark)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let next = if focus_root.is_some() {
+                                            None
+                                        } else {
+                                            Some(this.active_node.unwrap_or(this.focus_demo_id))
+                                        };
+                                        this.canvas.update(cx, |c, cx| {
+                                            c.set_focus_root(next, true, window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(sep())
+                            .child(
+                                toolbar_btn("undo", "Undo", false, dark)
+                                    .opacity(if can_undo { 1.0 } else { 0.4 })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.canvas.update(cx, |c, cx| {
+                                            let _ = c.undo(window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toolbar_btn("redo", "Redo", false, dark)
+                                    .opacity(if can_redo { 1.0 } else { 0.4 })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.canvas.update(cx, |c, cx| {
+                                            let _ = c.redo(window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Right: Camera navigation & Search
+                    .child(self.render_camera_tools(dark, cx)),
             )
-            .child(
-                div().flex().items_center().gap(px(4.0)).children(
-                    [
-                        (
-                            "mode-spatial",
-                            "Spatial Hypertext",
-                            CanvasMode::SpatialHypertext,
-                        ),
-                        ("mode-mindmap", "Mindmap", CanvasMode::Mindmap),
-                    ]
-                    .map(|(id, label, mode)| {
-                        toolbar_btn(id, label, self.canvas_mode == mode, dark).on_click(
-                            cx.listener(move |this, _, _, cx| this.set_canvas_mode(mode, cx)),
-                        )
-                    }),
-                ),
-            )
-            // Center: Tools + Layout modes + Obstacle Routing + Undo/Redo
+            // Row 2: Theme presets strip + Zoom / LOD telemetry
             .child(
                 div()
+                    .min_h(px(34.0))
+                    .w_full()
+                    .bg(strip_bg)
+                    .px(px(14.0))
+                    .py(px(4.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        toolbar_btn("tool-select", "Select", tool_mode == ToolMode::Select, dark)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.canvas
-                                    .update(cx, |c, cx| c.set_tool_mode(ToolMode::Select, cx));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        toolbar_btn("tool-hand", "Hand", tool_mode == ToolMode::Hand, dark)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.canvas
-                                    .update(cx, |c, cx| c.set_tool_mode(ToolMode::Hand, cx));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        toolbar_btn("tool-connect", "Link", tool_mode == ToolMode::Connect, dark)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.canvas
-                                    .update(cx, |c, cx| c.set_tool_mode(ToolMode::Connect, cx));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        toolbar_btn("tool-lasso", "Lasso", tool_mode == ToolMode::Lasso, dark)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.canvas
-                                    .update(cx, |c, cx| c.set_tool_mode(ToolMode::Lasso, cx));
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(border).mx(px(2.0)))
-                    .child(
-                        toolbar_btn(
-                            "layout-bilateral",
-                            "Bilateral",
-                            active_layout == ActiveLayout::Bilateral,
-                            dark,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.apply_mindmap_layout(ActiveLayout::Bilateral, true, window, cx);
-                        })),
-                    )
-                    .child(
-                        toolbar_btn(
-                            "layout-right",
-                            "Right",
-                            active_layout == ActiveLayout::Right,
-                            dark,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.apply_mindmap_layout(ActiveLayout::Right, true, window, cx);
-                        })),
-                    )
-                    .child(
-                        toolbar_btn(
-                            "layout-outline",
-                            "Outline",
-                            active_layout == ActiveLayout::Outline,
-                            dark,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.apply_mindmap_layout(ActiveLayout::Outline, true, window, cx);
-                        })),
-                    )
-                    .child(
-                        toolbar_btn(
-                            "layout-shoal",
-                            "Shoal DAG",
-                            active_layout == ActiveLayout::ShoalDag,
-                            dark,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.apply_mindmap_layout(ActiveLayout::ShoalDag, true, window, cx);
-                        })),
-                    )
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(border).mx(px(2.0)))
-                    .child(
-                        toolbar_btn(
-                            "route-obstacles",
-                            "Ortho Links",
-                            self.obstacle_routing_on,
-                            dark,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_obstacle_routing(cx);
-                        })),
-                    )
-                    .child(
-                        toolbar_btn("action-fold", "Fold", false, dark).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                let target = this.active_node.unwrap_or(this.foldable_branch_id);
-                                this.canvas.update(cx, |c, cx| {
-                                    c.toggle_collapse(target, window, cx);
-                                });
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        toolbar_btn("action-focus", "Focus", focus_root.is_some(), dark).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                let next = if focus_root.is_some() {
-                                    None
-                                } else {
-                                    Some(this.active_node.unwrap_or(this.focus_demo_id))
-                                };
-                                this.canvas.update(cx, |c, cx| {
-                                    c.set_focus_root(next, true, window, cx);
-                                });
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(border).mx(px(2.0)))
-                    .child(
-                        toolbar_btn("undo", "Undo", false, dark)
-                            .opacity(if can_undo { 1.0 } else { 0.45 })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.canvas.update(cx, |c, cx| {
-                                    let _ = c.undo(window, cx);
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        toolbar_btn("redo", "Redo", false, dark)
-                            .opacity(if can_redo { 1.0 } else { 0.45 })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.canvas.update(cx, |c, cx| {
-                                    let _ = c.redo(window, cx);
-                                });
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(self.render_camera_tools(dark, cx))
-            // Right: LOD + Zoom + Grid + Theme
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(self.render_theme_tools(dark, cx))
                     .child(
                         div()
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(if dark {
-                                hsla(0.62, 0.24, 0.22, 1.0)
-                            } else {
-                                hsla(0.60, 0.26, 0.94, 1.0)
-                            })
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(text)
-                            .child(format!("{lod_label} · {}%", (zoom * 100.0).round() as i32)),
-                    )
-                    .child(
-                        toolbar_btn("zoom-out", "−", false, dark).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.canvas.update(cx, |c, cx| {
-                                    c.zoom_by(
-                                        1.0 / 1.25,
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(if dark {
+                                        hsla(0.62, 0.18, 0.19, 1.0)
+                                    } else {
+                                        hsla(0.60, 0.18, 0.93, 1.0)
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text)
+                                    .child(format!(
+                                        "{lod_label} · {}%",
+                                        (zoom * 100.0).round() as i32
+                                    )),
+                            )
+                            .child(
+                                toolbar_btn("zoom-out", "−", false, dark).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.canvas.update(cx, |c, cx| {
+                                            c.zoom_by(
+                                                1.0 / 1.25,
+                                                Some(ViewportTransition::FAST),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(toolbar_btn("zoom-fit", "Fit", false, dark).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.fit_layout(
+                                        28.0,
                                         Some(ViewportTransition::FAST),
                                         window,
                                         cx,
                                     );
-                                });
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        toolbar_btn("zoom-fit", "Fit", false, dark).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.fit_layout(42.0, Some(ViewportTransition::FAST), window, cx);
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        toolbar_btn("zoom-in", "+", false, dark).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.canvas.update(cx, |c, cx| {
-                                    c.zoom_by(1.25, Some(ViewportTransition::FAST), window, cx);
-                                });
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        toolbar_btn("grid", "Grid", false, dark).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.cycle_grid(cx);
-                            },
-                        )),
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                toolbar_btn("zoom-in", "+", false, dark).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.canvas.update(cx, |c, cx| {
+                                            c.zoom_by(
+                                                1.25,
+                                                Some(ViewportTransition::FAST),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(sep())
+                            .child(
+                                toolbar_btn("grid", "Grid", false, dark).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.cycle_grid(cx);
+                                    },
+                                )),
+                            ),
                     ),
             )
-            .child(self.render_theme_tools(dark, cx))
     }
 
     fn render_reader_pane(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -1260,6 +1412,22 @@ impl StudyCanvasWorkspace {
         let linked = self.linked_passage_map(cx);
         let active_pids = self.active_passage_ids(cx);
 
+        let desk_bg = if dark {
+            hsla(0.62, 0.18, 0.115, 1.0)
+        } else {
+            hsla(0.60, 0.18, 0.96, 1.0)
+        };
+        let sheet_bg = if dark {
+            hsla(0.62, 0.16, 0.155, 1.0)
+        } else {
+            hsla(0.0, 0.0, 1.0, 1.0)
+        };
+        let body_ink = if dark {
+            hsla(0.60, 0.10, 0.78, 1.0)
+        } else {
+            hsla(0.62, 0.16, 0.28, 1.0)
+        };
+
         div()
             .size_full()
             .bg(bg)
@@ -1271,40 +1439,152 @@ impl StudyCanvasWorkspace {
             // Reader document header
             .child(
                 div()
-                    .px(px(14.0))
-                    .py(px(11.0))
+                    .px(px(13.0))
+                    .py(px(9.0))
                     .bg(header_bg)
                     .border_b_1()
                     .border_color(border)
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(AccentColor::Indigo.stripe(dark))
-                            .child("SOURCE DOCUMENT · DRAG EXCERPTS TO MINDMAP"),
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(title_col)
+                            .child("DOCUMENT READER & EXCERPTS"),
                     )
                     .child(
                         div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(title_col)
-                            .child("Spatial Knowledge Engines"),
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(muted)
+                            .child("Page 2 of 14"),
                     ),
             )
-            // Scrollable passages list
+            // Upper section: authentic paper document sheet with subtle inline highlights
+            .child(
+                div()
+                    .flex_none()
+                    .bg(desk_bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .p(px(11.0))
+                    .child(
+                        div()
+                            .rounded(px(7.0))
+                            .bg(sheet_bg)
+                            .border_1()
+                            .border_color(border)
+                            .shadow_xs()
+                            .px(px(14.0))
+                            .py(px(13.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(title_col)
+                                    .child("Spatial Knowledge Engines"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(title_col)
+                                    .child("1. Introduction"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.5))
+                                    .text_color(body_ink)
+                                    .child("Modern reading canvases connect source documents to spatial maps. Keeping document storage synchronous lets desktop and web hosts render smoothly."),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(AccentColor::Indigo.frame_fill(dark))
+                                    .border_l_2()
+                                    .border_color(AccentColor::Indigo.stripe(dark))
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .text_color(title_col)
+                                    .child("Separating ordered branch hierarchy, spatial container membership, and conceptual reference links lets maps reflow cleanly."),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(title_col)
+                                    .child("2. Orthogonal Topology Axes"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(AccentColor::Teal.frame_fill(dark))
+                                    .border_l_2()
+                                    .border_color(AccentColor::Teal.stripe(dark))
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .text_color(title_col)
+                                    .child("Contour-threaded FlexTree packs variable-height cards in O(N) time while same-frame measurement eliminates connector lag."),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(2.0))
+                                    .text_center()
+                                    .text_size(px(9.5))
+                                    .text_color(muted)
+                                    .child("2"),
+                            ),
+                    ),
+            )
+            // Lower section: Clipped Excerpts tray ready to drag onto canvas
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .bg(header_bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(muted)
+                            .child("CLIPPED EXCERPTS · DRAG TO MAP"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(muted)
+                            .child(format!("{} clips", self.passages.len())),
+                    ),
+            )
             .child(
                 div()
                     .id("reader-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(12.0))
+                    .p(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .children(self.passages.iter().enumerate().map(|(ix, passage)| {
                         let linked_node = linked.get(&passage.id).copied();
                         let is_active = active_pids.contains(&passage.id);
@@ -1319,96 +1599,111 @@ impl StudyCanvasWorkspace {
 
                         div()
                             .id(("passage", ix))
-                            .p(px(10.0))
-                            .rounded(px(9.0))
+                            .p(px(9.0))
+                            .rounded(px(8.0))
                             .bg(if is_active {
-                                passage.accent.tint(dark)
-                            } else if dark {
-                                hsla(0.62, 0.16, 0.16, 1.0)
+                                passage.accent.frame_fill(dark)
                             } else {
-                                hsla(0.0, 0.0, 1.0, 0.96)
+                                sheet_bg
                             })
-                            .border(px(if is_active { 1.75 } else { 1.0 }))
-                            .border_color(if is_active { stripe } else { border })
+                            .border_1()
+                            .border_color(if is_active {
+                                stripe
+                            } else {
+                                passage.accent.frame_border(dark)
+                            })
                             .flex()
-                            .items_stretch()
-                            .gap(px(9.0))
+                            .flex_col()
+                            .gap(px(4.0))
                             .cursor_grab()
                             .on_drag(p_drag, move |payload, _, _, cx| {
                                 cx.new(|_| DragPassageGhost::new(payload.clone(), accent, dark))
                             })
                             .child(
                                 div()
-                                    .flex_none()
-                                    .w(px(3.0))
-                                    .rounded_full()
-                                    .bg(stripe),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .justify_between()
                                     .gap(px(5.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(stripe)
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        passage.page_ref, passage.section
-                                                    )),
-                                            )
-                                            .when_some(linked_node, |row, node| {
-                                                row.child(div().id(("view-excerpt", ix)).flex_none()
-                                                    .px(px(5.0)).py(px(2.0)).rounded(px(5.0))
-                                                    .text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(passage.accent.pill_bg(dark)).text_color(stripe)
-                                                    .child("View")
-                                                    .cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.canvas.update(cx, |canvas, cx| {
-                                                            if canvas.engine().view().visible_endpoint_or_proxy(node).is_none() {
-                                                                canvas.set_focus_root(None, false, window, cx);
-                                                            }
-                                                            canvas.focus_node(node, true, Some(ViewportTransition::FAST), window, cx);
-                                                            window.focus(&canvas.focus_handle(cx), cx);
-                                                        });
-                                                    })))
-                                            })
-                                            .child(div().id(("excerpt-btn", ix)).flex_none()
-                                                .px(px(6.0)).py(px(2.0)).rounded(px(5.0)).bg(stripe)
-                                                .text_size(px(9.5)).font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(hsla(0.0, 0.0, 1.0, 1.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(stripe)
+                                            .child(format!(
+                                                "{} · {}",
+                                                passage.page_ref, passage.title
+                                            )),
+                                    )
+                                    .when_some(linked_node, |row, node| {
+                                        row.child(
+                                            div()
+                                                .id(("view-excerpt", ix))
+                                                .flex_none()
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.5))
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .bg(passage.accent.pill_bg(dark))
+                                                .text_color(stripe)
+                                                .child("View")
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    this.quick_add_excerpt(ix, window, cx);
-                                                }))
-                                                .child("+ Excerpt")),
-                                    )
+                                                    this.canvas.update(cx, |canvas, cx| {
+                                                        if canvas
+                                                            .engine()
+                                                            .view()
+                                                            .visible_endpoint_or_proxy(node)
+                                                            .is_none()
+                                                        {
+                                                            canvas.set_focus_root(
+                                                                None, false, window, cx,
+                                                            );
+                                                        }
+                                                        canvas.focus_node(
+                                                            node,
+                                                            true,
+                                                            Some(ViewportTransition::FAST),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        window.focus(&canvas.focus_handle(cx), cx);
+                                                    });
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .id(("excerpt-btn", ix))
+                                            .flex_none()
+                                            .px(px(5.5))
+                                            .py(px(1.5))
+                                            .rounded(px(4.5))
+                                            .bg(passage.accent.tint(dark))
+                                            .border_1()
+                                            .border_color(Hsla { a: 0.32, ..stripe })
+                                            .text_size(px(9.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(title_col)
-                                            .child(passage.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .line_height(px(15.5))
-                                            .text_color(muted)
-                                            .child(passage.quote.clone()),
+                                            .text_color(stripe)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.quick_add_excerpt(ix, window, cx);
+                                            }))
+                                            .child("+ Map"),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .text_color(muted)
+                                    .child(passage.quote.clone()),
                             )
                     })),
             )
@@ -1467,6 +1762,64 @@ impl StudyCanvasWorkspace {
             })
             .count();
 
+        // Build hierarchical outline rows that expand spatial cluster containers cleanly.
+        let outline_rows = {
+            let store = self.store.read(cx);
+            let graph = store.graph();
+            let mut rows = Vec::new();
+            let mut visited = FxHashSet::default();
+            for row in &outline {
+                let Some(node) = graph.nodes.get(&row.node) else {
+                    continue;
+                };
+                if node.container.is_some() && node.hierarchy_parent().is_none() {
+                    // Container members are grouped directly beneath their owning cluster frame.
+                    continue;
+                }
+                if !visited.insert(row.node) {
+                    continue;
+                }
+                rows.push((
+                    row.node,
+                    row.depth,
+                    row.has_children || node.is_container,
+                    row.collapsed,
+                    row.collapsed_descendant_count,
+                    node.is_container,
+                ));
+                if node.is_container && !row.collapsed {
+                    let mut members: Vec<_> = graph
+                        .nodes
+                        .values()
+                        .filter(|m| m.container == Some(row.node))
+                        .map(|m| (m.sibling_order, m.id))
+                        .collect();
+                    members.sort_unstable();
+                    for (_, member_id) in members {
+                        if visited.insert(member_id) {
+                            rows.push((member_id, row.depth + 1, false, false, 0, false));
+                        }
+                    }
+                }
+            }
+            rows
+        };
+        let active_summary = {
+            let store = self.store.read(cx);
+            let target = self
+                .active_node
+                .or_else(|| selected_nodes.iter().next().copied())
+                .unwrap_or(self.root_id);
+            store.graph().nodes.get(&target).map(|n| {
+                (
+                    n.data.title.clone(),
+                    n.data.citation_label(),
+                    n.data.tags.first().cloned(),
+                    n.data.accent,
+                )
+            })
+        };
+
         div()
             .size_full()
             .bg(bg)
@@ -1478,7 +1831,7 @@ impl StudyCanvasWorkspace {
             .child(
                 div()
                     .px(px(12.0))
-                    .py(px(11.0))
+                    .py(px(9.0))
                     .bg(header_bg)
                     .border_b_1()
                     .border_color(border)
@@ -1487,7 +1840,7 @@ impl StudyCanvasWorkspace {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(text)
                             .child("SYNCHRONIZED OUTLINE"),
@@ -1510,99 +1863,188 @@ impl StudyCanvasWorkspace {
                     .p(px(8.0))
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
-                    .children(outline.into_iter().enumerate().filter_map(|(ix, row)| {
-                        let store = self.store.read(cx);
-                        let node = store.graph().nodes.get(&row.node)?;
-                        if node.is_container {
-                            return None;
-                        }
-                        let card_title = node.data.title.clone();
-                        let accent = color(
-                            node_style(store, &self.layout.borrow().preset.theme, row.node).accent,
-                        );
-                        let is_selected = selected_nodes.contains(&row.node);
-                        let node_id = row.node;
-                        let indent = (row.depth as f32 * 14.0).min(70.0);
+                    .gap(px(2.0))
+                    .children(outline_rows.into_iter().enumerate().filter_map(
+                        |(
+                            ix,
+                            (node_id, depth, has_children, collapsed, folded_count, is_cluster),
+                        )| {
+                            let store = self.store.read(cx);
+                            let node = store.graph().nodes.get(&node_id)?;
+                            let card_title = node.data.title.clone();
+                            let theme = &self.layout.borrow().preset.theme;
+                            let accent = if is_cluster
+                                || theme.skeleton.branch.color_mode
+                                    == jellyflow_mindmap::BranchColorMode::ByDepth
+                            {
+                                node.data.accent.stripe(dark)
+                            } else {
+                                color(node_style(store, theme, node_id).accent)
+                            };
+                            let is_selected = selected_nodes.contains(&node_id);
+                            let indent = (depth as f32 * 12.0).min(60.0);
 
-                        Some(
+                            Some(
+                                div()
+                                    .id(("outline-row", ix))
+                                    .pl(px(6.0 + indent))
+                                    .pr(px(6.0))
+                                    .py(px(if is_cluster { 5.0 } else { 4.5 }))
+                                    .rounded(px(6.0))
+                                    .bg(if is_selected {
+                                        Hsla {
+                                            a: if dark { 0.24 } else { 0.14 },
+                                            ..accent
+                                        }
+                                    } else {
+                                        hsla(0.0, 0.0, 0.0, 0.0)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        window.focus(&this.outline_focus, cx);
+                                        this.canvas.update(cx, |c, cx| {
+                                            c.focus_node(
+                                                node_id,
+                                                true,
+                                                Some(ViewportTransition::FAST),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .id(("outline-chevron", ix))
+                                            .flex_none()
+                                            .w(px(11.0))
+                                            .text_size(px(9.5))
+                                            .text_color(muted)
+                                            .when(has_children, |d| {
+                                                d.on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.canvas.update(cx, |c, cx| {
+                                                            c.toggle_collapse(node_id, window, cx);
+                                                        });
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(if collapsed { "▸" } else { "▾" })
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(6.5))
+                                            .h(px(6.5))
+                                            .rounded_full()
+                                            .bg(accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(if is_cluster { 10.5 } else { 11.0 }))
+                                            .font_weight(
+                                                if depth == 0 || is_cluster || is_selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                },
+                                            )
+                                            .text_color(if is_cluster { accent } else { text })
+                                            .child(card_title),
+                                    )
+                                    .when(folded_count > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(99.0))
+                                                .bg(hsla(0.08, 0.86, 0.50, 1.0))
+                                                .text_size(px(8.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(hsla(0.0, 0.0, 1.0, 1.0))
+                                                .child(format!("+{folded_count}")),
+                                        )
+                                    }),
+                            )
+                        },
+                    )),
+            )
+            // Bottom study focus card
+            .when_some(active_summary, |col, (title, citation, tag, accent)| {
+                let stripe = accent.stripe(dark);
+                col.child(
+                    div()
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(border)
+                        .bg(header_bg)
+                        .p(px(10.0))
+                        .child(
                             div()
-                                .id(("outline-row", ix))
-                                .pl(px(8.0 + indent))
-                                .pr(px(8.0))
-                                .py(px(5.5))
-                                .rounded(px(6.0))
-                                .bg(if is_selected {
-                                    gpui_kit::Hsla {
-                                        a: if dark { 0.24 } else { 0.14 },
-                                        ..accent
-                                    }
+                                .rounded(px(8.0))
+                                .bg(if dark {
+                                    hsla(0.62, 0.16, 0.16, 1.0)
                                 } else {
-                                    hsla(0.0, 0.0, 0.0, 0.0)
+                                    hsla(0.0, 0.0, 1.0, 1.0)
                                 })
+                                .border_1()
+                                .border_color(border)
+                                .p(px(9.0))
                                 .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    window.focus(&this.outline_focus, cx);
-                                    this.canvas.update(cx, |c, cx| {
-                                        c.focus_node(
-                                            node_id,
-                                            true,
-                                            Some(ViewportTransition::FAST),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                    cx.notify();
-                                }))
+                                .flex_col()
+                                .gap(px(4.0))
                                 .child(
                                     div()
-                                        .id(("outline-chevron", ix))
-                                        .w(px(14.0))
-                                        .text_size(px(10.0))
-                                        .text_color(muted)
-                                        .when(row.has_children, |d| {
-                                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.canvas.update(cx, |c, cx| {
-                                                    c.toggle_collapse(node_id, window, cx);
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(if row.collapsed { "▸" } else { "▾" })
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(muted)
+                                                .child("ACTIVE TOPIC"),
+                                        )
+                                        .when_some(tag.or(citation), |r, badge| {
+                                            r.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(accent.pill_bg(dark))
+                                                    .text_size(px(8.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(stripe)
+                                                    .child(badge),
+                                            )
                                         }),
                                 )
-                                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(accent))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .text_size(px(11.5))
-                                        .font_weight(if row.depth == 0 || is_selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(text)
-                                        .child(card_title),
+                                        .child(title),
                                 )
-                                .when(row.collapsed_descendant_count > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(99.0))
-                                            .bg(hsla(0.08, 0.86, 0.50, 1.0))
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(hsla(0.0, 0.0, 1.0, 1.0))
-                                            .child(format!("+{}", row.collapsed_descendant_count)),
-                                    )
-                                }),
-                        )
-                    })),
-            )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(muted)
+                                        .child("Tab child · Enter sibling · F2 edit"),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn render_status_bar(&self, _cx: &App) -> gpui_kit::Div {
@@ -1676,8 +2118,8 @@ impl Render for StudyCanvasWorkspace {
                     h_resizable("study-split-workspace")
                         .child(
                             resizable_panel()
-                                .size(px(330.0))
-                                .size_range(px(230.0)..px(480.0))
+                                .size(px(286.0))
+                                .size_range(px(220.0)..px(460.0))
                                 .child(reader),
                         )
                         .child(
@@ -1719,14 +2161,70 @@ impl Render for StudyCanvasWorkspace {
                         )
                         .child(
                             resizable_panel()
-                                .size(px(250.0))
-                                .size_range(px(180.0)..px(380.0))
+                                .size(px(212.0))
+                                .size_range(px(176.0)..px(360.0))
                                 .child(outline),
                         ),
                 ),
             )
             .child(status)
     }
+}
+
+fn segmented_track(dark: bool) -> gpui_kit::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(if dark {
+            hsla(0.62, 0.18, 0.165, 1.0)
+        } else {
+            hsla(0.60, 0.18, 0.945, 1.0)
+        })
+}
+
+fn segmented_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    dark: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .bg(if active {
+            if dark {
+                hsla(0.62, 0.22, 0.26, 1.0)
+            } else {
+                hsla(0.0, 0.0, 1.0, 1.0)
+            }
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.0)
+        })
+        .when(active, |el| el.shadow_2xs())
+        .text_size(px(11.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            if dark {
+                hsla(0.0, 0.0, 0.98, 1.0)
+            } else {
+                hsla(0.64, 0.58, 0.42, 1.0)
+            }
+        } else if dark {
+            hsla(0.60, 0.10, 0.72, 1.0)
+        } else {
+            hsla(0.62, 0.14, 0.40, 1.0)
+        })
+        .cursor_pointer()
+        .child(label)
 }
 
 fn toolbar_btn(
@@ -1737,15 +2235,20 @@ fn toolbar_btn(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
-        .px(px(8.0))
-        .py(px(4.0))
+        .px(px(7.5))
+        .py(px(3.5))
         .rounded(px(6.0))
         .bg(if active {
-            hsla(0.64, 0.72, 0.52, 1.0)
-        } else if dark {
-            hsla(0.62, 0.18, 0.20, 1.0)
+            hsla(0.64, 0.68, 0.52, if dark { 0.26 } else { 0.14 })
         } else {
-            hsla(0.60, 0.18, 0.94, 1.0)
+            hsla(0.0, 0.0, 0.0, 0.0)
+        })
+        .hover(move |s| {
+            s.bg(if dark {
+                hsla(0.62, 0.18, 0.22, 1.0)
+            } else {
+                hsla(0.60, 0.18, 0.93, 1.0)
+            })
         })
         .text_size(px(11.0))
         .font_weight(if active {
@@ -1754,11 +2257,11 @@ fn toolbar_btn(
             FontWeight::MEDIUM
         })
         .text_color(if active {
-            hsla(0.0, 0.0, 1.0, 1.0)
+            hsla(0.64, 0.68, if dark { 0.72 } else { 0.44 }, 1.0)
         } else if dark {
-            hsla(0.0, 0.0, 0.88, 1.0)
+            hsla(0.60, 0.10, 0.80, 1.0)
         } else {
-            hsla(0.62, 0.22, 0.24, 1.0)
+            hsla(0.62, 0.16, 0.34, 1.0)
         })
         .cursor_pointer()
         .child(label)

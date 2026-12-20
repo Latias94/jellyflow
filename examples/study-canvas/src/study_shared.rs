@@ -85,7 +85,13 @@ pub fn card_style(
             summary.node.underlined.then_some(summary.stroke_width_px),
         );
     }
-    let mut style = theme.resolve_node_style(depth, index);
+    let style_depth = if depth == 0 && source.node(id).is_some_and(|node| node.container.is_some())
+    {
+        2
+    } else {
+        depth
+    };
+    let mut style = theme.resolve_node_style(style_depth, index);
     if let Some(BranchAttachment::BottomUnderline { min_depth, .. }) = attachment
         && depth >= min_depth
     {

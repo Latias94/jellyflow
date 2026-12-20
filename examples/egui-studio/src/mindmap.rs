@@ -512,19 +512,32 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        for events in [vec![], vec![Event::PointerMoved(point), click(true)], vec![click(false)], vec![], vec![rename], vec![]] {
+        for events in [
+            vec![],
+            vec![Event::PointerMoved(point), click(true)],
+            vec![click(false)],
+            vec![],
+            vec![rename],
+            vec![],
+        ] {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.,720.))),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 720.),
+                )),
                 events,
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
                 scene.ui_toolbar(ui);
-                scene.ui_canvas(&ctx,ui);
+                scene.ui_canvas(&ctx, ui);
             });
             output.textures_delta.clear();
         }
-        assert_eq!(scene.editor.canvas.editing_node(), Some(id(&scene,"New topic")));
+        assert_eq!(
+            scene.editor.canvas.editing_node(),
+            Some(id(&scene, "New topic"))
+        );
     }
 
     #[test]

@@ -8,10 +8,9 @@ use std::rc::Rc;
 
 use gpui_kit::base::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Div, ElementId, Entity, Font, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TextRun, Window, WindowTextSystem, div, hsla,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Div, ElementId, Entity, Font, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TextRun, Window, WindowTextSystem, div, hsla, prelude::FluentBuilder as _, px,
 };
 use jellyflow::{CanvasSize, DropIntent, Node, NodeId, NodeLod};
 use jellyflow_gpui_kit::{ExternalDragPayload, NodeRenderContext, NodeRenderer, node_renderer};
@@ -54,71 +53,66 @@ impl StudyCardMeasurer {
 
     pub fn measure(&self, node: &Node<StudyCard>, style: ResolvedNodeTheme) -> CanvasSize {
         let card = &node.data;
-        let size = node.sizing.resolve(None, CanvasSize::new(256.0, 120.0));
-        let content_width =
-            (size.width - 2.0 * (style.padding_x_px + style.border_width_px)).max(1.0);
-        let line_height = style.font_size_px * 1.3;
-        let citation_width = card.citation_label().map_or(0.0, |citation| {
-            self.text_size(&citation, FontWeight::MEDIUM, 9.5, 13.0, None)
+        let size = node.sizing.resolve(None, CanvasSize::new(272.0, 74.0));
+        let is_card = style.shape == NodeShape::Card;
+        let pad_x = if is_card { 12.0 } else { style.padding_x_px };
+        let pad_y = if is_card { 9.0 } else { style.padding_y_px };
+        let title_px = if is_card {
+            if node.branch_parent.is_none() && node.container.is_none() {
+                14.5
+            } else {
+                12.5
+            }
+        } else {
+            style.font_size_px
+        };
+        let content_width = (size.width - 2.0 * (pad_x + style.border_width_px)).max(1.0);
+        let line_height = title_px * 1.3;
+        let badge_text = card.tags.first().cloned().or_else(|| card.citation_label());
+        let badge_width = badge_text.as_deref().map_or(0.0, |badge| {
+            self.text_size(badge, FontWeight::MEDIUM, 9.5, 13.0, None)
                 .width
-                + 17.0
+                + 18.0
         });
         let header = self.text_size(
             &card.title,
             FontWeight(f32::from(style.font_weight)),
-            style.font_size_px,
+            title_px,
             line_height,
-            Some(content_width - citation_width),
+            Some((content_width - badge_width).max(60.0)),
         );
-        let mut height =
-            2.0 * (style.padding_y_px + style.border_width_px) + header.height.max(line_height);
-        if style.shape == NodeShape::Card {
-            height += 11.0;
-        }
+        let mut height = 2.0 * (pad_y + style.border_width_px) + header.height.max(line_height);
         if !card.excerpt.is_empty() {
-            height += 16.0
+            height += 6.0
                 + self
                     .text_size(
                         &card.excerpt,
                         FontWeight::NORMAL,
-                        11.5,
+                        11.0,
                         15.5,
-                        Some(content_width - 24.0),
+                        Some(content_width),
                     )
                     .height;
         }
         if !card.note.is_empty() {
-            height += 6.0
+            height += 5.0
                 + self
                     .text_size(
                         &card.note,
                         FontWeight::NORMAL,
-                        11.0,
+                        10.5,
                         14.5,
                         Some(content_width),
                     )
                     .height;
         }
-
-        // Reserve room for the fold badge, card flags, and Copy alongside the wrapping tags.
-        let mut row_width = 0.0;
-        height += 22.0;
-        for tag in &card.tags {
-            let tag_width = self
-                .text_size(tag, FontWeight::SEMIBOLD, 9.5, 12.0, None)
-                .width
-                + 22.0;
-            if row_width > 0.0 && row_width + tag_width > content_width {
-                height += 16.0;
-                row_width = 0.0;
-            }
-            row_width += tag_width;
-        }
-        if row_width + 140.0 > content_width {
-            height += 16.0;
+        let has_footer =
+            (!card.tags.is_empty() && card.citation_label().is_some()) || card.tags.len() > 1;
+        if has_footer {
+            height += 20.0;
         }
         node.sizing
-            .resolve(Some(CanvasSize::new(size.width, height)), size)
+            .resolve(Some(CanvasSize::new(size.width, height.ceil())), size)
     }
 
     fn text_size(
@@ -182,7 +176,61 @@ pub fn build_study_card_renderer(
                 return render_container_frame(card, ctx, dark, zoom, editor);
             }
 
-            let (style, underline) = card_style(&store.palette, store, theme, item.id);
+            let is_study_root = node.branch_parent.is_none()
+                && node.container.is_none()
+                && node.branch_summary.is_none()
+                && !node.is_container;
+            let (mut style, underline) = card_style(&store.palette, store, theme, item.id);
+            let is_study_cards = style.shape == NodeShape::Card
+                && theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth;
+            if is_study_cards {
+                let stripe = card.accent.stripe(dark).to_rgb();
+                style.accent = jellyflow_mindmap::ThemeColor::rgba(
+                    (stripe.r * 255.0).round() as u8,
+                    (stripe.g * 255.0).round() as u8,
+                    (stripe.b * 255.0).round() as u8,
+                    255,
+                );
+                if is_study_root {
+                    style.fill = if dark {
+                        jellyflow_mindmap::ThemeColor::rgb(30, 36, 52)
+                    } else {
+                        jellyflow_mindmap::ThemeColor::rgb(255, 255, 255)
+                    };
+                    style.text = if dark {
+                        jellyflow_mindmap::ThemeColor::rgb(241, 245, 249)
+                    } else {
+                        jellyflow_mindmap::ThemeColor::rgb(24, 33, 50)
+                    };
+                    style.border = if dark {
+                        jellyflow_mindmap::ThemeColor::rgb(71, 85, 105)
+                    } else {
+                        jellyflow_mindmap::ThemeColor::rgb(203, 213, 225)
+                    };
+                    style.border_width_px = 1.25;
+                    style.radius_px = 11.0;
+                    style.padding_x_px = 16.0;
+                    style.padding_y_px = 12.0;
+                    style.font_size_px = 14.5;
+                } else {
+                    style.fill = if dark {
+                        jellyflow_mindmap::ThemeColor::rgb(26, 31, 44)
+                    } else {
+                        jellyflow_mindmap::ThemeColor::rgb(255, 255, 255)
+                    };
+                    style.border = if dark {
+                        jellyflow_mindmap::ThemeColor::rgb(52, 61, 82)
+                    } else {
+                        jellyflow_mindmap::ThemeColor::rgb(218, 224, 236)
+                    };
+                    style.border_width_px = 1.0;
+                    style.radius_px = 8.5;
+                    style.padding_x_px = 12.0;
+                    style.padding_y_px = 9.0;
+                    style.font_size_px = 12.5;
+                    style.font_weight = 600;
+                }
+            }
             let active_tag = interactions.active_tag.borrow();
             let matches_tag = active_tag
                 .as_ref()
@@ -198,6 +246,7 @@ pub fn build_study_card_renderer(
                     ctx,
                     dark,
                     style,
+                    is_study_root && is_study_cards,
                     shell,
                     &interactions,
                     editor.map(|title| (title, &note_input)),
@@ -219,27 +268,11 @@ fn render_container_frame(
 ) -> AnyElement {
     let item = ctx.item;
     let accent = card.accent.stripe(dark);
-    let bg = if dark {
-        hsla(accent.h, 0.28, 0.16, 0.52)
-    } else {
-        hsla(accent.h, 0.40, 0.94, 0.56)
-    };
+    let bg = card.accent.frame_fill(dark);
     let border = if item.selected || ctx.is_drop_target() {
         accent
-    } else if dark {
-        hsla(accent.h, 0.36, 0.38, 0.65)
     } else {
-        hsla(accent.h, 0.42, 0.72, 0.72)
-    };
-    let title_color = if dark {
-        hsla(0.0, 0.0, 0.92, 0.95)
-    } else {
-        hsla(0.62, 0.26, 0.22, 0.95)
-    };
-    let sub_color = if dark {
-        hsla(0.0, 0.0, 0.80, 0.90)
-    } else {
-        hsla(0.62, 0.14, 0.42, 0.85)
+        card.accent.frame_border(dark)
     };
     let radius = (14.0 * zoom).max(4.0);
 
@@ -269,41 +302,19 @@ fn render_container_frame(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px((7.0 * zoom).max(2.5)))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px((8.0 * zoom).max(3.0)))
-                                .h(px((8.0 * zoom).max(3.0)))
-                                .rounded_full()
-                                .bg(accent),
-                        )
+                        .gap(px((6.0 * zoom).max(2.0)))
                         .child(card_title(
                             card,
                             ctx,
                             editor,
-                            title_color,
-                            FontWeight::SEMIBOLD,
-                            (12.5 * zoom).max(5.0),
-                            (17.0 * zoom).max(6.0),
+                            accent,
+                            FontWeight::BOLD,
+                            (10.5 * zoom).max(4.5),
+                            (14.5 * zoom).max(6.0),
                         ))
-                        .children(state_badges(ctx, dark, (9.0 * zoom).max(5.0))),
-                )
-                .when(
-                    !card.note.is_empty() && item.lod == NodeLod::Full && editor.is_none(),
-                    |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .overflow_hidden()
-                                .text_size(px((10.0 * zoom).max(4.5)))
-                                .text_color(sub_color)
-                                .child(card.note.clone()),
-                        )
-                    },
+                        .children(state_badges(ctx, dark, (8.5 * zoom).max(4.5))),
                 ),
         )
-        // Non-layout selection/drop emphasis ring so frame border thickness stays constant.
         .when(item.selected || ctx.is_drop_target(), |d| {
             d.child(
                 div()
@@ -315,24 +326,6 @@ fn render_container_frame(
             )
         })
         .into_any_element()
-}
-
-fn format_card_clipboard_text(card: &StudyCard) -> String {
-    let mut out = card.title.clone();
-    if let Some(cit) = card.citation_label() {
-        out.push_str(" (");
-        out.push_str(&cit);
-        out.push(')');
-    }
-    if !card.excerpt.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(&card.excerpt);
-    }
-    if !card.note.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(&card.note);
-    }
-    out
 }
 
 fn card_shell(
@@ -362,6 +355,7 @@ fn card_shell(
             card.bg(color(style.fill))
                 .border(px(style.border_width_px * zoom))
                 .border_color(border)
+                .shadow_xs()
         })
         .when_some(underline, |card, width| {
             // Summary braces replace the incoming branch that normally draws this line.
@@ -391,11 +385,13 @@ fn card_shell(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_full_card(
     card: &StudyCard,
     ctx: &NodeRenderContext,
     dark: bool,
     style: ResolvedNodeTheme,
+    centered_root: bool,
     shell: Div,
     interactions: &CardInteractions,
     editors: Option<(&Entity<InputState>, &Entity<InputState>)>,
@@ -406,117 +402,160 @@ fn render_full_card(
     let stripe = color(style.accent);
     let active_tag = interactions.active_tag.borrow();
     let title_color = color(style.text);
+    let body_color = if dark {
+        hsla(0.61, 0.14, 0.76, 1.0)
+    } else {
+        hsla(0.61, 0.14, 0.38, 1.0)
+    };
     let muted_color = Hsla {
-        a: 0.8,
-        ..title_color
+        a: 0.68,
+        ..body_color
     };
     let pad_x = style.padding_x_px * zoom;
     let pad_y = style.padding_y_px * zoom;
     let citation = card.citation_label();
-    let copy_payload = format_card_clipboard_text(card);
-    let copy_title = card.title.clone();
-    let on_copied = interactions.on_copied.clone();
+    let primary_tag = card.tags.first().cloned();
     let on_citation = interactions.on_citation_click.clone();
     let on_fold = interactions.on_toggle_fold.clone();
+    let on_tag_primary = interactions.on_tag_click.clone();
 
     let excerpt_el_id = ElementId::Name(SharedString::from(format!("study-excerpt-{node_id}")));
     let note_el_id = ElementId::Name(SharedString::from(format!("study-note-{node_id}")));
-    let copy_el_id = ElementId::Name(SharedString::from(format!("study-copy-{node_id}")));
     let cit_el_id = ElementId::Name(SharedString::from(format!("study-cit-{node_id}")));
     let fold_el_id = ElementId::Name(SharedString::from(format!("study-fold-{node_id}")));
+
+    // Decide whether the compact top-right badge shows the primary category tag or page citation.
+    let header_tag = primary_tag.clone().filter(|_| editors.is_none());
+    let header_cit = citation
+        .clone()
+        .filter(|_| editors.is_none() && header_tag.is_none());
+    let footer_cit = citation
+        .clone()
+        .filter(|_| editors.is_none() && header_tag.is_some());
+    let extra_tags: Vec<(usize, String)> = card
+        .tags
+        .iter()
+        .enumerate()
+        .skip(usize::from(header_tag.is_some()))
+        .map(|(ix, t)| (ix, t.clone()))
+        .collect();
+    let flags: Vec<_> = state_badges(ctx, dark, (9.0 * zoom).max(4.0)).collect();
+    let show_fold =
+        !centered_root && (ctx.has_branch_children() || item.collapsed_descendant_count > 0);
+    let show_footer = footer_cit.is_some()
+        || !extra_tags.is_empty()
+        || !flags.is_empty()
+        || item.is_focus_root
+        || show_fold;
+
+    let _ = &interactions.on_copied;
 
     shell
         .flex()
         .flex_col()
-        .when(style.shape == NodeShape::Card, |card| {
-            card.child(
-                div()
-                    .mx(px(pad_x))
-                    .mt(px(7.5 * zoom))
-                    .h(px(3.5 * zoom))
-                    .rounded_full()
-                    .bg(stripe),
-            )
-        })
-        // Main card body
         .child(
             div()
                 .px(px(pad_x))
                 .py(px(pad_y))
                 .flex()
                 .flex_col()
-                .gap(px((6.0 * zoom).max(1.5)))
-                // Header row: draggable title + clickable source citation badge
+                .gap(px((5.0 * zoom).max(1.5)))
+                // Header row: crisp title + single delicate pastel category or page pill
                 .child(
                     div()
                         .flex()
-                        .items_start()
+                        .items_center()
                         .justify_between()
-                        .gap(px((6.0 * zoom).max(2.0)))
-                        .child(card_title(
-                            card,
-                            ctx,
-                            editors.map(|(title, _)| title),
-                            title_color,
-                            FontWeight(f32::from(style.font_weight)),
-                            style.font_size_px * zoom,
-                            style.font_size_px * 1.3 * zoom,
-                        ))
-                        .when_some(citation.filter(|_| editors.is_none()), |row, cit| {
+                        .gap(px((8.0 * zoom).max(2.0)))
+                        .when(centered_root, |row| row.justify_center())
+                        .child(
+                            card_title(
+                                card,
+                                ctx,
+                                editors.map(|(title, _)| title),
+                                title_color,
+                                FontWeight(f32::from(style.font_weight)),
+                                style.font_size_px * zoom,
+                                style.font_size_px * 1.28 * zoom,
+                            )
+                            .when(centered_root, |t| t.text_center()),
+                        )
+                        .when_some(header_tag, |row, tag| {
+                            let is_active = active_tag.as_deref() == Some(tag.as_str());
+                            let tag_owned = tag.clone();
+                            let tag_id = ElementId::Name(SharedString::from(format!(
+                                "study-tag-{node_id}-0"
+                            )));
                             row.child(
                                 ctx.nodrag(
                                     div()
-                                        .id(cit_el_id)
+                                        .id(tag_id)
                                         .flex_none()
-                                        .px(px((5.5 * zoom).max(2.0)))
+                                        .px(px((6.5 * zoom).max(2.5)))
                                         .py(px((2.0 * zoom).max(1.0)))
                                         .rounded(px((5.0 * zoom).max(2.0)))
-                                        .bg(Hsla { a: 0.14, ..stripe })
+                                        .bg(if is_active {
+                                            stripe
+                                        } else {
+                                            Hsla {
+                                                a: if dark { 0.22 } else { 0.13 },
+                                                ..stripe
+                                            }
+                                        })
                                         .text_size(px((9.5 * zoom).max(3.5)))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_active {
+                                            hsla(0.0, 0.0, 1.0, 1.0)
+                                        } else {
+                                            stripe
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            on_tag_primary(tag_owned.clone(), window, cx);
+                                        })
+                                        .child(tag),
+                                ),
+                            )
+                        })
+                        .when_some(header_cit, |row, cit| {
+                            let on_cit = on_citation.clone();
+                            row.child(
+                                ctx.nodrag(
+                                    div()
+                                        .id(cit_el_id.clone())
+                                        .flex_none()
+                                        .px(px((6.5 * zoom).max(2.5)))
+                                        .py(px((2.0 * zoom).max(1.0)))
+                                        .rounded(px((5.0 * zoom).max(2.0)))
+                                        .bg(Hsla {
+                                            a: if dark { 0.22 } else { 0.13 },
+                                            ..stripe
+                                        })
+                                        .text_size(px((9.5 * zoom).max(3.5)))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(stripe)
                                         .cursor_pointer()
                                         .on_click(move |_, window, cx| {
-                                            on_citation(node_id, window, cx);
+                                            on_cit(node_id, window, cx);
                                         })
                                         .child(cit),
                                 ),
                             )
                         }),
                 )
-                // Selectable & copyable excerpt block with inset rounded left quote bar
+                // Clean scannable bullet body (no nested box-in-box clutter)
                 .when(!card.excerpt.is_empty(), |col| {
                     col.child(
                         div()
-                            .px(px((7.0 * zoom).max(2.0)))
-                            .py(px((5.0 * zoom).max(1.5)))
-                            .rounded(px((6.0 * zoom).max(2.0)))
-                            .bg(Hsla { a: 0.10, ..stripe })
-                            .flex()
-                            .items_stretch()
-                            .gap(px((7.0 * zoom).max(2.0)))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px((2.5 * zoom).max(1.5)))
-                                    .rounded_full()
-                                    .bg(stripe),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .cursor_text()
-                                    .text_size(px((11.5 * zoom).max(3.5)))
-                                    .line_height(px((15.5 * zoom).max(5.0)))
-                                    .text_color(title_color)
-                                    .child(
-                                        ctx.selectable_text(excerpt_el_id, card.excerpt.clone()),
-                                    ),
-                            ),
+                            .min_w_0()
+                            .cursor_text()
+                            .text_size(px((11.0 * zoom).max(3.5)))
+                            .line_height(px((15.5 * zoom).max(5.0)))
+                            .text_color(body_color)
+                            .child(ctx.selectable_text(excerpt_el_id, card.excerpt.clone())),
                     )
                 })
-                // Selectable study comment / note line
+                // Inline note editor or note text
                 .when_some(editors, |col, (_, note)| {
                     col.child(
                         ctx.nodrag(
@@ -533,129 +572,117 @@ fn render_full_card(
                     col.child(
                         div()
                             .cursor_text()
-                            .text_size(px((11.0 * zoom).max(3.5)))
+                            .text_size(px((10.5 * zoom).max(3.5)))
                             .line_height(px((14.5 * zoom).max(4.5)))
                             .text_color(muted_color)
                             .child(ctx.selectable_text(note_el_id, card.note.clone())),
                     )
                 })
-                // Footer row: clickable #tags + focus indicator + clickable fold badge + quick Copy
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px((4.0 * zoom).max(1.5)))
-                        .children(state_badges(ctx, dark, (9.0 * zoom).max(4.0)))
-                        .children(card.tags.iter().enumerate().map(|(ix, tag)| {
-                            let is_active = active_tag.as_deref() == Some(tag.as_str());
-                            let tag_owned = tag.clone();
-                            let on_tag = interactions.on_tag_click.clone();
-                            let tag_id = ElementId::Name(SharedString::from(format!(
-                                "study-tag-{node_id}-{ix}"
-                            )));
-                            ctx.nodrag(
-                                div()
-                                    .id(tag_id)
-                                    .px(px((5.5 * zoom).max(2.0)))
-                                    .py(px((1.5 * zoom).max(0.75)))
-                                    .rounded(px((4.5 * zoom).max(1.5)))
-                                    .bg(if is_active {
-                                        stripe
-                                    } else if dark {
-                                        hsla(0.62, 0.18, 0.27, 1.0)
-                                    } else {
-                                        hsla(0.60, 0.18, 0.94, 1.0)
-                                    })
-                                    .text_size(px((9.5 * zoom).max(3.5)))
-                                    .font_weight(if is_active {
-                                        gpui_kit::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui_kit::FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_active {
-                                        hsla(0.0, 0.0, 1.0, 1.0)
-                                    } else {
-                                        muted_color
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(move |_, window, cx| {
-                                        on_tag(tag_owned.clone(), window, cx);
-                                    })
-                                    .child(format!("#{tag}")),
-                            )
-                        }))
-                        .when(item.is_focus_root, |row| {
-                            row.child(
-                                div()
-                                    .px(px((6.0 * zoom).max(2.0)))
-                                    .py(px((1.5 * zoom).max(0.75)))
-                                    .rounded(px(99.0))
-                                    .bg(hsla(0.64, 0.78, 0.52, 1.0))
-                                    .text_size(px((9.5 * zoom).max(3.5)))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(hsla(0.0, 0.0, 1.0, 1.0))
-                                    .child("FOCUSED"),
-                            )
-                        })
-                        .when(
-                            ctx.has_branch_children() || item.collapsed_descendant_count > 0,
-                            |row| {
-                                let label = if item.collapsed_descendant_count > 0 {
-                                    format!("+{} folded", item.collapsed_descendant_count)
-                                } else {
-                                    "− Fold".to_owned()
-                                };
+                // Subtle footer only when needed (page link, extra tags, or fold pill)
+                .when(show_footer, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px((5.0 * zoom).max(1.5)))
+                            .when_some(footer_cit, |row, cit| {
+                                let on_cit = on_citation.clone();
                                 row.child(
                                     ctx.nodrag(
                                         div()
-                                            .id(fold_el_id)
-                                            .px(px((5.5 * zoom).max(2.0)))
-                                            .py(px((1.5 * zoom).max(0.75)))
-                                            .rounded_full()
-                                            .bg(Hsla {
-                                                a: 0.1,
-                                                ..title_color
-                                            })
+                                            .id(cit_el_id)
                                             .text_size(px((9.5 * zoom).max(3.5)))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(muted_color)
                                             .cursor_pointer()
                                             .on_click(move |_, window, cx| {
-                                                on_fold(node_id, window, cx)
+                                                on_cit(node_id, window, cx);
                                             })
-                                            .child(label),
+                                            .child(cit),
                                     ),
                                 )
-                            },
-                        )
-                        .child(
-                            div().ml_auto().child(
+                            })
+                            .children(flags)
+                            .children(extra_tags.into_iter().map(|(ix, tag)| {
+                                let is_active = active_tag.as_deref() == Some(tag.as_str());
+                                let tag_owned = tag.clone();
+                                let on_tag = interactions.on_tag_click.clone();
+                                let tag_id = ElementId::Name(SharedString::from(format!(
+                                    "study-tag-{node_id}-{ix}"
+                                )));
                                 ctx.nodrag(
                                     div()
-                                        .id(copy_el_id)
+                                        .id(tag_id)
                                         .px(px((5.5 * zoom).max(2.0)))
                                         .py(px((1.5 * zoom).max(0.75)))
                                         .rounded(px((4.5 * zoom).max(1.5)))
-                                        .bg(Hsla {
-                                            a: 0.09,
-                                            ..title_color
+                                        .bg(if is_active {
+                                            stripe
+                                        } else {
+                                            Hsla {
+                                                a: if dark { 0.18 } else { 0.10 },
+                                                ..stripe
+                                            }
                                         })
-                                        .text_size(px((9.0 * zoom).max(3.2)))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(muted_color)
+                                        .text_size(px((9.0 * zoom).max(3.5)))
+                                        .text_color(if is_active {
+                                            hsla(0.0, 0.0, 1.0, 1.0)
+                                        } else {
+                                            stripe
+                                        })
                                         .cursor_pointer()
                                         .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_payload.clone(),
-                                            ));
-                                            on_copied(copy_title.clone(), window, cx);
+                                            on_tag(tag_owned.clone(), window, cx);
                                         })
-                                        .child("Copy"),
-                                ),
-                            ),
-                        ),
-                ),
+                                        .child(tag),
+                                )
+                            }))
+                            .when(item.is_focus_root, |row| {
+                                row.child(
+                                    div()
+                                        .px(px((6.0 * zoom).max(2.0)))
+                                        .py(px((1.5 * zoom).max(0.75)))
+                                        .rounded(px(99.0))
+                                        .bg(hsla(0.64, 0.70, 0.52, 1.0))
+                                        .text_size(px((9.0 * zoom).max(3.5)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hsla(0.0, 0.0, 1.0, 1.0))
+                                        .child("FOCUSED"),
+                                )
+                            })
+                            .when(show_fold, |row| {
+                                let label = if item.collapsed_descendant_count > 0 {
+                                    format!("+{}", item.collapsed_descendant_count)
+                                } else {
+                                    "−".to_owned()
+                                };
+                                row.child(
+                                    div().ml_auto().child(
+                                        ctx.nodrag(
+                                            div()
+                                                .id(fold_el_id)
+                                                .px(px((5.5 * zoom).max(2.0)))
+                                                .py(px((1.0 * zoom).max(0.75)))
+                                                .rounded_full()
+                                                .bg(Hsla {
+                                                    a: 0.12,
+                                                    ..title_color
+                                                })
+                                                .text_size(px((9.5 * zoom).max(3.5)))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(muted_color)
+                                                .cursor_pointer()
+                                                .on_click(move |_, window, cx| {
+                                                    on_fold(node_id, window, cx)
+                                                })
+                                                .child(label),
+                                        ),
+                                    ),
+                                )
+                            }),
+                    )
+                }),
         )
         .into_any_element()
 }

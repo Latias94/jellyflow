@@ -400,68 +400,89 @@ fn linked_reader_pill_includes_view_label() {
 }
 
 #[test]
-fn initial_summary_clears_every_card_and_frame_across_presets() {
+fn initial_clusters_pack_cleanly_across_presets() {
     let seed = model::build_initial_study_workspace();
     let mut store = seed.store;
     let mut layout = StudyLayout::new(seed.root_id);
     let initial = store.graph().clone();
-    let owner = initial
+    let clusters: Vec<_> = initial
         .nodes
         .values()
-        .find(|n| n.branch_summary.is_some())
-        .unwrap();
-    assert_eq!(owner.data.title, "Zero-Lag Layout");
-    let summary = owner.branch_summary.as_ref().unwrap();
-    assert_eq!(summary.parent, seed.foldable_branch_id);
-    let titles: Vec<_> = summary
-        .targets
-        .iter()
-        .map(|id| initial.nodes[id].data.title.as_str())
+        .filter(|n| n.is_container)
+        .map(|n| n.id)
         .collect();
-    assert_eq!(titles, ["Non-Layered FlexTree", "Same-Frame Measurement"]);
+    assert_eq!(clusters.len(), 4);
     assert!(!store.document().can_undo());
 
-    let check = |store: &StudyStore, preset: &StudyPreset| {
+    let check = |store: &StudyStore, layout: &StudyLayout, preset: &StudyPreset| {
         store.graph().validate().unwrap();
-        assert_eq!(
-            store.card(owner.id).unwrap().branch_summary.as_ref(),
-            Some(summary)
-        );
         let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile(&preset.theme));
-        engine.fit_view(store, SCREEN, 34., None);
+        engine.fit_view(store, SCREEN, 28., None);
         let mount = engine.begin_frame(store, SCREEN);
-        let frame = engine.finish_frame(store, mount, []);
-        let brackets = &frame.edge_plan.summary_brackets;
-        assert_eq!(brackets.len(), 1, "{}", preset.label);
-        assert_eq!(brackets[0].summary_node, owner.id);
-        let brace = brackets[0].path.conservative_bounds().unwrap();
+        let default_size = layout.mode.policy().default_card_size;
+        let measurements: Vec<_> = store
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| !n.is_container)
+            .map(|n| {
+                jellyflow::NodeMeasurement::new(
+                    n.id,
+                    n.sizing.resolve(None, default_size),
+                    jellyflow::PortMeasurement::Unreported,
+                )
+            })
+            .collect();
+        let _ = engine.finish_frame(store, mount, measurements);
         let rect = |id| engine.view().node_rect(store, id).unwrap();
-        let card = rect(owner.id);
-        for other in store.graph().nodes.values().filter(|n| n.id != owner.id) {
-            let bounds = rect(other.id);
-            assert!(
-                !card.intersects(bounds) && !brace.intersects(bounds),
-                "{} overlap with {}",
-                preset.label,
-                other.data.title
-            );
+        let top_level: Vec<_> = store
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| n.container.is_none())
+            .map(|n| (n.id, n.data.title.as_str(), rect(n.id)))
+            .collect();
+        for i in 0..top_level.len() {
+            for j in (i + 1)..top_level.len() {
+                assert!(
+                    !top_level[i].2.intersects(top_level[j].2),
+                    "{} top-level overlap: {} vs {}",
+                    preset.label,
+                    top_level[i].1,
+                    top_level[j].1
+                );
+            }
+        }
+        for node in store.graph().nodes.values() {
+            if let Some(frame_id) = node.container {
+                let frame = rect(frame_id);
+                let card = rect(node.id);
+                assert!(
+                    card.origin.x >= frame.origin.x - 1.0
+                        && card.origin.y >= frame.origin.y - 1.0
+                        && card.right() <= frame.right() + 1.0
+                        && card.bottom() <= frame.bottom() + 1.0,
+                    "{} card {} escaped cluster frame",
+                    preset.label,
+                    node.data.title
+                );
+            }
         }
     };
-    check(&store, layout.preset);
     for preset in StudyPreset::all() {
         layout.set_preset(preset);
         let changes = layout
             .layout_changes(store.graph(), Some(seed.root_id), None)
             .unwrap();
         store.document_mut().apply_changes(&changes).unwrap();
-        check(&store, preset);
+        check(&store, &layout, preset);
     }
     while store.undo() {}
     assert_eq!(store.graph(), &initial);
 }
 
 #[test]
-fn preset_and_layout_changes_clear_offsets_and_keep_the_frame_below_the_tree() {
+fn preset_and_layout_changes_clear_offsets_and_keep_cluster_members_contained() {
     let seed = model::build_initial_study_workspace();
     let mut layout = StudyLayout::new(seed.root_id);
     for mode in [
@@ -483,16 +504,22 @@ fn preset_and_layout_changes_clear_offsets_and_keep_the_frame_below_the_tree() {
         let changes = layout.layout_changes(store.graph(), None, None).unwrap();
         store.document_mut().apply_changes(&changes).unwrap();
         let nodes = &store.graph().nodes;
-        let frame = nodes.values().find(|node| node.is_container).unwrap();
         for node in nodes.values() {
             assert_eq!(node.branch_offset, CanvasPoint::default());
-            if node.container.is_none() && !node.is_container {
-                let size = node
+            if let Some(frame_id) = node.container {
+                let frame = &nodes[&frame_id];
+                let frame_sz = frame
+                    .sizing
+                    .resolve(None, layout.mode.policy().default_card_size);
+                let card_sz = node
                     .sizing
                     .resolve(None, layout.mode.policy().default_card_size);
                 assert!(
-                    node.pos.y + size.height + 55. <= frame.pos.y,
-                    "{mode:?} {:?}",
+                    node.pos.x >= frame.pos.x - 1.0
+                        && node.pos.y >= frame.pos.y - 1.0
+                        && node.pos.x + card_sz.width <= frame.pos.x + frame_sz.width + 1.0
+                        && node.pos.y + card_sz.height <= frame.pos.y + frame_sz.height + 1.0,
+                    "{mode:?} card {} outside its cluster frame",
                     node.data.title
                 );
             }
@@ -595,14 +622,22 @@ fn external_excerpt_is_created_or_merged_exactly_once() {
 
 #[test]
 fn folding_compacts_the_visible_tree_without_document_edits() {
-    let seed = model::build_initial_study_workspace();
-    let store = seed.store;
+    let (mut store, _) = theme_fixture();
+    store
+        .document_mut()
+        .add_node(topic(9, 740., 280.).with_branch_parent(id(3), 20))
+        .unwrap();
+    store
+        .document_mut()
+        .add_node(topic(10, 740., 340.).with_branch_parent(id(4), 10))
+        .unwrap();
+    store.document_mut().clear_history();
     let revisions = store.document().revisions();
     let mut engine =
         CanvasEngine::new(CanvasMode::Mindmap.profile(&StudyPreset::study_cards().theme));
     engine.sync(&store);
-    let root = seed.root_id;
-    let branch = seed.foldable_branch_id;
+    let root = id(1);
+    let branch = id(3);
     let policy = ActiveLayout::Bilateral.policy();
     let mut scratch = LayoutScratch::default();
     let expanded =
@@ -610,7 +645,7 @@ fn folding_compacts_the_visible_tree_without_document_edits() {
     assert!(engine.set_view_collapsed(&store, branch, Some(true)));
     let compact =
         compact_view_for_fold(&store, engine.view(), &policy, root, &mut scratch).unwrap();
-    assert!(compact[&branch].y < expanded[&branch].y);
+    assert!(compact[&id(5)].y - compact[&id(3)].y < expanded[&id(5)].y - expanded[&id(3)].y);
     let pos = compact[&branch];
     engine.set_view_layout_overrides(root, compact, true);
     assert_eq!(engine.view().view_resting_pos(branch), Some(pos));

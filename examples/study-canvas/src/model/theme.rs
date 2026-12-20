@@ -95,13 +95,27 @@ pub fn edge_style(store: &StudyStore, theme: &MindmapTheme, target: &EdgeStyleTa
     let index = |branch: Option<NodeId>| {
         branch.and_then(|id| super::shared::palette_index(&store.palette, store, id))
     };
+    let dark = theme.palette.surface.dark;
     let style = EdgeStyle::default();
     match *target {
         EdgeStyleTarget::Edge {
+            target: dst,
             branch_depth,
             root_branch,
             ..
         } if target.is_derived_structural() => {
+            // In Study Cards mode, sweeping labeled links connect the hub directly to cluster cards.
+            if theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth
+                && store
+                    .graph()
+                    .nodes
+                    .get(&dst)
+                    .is_some_and(|n| n.is_container)
+            {
+                return style
+                    .with_color(gpui_kit::hsla(0.0, 0.0, 0.0, 0.0))
+                    .with_width(0.0);
+            }
             let edge =
                 theme.resolve_edge_style(branch_depth, index(root_branch).unwrap_or_default());
             let style = style.with_color(color(edge.start_color));
@@ -109,6 +123,19 @@ pub fn edge_style(store: &StudyStore, theme: &MindmapTheme, target: &EdgeStyleTa
                 style.with_taper(edge.start_width_px, edge.end_width_px)
             } else {
                 style.with_width(edge.start_width_px)
+            }
+        }
+        EdgeStyleTarget::Edge {
+            target: dst,
+            kind: jellyflow::EdgeKind::Reference,
+            ..
+        } => {
+            if let Some(node) = store.graph().nodes.get(&dst) {
+                let mut stroke = node.data.accent.stripe(dark);
+                stroke.a = if dark { 0.72 } else { 0.62 };
+                style.with_color(stroke).with_width(1.65).with_solid()
+            } else {
+                style
             }
         }
         EdgeStyleTarget::SummaryBracket {

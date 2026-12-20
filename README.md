@@ -33,11 +33,11 @@ Try Organic Underline, Balanced Rainbow with Fork Spine and a curly summary, 360
 
 ### Study & Reading Studio
 
-Drag excerpts from the reader into a bilateral FlexTree. A curly bracket connects two layout notes to **Zero-Lag Layout**. Follow dashed cross-links to the Synthesis Frame and navigate the same branches in the synchronized outline.
+Drag clipped excerpts from the paper document reader into color-coded spatial clusters around a central topic. Follow labeled semantic curves, switch across six mindmap themes, group siblings with curly-bracket summaries and navigate the same hierarchy in the synchronized outline.
 
 [Launch `#study`](https://frankorz.com/jellyflow/demo/#study) · [`examples/study-canvas`](examples/study-canvas)
 
-![Study Studio with a reader, a bilateral mindmap and a synchronized outline](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/study-canvas.png)
+![Study Studio with a document reader, spatial topic clusters, labeled curves and a synchronized outline](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/study-canvas.png)
 
 ### PBR Shader Graph Studio
 

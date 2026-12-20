@@ -424,29 +424,28 @@ impl StudyCanvasWorkspace {
         let active = self.layout.borrow().preset;
         div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(4.0))
-            .children(StudyPreset::all().iter().map(|preset| {
-                toolbar_btn(
-                    preset.label,
-                    preset.label,
-                    preset.label == active.label,
-                    dark,
-                )
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.switch_preset(preset, window, cx)),
-                )
-            }))
+            .gap(px(8.0))
             .child(
-                toolbar_btn("add-summary", "Add Summary", false, dark)
-                    .ml(px(8.0))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.selected_action(StudyAction::AddSummary, window, cx)
-                    })),
+                segmented_track(dark).children(StudyPreset::all().iter().map(|preset| {
+                    segmented_btn(
+                        preset.label,
+                        preset.label,
+                        preset.label == active.label,
+                        dark,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_preset(preset, window, cx)
+                    }))
+                })),
             )
             .child(
-                toolbar_btn("subtree-connector", "Subtree Connector", false, dark).on_click(
+                toolbar_btn("add-summary", "+ Summary", false, dark).on_click(cx.listener(
+                    |this, _, window, cx| this.selected_action(StudyAction::AddSummary, window, cx),
+                )),
+            )
+            .child(
+                toolbar_btn("subtree-connector", "Branch Style", false, dark).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.selected_action(StudyAction::ChangeConnector, window, cx)
                     }),

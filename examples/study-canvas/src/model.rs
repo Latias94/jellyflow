@@ -10,9 +10,8 @@ use std::collections::BTreeMap;
 
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
-    BranchAttachment, BranchConnectorStyle, BranchSide, BranchSummary, CanvasPoint, CanvasProfile,
-    CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, Node,
-    NodeId, NodeSizing,
+    BranchSide, CanvasPoint, CanvasProfile, CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeKind,
+    EdgeMarkerKind, EdgeRoute, Graph, Node, NodeId, NodeSizing,
 };
 use jellyflow_mindmap::MindmapTheme;
 
@@ -54,6 +53,8 @@ impl CanvasMode {
         profile.bindings.context_menu = true;
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
         profile.scene.structural_connectors = theme.structural_connector_mode();
+        profile.scene.compact_zoom = Some(0.36);
+        profile.scene.overview_zoom = Some(0.20);
         profile.drop.orientation = theme.skeleton.default_layout;
         profile
     }
@@ -74,18 +75,60 @@ impl AccentColor {
     #[must_use]
     pub fn stripe(self, dark: bool) -> Hsla {
         match (self, dark) {
-            (Self::Indigo, false) => hsla(0.64, 0.72, 0.52, 1.0),
-            (Self::Indigo, true) => hsla(0.64, 0.80, 0.66, 1.0),
-            (Self::Teal, false) => hsla(0.50, 0.70, 0.40, 1.0),
-            (Self::Teal, true) => hsla(0.50, 0.72, 0.56, 1.0),
-            (Self::Amber, false) => hsla(0.10, 0.86, 0.48, 1.0),
-            (Self::Amber, true) => hsla(0.10, 0.88, 0.60, 1.0),
-            (Self::Rose, false) => hsla(0.96, 0.76, 0.54, 1.0),
-            (Self::Rose, true) => hsla(0.96, 0.82, 0.66, 1.0),
-            (Self::Violet, false) => hsla(0.75, 0.66, 0.54, 1.0),
-            (Self::Violet, true) => hsla(0.75, 0.78, 0.68, 1.0),
-            (Self::Emerald, false) => hsla(0.41, 0.68, 0.40, 1.0),
-            (Self::Emerald, true) => hsla(0.41, 0.74, 0.54, 1.0),
+            // Soft editorial periwinkle (Cluster I)
+            (Self::Indigo, false) => hsla(0.63, 0.52, 0.50, 1.0),
+            (Self::Indigo, true) => hsla(0.63, 0.72, 0.72, 1.0),
+            // Soft seafoam teal (Cluster III)
+            (Self::Teal, false) => hsla(0.49, 0.50, 0.35, 1.0),
+            (Self::Teal, true) => hsla(0.49, 0.60, 0.62, 1.0),
+            // Soft warm amber (Reader highlight)
+            (Self::Amber, false) => hsla(0.09, 0.68, 0.44, 1.0),
+            (Self::Amber, true) => hsla(0.09, 0.78, 0.64, 1.0),
+            // Soft warm pastel coral (Cluster II)
+            (Self::Rose, false) => hsla(0.025, 0.56, 0.52, 1.0),
+            (Self::Rose, true) => hsla(0.025, 0.72, 0.70, 1.0),
+            // Soft cool indigo-slate (Cluster IV)
+            (Self::Violet, false) => hsla(0.62, 0.24, 0.44, 1.0),
+            (Self::Violet, true) => hsla(0.64, 0.48, 0.72, 1.0),
+            // Soft botanical sage
+            (Self::Emerald, false) => hsla(0.42, 0.46, 0.37, 1.0),
+            (Self::Emerald, true) => hsla(0.42, 0.58, 0.60, 1.0),
+        }
+    }
+
+    #[must_use]
+    pub fn frame_fill(self, dark: bool) -> Hsla {
+        match (self, dark) {
+            (Self::Indigo, false) => hsla(0.63, 0.85, 0.965, 0.94),
+            (Self::Indigo, true) => hsla(0.63, 0.34, 0.16, 0.76),
+            (Self::Teal, false) => hsla(0.48, 0.54, 0.945, 0.94),
+            (Self::Teal, true) => hsla(0.48, 0.32, 0.15, 0.76),
+            (Self::Rose, false) => hsla(0.03, 0.76, 0.96, 0.94),
+            (Self::Rose, true) => hsla(0.025, 0.32, 0.165, 0.76),
+            (Self::Violet, false) => hsla(0.61, 0.34, 0.955, 0.94),
+            (Self::Violet, true) => hsla(0.62, 0.22, 0.165, 0.76),
+            (Self::Amber, false) => hsla(0.10, 0.76, 0.955, 0.94),
+            (Self::Amber, true) => hsla(0.10, 0.30, 0.16, 0.76),
+            (Self::Emerald, false) => hsla(0.42, 0.52, 0.95, 0.94),
+            (Self::Emerald, true) => hsla(0.42, 0.28, 0.155, 0.76),
+        }
+    }
+
+    #[must_use]
+    pub fn frame_border(self, dark: bool) -> Hsla {
+        match (self, dark) {
+            (Self::Indigo, false) => hsla(0.63, 0.66, 0.83, 1.0),
+            (Self::Indigo, true) => hsla(0.63, 0.42, 0.34, 0.85),
+            (Self::Teal, false) => hsla(0.48, 0.44, 0.74, 1.0),
+            (Self::Teal, true) => hsla(0.48, 0.38, 0.32, 0.85),
+            (Self::Rose, false) => hsla(0.03, 0.60, 0.82, 1.0),
+            (Self::Rose, true) => hsla(0.025, 0.40, 0.35, 0.85),
+            (Self::Violet, false) => hsla(0.61, 0.28, 0.82, 1.0),
+            (Self::Violet, true) => hsla(0.62, 0.26, 0.34, 0.85),
+            (Self::Amber, false) => hsla(0.10, 0.60, 0.80, 1.0),
+            (Self::Amber, true) => hsla(0.10, 0.38, 0.33, 0.85),
+            (Self::Emerald, false) => hsla(0.42, 0.44, 0.76, 1.0),
+            (Self::Emerald, true) => hsla(0.42, 0.36, 0.32, 0.85),
         }
     }
 
@@ -93,7 +136,7 @@ impl AccentColor {
     pub fn tint(self, dark: bool) -> Hsla {
         let base = self.stripe(dark);
         Hsla {
-            a: if dark { 0.16 } else { 0.10 },
+            a: if dark { 0.18 } else { 0.11 },
             ..base
         }
     }
@@ -102,7 +145,7 @@ impl AccentColor {
     pub fn pill_bg(self, dark: bool) -> Hsla {
         let base = self.stripe(dark);
         Hsla {
-            a: if dark { 0.24 } else { 0.14 },
+            a: if dark { 0.22 } else { 0.13 },
             ..base
         }
     }
@@ -348,335 +391,313 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
     let mut graph: Graph<StudyCard, (), ()> = Graph::new();
     let mut initial_sizes: BTreeMap<NodeId, CanvasSize> = BTreeMap::new();
 
-    let add_card = |graph: &mut Graph<StudyCard, (), ()>,
-                    sizes: &mut BTreeMap<NodeId, CanvasSize>,
-                    card: StudyCard,
-                    width: f32,
-                    est_height: f32,
-                    parent: Option<NodeId>,
-                    order: i64,
-                    side: BranchSide|
+    // Central crisp white root hub
+    let root_node = Node::new(
+        "study.card",
+        CanvasPoint::default(),
+        StudyCard::topic("Spatial Note Engines", "", AccentColor::Indigo),
+    )
+    .with_sizing(NodeSizing::fixed_width(188.0));
+    let root_id = graph.add_node(root_node);
+    initial_sizes.insert(root_id, CanvasSize::new(188.0, 52.0));
+
+    let add_cluster = |graph: &mut Graph<StudyCard, (), ()>,
+                       sizes: &mut BTreeMap<NodeId, CanvasSize>,
+                       title: &str,
+                       accent: AccentColor,
+                       side: BranchSide,
+                       order: i64|
      -> NodeId {
-        let mut node = Node::new("study.card", CanvasPoint::default(), card)
-            .with_sizing(NodeSizing::fixed_width(width));
-        node.branch_parent = parent;
-        node.sibling_order = order;
-        node.branch_side = side;
-        let id = graph.add_node(node);
-        sizes.insert(id, CanvasSize::new(width, est_height));
+        let mut frame = Node::new(
+            "study.frame",
+            CanvasPoint::default(),
+            StudyCard::frame(title, "", accent),
+        )
+        .with_sizing(NodeSizing::fixed(300.0, 220.0));
+        frame.is_container = true;
+        frame.z_index = -10;
+        frame.branch_parent = Some(root_id);
+        frame.branch_side = side;
+        frame.sibling_order = order;
+        let id = graph.add_node(frame);
+        sizes.insert(id, CanvasSize::new(300.0, 220.0));
         id
     };
 
-    // Root node
-    let root_id = add_card(
-        &mut graph,
-        &mut initial_sizes,
-        StudyCard::topic(
-            "Spatial Note Engines",
-            "Tri-axis mindmap + reading canvas powered by Jellyflow & gpui-kit",
-            AccentColor::Indigo,
-        ),
-        250.0,
-        104.0,
-        None,
-        0,
-        BranchSide::Auto,
-    );
+    let add_member = |graph: &mut Graph<StudyCard, (), ()>,
+                      sizes: &mut BTreeMap<NodeId, CanvasSize>,
+                      cluster: NodeId,
+                      order: i64,
+                      est_height: f32,
+                      card: StudyCard|
+     -> NodeId {
+        let mut node = Node::new("study.card", CanvasPoint::default(), card)
+            .with_sizing(NodeSizing::fixed_width(272.0));
+        node.container = Some(cluster);
+        node.expand_container = true;
+        node.sibling_order = order;
+        let id = graph.add_node(node);
+        sizes.insert(id, CanvasSize::new(272.0, est_height));
+        id
+    };
 
-    // Left Wing: Reading & Excerpt Pipeline
-    let left_hub = add_card(
+    // Cluster I (Top-Left): Soft Periwinkle Blue
+    let cluster_topology = add_cluster(
         &mut graph,
         &mut initial_sizes,
-        StudyCard::topic(
-            "Reading & Excerpt Pipeline",
-            "Split-pane PDF drag-out, drop arbitration & bidirectional jumps",
-            AccentColor::Teal,
-        ),
-        228.0,
-        88.0,
-        Some(root_id),
-        10,
+        "I. TOPOLOGY & ARCHITECTURE",
+        AccentColor::Indigo,
         BranchSide::Left,
-    );
-
-    add_card(
-        &mut graph,
-        &mut initial_sizes,
-        StudyCard::excerpt_card(
-            "Drag-Out Drop Arbitration",
-            "Dragging an excerpt across a split pane activates geometric zones: edge bands insert siblings, outer flanks attach children, and Alt at a card center merges.",
-            "Try dragging any passage from the Left Reader onto a card edge or gap!",
-            "p. 4 · §2",
-            "p2",
-            AccentColor::Teal,
-            &["DnD", "DropZones"],
-        ),
-        264.0,
-        178.0,
-        Some(left_hub),
         10,
-        BranchSide::Left,
     );
-
-    add_card(
+    let card_ortho = add_member(
         &mut graph,
         &mut initial_sizes,
+        cluster_topology,
+        10,
+        92.0,
         StudyCard::excerpt_card(
-            "Tri-Axis Topology",
-            "Ordered branches, spatial frames & reference cross-links stay orthogonal.",
+            "Orthogonal Topology Axes",
+            "• Separating ordered branch hierarchy\n• Spatial container membership\n• Conceptual reference links",
             "",
-            "p. 2 · §1",
+            "p. 2",
             "p1",
             AccentColor::Indigo,
-            &["ADR-0001"],
+            &["Architecture"],
         ),
-        232.0,
-        108.0,
-        Some(left_hub),
+    );
+    add_member(
+        &mut graph,
+        &mut initial_sizes,
+        cluster_topology,
         20,
-        BranchSide::Left,
-    );
-
-    let left_c3 = add_card(
-        &mut graph,
-        &mut initial_sizes,
+        54.0,
         StudyCard::excerpt_card(
-            "Card Merge & Synthesis",
-            "Alt-dropping one excerpt onto another combines quotes and commentary in one undo step.",
-            "Preserves source page links cleanly.",
-            "p. 5 · §1",
-            "p3",
-            AccentColor::Amber,
-            &["Merge", "Undo"],
+            "Tri-Axis Topology",
+            "",
+            "",
+            "p. 2",
+            "p1",
+            AccentColor::Indigo,
+            &["Topology"],
         ),
-        252.0,
-        152.0,
-        Some(left_hub),
-        30,
-        BranchSide::Left,
     );
-
-    // Keep the summary on the lower branch so folding it compacts the right wing.
-    let right_layout_hub = add_card(
+    add_member(
         &mut graph,
         &mut initial_sizes,
-        StudyCard::topic(
-            "FlexTree & Semantic LOD",
-            "O(N) contour packing + zero-lag two-phase measurement",
-            AccentColor::Emerald,
-        ),
-        234.0,
-        88.0,
-        Some(root_id),
+        cluster_topology,
         30,
-        BranchSide::Right,
-    );
-
-    let right_l1 = add_card(
-        &mut graph,
-        &mut initial_sizes,
+        54.0,
         StudyCard::excerpt_card(
-            "Non-Layered FlexTree",
-            "Contour-threaded packing keeps compact keyword pills tight beside tall 360px excerpts in linear O(N) time.",
-            "Anchor-stable reflow keeps edited cards pinned in place.",
-            "p. 8 · §3",
-            "p4",
-            AccentColor::Emerald,
-            &["O(N)", "FlexTree"],
+            "Reading & Excerpt Pipeline",
+            "",
+            "",
+            "p. 4",
+            "p2",
+            AccentColor::Indigo,
+            &["Workflow"],
         ),
-        266.0,
-        166.0,
-        Some(right_layout_hub),
+    );
+
+    // Cluster III (Bottom-Left): Soft Seafoam Teal
+    let cluster_layout = add_cluster(
+        &mut graph,
+        &mut initial_sizes,
+        "III. LAYOUT ENGINE",
+        AccentColor::Teal,
+        BranchSide::Left,
+        20,
+    );
+    let card_flextree = add_member(
+        &mut graph,
+        &mut initial_sizes,
+        cluster_layout,
         10,
-        BranchSide::Right,
+        78.0,
+        StudyCard::excerpt_card(
+            "Non-Layered FlexTree Contours",
+            "• Eliminates uniform-stride whitespace\n• Packs variable-height cards in O(N)",
+            "",
+            "p. 8",
+            "p4",
+            AccentColor::Teal,
+            &["Performance"],
+        ),
     );
-
-    let right_l2 = add_card(
+    add_member(
         &mut graph,
         &mut initial_sizes,
+        cluster_layout,
+        20,
+        68.0,
         StudyCard::excerpt_card(
             "Same-Frame Measurement",
-            "Flushing wrapped heights in prepaint feeds exact card bounds to the edge canvas on the very same frame.",
+            "• Flushes wrapped card heights in prepaint",
             "",
-            "p. 9 · §2",
+            "p. 9",
             "p5",
-            AccentColor::Violet,
-            &["Two-Phase", "0-Lag"],
+            AccentColor::Teal,
+            &["Zero-Lag"],
         ),
-        252.0,
-        134.0,
-        Some(right_layout_hub),
-        20,
-        BranchSide::Right,
     );
-
-    // Upper right branch: Fold, Hoist & Cross-Links
-    let cross_link_hub = add_card(
+    add_member(
         &mut graph,
         &mut initial_sizes,
-        StudyCard::topic(
-            "Fold, Hoist & Cross-Links",
-            "Use Fold or press F to collapse this branch. Double-click to edit.",
-            AccentColor::Rose,
-        ),
-        236.0,
-        92.0,
-        Some(root_id),
-        20,
-        BranchSide::Right,
-    );
-
-    let fold_c1 = add_card(
-        &mut graph,
-        &mut initial_sizes,
+        cluster_layout,
+        30,
+        44.0,
         StudyCard::excerpt_card(
-            "Proxied Collapse Edges",
-            "Cross-links targeting hidden descendants reroute onto the collapsed ancestor badge with dotted indicators.",
-            "Fold the parent branch to watch the violet link reroute live!",
-            "p. 12 · §1",
+            "Subtree Focus Hoist",
+            "",
+            "",
+            "p. 6",
             "p6",
-            AccentColor::Rose,
-            &["Fold", "Proxy"],
+            AccentColor::Teal,
+            &[],
         ),
-        260.0,
-        162.0,
-        Some(cross_link_hub),
-        20,
-        BranchSide::Right,
     );
 
-    add_card(
+    // Cluster II (Top-Right): Soft Warm Coral
+    let cluster_workflow = add_cluster(
         &mut graph,
         &mut initial_sizes,
-        StudyCard::topic(
-            "Subtree Focus Hoist",
-            "Isolate one branch into a clean focus view without mutating document state.",
-            AccentColor::Rose,
-        ),
-        236.0,
-        94.0,
-        Some(cross_link_hub),
-        10,
+        "II. WORKFLOW & ARBITRATION",
+        AccentColor::Rose,
         BranchSide::Right,
+        10,
+    );
+    let card_drop = add_member(
+        &mut graph,
+        &mut initial_sizes,
+        cluster_workflow,
+        10,
+        92.0,
+        StudyCard::excerpt_card(
+            "Drag-Out Drop Arbitration",
+            "• Activates geometric zones across panes\n• Edge bands insert siblings\n• Alt-drag merges cards",
+            "",
+            "p. 4",
+            "p2",
+            AccentColor::Rose,
+            &["Interaction"],
+        ),
+    );
+    add_member(
+        &mut graph,
+        &mut initial_sizes,
+        cluster_workflow,
+        20,
+        92.0,
+        StudyCard::excerpt_card(
+            "Card Merge & Synthesis",
+            "• Combines quotes & commentary\n• Single undo step\n• Preserves source citations",
+            "",
+            "p. 5",
+            "p3",
+            AccentColor::Rose,
+            &["Synthesis"],
+        ),
+    );
+    add_member(
+        &mut graph,
+        &mut initial_sizes,
+        cluster_workflow,
+        30,
+        44.0,
+        StudyCard::excerpt_card(
+            "Bidirectional Excerpt Flow",
+            "",
+            "",
+            "p. 4",
+            "p2",
+            AccentColor::Rose,
+            &[],
+        ),
     );
 
-    let summary = Node::new(
-        "study.card",
-        CanvasPoint::default(),
-        StudyCard::topic(
-            "Zero-Lag Layout",
-            "Measure each card, then route its links in the same frame.",
-            AccentColor::Emerald,
-        ),
-    )
-    .with_sizing(NodeSizing::fixed_width(196.0))
-    // Face the target range even when Radial Bloom places the card above it.
-    .with_branch_connector(
-        BranchConnectorStyle::new().with_attachment(BranchAttachment::SideCenter),
-    )
-    .with_branch_summary(BranchSummary::new(right_layout_hub, [right_l1, right_l2]));
-    initial_sizes.insert(graph.add_node(summary), CanvasSize::new(196.0, 112.0));
-
-    // Run initial Bilateral FlexTree layout on the mindmap nodes before placing synthesis frame.
-    let mut initial_layout = StudyLayout::new(root_id);
-    initial_layout.sizes.clone_from(&initial_sizes);
-    let changes = initial_layout
-        .layout_changes(&graph, Some(root_id), None)
-        .expect("valid initial study tree");
-    apply_geometry_changes(&mut graph, changes);
-
-    // Add a thematic Container Frame below the mindmap holding 2 synthesis cards.
-    let map_bounds = graph
-        .nodes
-        .iter()
-        .fold(None::<(f32, f32, f32, f32)>, |acc, (id, n)| {
-            let s = initial_sizes
-                .get(id)
-                .copied()
-                .unwrap_or(CanvasSize::new(240.0, 120.0));
-            let (l, t, r, b) = (n.pos.x, n.pos.y, n.pos.x + s.width, n.pos.y + s.height);
-            Some(match acc {
-                None => (l, t, r, b),
-                Some((al, at, ar, ab)) => (al.min(l), at.min(t), ar.max(r), ab.max(b)),
-            })
-        })
-        .unwrap_or((0.0, 0.0, 900.0, 500.0));
-    let frame_center_x = (map_bounds.0 + map_bounds.2) * 0.5;
-    let frame_top = map_bounds.3 + 64.0;
-
-    let mut frame_node = Node::new(
-        "study.frame",
-        CanvasPoint::new(frame_center_x - 300.0, frame_top),
-        StudyCard::frame(
-            "Synthesis Frame",
-            "Drag cards in or out",
-            AccentColor::Violet,
-        ),
-    )
-    .with_sizing(NodeSizing::fixed(600.0, 196.0));
-    frame_node.is_container = true;
-    frame_node.z_index = -10;
-    frame_node.sibling_order = 90;
-    let frame_id = graph.add_node(frame_node);
-    initial_sizes.insert(frame_id, CanvasSize::new(600.0, 196.0));
-
-    let mut syn_a = Node::new(
-        "study.card",
-        CanvasPoint::new(frame_center_x - 274.0, frame_top + 60.0),
-        StudyCard::topic(
+    // Cluster IV (Bottom-Right): Soft Cool Slate
+    let cluster_synthesis = add_cluster(
+        &mut graph,
+        &mut initial_sizes,
+        "IV. SYNTHESIS & GRAPH",
+        AccentColor::Violet,
+        BranchSide::Right,
+        20,
+    );
+    let card_core = add_member(
+        &mut graph,
+        &mut initial_sizes,
+        cluster_synthesis,
+        10,
+        92.0,
+        StudyCard::excerpt_card(
             "Core Synthesis",
-            "Zero-lag prepaint + O(N) FlexTree lets 5k-card study maps edit at 120 FPS.",
+            "• Zero-lag prepaint + O(N) FlexTree\n• Combines quotes & commentary\n• Preserves source citations",
+            "",
+            "",
+            "p3",
             AccentColor::Violet,
+            &["Core"],
         ),
-    )
-    .with_sizing(NodeSizing::fixed_width(256.0));
-    syn_a.container = Some(frame_id);
-    syn_a.expand_container = true;
-    syn_a.sibling_order = 100;
-    let syn_a_id = graph.add_node(syn_a);
-    initial_sizes.insert(syn_a_id, CanvasSize::new(256.0, 102.0));
-
-    let mut syn_b = Node::new(
-        "study.card",
-        CanvasPoint::new(frame_center_x + 18.0, frame_top + 60.0),
-        StudyCard::topic(
+    );
+    let card_crosslink = add_member(
+        &mut graph,
+        &mut initial_sizes,
+        cluster_synthesis,
+        20,
+        54.0,
+        StudyCard::excerpt_card(
             "Cross-Link Graph",
-            "Dashed violet Reference edges connect ideas across branches without breaking tree layout.",
-            AccentColor::Amber,
+            "",
+            "",
+            "p. 12",
+            "p6",
+            AccentColor::Violet,
+            &["Graph"],
         ),
-    )
-    .with_sizing(NodeSizing::fixed_width(256.0));
-    syn_b.container = Some(frame_id);
-    syn_b.expand_container = true;
-    syn_b.sibling_order = 110;
-    let syn_b_id = graph.add_node(syn_b);
-    initial_sizes.insert(syn_b_id, CanvasSize::new(256.0, 102.0));
+    );
 
-    // Conceptual dashed Reference cross-links (NEVER distort FlexTree, zero title/card piercing!).
+    // Sweeping organic conceptual links from central hub to the 4 spatial clusters.
     for (src, dst, label, src_anchor, dst_anchor, curvature) in [
         (
-            left_c3,
-            syn_a_id,
+            root_id,
+            card_ortho,
             "synthesizes",
+            EdgeAnchor::side(jellyflow::HandlePosition::Left),
             EdgeAnchor::side(jellyflow::HandlePosition::Right),
+            0.44_f32,
+        ),
+        (
+            root_id,
+            card_drop,
+            "triggers",
+            EdgeAnchor::side(jellyflow::HandlePosition::Right),
+            EdgeAnchor::side(jellyflow::HandlePosition::Left),
+            0.44_f32,
+        ),
+        (
+            root_id,
+            card_flextree,
+            "powers",
+            EdgeAnchor::side(jellyflow::HandlePosition::Left),
+            EdgeAnchor::side(jellyflow::HandlePosition::Right),
+            0.44_f32,
+        ),
+        (
+            root_id,
+            card_core,
+            "extends",
+            EdgeAnchor::side(jellyflow::HandlePosition::Right),
+            EdgeAnchor::side(jellyflow::HandlePosition::Left),
+            0.44_f32,
+        ),
+        (
+            root_id,
+            card_crosslink,
+            "cross-links",
+            EdgeAnchor::side(jellyflow::HandlePosition::Bottom),
             EdgeAnchor::side(jellyflow::HandlePosition::Left),
             0.38_f32,
-        ),
-        (
-            fold_c1,
-            syn_a_id,
-            "proxies on fold",
-            EdgeAnchor::side(jellyflow::HandlePosition::Left),
-            EdgeAnchor::side(jellyflow::HandlePosition::Top),
-            0.34_f32,
-        ),
-        (
-            right_l2,
-            syn_b_id,
-            "powers",
-            EdgeAnchor::side(jellyflow::HandlePosition::Bottom),
-            EdgeAnchor::side(jellyflow::HandlePosition::Right),
-            0.42_f32,
         ),
     ] {
         let mut edge = Edge::between_nodes(src, dst);
@@ -684,20 +705,23 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         edge.route = EdgeRoute::Bezier { curvature };
         edge.source_anchor = src_anchor;
         edge.target_anchor = dst_anchor;
-        edge.target_marker = EdgeMarkerKind::ArrowClosed;
+        edge.target_marker = EdgeMarkerKind::None;
         edge.label = Some(label.to_owned());
         graph.add_edge(edge);
     }
 
-    initial_layout.sizes = initial_sizes;
-    let fits = initial_layout.fit_changes(&graph, None);
-    apply_geometry_changes(&mut graph, fits);
+    let mut initial_layout = StudyLayout::new(root_id);
+    initial_layout.sizes.clone_from(&initial_sizes);
+    let changes = initial_layout
+        .layout_changes(&graph, Some(root_id), None)
+        .expect("valid initial study clusters");
+    apply_geometry_changes(&mut graph, changes);
 
     StudyWorkspaceSeed {
         store: StudyStore::new(graph),
         passages,
         root_id,
-        foldable_branch_id: right_layout_hub,
-        focus_demo_id: cross_link_hub,
+        foldable_branch_id: cluster_layout,
+        focus_demo_id: cluster_workflow,
     }
 }

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
     BranchLayoutMode, CanvasPoint, CanvasRect, CanvasSize, Graph, GraphChange, Node, NodeId,
+    NodeSizing,
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, ContainerFitGeometry, ContainerFitMode, ContainerFitOptions,
@@ -13,18 +14,19 @@ use jellyflow_mindmap::{MindmapLayoutStrategy, MindmapPolicy};
 
 use super::{StudyCard, StudyPreset};
 
-const CARD_SIZE: CanvasSize = CanvasSize::new(256.0, 120.0);
+const CARD_SIZE: CanvasSize = CanvasSize::new(272.0, 74.0);
 const SPACING: LayoutSpacing = LayoutSpacing {
-    nodesep: 34.0,
-    ranksep: 86.0,
-    edgesep: 22.0,
+    nodesep: 28.0,
+    ranksep: 118.0,
+    edgesep: 20.0,
 };
 const FRAME_PADDING: GroupPadding = GroupPadding {
-    top: 60.0,
-    right: 24.0,
-    bottom: 22.0,
-    left: 24.0,
+    top: 38.0,
+    right: 14.0,
+    bottom: 14.0,
+    left: 14.0,
 };
+const CLUSTER_CARD_GAP: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum ActiveLayout {
@@ -156,20 +158,226 @@ impl StudyLayout {
         }
         let mut geometry = self.geometry();
         geometry.node_sizes.extend(new_size);
-        let mut constraints = LayoutConstraints::default();
-        constraints.anchor_node = anchor;
-        let request = LayoutRequest::new(self.mode.algorithm())
-            .with_scope(LayoutScope::Branches(roots))
-            .with_geometry(geometry)
-            .with_edge_routes(self.mode == ActiveLayout::ShoalDag)
-            .with_constraints(constraints);
-        let result = layout(&target, &request)?;
         let fit = ContainerFitOptions::new(ContainerFitMode::Tight, FRAME_PADDING);
-        let placements =
-            result.into_changes(&target, &LayoutApplyOptions::fitted(&request.geometry, fit));
-        apply_geometry_changes(&mut target, placements.clone());
-        changes.extend(placements);
-        if let Some(shift) = self.reposition_synthesis_frame_below_map(&target, &request.geometry) {
+
+        // Step 1: Stack cards cleanly inside each spatial cluster and compute exact cluster bounds.
+        let mut cluster_members: BTreeMap<NodeId, Vec<(i64, NodeId)>> = BTreeMap::new();
+        for (&id, node) in &target.nodes {
+            if let Some(container) = node.container
+                && target.nodes.get(&container).is_some_and(|c| c.is_container)
+                && node.hierarchy_parent().is_none()
+            {
+                cluster_members
+                    .entry(container)
+                    .or_default()
+                    .push((node.sibling_order, id));
+            }
+        }
+        let mut stack_moves = Vec::new();
+        let mut frame_resizes = Vec::new();
+        for (&frame_id, members) in &mut cluster_members {
+            members.sort_unstable();
+            let frame_pos = target.nodes[&frame_id].pos;
+            let mut cursor_y = frame_pos.y + FRAME_PADDING.top;
+            let mut max_w = 240.0_f32;
+            for &(_, member_id) in members.iter() {
+                let member = &target.nodes[&member_id];
+                let sz = member
+                    .sizing
+                    .resolve(geometry.node_sizes.get(&member_id).copied(), CARD_SIZE);
+                max_w = max_w.max(sz.width);
+                let next_pos = CanvasPoint::new(frame_pos.x + FRAME_PADDING.left, cursor_y);
+                if (member.pos - next_pos).length() > 0.25 {
+                    stack_moves.push((member_id, next_pos));
+                }
+                cursor_y += sz.height + CLUSTER_CARD_GAP;
+            }
+            if !members.is_empty() {
+                cursor_y -= CLUSTER_CARD_GAP;
+                let frame_size = CanvasSize::new(
+                    max_w + FRAME_PADDING.left + FRAME_PADDING.right,
+                    (cursor_y - frame_pos.y) + FRAME_PADDING.bottom,
+                );
+                geometry.node_sizes.insert(frame_id, frame_size);
+                frame_resizes.push(GraphChange::ResizeNode {
+                    node: frame_id,
+                    sizing: NodeSizing::fixed(frame_size.width, frame_size.height),
+                });
+            }
+        }
+        if !stack_moves.is_empty() {
+            let change = GraphChange::MoveNodes(stack_moves);
+            apply_geometry_changes(&mut target, vec![change.clone()]);
+            changes.push(change);
+        }
+        if !frame_resizes.is_empty() {
+            apply_geometry_changes(&mut target, frame_resizes.clone());
+            changes.extend(frame_resizes);
+        }
+
+        // Snapshot frame positions before laying out the bilateral cluster tree.
+        let frame_pos_before: BTreeMap<NodeId, CanvasPoint> = target
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.is_container)
+            .map(|(&id, n)| (id, n.pos))
+            .collect();
+
+        // Step 2: Lay out container cluster branches around the root when present.
+        let mut left_clusters = Vec::new();
+        let mut right_clusters = Vec::new();
+        for (&id, node) in &target.nodes {
+            if node.is_container && node.branch_parent == Some(self.root) {
+                let sz = node
+                    .sizing
+                    .resolve(geometry.node_sizes.get(&id).copied(), CARD_SIZE);
+                let item = (node.sibling_order, id, sz);
+                if node.branch_side == jellyflow::BranchSide::Left {
+                    left_clusters.push(item);
+                } else {
+                    right_clusters.push(item);
+                }
+            }
+        }
+        left_clusters.sort_unstable_by_key(|&(ord, id, _)| (ord, id));
+        right_clusters.sort_unstable_by_key(|&(ord, id, _)| (ord, id));
+
+        if !left_clusters.is_empty() || !right_clusters.is_empty() {
+            let root_node = &target.nodes[&self.root];
+            let root_pos = root_node.pos;
+            let root_size = root_node
+                .sizing
+                .resolve(geometry.node_sizes.get(&self.root).copied(), CARD_SIZE);
+            let root_cy = root_pos.y + root_size.height * 0.5;
+            let gap_y = SPACING.nodesep;
+            let gap_x = SPACING.ranksep;
+            let mut cluster_moves = Vec::new();
+
+            match self.mode {
+                ActiveLayout::Bilateral | ActiveLayout::Radial(_) => {
+                    let left_h: f32 = left_clusters.iter().map(|(_, _, s)| s.height).sum::<f32>()
+                        + gap_y * left_clusters.len().saturating_sub(1) as f32;
+                    let mut y = root_cy - left_h * 0.5;
+                    for &(_, id, sz) in &left_clusters {
+                        let next = CanvasPoint::new(root_pos.x - gap_x - sz.width, y);
+                        if (target.nodes[&id].pos - next).length() > 0.25 {
+                            cluster_moves.push((id, next));
+                        }
+                        y += sz.height + gap_y;
+                    }
+                    let right_h: f32 = right_clusters.iter().map(|(_, _, s)| s.height).sum::<f32>()
+                        + gap_y * right_clusters.len().saturating_sub(1) as f32;
+                    let mut y = root_cy - right_h * 0.5;
+                    for &(_, id, sz) in &right_clusters {
+                        let next = CanvasPoint::new(root_pos.x + root_size.width + gap_x, y);
+                        if (target.nodes[&id].pos - next).length() > 0.25 {
+                            cluster_moves.push((id, next));
+                        }
+                        y += sz.height + gap_y;
+                    }
+                }
+                ActiveLayout::Right | ActiveLayout::ShoalDag => {
+                    let all: Vec<_> = left_clusters
+                        .iter()
+                        .chain(&right_clusters)
+                        .copied()
+                        .collect();
+                    let total_h: f32 = all.iter().map(|(_, _, s)| s.height).sum::<f32>()
+                        + gap_y * all.len().saturating_sub(1) as f32;
+                    let mut y = root_cy - total_h * 0.5;
+                    let x = root_pos.x + root_size.width + gap_x;
+                    for (_, id, sz) in all {
+                        let next = CanvasPoint::new(x, y);
+                        if (target.nodes[&id].pos - next).length() > 0.25 {
+                            cluster_moves.push((id, next));
+                        }
+                        y += sz.height + gap_y;
+                    }
+                }
+                ActiveLayout::TopDown => {
+                    let all: Vec<_> = left_clusters
+                        .iter()
+                        .chain(&right_clusters)
+                        .copied()
+                        .collect();
+                    let total_w: f32 = all.iter().map(|(_, _, s)| s.width).sum::<f32>()
+                        + gap_y * all.len().saturating_sub(1) as f32;
+                    let mut x = root_pos.x + root_size.width * 0.5 - total_w * 0.5;
+                    let y = root_pos.y + root_size.height + 72.0;
+                    for (_, id, sz) in all {
+                        let next = CanvasPoint::new(x, y);
+                        if (target.nodes[&id].pos - next).length() > 0.25 {
+                            cluster_moves.push((id, next));
+                        }
+                        x += sz.width + gap_y;
+                    }
+                }
+                ActiveLayout::Outline => {
+                    let all: Vec<_> = left_clusters
+                        .iter()
+                        .chain(&right_clusters)
+                        .copied()
+                        .collect();
+                    let x = root_pos.x + 56.0;
+                    let mut y = root_pos.y + root_size.height + 24.0;
+                    for (_, id, sz) in all {
+                        let next = CanvasPoint::new(x, y);
+                        if (target.nodes[&id].pos - next).length() > 0.25 {
+                            cluster_moves.push((id, next));
+                        }
+                        y += sz.height + gap_y;
+                    }
+                }
+            }
+            if !cluster_moves.is_empty() {
+                let change = GraphChange::MoveNodes(cluster_moves);
+                apply_geometry_changes(&mut target, vec![change.clone()]);
+                changes.push(change);
+            }
+        }
+
+        // Step 3: Lay out any standard non-container branch trees with FlexTree / Radial / Shoal.
+        let has_non_container_branches = target
+            .nodes
+            .values()
+            .any(|n| !n.is_container && n.hierarchy_parent().is_some());
+        if has_non_container_branches {
+            let mut constraints = LayoutConstraints::default();
+            constraints.anchor_node = anchor;
+            let request = LayoutRequest::new(self.mode.algorithm())
+                .with_scope(LayoutScope::Branches(roots))
+                .with_geometry(geometry.clone())
+                .with_edge_routes(self.mode == ActiveLayout::ShoalDag)
+                .with_constraints(constraints);
+            let result = layout(&target, &request)?;
+            let placements =
+                result.into_changes(&target, &LayoutApplyOptions::fitted(&request.geometry, fit));
+            apply_geometry_changes(&mut target, placements.clone());
+            changes.extend(placements);
+        }
+
+        // Shift stacked cards along with any cluster frame moved during layout.
+        let mut member_shifts = Vec::new();
+        for (&frame_id, members) in &cluster_members {
+            let Some(&old_pos) = frame_pos_before.get(&frame_id) else {
+                continue;
+            };
+            let delta = target.nodes[&frame_id].pos - old_pos;
+            if delta.length() > 0.25 {
+                for &(_, member_id) in members {
+                    let next_pos = target.nodes[&member_id].pos + delta;
+                    member_shifts.push((member_id, next_pos));
+                }
+            }
+        }
+        if !member_shifts.is_empty() {
+            let change = GraphChange::MoveNodes(member_shifts);
+            apply_geometry_changes(&mut target, vec![change.clone()]);
+            changes.push(change);
+        }
+
+        // Only reposition unattached standalone containers (not cluster branches) below the tree.
+        if let Some(shift) = self.reposition_synthesis_frame_below_map(&target, &geometry) {
             changes.push(shift);
         }
         Ok(changes)
@@ -190,7 +398,14 @@ impl StudyLayout {
             let rect = CanvasRect::new(node.pos, size);
             if id == self.root || node.hierarchy_parent().is_some() {
                 tree = Some(tree.map_or(rect, |bounds| bounds.union(rect).unwrap_or(bounds)));
-            } else if node.is_container || node.container.is_some() {
+            } else if node.is_container
+                || node.container.is_some_and(|c| {
+                    graph
+                        .nodes
+                        .get(&c)
+                        .is_some_and(|parent| parent.hierarchy_parent().is_none())
+                })
+            {
                 members.push((id, node.pos));
                 frame = Some(frame.map_or(rect, |bounds| bounds.union(rect).unwrap_or(bounds)));
             }
