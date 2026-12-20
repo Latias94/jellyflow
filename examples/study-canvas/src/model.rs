@@ -48,6 +48,10 @@ impl CanvasMode {
                 profile
             }
         };
+        profile
+            .drop
+            .set_edge_drop_mode(jellyflow::EdgeDropMode::Attach);
+        profile.drop.external_allow_edge_attach = true;
         profile.text = jellyflow::TextDragPolicy::SelectWhenSelected;
         profile.bindings.context_menu = true;
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
@@ -160,6 +164,16 @@ pub struct ExcerptSource {
     pub citation: String,
 }
 
+/// Document-level choices live on the study root so GraphStore replays them
+/// in the same transaction as their geometry. Measurements stay in StudyLayout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StudyPresentation {
+    pub root: NodeId,
+    pub mode: ActiveLayout,
+    pub preset: &'static str,
+    pub routes: BTreeMap<jellyflow::EdgeId, (EdgeRoute, Vec<CanvasPoint>)>,
+}
+
 /// Typed mindmap / excerpt card payload stored inside [`StudyStore`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StudyCard {
@@ -170,6 +184,7 @@ pub struct StudyCard {
     pub accent: AccentColor,
     pub tags: Vec<String>,
     pub is_frame: bool,
+    pub presentation: Option<Box<StudyPresentation>>,
 }
 
 impl StudyCard {
@@ -182,6 +197,7 @@ impl StudyCard {
             sources: Vec::new(),
             accent,
             tags: Vec::new(),
+            presentation: None,
             is_frame: false,
         }
     }
@@ -206,6 +222,7 @@ impl StudyCard {
             }],
             accent,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            presentation: None,
             is_frame: false,
         }
     }
@@ -223,6 +240,7 @@ impl StudyCard {
             sources: Vec::new(),
             accent,
             tags: Vec::new(),
+            presentation: None,
             is_frame: true,
         }
     }
@@ -367,7 +385,8 @@ pub struct StudyWorkspaceSeed {
     pub store: StudyStore,
     pub passages: Vec<ReaderPassage>,
     pub root_id: NodeId,
-    pub foldable_branch_id: NodeId,
+    #[cfg(test)]
+    pub layout_chapter_id: NodeId,
     pub focus_demo_id: NodeId,
 }
 
@@ -452,6 +471,12 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
     )
     .with_sizing(NodeSizing::fixed_width(188.0));
     let root_id = graph.add_node(root_node);
+    graph.nodes.get_mut(&root_id).unwrap().data.presentation = Some(Box::new(StudyPresentation {
+        root: root_id,
+        mode: ActiveLayout::default(),
+        preset: StudyPreset::study_cards().slug,
+        routes: BTreeMap::new(),
+    }));
     initial_sizes.insert(root_id, CanvasSize::new(188.0, 52.0));
 
     let add_cluster = |graph: &mut Graph<StudyCard, (), ()>,
@@ -774,7 +799,8 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         store: StudyStore::new(graph),
         passages,
         root_id,
-        foldable_branch_id: cluster_layout,
+        #[cfg(test)]
+        layout_chapter_id: cluster_layout,
         focus_demo_id: cluster_workflow,
     }
 }

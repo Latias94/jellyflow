@@ -64,7 +64,8 @@ impl StudyPreset {
     pub fn appearance(&self) -> CanvasAppearance {
         let palette = &self.theme.palette;
         let surface = palette.surface;
-        let mut appearance = CanvasAppearance::default();
+        let mut appearance =
+            CanvasAppearance::default().with_min_hit_size(jellyflow::ViewSize::new(28., 28.));
         appearance.theme = if surface.dark {
             CanvasTheme::dark()
         } else {

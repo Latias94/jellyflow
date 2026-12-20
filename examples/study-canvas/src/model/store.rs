@@ -17,16 +17,87 @@ use super::{PendingExcerpt, StudyCard, StudyLayout};
 /// The typed Study document, participating in the same command and undo path as the canvas.
 pub struct StudyStore {
     document: GraphStore<StudyCard>,
+    root: Option<NodeId>,
     pub(crate) palette: RefCell<BranchPaletteCache>,
 }
 
 impl StudyStore {
     pub fn new(graph: Graph<StudyCard>) -> Self {
-        Self {
+        let mut store = Self {
             palette: Default::default(),
+            root: graph
+                .nodes
+                .values()
+                .find(|n| {
+                    n.data
+                        .presentation
+                        .as_ref()
+                        .is_some_and(|state| state.root == n.id)
+                })
+                .map(|n| n.id),
             document: GraphStore::new(graph)
                 .with_edge_defaults(EdgeRoute::reference_link(), EdgeMarkerKind::ArrowClosed),
+        };
+        store.sync_edge_default();
+        store
+    }
+
+    pub fn presentation(&self) -> Option<&super::StudyPresentation> {
+        self.graph()
+            .nodes
+            .get(&self.root?)?
+            .data
+            .presentation
+            .as_deref()
+    }
+
+    pub fn routing_enabled(&self) -> bool {
+        self.presentation().is_some_and(|p| !p.routes.is_empty())
+    }
+
+    fn sync_edge_default(&mut self) {
+        let route = if self.routing_enabled() {
+            EdgeRoute::orthogonal()
+        } else {
+            EdgeRoute::reference_link()
+        };
+        self.document.set_default_edge_route(Some(route));
+    }
+
+    pub fn apply_presentation(
+        &mut self,
+        changes: &[GraphChange],
+        layout: Option<&StudyLayout>,
+    ) -> Result<ApplyOutcome, CommitError> {
+        let mut next = self
+            .presentation()
+            .ok_or_else(|| CommitError::Validation("Study root unavailable".into()))?
+            .clone();
+        if let Some(layout) = layout {
+            next.mode = layout.mode;
+            next.preset = layout.preset.slug;
+        } else if next.routes.is_empty() {
+            for (&id, e) in &self.graph().edges {
+                if e.kind == jellyflow::EdgeKind::Reference {
+                    next.routes.insert(id, (e.route, e.waypoints.clone()));
+                }
+            }
+        } else {
+            next.routes.clear();
         }
+        let root = next.root;
+        let update = Some(&next) != self.presentation();
+        let result = self
+            .document
+            .try_transaction_receipt_eq::<CommitError>(|tx| {
+                let delta = tx.apply_changes(changes)?;
+                if update && (layout.is_some() || !delta.dirty_edges.is_empty()) {
+                    tx.update_node_data(root, |card| card.presentation = Some(Box::new(next)))?;
+                }
+                Ok(())
+            })?;
+        self.sync_edge_default();
+        Ok(result)
     }
 
     pub fn graph(&self) -> &Graph<StudyCard> {
@@ -69,6 +140,14 @@ impl StudyStore {
     ) -> DropCommitOutcome {
         if let Err(error) = request.default_batch.validate(self) {
             return DropCommitOutcome::Rejected(error);
+        }
+        if let DropIntent::AttachToEdge {
+            edge,
+            label_slot,
+            position,
+        } = request.preview.intent
+        {
+            return self.attach_to_edge(request, edge, label_slot, position, pending);
         }
         let mut geometry = layout.geometry();
         let mut external = if let Some(id) = &request.external_payload_id {
@@ -193,6 +272,83 @@ impl StudyStore {
         )
     }
 
+    // Store a citation snapshot on the relation. The original card and wire stay in place.
+    fn attach_to_edge(
+        &mut self,
+        mut request: DropRequest,
+        edge: EdgeId,
+        slot: Option<usize>,
+        position: CanvasPoint,
+        pending: Option<PendingExcerpt>,
+    ) -> DropCommitOutcome {
+        use jellyflow::{EdgeKind, EdgeLabel, EdgeLabelPlacement as Placement};
+        let reject =
+            |message: &str| DropCommitOutcome::Rejected(CommitError::Validation(message.into()));
+        let Some(relation) = self
+            .edge(edge)
+            .filter(|e| e.kind == EdgeKind::Reference && !e.hidden)
+        else {
+            return reject("Choose an authored reference link.");
+        };
+        if !position.is_finite() {
+            return reject("Invalid attachment position.");
+        }
+        let mut labels = relation.extra_labels.to_vec();
+        let anchor = match slot {
+            Some(i) => match relation.label_at(i) {
+                Some((text, placement)) if !text.trim().is_empty() => placement,
+                _ => return reject("The targeted label is unavailable."),
+            },
+            None => Placement::CanvasPoint(position),
+        };
+        let mut append = |text: String| {
+            let gap = 32. * (labels.len() + 1) as f32;
+            let placement = match anchor {
+                Placement::CanvasPoint(p) => Placement::CanvasPoint(p + CanvasPoint::new(0., gap)),
+                Placement::AlongPath { normal_offset, .. } => {
+                    anchor.with_normal_offset(normal_offset + gap)
+                }
+                _ => Placement::along_path(0.5).with_normal_offset(gap),
+            };
+            labels.push(EdgeLabel::new(text).with_placement(placement));
+        };
+        if let Some(id) = &request.external_payload_id {
+            let Some(excerpt) = pending.filter(|p| p.node.data.passage_ids().any(|pid| pid == id))
+            else {
+                return reject("The excerpt is unavailable.");
+            };
+            let data = excerpt.node.data;
+            append(format!(
+                "{} · {}",
+                data.citation_label().unwrap_or_else(|| id.clone()),
+                data.title
+            ));
+        } else {
+            if request.drag_roots.is_empty() {
+                return DropCommitOutcome::Noop;
+            }
+            for &id in &request.drag_roots {
+                if id == relation.source || id == relation.target {
+                    return reject("Choose a card outside the relation.");
+                }
+                let Ok(card) = self.card(id) else {
+                    return reject("The dragged card is unavailable.");
+                };
+                append(format!("↗ {}", card.data.title));
+            }
+        }
+        // Reuse the drag stamps, replacing the default move with one annotation edit.
+        request.default_batch.changes = vec![GraphChange::SetEdgeExtraLabels { edge, labels }];
+        match self.document.apply_change_batch(&request.default_batch) {
+            ApplyOutcome::Applied(receipt) => DropCommitOutcome::Committed {
+                receipt,
+                semantic_completed: true,
+            },
+            ApplyOutcome::Rejected(error) => DropCommitOutcome::Rejected(error),
+            _ => DropCommitOutcome::Noop,
+        }
+    }
+
     fn drop_across_frame(
         &mut self,
         request: DropRequest,
@@ -235,11 +391,15 @@ jellyflow::delegate_graph_command_target!(
     impl for StudyStore => |this| &mut this.document;
     overrides {
         fn undo(&mut self) -> bool {
-            self.document_mut().undo()
+            let changed=self.document_mut().undo();
+            self.sync_edge_default();
+            changed
         }
 
         fn redo(&mut self) -> bool {
-            self.document_mut().redo()
+            let changed=self.document_mut().redo();
+            self.sync_edge_default();
+            changed
         }
 
         fn paste_clipboard(&mut self, step: CanvasPoint) -> PasteOutcome {
