@@ -2,46 +2,71 @@
 
 [![CI](https://github.com/Latias94/jellyflow/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/jellyflow/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Latias94/jellyflow?label=release)](https://github.com/Latias94/jellyflow/releases)
-[![Live Demo](https://img.shields.io/badge/demo-WebAssembly-7c6cf6?logo=webassembly&logoColor=white)](https://frankorz.com/jellyflow/demo/#mindmap)
+[![Live Demo](https://img.shields.io/badge/demo-WebAssembly-7c6cf6?logo=webassembly&logoColor=white)](https://frankorz.com/jellyflow/demo/#research)
 [![crates.io](https://img.shields.io/crates/v/jellyflow.svg)](https://crates.io/crates/jellyflow)
 [![docs.rs](https://docs.rs/jellyflow/badge.svg)](https://docs.rs/jellyflow)
 [![MSRV](https://img.shields.io/badge/rustc-1.95+-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Jellyflow is a synchronous Rust engine for **mindmaps, spatial knowledge canvases and node-graph editors**. Keep typed data and undo history in a headless document, then render it with GPUI, gpui-kit, egui or your own UI.
+Jellyflow is a synchronous Rust engine for **spatial graph canvases, visual research workspaces, mindmaps and node-graph editors**. One headless document model powers completely different visual paradigms—from extraction trees and knowledge graphs to compound DAGs, literature matrices, swimlane timelines and typed-port shader editors—rendered natively with GPUI, `gpui-kit`, `egui` (desktop & WebAssembly) or your own UI.
 
-[**Overview & Benchmarks**](https://frankorz.com/jellyflow/#benchmarks) · [**Live WASM Demo**](https://frankorz.com/jellyflow/demo/#mindmap) ([Mindmap](https://frankorz.com/jellyflow/demo/#mindmap) · [Study](https://frankorz.com/jellyflow/demo/#study) · [Shader](https://frankorz.com/jellyflow/demo/#shader) · [5K Stress](https://frankorz.com/jellyflow/demo/#stress)) · [**Architecture**](ARCHITECTURE.md) · [**Best Practices**](docs/best-practices.md) · [**Changelog**](CHANGELOG.md)
+[**Overview & Benchmarks**](https://frankorz.com/jellyflow/#benchmarks) · [**Live WASM Demo**](https://frankorz.com/jellyflow/demo/#research) ([Research](https://frankorz.com/jellyflow/demo/#research) · [Mindmap](https://frankorz.com/jellyflow/demo/#mindmap) · [Study](https://frankorz.com/jellyflow/demo/#study) · [Shader](https://frankorz.com/jellyflow/demo/#shader) · [5K Stress](https://frankorz.com/jellyflow/demo/#stress)) · [**Architecture**](ARCHITECTURE.md) · [**Best Practices**](docs/best-practices.md) · [**Changelog**](CHANGELOG.md)
 
-![Jellyflow Mindmap Styles — Organic Underline, Balanced Rainbow, Radial Bloom, and Midnight Dark](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/mindmap-styles.png)
+![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
+
+## One Engine, Eight Diagram Paradigms (Reference Cookbook)
+
+Every diagram paradigm below ships as a **self-contained, runnable reference module** so you can inspect how layout, custom world-space layers, edge styling and interactions compose together:
+
+| Paradigm | Core APIs & Styling Freedom Used | Live Web Demo | Native GPUI Reference | `egui` / WASM Reference |
+| --- | --- | --- | --- | --- |
+| **Hierarchical Extraction Tree** | `FlexTree Right`, mixed `BottomUnderline` / `SideCenter` siblings, `RevealPlan`, `keep_selected_full_lod` | [`#research/tree`](https://frankorz.com/jellyflow/demo/#research/tree) | [`workspaces/tree.rs`](examples/study-canvas/src/workspaces/tree.rs) | [`research/tree.rs`](examples/egui-studio/src/research/tree.rs) |
+| **Bidirectional Knowledge Graph** | `CanvasPaintLayer::BehindBackdrop` dashed cluster zones, `parallel_edge_spacing`, `EmphasisMode::Custom` | [`#research/graph`](https://frankorz.com/jellyflow/demo/#research/graph) | [`workspaces/graph.rs`](examples/study-canvas/src/workspaces/graph.rs) | [`research/graph.rs`](examples/egui-studio/src/research/graph.rs) |
+| **Argumentation / Causal DAG** | `Shoal` compound containers, `edge_label_sizes` (`label_center`), `BehindBackdrop` stage chevrons | [`#research/argument`](https://frankorz.com/jellyflow/demo/#research/argument) | [`workspaces/argument.rs`](examples/study-canvas/src/workspaces/argument.rs) | [`research/argument.rs`](examples/egui-studio/src/research/argument.rs) |
+| **Literature Synthesis Matrix** | `CanvasPaintLayer::AboveBackdrop` alignment hairlines, `Circle` / `CircleOpen` / `Bar`, per-endpoint marker colors | [`#research/matrix`](https://frankorz.com/jellyflow/demo/#research/matrix) | [`workspaces/matrix.rs`](examples/study-canvas/src/workspaces/matrix.rs) | [`research/matrix.rs`](examples/egui-studio/src/research/matrix.rs) |
+| **Swimlane Genealogy Timeline** | Horizontal track containers, `AboveBackdrop` dashed era dividers, `EdgeLabelPlacement::AlongPath` | [`#research/timeline`](https://frankorz.com/jellyflow/demo/#research/timeline) | [`workspaces/timeline.rs`](examples/study-canvas/src/workspaces/timeline.rs) | [`research/timeline.rs`](examples/egui-studio/src/research/timeline.rs) |
+| **Spatial Reading & Clusters Studio** | Tri-axis containers, draft-protected editing, pinned `CollectorTarget`, many-to-many citations, `Esc` reveal return | [`#study`](https://frankorz.com/jellyflow/demo/#study) | [`examples/study-canvas`](examples/study-canvas/src/app.rs) | [`examples/egui-studio`](examples/egui-studio/src/study.rs) |
+| **Mindmap Theme Studio** | `MindmapTheme` presets (Organic, Balanced, Radial, Org, Midnight), `ForkSpine`, curly `BranchSummary` | [`#mindmap`](https://frankorz.com/jellyflow/demo/#mindmap) | [`study-canvas --preset`](examples/study-canvas/src/model/theme.rs) | [`examples/egui-studio`](examples/egui-studio/src/mindmap.rs) |
+| **Typed-Port Shader / Node Graph** | Typed `Port<P>`, live compatibility feedback, two-tone gradients, Reroute knots, Knife Cut, Shoal DAG | [`#shader`](https://frankorz.com/jellyflow/demo/#shader) | [`examples/shader-graph`](examples/shader-graph/src/main.rs) | [`examples/egui-studio`](examples/egui-studio/src/shader.rs) |
 
 ## Why Jellyflow?
 
-- **Model three relationships independently.** Reorder branches, group cards in spatial frames and draw reference links without introducing tree cycles.
-- **Edit a forest in one undo step.** Preview a drop with ghost slots, reparent a subtree or group siblings under a curly `BranchSummary`. Ranges validate at transaction end.
-- **Route from live geometry.** The host measures cards and ports before the engine computes wires and hit regions in the same frame.
-- **Choose a layout per task.** Pack variable-height topics with O(N) FlexTree, spread branches radially or arrange a port-aware DAG with Shoal.
-- **Keep large maps legible.** Mix tapered ribbons and fork spines, spotlight a lineage and zoom through Full, Compact and Overview while preserving canonical sizes.
-- **Run on desktop and the web.** The headless crates forbid unsafe code and support `wasm32`. The host supplies elapsed time and can stop ticking when motion ends.
+- **Model three relationships independently.** Ordered branches, spatial containers and conceptual cross-links stay orthogonal—no tree cycles, no dummy layout nodes.
+- **Unrestricted visual styling freedom.** Paint arbitrary world-space layers (`CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}`), tune `parallel_edge_spacing`, slide labels with `EdgeLabelPlacement`, mix `Circle` / `CircleOpen` / `DiamondOpen` / `Bar` endpoints with independent source/target colors, or render custom GPUI/egui widgets inside every card and edge pill.
+- **Same-frame two-phase measurement & hit testing.** Measure wrapped card text, typed ports and wide edge-label pills in Phase A, then route wires and build `HitPlan` from exact post-layout geometry in Phase B—zero 1-frame lag, zero missed clicks on long relationship badges.
+- **Choose the layout solver per diagram.** Pack variable-height trees in O(N) with FlexTree, arrange radial trees, or solve compound DAGs and swimlanes with Shoal 0.13.1 label-clearance routing.
+- **Calm, non-disruptive desktop interactions.** Reveal offscreen targets with minimal-pan `RevealPlan` + `RevealRestore` (preserving zoom and focus), lock edited cards on screen via `anchor_world_delta` + `compensate_world_shift`, and zoom smoothly across Full/Compact/Overview with `lod_hysteresis` and `keep_selected_full_lod`.
+- **Synchronous, safe and zero-idle.** The headless crates enforce `#![forbid(unsafe_code)]`, compile cleanly on `wasm32`, accept host-supplied `dt_secs` and stop ticking completely when motion settles.
 
 ## Flagship Showcases
 
-### Mindmap Theme Studio
+### Research & Analytical Workspaces
 
-Try Organic Underline, Balanced Rainbow with Fork Spine and a curly summary, 360° Radial Bloom, and Midnight Dark. Drag a branch to preview its ghost slot, or use the keyboard to create, rename, move and fold topics.
+Four distinct analytical paradigms built on the same engine: a **Bidirectional Knowledge Graph** with dashed cluster zones and parallel conflict arcs, an **Argumentation Flow DAG** with world-space stage chevrons and collision-free Shoal pills, a **Literature Synthesis Matrix** with `AboveBackdrop` alignment grids and socket/ring/bar endpoints, and an **Academic Genealogy Timeline** with swimlane tracks and cross-lane `AlongPath` citation arcs.
 
-[Launch `#mindmap`](https://frankorz.com/jellyflow/demo/#mindmap) · [`examples/egui-studio`](examples/egui-studio)
+[Launch `#research`](https://frankorz.com/jellyflow/demo/#research) · [`examples/study-canvas/src/workspaces`](examples/study-canvas/src/workspaces) · [`examples/egui-studio/src/research`](examples/egui-studio/src/research)
 
-### Study & Reading Studio
+![Four research workspace paradigms: Knowledge Graph, Argumentation DAG, Synthesis Matrix, and Academic Genealogy Timeline](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/research-workspaces.png)
 
-Drag clipped excerpts from the paper document reader into color-coded spatial clusters around a central topic. Follow labeled semantic curves, switch across six mindmap themes, group siblings with curly-bracket summaries and navigate the same hierarchy in the synchronized outline.
+### Spatial Reading & Close-Study Studio
+
+Drag clipped excerpts from a paper document reader into color-coded spatial clusters around a central topic. Features draft-protected inline editing, a decoupled pinned `CollectorTarget`, single-ID pre-measured ghost previews, many-to-many passage occurrences, non-disruptive `RevealPlan` with `Esc` return, pure palette swaps, and a synchronized outline.
 
 [Launch `#study`](https://frankorz.com/jellyflow/demo/#study) · [`examples/study-canvas`](examples/study-canvas)
 
 ![Study Studio with a document reader, spatial topic clusters, labeled curves and a synchronized outline](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/study-canvas.png)
 
+### Mindmap Theme Studio
+
+Switch between Organic Underline, Balanced Rainbow with Fork Spine and curly `BranchSummary` brackets, 360° Radial Bloom, Org Chart and Midnight Dark. Drag branches with live ghost-slot previews or edit rapidly from the keyboard with atomic single-step undo.
+
+[Launch `#mindmap`](https://frankorz.com/jellyflow/demo/#mindmap) · [`examples/egui-studio`](examples/egui-studio)
+
+![Jellyflow Mindmap Styles — Organic Underline, Balanced Rainbow, Radial Bloom, and Midnight Dark](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/mindmap-styles.png)
+
 ### PBR Shader Graph Studio
 
-Wire typed sockets, follow two-tone type-cast gradients and splice nodes into live wires. Add Reroute knots, slice connections with Knife Cut or run Shoal DAG layout. Inspect the generated WGSL alongside a live material sphere.
+Wire typed sockets with live compatibility feedback, follow two-tone type-cast gradients, splice nodes into live wires, insert Reroute knots, slice edges with Knife Cut or run Shoal DAG layout alongside a live PBR sphere and generated WGSL.
 
 [Launch `#shader`](https://frankorz.com/jellyflow/demo/#shader) · [`examples/shader-graph`](examples/shader-graph)
 
@@ -49,43 +74,43 @@ Wire typed sockets, follow two-tone type-cast gradients and splice nodes into li
 
 ### 5,000-Node Spatial Stress Sandbox
 
-Pan, zoom and drag across eight clusters of cards. On a 5,000-node grid with 9,850 edges, the native release benchmark measures 0.30 µs for content typing sync, 6.50 µs for viewport culling, 0.60 µs for node picking, 1.40 µs for edge picking and 10.2 µs per drag frame, with zero idle ticks.
+Pan, zoom and drag across eight clusters of cards. On a 5,000-node grid with 9,850 edges, the native release benchmark measures `0.30 µs` for content typing sync, `6.50 µs` for viewport culling, `0.60 µs` for node picking, `1.40 µs` for edge picking and `10.2 µs` per drag frame, with `0` idle ticks.
 
 [Launch `#stress`](https://frankorz.com/jellyflow/demo/#stress) · [`examples/egui-studio`](examples/egui-studio) · [Benchmark harness](crates/jellyflow/benches/engine_bench.rs)
 
 ## Architecture at a Glance
 
-`Graph<N, E, P>` owns topology and payloads. `GraphStore` commits atomic changes and tracks undo history. Hosts with their own document model can implement `GraphSource` and `GraphCommandTarget`. Each viewport keeps its own `CanvasView` with measurements, selection, folding and focus.
+`Graph<N, E, P>` owns topology and payloads. `GraphStore` commits atomic changes and tracks undo history. Hosts with their own document model can implement `GraphSource` and `GraphCommandTarget`. Each viewport keeps its own `CanvasView` with measurements, selection, folding, focus and LOD overrides.
 
 1. `CanvasEngine::begin_frame` returns a `MountPlan` for the visible nodes.
 2. The host lays out native widgets and reports node sizes and port positions. Only resting `NodeLod::Full` passes update canonical sizes.
-3. `CanvasEngine::finish_frame` produces the `FramePlan` with routed links and a `HitPlan` from the updated geometry.
+3. `CanvasEngine::finish_frame` produces the `FramePlan` with routed links and a `HitPlan` from the updated geometry; adapters register measured edge-label pill rectangles automatically for pixel-accurate hits.
 
 [Architecture decisions](docs/adr/) · [Integration guide](docs/best-practices.md)
 
 ## Workspace & Feature Matrix
 
-The three headless crates work independently of a UI toolkit. The gpui-kit adapter and the examples use standalone manifests and lockfiles.
+The three headless crates work independently of a UI toolkit. The `gpui-kit` adapter and the examples use standalone manifests and lockfiles.
 
 | Crate | Responsibility | Defaults and options |
 | --- | --- | --- |
-| [`jellyflow`](crates/jellyflow) | Graph, transactions, interaction, view and springs | No default features. Enable `json` for persistence. |
-| [`jellyflow-layout`](crates/jellyflow-layout) | FlexTree, radial layout, container fitting and routing | `shoal` by default. Optional `dagre` and `force`. |
-| [`jellyflow-mindmap`](crates/jellyflow-mindmap) | Forest editing, navigation, ghost slots, fold compaction, summaries and themes | No default features. Optional `shoal`. |
-| [`jellyflow-gpui`](crates/jellyflow-gpui) | Official Zed `gpui 0.3` adapter | No default features. |
-| [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `gpui-kit 1.0` adapter with selectable text and theme integration | `gpui-pre` by default. Select `gpui-fast` with `--no-default-features --features gpui-fast`. |
-| [`jellyflow-egui`](crates/jellyflow-egui) | `egui 0.38` adapter for native and WASM | No default features. |
+| [`jellyflow`](crates/jellyflow) | Graph, transactions, interaction, view, `RevealPlan`, LOD and springs | No default features. Enable `json` for persistence. |
+| [`jellyflow-layout`](crates/jellyflow-layout) | FlexTree, radial layout, Shoal 0.13.1 compound DAG + label clearance, container fitting and routing | `shoal` by default. Optional `dagre` and `force`. |
+| [`jellyflow-mindmap`](crates/jellyflow-mindmap) | Forest editing, navigation, ghost slots, fold compaction, edit stability, summaries and themes | No default features. Optional `shoal`. |
+| [`jellyflow-gpui`](crates/jellyflow-gpui) | Official Zed `gpui 0.3` adapter with world-space `CanvasPaintLayer` hooks | No default features. |
+| [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `gpui-kit 1.0` adapter with selectable text, layer painters and theme integration | `gpui-pre` by default. Select `gpui-fast` with `--no-default-features --features gpui-fast`. |
+| [`jellyflow-egui`](crates/jellyflow-egui) | `egui 0.38` adapter for native and WASM with world-space `CanvasPaintLayer` hooks | No default features. |
 
 | Example | Host | Entry point |
 | --- | --- | --- |
 | [`gpui-minimal`](examples/gpui-minimal) | Official GPUI | Minimal desktop canvas |
-| [`study-canvas`](examples/study-canvas) | gpui-kit • `gpui-pre` or `gpui-fast` | Reader, mindmap and outline |
-| [`shader-graph`](examples/shader-graph) | gpui-kit • `gpui-pre` or `gpui-fast` | Material editor and WGSL generation |
-| [`egui-studio`](examples/egui-studio) | egui • native binary or web `cdylib` | Mindmap, study, shader and stress scenes |
+| [`study-canvas`](examples/study-canvas) | `gpui-kit` • `gpui-pre` or `gpui-fast` | Spatial clusters + Types 1–5 research workspaces + 6 mindmap themes |
+| [`shader-graph`](examples/shader-graph) | `gpui-kit` • `gpui-pre` or `gpui-fast` | Material editor and WGSL generation |
+| [`egui-studio`](examples/egui-studio) | `egui` • native binary or web `cdylib` | Research (5 archetypes), mindmap, study, shader and stress scenes |
 
 ## Quickstarts
 
-The first two examples run as standalone Rust programs. The adapter examples plug into an existing GPUI or egui app.
+The first two examples run as standalone Rust programs. The adapter examples plug into an existing GPUI or `egui` app.
 
 ### 1. Headless Mindmap Editing & Themes
 
@@ -125,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 2. Direct Layout Engine
+### 2. Direct Layout Engine (FlexTree & Shoal)
 
 Use `jellyflow` and `jellyflow-layout` for explicit control over scope, geometry and application. The solver returns a placement plan. Apply its moves as one undoable edit.
 
@@ -157,7 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 3. Official Zed GPUI 0.3
 
-Add `gpui`, `jellyflow` and `jellyflow-gpui`. Call `mount` from a window builder with your graph and the app context. The [minimal desktop example](examples/gpui-minimal/src/main.rs) shows window creation.
+Add `gpui`, `jellyflow` and `jellyflow-gpui`. Call `mount` from a window builder with your graph and the app context. Attach `.with_layer_painter(...)` to draw world-space cluster contours, stage chevrons, matrix grids or era dividers cleanly behind or above containers.
 
 ```rust
 use gpui::{App, AppContext as _, Entity, ParentElement as _, Styled as _, div, px};
@@ -199,7 +224,7 @@ pub fn draw(ui: &mut egui::Ui, canvas: &mut FlowCanvasState, store: &mut GraphSt
 }
 ```
 
-Build the web studio from the repository root with `wasm-pack`, serve `site/` over HTTP and open `demo/#mindmap`.
+Build the web studio from the repository root with `wasm-pack`, serve `site/` over HTTP and open `demo/#research`.
 
 ```sh
 wasm-pack build examples/egui-studio --release --target web --out-dir ../../site/demo/pkg --out-name egui_studio
@@ -207,19 +232,27 @@ wasm-pack build examples/egui-studio --release --target web --out-dir ../../site
 
 ## Run the Showcases Locally
 
-With Rust 1.95 or later, run these commands from the repository root.
+With Rust 1.95 or later, launch any paradigm directly from the repository root:
 
 ```sh
+# Multi-paradigm Research & Study Workspaces (native GPUI / gpui-kit)
+cargo run --manifest-path examples/study-canvas/Cargo.toml -- --workspace clusters
+cargo run --manifest-path examples/study-canvas/Cargo.toml -- --workspace tree
+cargo run --manifest-path examples/study-canvas/Cargo.toml -- --workspace graph
+cargo run --manifest-path examples/study-canvas/Cargo.toml -- --workspace argument
+cargo run --manifest-path examples/study-canvas/Cargo.toml -- --workspace matrix
+cargo run --manifest-path examples/study-canvas/Cargo.toml -- --workspace timeline
+
+# Mindmap theme presets (study|organic|balanced|org|midnight|radial)
 cargo run --manifest-path examples/study-canvas/Cargo.toml -- --preset organic
 cargo run --manifest-path examples/study-canvas/Cargo.toml -- --preset balanced
 cargo run --manifest-path examples/study-canvas/Cargo.toml -- --preset radial
-cargo run --manifest-path examples/study-canvas/Cargo.toml -- --state folded
+
+# Shader Graph Studio, egui Studio & minimal GPUI host
 cargo run --manifest-path examples/shader-graph/Cargo.toml
 cargo run --manifest-path examples/egui-studio/Cargo.toml
 cargo run --manifest-path examples/gpui-minimal/Cargo.toml
 ```
-
-Study Studio accepts `--preset study|organic|balanced|org|midnight|radial` and `--state full|folded|compact|overview|dark|focus`. It opens with Study Cards by default. `--state dark` selects Midnight Dark unless you specify a preset.
 
 ## Development & Verification
 
@@ -266,8 +299,6 @@ cargo bench -p jellyflow --no-run --locked
 
 </details>
 
----
-
 ## License
 
-Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

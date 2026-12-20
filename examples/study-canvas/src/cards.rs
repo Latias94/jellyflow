@@ -477,7 +477,13 @@ fn render_full_card(
     let flags: Vec<_> = state_badges(ctx, dark, (9.0 * zoom).max(4.0)).collect();
     let show_fold =
         !centered_root && (ctx.has_branch_children() || item.collapsed_descendant_count > 0);
-    let show_footer = !card.sources.is_empty()
+    let visible_sources: Vec<_> = card
+        .sources
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.citation.trim().is_empty())
+        .collect();
+    let show_footer = !visible_sources.is_empty()
         || !extra_tags.is_empty()
         || !flags.is_empty()
         || item.is_focus_root
@@ -597,7 +603,7 @@ fn render_full_card(
                             .items_center()
                             .flex_wrap()
                             .gap(px((5.0 * zoom).max(1.5)))
-                            .children(card.sources.iter().enumerate().map(|(ix, source)| {
+                            .children(visible_sources.into_iter().map(|(ix, source)| {
                                 let pid = source.passage_id.clone();
                                 let on_cit = on_citation.clone();
                                 ctx.nodrag(

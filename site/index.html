@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0d0e17">
-  <meta name="description" content="Build mindmaps, spatial knowledge canvases and node-graph editors in Rust with Jellyflow, GPUI and egui.">
-  <title>Jellyflow — Mindmaps &amp; Node-Graph Editors in Rust</title>
+  <meta name="description" content="Build spatial knowledge graphs, research workspaces, compound DAGs, mindmaps and node-graph editors in Rust with Jellyflow, GPUI and egui.">
+  <title>Jellyflow — Spatial Graph &amp; Canvas Engine in Rust</title>
   <link rel="icon" href="./assets/jellyflow.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
   <script src="./main.js" defer></script>
@@ -26,7 +26,7 @@
         <a href="#quickstart">Quickstart</a>
         <a href="https://github.com/Latias94/jellyflow">GitHub <span aria-hidden="true">↗</span></a>
       </nav>
-      <a class="button button-accent header-cta" href="./demo/#mindmap">Live Demo <span aria-hidden="true">→</span></a>
+      <a class="button button-accent header-cta" href="./demo/#research">Live Demo <span aria-hidden="true">→</span></a>
     </div>
   </header>
 
@@ -34,8 +34,8 @@
     <section class="hero" id="overview" aria-labelledby="hero-title">
       <div class="shell hero-inner">
         <div class="hero-content">
-          <h1 id="hero-title">Mindmaps &amp;<br><span>node-graph editors</span></h1>
-          <p class="hero-description">Build spatial knowledge canvases and visual editors in Rust. Jellyflow brings mindmap editing, layout and wire routing to GPUI and egui.</p>
+          <h1 id="hero-title">One canvas engine,<br><span>every graph paradigm</span></h1>
+          <p class="hero-description">Build knowledge graphs, compound argumentation DAGs, synthesis matrices, swimlane timelines, mindmaps and shader editors in Rust with GPUI and egui.</p>
           <ul class="badges" aria-label="Engine capabilities">
             <li><code>#![forbid(unsafe_code)]</code></li>
             <li><code>wasm32</code></li>
@@ -43,24 +43,33 @@
             <li>MIT / Apache-2.0</li>
           </ul>
           <div class="hero-actions">
-            <a class="button button-accent" href="./demo/#mindmap">Try Live WASM Demo <span aria-hidden="true">→</span></a>
+            <a class="button button-accent" href="./demo/#research">Try Live WASM Demo <span aria-hidden="true">→</span></a>
             <a class="button button-neutral" href="https://github.com/Latias94/jellyflow">GitHub Repo <span aria-hidden="true">↗</span></a>
           </div>
           <div class="hero-links" role="group" aria-label="Open a demo scene">
+            <a href="./demo/#research"><span class="dot cyan" aria-hidden="true"></span>Research (5 Types)</a>
             <a href="./demo/#mindmap"><span class="dot violet" aria-hidden="true"></span>Mindmap Studio</a>
-            <a href="./demo/#study"><span class="dot cyan" aria-hidden="true"></span>Study Workspace</a>
+            <a href="./demo/#study"><span class="dot mint" aria-hidden="true"></span>Study Clusters</a>
             <a href="./demo/#shader"><span class="dot amber" aria-hidden="true"></span>Shader Graph</a>
             <a href="./demo/#stress"><span class="dot mint" aria-hidden="true"></span>5K Stress</a>
           </div>
         </div>
         <div class="hero-preview">
           <div class="window-bar" role="tablist" aria-label="Studio previews">
-            <button type="button" role="tab" id="preview-tab-mindmap" aria-controls="preview-mindmap" aria-selected="true">Mindmap Styles</button>
-            <button type="button" role="tab" id="preview-tab-study" aria-controls="preview-study" aria-selected="false" tabindex="-1">Study Studio</button>
-            <button type="button" role="tab" id="preview-tab-shader" aria-controls="preview-shader" aria-selected="false" tabindex="-1">Shader Graph</button>
+            <button type="button" role="tab" id="preview-tab-hero" aria-controls="preview-hero" aria-selected="true">4 Paradigms</button>
+            <button type="button" role="tab" id="preview-tab-research" aria-controls="preview-research" aria-selected="false" tabindex="-1">Research</button>
+            <button type="button" role="tab" id="preview-tab-mindmap" aria-controls="preview-mindmap" aria-selected="false" tabindex="-1">Mindmaps</button>
+            <button type="button" role="tab" id="preview-tab-study" aria-controls="preview-study" aria-selected="false" tabindex="-1">Study</button>
+            <button type="button" role="tab" id="preview-tab-shader" aria-controls="preview-shader" aria-selected="false" tabindex="-1">Shader</button>
           </div>
-          <div class="capture" id="preview-mindmap" role="tabpanel" aria-labelledby="preview-tab-mindmap" tabindex="0">
-            <img src="./assets/mindmap-styles.png" alt="Organic Underline, Balanced Rainbow, Radial Bloom and Midnight Dark mindmaps" width="2048" height="1184" fetchpriority="high">
+          <div class="capture" id="preview-hero" role="tabpanel" aria-labelledby="preview-tab-hero" tabindex="0">
+            <img src="./assets/jellyflow-hero.png" alt="Four distinct spatial paradigms on one Jellyflow engine: Extraction Tree, Bidirectional Knowledge Graph, Genealogy Timeline, and PBR Shader Graph" width="1284" height="868" fetchpriority="high">
+          </div>
+          <div class="capture" id="preview-research" role="tabpanel" aria-labelledby="preview-tab-research" tabindex="0" hidden>
+            <img src="./assets/research-workspaces.png" alt="Research workspaces: Bidirectional Knowledge Graph, Argumentation Flow DAG, Literature Synthesis Matrix, and Academic Genealogy Timeline" width="1510" height="1010" decoding="async">
+          </div>
+          <div class="capture" id="preview-mindmap" role="tabpanel" aria-labelledby="preview-tab-mindmap" tabindex="0" hidden>
+            <img src="./assets/mindmap-styles.png" alt="Organic Underline, Balanced Rainbow, Radial Bloom and Midnight Dark mindmaps" width="2048" height="1184" decoding="async">
           </div>
           <div class="capture" id="preview-study" role="tabpanel" aria-labelledby="preview-tab-study" tabindex="0" hidden>
             <img src="./assets/study-canvas.png" alt="Study Studio with a document reader, four spatial topic clusters, labeled curves and a synchronized outline" width="1480" height="900" decoding="async">
@@ -78,24 +87,14 @@
           <h2 id="showcases-title">Flagship showcases</h2>
         </div>
         <div class="showcase-grid">
-          <article class="showcase-card showcase-featured">
-            <div class="capture">
-              <img src="./assets/mindmap-styles.png" alt="Organic Underline, Balanced Rainbow, Radial Bloom and Midnight Dark mindmaps" width="2048" height="1184" loading="lazy" decoding="async">
-            </div>
-            <div class="showcase-body">
-              <h3><span class="dot violet" aria-hidden="true"></span>Mindmap Styles &amp; Vector Craft</h3>
-              <p>Follow the tapered branches of Organic Underline, mix Balanced Rainbow with fork-spine subtrees, or spread ideas across 360° with Radial Bloom. A curly <code>BranchSummary</code> bracket groups sibling topics. Skia/Lyon-style anti-aliased vector tessellation keeps curves smooth as you zoom.</p>
-              <a class="text-link" href="./demo/#mindmap">Explore mindmap styles <span aria-hidden="true">→</span></a>
-            </div>
-          </article>
           <article class="showcase-card">
             <div class="capture">
-              <img src="./assets/study-canvas.png" alt="Study Studio with a document reader, four spatial topic clusters, labeled curves and a synchronized outline" width="1480" height="900" loading="lazy" decoding="async">
+              <img src="./assets/research-workspaces.png" alt="Research workspaces: Bidirectional Knowledge Graph, Argumentation Flow DAG, Literature Synthesis Matrix, and Academic Genealogy Timeline" width="1510" height="1010" loading="lazy" decoding="async">
             </div>
             <div class="showcase-body">
-              <h3><span class="dot cyan" aria-hidden="true"></span>Study &amp; Reading Studio</h3>
-              <p>Drag highlighted excerpts from the paper reader into pastel spatial clusters around a central thesis. Follow labeled semantic curves, switch across six mindmap themes, add curly-bracket summaries and navigate in the synchronized outline.</p>
-              <a class="text-link" href="./demo/#study">Open the study workspace <span aria-hidden="true">→</span></a>
+              <h3><span class="dot cyan" aria-hidden="true"></span>Research &amp; Analytical Workspaces</h3>
+              <p>Go far beyond tree mindmaps: paint dashed cluster zones, stage chevrons, matrix alignment hairlines and era dividers via world-space <code>CanvasPaintLayer</code> hooks, separate parallel arcs with <code>parallel_edge_spacing</code>, place labels with <code>EdgeLabelPlacement</code> or Shoal 0.13.1 collision clearance, and filter networks live with <code>EmphasisMode::Custom</code>.</p>
+              <a class="text-link" href="./demo/#research">Explore all 5 research paradigms <span aria-hidden="true">→</span></a>
             </div>
           </article>
           <article class="showcase-card">
@@ -106,6 +105,26 @@
               <h3><span class="dot amber" aria-hidden="true"></span>PBR Shader Graph Studio</h3>
               <p>Connect typed sockets and see casts as two-tone gradients. Splice live wires, add Reroute knots or use Knife Cut. Run Shoal DAG layout and inspect the live PBR sphere alongside generated WGSL.</p>
               <a class="text-link" href="./demo/#shader">Open the shader graph <span aria-hidden="true">→</span></a>
+            </div>
+          </article>
+          <article class="showcase-card">
+            <div class="capture">
+              <img src="./assets/mindmap-styles.png" alt="Organic Underline, Balanced Rainbow, Radial Bloom and Midnight Dark mindmaps" width="2048" height="1184" loading="lazy" decoding="async">
+            </div>
+            <div class="showcase-body">
+              <h3><span class="dot violet" aria-hidden="true"></span>Mindmap Styles &amp; Vector Craft</h3>
+              <p>Follow the tapered branches of Organic Underline, mix Balanced Rainbow with fork-spine subtrees, or spread ideas across 360° with Radial Bloom. A curly <code>BranchSummary</code> bracket groups sibling topics with smooth anti-aliased vector tessellation.</p>
+              <a class="text-link" href="./demo/#mindmap">Explore mindmap styles <span aria-hidden="true">→</span></a>
+            </div>
+          </article>
+          <article class="showcase-card">
+            <div class="capture">
+              <img src="./assets/study-canvas.png" alt="Study Studio with a document reader, four spatial topic clusters, labeled curves and a synchronized outline" width="1480" height="900" loading="lazy" decoding="async">
+            </div>
+            <div class="showcase-body">
+              <h3><span class="dot mint" aria-hidden="true"></span>Study &amp; Reading Studio</h3>
+              <p>Drag highlighted excerpts from the paper reader into pastel spatial clusters around a central thesis. Includes draft-protected editing, decoupled collector targets, many-to-many citations, non-disruptive <code>RevealPlan</code> navigation and synchronized outlines.</p>
+              <a class="text-link" href="./demo/#study">Open the study workspace <span aria-hidden="true">→</span></a>
             </div>
           </article>
         </div>
@@ -152,12 +171,12 @@
               <dd>Flush resting <code>NodeLod::Full</code> measurements and ports before routing wires and building <code>HitPlan</code> in the same frame.</dd>
             </div>
             <div>
-              <dt>Mindmap themes &amp; mixed connectors</dt>
-              <dd>Pure-data <code>MindmapTheme</code> presets include Organic Underline, Balanced Rainbow, Radial Bloom, Org Chart and Midnight Dark. Override <code>BranchConnectorStyle</code> per subtree.</dd>
+              <dt>World-space layers &amp; styling freedom</dt>
+              <dd>Paint dashed zones, stage chevrons, matrix grids and era dividers via <code>CanvasPaintLayer</code>, tune <code>parallel_edge_spacing</code>, slide labels with <code>EdgeLabelPlacement</code>, and combine filled/hollow/bar endpoint markers.</dd>
             </div>
             <div>
-              <dt>Vector ribbon &amp; fork-spine rendering</dt>
-              <dd>Draw tapered branches with round joins, continuous arc-length dashes, shared fork trunks and morphological halos.</dd>
+              <dt>Calm desktop interaction primitives</dt>
+              <dd>Use <code>RevealPlan</code> + <code>RevealRestore</code> for minimal-pan navigation without stealing focus, unified measured edge-label hit bounds, <code>lod_hysteresis</code> + <code>keep_selected_full_lod</code>, and <code>compensate_world_shift</code> for zero-jump inline edits.</dd>
             </div>
             <div>
               <dt>Three-tier semantic LOD &amp; emphasis</dt>
@@ -320,7 +339,7 @@
         <a href="https://github.com/Latias94/jellyflow/blob/main/ARCHITECTURE.md">Architecture</a>
         <a href="https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md">Best Practices</a>
         <a href="https://github.com/Latias94/jellyflow/tree/main/docs/adr/">ADRs</a>
-        <a href="./demo/#mindmap">Live Demo <span aria-hidden="true">→</span></a>
+        <a href="./demo/#research">Live Demo <span aria-hidden="true">→</span></a>
       </nav>
     </div>
   </footer>
