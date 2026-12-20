@@ -42,9 +42,9 @@ parents. Both keep the subset in its authored coordinate frame. Reuse a
 
 Use `LayoutGeometry::from_view` with a synchronized view to capture canonical
 sizes, exact measured port contacts, and effective fold and focus visibility.
-`Graph` and `GraphStore` implement `LayoutPortSource` for bulk port enumeration.
-Custom sources can implement `LayoutPortSource` with their own traversal or use
-its default per-node adapter.
+`Graph`, `GraphStore`, and `TransactionSource` implement `GraphSource::for_each_port`
+for bulk port enumeration; custom sources inherit the default per-node fallback or
+override `for_each_port` directly.
 
 `LayoutConstraints::anchor_node` keeps one authored position. Radial, Freeform,
 and Force support multiple pins. Pinned frames keep their bounds. A

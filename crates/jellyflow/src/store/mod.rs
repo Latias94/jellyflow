@@ -203,7 +203,11 @@ pub trait GraphSource {
     }
 
     /// Visit every port once, including disconnected ports.
-    fn for_each_port(&self, _f: &mut dyn FnMut(PortFacts<'_>)) {}
+    /// Visits every port in the graph. Flat-table and indexed sources override this in `O(P)`;
+    /// the default falls back to visiting each node's ports.
+    fn for_each_port(&self, f: &mut dyn FnMut(PortFacts<'_>)) {
+        self.for_each_node(&mut |node| self.for_each_node_port(node.id, f));
+    }
 
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>>;
     fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>));

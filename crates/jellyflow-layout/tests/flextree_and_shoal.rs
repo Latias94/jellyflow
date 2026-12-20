@@ -1757,7 +1757,7 @@ fn stress_shoal_120_node_multi_container_port_ratio_dag() {
 
 #[cfg(feature = "shoal")]
 fn shader_graph_request(
-    source: &impl jellyflow_layout::LayoutPortSource,
+    source: &impl jellyflow::GraphSource,
     view: &jellyflow::CanvasView,
 ) -> LayoutRequest {
     let mut shoal = jellyflow_layout::ShoalOptions::default();

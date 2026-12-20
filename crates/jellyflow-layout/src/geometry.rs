@@ -1,41 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use jellyflow::{
-    CanvasSize, CanvasView, EdgeEndpointPosition, EdgeId, Graph, GraphSource, GraphStore,
-    HandlePosition, NodeFacts, NodeId, PortId,
+    CanvasSize, CanvasView, EdgeEndpointPosition, EdgeId, GraphSource, HandlePosition, NodeFacts,
+    NodeId, PortId,
 };
-
-/// Bulk port enumeration for [`LayoutGeometry::from_view`].
-///
-/// [`Graph`] and [`GraphStore`] visit their port tables once. Custom sources can use the default
-/// per-node adapter or override it with a bulk traversal of their own port storage.
-pub trait LayoutPortSource: GraphSource {
-    fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
-        self.for_each_node(&mut |node| {
-            self.for_each_node_port(node.id, &mut |port| visit(node.id, port.id));
-        });
-    }
-}
-
-impl<N, E, P> LayoutPortSource for Graph<N, E, P> {
-    fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
-        for port in self.ports.values() {
-            visit(port.node, port.id);
-        }
-    }
-}
-
-impl<N, E, P> LayoutPortSource for GraphStore<N, E, P> {
-    fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
-        self.graph().for_each_port(visit);
-    }
-}
-
-impl<N, E, P> LayoutPortSource for jellyflow::TransactionSource<'_, N, E, P> {
-    fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
-        self.for_each_port(visit);
-    }
-}
 
 /// View measurements and visibility used for placement, fitting, and obstacle routing.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,10 +48,10 @@ impl LayoutGeometry {
     /// Captures canonical measurements, measured port contacts, and effective fold and focus
     /// visibility. Synchronize `view` with `source` before calling this method.
     #[must_use]
-    pub fn from_view<S: LayoutPortSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
+    pub fn from_view<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
         let mut geometry = Self::from_view_nodes(source, view);
         let mut ports_by_node: HashMap<NodeId, Vec<PortId>> = HashMap::new();
-        source.for_each_port(&mut |node, port| ports_by_node.entry(node).or_default().push(port));
+        source.for_each_port(&mut |port| ports_by_node.entry(port.node).or_default().push(port.id));
         for (node, ports) in ports_by_node {
             if !view.is_node_effectively_visible(node) {
                 continue;

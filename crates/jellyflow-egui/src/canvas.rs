@@ -896,7 +896,7 @@ impl FlowCanvasState {
                 }
             };
         paint::background(&painter, projection, self.appearance);
-        paint_layer(callbacks, CanvasPaintLayer::CanvasBackdrop, None);
+        paint_layer(callbacks, CanvasPaintLayer::BehindBackdrop, None);
         for item in &mount.backdrop_nodes {
             measurements.extend(card_painter.render(
                 ui,
@@ -935,7 +935,7 @@ impl FlowCanvasState {
         let first_art = painter
             .ctx()
             .graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
-        paint_layer(callbacks, CanvasPaintLayer::BelowNodes, Some(&frame));
+        paint_layer(callbacks, CanvasPaintLayer::AboveBackdrop, Some(&frame));
         if let Some(adorn) = callbacks.node_adornments.as_mut() {
             for &item in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
                 let context = NodeAdornmentContext {
@@ -984,7 +984,7 @@ impl FlowCanvasState {
         );
         painter.set(edge_slot, Shape::Vec(edge_shapes));
 
-        paint_layer(callbacks, CanvasPaintLayer::AboveNodes, Some(&frame));
+        paint_layer(callbacks, CanvasPaintLayer::AboveForeground, Some(&frame));
         let hovered = input.hover_pos.map_or(HitTarget::Background, |pos| {
             overlays.engine.hit_plan().unwrap_or(&frame.hit_plan).pick(
                 overlays.engine.view(),

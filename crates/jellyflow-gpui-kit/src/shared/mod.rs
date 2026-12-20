@@ -20,16 +20,4 @@ pub use source::{
     CanvasTheme, GridStyle, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
 };
 
-pub use jellyflow::{
-    CanvasPaintLayer as CoreCanvasPaintLayer, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, ViewportSettled,
-};
-
-/// Core paint layers, with aliases for the original GPUI insertion points.
-/// Use [`CoreCanvasPaintLayer`] for type annotations.
-#[allow(non_snake_case)]
-pub mod CanvasPaintLayer {
-    pub use jellyflow::CanvasPaintLayer::{
-        AboveNodes as AboveForeground, BelowNodes as AboveBackdrop,
-        CanvasBackdrop as BehindBackdrop, *,
-    };
-}
+pub use jellyflow::{CanvasPaintLayer, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, ViewportSettled};

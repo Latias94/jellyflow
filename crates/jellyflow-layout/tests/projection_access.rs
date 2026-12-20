@@ -7,8 +7,8 @@ use jellyflow::{
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, LayoutAlgorithm, LayoutApplyOptions, LayoutBudget, LayoutError,
-    LayoutGeometry, LayoutPortSource, LayoutRequest, LayoutScope, RadialOptions, TreeMode,
-    TreeOptions, TreeSource, layout,
+    LayoutGeometry, LayoutRequest, LayoutScope, RadialOptions, TreeMode, TreeOptions, TreeSource,
+    layout,
 };
 
 struct Counted<'a> {
@@ -288,7 +288,8 @@ fn transaction_uses_canonical_sizes_without_window_folds() {
         .try_transaction(|tx| -> Result<(), Box<dyn std::error::Error>> {
             let added = tx.add_node_with_ports(card(3).with_branch_parent(folded, 0), [])?;
             let mut ports = Vec::new();
-            LayoutPortSource::for_each_port(&tx.as_source(), &mut |n, p| ports.push((n, p)));
+            tx.as_source()
+                .for_each_port(&mut |p| ports.push((p.node, p.id)));
             assert_eq!(ports, [(root, port)]);
             let result = layout(&tx.as_source(), &req)?;
             assert_eq!(result.nodes.len(), 3);

@@ -5,12 +5,12 @@ use jellyflow::{
     AxisSize, CanvasPoint, CanvasRect, CanvasSize, CanvasView, Edge, EdgeFacts, EdgeId, EdgeRoute,
     Graph, GraphChange, GraphId, GraphRevisions, GraphSource, GraphStore, HandlePosition,
     MeasuredPort, MeasurementKind, Node, NodeFacts, NodeId, NodeSizing, Port, PortDirection,
-    PortFacts, PortId,
+    PortFacts,
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutApplyOptions,
     LayoutConstraints, LayoutEdgeRoute, LayoutError, LayoutGeometry, LayoutNodePosition,
-    LayoutPortSource, LayoutRequest, LayoutResult, LayoutScope, TreeMode, fit_containers, layout,
+    LayoutRequest, LayoutResult, LayoutScope, TreeMode, fit_containers, layout,
 };
 
 fn card(x: f32, y: f32) -> Node {
@@ -546,17 +546,15 @@ impl GraphSource for BulkPorts<'_> {
         self.graph.for_each_edge(visit);
     }
 
+    fn for_each_port(&self, visit: &mut dyn FnMut(PortFacts<'_>)) {
+        self.graph.for_each_port(&mut |port| {
+            self.port_visits.set(self.port_visits.get() + 1);
+            visit(port);
+        });
+    }
+
     fn for_each_node_port(&self, _: NodeId, _: &mut dyn FnMut(PortFacts<'_>)) {
         panic!("geometry capture must use bulk port enumeration");
-    }
-}
-
-impl LayoutPortSource for BulkPorts<'_> {
-    fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
-        self.graph.for_each_port(&mut |node, port| {
-            self.port_visits.set(self.port_visits.get() + 1);
-            visit(node, port);
-        });
     }
 }
 

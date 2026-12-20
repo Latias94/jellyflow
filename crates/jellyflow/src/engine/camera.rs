@@ -267,6 +267,24 @@ impl CanvasEngine {
         self.finish_effects(effects)
     }
 
+    /// Plan and apply a reveal for a single node in one step.
+    pub fn reveal_node<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+    ) -> Option<(RevealPlan, CanvasEffects)> {
+        let plan = self.plan_reveal(
+            source,
+            RevealTarget::Node(node),
+            self.viewport_size,
+            options,
+        )?;
+        let effects = self.apply_reveal(source, &plan, transition);
+        Some((plan, effects))
+    }
+
     /// Restore the camera and the precise fold and focus changes recorded by a reveal.
     pub fn restore_reveal<S: GraphSource + ?Sized>(
         &mut self,

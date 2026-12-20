@@ -43,7 +43,7 @@ pub use align::{
     distribute_nodes, distribute_nodes_in_view, group_bounds_for_nodes, group_bounds_in_view,
 };
 pub use containers::{ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, fit_containers};
-pub use geometry::{LayoutGeometry, LayoutPortSource};
+pub use geometry::LayoutGeometry;
 pub use request::{
     BilateralBalancePolicy, DagreOptions, ForceOptions, FreeformOptions, GridOptions,
     LayoutAlgorithm, LayoutBudget, LayoutConstraints, LayoutDirection, LayoutRequest, LayoutScope,

@@ -25,14 +25,16 @@ pub use self::frame::{
     FramePlan, MountPlan, NodeMeasurement, PortMeasurement, resolve_minimap_panel_rect,
 };
 
-/// Insertion points for host painting, from back to front.
+/// Z-order layer for host-supplied world-space custom canvas drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CanvasPaintLayer {
-    CanvasBackdrop,
-    BelowNodes,
-    AboveNodes,
-    AboveChrome,
+    /// After the built-in background and grid, before backdrop containers (`z_index < 0`).
+    BehindBackdrop,
+    /// After backdrop containers, before edges and foreground nodes.
+    AboveBackdrop,
+    /// After foreground nodes and edge labels, before interaction overlays and minimap.
+    AboveForeground,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

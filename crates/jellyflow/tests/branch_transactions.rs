@@ -57,7 +57,7 @@ fn live_queries_see_staged_indexes_and_failed_sub_batches_do_not_leak() {
             let live = tx.as_source();
             assert_eq!(children(&live, a), [b]);
             let mut ports = Vec::new();
-            live.for_each_port(&mut |n, p| ports.push((n, p)));
+            live.for_each_port(&mut |port| ports.push((port.node, port.id)));
             assert_eq!(ports, [(a, port)]);
             assert_eq!(live.port(port).unwrap().node, a);
             let mut members = Vec::new();

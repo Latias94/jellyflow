@@ -327,13 +327,12 @@ fn edge_predicates_distinguish_derived_branches_and_splices() {
     assert!(bracket.is_elevated());
     assert_eq!(
         std::collections::HashSet::from([
-            CanvasPaintLayer::CanvasBackdrop,
-            CanvasPaintLayer::BelowNodes,
-            CanvasPaintLayer::AboveNodes,
-            CanvasPaintLayer::AboveChrome
+            CanvasPaintLayer::BehindBackdrop,
+            CanvasPaintLayer::AboveBackdrop,
+            CanvasPaintLayer::AboveForeground,
         ])
         .len(),
-        4
+        3
     );
 }
 

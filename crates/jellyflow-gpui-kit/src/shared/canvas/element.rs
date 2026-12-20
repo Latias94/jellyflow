@@ -431,11 +431,11 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         };
         let animated = window.with_content_mask(Some(ContentMask { bounds }), |window| {
             paint_background_and_grid(bounds, frame.viewport, &self.appearance, window);
-            paint_layer(CanvasPaintLayer::CanvasBackdrop, window, cx);
+            paint_layer(CanvasPaintLayer::BehindBackdrop, window, cx);
             for el in &mut state.backdrop {
                 el.paint(window, cx);
             }
-            paint_layer(CanvasPaintLayer::BelowNodes, window, cx);
+            paint_layer(CanvasPaintLayer::AboveBackdrop, window, cx);
             for el in &mut state.backdrop_adornments {
                 el.paint(window, cx);
             }
@@ -458,7 +458,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             {
                 el.paint(window, cx);
             }
-            paint_layer(CanvasPaintLayer::AboveNodes, window, cx);
+            paint_layer(CanvasPaintLayer::AboveForeground, window, cx);
             let preview_animated = paint_overlays(
                 bounds,
                 frame,

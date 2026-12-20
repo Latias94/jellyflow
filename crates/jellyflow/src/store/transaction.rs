@@ -17,14 +17,6 @@ use super::{
     TransactionSource,
 };
 
-impl<N, E, P> TransactionSource<'_, N, E, P> {
-    pub fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
-        for port in self.store.graph.ports.values() {
-            visit(port.node, port.id);
-        }
-    }
-}
-
 impl ChangeBatch {
     #[must_use]
     pub fn new(changes: Vec<GraphChange>) -> Self {
@@ -475,7 +467,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     }
 
     pub fn for_each_port(&self, visit: &mut dyn FnMut(NodeId, PortId)) {
-        self.as_source().for_each_port(visit);
+        for port in self.store.graph.ports.values() {
+            visit(port.node, port.id);
+        }
     }
 
     pub fn add_node_with_ports(
