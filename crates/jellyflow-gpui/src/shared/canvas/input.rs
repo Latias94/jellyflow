@@ -18,6 +18,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) -> CanvasEffects {
         self.sync_document(cx);
+        if matches!(
+            input,
+            CanvasInput::PointerCancel | CanvasInput::FocusLost | CanvasInput::WindowBlur
+        ) {
+            self.scroll_streams.clear();
+        }
         self.sync_reduce_motion(cx);
         self.sync_minimap();
         let mut engine = self.engine.borrow_mut();
@@ -57,7 +63,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.cursor = effects.cursor;
         for event in effects.events {
             if matches!(event, CanvasEvent::FocusRootChanged { .. }) {
-                self.suppress_external_drag();
+                self.reset_input_streams();
             }
             let event = match event {
                 CanvasEvent::WireDropped(wire) => FlowCanvasEvent::WireDropped(wire),
@@ -208,7 +214,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     pub(super) fn handle_focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_focus = None;
-        self.suppress_external_drag();
+        self.reset_input_streams();
         self.forward(CanvasInput::WindowBlur, InputContext::default(), window, cx);
     }
 
@@ -500,6 +506,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         InputContext::default().with_over_occluder(self.over_hud(position))
     }
 
+    pub(super) fn ends_active_scroll(&self, event: &ScrollEvent) -> bool {
+        gesture_phase(event.touch_phase) == GesturePhase::End
+            && self.scroll_streams.contains(&scroll_source(event))
+    }
+
     pub(super) fn handle_scroll(
         &mut self,
         event: &ScrollEvent,
@@ -507,11 +518,23 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Pixels are precise. Lines and gpui-fast page steps are discrete wheel input.
-        let source = if event.delta.precise() {
-            WheelSource::Precision
-        } else {
-            WheelSource::MouseWheel
+        self.sync_document(cx);
+        let source = scroll_source(event);
+        let phase = match gesture_phase(event.touch_phase) {
+            GesturePhase::End => {
+                self.scroll_streams.remove(&source);
+                GesturePhase::End
+            }
+            // Windows wheel notches arrive as Moved without Started or Ended.
+            GesturePhase::Update
+                if source == WheelSource::MouseWheel && !self.scroll_streams.contains(&source) =>
+            {
+                GesturePhase::None
+            }
+            phase => {
+                self.scroll_streams.insert(source);
+                phase
+            }
         };
         let delta = event.delta.pixel_delta(window.line_height());
         let sample = WheelSample::new(
@@ -521,7 +544,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.viewport_size(),
         )
         .with_source(source)
-        .with_phase(gesture_phase(event.touch_phase));
+        .with_phase(phase);
         if self.forward(CanvasInput::Wheel(sample), context, window, cx) {
             cx.stop_propagation();
         }
@@ -643,7 +666,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     // Profile, focus and tool changes have already cancelled the engine gesture.
-    pub(super) fn suppress_external_drag(&mut self) {
+    pub(super) fn reset_input_streams(&mut self) {
+        self.scroll_streams.clear();
         let _ = self.external_drag.cancel();
         self.mark_host_drag_cancelled();
     }
@@ -761,6 +785,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         };
         self.apply_effects(effects, window, cx);
         accepted
+    }
+}
+
+fn scroll_source(event: &ScrollEvent) -> WheelSource {
+    if event.source == ScrollSource::Touch {
+        WheelSource::Touch
+    } else if event.delta.precise() {
+        WheelSource::Precision
+    } else {
+        WheelSource::MouseWheel
     }
 }
 

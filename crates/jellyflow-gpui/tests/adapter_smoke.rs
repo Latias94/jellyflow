@@ -1855,7 +1855,7 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
     assert_eq!(measured[&a], jellyflow::CanvasSize::new(120.0, 64.0));
     vcx.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.select_node(Some(a), cx))));
     vcx.refresh().unwrap();
-    assert_eq!(toolbar_bounds.get().unwrap().origin, Point::default());
+    assert_eq!(toolbar_bounds.get().unwrap().origin, point(px(6.), px(6.)));
 
     let empty_corner = Point::new(px(8.0), px(8.0));
     vcx.simulate_mouse_move(empty_corner, None, Modifiers::default());
@@ -1871,6 +1871,19 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
     assert_eq!(rect.origin, jellyflow::ViewPoint::new(24.0, 12.0));
     assert_eq!(rect.size, jellyflow::ViewSize::new(120.0, 64.0));
 
+    // Node hover chrome is painted and registered above the overlapping toolbar.
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        let part = |x| c.pick_detail(point(px(x), px(16.))).unwrap().part;
+        assert_eq!(
+            part(130.),
+            jellyflow::CanvasPart::Overlay(jellyflow::OverlayId::new(0))
+        );
+        assert_eq!(
+            part(90.),
+            jellyflow::CanvasPart::Overlay(jellyflow::OverlayId::new(2))
+        );
+    });
     let midpoint = Point::new(px(234.0), px(44.0));
     vcx.simulate_mouse_move(midpoint, None, Modifiers::default());
     vcx.refresh().unwrap();
@@ -3378,6 +3391,7 @@ mod wave2 {
                     .is_none()
                 );
                 c.set_occluders(vec![], cx);
+                c.update_appearance(|appearance| appearance.overlay_margin_px = 0., cx);
                 c.set_safe_insets(ViewInsets::new(150.0, 0.0, 100.0, 170.0), cx);
                 c.select_node(Some(a), cx);
             })
@@ -4127,6 +4141,8 @@ fn default_drop_chrome_rotates_sibling_caps_and_marks_detach(cx: &mut TestAppCon
 }
 
 mod measured_canvas {
+    mod retained;
+
     use super::mount_canvas as open_canvas;
     use super::*;
     use jellyflow_gpui::{
