@@ -400,6 +400,67 @@ fn linked_reader_pill_includes_view_label() {
 }
 
 #[test]
+fn initial_summary_clears_every_card_and_frame_across_presets() {
+    let seed = model::build_initial_study_workspace();
+    let mut store = seed.store;
+    let mut layout = StudyLayout::new(seed.root_id);
+    let initial = store.graph().clone();
+    let owner = initial
+        .nodes
+        .values()
+        .find(|n| n.branch_summary.is_some())
+        .unwrap();
+    assert_eq!(owner.data.title, "Zero-Lag Layout");
+    let summary = owner.branch_summary.as_ref().unwrap();
+    assert_eq!(summary.parent, seed.foldable_branch_id);
+    let titles: Vec<_> = summary
+        .targets
+        .iter()
+        .map(|id| initial.nodes[id].data.title.as_str())
+        .collect();
+    assert_eq!(titles, ["Non-Layered FlexTree", "Same-Frame Measurement"]);
+    assert!(!store.document().can_undo());
+
+    let check = |store: &StudyStore, preset: &StudyPreset| {
+        store.graph().validate().unwrap();
+        assert_eq!(
+            store.card(owner.id).unwrap().branch_summary.as_ref(),
+            Some(summary)
+        );
+        let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile(&preset.theme));
+        engine.fit_view(store, SCREEN, 34., None);
+        let mount = engine.begin_frame(store, SCREEN);
+        let frame = engine.finish_frame(store, mount, []);
+        let brackets = &frame.edge_plan.summary_brackets;
+        assert_eq!(brackets.len(), 1, "{}", preset.label);
+        assert_eq!(brackets[0].summary_node, owner.id);
+        let brace = brackets[0].path.conservative_bounds().unwrap();
+        let rect = |id| engine.view().node_rect(store, id).unwrap();
+        let card = rect(owner.id);
+        for other in store.graph().nodes.values().filter(|n| n.id != owner.id) {
+            let bounds = rect(other.id);
+            assert!(
+                !card.intersects(bounds) && !brace.intersects(bounds),
+                "{} overlap with {}",
+                preset.label,
+                other.data.title
+            );
+        }
+    };
+    check(&store, layout.preset);
+    for preset in StudyPreset::all() {
+        layout.set_preset(preset);
+        let changes = layout
+            .layout_changes(store.graph(), Some(seed.root_id), None)
+            .unwrap();
+        store.document_mut().apply_changes(&changes).unwrap();
+        check(&store, preset);
+    }
+    while store.undo() {}
+    assert_eq!(store.graph(), &initial);
+}
+
+#[test]
 fn preset_and_layout_changes_clear_offsets_and_keep_the_frame_below_the_tree() {
     let seed = model::build_initial_study_workspace();
     let mut layout = StudyLayout::new(seed.root_id);

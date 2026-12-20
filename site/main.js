@@ -1,8 +1,6 @@
-const tabList = document.querySelector(".code-tabs");
-const tabs = [...tabList.querySelectorAll('[role="tab"]')];
 const copyButton = document.querySelector("#copy-code");
 const copyStatus = document.querySelector("#copy-status");
-let activeTab = tabs[0];
+const codeTabs = document.querySelector(".code-tabs");
 let copyTimer;
 
 function panelFor(tab) {
@@ -15,48 +13,53 @@ function resetCopyFeedback() {
   copyStatus.textContent = "";
 }
 
-function selectTab(tab) {
-  if (tab === activeTab) return;
+function setupTabs(list) {
+  const tabs = [...list.querySelectorAll('[role="tab"]')];
+  let active = list.querySelector('[aria-selected="true"]');
 
-  panelFor(activeTab).hidden = true;
-  activeTab.setAttribute("aria-selected", "false");
-  activeTab.tabIndex = -1;
-
-  panelFor(tab).hidden = false;
-  tab.setAttribute("aria-selected", "true");
-  tab.tabIndex = 0;
-  activeTab = tab;
-  resetCopyFeedback();
-}
-
-for (const tab of tabs) {
-  tab.addEventListener("click", () => selectTab(tab));
-}
-
-tabList.addEventListener("keydown", (event) => {
-  const index = tabs.indexOf(activeTab);
-  let nextIndex;
-  switch (event.key) {
-    case "ArrowLeft": nextIndex = (index - 1 + tabs.length) % tabs.length; break;
-    case "ArrowRight": nextIndex = (index + 1) % tabs.length; break;
-    case "Home": nextIndex = 0; break;
-    case "End": nextIndex = tabs.length - 1; break;
-    default: return;
+  function select(tab) {
+    if (tab === active) return;
+    panelFor(active).hidden = true;
+    active.setAttribute("aria-selected", "false");
+    active.tabIndex = -1;
+    panelFor(tab).hidden = false;
+    tab.setAttribute("aria-selected", "true");
+    tab.tabIndex = 0;
+    active = tab;
+    if (list === codeTabs) resetCopyFeedback();
   }
-  event.preventDefault();
-  selectTab(tabs[nextIndex]);
-  activeTab.focus();
-});
+
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => select(tab));
+  }
+
+  list.addEventListener("keydown", (event) => {
+    const index = tabs.indexOf(active);
+    let next;
+    switch (event.key) {
+      case "ArrowLeft": next = (index - 1 + tabs.length) % tabs.length; break;
+      case "ArrowRight": next = (index + 1) % tabs.length; break;
+      case "Home": next = 0; break;
+      case "End": next = tabs.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    select(tabs[next]);
+    active.focus();
+  });
+}
+
+document.querySelectorAll('[role="tablist"]').forEach(setupTabs);
 
 copyButton.addEventListener("click", async () => {
-  const tab = activeTab;
+  const tab = codeTabs.querySelector('[aria-selected="true"]');
   const code = panelFor(tab).querySelector("pre code");
   let copied;
   try {
     await navigator.clipboard.writeText(code.textContent);
     copied = true;
   } catch {
-    if (tab !== activeTab) return;
+    if (panelFor(tab).hidden) return;
     const selection = window.getSelection();
     const range = document.createRange();
     range.selectNodeContents(code);
@@ -65,7 +68,7 @@ copyButton.addEventListener("click", async () => {
     copied = document.execCommand("copy");
     if (copied) selection.removeAllRanges();
   }
-  if (tab !== activeTab) return;
+  if (panelFor(tab).hidden) return;
 
   resetCopyFeedback();
   copyButton.textContent = copied ? "Copied" : "Copy manually";

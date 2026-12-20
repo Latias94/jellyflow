@@ -8,6 +8,7 @@ use jellyflow_mindmap::{MindmapTheme, ResolvedNodeTheme, ThemeColor, ThemeGridKi
 use super::StudyStore;
 
 pub struct StudyPreset {
+    pub slug: &'static str,
     pub label: &'static str,
     pub theme: MindmapTheme,
 }
@@ -25,26 +26,32 @@ impl StudyPreset {
         static PRESETS: LazyLock<[StudyPreset; 6]> = LazyLock::new(|| {
             [
                 StudyPreset {
+                    slug: "study",
                     label: "Study Cards",
                     theme: MindmapTheme::structured_study(),
                 },
                 StudyPreset {
+                    slug: "organic",
                     label: "Organic Underline",
                     theme: MindmapTheme::organic_underline_light(),
                 },
                 StudyPreset {
+                    slug: "balanced",
                     label: "Balanced Rainbow",
                     theme: MindmapTheme::balanced_rainbow(),
                 },
                 StudyPreset {
+                    slug: "org",
                     label: "Org Chart",
                     theme: MindmapTheme::org_chart_clean(),
                 },
                 StudyPreset {
+                    slug: "midnight",
                     label: "Midnight Dark",
                     theme: MindmapTheme::organic_underline_dark(),
                 },
                 StudyPreset {
+                    slug: "radial",
                     label: "Radial Bloom",
                     theme: MindmapTheme::radial_bloom_dark(),
                 },

@@ -182,10 +182,10 @@ code, kbd {
 }
 
 .hero h1 {
-  font-size: clamp(2.75rem, 5.55vw, 5.25rem);
+  font-size: clamp(2.4rem, 4.25vw, 3.75rem);
   font-weight: 760;
-  letter-spacing: -.075em;
-  line-height: 1.02;
+  letter-spacing: -.06em;
+  line-height: 1.06;
 }
 
 .hero h1 span {
@@ -231,7 +231,7 @@ code, kbd {
   font-size: .82rem;
 }
 
-.hero-links a, .window-bar span, .showcase-body h3 {
+.hero-links a, .showcase-body h3 {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -254,6 +254,14 @@ code, kbd {
   color: var(--cyan);
 }
 
+.amber {
+  color: #ffc183;
+}
+
+.mint {
+  color: #8fe6bd;
+}
+
 .hero-preview, .showcase-card, .code-shell {
   overflow: hidden;
   border: 1px solid var(--line);
@@ -268,30 +276,51 @@ code, kbd {
 
 .window-bar {
   display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 13px;
+  flex-wrap: wrap;
+  padding-inline: 8px;
   border-bottom: 1px solid var(--line);
-  color: var(--text);
   background: var(--surface-raised);
-  font-size: .79rem;
+}
+
+.window-bar button {
+  flex: 1;
+  padding: 12px 4px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: clamp(.73rem, 1.2vw, .84rem);
   font-weight: 640;
 }
 
-.window-platform {
-  color: var(--muted);
-  font: .69rem var(--mono);
+.window-bar button:hover {
+  color: var(--text);
 }
 
-.capture {
-  overflow: hidden;
+.window-bar [aria-selected="true"] {
+  border-bottom-color: var(--violet);
+  color: var(--violet);
+  background: linear-gradient(transparent, #c1b2ff0c);
+}
+
+.window-bar button:focus-visible, .capture:focus-visible {
+  outline-offset: -4px;
 }
 
 .capture img {
   display: block;
   width: 100%;
   height: auto;
-  margin-top: -2.08%;
+  margin-top: 0;
+}
+
+.hero-preview .capture {
+  aspect-ratio: 2048 / 1184;
+}
+
+.hero-preview img {
+  height: 100%;
+  object-fit: contain;
 }
 
 .site-section {
@@ -325,8 +354,11 @@ code, kbd {
   gap: 20px;
 }
 
+.showcase-featured {
+  grid-column: 1 / -1;
+}
+
 .showcase-card .capture {
-  aspect-ratio: 1.67;
   border-bottom: 1px solid var(--line);
 }
 
@@ -352,8 +384,8 @@ code, kbd {
 }
 
 .architecture-grid {
-  align-items: start;
-  gap: clamp(24px, 4vw, 56px);
+  grid-template-columns: minmax(0, 1fr);
+  gap: 32px;
 }
 
 .architecture-stack {
@@ -390,7 +422,7 @@ code, kbd {
 }
 
 .layer h3 {
-  font-size: .87rem;
+  font-size: .95rem;
   overflow-wrap: anywhere;
 }
 
@@ -404,7 +436,7 @@ code, kbd {
 
 .layer-title span, .layer p {
   color: var(--muted);
-  font-size: .76rem;
+  font-size: .86rem;
 }
 
 .layer p {
@@ -430,15 +462,10 @@ code, kbd {
   content: "";
 }
 
-.layer-fanout {
-  display: block;
-  width: 100%;
-  height: 18px;
-  color: #7a71a0;
-}
-
-.layer-connector-compact {
-  display: none;
+.layer-mid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .layer-hosts, .metric-grid {
@@ -449,8 +476,9 @@ code, kbd {
 
 .feature-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 22px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px 32px;
+  overflow-wrap: anywhere;
 }
 
 .feature-grid div {
@@ -534,6 +562,10 @@ code, kbd {
 .code-tabs, .studio-scenes {
   display: flex;
   gap: 2px;
+}
+
+.code-tabs {
+  flex-wrap: wrap;
 }
 
 .code-tabs button, .copy-button, .studio-scenes a, .studio-action {
@@ -845,12 +877,16 @@ pre:focus-visible {
     padding-block: 10px;
   }
 
-  .hero-inner, .architecture-grid, .quickstart-grid {
-    grid-template-columns: 1fr;
+  .hero-inner, .quickstart-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .hero h1 {
-    font-size: clamp(3rem, 9vw, 5rem);
+    font-size: clamp(2rem, 9.6vw, 4.65rem);
+  }
+
+  .feature-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -883,8 +919,8 @@ pre:focus-visible {
 }
 
 @media (max-width: 600px) {
-  .showcase-grid {
-    grid-template-columns: 1fr;
+  .showcase-grid, .layer-hosts, .layer-mid, .feature-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .metric-grid {
@@ -895,9 +931,16 @@ pre:focus-visible {
     gap: 4px;
   }
 
+  .code-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    flex: 1;
+  }
+
   .code-tabs button {
-    padding-inline: 5px;
+    padding: 8px 2px;
     font-size: .72rem;
+    white-space: normal;
   }
 
   .copy-button {
@@ -916,24 +959,8 @@ pre:focus-visible {
 }
 
 @media (max-width: 380px) {
-  .hero h1 {
-    font-size: 2.65rem;
-  }
-
   .studio-back-text {
     display: none;
-  }
-
-  .layer-hosts {
-    grid-template-columns: 1fr;
-  }
-
-  .layer-fanout {
-    display: none;
-  }
-
-  .layer-connector-compact {
-    display: block;
   }
 }
 

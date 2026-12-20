@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
-    BranchSide, CanvasPoint, CanvasProfile, CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeKind,
-    EdgeMarkerKind, EdgeRoute, Graph, Node, NodeId, NodeSizing,
+    BranchAttachment, BranchConnectorStyle, BranchSide, BranchSummary, CanvasPoint, CanvasProfile,
+    CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, Node,
+    NodeId, NodeSizing,
 };
 use jellyflow_mindmap::MindmapTheme;
 
@@ -26,6 +27,15 @@ pub enum CanvasMode {
 }
 
 impl CanvasMode {
+    // Measure the entire seed before fitting it, even when fit would trigger compact LOD.
+    pub fn measurement_profile(self, theme: &MindmapTheme) -> CanvasProfile {
+        let mut profile = self.profile(theme);
+        profile.scene.compact_zoom = None;
+        profile.scene.overview_zoom = None;
+        profile.scene.include_unmeasured_offscreen = true;
+        profile
+    }
+
     pub fn profile(self, theme: &MindmapTheme) -> CanvasProfile {
         let mut profile = match self {
             Self::SpatialHypertext => {
@@ -446,7 +456,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         BranchSide::Left,
     );
 
-    // Right Wing Branch 1: FlexTree & Semantic LOD
+    // Keep the summary on the lower branch so folding it compacts the right wing.
     let right_layout_hub = add_card(
         &mut graph,
         &mut initial_sizes,
@@ -458,11 +468,11 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         234.0,
         88.0,
         Some(root_id),
-        20,
+        30,
         BranchSide::Right,
     );
 
-    add_card(
+    let right_l1 = add_card(
         &mut graph,
         &mut initial_sizes,
         StudyCard::excerpt_card(
@@ -500,8 +510,8 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         BranchSide::Right,
     );
 
-    // Right Wing Branch 2 (Foldable + Focusable demo): Fold, Hoist & Cross-Links
-    let foldable_branch_id = add_card(
+    // Upper right branch: Fold, Hoist & Cross-Links
+    let cross_link_hub = add_card(
         &mut graph,
         &mut initial_sizes,
         StudyCard::topic(
@@ -512,7 +522,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         236.0,
         92.0,
         Some(root_id),
-        30,
+        20,
         BranchSide::Right,
     );
 
@@ -530,7 +540,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         ),
         260.0,
         162.0,
-        Some(foldable_branch_id),
+        Some(cross_link_hub),
         20,
         BranchSide::Right,
     );
@@ -545,17 +555,35 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         ),
         236.0,
         94.0,
-        Some(foldable_branch_id),
+        Some(cross_link_hub),
         10,
         BranchSide::Right,
     );
 
+    let summary = Node::new(
+        "study.card",
+        CanvasPoint::default(),
+        StudyCard::topic(
+            "Zero-Lag Layout",
+            "Measure each card, then route its links in the same frame.",
+            AccentColor::Emerald,
+        ),
+    )
+    .with_sizing(NodeSizing::fixed_width(196.0))
+    // Face the target range even when Radial Bloom places the card above it.
+    .with_branch_connector(
+        BranchConnectorStyle::new().with_attachment(BranchAttachment::SideCenter),
+    )
+    .with_branch_summary(BranchSummary::new(right_layout_hub, [right_l1, right_l2]));
+    initial_sizes.insert(graph.add_node(summary), CanvasSize::new(196.0, 112.0));
+
     // Run initial Bilateral FlexTree layout on the mindmap nodes before placing synthesis frame.
     let mut initial_layout = StudyLayout::new(root_id);
     initial_layout.sizes.clone_from(&initial_sizes);
-    if let Ok(changes) = initial_layout.layout_changes(&graph, Some(root_id), None) {
-        apply_geometry_changes(&mut graph, changes);
-    }
+    let changes = initial_layout
+        .layout_changes(&graph, Some(root_id), None)
+        .expect("valid initial study tree");
+    apply_geometry_changes(&mut graph, changes);
 
     // Add a thematic Container Frame below the mindmap holding 2 synthesis cards.
     let map_bounds = graph
@@ -635,17 +663,17 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
             0.38_f32,
         ),
         (
-            right_l2,
+            fold_c1,
             syn_a_id,
-            "powers",
+            "proxies on fold",
             EdgeAnchor::side(jellyflow::HandlePosition::Left),
             EdgeAnchor::side(jellyflow::HandlePosition::Top),
             0.34_f32,
         ),
         (
-            fold_c1,
+            right_l2,
             syn_b_id,
-            "proxies on fold",
+            "powers",
             EdgeAnchor::side(jellyflow::HandlePosition::Bottom),
             EdgeAnchor::side(jellyflow::HandlePosition::Right),
             0.42_f32,
@@ -669,7 +697,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         store: StudyStore::new(graph),
         passages,
         root_id,
-        foldable_branch_id,
-        focus_demo_id: right_layout_hub,
+        foldable_branch_id: right_layout_hub,
+        focus_demo_id: cross_link_hub,
     }
 }
