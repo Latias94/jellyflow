@@ -9,22 +9,32 @@ use std::time::Duration;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowKind, WindowOptions, px, size};
 
 use crate::app::{DemoState, StudyCanvasWorkspace};
+use crate::model::StudyPreset;
 
 struct CliArgs {
     state: DemoState,
+    preset: &'static StudyPreset,
     auto_exit_ms: Option<u64>,
     width: f32,
     height: f32,
 }
 
-fn parse_args() -> CliArgs {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, &'static str> {
     let mut state = DemoState::Full;
+    let mut preset = None;
     let mut auto_exit_ms = None;
     let mut width = 1480.0_f32;
     let mut height = 900.0_f32;
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--preset" => {
+                let name = args.next();
+                let selected = StudyPreset::all()
+                    .iter()
+                    .find(|p| Some(p.slug) == name.as_deref())
+                    .ok_or("expected --preset <study|organic|balanced|org|midnight|radial>")?;
+                preset = Some(selected);
+            }
             "--state" => {
                 if let Some(val) = args.next() {
                     state = match val.as_str() {
@@ -59,16 +69,26 @@ fn parse_args() -> CliArgs {
             _ => {}
         }
     }
-    CliArgs {
+    Ok(CliArgs {
         state,
+        preset: preset.unwrap_or_else(|| {
+            if state == DemoState::Dark {
+                StudyPreset::midnight_dark()
+            } else {
+                StudyPreset::study_cards()
+            }
+        }),
         auto_exit_ms,
         width,
         height,
-    }
+    })
 }
 
 fn main() {
-    let cli = parse_args();
+    let cli = parse_args(std::env::args().skip(1)).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(2);
+    });
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -84,7 +104,7 @@ fn main() {
             let state = cli.state;
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Jellyflow Study Studio — Reading & Mindmap Showcase");
-                cx.new(|cx| StudyCanvasWorkspace::new(state, window, cx))
+                cx.new(|cx| StudyCanvasWorkspace::new(state, cli.preset, window, cx))
             });
             cx.spawn(async move |cx| {
                 let (window, _) = open_task
@@ -114,4 +134,29 @@ fn main() {
                 .detach();
             }
         });
+}
+
+#[test]
+fn preset_selection_is_independent_of_state_order() {
+    let parse = |args: &str| parse_args(args.split_whitespace().map(String::from));
+    assert_eq!(parse("").unwrap().preset.label, "Study Cards");
+    assert_eq!(parse("--state dark").unwrap().preset.label, "Midnight Dark");
+    for (name, label) in [
+        ("study", "Study Cards"),
+        ("organic", "Organic Underline"),
+        ("balanced", "Balanced Rainbow"),
+        ("org", "Org Chart"),
+        ("midnight", "Midnight Dark"),
+        ("radial", "Radial Bloom"),
+    ] {
+        for args in [
+            format!("--state dark --preset {name}"),
+            format!("--preset {name} --state dark"),
+            format!("--preset {name}"),
+        ] {
+            assert_eq!(parse(&args).unwrap().preset.label, label);
+        }
+    }
+    assert!(parse("--preset").is_err());
+    assert!(parse("--preset unknown").is_err());
 }

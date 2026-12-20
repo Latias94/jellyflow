@@ -73,12 +73,17 @@ pub struct StudyCanvasWorkspace {
     card_measurer: Rc<StudyCardMeasurer>,
     obstacle_routing_on: bool,
     status_banner: String,
-    initial_settle_pass: u8,
+    initial_layout_pending: bool,
     demo_state: DemoState,
 }
 
 impl StudyCanvasWorkspace {
-    pub fn new(demo_state: DemoState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        demo_state: DemoState,
+        preset: &'static StudyPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let seed = build_initial_study_workspace();
         let active_tag: ActiveTagCell = Rc::new(RefCell::new(None));
         let search_input = cx.new(|cx| {
@@ -93,10 +98,7 @@ impl StudyCanvasWorkspace {
                 .context_menu(false)
         });
         let layout = Rc::new(RefCell::new(StudyLayout::new(seed.root_id)));
-        if demo_state == DemoState::Dark {
-            layout.borrow_mut().set_preset(StudyPreset::midnight_dark());
-        }
-        let preset = layout.borrow().preset;
+        layout.borrow_mut().set_preset(preset);
         let passages: Rc<[ReaderPassage]> = seed.passages.into();
         let card_measurer = Rc::new(StudyCardMeasurer::new(window));
         let canvas_mode = CanvasMode::Mindmap;
@@ -196,7 +198,7 @@ impl StudyCanvasWorkspace {
         let measure_drop = card_measurer.clone();
         let canvas = cx.new(|cx| {
             let mut canvas = FlowCanvas::new("study-flow-canvas", store.clone(), renderer, cx)
-                .with_profile(canvas_mode.profile(&preset.theme))
+                .with_profile(canvas_mode.measurement_profile(&preset.theme))
                 .with_edge_style_resolver(edge_style_resolver(
                     move |store: &Entity<StudyStore>, edge, cx| {
                         edge_style(store.read(cx), &edge_layout.borrow().preset.theme, edge)
@@ -342,7 +344,7 @@ impl StudyCanvasWorkspace {
             status_banner:
                 "Drag a passage onto the canvas · Alt-drop on a card to merge · Double-click to edit."
                     .into(),
-            initial_settle_pass: 0,
+            initial_layout_pending: true,
             demo_state,
         }
     }
@@ -412,20 +414,9 @@ impl StudyCanvasWorkspace {
             FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { .. }) => cx.notify(),
             FlowCanvasEvent::GeometryMeasured => {
                 let measured = self.canvas.read(cx).engine().view().measured_node_sizes();
-                let measured_count = measured.len();
                 self.layout.borrow_mut().sizes = measured;
-                if self.initial_settle_pass < 2 {
-                    let total_nodes = self.store.read(cx).graph().nodes.len();
-                    if self.initial_settle_pass == 0 && measured_count < total_nodes {
-                        // Pass 0: frame the entire graph first so virtualized offscreen cards
-                        // mount at Full LOD and flush their real DirectWrite heights.
-                        self.initial_settle_pass = 1;
-                        self.canvas.update(cx, |c, cx| {
-                            c.fit_view(42.0, None, window, cx);
-                        });
-                        return;
-                    }
-                    self.initial_settle_pass = 2;
+                if self.initial_layout_pending {
+                    self.initial_layout_pending = false;
                     self.settle_initial_state(window, cx);
                 }
             }
@@ -490,7 +481,7 @@ impl StudyCanvasWorkspace {
                     c.fit_view(34.0, None, window, cx);
                 });
                 self.status_banner =
-                    "Folded branch (+2 folded): violet reference cross-link automatically proxies onto the ancestor."
+                    "Folded the layout notes and their summary. The reference link now points to the parent."
                         .into();
             }
             DemoState::Compact => {
@@ -818,10 +809,7 @@ impl StudyCanvasWorkspace {
             canvas.set_appearance(preset.appearance(), cx);
             let store = self.store.read(cx);
             let size = canvas.viewport_size();
-            let mut profile = self.canvas_mode.profile(&preset.theme);
-            profile.scene.compact_zoom = None;
-            profile.scene.overview_zoom = None;
-            profile.scene.include_unmeasured_offscreen = true;
+            let profile = self.canvas_mode.measurement_profile(&preset.theme);
             let mut engine = canvas.engine_mut();
             crate::model::shared::reset_theme(&mut engine, store, profile);
             let mount = engine.begin_frame(store, size);
@@ -1303,7 +1291,7 @@ impl StudyCanvasWorkspace {
                             .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(title_col)
-                            .child("Spatial Knowledge Engines (v1)"),
+                            .child("Spatial Knowledge Engines"),
                     ),
             )
             // Scrollable passages list
