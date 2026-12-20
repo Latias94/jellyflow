@@ -436,7 +436,36 @@ pub struct InteractionPresentation {
     pub cursor: CursorHint,
 }
 
+impl super::DropIntent {
+    /// Use the pointer fallback for intents that only identify a topology change.
+    #[must_use]
+    pub const fn canvas_position(self, fallback: CanvasPoint) -> CanvasPoint {
+        match self {
+            Self::Canvas { pos } | Self::DetachBranch { pos } => pos,
+            Self::SpliceEdge { canvas_pos, .. } => canvas_pos,
+            Self::InsideContainer { .. }
+            | Self::AsChild { .. }
+            | Self::InsertSibling { .. }
+            | Self::MergeInto { .. } => fallback,
+        }
+    }
+}
+
 impl InteractionPresentation {
+    #[must_use]
+    pub fn is_edge_marked_for_cut(&self, edge: crate::ViewEdgeId) -> bool {
+        match edge {
+            crate::ViewEdgeId::Authored(id) => self.cut_edges.contains(&id),
+            crate::ViewEdgeId::Structural(child) => self.cut_structural_branches.contains(&child),
+        }
+    }
+
+    #[must_use]
+    pub fn is_edge_splice_target(&self, edge: crate::ViewEdgeId) -> bool {
+        matches!(self.drop_preview.map(|p| p.intent), Some(super::DropIntent::SpliceEdge { edge: id, .. })
+            if edge == crate::ViewEdgeId::Authored(id))
+    }
+
     /// Returns the hovered foreground adornment slot for `node`, if any.
     #[must_use]
     pub fn hovered_adornment_slot(&self, node: NodeId) -> Option<u32> {

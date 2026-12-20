@@ -21,7 +21,30 @@ use crate::{
 };
 
 pub(crate) use self::frame::minimap_panel;
-pub use self::frame::{FramePlan, MountPlan, NodeMeasurement, PortMeasurement};
+pub use self::frame::{
+    FramePlan, MountPlan, NodeMeasurement, PortMeasurement, resolve_minimap_panel_rect,
+};
+
+/// Insertion points for host painting, from back to front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CanvasPaintLayer {
+    CanvasBackdrop,
+    BelowNodes,
+    AboveNodes,
+    AboveChrome,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MiniMapPlacement {
+    Hidden,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
 pub(crate) use self::hit::project_rect;
 pub use self::hit::{
     AdornmentPlacement, FrameHits, HitPlan, HitTarget, NodeConnectHandleItem, OverlayId,
@@ -418,6 +441,11 @@ pub struct SummaryBracketPaintItem {
 }
 
 impl SummaryBracketPaintItem {
+    #[must_use]
+    pub const fn is_elevated(&self) -> bool {
+        self.selected || self.hovered || matches!(self.emphasis, NodeEmphasis::Highlighted)
+    }
+
     pub fn new(summary_node: NodeId, parent: NodeId, side: HandlePosition, path: EdgePath) -> Self {
         Self {
             summary_node,

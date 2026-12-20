@@ -136,6 +136,8 @@ pub enum ExternalDragInput {
     },
     Move(PointerSample),
     Drop(PointerSample),
+    /// Clear the canvas preview while the host keeps the drag resumable.
+    Leave,
     Cancel,
 }
 
@@ -468,9 +470,20 @@ pub enum FocusEffect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ContextMenuRequest {
+    pub document: Option<crate::DocumentKey>,
+    pub revisions: Option<crate::GraphRevisions>,
     pub target: HitTarget,
     pub canvas_pos: CanvasPoint,
     pub view_pos: ViewPoint,
+}
+
+impl ContextMenuRequest {
+    /// Unrelated revisions are allowed while the original target still exists.
+    #[must_use]
+    pub fn is_valid_for<S: crate::GraphSource + ?Sized>(&self, source: &S) -> bool {
+        self.document.is_none_or(|key| key == source.document_key())
+            && self.target.exists_in(source)
+    }
 }
 
 /// Native effects, events, and the authoritative commit result for one input dispatch.

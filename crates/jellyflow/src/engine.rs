@@ -127,6 +127,7 @@ pub struct CanvasEngine {
     animator: ViewportAnimator,
     motion_origin: crate::ChangeOrigin,
     viewport_history: ViewportHistory,
+    camera_preview_start: Option<crate::ViewportTransform>,
     layout_animator: LayoutAnimator,
     preview_animator: LayoutAnimator,
     preview_slot: Option<crate::DropPreview>,
@@ -187,6 +188,7 @@ impl CanvasEngine {
             animator: ViewportAnimator::default(),
             motion_origin: crate::ChangeOrigin::Programmatic,
             viewport_history: ViewportHistory::default(),
+            camera_preview_start: None,
             layout_animator: LayoutAnimator::default(),
             preview_animator: LayoutAnimator::default(),
             preview_slot: None,
@@ -232,6 +234,22 @@ impl CanvasEngine {
                 .set_min_measured_port_hit_size(scene.min_measured_port_hit_size_px);
             self.invalidate_frame();
         }
+    }
+
+    /// Rebuild transient scene and gesture state for a new profile. The next sync
+    /// rebuilds geometry using the retained document-local view state.
+    pub fn reset_profile_preserving_view(&mut self, profile: CanvasProfile) {
+        let mut fresh = Self::new(profile);
+        fresh.document = self.document;
+        fresh.viewport_size = self.viewport_size;
+        fresh.frame_rev = self.frame_rev;
+        fresh.controller.tool_mode = self.tool_mode();
+        fresh.view.inherit_state(&mut self.view);
+        fresh.view.viewport = profile
+            .camera
+            .constrain(self.viewport())
+            .unwrap_or(fresh.viewport());
+        *self = fresh;
     }
 
     pub fn set_profile(&mut self, profile: CanvasProfile) -> CanvasEffects {
@@ -402,6 +420,7 @@ impl CanvasEngine {
             self.layout_animator.clear();
             self.preview_animator.clear();
             self.viewport_history.clear();
+            self.camera_preview_start = None;
             self.edit = None;
             self.space_held = false;
             self.overlays.clear();
@@ -634,6 +653,7 @@ impl CanvasEngine {
         self.animator.cancel();
         self.layout_animator.clear();
         self.viewport_history.clear();
+        self.camera_preview_start = None;
         state.viewport = self
             .profile()
             .camera

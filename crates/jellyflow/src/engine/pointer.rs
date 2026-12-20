@@ -175,7 +175,7 @@ impl CanvasEngine {
                     ..CanvasEffects::default()
                 }
             } else {
-                self.context_menu(hit, sample.view_pos)
+                self.context_menu(target, hit, sample.view_pos)
             }
         } else if is_pan || (primary && tool == ToolMode::Lasso) {
             self.cancel_gesture();
@@ -565,7 +565,7 @@ impl CanvasEngine {
                     self.release_machine(target, sample, ctx)
                 } else {
                     let hit = self.input_hit(target, start.view_pos, ctx).0;
-                    (self.context_menu(hit, start.view_pos), false)
+                    (self.context_menu(target, hit, start.view_pos), false)
                 }
             }
             HeldPointer::Branch {
@@ -739,13 +739,20 @@ impl CanvasEngine {
         }
     }
 
-    fn context_menu(&self, target: HitTarget, view_pos: ViewPoint) -> CanvasEffects {
+    fn context_menu<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        target: HitTarget,
+        view_pos: ViewPoint,
+    ) -> CanvasEffects {
         let Some(canvas_pos) = view_pos.to_canvas_point(self.viewport()) else {
             return CanvasEffects::default();
         };
         CanvasEffects {
             consumed: true,
             events: vec![CanvasEvent::ContextMenuRequested(ContextMenuRequest {
+                document: Some(source.document_key()),
+                revisions: source.revisions(),
                 target,
                 canvas_pos,
                 view_pos,

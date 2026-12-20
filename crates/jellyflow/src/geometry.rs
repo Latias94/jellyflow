@@ -538,6 +538,35 @@ pub struct ViewRect {
 }
 
 impl ViewRect {
+    /// Clamp the child origin independently on each axis, preserving its size.
+    /// An oversized child aligns to the near inset on the affected axis.
+    #[must_use]
+    pub fn clamp_child(self, desired: ViewRect, margin_px: f32) -> ViewRect {
+        let margin = margin_px.max(0.0);
+        let clamp = |pos: f32, start: f32, extent: f32, child: f32| {
+            let min = start + margin;
+            let max = start + extent - margin - child;
+            pos.max(min).min(max.max(min))
+        };
+        ViewRect::new(
+            ViewPoint::new(
+                clamp(
+                    desired.origin.x,
+                    self.origin.x,
+                    self.size.width,
+                    desired.size.width,
+                ),
+                clamp(
+                    desired.origin.y,
+                    self.origin.y,
+                    self.size.height,
+                    desired.size.height,
+                ),
+            ),
+            desired.size,
+        )
+    }
+
     #[must_use]
     pub const fn new(origin: ViewPoint, size: ViewSize) -> Self {
         Self { origin, size }

@@ -61,6 +61,29 @@ pub enum HitTarget {
     Background,
 }
 
+impl HitTarget {
+    /// Check document membership for graph targets. Host overlays are view-local.
+    #[must_use]
+    pub fn exists_in<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        match *self {
+            Self::Background | Self::Occluder | Self::MiniMap | Self::Overlay(_) => true,
+            Self::Node(id)
+            | Self::Resize(id, _)
+            | Self::Connect(id, _)
+            | Self::NodeAdornment(id, _)
+            | Self::DropBadge(id, _) => source.node(id).is_some(),
+            Self::Port(id) => source
+                .port(id)
+                .is_some_and(|port| source.node(port.node).is_some()),
+            Self::Edge(id) | Self::Bend(id) | Self::Reconnect(id, _) => source.edge(id).is_some(),
+            Self::StructuralBranch(child) => source
+                .node(child)
+                .and_then(|node| node.branch_parent)
+                .is_some(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OverlayHit {
     id: OverlayId,

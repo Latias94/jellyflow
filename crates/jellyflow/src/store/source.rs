@@ -217,6 +217,20 @@ impl<N, E, P> GraphSource for Graph<N, E, P> {
         None
     }
 
+    fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    fn for_each_port(&self, f: &mut dyn FnMut(PortFacts<'_>)) {
+        for port in self.ports.values() {
+            f(port_to_facts(port));
+        }
+    }
+
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
         self.nodes.get(&id).map(node_to_facts)
     }
@@ -265,6 +279,20 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
 
     fn policy(&self) -> GraphPolicy {
         self.policy
+    }
+
+    fn node_count(&self) -> usize {
+        self.graph.nodes.len()
+    }
+
+    fn edge_count(&self) -> usize {
+        self.graph.edges.len()
+    }
+
+    fn for_each_port(&self, f: &mut dyn FnMut(PortFacts<'_>)) {
+        for port in self.graph.ports.values() {
+            f(port_to_facts(port));
+        }
     }
 
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
@@ -350,74 +378,12 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
     }
 }
 
-impl<N, E, P> GraphSource for TransactionSource<'_, N, E, P> {
-    fn index_capabilities(&self) -> GraphIndexCapabilities {
-        self.store.index_capabilities()
+crate::delegate_graph_source!(
+    impl<N, E, P> for TransactionSource<'_, N, E, P> => |this| this.store;
+    overrides {
+        fn revisions(&self) -> Option<GraphRevisions> { None }
     }
-
-    fn instance_id(&self) -> Option<u64> {
-        self.store.instance_id()
-    }
-    fn source_id(&self) -> GraphId {
-        self.store.source_id()
-    }
-
-    fn revisions(&self) -> Option<GraphRevisions> {
-        None
-    }
-
-    fn policy(&self) -> GraphPolicy {
-        self.store.policy()
-    }
-
-    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
-        self.store.node(id)
-    }
-
-    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
-        self.store.for_each_node(f)
-    }
-
-    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
-        self.store.port(id)
-    }
-
-    fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
-        self.store.for_each_node_port(node, f)
-    }
-
-    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
-        self.store.edge(id)
-    }
-
-    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
-        self.store.for_each_edge(f)
-    }
-
-    fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {
-        self.store.for_each_port_edge(port, f)
-    }
-
-    fn for_each_node_edge(&self, node: NodeId, f: &mut dyn FnMut(EdgeId)) {
-        self.store.for_each_node_edge(node, f)
-    }
-
-    fn for_each_branch_summary_child(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
-        self.store.for_each_branch_summary_child(key, f)
-    }
-
-    fn for_each_summary_for_target(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
-        self.store.for_each_summary_for_target(key, f)
-    }
-
-    fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
-        self.store.for_each_branch_child(parent, f)
-    }
-
-    fn for_each_container_child(&self, container: NodeId, f: &mut dyn FnMut(NodeId)) {
-        self.store.for_each_container_child(container, f)
-    }
-}
+);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct GraphIndex {
@@ -572,82 +538,19 @@ impl GraphIndex {
     }
 }
 
-impl<S: GraphSource> GraphSource for super::ReadOnly<S> {
-    fn is_port_connected(&self, port: PortId) -> bool {
-        self.0.is_port_connected(port)
-    }
-    fn index_capabilities(&self) -> GraphIndexCapabilities {
-        self.0.index_capabilities()
-    }
-
-    fn instance_id(&self) -> Option<u64> {
-        self.0.instance_id()
-    }
-    fn source_id(&self) -> GraphId {
-        self.0.source_id()
-    }
-
-    fn revisions(&self) -> Option<GraphRevisions> {
-        self.0.revisions()
-    }
-
-    fn policy(&self) -> GraphPolicy {
-        GraphPolicy {
-            read_only: true,
-            replace_on_single_capacity: false,
-            default_draggable: false,
-            default_deletable: false,
-            default_resizable: false,
-            default_reconnectable: crate::EdgeReconnectable::None,
-            ..self.0.policy()
+crate::delegate_graph_source!(
+    impl<S: GraphSource> for super::ReadOnly<S> => |this| &this.0;
+    overrides {
+        fn policy(&self) -> GraphPolicy {
+            GraphPolicy {
+                read_only: true,
+                replace_on_single_capacity: false,
+                default_draggable: false,
+                default_deletable: false,
+                default_resizable: false,
+                default_reconnectable: crate::EdgeReconnectable::None,
+                ..self.0.policy()
+            }
         }
     }
-
-    fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
-        self.0.node(id)
-    }
-
-    fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
-        self.0.for_each_node(f)
-    }
-
-    fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
-        self.0.port(id)
-    }
-
-    fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
-        self.0.for_each_node_port(node, f)
-    }
-
-    fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
-        self.0.edge(id)
-    }
-
-    fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>)) {
-        self.0.for_each_edge(f)
-    }
-
-    fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {
-        self.0.for_each_port_edge(port, f)
-    }
-
-    fn for_each_node_edge(&self, node: NodeId, f: &mut dyn FnMut(EdgeId)) {
-        self.0.for_each_node_edge(node, f)
-    }
-
-    fn for_each_branch_summary_child(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
-        self.0.for_each_branch_summary_child(key, f)
-    }
-
-    fn for_each_summary_for_target(&self, key: NodeId, f: &mut dyn FnMut(NodeId)) {
-        self.0.for_each_summary_for_target(key, f)
-    }
-
-    fn for_each_branch_child(&self, parent: Option<NodeId>, f: &mut dyn FnMut(NodeId)) {
-        self.0.for_each_branch_child(parent, f)
-    }
-
-    fn for_each_container_child(&self, container: NodeId, f: &mut dyn FnMut(NodeId)) {
-        self.0.for_each_container_child(container, f)
-    }
-}
+);

@@ -130,6 +130,8 @@ pub struct EdgeFacts<'a> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GraphIndexCapabilities {
     pub node_edges: bool,
+    pub node_ports: bool,
+    pub port_edges: bool,
     pub branch_children: bool,
     pub branch_summaries: bool,
     pub container_children: bool,
@@ -138,12 +140,16 @@ pub struct GraphIndexCapabilities {
 impl GraphIndexCapabilities {
     pub const NONE: Self = Self {
         node_edges: false,
+        node_ports: false,
+        port_edges: false,
         branch_children: false,
         branch_summaries: false,
         container_children: false,
     };
     pub const ALL: Self = Self {
         node_edges: true,
+        node_ports: true,
+        port_edges: true,
         branch_children: true,
         branch_summaries: true,
         container_children: true,
@@ -183,6 +189,21 @@ pub trait GraphSource {
     fn policy(&self) -> GraphPolicy {
         GraphPolicy::default()
     }
+
+    fn node_count(&self) -> usize {
+        let mut count = 0;
+        self.for_each_node(&mut |_| count += 1);
+        count
+    }
+
+    fn edge_count(&self) -> usize {
+        let mut count = 0;
+        self.for_each_edge(&mut |_| count += 1);
+        count
+    }
+
+    /// Visit every port once, including disconnected ports.
+    fn for_each_port(&self, _f: &mut dyn FnMut(PortFacts<'_>)) {}
 
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>>;
     fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>));
@@ -907,4 +928,145 @@ impl<S: GraphSource> GraphCommandTarget for ReadOnly<S> {
     fn apply_change_batch(&mut self, _: &ChangeBatch) -> ApplyOutcome {
         ApplyOutcome::Rejected(CommitError::ReadOnly)
     }
+}
+
+/// Delegate all graph reads to a borrowed source. The optional overrides replace
+/// individual methods, including methods with trait defaults.
+///
+/// ```
+/// use jellyflow::{delegate_graph_source, GraphSource, GraphPolicy};
+/// struct Wrapper<S: ?Sized>(S);
+/// delegate_graph_source!(
+///     impl<S: GraphSource + ?Sized> for Wrapper<S> => |this| &this.0;
+///     overrides {
+///         fn policy(&self) -> GraphPolicy {
+///             let mut policy = self.0.policy();
+///             policy.read_only = true;
+///             policy
+///         }
+///     }
+/// );
+/// ```
+#[macro_export]
+macro_rules! delegate_graph_source {
+    (impl $($header:tt)*) => {
+        $crate::__delegate_graph!(@head GraphSource [] $($header)*);
+    };
+}
+
+/// Delegate commands to a field. The macro borrows the field mutably for writes
+/// and immutably for queries. Implement GraphSource for the wrapper as well.
+///
+/// ```
+/// use jellyflow::{delegate_graph_source, delegate_graph_command_target, GraphCommandTarget, GraphStore};
+/// struct Host<T>(T);
+/// delegate_graph_source!(impl<T> for Host<T> where T: GraphCommandTarget => |this| &this.0;);
+/// delegate_graph_command_target!(
+///     impl<T> for Host<T> where T: GraphCommandTarget => |this| &mut this.0;
+///     overrides { fn undo(&mut self) -> bool { false } }
+/// );
+/// struct Concrete(GraphStore);
+/// delegate_graph_source!(impl for Concrete => |this| &this.0;);
+/// delegate_graph_command_target!(impl for Concrete => |this| &mut this.0;);
+/// ```
+#[macro_export]
+macro_rules! delegate_graph_command_target {
+    (impl $($header:tt)*) => {
+        $crate::__delegate_graph!(@head GraphCommandTarget [] $($header)*);
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __delegate_graph {
+    // Preserve the impl generics and where clause as tokens, including nested bounds.
+    (@head $tr:ident [$($generics:tt)*] for < $($tail:tt)*) => {
+        $crate::__delegate_graph!(@head $tr [$($generics)* for <] $($tail)*);
+    };
+    (@head $tr:ident [$($generics:tt)*] for $($tail:tt)*) => {
+        $crate::__delegate_graph!(@tail $tr [impl $($generics)* $crate::$tr for] $($tail)*);
+    };
+    (@head $tr:ident [$($generics:tt)*] $next:tt $($tail:tt)*) => {
+        $crate::__delegate_graph!(@head $tr [$($generics)* $next] $($tail)*);
+    };
+    (@tail GraphCommandTarget $header:tt => |$this:ident| &mut $field:expr; $($rest:tt)*) => {
+        $crate::__delegate_graph!(@impl GraphCommandTarget $header $this [$field] $($rest)*);
+    };
+    (@tail $tr:ident $header:tt => |$this:ident| $expr:expr; $($rest:tt)*) => {
+        $crate::__delegate_graph!(@impl $tr $header $this [$expr] $($rest)*);
+    };
+    (@tail $tr:ident [$($header:tt)*] $next:tt $($tail:tt)*) => {
+        $crate::__delegate_graph!(@tail $tr [$($header)* $next] $($tail)*);
+    };
+    (@impl $tr:ident [$($header:tt)*] $this:ident $expr:tt
+        $(overrides { $( $(#[$attr:meta])* fn $name:ident $args:tt $(-> $ret:ty)? $body:block )* })?
+    ) => {
+        // Scope the name filter to this impl so wrappers can coexist in one module.
+        const _: () = {
+            macro_rules! forward_if_needed {
+                $($(($name, $ignored:item) => {};)*)?
+                ($other:ident, $method:item) => { $method };
+            }
+            $($header)* {
+                $($( $(#[$attr])* fn $name $args $(-> $ret)? $body )*)?
+                $crate::__delegate_graph!(@methods $tr forward_if_needed $this $expr);
+            }
+        };
+    };
+    (@methods GraphSource $emit:ident $this:ident [$source:expr]) => {
+        $crate::__delegate_graph!(@forward GraphSource $emit $this [$source]
+            index_capabilities(&) -> $crate::GraphIndexCapabilities;
+            source_id(&) -> $crate::GraphId;
+            instance_id(&) -> Option<u64>;
+            document_key(&) -> $crate::DocumentKey;
+            revisions(&) -> Option<$crate::GraphRevisions>;
+            policy(&) -> $crate::GraphPolicy;
+            node_count(&) -> usize;
+            edge_count(&) -> usize;
+            node(&, id: $crate::NodeId) -> Option<$crate::NodeFacts<'_>>;
+            edge(&, id: $crate::EdgeId) -> Option<$crate::EdgeFacts<'_>>;
+            port(&, id: $crate::PortId) -> Option<$crate::PortFacts<'_>>;
+            for_each_node(&, f: &mut dyn FnMut($crate::NodeFacts<'_>));
+            for_each_edge(&, f: &mut dyn FnMut($crate::EdgeFacts<'_>));
+            for_each_port(&, f: &mut dyn FnMut($crate::PortFacts<'_>));
+            for_each_node_port(&, node: $crate::NodeId, f: &mut dyn FnMut($crate::PortFacts<'_>));
+            for_each_node_edge(&, node: $crate::NodeId, f: &mut dyn FnMut($crate::EdgeId));
+            for_each_port_edge(&, port: $crate::PortId, f: &mut dyn FnMut($crate::EdgeId));
+            is_port_connected(&, port: $crate::PortId) -> bool;
+            for_each_branch_child(&, parent: Option<$crate::NodeId>, f: &mut dyn FnMut($crate::NodeId));
+            for_each_branch_summary_child(&, key: $crate::NodeId, f: &mut dyn FnMut($crate::NodeId));
+            for_each_summary_for_target(&, key: $crate::NodeId, f: &mut dyn FnMut($crate::NodeId));
+            for_each_container_child(&, container: $crate::NodeId, f: &mut dyn FnMut($crate::NodeId));
+        );
+    };
+    (@methods GraphCommandTarget $emit:ident $this:ident [$field:expr]) => {
+        $crate::__delegate_graph!(@forward GraphCommandTarget $emit $this [$field]
+            validate_custom_connection(&, source: $crate::ConnectionEndpoint,
+                target: $crate::ConnectionEndpoint, kind: $crate::EdgeKind) -> Result<(), String>;
+            apply_change_batch(&mut, batch: &$crate::ChangeBatch) -> $crate::ApplyOutcome;
+            undo(&mut) -> bool;
+            redo(&mut) -> bool;
+            has_graph_clipboard(&) -> bool;
+            pasted_nodes_have_ports(&, nodes: &[$crate::NodeId]) -> bool;
+            paste_is_insert_only(&) -> bool;
+            cut_selection(&mut, batch: &$crate::ChangeBatch) -> $crate::ApplyOutcome;
+            copy_selection(&mut, nodes: &[$crate::NodeId]) -> bool;
+            paste_clipboard(&mut, step: $crate::CanvasPoint) -> $crate::PasteOutcome;
+            duplicate_selection(&mut, nodes: &[$crate::NodeId], offset: $crate::CanvasPoint)
+                -> Option<(Vec<$crate::NodeId>, Vec<$crate::EdgeId>)>;
+            duplicate_selection_outcome(&mut, nodes: &[$crate::NodeId], offset: $crate::CanvasPoint) -> $crate::PasteOutcome;
+        );
+    };
+    (@forward $tr:ident $emit:ident $this:ident [$expr:expr]
+        $($name:ident (& $($mutable:ident)? $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*
+    ) => {
+        $(
+            $emit!($name, fn $name(& $($mutable)? self $(, $arg: $ty)*) $(-> $ret)? {
+                let $this = self;
+                $crate::$tr::$name($crate::__delegate_graph!(@borrow $tr [$expr] $($mutable)?) $(, $arg)*)
+            });
+        )*
+    };
+    (@borrow GraphSource [$expr:expr]) => { $expr };
+    (@borrow GraphCommandTarget [$field:expr] $($mutable:ident)?) => { & $($mutable)? $field };
 }

@@ -465,6 +465,18 @@ impl CanvasView {
         geometry::node_rect_from_facts(node, size)
     }
 
+    /// Move the document-local state into a cold view. Retain identity for the
+    /// next document switch, but force the indexes to be populated on first sync.
+    pub(crate) fn inherit_state(&mut self, previous: &mut Self) {
+        self.last_sync = previous.last_sync.map(|(key, _)| (key, None));
+        self.selection = std::mem::take(&mut previous.selection);
+        self.draw_order = std::mem::take(&mut previous.draw_order);
+        self.fold_overrides = std::mem::take(&mut previous.fold_overrides);
+        self.focus_root = previous.focus_root;
+        self.bookmarks = std::mem::take(&mut previous.bookmarks);
+        self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
+    }
+
     /// Exports sanitized persistent view state.
     #[must_use]
     pub fn save_state(&self) -> ViewState {
