@@ -1,6 +1,6 @@
 use jellyflow::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CursorHint, DropCommitOutcome,
-    DropIntent, DropPreview, ExternalDragInput, FocusEffect, GraphCommandTarget, GraphId,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CursorHint, DocumentKey,
+    DropCommitOutcome, DropIntent, DropPreview, ExternalDragInput, FocusEffect, GraphCommandTarget,
     InputContext, ModifiersState, PinchSample, PointerButton, PointerCaptureEffect, PointerSample,
     ViewDelta, ViewPoint, WheelSample,
 };
@@ -8,7 +8,7 @@ use jellyflow::{
 use crate::ExternalDragPayload;
 use crate::backend::*;
 
-use super::{ActiveExternalDrag, FlowCanvas, FlowCanvasEvent};
+use super::{ActiveExternalDrag, CancelledImperativeDrag, FlowCanvas, FlowCanvasEvent};
 
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn dispatch_input(
@@ -17,6 +17,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         context: InputContext,
         cx: &mut Context<Self>,
     ) -> CanvasEffects {
+        self.sync_document(cx);
         self.sync_reduce_motion(cx);
         self.sync_minimap();
         let mut engine = self.engine.borrow_mut();
@@ -126,7 +127,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.publish_effects_with_settle(effects, debounce_viewport_settle, cx);
     }
 
-    fn forward(
+    pub(super) fn forward(
         &mut self,
         input: CanvasInput,
         context: InputContext,
@@ -523,6 +524,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<DropPreview> {
+        self.sync_document(cx);
+        // Blur notifications run on the next draw. A host can release before that draw.
+        if self
+            .active_external_drag
+            .as_ref()
+            .is_some_and(|drag| !drag.native_drag && drag.id == payload.id && drag.started_focused)
+            && !self.focus_handle.is_focused(window)
+        {
+            self.cancel_external_drag(window, cx);
+        }
+        if let Some(cancelled) = &mut self.cancelled_imperative_drag
+            && cancelled.id == payload.id
+        {
+            cancelled.awaiting_release = false;
+            return None;
+        }
         self.commit_external_drop_at(&payload, window_pos, modifiers, window, cx)
     }
 
@@ -552,12 +569,21 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<DropPreview> {
-        let document = self.source.read(cx).source_id();
-        self.sync_external_drag_document(document);
-        if self.suppressed_external_drag_id.as_deref() == Some(payload_id) {
-            return None;
+        let document = self.sync_document(cx);
+        if native_drag {
+            if self.suppressed_external_drag_id.as_deref() == Some(payload_id) {
+                return None;
+            }
+            self.suppressed_external_drag_id = None;
+        } else if let Some(cancelled) = &self.cancelled_imperative_drag
+            && cancelled.id == payload_id
+        {
+            // A reload blocks even re-entry until the host delivers the old release.
+            if cancelled.awaiting_release {
+                return None;
+            }
+            self.cancelled_imperative_drag = None;
         }
-        self.suppressed_external_drag_id = None;
         if !self.viewport_bounds.get().contains(&window_pos) {
             self.pause_external_drag(window, cx);
             return None;
@@ -573,6 +599,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 id: payload_id.clone(),
                 document,
                 inside_viewport: true,
+                started_focused: self.focus_handle.is_focused(window),
                 native_drag,
             });
             ExternalDragInput::Enter { payload_id, sample }
@@ -586,27 +613,37 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.drop_preview(cx)
     }
 
-    pub(super) fn sync_external_drag_document(&mut self, document: GraphId) {
+    pub(super) fn sync_external_drag_document(&mut self, document: DocumentKey) {
         if self
             .active_external_drag
             .as_ref()
             .is_some_and(|active| active.document != document)
         {
-            self.suppress_external_drag();
+            self.block_external_drag(true);
         }
     }
 
     pub(super) fn suppress_external_drag(&mut self) -> bool {
+        self.block_external_drag(false)
+    }
+
+    fn block_external_drag(&mut self, awaiting_release: bool) -> bool {
         let Some(active) = self.active_external_drag.take() else {
             return false;
         };
         if active.native_drag {
             self.suppressed_external_drag_id = Some(active.id);
+        } else {
+            self.cancelled_imperative_drag = Some(CancelledImperativeDrag {
+                id: active.id,
+                awaiting_release,
+            });
         }
         true
     }
 
     /// Cancels any active native or imperative external drag session and clears its preview.
+    /// A cancelled imperative payload needs a fresh update before it can be committed.
     pub fn cancel_external_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.pause_external_drag(window, cx);
         self.suppress_external_drag()
@@ -646,6 +683,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_document(cx);
+        if self.suppressed_external_drag_id.take().as_deref() == Some(payload.id.as_str()) {
+            return;
+        }
         let _ = self.commit_external_drop_at(
             payload,
             window.mouse_position(),
@@ -663,11 +704,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<DropPreview> {
-        let document = self.source.read(cx).source_id();
-        self.sync_external_drag_document(document);
-        if self.suppressed_external_drag_id.take().as_deref() == Some(payload.id.as_str()) {
-            return None;
-        }
         if !self.viewport_bounds.get().contains(&pos) {
             self.cancel_external_drag(window, cx);
             return None;

@@ -84,6 +84,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn save_bookmark(&mut self, name: impl Into<String>, cx: &mut Context<Self>) {
+        self.sync_document(cx);
+        self.engine.borrow_mut().sync(self.source.read(cx));
         let name = name.into();
         self.bookmarks
             .insert(name.clone(), self.engine.borrow().capture_bookmark(name));
@@ -111,17 +113,30 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) -> bool {
         self.sync_reduce_motion(cx);
+        self.sync_document(cx);
         let Some(bookmark) = self.bookmark(name).cloned() else {
             return false;
         };
-        let root = bookmark
+        let source = self.source.read(cx);
+        if bookmark
             .focus_root
-            .filter(|&node| self.source.read(cx).node(node).is_some());
-        self.set_focus_root(root, false, window, cx);
+            .is_some_and(|root| source.node(root).is_none())
+        {
+            return false;
+        }
+        let before = self.engine.borrow().view().focus_root();
         let effects = self
             .engine
             .borrow_mut()
-            .navigate_to(bookmark.viewport, transition);
+            .restore_bookmark(source, &bookmark, transition);
+        let root = self.engine.borrow().view().focus_root();
+        if before != root {
+            self.suppress_external_drag();
+            cx.emit(FlowCanvasEvent::Engine(CanvasEvent::FocusRootChanged {
+                root,
+                origin: ChangeOrigin::Programmatic,
+            }));
+        }
         self.apply_effects(effects, window, cx);
         true
     }

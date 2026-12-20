@@ -314,6 +314,7 @@ fn tracked_ports_flush_distinct_vertical_anchors_before_phase_b(cx: &mut TestApp
 }
 
 struct RejectingStore {
+    port_scans: Cell<usize>,
     inner: GraphStore<String, (), ()>,
 }
 
@@ -340,6 +341,7 @@ impl GraphSource for RejectingStore {
         self.inner.port(id)
     }
     fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
+        self.port_scans.set(self.port_scans.get() + 1);
         self.inner.for_each_node_port(node, f);
     }
     fn for_each_node_edge(&self, node: NodeId, f: &mut dyn FnMut(jellyflow::EdgeId)) {
@@ -351,6 +353,15 @@ impl GraphSource for RejectingStore {
 }
 
 impl GraphCommandTarget for RejectingStore {
+    // A legacy custom target may support clipboard commands without an availability hint.
+    fn copy_selection(&mut self, nodes: &[NodeId]) -> bool {
+        self.inner.copy_to_clipboard(nodes.iter().copied())
+    }
+
+    fn paste_clipboard(&mut self, step: CanvasPoint) -> jellyflow::PasteOutcome {
+        self.inner.paste_from_clipboard(step)
+    }
+
     fn apply_change_batch(&mut self, _batch: &ChangeBatch) -> ApplyOutcome {
         ApplyOutcome::Rejected(CommitError::Store("read-only document".into()))
     }
@@ -364,6 +375,7 @@ fn controlled_source_rejection_emits_mutation_rejected_not_graph_mutated(cx: &mu
             .with_sizing(NodeSizing::fixed(160.0, 80.0)),
     );
     let store = cx.new(|_| RejectingStore {
+        port_scans: Cell::new(0),
         inner: GraphStore::new(graph),
     });
     let renderer = node_renderer(|_src: &Entity<RejectingStore>, _ctx, _, _| div().size_full());
@@ -837,7 +849,13 @@ fn native_external_drop_cannot_reenter_after_document_swap(cx: &mut TestAppConte
             .drop_preview
             .is_some()
     };
-    for (leave_before_swap, move_after_swap) in [(false, false), (false, true), (true, true)] {
+    for (reload, leave_before_swap, move_after_swap) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
         vcx.refresh().unwrap();
         begin_native_excerpt_drag(&mut vcx);
         vcx.simulate_mouse_move(position, Some(MouseButton::Left), Modifiers::default());
@@ -856,10 +874,17 @@ fn native_external_drop_cannot_reenter_after_document_swap(cx: &mut TestAppConte
             Node::new("other document", CanvasPoint::new(100.0, 100.0), ())
                 .with_sizing(NodeSizing::fixed(140.0, 90.0)),
         );
+        if reload {
+            document.id = vcx.read(|cx| store.read(cx).graph().id);
+        }
         let expected = document.clone();
         vcx.update(|_, cx| {
             store.update(cx, |store, cx| {
-                *store = GraphStore::new(document);
+                if reload {
+                    store.reload_graph(document).unwrap();
+                } else {
+                    *store = GraphStore::new(document);
+                }
                 cx.notify();
             });
         });
@@ -2411,19 +2436,25 @@ fn viewport_settled_and_moving_signals_cover_pan_animation_wheel_debounce_and_do
         vcx.read(|cx| canvas.read(cx).viewport())
     );
 
-    // 6. Document swap cancels any pending debounce timer cleanly.
-    vcx.simulate_event(wheel);
-    assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
-    vcx.update(|_, cx| {
-        store.update(cx, |s, cx| {
-            *s = GraphStore::new(Graph::new());
-            cx.notify();
+    // Both a new ID and a fresh instance of the same document cancel pending settlement.
+    for reload in [true, false] {
+        vcx.simulate_event(wheel.clone());
+        assert!(vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+        vcx.update(|_, cx| {
+            store.update(cx, |s, cx| {
+                if reload {
+                    s.reload_graph(s.graph().clone()).unwrap();
+                } else {
+                    *s = GraphStore::new(Graph::new());
+                }
+                cx.notify();
+            });
         });
-    });
-    vcx.executor().advance_clock(Duration::from_millis(300));
-    vcx.run_until_parked();
-    assert_eq!(settled_events.borrow().len(), 3);
-    assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        assert_eq!(settled_events.borrow().len(), 3);
+        assert!(!vcx.read(|cx| canvas.read(cx).is_viewport_moving()));
+    }
 }
 
 #[gpui::test]
@@ -4458,4 +4489,236 @@ mod measured_canvas {
         });
         assert!(rejected.get());
     }
+}
+
+#[gpui::test]
+fn reload_revokes_bookmarks_copy_precedence_and_stale_selection(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(Node::new("card", CanvasPoint::new(100., 100.), ()));
+    let source = cx.new(|_| GraphStore::new(graph));
+    let (window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "reload",
+            source,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    vcx.update(|w, cx| {
+        w.focus(&canvas.read(cx).focus_handle(cx), cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("system".into()));
+        canvas.update(cx, |c, cx| {
+            let mut selection = jellyflow::Selection::default();
+            selection.nodes.insert(id);
+            assert!(c.set_selection(selection.clone(), cx));
+            assert!(!c.set_selection(selection, cx));
+            c.save_bookmark("old", cx);
+            assert!(c.copy_selection(cx));
+            c.source().update(cx, |store, cx| {
+                store.reload_graph(store.graph().clone()).unwrap();
+                assert!(store.has_clipboard());
+                cx.notify();
+            });
+            // The observer has not run yet. Even reused node IDs must be inert.
+            assert!(!c.copy_selection(cx));
+            assert!(!c.duplicate_selection(CanvasPoint::new(20., 20.), w, cx));
+            assert!(c.bookmark("old").is_none());
+        });
+    });
+    vcx.dispatch_keystroke(window, secondary_keystroke("v", false));
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len()),
+        1
+    );
+}
+
+#[gpui::test]
+fn deleted_bookmark_root_does_not_change_focus_or_camera(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(Node::new("a", CanvasPoint::default(), ()));
+    let b = graph.add_node(Node::new("b", CanvasPoint::new(600., 300.), ()));
+    let source = cx.new(|_| GraphStore::new(graph));
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "deleted-root",
+            source,
+            node_renderer(|_, _, _, _| div().size(px(100.))),
+            cx,
+        )
+    });
+    vcx.update(|w, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_focus_root(Some(a), false, w, cx);
+            c.save_bookmark("a", cx);
+            c.set_focus_root(Some(b), false, w, cx);
+            c.fit_view(20., None, w, cx);
+            let before = c.viewport();
+            c.source().update(cx, |store, cx| {
+                store.delete([a], []);
+                cx.notify();
+            });
+            c.sync_now(cx);
+            assert!(!c.goto_bookmark("a", None, w, cx));
+            assert_eq!(c.engine().view().focus_root(), Some(b));
+            assert_eq!(c.viewport(), before);
+        })
+    });
+}
+
+#[gpui::test]
+fn imperative_drag_requires_release_after_reload_and_update_after_cancel(cx: &mut TestAppContext) {
+    let source = cx.new(|_| GraphStore::new(Graph::<(), (), ()>::new()));
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "imperative-reload",
+            source,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    let pos = point(px(340.), px(245.));
+    let mods = Modifiers::default();
+    let payload = || ExternalDragPayload::new("card", "Card", "Text");
+    vcx.update(|w, cx| w.focus(&canvas.read(cx).focus_handle(cx), cx));
+    vcx.refresh().unwrap();
+    vcx.update(|w, cx| {
+        canvas.update(cx, |c, cx| {
+            assert!(c.update_external_drag("card", pos, mods, w, cx).is_some());
+        });
+        // The host can deliver the old release before GPUI's next focus notification.
+        w.blur(cx);
+        canvas.update(cx, |c, cx| {
+            assert!(
+                c.commit_external_drag(payload(), pos, mods, w, cx)
+                    .is_none()
+            );
+            assert!(c.active_external_drag_id().is_none());
+            assert!(
+                c.commit_external_drag(payload(), pos, mods, w, cx)
+                    .is_none()
+            );
+        });
+    });
+    vcx.refresh().unwrap();
+    for leave in [false, true] {
+        vcx.update(|w, cx| {
+            canvas.update(cx, |c, cx| {
+                assert!(c.update_external_drag("card", pos, mods, w, cx).is_some());
+                if leave {
+                    assert!(
+                        c.update_external_drag("card", point(px(-10.), px(245.)), mods, w, cx)
+                            .is_none()
+                    );
+                }
+                c.source().update(cx, |store, cx| {
+                    store.reload_graph(store.graph().clone()).unwrap();
+                    cx.notify();
+                });
+            })
+        });
+        vcx.refresh().unwrap();
+        vcx.update(|w, cx| {
+            canvas.update(cx, |c, cx| {
+                if leave {
+                    assert!(c.update_external_drag("card", pos, mods, w, cx).is_none());
+                }
+                assert!(
+                    c.commit_external_drag(payload(), pos, mods, w, cx)
+                        .is_none()
+                );
+                assert!(c.active_external_drag_id().is_none());
+            })
+        });
+    }
+    vcx.update(|w, cx| {
+        canvas.update(cx, |c, cx| {
+            assert!(c.update_external_drag("card", pos, mods, w, cx).is_some());
+            assert!(c.cancel_external_drag(w, cx));
+            assert!(
+                c.commit_external_drag(payload(), pos, mods, w, cx)
+                    .is_none()
+            );
+            assert!(c.update_external_drag("card", pos, mods, w, cx).is_some());
+            assert!(
+                c.commit_external_drag(payload(), pos, mods, w, cx)
+                    .is_some()
+            );
+        })
+    });
+}
+
+#[gpui::test]
+fn successful_custom_copy_takes_precedence_without_a_clipboard_hint(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let id = graph.add_node(Node::new("card", CanvasPoint::default(), String::new()));
+    let source = cx.new(|_| RejectingStore {
+        port_scans: Cell::new(0),
+        inner: GraphStore::new(graph),
+    });
+    let (window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "custom-clipboard",
+            source,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    vcx.update(|w, cx| {
+        w.focus(&canvas.read(cx).focus_handle(cx), cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("system".into()));
+        canvas.update(cx, |c, cx| {
+            c.select_node(Some(id), cx);
+            assert!(c.copy_selection(cx));
+            assert!(!c.source().read(cx).has_graph_clipboard());
+        });
+    });
+    vcx.dispatch_keystroke(window, secondary_keystroke("v", false));
+    assert_eq!(
+        vcx.read(|cx| canvas.read(cx).source().read(cx).inner.graph().nodes.len()),
+        2
+    );
+}
+
+#[gpui::test]
+fn unindexed_measurements_do_not_scan_the_port_table_per_card(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let mut ports = std::collections::BTreeMap::new();
+    for i in 0..6 {
+        let id = graph.add_node(
+            Node::new(
+                "card",
+                CanvasPoint::new(30., 20. + i as f32 * 80.),
+                String::new(),
+            )
+            .with_sizing(NodeSizing::fixed(150., 60.)),
+        );
+        ports.insert(id, graph.add_port(Port::new(id, "out", PortDirection::Out)));
+    }
+    let first = *ports.values().next().unwrap();
+    let source = cx.new(|_| {
+        jellyflow::ReadOnly::new(RejectingStore {
+            port_scans: Cell::new(0),
+            inner: GraphStore::new(graph),
+        })
+    });
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "unindexed",
+            source,
+            node_renderer(move |_, ctx, _, _| {
+                div().size_full().child(ctx.track_port(
+                    ports[&ctx.id()],
+                    HandlePosition::Right,
+                    div().size(px(8.)),
+                ))
+            }),
+            cx,
+        )
+    });
+    vcx.refresh().unwrap();
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        assert!(c.engine().view().port_geometry(first).is_some());
+        assert_eq!(c.source().read(cx).0.port_scans.get(), 0);
+    });
 }

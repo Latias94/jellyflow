@@ -3,9 +3,9 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use jellyflow::{
-    AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeId, FrameHits,
-    FramePlan, GraphCommandTarget, MeasuredPort, NodeEmphasis, NodeId, NodeLayer, NodeLayoutItem,
-    NodeMeasurement, OverlayId, PortGeometry, PortMeasurement, ViewPoint, ViewRect, ViewSize,
+    AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, EdgeId, FrameHits, FramePlan,
+    GraphCommandTarget, MeasuredPort, NodeEmphasis, NodeId, NodeLayer, NodeLayoutItem,
+    NodeMeasurement, OverlayId, PortMeasurement, ViewPoint, ViewRect, ViewSize,
 };
 use rustc_hash::FxHashMap;
 
@@ -63,6 +63,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                     }
                 }));
         }
+        self.sync_document(cx);
         self.sync_reduce_motion(cx);
         self.ensure_tick_scheduled(window, cx);
 
@@ -85,6 +86,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             viewport_bounds: self.viewport_bounds.clone(),
             last_viewport_size: self.last_viewport_size.clone(),
             mounted_nodes: self.mounted_nodes.clone(),
+            measured_ports: self.measured_ports.clone(),
             edge_anim_scheduled: self.edge_anim_scheduled.clone(),
             edge_anim_phase: self.edge_anim_phase.clone(),
             last_edge_anim_at: self.last_edge_anim_at.clone(),
@@ -146,6 +148,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     last_viewport_size: Rc<Cell<ViewSize>>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
+    measured_ports: super::MeasuredPorts,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
@@ -218,12 +221,21 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             let mount = engine.begin_frame(source, size);
             let mut port_compat = FxHashMap::default();
             if mount.presentation.connection_preview.is_some() {
+                let mut check = |id| {
+                    if let Some(valid) = engine.port_compatibility(source, id) {
+                        port_compat.insert(id, valid);
+                    }
+                };
+                // Only the fully indexed store guarantees efficient per-node traversal in
+                // the built-in sources. Plain graphs use the last canonical port snapshot.
+                let indexed = source.index_capabilities() == jellyflow::GraphIndexCapabilities::ALL;
+                let measured = self.measured_ports.borrow();
                 for node in mount.backdrop_nodes.iter().chain(&mount.foreground_nodes) {
-                    source.for_each_node_port(node.id, &mut |port| {
-                        if let Some(valid) = engine.port_compatibility(source, port.id) {
-                            port_compat.insert(port.id, valid);
-                        }
-                    });
+                    if indexed {
+                        source.for_each_node_port(node.id, &mut |port| check(port.id));
+                    } else if let Some(ports) = measured.get(&node.id) {
+                        ports.iter().copied().for_each(&mut check);
+                    }
                 }
             }
             (
@@ -346,15 +358,41 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let (mut frame, measurement_changed) = {
             let mut engine = self.engine.borrow_mut();
             let source = self.source.read(cx);
-            let previous: Vec<_> = measurements
-                .iter()
-                .filter(|m| !matches!(m.ports, PortMeasurement::Unreported))
-                .map(|m| (m.node, measured_geometry(engine.view(), source, m.node)))
-                .collect();
+            // Probe both previous and incoming IDs so removing the last port is observable.
+            // GraphSource has no bulk port iterator and a plain Graph scans all ports per node.
+            let mut recorded = self.measured_ports.borrow_mut();
+            let mut sizes = Vec::new();
+            let mut ports = FxHashMap::default();
+            for measurement in &measurements {
+                let node = measurement.node;
+                if matches!(measurement.ports, PortMeasurement::Unreported) {
+                    continue;
+                }
+                sizes.push((node, engine.view().node_size(node)));
+                let mut probe = |id| {
+                    ports
+                        .entry(id)
+                        .or_insert_with(|| engine.view().port_geometry(id));
+                };
+                if let Some(previous) = recorded.remove(&node) {
+                    previous.into_iter().for_each(&mut probe);
+                }
+                if let PortMeasurement::Measured(current) = &measurement.ports {
+                    let ids = current
+                        .iter()
+                        .map(|port| port.id)
+                        .inspect(|&id| probe(id))
+                        .collect();
+                    recorded.insert(node, ids);
+                }
+            }
             let frame = engine.finish_frame(source, mount, measurements);
-            let changed = previous
+            let changed = sizes
                 .into_iter()
-                .any(|(node, before)| before != measured_geometry(engine.view(), source, node));
+                .any(|(node, before)| before != engine.view().node_size(node))
+                || ports
+                    .into_iter()
+                    .any(|(id, before)| before != engine.view().port_geometry(id));
             (frame, changed)
         };
         {
@@ -514,6 +552,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         };
         for &item in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
             let context = crate::NodeAdornmentContext {
+                hovered_slot: frame.hovered_adornment_slot(item.id),
                 item,
                 viewport: frame.viewport,
                 zoom: frame.viewport.zoom,
@@ -983,16 +1022,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             });
         }
     }
-}
-
-fn measured_geometry(
-    view: &CanvasView,
-    source: &impl GraphCommandTarget,
-    node: NodeId,
-) -> (Option<CanvasSize>, Vec<PortGeometry>) {
-    let mut ports = Vec::new();
-    source.for_each_node_port(node, &mut |port| ports.extend(view.port_geometry(port.id)));
-    (view.node_size(node), ports)
 }
 
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {

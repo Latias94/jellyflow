@@ -25,7 +25,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
         let mut selection = Selection::default();
         selection.nodes.extend(node);
-        self.replace_selection(selection, cx)
+        self.set_selection(selection, cx)
     }
 
     pub fn select_nodes(
@@ -43,7 +43,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                     .filter(|&id| engine.view().is_node_effectively_visible(id)),
             );
         }
-        self.replace_selection(selection, cx)
+        self.set_selection(selection, cx)
     }
 
     pub fn select_edge(&mut self, edge: Option<EdgeId>, cx: &mut Context<Self>) -> bool {
@@ -51,20 +51,27 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         selection
             .edges
             .extend(edge.filter(|&id| self.source.read(cx).edge(id).is_some()));
-        self.replace_selection(selection, cx)
+        self.set_selection(selection, cx)
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        self.replace_selection(Selection::default(), cx)
+        self.set_selection(Selection::default(), cx)
     }
 
-    fn replace_selection(&mut self, selection: Selection, cx: &mut Context<Self>) -> bool {
-        if *self.engine.borrow().view().selection() == selection {
+    /// Replaces the full node, edge and structural selection and publishes the resolved selection.
+    pub fn set_selection(&mut self, selection: Selection, cx: &mut Context<Self>) -> bool {
+        self.sync_document(cx);
+        let before = self.selection();
+        if before == selection {
             return false;
         }
         self.engine
             .borrow_mut()
-            .set_selection(self.source.read(cx), selection.clone());
+            .set_selection(self.source.read(cx), selection);
+        let selection = self.selection();
+        if before == selection {
+            return false;
+        }
         if let Some((_, modifiers)) = self.last_pointer
             && !self.has_active_gesture()
         {
@@ -114,6 +121,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) -> bool {
         let mut context = jellyflow::InputContext::default();
         context.has_keyboard_focus = true;
+        context.has_text_selection = self.has_text_selection(window, cx);
         let effects = self.dispatch_input(CanvasInput::Key(sample), context, cx);
         let changed = matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
         self.apply_effects(effects, window, cx);
@@ -122,7 +130,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Copies the visible node selection to the command target's clipboard.
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let nodes = self.selected_visible_nodes();
+        let nodes = self.selected_visible_nodes(cx);
         let copied = !nodes.is_empty()
             && self
                 .source
@@ -139,7 +147,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         // so a graph copy takes precedence until the system contents change.
         let clipboard = cx.read_from_clipboard();
         self.graph_clipboard_at = Some((
-            self.source.read(cx).source_id(),
+            self.source.read(cx).document_key(),
             clipboard_fingerprint(clipboard.as_ref()),
         ));
     }
@@ -161,7 +169,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let nodes = self.selected_visible_nodes();
+        let nodes = self.selected_visible_nodes(cx);
         if nodes.is_empty() {
             return false;
         }
@@ -173,13 +181,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     fn paste_native(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let clipboard = cx.read_from_clipboard();
-        let source = self.source.read(cx);
-        let prefer_graph = source.has_graph_clipboard()
-            && self.graph_clipboard_at
-                == Some((
-                    source.source_id(),
-                    clipboard_fingerprint(clipboard.as_ref()),
-                ));
+        let document = self.sync_document(cx);
+        // A successful copy is authoritative even for targets without clipboard introspection.
+        if self.graph_clipboard_at != Some((document, clipboard_fingerprint(clipboard.as_ref()))) {
+            self.graph_clipboard_at = None;
+        }
+        let prefer_graph = self.graph_clipboard_at.is_some();
         let mut external = None;
         let (_, consumed) =
             self.insert_from_clipboard(window, cx, clipboard.as_ref(), |source, request| {
@@ -200,7 +207,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         consumed
     }
 
-    fn selected_visible_nodes(&self) -> Vec<NodeId> {
+    fn selected_visible_nodes(&mut self, cx: &App) -> Vec<NodeId> {
+        self.sync_document(cx);
+        self.engine.borrow_mut().sync(self.source.read(cx));
         let engine = self.engine.borrow();
         engine
             .view()
@@ -219,6 +228,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         clipboard: Option<&ClipboardItem>,
         insert: impl FnOnce(&mut S, jellyflow::PasteRequest) -> PasteOutcome,
     ) -> (bool, bool) {
+        self.sync_document(cx);
         self.sync_reduce_motion(cx);
         self.sync_minimap();
         let text = clipboard.and_then(ClipboardItem::text);
@@ -227,7 +237,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 .iter()
                 .any(|e| matches!(e, ClipboardEntry::Image(_)))
         });
-        let effects = self.source.update(cx, |source, cx| {
+        let mut effects = self.source.update(cx, |source, cx| {
             let effects = self
                 .engine
                 .borrow_mut()
@@ -238,6 +248,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             effects
         });
         let applied = matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+        effects.clear_text_selection |= applied;
         let consumed = effects.consumed;
         self.apply_effects(effects, window, cx);
         (applied, consumed)
@@ -392,18 +403,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_handle.is_focused(window) || self.editing_node().is_some() {
+        if !self.focus_handle.is_focused(window)
+            || self.editing_node().is_some()
+            || self.tool_mode() == jellyflow::ToolMode::Passthrough
+        {
             cx.propagate();
             return;
         }
         if self.has_text_selection(window, cx) {
             self.copy_owned_text(window, cx);
         } else {
-            self.dispatch_command_key(
-                KeySample::new(LogicalKey::Char('c'), command_modifiers()),
-                window,
-                cx,
-            );
+            let mut context = jellyflow::InputContext::default();
+            context.has_keyboard_focus = true;
+            let sample = KeySample::new(LogicalKey::Char('c'), command_modifiers());
+            if !self.forward(CanvasInput::Key(sample), context, window, cx) {
+                cx.propagate();
+            }
         }
     }
 
@@ -463,7 +478,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let mut context = jellyflow::InputContext::default();
         context.has_keyboard_focus = self.focus_handle.is_focused(window);
         if pressed {
-            if !context.has_keyboard_focus || sample.composing {
+            if !context.has_keyboard_focus
+                || sample.composing
+                || self.tool_mode() == jellyflow::ToolMode::Passthrough
+            {
                 return;
             }
             if self.editing_node().is_some() {
@@ -474,15 +492,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 return;
             }
             context.has_text_selection = self.has_text_selection(window, cx);
-            if logical == LogicalKey::Escape
-                && !self.has_active_gesture()
-                && !self.engine.borrow().is_viewport_moving()
-                && context.has_text_selection
-            {
-                self.text_selection_host.clear(window, cx);
-                cx.stop_propagation();
-                return;
-            }
             match self.profile().bindings.resolve(sample) {
                 Some(KeyBinding::Shortcut(HostShortcut::Copy)) if context.has_text_selection => {
                     self.copy_owned_text(window, cx);

@@ -337,9 +337,10 @@ fn paint_fork_trunks(
             continue;
         }
         let style = style(item);
-        let color = style
+        let mut color = style
             .stroke_color
             .unwrap_or_else(|| base_color(item.kind, item.proxied, appearance));
+        color.a = opacity(color.a) * opacity(style.opacity);
         let width = resting_width(item.kind, edge_base_width(style, zoom, base_width));
         let (shared, narrowest, dimmed) = wings
             .entry((item.effective_source, item.source_side))
@@ -570,41 +571,21 @@ fn styled_wire(
         && !splice_target;
     let highlighted = item.emphasis == NodeEmphasis::Highlighted;
 
-    let mut color = if marked_for_cut {
+    let color = if marked_for_cut {
         theme.cut_edge
     } else if splice_target {
         theme.drop_splice
     } else {
         custom_style.stroke_color.unwrap_or(default_color)
     };
-    let mut target_color = if marked_for_cut || splice_target {
+    let target_color = if marked_for_cut || splice_target {
         None
     } else {
         custom_style.target_color
     };
-    color.a = opacity(color.a);
-    if let Some(dst) = &mut target_color {
-        dst.a = opacity(dst.a);
-    }
     if dimmed {
-        let opacity = opacity(appearance.chrome.dimmed_edge_opacity);
-        color.a *= opacity;
-        for c in [
-            &mut custom_style.marker_color,
-            &mut custom_style.source_marker_color,
-            &mut custom_style.target_marker_color,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            c.a *= opacity;
-        }
-        if let Some(Some(h)) = &mut custom_style.halo {
-            h.color.a *= opacity;
-        }
-        if let Some(dst) = &mut target_color {
-            dst.a *= opacity;
-        }
+        custom_style.opacity =
+            opacity(custom_style.opacity) * opacity(appearance.chrome.dimmed_edge_opacity);
     }
 
     let taper = positive(custom_style.end_width);
@@ -634,7 +615,7 @@ fn styled_wire(
     };
     let halo = (halo_alpha > 0.0).then_some(EdgeHalo::new(
         Hsla {
-            a: color.a * halo_alpha,
+            a: opacity(color.a) * halo_alpha,
             ..color
         },
         5.5,
@@ -646,24 +627,6 @@ fn styled_wire(
     } else {
         None
     };
-    let mut dash = match custom_style.dash {
-        Some(explicit) => explicit,
-        None => default_dash,
-    };
-    let speed = custom_style.animation_speed_px_per_sec;
-    let animated = custom_style.animated
-        && !marked_for_cut
-        && !dimmed
-        && speed.is_finite()
-        && speed.abs() > 1e-3;
-    if animated && dash.is_none() {
-        dash = Some((8.0_f32, 6.0_f32));
-    }
-    let dash_phase = if animated {
-        -f64::from(edge_anim_phase) * f64::from(speed)
-    } else {
-        0.0
-    };
     let wire = Wire {
         style: custom_style,
         bg_fill: theme.background,
@@ -674,16 +637,13 @@ fn styled_wire(
             (scaled_width(w, zoom) * (stroke_width / edge_base_width)).min(MAX_STROKE_WIDTH_PX)
         }),
         halo,
-        dash,
-        phase: dash_phase,
+        dash: default_dash,
+        phase: 0.,
         source_marker: item.source_marker,
         target_marker: item.target_marker,
         target_marker_backoff: item.target_marker_backoff_px,
     };
-    let visible_ink = wire.color.a > 0.0
-        || wire.target.is_some_and(|c| c.a > 0.0)
-        || wire.halo().is_some_and(|halo| halo.color.a > 0.0);
-    (wire, animated && visible_ink)
+    wire.resolve(!marked_for_cut && !dimmed, edge_anim_phase)
 }
 
 fn edge_intersects_bounds(
@@ -731,16 +691,35 @@ impl crate::CanvasPaintContext {
             && width.is_finite()
             && width > 0.
         {
+            let width = width.clamp(0.25, MAX_STROKE_WIDTH_PX);
             let mut builder = stroke_builder(width, StrokeCap::Round);
-            if let Some((d, g)) = dash
-                && d.is_finite()
-                && g.is_finite()
-                && d > 0.
-                && g > 0.
-            {
-                builder = builder.dash_array(&[px(d), px(g)]);
+            if let Some(pattern) = dash.and_then(sanitized_dash) {
+                // Expand only visible dashes, with the phase measured from the original path.
+                let path = EdgePath {
+                    commands: commands.to_vec(),
+                    label: jellyflow::EdgePathLabel {
+                        point: CanvasPoint::default(),
+                        offset_x: 0.,
+                        offset_y: 0.,
+                    },
+                };
+                let Some(segments) = screen_segments(self.bounds.origin, self.viewport, &path)
+                else {
+                    return;
+                };
+                let clip = self.bounds.dilate(px(width));
+                visible_runs(&segments, clip, Some(pattern), 0., 0., |run| {
+                    builder.move_to(run[0].0);
+                    for &(p, _) in &run[1..] {
+                        builder.line_to(p);
+                    }
+                });
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            } else {
+                paint(builder, color, window);
             }
-            paint(builder, color, window);
         }
     }
 }
@@ -896,7 +875,51 @@ impl KnockoutStroke {
     }
 }
 
+fn sanitized_dash((d, g): (f32, f32)) -> Option<(f32, f32)> {
+    const MAX_DASH_PX: f32 = 4096.;
+    (d.is_finite() && g.is_finite() && d > 0. && g > 0.)
+        .then(|| (d.clamp(1., MAX_DASH_PX), g.clamp(1., MAX_DASH_PX)))
+}
+
 impl Wire {
+    // Resolve explicit solids, invalid patterns and invisible ink before requesting ticks.
+    fn resolve(mut self, allow_animation: bool, elapsed: f32) -> (Self, bool) {
+        let alpha = opacity(self.style.opacity);
+        let fade = |color: &mut Hsla| color.a = opacity(color.a) * alpha;
+        fade(&mut self.color);
+        fade(&mut self.bg_fill);
+        for color in [
+            &mut self.target,
+            &mut self.style.marker_color,
+            &mut self.style.source_marker_color,
+            &mut self.style.target_marker_color,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fade(color);
+        }
+        if let Some(halo) = self.style.halo.as_mut().unwrap_or(&mut self.halo) {
+            fade(&mut halo.color);
+        }
+        let speed = self.style.animation_speed_px_per_sec;
+        let moving =
+            allow_animation && self.style.animated && speed.is_finite() && speed.abs() > 1e-3;
+        self.dash = self
+            .style
+            .dash
+            .unwrap_or_else(|| self.dash.or(moving.then_some((8., 6.))))
+            .and_then(sanitized_dash);
+        let visible_ink = self.color.a > 0.
+            || self.target.is_some_and(|c| c.a > 0.)
+            || self.halo().is_some_and(|halo| halo.color.a > 0.);
+        let animated = moving && self.dash.is_some() && visible_ink;
+        if animated {
+            self.phase = -f64::from(elapsed) * f64::from(speed);
+        }
+        (self, animated)
+    }
+
     fn radius_at(&self, distance: f64, total: f64, extra: f32) -> f32 {
         let end = self.end_width.unwrap_or(self.width);
         (self.width + (end - self.width) * (distance / total) as f32 + extra)
@@ -983,10 +1006,7 @@ impl Wire {
         let stroke = |extra: f32, color: Hsla, gradient: Option<Hsla>, window: &mut Window| {
             let width = (self.width + extra).min(MAX_STROKE_WIDTH_PX);
             let phase = self.phase;
-            let dash = self
-                .dash
-                .filter(|(d, g)| d.is_finite() && g.is_finite())
-                .map(|(d, g)| (d.max(1.0), g.max(1.0)));
+            let dash = self.dash;
             let safe = bounds.dilate(px(4096.0));
             let inside = |p| {
                 canvas_to_window(bounds.origin, viewport, p).is_some_and(|pt| safe.contains(&pt))
@@ -1758,24 +1778,7 @@ pub(crate) fn paint_overlays(
         } else {
             Some((6.0, 4.0))
         };
-        let mut dash = match custom_style.dash {
-            Some(explicit) => explicit,
-            None => default_dash,
-        };
-        let speed = custom_style.animation_speed_px_per_sec;
-        let animated = custom_style.animated
-            && valid != Some(false)
-            && speed.is_finite()
-            && speed.abs() > 1e-3;
-        if animated && dash.is_none() {
-            dash = Some((8.0, 6.0));
-        }
-        let dash_phase = if animated {
-            -f64::from(edge_anim_phase) * f64::from(speed)
-        } else {
-            0.0
-        };
-        preview_animated = Wire {
+        let wire = Wire {
             style: custom_style,
             bg_fill: theme.background,
             color,
@@ -1784,19 +1787,19 @@ pub(crate) fn paint_overlays(
             end_width: positive(custom_style.end_width).map(|width| width.min(MAX_STROKE_WIDTH_PX)),
             halo: Some(EdgeHalo::new(
                 Hsla {
-                    a: color.a * 0.24,
+                    a: opacity(color.a) * 0.24,
                     ..color
                 },
                 5.0,
             )),
-            dash,
-            phase: dash_phase,
+            dash: default_dash,
+            phase: 0.,
             source_marker: EdgeMarkerKind::None,
             target_marker: EdgeMarkerKind::None,
             target_marker_backoff: 0.0,
-        }
-        .paint(bounds, viewport, path, &[], window)
-            && animated;
+        };
+        let (wire, animated) = wire.resolve(valid != Some(false), edge_anim_phase);
+        preview_animated = wire.paint(bounds, viewport, path, &[], window) && animated;
     }
 
     // 3b. Active knife-cut polyline stroke (Blender Ctrl+RightDrag / ToolMode::Cut).
