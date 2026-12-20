@@ -1,7 +1,5 @@
 mod drop;
 mod editing;
-#[path = "../../study-canvas/src/study_shared.rs"]
-pub(crate) mod shared;
 pub(crate) mod styles;
 
 #[cfg(test)]
@@ -9,6 +7,7 @@ mod parity;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod showcase;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use egui::{
@@ -18,9 +17,9 @@ use egui::{
 use jellyflow::{
     ApplyOutcome, BranchLayoutMode, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile,
     CanvasSize, CanvasView, DropCommitOutcome, DropIntent, DropMergeMode, DropPreview, DropRequest,
-    Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, GraphPolicy, GraphSource,
-    GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, RevealOptions,
-    RevealRestore, TextDragPolicy, ViewSize, ViewportBookmark, ViewportTransition,
+    Edge, EdgeKind, EdgeRoute, EditPhase, EditReconcile, EditSession, EmphasisMode, Graph,
+    GraphChange, GraphPolicy, GraphSource, GraphStore, HitTarget, Node, NodeEmphasis, NodeId,
+    NodeLod, NodeSizing, RevealOptions, TextDragPolicy, ViewSize, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
@@ -32,8 +31,9 @@ use jellyflow_layout::{
     LayoutGeometry, LayoutRequest, LayoutScope, LayoutScratch, LayoutSpacing, ShoalOptions, layout,
 };
 use jellyflow_mindmap::{
-    CollectorTarget, MindmapCommand, MindmapLayoutStrategy, MindmapPolicy, MindmapTheme, NodeShape,
-    plan_ghost_slot, plan_mindmap_command,
+    BranchPaletteCache, CollectorTarget, MindmapCommand, MindmapLayoutStrategy, MindmapPolicy,
+    MindmapTheme, NodeShape, RevealReturnStack, plan_ghost_slot, plan_mindmap_command,
+    reveal_node_compacted,
 };
 
 use self::drop::{EXCERPT, commit_drop};
@@ -186,20 +186,14 @@ impl StudyLayoutMode {
     }
 }
 
-#[derive(PartialEq)]
-enum RenamePhase {
-    Pending,
-    Active,
-    Suspended,
+struct Rename {
+    edit: EditSession<String>,
+    needs_focus: bool,
 }
 
-struct Rename {
-    target: NodeId,
-    document: jellyflow::DocumentKey,
-    draft: String,
-    baseline: String,
-    phase: RenamePhase,
-    needs_focus: bool,
+struct StudyMenu {
+    popup: crate::CanvasMenu,
+    card: Option<(NodeId, String)>,
 }
 
 struct FilterKey {
@@ -216,20 +210,19 @@ pub struct StudyScene {
     pub dark: bool,
     pub(crate) preset: Preset,
     pub(crate) theme: MindmapTheme,
-    pub(crate) palette: shared::PaletteCache,
+    pub(crate) palette: RefCell<BranchPaletteCache>,
     topics: bool,
     viewport_size: ViewSize,
-    reveal_return: Option<RevealRestore>,
+    reveal_return: RevealReturnStack,
     rename: Option<Rename>,
     filter_key: Option<FilterKey>,
     theme_layout_pending: bool,
     pub layout_mode: StudyLayoutMode,
     pub search_query: String,
     pub active_tag: Option<String>,
-    pub bookmarks: Vec<ViewportBookmark>,
     pub status: String,
 
-    context_menu: Option<crate::CanvasMenu>,
+    context_menu: Option<StudyMenu>,
     settle_pass: u8,
     spawn_counter: u32,
     collector: Option<CollectorTarget>,
@@ -286,13 +279,12 @@ impl StudyScene {
             theme_layout_pending: false,
             palette: Default::default(),
             viewport_size: ViewSize::default(),
-            reveal_return: None,
+            reveal_return: RevealReturnStack::default(),
             rename: None,
             filter_key: None,
             layout_mode: StudyLayoutMode::Bilateral,
             search_query: String::new(),
             active_tag: None,
-            bookmarks: Vec::new(),
             status: "Enter adds a sibling, Tab adds a child, Shift+Tab outdents. F2 renames a card. Alt-drop to merge.".to_owned(),
 
             context_menu: None,
@@ -341,8 +333,8 @@ impl StudyScene {
         profile.scene.compact_zoom = None;
         profile.scene.overview_zoom = None;
         self.cancel_rename();
-        self.reveal_return = None;
-        shared::reset_theme(&mut self.canvas.engine, &self.store, profile);
+        self.reveal_return.clear();
+        self.canvas.reset_profile_preserving_view(profile);
         if self.topics {
             self.canvas.set_editing_node(None);
             return;
@@ -432,7 +424,7 @@ impl StudyScene {
     }
 
     pub(crate) fn apply_layout(&mut self, mode: StudyLayoutMode) {
-        self.reveal_return = None;
+        self.reveal_return.clear();
         let switching_theme = std::mem::take(&mut self.theme_layout_pending);
         self.layout_mode = mode;
         let mut profile = *self.canvas.engine.profile();
@@ -457,7 +449,7 @@ impl StudyScene {
     }
 
     fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
-        self.reveal_return = None;
+        self.reveal_return.clear();
         self.canvas.engine.sync(&self.store);
         if let Some(bounds) = self.canvas.engine.view().content_bounds(&self.store, false) {
             self.canvas.engine.fit_bounds_avoiding_panel(
@@ -477,29 +469,29 @@ impl StudyScene {
 
     fn reveal_node(&mut self, node: NodeId, editing: bool) {
         if !self.topics && !editing {
-            if let Some(plan) = self.canvas.reveal_node(
+            self.canvas.engine.sync(&self.store);
+            // Arrow navigation returns to the prior card. A camera-only reveal
+            // with no selection leaves subsequent selections alone.
+            let restore_selection = !self.canvas.engine.view().selection().nodes.is_empty();
+            let policy = self.policy();
+            match reveal_node_compacted(
                 &self.store,
+                &mut self.canvas.engine,
+                &policy,
+                &mut self.layout_scratch,
                 node,
-                RevealOptions::default(),
+                RevealOptions::default().with_restore_selection(restore_selection),
                 Some(ViewportTransition::FAST),
-            ) && (plan.moved || !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root)
-            {
-                if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
-                    self.refresh_fold_layout();
-                    self.canvas.reveal_node(
-                        &self.store,
-                        node,
-                        RevealOptions::default(),
-                        Some(ViewportTransition::FAST),
-                    );
-                }
-                if !self
-                    .reveal_return
-                    .as_mut()
-                    .is_some_and(|previous| previous.merge(&plan.restore))
+            ) {
+                Ok(Some((plan, _)))
+                    if plan.moved
+                        || !plan.unfolded_ancestors.is_empty()
+                        || plan.exit_focus_root =>
                 {
-                    self.reveal_return = Some(plan.restore);
+                    self.reveal_return.push_merged(plan.restore);
                 }
+                Err(error) => self.status = error.to_string(),
+                _ => {}
             }
             return;
         }
@@ -535,17 +527,17 @@ impl StudyScene {
             return;
         }
         if let Some(session) = &self.rename
-            && session.draft != session.baseline
+            && session.edit.is_dirty()
         {
             self.status = "Finish the current rename first.".into();
             return;
         }
         self.rename = Some(Rename {
-            target: node,
-            document: self.store.document_key(),
-            draft: card.data.title.clone(),
-            baseline: card.data.title.clone(),
-            phase: RenamePhase::Pending,
+            edit: EditSession::new_pending(
+                self.store.document_key(),
+                node,
+                card.data.title.clone(),
+            ),
             needs_focus: true,
         });
         self.reveal_node(node, true);
@@ -560,18 +552,22 @@ impl StudyScene {
         let Some(session) = &mut self.rename else {
             return;
         };
-        if session.phase != RenamePhase::Pending {
+        let edit = &mut session.edit;
+        if edit.phase() != EditPhase::Pending {
             return;
         }
-        let node = session.target;
+        let node = edit.target();
+        let live = self
+            .store
+            .graph()
+            .nodes
+            .get(&node)
+            .map(|card| &card.data.title);
         if full
-            && session.document == self.store.document_key()
             && self.canvas.engine.view().is_node_effectively_visible(node)
-            && let Some(card) = self.store.graph().nodes.get(&node)
+            && edit.reconcile(self.store.document_key(), live) == EditReconcile::Clean
         {
-            session.draft.clone_from(&card.data.title);
-            session.baseline.clone_from(&session.draft);
-            session.phase = RenamePhase::Active;
+            edit.promote_active();
             self.canvas.set_editing_node(Some(node));
         } else {
             self.cancel_rename();
@@ -579,22 +575,25 @@ impl StudyScene {
     }
 
     fn commit_rename(&mut self, commit: bool, painter: &egui::Painter) {
-        let Some(session) = self.rename.take() else {
+        let Some(Rename { mut edit, .. }) = self.rename.take() else {
             return;
         };
         self.canvas.set_editing_node(None);
-        let node = session.target;
-        let next = session.draft.trim();
-        if !commit || next.is_empty() || next == session.baseline {
+        let node = edit.target();
+        if !commit || !edit.is_dirty() || edit.draft().trim().is_empty() {
             return;
         }
-        let Some(card) = self.store.graph().nodes.get(&node).filter(|n| {
-            session.document == self.store.document_key() && n.data.title == session.baseline
-        }) else {
+        let card = self.store.graph().nodes.get(&node);
+        let live = card.map(|n| &n.data.title);
+        let state = edit.reconcile(self.store.document_key(), live);
+        let (Some(card), EditReconcile::Dirty) = (card, state) else {
             self.status = "The card changed during rename. Rename canceled.".into();
             return;
         };
-
+        let next = edit.draft().trim();
+        if next == card.data.title {
+            return;
+        }
         let style = styles::node_style(&self.palette, &self.theme, &self.store, node);
         let mut geometry = LayoutGeometry::sizes_from_view(self.canvas.engine.view());
         let old = styles::measure_card(painter, card, style, &geometry);
@@ -729,7 +728,7 @@ impl StudyScene {
                     .on_hover_text("Camera Back (Alt+Left)")
                     .clicked()
                 {
-                    self.reveal_return = None;
+                    self.reveal_return.clear();
                     self.canvas
                         .navigate_back(Some(ViewportTransition::millis(220)));
                 }
@@ -740,27 +739,12 @@ impl StudyScene {
                     .on_hover_text("Camera Forward (Alt+Right)")
                     .clicked()
                 {
-                    self.reveal_return = None;
+                    self.reveal_return.clear();
                     self.canvas
                         .navigate_forward(Some(ViewportTransition::millis(220)));
                 }
             });
-            if ui.button("+ Bookmark").clicked() {
-                let idx = self.bookmarks.len() + 1;
-                let bm = self.canvas.capture_bookmark(format!("View {idx}"));
-                self.bookmarks.push(bm);
-                self.status = format!("Saved camera bookmark View {idx}.");
-            }
-            if let Some(bm) = self.bookmarks.last().cloned()
-                && ui.button(format!("Jump {}", bm.name)).clicked()
-            {
-                self.reveal_return = None;
-                self.canvas.restore_bookmark(
-                    &self.store,
-                    &bm,
-                    Some(ViewportTransition::millis(220)),
-                );
-            }
+            self.bookmark_controls(ui);
             ui.separator();
             self.search_box(ui);
             ui.separator();
@@ -774,6 +758,49 @@ impl StudyScene {
                 .weak(),
             );
         });
+    }
+
+    fn bookmark_controls(&mut self, ui: &mut Ui) {
+        if self.canvas.engine.document_key() != Some(self.store.document_key()) {
+            self.canvas.engine.sync(&self.store);
+        }
+        if ui.button("+ Bookmark").clicked() {
+            let mut idx = self.canvas.bookmarks().len() + 1;
+            while self.canvas.bookmark(&format!("View {idx}")).is_some() {
+                idx += 1;
+            }
+            self.canvas.save_bookmark(format!("View {idx}"));
+            self.status = format!("Saved camera bookmark View {idx}.");
+        }
+        if !self.canvas.bookmarks().is_empty() {
+            ui.menu_button("Bookmarks", |ui| {
+                let mut action = None;
+                for bookmark in self.canvas.bookmarks() {
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("Jump {}", bookmark.name)).clicked() {
+                            action = Some((bookmark.name.clone(), false));
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            action = Some((bookmark.name.clone(), true));
+                        }
+                    });
+                }
+                if let Some((name, remove)) = action {
+                    if remove {
+                        self.canvas.remove_bookmark(&name);
+                    } else {
+                        self.reveal_return.clear();
+                        self.canvas.goto_bookmark(
+                            &self.store,
+                            &name,
+                            Some(ViewportTransition::millis(220)),
+                        );
+                        self.refresh_fold_layout();
+                    }
+                    ui.close();
+                }
+            });
+        }
     }
 
     pub(crate) fn search_box(&mut self, ui: &mut Ui) {
@@ -806,7 +833,11 @@ impl StudyScene {
     }
 
     pub(crate) fn render_canvas(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
-        crate::CanvasMenu::before_canvas(&mut self.context_menu, ctx, &self.store);
+        if let Some(menu) = &self.context_menu
+            && menu.popup.should_close(ctx, &self.store)
+        {
+            self.context_menu = None;
+        }
         let available = ui.available_size();
         let size = ViewSize::new(available.x, available.y);
         let resized = self.viewport_size != size;
@@ -815,11 +846,12 @@ impl StudyScene {
             self.fit_topics(None);
         }
         self.refresh_emphasis();
+        self.reveal_return.sync_document(self.store.document_key());
         let escape = || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         if self
             .rename
             .as_ref()
-            .is_some_and(|s| s.phase != RenamePhase::Active)
+            .is_some_and(|s| s.edit.phase() != EditPhase::Active)
             && escape()
         {
             self.cancel_rename();
@@ -837,10 +869,17 @@ impl StudyScene {
             }) {
                 self.fit_layout(48., Some(ViewportTransition::FAST));
             }
-            if self.reveal_return.is_some() && escape() {
-                let restore = self.reveal_return.take().unwrap();
-                self.canvas.restore_reveal(&self.store, &restore, None);
-                self.refresh_fold_layout();
+            if !self.reveal_return.is_empty() && escape() {
+                let policy = self.policy();
+                if let Err(error) = self.reveal_return.pop_and_restore(
+                    &self.store,
+                    &mut self.canvas.engine,
+                    &policy,
+                    &mut self.layout_scratch,
+                    None,
+                ) {
+                    self.status = error.to_string();
+                }
             } else if (self.active_tag.is_some() || !self.search_query.is_empty()) && escape() {
                 self.active_tag = None;
                 self.search_query.clear();
@@ -924,7 +963,8 @@ impl StudyScene {
                 return;
             }
 
-            let (style, underline) = shared::card_style(&self.palette, store, theme, node.id);
+            let (style, underline) =
+                theme.resolve_node_style_for_node(store, &mut self.palette.borrow_mut(), node.id);
             let accent = color(style.accent);
             let surface = color(style.fill).gamma_multiply(alpha);
             let text_col = color(style.text).gamma_multiply(alpha);
@@ -941,12 +981,12 @@ impl StudyScene {
             .gamma_multiply(alpha);
             let title_size = (style.font_size_px * zoom).max(5.0);
             let mut edit_title = |ui: &mut Ui, nc: &mut NodeRenderContext<'_>, rect: Rect| {
-                let Some(session) = rename.as_mut().filter(|s| s.target == nc.id()) else {
+                let Some(session) = rename.as_mut().filter(|s| s.edit.target() == nc.id()) else {
                     return;
                 };
                 let edit = ui.put(
                     rect,
-                    TextEdit::singleline(&mut session.draft)
+                    TextEdit::singleline(session.edit.draft_mut())
                         .font(FontId::proportional(title_size.max(10.0)))
                         .desired_width(rect.width()),
                 );
@@ -1393,14 +1433,14 @@ impl StudyScene {
         // The adapter may clear editing_node before the old TextEdit gets a blur pass.
         // Defer blur while the pointer is down so toolbar history wins on release.
         if let Some(session) = &mut self.rename
-            && session.phase != RenamePhase::Pending
+            && session.edit.phase() != EditPhase::Pending
         {
             let blurred = !editor_mounted
-                || self.canvas.editing_node() != Some(session.target)
-                || session.phase == RenamePhase::Suspended;
+                || self.canvas.editing_node() != Some(session.edit.target())
+                || session.edit.phase() == EditPhase::Suspended;
             if let Some(commit) = rename_commit.or_else(|| blurred.then_some(true)) {
                 if commit && ctx.input(|i| i.pointer.any_down()) {
-                    session.phase = RenamePhase::Suspended;
+                    session.edit.suspend();
                     self.canvas.set_editing_node(None);
                 } else {
                     self.commit_rename(commit, ui.painter());
@@ -1452,7 +1492,7 @@ impl StudyScene {
                 | CanvasEvent::SelectionChanged {
                     origin: jellyflow::ChangeOrigin::User,
                     ..
-                } => self.reveal_return = None,
+                } => self.reveal_return.clear(),
                 CanvasEvent::EditRequested(node) | CanvasEvent::NodeDoubleClicked { node, .. } => {
                     self.start_rename(*node);
                     ctx.request_discard("Mount inline editor");
@@ -1507,15 +1547,32 @@ impl StudyScene {
         }
         if let Some(menu) = resp.context_menu() {
             let pos = resp.response.rect.min + vec2(menu.view_pos.x, menu.view_pos.y);
-            self.context_menu = Some(crate::CanvasMenu::open(&self.store, menu, pos));
+            let card = match menu.target {
+                HitTarget::Node(id) | HitTarget::Resize(id, _) | HitTarget::Connect(id, _) => self
+                    .store
+                    .graph()
+                    .nodes
+                    .get(&id)
+                    .map(|n| (id, n.data.title.clone())),
+                _ => None,
+            };
+            self.context_menu = Some(StudyMenu {
+                popup: crate::CanvasMenu { request: menu, pos },
+                card,
+            });
         }
 
-        // Right-click context menu popup.
-        self.context_menu = self.context_menu.filter(|m| m.valid(&self.store));
-        if let Some(crate::CanvasMenu {
-            request: menu, pos, ..
-        }) = self.context_menu
-        {
+        // Dismiss actions for a renamed card while allowing unrelated document edits.
+        self.context_menu = self.context_menu.take().filter(|menu| {
+            menu.popup.valid(&self.store)
+                && menu
+                    .card
+                    .as_ref()
+                    .is_none_or(|(id, title)| self.store.graph().nodes[id].data.title == *title)
+        });
+        if let Some(open) = &self.context_menu {
+            let crate::CanvasMenu { request: menu, pos } = open.popup;
+            let card_id = open.card.as_ref().map(|(id, _)| *id);
             let mut close = false;
             egui::Area::new(ui.make_persistent_id("study-context-menu"))
                 .order(Order::Foreground)
@@ -1523,10 +1580,8 @@ impl StudyScene {
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(150.0);
-                        match menu.target {
-                            HitTarget::Node(nid)
-                            | HitTarget::Resize(nid, _)
-                            | HitTarget::Connect(nid, _) => {
+                        match card_id {
+                            Some(nid) => {
                                 let card = &self.store.graph().nodes[&nid];
                                 let editable = !card.is_container && !card.data.is_frame;
                                 if editable && ui.button("Rename (F2)").clicked() {
@@ -1549,7 +1604,7 @@ impl StudyScene {
                                     close = true;
                                 }
                             }
-                            _ => {
+                            None => {
                                 if self.topics && ui.button("Add Topic Here").clicked() {
                                     let mut node = StudyCard::topic("New topic");
                                     node.pos = menu.canvas_pos;

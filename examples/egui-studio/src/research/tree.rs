@@ -1,11 +1,14 @@
 //! A branch hierarchy owns the reading order. Excerpts have no authored edges.
 use super::*;
 use jellyflow::{
-    BranchAttachment, BranchConnectorStyle, BranchLayoutMode, BranchSide, GraphSource,
+    BranchAttachment, BranchConnectorStyle, BranchLayoutMode, BranchSide, EditReconcile,
+    EditSession, GraphSource, RevealOptions,
 };
-use jellyflow_egui::{RevealOptions, RevealRestore};
 use jellyflow_layout::{
-    LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutScope, TreeMode, layout,
+    LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutScope, LayoutScratch, TreeMode, layout,
+};
+use jellyflow_mindmap::{
+    MindmapPolicy, RevealReturnStack, reveal_node_compacted, sync_fold_compaction,
 };
 
 const CHAPTER: &str = "Chapter 4: Memory Architecture & Systems";
@@ -118,13 +121,20 @@ pub(super) fn build() -> Diagram {
 
 #[derive(Default)]
 pub(super) struct Excerpt {
-    target: Option<NodeId>,
-    draft: String,
-    baseline: String,
-    document: Option<jellyflow::DocumentKey>,
+    edit: Option<EditSession<String>>,
+    scratch: LayoutScratch,
     heights: std::collections::BTreeMap<NodeId, f32>,
     fit_after_edit: bool,
     return_focus: bool,
+}
+
+fn policy() -> MindmapPolicy {
+    let mut policy = MindmapPolicy::default();
+    policy.default_layout = BranchLayoutMode::Right;
+    policy.spacing.nodesep = 18.;
+    policy.spacing.ranksep = 56.;
+    policy.default_card_size = CanvasSize::new(REPORT_WIDTH, REPORT_MIN_HEIGHT);
+    policy
 }
 
 fn positions(
@@ -140,8 +150,9 @@ fn positions(
     }
     let mut request = LayoutRequest::tree(TreeMode::Right);
     if let LayoutAlgorithm::Tree(t) = &mut request.algorithm {
-        t.node_gap = 18.;
-        t.rank_gap = 56.;
+        let spacing = policy().spacing;
+        t.node_gap = spacing.nodesep;
+        t.rank_gap = spacing.ranksep;
     }
     layout(
         graph,
@@ -153,12 +164,37 @@ fn positions(
     .nodes
 }
 
-fn reflow(d: &mut Diagram) {
+pub(super) fn reflow(d: &mut Diagram) {
+    let Some(excerpt) = &mut d.excerpt else {
+        return;
+    };
+    let engine = &mut d.canvas.engine;
+    if sync_fold_compaction(&d.store, engine, &policy(), &mut excerpt.scratch, false).is_ok() {
+        restore_report_layout(d);
+    }
+}
+
+// Opening the last fold clears overrides, including the layout for a resized report.
+fn restore_report_layout(d: &mut Diagram) {
+    let view = d.canvas.engine.view();
     let graph = d.store.graph();
+    if !view.view_layout_overrides().is_empty() {
+        return;
+    }
+    let resized = graph.nodes.values().any(|n| {
+        n.kind == "report"
+            && n.branch_parent.is_some()
+            && view
+                .node_size(n.id)
+                .is_some_and(|size| size.height > REPORT_MIN_HEIGHT + 2.)
+    });
+    if !resized {
+        return;
+    }
     let Some(root) = graph.nodes.values().find(|n| n.kind == "chapter") else {
         return;
     };
-    let geometry = LayoutGeometry::sizes_from_view(d.canvas.engine.view());
+    let geometry = LayoutGeometry::sizes_from_view(view);
     let map = positions(graph, root.id, geometry)
         .into_iter()
         .filter(|p| p.pos != graph.nodes[&p.node].pos)
@@ -197,12 +233,13 @@ pub(super) fn edit_button(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, r: Rect) 
 }
 
 impl Excerpt {
+    fn target(&self) -> Option<NodeId> {
+        self.edit.as_ref().map(EditSession::target)
+    }
+
     fn close(&mut self) {
         self.return_focus = true;
-        self.target = None;
-        self.document = None;
-        self.draft.clear();
-        self.baseline.clear();
+        self.edit = None;
     }
 }
 
@@ -220,12 +257,12 @@ pub(super) fn before_canvas(d: &mut Diagram, ui: &Ui) -> bool {
             ctx.request_discard("Return focus after closing excerpt");
         }
     }
-    let editing = excerpt.target.is_some();
+    let editing = excerpt.edit.is_some();
     if editing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         excerpt.close();
         ctx.request_repaint();
     }
-    d.canvas.set_editing_node(excerpt.target);
+    d.canvas.set_editing_node(excerpt.target());
     editing
 }
 
@@ -234,34 +271,34 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
     let document = d.store.document_key();
     let mut opening = false;
     if let Some(id) = edit
-        && excerpt.target.is_none()
+        && excerpt.edit.is_none()
         && let Some(node) = d.store.graph().nodes.get(&id)
     {
-        excerpt.target = Some(id);
-        excerpt.document = Some(document);
-        excerpt.baseline.clone_from(&node.data.detail);
-        excerpt.draft.clone_from(&excerpt.baseline);
+        excerpt.edit = Some(EditSession::new_active(
+            document,
+            id,
+            node.data.detail.clone(),
+        ));
         d.canvas.select_node(&d.store, Some(id));
         d.canvas.set_editing_node(Some(id));
         opening = true;
     }
-    if let Some(id) = excerpt.target {
-        let current = d
-            .store
-            .graph()
-            .nodes
-            .get(&id)
-            .filter(|_| excerpt.document == Some(document));
-        if current.is_none() && excerpt.draft == excerpt.baseline {
+    if let Some(session) = &mut excerpt.edit {
+        let id = session.target();
+        let live = d.store.graph().nodes.get(&id).map(|node| &node.data.detail);
+        let state = session.reconcile(document, live);
+        let unavailable = matches!(state, EditReconcile::Missing | EditReconcile::WrongDocument);
+        if unavailable && !session.is_dirty() {
             excerpt.close();
         } else {
-            let conflict = current.is_none_or(|node| node.data.detail != excerpt.baseline);
+            let conflict = unavailable || state == EditReconcile::Conflicted;
             let mut save = false;
             let mut cancel = false;
-            egui::Modal::new(egui::Id::unique(("excerpt", excerpt.document, id))).show(ctx, |ui| {
+            let modal = egui::Id::unique(("excerpt", session.document(), id));
+            egui::Modal::new(modal).show(ctx, |ui| {
                 ui.heading("Edit Sperling excerpt");
                 let response = ui.add(
-                    egui::TextEdit::multiline(&mut excerpt.draft)
+                    egui::TextEdit::multiline(session.draft_mut())
                         .desired_width(350.)
                         .desired_rows(6),
                 );
@@ -271,7 +308,7 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
                 if conflict {
                     ui.colored_label(
                         ROSE,
-                        if current.is_some() {
+                        if !unavailable {
                             "This excerpt changed. Review your draft before overwriting."
                         } else {
                             "Original report unavailable. Copy your draft before closing."
@@ -281,7 +318,7 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
                 ui.horizontal(|ui| {
                     save = ui
                         .add_enabled(
-                            current.is_some() && !excerpt.draft.trim().is_empty(),
+                            !unavailable && !session.draft().trim().is_empty(),
                             egui::Button::new(if conflict {
                                 "Overwrite excerpt"
                             } else {
@@ -293,8 +330,8 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
                 });
             });
             if save || cancel {
-                if save && current.is_some_and(|node| node.data.detail != excerpt.draft) {
-                    let text = std::mem::take(&mut excerpt.draft);
+                if save && !unavailable && live != Some(session.draft()) {
+                    let text = std::mem::take(session.draft_mut());
                     d.store
                         .update_node_data(id, |card| card.detail = text)
                         .unwrap();
@@ -308,7 +345,7 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
         d.fit = true;
         ctx.request_discard("Fit edited excerpt");
     }
-    d.canvas.set_editing_node(excerpt.target);
+    d.canvas.set_editing_node(excerpt.target());
     // Only resting full-detail passes publish a new canonical height.
     let nodes = &d.store.graph().nodes;
     excerpt.heights.retain(|id, _| nodes.contains_key(id));
@@ -351,11 +388,11 @@ fn undoing_a_duplicate_closes_its_report_editor() {
             .clear();
     };
     frame(&mut d, Some(copies[0]));
-    assert_eq!(d.excerpt.as_ref().unwrap().target, Some(copies[0]));
+    assert_eq!(d.excerpt.as_ref().unwrap().target(), Some(copies[0]));
     assert!(d.store.undo());
     frame(&mut d, None);
     let editor = d.excerpt.as_ref().unwrap();
-    assert!(editor.target.is_none() && editor.draft.is_empty());
+    assert!(editor.edit.is_none());
     assert!(d.store.can_redo());
 }
 
@@ -481,49 +518,66 @@ fn fold_button(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut Nod
 
 pub(super) struct Review {
     pub open: bool,
-    restore: Option<RevealRestore>,
+    restore: RevealReturnStack,
 }
 
 impl Default for Review {
     fn default() -> Self {
         Self {
             open: true,
-            restore: None,
+            restore: RevealReturnStack::default(),
         }
     }
 }
 
 impl Review {
     pub(super) fn fold(&mut self, d: &mut Diagram, node: NodeId) {
-        d.canvas.toggle_view_collapsed(&d.store, node);
+        if d.canvas.toggle_view_collapsed(&d.store, node) {
+            reflow(d);
+        }
     }
 
     pub(super) fn reveal(&mut self, d: &mut Diagram, id: NodeId) {
-        if let Some(plan) = d
-            .canvas
-            .reveal_node(&d.store, id, RevealOptions::default(), None)
-        {
-            if (plan.moved || !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root)
-                && !self
-                    .restore
-                    .as_mut()
-                    .is_some_and(|previous| previous.merge(&plan.restore))
-            {
-                self.restore = Some(plan.restore);
+        let Some(excerpt) = &mut d.excerpt else {
+            return;
+        };
+        d.canvas.engine.sync(&d.store);
+        if let Ok(Some((plan, _))) = reveal_node_compacted(
+            &d.store,
+            &mut d.canvas.engine,
+            &policy(),
+            &mut excerpt.scratch,
+            id,
+            RevealOptions::default().with_restore_selection(true),
+            None,
+        ) {
+            if plan.moved || !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
+                self.restore.push_merged(plan.restore);
+                restore_report_layout(d);
             }
             d.canvas.select_node(&d.store, Some(id));
         }
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, d: &mut Diagram) {
+        let Some(excerpt) = &mut d.excerpt else {
+            return;
+        };
+        self.restore.sync_document(d.store.document_key());
         if !d.canvas.engine.has_active_gesture()
             && !d.canvas.has_text_selection(ui.ctx())
-            && d.excerpt.as_ref().is_none_or(|e| e.target.is_none())
-            && self.restore.is_some()
+            && excerpt.edit.is_none()
+            && !self.restore.is_empty()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            && let Some(restore) = self.restore.take()
+            && let Ok(Some(_)) = self.restore.pop_and_restore(
+                &d.store,
+                &mut d.canvas.engine,
+                &policy(),
+                &mut excerpt.scratch,
+                None,
+            )
         {
-            d.canvas.restore_reveal(&d.store, &restore, None);
+            restore_report_layout(d);
         }
         if !self.open || ui.available_width() < 550. {
             return;

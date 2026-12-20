@@ -101,6 +101,9 @@ pub(super) fn build() -> Diagram {
         if [word, attention, instruct, tree].contains(&from) && to != glove {
             link.source_anchor = EdgeAnchor::side(HandlePosition::Bottom);
             link.target_anchor = EdgeAnchor::side(HandlePosition::Top);
+        } else if from == gpt3 {
+            let ratio = if to == instruct { 0.38 } else { 0.68 };
+            link.source_anchor = EdgeAnchor::side_at(HandlePosition::Right, ratio);
         } else if from == glove {
             link.target_anchor = EdgeAnchor::side(HandlePosition::Top);
         } else if from == transformer && to == gpt1 {
@@ -119,7 +122,7 @@ pub(super) fn build() -> Diagram {
     }
     let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
     d.layer = epochs;
-    d.hud = Some(Hud::Scrubber { drag_start: None });
+    d.hud = Some(Hud::Scrubber);
     d.adorn = Some(star);
     d.decoration = Some(CanvasRect::new(
         CanvasPoint::new(0., -68.),
@@ -253,13 +256,7 @@ fn star(_: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornm
     );
 }
 
-pub(super) fn scrubber(
-    ui: &mut Ui,
-    r: Rect,
-    canvas: &mut FlowCanvasState,
-    size: ViewSize,
-    drag_start: &mut Option<jellyflow::ViewportTransform>,
-) {
+pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size: ViewSize) {
     let response = ui.interact(
         r,
         ui.scope_id().with("timeline-scrubber"),
@@ -270,7 +267,7 @@ pub(super) fn scrubber(
     }
     let viewport = canvas.engine.viewport();
     if response.drag_started() {
-        *drag_start = Some(viewport);
+        canvas.begin_camera_preview();
     }
     let middle = ViewPoint::new(size.width * 0.5, size.height * 0.5);
     let Some(center) = viewport.canvas_point_at_screen(middle) else {
@@ -279,7 +276,8 @@ pub(super) fn scrubber(
     let track = r.shrink2(vec2(54_f32.min(r.width() * 0.22), 0.));
     let mut t = (center.x / WIDTH).clamp(0., 1.);
     let mut target = t;
-    if (response.clicked() || response.dragged() || response.drag_stopped())
+    let preview = canvas.is_camera_preview_active();
+    if (response.clicked() || (preview && (response.dragged() || response.drag_stopped())))
         && let Some(pos) = response.interact_pointer_pos()
     {
         target = ((pos.x - track.left()) / track.width()).clamp(0., 1.);
@@ -297,20 +295,18 @@ pub(super) fn scrubber(
         t = target;
         let mut next = viewport;
         next.pan.x = middle.x / viewport.zoom - t * WIDTH;
-        if drag_start.is_some() {
-            canvas.engine.set_viewport(next);
+        if preview {
+            canvas.preview_viewport(next);
         } else {
-            canvas.engine.navigate_to(next, None);
+            canvas.navigate_to(next, None);
         }
         ui.ctx().request_repaint();
     }
-    if !response.dragged()
-        && let Some(start) = drag_start.take()
-    {
-        // Replay the final position from the starting camera in one navigation step.
-        let end = canvas.engine.viewport();
-        canvas.engine.set_viewport(start);
-        canvas.engine.navigate_to(end, None);
+    if preview && response.drag_stopped() {
+        canvas.commit_camera_preview(None);
+    } else if preview && !response.dragged() {
+        canvas.cancel_camera_preview(None);
+        ui.ctx().request_repaint();
     }
     let p = ui.painter();
     for (x, year) in [(r.left() + 26., "2012"), (r.right() - 26., "2025")] {

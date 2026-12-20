@@ -186,22 +186,23 @@ pub(super) fn paint_flat_card(
 }
 
 pub(crate) fn node_style(
-    cache: &shared::PaletteCache,
+    cache: &RefCell<BranchPaletteCache>,
     theme: &MindmapTheme,
     store: &StudyStore,
     id: NodeId,
 ) -> ResolvedNodeTheme {
-    shared::card_style(cache, store, theme, id).0
+    theme
+        .resolve_node_style_for_node(store, &mut cache.borrow_mut(), id)
+        .0
 }
 
 pub(super) fn edge_style(
-    cache: &shared::PaletteCache,
+    cache: &RefCell<BranchPaletteCache>,
     theme: &MindmapTheme,
     store: &StudyStore,
     target: EdgeStyleTarget,
 ) -> EdgeStyle {
-    let index =
-        |branch: Option<NodeId>| branch.and_then(|id| shared::palette_index(cache, store, id));
+    let index = |branch: Option<NodeId>| branch.and_then(|id| cache.borrow_mut().index(store, id));
     let style = EdgeStyle::default();
     match target {
         EdgeStyleTarget::Edge {

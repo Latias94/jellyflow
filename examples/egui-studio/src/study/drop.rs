@@ -67,7 +67,7 @@ pub(super) fn commit_drop(
         geometry
     };
     let root_pos = if request.external_payload_id.is_some() {
-        super::shared::root_drop_position(
+        jellyflow_mindmap::root_drop_position(
             store,
             &request.preview,
             geometry,
