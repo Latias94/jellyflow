@@ -1,0 +1,48 @@
+//! Framework-neutral two-phase scene planning, split at the adapter's geometry flush.
+
+mod chrome;
+mod edge_paint;
+mod frame;
+mod hit;
+mod items;
+mod lod;
+mod minimap;
+mod node_layout;
+
+use crate::{InteractionPresentation, ViewPoint, ViewRect, ViewSize};
+
+use chrome::{push_resize_handles, shows_resize_handles};
+use edge_paint::reconnecting_edge;
+
+pub(crate) use frame::minimap_panel;
+pub use frame::{
+    FramePlan, MountPlan, NodeMeasurement, PortMeasurement, resolve_minimap_panel_rect,
+};
+pub(crate) use hit::project_rect;
+pub use hit::{
+    AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
+    NodeConnectHandleItem, OverlayId,
+};
+pub use items::{
+    BendHandleItem, CanvasHitTarget, CanvasPaintLayer, EdgeLabelItem, EdgePaintItem, EdgePaintPlan,
+    EdgePathRef, ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem,
+    RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
+};
+pub use lod::{NodeLod, RenderLayoutOptions};
+pub use minimap::{
+    MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene,
+    build_minimap_scene,
+};
+
+/// Read interaction fields such as `hovered_part` directly from the frame's presentation.
+impl std::ops::Deref for FramePlan {
+    type Target = InteractionPresentation;
+
+    fn deref(&self) -> &Self::Target {
+        &self.presentation
+    }
+}
+
+fn viewport_rect(size: ViewSize) -> ViewRect {
+    ViewRect::new(ViewPoint::default(), size)
+}

@@ -1,0 +1,42 @@
+//! Edge anchors, route construction, path sampling, hit testing, and endpoint markers.
+
+mod anchors;
+mod dispatch;
+mod flatten;
+mod fork;
+mod markers;
+mod orthogonal;
+mod parallel;
+mod path;
+
+pub(crate) use anchors::branch_endpoint;
+pub use anchors::{
+    EdgeEndpointPosition, EdgePosition, HandleBounds, handle_anchor_position,
+    resolve_anchor_position, resolve_floating_anchor,
+};
+pub(crate) use dispatch::arc_path;
+pub use dispatch::{
+    bezier_edge_path, mindmap_branch_edge_path, resolve_edge_path, resolve_edge_path_ex,
+    straight_edge_path,
+};
+pub use flatten::{
+    EdgeFlattenOptions, EdgeHitTestOptions, EdgePathFlattenError, EdgePathSegment,
+    FlattenedEdgePath, edge_path_contains_point, edge_path_distance, flatten_edge_path,
+    flattened_edge_distance,
+};
+pub(crate) use flatten::{QueryCurves, flatten_commands, flatten_for_queries};
+pub(crate) use fork::interactive_fork;
+pub use fork::{ForkSpineSegments, fork_spine_edge_path, fork_spine_segments};
+pub use markers::{MarkerMetrics, MarkerPose, marker_metrics, sample_polyline_marker_pose};
+pub use orthogonal::{orthogonal_edge_path, smoothstep_edge_path};
+pub use path::{
+    EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSampleError, PathCommand,
+    polyline_edge_path,
+};
+pub(crate) use path::{PathLengths, label_tangent, summary_brace, unit_tangent};
+
+pub const DEFAULT_EDGE_INTERACTION_WIDTH: f32 = 18.0;
+pub const DEFAULT_EDGE_FLATTEN_ERROR: f32 = 0.75;
+pub const DEFAULT_EDGE_FLATTEN_MAX_DEPTH: u8 = 12;
+pub const DEFAULT_EDGE_FLATTEN_MAX_SEGMENTS: usize = 256;
+pub const DEFAULT_PARALLEL_EDGE_SPACING: f32 = 22.0;
