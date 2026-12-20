@@ -3,28 +3,7 @@
 use crate::backend::{Hsla, hsla};
 use jellyflow::{ViewInsets, ViewSize};
 
-/// Background grid pattern painted behind edges and nodes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum GridStyle {
-    None,
-    #[default]
-    Dots,
-    Lines,
-    Cross,
-}
-
-/// Placement of the built-in interactive minimap overlay.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum MiniMapPlacement {
-    #[default]
-    BottomRight,
-    BottomLeft,
-    TopRight,
-    TopLeft,
-    Hidden,
-}
+pub use jellyflow::{GridStyle, MiniMapPlacement};
 
 /// Semantic color and stroke palette used by [`crate::FlowCanvas`] vector layers.
 ///

@@ -340,6 +340,9 @@ impl GraphSource for RejectingStore {
     fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
         self.inner.port(id)
     }
+    fn for_each_port(&self, f: &mut dyn FnMut(PortFacts<'_>)) {
+        self.inner.for_each_port(f);
+    }
     fn for_each_node_port(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
         self.port_scans.set(self.port_scans.get() + 1);
         self.inner.for_each_node_port(node, f);
@@ -655,6 +658,75 @@ fn only_a_native_release_commits_a_captured_drag(cx: &mut TestAppContext) {
             );
         });
     }
+}
+
+#[gpui::test]
+fn hover_and_selection_chrome_clear_the_top_connect_hit_area(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(
+        Node::new("card", CanvasPoint::new(200., 160.), ())
+            .with_sizing(NodeSizing::fixed(160., 80.)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let hover = hsla(0.6, 0.8, 0.45, 1.);
+    let selection = hsla(0.4, 0.7, 0.35, 1.);
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "top-connect",
+            store,
+            node_renderer(|_, _, _, _| div().size_full().bg(gpui::rgb(0x293653))),
+            cx,
+        )
+        .with_spatial_preset()
+        .with_node_hover_chrome_renderer(node_hover_chrome_renderer(move |_, _, _, _| {
+            div().w(px(120.)).h(px(28.)).bg(hover)
+        }))
+        .with_selection_overlay_renderer(selection_overlay_renderer(move |_, _, _, _| {
+            div().w(px(120.)).h(px(28.)).bg(selection)
+        }))
+    });
+    let connection = vcx.read(|cx| canvas.read(cx).profile().connection);
+    let hit = connection
+        .node_connect_handle_hit_radius_px
+        .max(connection.node_connect_handle_radius_px);
+    let y = 160. - connection.node_connect_handle_offset_px.max(hit + 1.);
+    for (color, gap) in [(hover, 4.), (selection, 8.)] {
+        if color == selection {
+            vcx.simulate_mouse_move(point(px(500.), px(300.)), None, Modifiers::default());
+            vcx.update(|_, cx| canvas.update(cx, |c, cx| c.select_node(Some(node), cx)));
+        } else {
+            vcx.simulate_mouse_move(point(px(280.), px(200.)), None, Modifiers::default());
+        }
+        vcx.refresh().unwrap();
+        vcx.update(|w, _| {
+            let quads = w.painted_quads();
+            let rect = quads
+                .iter()
+                .find(|q| q.background == gpui::solid_background(color))
+                .expect("chrome painted")
+                .bounds;
+            let scale = w.scale_factor();
+            assert!(rect.left().as_f32() < 280. * scale && rect.right().as_f32() > 280. * scale);
+            assert!(rect.bottom().as_f32() <= (y - hit - gap) * scale + 0.01);
+        });
+    }
+    vcx.simulate_mouse_down(
+        point(px(280.), px(y)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(280.), px(60.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    assert!(vcx.read(|cx| {
+        canvas
+            .read(cx)
+            .current_presentation(cx)
+            .connection_preview
+            .is_some()
+    }));
 }
 
 #[gpui::test]
@@ -4494,6 +4566,105 @@ mod measured_canvas {
 }
 
 #[gpui::test]
+fn canvas_bookmarks_round_trip_through_view_state_and_clear_on_switch(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(Node::new("topic", CanvasPoint::new(120., 80.), ()));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "bookmarks",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    vcx.update(|w, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_focus_root(Some(node), false, w, cx);
+            c.save_bookmark("topic", cx);
+            let state = c.engine().view().save_state();
+            assert_eq!(state.bookmarks.len(), 1);
+            assert_eq!(state.bookmarks[0].focus_root, Some(node));
+            assert!(c.remove_bookmark("topic", cx));
+            assert!(c.engine().bookmarks().is_empty());
+            c.engine_mut()
+                .restore_view_state(c.source().read(cx), state.clone());
+            assert_eq!(&*c.bookmarks(), state.bookmarks.as_slice());
+            assert_eq!(c.bookmark("topic").as_deref(), state.bookmarks.first());
+            c.source().update(cx, |store, cx| {
+                *store = GraphStore::new(Graph::new());
+                cx.notify();
+            });
+            c.sync_now(cx);
+            assert!(c.bookmarks().is_empty());
+            assert!(c.engine().view().save_state().bookmarks.is_empty());
+        })
+    });
+}
+
+#[gpui::test]
+fn direct_camera_changes_settle_once_and_preview_history_survives_scrubbing(
+    cx: &mut TestAppContext,
+) {
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("topic", CanvasPoint::new(100., 100.), ())
+            .with_sizing(NodeSizing::fixed(140., 80.)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "preview",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let target = ViewportTransform::new(CanvasPoint::new(15., 25.), 1.5).unwrap();
+    vcx.update(|_, cx| {
+        let events = observed.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            if let FlowCanvasEvent::ViewportSettled { viewport, .. } = event {
+                events.borrow_mut().push(*viewport);
+            }
+        })
+        .detach();
+        canvas.update(cx, |c, cx| {
+            c.engine_mut().set_viewport(target);
+            cx.notify();
+        });
+    });
+    vcx.refresh().unwrap();
+    vcx.refresh().unwrap();
+    assert_eq!(*observed.borrow(), [target]);
+    vcx.update(|w, cx| {
+        canvas.update(cx, |c, cx| {
+            let scrub = ViewportTransform::new(CanvasPoint::new(55., 5.), 0.8).unwrap();
+            assert!(c.begin_camera_preview(cx));
+            assert!(c.is_camera_preview_active());
+            c.preview_viewport(scrub, w, cx);
+            assert_eq!(c.viewport(), scrub);
+            c.cancel_camera_preview(None, w, cx);
+            assert_eq!(c.viewport(), target);
+            assert!(c.begin_camera_preview(cx));
+            c.preview_viewport(ViewportTransform::default(), w, cx);
+            c.preview_viewport(scrub, w, cx);
+            c.commit_camera_preview(None, w, cx);
+            assert!(!c.is_camera_preview_active());
+            c.navigate_back(None, w, cx);
+            assert_eq!(c.viewport(), target);
+            c.save_bookmark("current", cx);
+            c.reset_profile_preserving_view(jellyflow::CanvasProfile::mindmap(), cx);
+            assert_eq!(c.viewport(), target);
+            assert!(c.bookmark("current").is_some());
+            let panel = c.minimap_bounds();
+            assert!(c.fit_content_avoiding_panel(panel, 20., None, w, cx));
+        })
+    });
+}
+
+#[gpui::test]
 fn reload_revokes_bookmarks_copy_precedence_and_stale_selection(cx: &mut TestAppContext) {
     let mut graph: Graph = Graph::new();
     let id = graph.add_node(Node::new("card", CanvasPoint::new(100., 100.), ()));
@@ -4723,4 +4894,53 @@ fn unindexed_measurements_do_not_scan_the_port_table_per_card(cx: &mut TestAppCo
         assert!(c.engine().view().port_geometry(first).is_some());
         assert_eq!(c.source().read(cx).0.port_scans.get(), 0);
     });
+}
+
+#[gpui::test]
+fn unindexed_connection_checks_include_unmeasured_destination_ports(cx: &mut TestAppContext) {
+    let mut graph = Graph::new();
+    let card = |x| {
+        Node::new("card", CanvasPoint::new(x, 140.), String::new())
+            .with_sizing(NodeSizing::fixed(150., 80.))
+    };
+    let a = graph.add_node(card(80.));
+    let b = graph.add_node(card(360.));
+    let out = graph.add_port(Port::new(a, "out", PortDirection::Out));
+    let input = graph.add_port(Port::new(b, "in", PortDirection::In));
+    let store = cx.new(|_| RejectingStore {
+        port_scans: Cell::new(0),
+        inner: GraphStore::new(graph),
+    });
+    let compatible = Rc::new(Cell::new(None));
+    let seen = compatible.clone();
+    let (_, mut vcx, _) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "unindexed-connect",
+            store,
+            node_renderer(move |_, ctx, _, _| {
+                let body = div().size_full().flex().items_center().justify_end();
+                if ctx.id() == a {
+                    body.child(ctx.track_port(out, HandlePosition::Right, div().size(px(10.))))
+                } else {
+                    seen.set(ctx.port_compatibility(input));
+                    body
+                }
+            }),
+            cx,
+        )
+        .with_shader_graph_preset()
+    });
+    assert_eq!(compatible.get(), None);
+    vcx.simulate_mouse_down(
+        point(px(228.), px(180.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(290.), px(180.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    vcx.refresh().unwrap();
+    assert_eq!(compatible.get(), Some(true));
 }

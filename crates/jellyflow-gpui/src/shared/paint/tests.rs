@@ -6,11 +6,15 @@ fn pt(x: f32, y: f32) -> ScreenPoint {
     point(px(x), px(y))
 }
 
-fn signed_area(points: &[ScreenPoint]) -> f32 {
+fn sample((point, distance_px): (ViewPoint, f64)) -> StrokeSample {
+    StrokeSample { point, distance_px }
+}
+
+fn signed_area(points: &[ViewPoint]) -> f32 {
     points
         .iter()
         .zip(points.iter().cycle().skip(1))
-        .map(|(a, b)| a.x.as_f32() * b.y.as_f32() - a.y.as_f32() * b.x.as_f32())
+        .map(|(a, b)| a.x * b.y - a.y * b.x)
         .sum::<f32>()
         * 0.5
 }
@@ -18,28 +22,37 @@ fn signed_area(points: &[ScreenPoint]) -> f32 {
 #[test]
 fn foldbacks_and_short_bends_keep_round_outer_edges_at_the_joint_color() {
     let gray = |l| hsla(0., 0., l, 0.5);
-    for end in [pt(0., 0.), pt(10., 35.), pt(10., -35.), pt(100., 1.)] {
-        let joint = pt(100., 0.);
-        let delta = end - joint;
-        let total = 100. + f64::from(delta.x.as_f32().hypot(delta.y.as_f32()));
-        let run = [(pt(0., 0.), 0.), (joint, 100.), (end, total)];
+    for end in [
+        ViewPoint::new(0., 0.),
+        ViewPoint::new(10., 35.),
+        ViewPoint::new(10., -35.),
+        ViewPoint::new(100., 1.),
+    ] {
+        let joint = ViewPoint::new(100., 0.);
+        let total = 100. + screen_length(end, joint);
+        let run = [(ViewPoint::new(0., 0.), 0.), (joint, 100.), (end, total)].map(sample);
         let radius = |d: f64| 6.0 - d as f32 / 50.0;
         let mut bands = Vec::new();
-        ribbon_runs(&run, StrokeCap::Butt, radius, |sections| {
+        solve_ribbon_sections(&run, StrokeCap::Butt, radius, |sections| {
             let arc = &sections[1..sections.len() - 1];
             assert!(arc.len() > 2);
+            // A short final leg shares the cap anchor, while a reversal pivots at the bend.
+            let inner = if end.y == 1. {
+                sections.last().unwrap().left
+            } else {
+                joint
+            };
             for section in arc {
-                assert_eq!(section.distance, 100.);
-                let outer = if section.left == joint {
+                assert_eq!(section.distance_px, 100.);
+                let outer = if section.left == inner {
                     section.right
                 } else {
+                    assert_eq!(section.right, inner);
                     section.left
                 };
-                assert!(section.left == joint || section.right == joint);
-                let offset = outer - joint;
-                assert!((offset.x.as_f32().hypot(offset.y.as_f32()) - 4.).abs() < 0.001);
+                assert!((outer.distance_to(joint) - 4.).abs() < 0.001);
             }
-            assert!(signed_area(&ribbon_outline(sections)) < 0.);
+            assert!(signed_area(&ribbon_outline_polygon(sections)) < 0.);
             gradient_bands(
                 sections,
                 total,
@@ -67,25 +80,27 @@ fn foldbacks_and_short_bends_keep_round_outer_edges_at_the_joint_color() {
 #[test]
 fn overlapping_round_dashes_use_nonzero_winding_at_rest_and_in_motion() {
     let bounds = Bounds::new(pt(-20., -20.), size(px(160.), px(40.)));
-    for phase in [0.0, -3.5] {
+    for phase in [0.0, 3.5] {
         let mut builder = ribbon_builder();
         let mut contours = 0;
-        visible_runs(
-            &[(pt(0., 0.), pt(120., 0.), 120.)],
-            bounds,
+        walk_visible_stroke_runs(
+            &[(ViewPoint::new(0., 0.), ViewPoint::new(120., 0.), 120.)],
+            0.0..120.,
+            stroke_clip(bounds, 20.),
+            &[],
             Some((8., 4.)),
             phase,
-            0.,
+            MAX_VISIBLE_DASHES,
             |run| {
-                ribbon_runs(
+                solve_ribbon_sections(
                     run,
                     StrokeCap::Round,
                     |d| 6.0 - (d / 120.) as f32,
                     |sections| {
-                        let outline = ribbon_outline(sections);
+                        let outline = ribbon_outline_polygon(sections);
                         assert!(signed_area(&outline) < 0.0);
                         contours += 1;
-                        builder.add_polygon(&outline, true);
+                        add_outline(&mut builder, ScreenPoint::default(), &outline);
                     },
                 );
             },
@@ -107,14 +122,15 @@ fn overlapping_round_dashes_use_nonzero_winding_at_rest_and_in_motion() {
 #[test]
 fn u_turn_gradient_uses_arc_distance_and_identical_join_vertices() {
     let run = [
-        (pt(0., 0.), 0.),
-        (pt(100., 0.), 100.),
-        (pt(100., 100.), 200.),
-        (pt(0., 100.), 300.),
-    ];
+        (ViewPoint::new(0., 0.), 0.),
+        (ViewPoint::new(100., 0.), 100.),
+        (ViewPoint::new(100., 100.), 200.),
+        (ViewPoint::new(0., 100.), 300.),
+    ]
+    .map(sample);
     let gray = |l| hsla(0., 0., l, 1.);
     for end_radius in [6., 2.] {
-        ribbon_runs(
+        solve_ribbon_sections(
             &run,
             StrokeCap::Round,
             |d| 6. + (end_radius - 6.) * (d / 300.) as f32,
@@ -145,14 +161,14 @@ fn u_turn_gradient_uses_arc_distance_and_identical_join_vertices() {
                     assert_eq!(to.color, gray((i + 1) as f32 / 3.));
                     assert!(from.percentage < to.percentage);
                     assert!(from.percentage > 0. && to.percentage < 1.);
-                    assert_eq!(p.len(), if i == 1 { 4 } else { 11 });
+                    assert_eq!(p.len(), if i == 1 { 5 } else { 12 });
                     if i > 0 {
                         let prev = &bands[2 * i - 2].0;
                         let (fan, _, start, end) = &bands[2 * i - 1];
                         assert_eq!(start.color, from.color);
                         assert_eq!(end.color, from.color);
                         assert_eq!(prev[1], p[0]);
-                        for vertex in [prev[1], prev[2], *p.last().unwrap()] {
+                        for vertex in [prev[1], prev[2], p[p.len() - 2]] {
                             assert!(fan.contains(&vertex));
                         }
                     }
@@ -173,7 +189,10 @@ fn vignette_trapezoids_tile_the_ring_once_and_reject_nonfinite_inputs() {
         let (points, paint) = panels[i];
         let next = panels[(i + 1) % 4].0;
         assert_eq!([points[1], points[2]], [next[0], next[3]]);
-        assert_eq!(signed_area(&points), (200. * 100. - 120. * 60.) / 4.);
+        assert_eq!(
+            signed_area(&points.map(|p| ViewPoint::new(p.x.as_f32(), p.y.as_f32()))),
+            (200. * 100. - 120. * 60.) / 4.
+        );
         assert_eq!(
             paint,
             linear_gradient(
@@ -469,49 +488,54 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
         assert!((wire.end_width.unwrap() - 1.8 * zoom.sqrt() * 1.15).abs() < 1e-4);
         for path in [&underline.path, &floating.path, &bracket.path] {
             assert!(path.is_finite());
-            let segments = screen_segments(bounds.origin, viewport, path).unwrap();
+            let segments = screen_segments(viewport, path).unwrap();
             let total: f64 = segments.iter().map(|s| s.2).sum();
             assert!(total.is_finite() && total > 0.);
             let mut builder = ribbon_builder();
             let mut runs = 0;
-            visible_runs(&segments, bounds, None, 0., 0., |run| {
-                runs += 1;
-                assert_eq!(run.len(), segments.len() + 1);
-                assert_eq!(run.last().unwrap().1, total);
-                let radius = |d| wire.radius_at(d, total, 0.);
-                let mut contours = 0;
-                ribbon_runs(run, StrokeCap::Round, radius, |sections| {
-                    contours += 1;
-                    for section in sections {
-                        let r = radius(section.distance);
-                        for vertex in [section.left, section.right] {
-                            let delta = vertex - section.center;
-                            let offset = delta.x.as_f32().hypot(delta.y.as_f32());
-                            assert!(
-                                offset == 0. || (r - 0.001..=1.59 * r + 0.001).contains(&offset)
-                            );
+            walk_visible_stroke_runs(
+                &segments,
+                0.0..total,
+                stroke_clip(bounds, 0.),
+                &[],
+                None,
+                0.,
+                MAX_VISIBLE_DASHES,
+                |run| {
+                    runs += 1;
+                    assert_eq!(run.len(), segments.len() + 1);
+                    assert_eq!(run.last().unwrap().distance_px, total);
+                    let radius = |d| wire.radius_at(d, total, 0.);
+                    let mut contours = 0;
+                    solve_ribbon_sections(run, StrokeCap::Round, radius, |sections| {
+                        contours += 1;
+                        for section in sections {
+                            let r = radius(section.distance_px);
+                            for vertex in [section.left, section.right] {
+                                let offset = vertex.distance_to(section.center);
+                                assert!(
+                                    offset == 0.
+                                        || (r - 0.001..=1.59 * r + 0.001).contains(&offset)
+                                );
+                            }
                         }
-                    }
-                    let outline = ribbon_outline(sections);
-                    assert!(
-                        outline
-                            .iter()
-                            .all(|p| p.x.as_f32().is_finite() && p.y.as_f32().is_finite())
-                    );
-                    builder.add_polygon(&outline, true);
-                });
-                if let Some(PathCommand::LineTo(end)) = path.commands.last() {
-                    assert_eq!(contours, 1);
-                    let near =
-                        canvas_to_window(bounds.origin, viewport, underline.endpoints.target.point)
+                        let outline = ribbon_outline_polygon(sections);
+                        assert!(outline.iter().all(|p| p.is_finite()));
+                        add_outline(&mut builder, ScreenPoint::default(), &outline);
+                    });
+                    if let Some(PathCommand::LineTo(end)) = path.commands.last() {
+                        assert_eq!(contours, 1);
+                        let near = viewport
+                            .screen_point_for_canvas(underline.endpoints.target.point)
                             .unwrap();
-                    assert_eq!(run[run.len() - 2].0, near);
-                    assert_eq!(
-                        run.last().unwrap().0,
-                        canvas_to_window(bounds.origin, viewport, *end).unwrap()
-                    );
-                }
-            });
+                        assert_eq!(run[run.len() - 2].point, near);
+                        assert_eq!(
+                            run.last().unwrap().point,
+                            viewport.screen_point_for_canvas(*end).unwrap()
+                        );
+                    }
+                },
+            );
             assert_eq!(runs, 1);
             let painted = PaintedPath::new(
                 builder.build().unwrap(),
@@ -550,25 +574,22 @@ fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
                 assert_eq!(wire.end_width, Some(MAX_STROKE_WIDTH_PX));
             }
             let run = [
-                (pt(0., 0.), 0.),
-                (pt(400., 0.), 400.),
-                (pt(400., 400.), 800.),
-            ];
+                (ViewPoint::new(0., 0.), 0.),
+                (ViewPoint::new(400., 0.), 400.),
+                (ViewPoint::new(400., 400.), 800.),
+            ]
+            .map(sample);
             let mut points = Vec::new();
-            ribbon_runs(
+            solve_ribbon_sections(
                 &run,
                 StrokeCap::Round,
                 |d| wire.radius_at(d, 800., 0.),
                 |sections| {
-                    points.extend(ribbon_outline(sections));
+                    points.extend(ribbon_outline_polygon(sections));
                 },
             );
             assert!(!points.is_empty());
-            assert!(
-                points
-                    .iter()
-                    .all(|p| p.x.as_f32().is_finite() && p.y.as_f32().is_finite())
-            );
+            assert!(points.iter().all(|p| p.is_finite()));
         }
     }
 }
@@ -576,10 +597,10 @@ fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
 #[test]
 fn cardinal_reversals_sweep_outward() {
     for (dx, dy) in [(1., 0.), (-1., 0.), (0., -1.), (0., 1.)] {
-        let joint = pt(100., 100.);
-        let a = pt(100. - 50. * dx, 100. - 50. * dy);
-        let run = [(a, 0.), (joint, 50.), (a, 100.)];
-        ribbon_runs(
+        let joint = ViewPoint::new(100., 100.);
+        let a = ViewPoint::new(100. - 50. * dx, 100. - 50. * dy);
+        let run = [(a, 0.), (joint, 50.), (a, 100.)].map(sample);
+        solve_ribbon_sections(
             &run,
             StrokeCap::Butt,
             |_| 6.,
@@ -587,8 +608,7 @@ fn cardinal_reversals_sweep_outward() {
                 let reach = sections
                     .iter()
                     .flat_map(|s| [s.left, s.right])
-                    .map(|p| p - joint)
-                    .map(|v| v.x.as_f32() * dx + v.y.as_f32() * dy)
+                    .map(|p| (p.x - joint.x) * dx + (p.y - joint.y) * dy)
                     .fold(0.0_f32, f32::max);
                 assert!((5.9..=6.01).contains(&reach), "{dx} {dy}: {reach}");
             },
@@ -599,22 +619,22 @@ fn cardinal_reversals_sweep_outward() {
 #[test]
 fn one_pixel_z_bend_preserves_distant_straights() {
     let run = [
-        (pt(0., 0.), 0.),
-        (pt(100., 0.), 100.),
-        (pt(100., 1.), 101.),
-        (pt(200., 1.), 201.),
-    ];
-    ribbon_runs(
+        (ViewPoint::new(0., 0.), 0.),
+        (ViewPoint::new(100., 0.), 100.),
+        (ViewPoint::new(100., 1.), 101.),
+        (ViewPoint::new(200., 1.), 201.),
+    ]
+    .map(sample);
+    solve_ribbon_sections(
         &run,
         StrokeCap::Butt,
         |_| 6.,
         |sections| {
-            assert!(sections.iter().all(|s| s.left.y - s.right.y == px(12.)));
+            assert!(sections.iter().all(|s| s.left.y - s.right.y == 12.));
             for (x, y) in [(94., 0.), (106., 1.)] {
                 assert!(
-                    sections
-                        .iter()
-                        .any(|s| s.left == pt(x, y + 6.) && s.right == pt(x, y - 6.))
+                    sections.iter().any(|s| s.left == ViewPoint::new(x, y + 6.)
+                        && s.right == ViewPoint::new(x, y - 6.))
                 );
             }
         },
@@ -636,19 +656,21 @@ fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
         let extra = wire.halo().unwrap().width_px;
         assert_eq!(extra, MAX_HALO_WIDTH_PX);
         assert_eq!(wire.radius_at(1., 2., extra), MAX_STROKE_WIDTH_PX * 0.5);
-        let a = pt(-268_435_456., 50.);
-        let b = pt(1_000_000., 50.);
+        let a = ViewPoint::new(-268_435_456., 50.);
+        let b = ViewPoint::new(1_000_000., 50.);
         let mut count = 0;
-        visible_runs(
+        walk_visible_stroke_runs(
             &[(a, b, screen_length(a, b))],
-            bounds.dilate(px(MAX_STROKE_WIDTH_PX)),
+            0.0..f64::INFINITY,
+            stroke_clip(bounds, MAX_STROKE_WIDTH_PX),
+            &[],
             wire.dash,
             wire.phase,
-            0.,
+            MAX_VISIBLE_DASHES,
             |run| {
                 count += 1;
-                assert_eq!(run[1].0.x - run[0].0.x, px(1.));
-                assert_eq!(run[0].0.x.as_f32().rem_euclid(2.), 1.);
+                assert_eq!(run[1].point.x - run[0].point.x, 1.);
+                assert_eq!(run[0].point.x.rem_euclid(2.), 1.);
             },
         );
         assert_eq!(count, 356);
@@ -668,54 +690,55 @@ fn splice_intent_identifies_target_without_preview_hint() {
         None,
         None,
     ));
-    assert_eq!(
-        edge_flags(ViewEdgeId::Authored(edge), &presentation),
-        (false, true)
-    );
-    assert_eq!(
-        edge_flags(ViewEdgeId::Authored(EdgeId::new()), &presentation),
-        (false, false)
-    );
+    assert!(presentation.is_edge_splice_target(ViewEdgeId::Authored(edge)));
+    assert!(!presentation.is_edge_splice_target(ViewEdgeId::Authored(EdgeId::new())));
 }
 
 #[test]
 fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
     let gap = ViewRect::new(ViewPoint::new(24., -5.), ViewSize::new(21., 10.));
-    let stroke = KnockoutStroke::new(pt(12., 20.), &[(pt(0., 0.), pt(100., 0.), 100.)], &[gap]);
-    assert_eq!(stroke.total, 100.);
-    assert_eq!(stroke.spans.len(), 2);
-    let (offset, tail) = &stroke.spans[1];
-    assert_eq!(*offset, 45.);
-    let clip = Bounds::new(pt(0., 0.), size(px(120.), px(40.)));
-    let mut runs = Vec::new();
-    visible_runs(tail, clip, Some((6., 4.)), -2., *offset, |run| {
-        runs.push(run.to_vec())
-    });
-    assert_eq!(runs[0], [(pt(57., 20.), 45.), (pt(60., 20.), 48.)]);
-    assert_eq!(runs[1][0], (pt(64., 20.), 52.));
-    let (wire, _) = styled_wire(
+    let (wire, animated) = styled_wire(
         StrokeState::default(),
-        EdgeStyle::default().with_taper(10., 2.),
+        EdgeStyle::default()
+            .with_taper(10., 2.)
+            .with_dash(6., 4.)
+            .with_animated(2.),
         &CanvasAppearance::default(),
         1.,
         2.,
-        0.,
+        1.,
     );
+    assert!(animated);
+    let total = 100.;
+    let mut runs = Vec::new();
+    let clip = ViewRect::new(ViewPoint::new(0., -10.), ViewSize::new(120., 40.));
+    walk_visible_stroke_runs(
+        &[(ViewPoint::new(0., 0.), ViewPoint::new(100., 0.), total)],
+        0.0..total,
+        clip,
+        &[gap],
+        wire.dash,
+        wire.phase,
+        MAX_VISIBLE_DASHES,
+        |run| runs.push(run.to_vec()),
+    );
+    assert_eq!(runs[0][0].distance_px, 2.);
+    let tail = &runs[3];
+    assert_eq!(tail[0].distance_px, 45.);
+    assert_eq!(tail[1].distance_px, 48.);
+    assert_eq!(view_to_window(pt(12., 20.), tail[0].point), pt(57., 20.));
+    assert_eq!(runs[4][0].distance_px, 52.);
     let gray = |l| hsla(0., 0., l, 1.);
     let mut colors = Vec::new();
-    ribbon_runs(
-        &runs[0],
+    solve_ribbon_sections(
+        tail,
         StrokeCap::Butt,
-        |d| wire.radius_at(d, stroke.total, 0.),
+        |d| wire.radius_at(d, total, 0.),
         |sections| {
             assert!((screen_length(sections[0].left, sections[0].right) - 6.4).abs() < 0.001);
-            gradient_bands(
-                sections,
-                stroke.total,
-                gray(0.),
-                gray(1.),
-                |_, _, from, to, _| colors.push((from.color, to.color)),
-            );
+            gradient_bands(sections, total, gray(0.), gray(1.), |_, _, from, to, _| {
+                colors.push((from.color, to.color))
+            });
         },
     );
     assert_eq!(colors, [(gray(0.45), gray(0.48))]);
@@ -725,18 +748,27 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
 fn knockout_keeps_subpixel_segments_after_long_prefix() {
     let long = 33_554_432.;
     let gap = ViewRect::new(ViewPoint::new(0.25, -1.), ViewSize::new(0.5, 2.));
-    let stroke = KnockoutStroke::new(
-        pt(0., 0.),
-        &[
-            (pt(-long, 0.), pt(0., 0.), long.into()),
-            (pt(0., 0.), pt(1., 0.), 1.),
-        ],
+    let segments = [
+        (ViewPoint::new(-long, 0.), ViewPoint::default(), long.into()),
+        (ViewPoint::default(), ViewPoint::new(1., 0.), 1.),
+    ];
+    let clip = ViewRect::new(ViewPoint::new(0., -2.), ViewSize::new(10., 4.));
+    let mut spans = Vec::new();
+    walk_visible_stroke_runs(
+        &segments,
+        0.0..f64::INFINITY,
+        clip,
         &[gap],
+        None,
+        0.,
+        MAX_VISIBLE_DASHES,
+        |run| spans.push((run[0].distance_px, run[1].distance_px)),
     );
-    assert_eq!(stroke.spans[0].1[1].2, 0.25);
-    assert_eq!(stroke.spans[1].0, f64::from(long) + 0.75);
-    assert_eq!(stroke.spans[1].1[0].2, 0.25);
-    assert_eq!(stroke.total, f64::from(long) + 1.);
+    let prefix = f64::from(long);
+    assert_eq!(
+        spans,
+        [(prefix, prefix + 0.25), (prefix + 0.75, prefix + 1.)]
+    );
 }
 
 #[test]
@@ -771,18 +803,20 @@ fn animation_requires_visible_stroke_gradient_or_halo() {
 
 #[test]
 fn tiny_dashes_only_expand_inside_the_viewport() {
-    let dash = sanitized_dash((1e-12, 1e-12));
+    let dash = sanitize_dash_pattern((1e-12, 1e-12));
     assert_eq!(dash, Some((1., 1.)));
-    let clip = Bounds::new(pt(0., 0.), size(px(100.), px(100.)));
+    let clip = ViewRect::new(ViewPoint::default(), ViewSize::new(100., 100.));
     let mut count = 0;
-    visible_runs(
-        &[(pt(-1e8, 5.), pt(1e8, 5.), 2e8)],
+    walk_visible_stroke_runs(
+        &[(ViewPoint::new(-1e8, 5.), ViewPoint::new(1e8, 5.), 2e8)],
+        0.0..f64::INFINITY,
         clip,
+        &[],
         dash,
         0.,
-        0.,
+        MAX_VISIBLE_DASHES,
         |run| {
-            assert!(run.iter().all(|(p, _)| clip.contains(p)));
+            assert!(run.iter().all(|s| clip.contains_point(s.point)));
             count += 1;
         },
     );
