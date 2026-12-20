@@ -17,3 +17,6 @@ jellyflow = { path = "../../crates/jellyflow" }
 jellyflow-gpui-kit = { path = "../../crates/jellyflow-gpui-kit", default-features = false }
 jellyflow-layout = { path = "../../crates/jellyflow-layout" }
 rustc-hash = "2"
+
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }

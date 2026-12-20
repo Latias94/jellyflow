@@ -103,7 +103,14 @@ pub fn build_shader_node_renderer(rename_input: Entity<InputState>) -> NodeRende
 
         let editor = ctx.is_editing().then_some(&rename_input);
         if node.data.is_comment_group() {
-            return render_comment_group(&node.data, ctx, editor);
+            return render_comment_group(
+                &node.data,
+                node.data
+                    .display_subtitle(store.read(cx), ctx.id())
+                    .into_owned(),
+                ctx,
+                editor,
+            );
         }
         if let ShaderNodeKind::Reroute(ty) = node.data.kind {
             let ports: Vec<(PortId, PortDirection)> = graph
@@ -200,6 +207,7 @@ fn lock_badge(z: f32) -> Div {
 
 fn render_comment_group(
     data: &ShaderNode,
+    subtitle: String,
     ctx: &NodeRenderContext,
     editor: Option<&Entity<InputState>>,
 ) -> gpui_kit::AnyElement {
@@ -268,14 +276,14 @@ fn render_comment_group(
                 .when(ctx.is_muted(), |row| row.child(bypass_badge(z)))
                 .when(ctx.is_locked(), |row| row.child(lock_badge(z)))
                 .when(
-                    editor.is_none() && ctx.zoom >= 0.55 && !data.subtitle.is_empty(),
+                    editor.is_none() && ctx.zoom >= 0.55 && !subtitle.is_empty(),
                     |row| {
                         row.child(
                             div()
                                 .text_size(px((9.5 * z).max(7.5)))
                                 .text_color(hsla(0.60, 0.14, 0.70, 0.82))
                                 .whitespace_nowrap()
-                                .child(data.subtitle.clone()),
+                                .child(subtitle),
                         )
                     },
                 ),
