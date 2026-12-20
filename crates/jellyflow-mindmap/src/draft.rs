@@ -26,8 +26,9 @@ fn summary_owners(indexed: bool, visit: impl FnOnce(&mut dyn FnMut(NodeId))) -> 
     ids
 }
 
-pub(crate) struct Draft<'a> {
-    base: &'a dyn GraphSource,
+pub(crate) struct Draft<'a, S: ?Sized = dyn GraphSource + 'a> {
+    base: &'a S,
+    hierarchy_snapshot: bool,
     edits: FxHashMap<NodeId, NodeFacts<'a>>,
     deleted: FxHashSet<NodeId>,
     // Indexed sources need only the lists rewritten by this command.
@@ -40,24 +41,50 @@ pub(crate) struct Draft<'a> {
     detached: BTreeSet<NodeId>,
     touched_parents: BTreeSet<NodeId>,
     pub affected_containers: BTreeSet<NodeId>,
+    #[cfg(test)]
+    rewritten_targets: usize,
 }
-impl<'a> Draft<'a> {
-    pub fn new(base: &'a dyn GraphSource) -> Self {
-        let mut lists = FxHashMap::default();
+impl<'a, S: GraphSource + ?Sized> Draft<'a, S> {
+    /// Payload-independent properties do not need to enumerate the hierarchy.
+    pub fn for_metadata(base: &'a S) -> Self {
+        Self {
+            base,
+            hierarchy_snapshot: false,
+            edits: Default::default(),
+            deleted: Default::default(),
+            lists: Default::default(),
+            added: vec![],
+            summaries: Default::default(),
+            summaries_by_parent: Default::default(),
+            summaries_by_target: Default::default(),
+            detached: Default::default(),
+            touched_parents: Default::default(),
+            affected_containers: Default::default(),
+            #[cfg(test)]
+            rewritten_targets: 0,
+        }
+    }
+
+    pub fn new(base: &'a S) -> Self {
+        let mut draft = Self::for_metadata(base);
         let caps = base.index_capabilities();
-        let mut summaries_by_parent = SummaryIndex::default();
-        let mut summaries_by_target = SummaryIndex::default();
         if !caps.branch_children || !caps.branch_summaries {
+            draft.hierarchy_snapshot = true;
             // The default visitor scans the full graph on every child lookup.
             let mut groups = FxHashMap::<_, Vec<_>>::default();
             base.for_each_node(&mut |n| {
                 if let Some(summary) = n.branch_summary {
-                    summaries_by_parent
+                    draft
+                        .summaries_by_parent
                         .entry(summary.parent)
                         .or_default()
                         .insert(n.id);
                     for &target in &summary.targets {
-                        summaries_by_target.entry(target).or_default().insert(n.id);
+                        draft
+                            .summaries_by_target
+                            .entry(target)
+                            .or_default()
+                            .insert(n.id);
                     }
                 } else if !caps.branch_children {
                     groups
@@ -68,23 +95,14 @@ impl<'a> Draft<'a> {
             });
             for (parent, mut children) in groups {
                 children.sort_unstable();
-                lists.insert(parent, children.into_iter().map(|(_, id)| id).collect());
+                draft
+                    .lists
+                    .insert(parent, children.into_iter().map(|(_, id)| id).collect());
             }
         }
-        Self {
-            base,
-            edits: Default::default(),
-            deleted: Default::default(),
-            lists,
-            added: vec![],
-            summaries: Default::default(),
-            summaries_by_parent,
-            summaries_by_target,
-            detached: Default::default(),
-            touched_parents: Default::default(),
-            affected_containers: Default::default(),
-        }
+        draft
     }
+
     pub fn set_children(&mut self, parent: Option<NodeId>, mut ids: Vec<NodeId>) {
         // ReorderSiblings updates only the supplied records. Other live siblings
         // keep their keys until explicitly moved or deleted.
@@ -117,6 +135,22 @@ impl<'a> Draft<'a> {
             }
         })
     }
+    /// Reconcile each affected range once before assigning the new sibling keys.
+    /// A reorder within the same parent preserves summary membership.
+    pub fn prune_detached(&mut self, ids: &[NodeId], parent: Option<NodeId>) {
+        let detached = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.node(id)
+                    .is_some_and(|n| n.branch_parent.is_some() && n.branch_parent != parent)
+            })
+            .collect();
+        self.prune(&detached, false);
+    }
+
+    /// The caller batches range pruning for moves. Promotion during deletion
+    /// prunes the removed parent and its ranges together in remove().
     pub fn reparent(
         &mut self,
         id: NodeId,
@@ -135,9 +169,6 @@ impl<'a> Draft<'a> {
         n.branch_side = side;
         self.touched_parents.extend(previous);
         self.touched_parents.extend(parent);
-        if previous.is_some() && previous != parent {
-            self.prune(&FxHashSet::from_iter([id]), false);
-        }
         Ok(())
     }
 
@@ -192,6 +223,14 @@ impl<'a> Draft<'a> {
 
     fn replace_summary(&mut self, id: NodeId, next: Option<BranchSummary>) {
         let old = self.node(id).and_then(|n| n.branch_summary.cloned());
+        #[cfg(test)]
+        {
+            self.rewritten_targets += old
+                .iter()
+                .chain(&next)
+                .map(|s| s.targets.len())
+                .sum::<usize>();
+        }
         if old.is_some() && next.is_none() {
             self.detached.insert(id);
         } else {
@@ -255,7 +294,8 @@ impl<'a> Draft<'a> {
         if self.node(id).is_some() {
             return Err(StoreError::DuplicateNode(id).into());
         }
-        if !spec.sizing.is_valid()
+        if !spec.extent.is_valid()
+            || !spec.sizing.is_valid()
             || !spec.size_hint.is_positive_finite()
             || !pos.is_finite()
             || ![spec.origin.0, spec.origin.1]
@@ -273,6 +313,9 @@ impl<'a> Draft<'a> {
         n.sizing = spec.sizing;
         n.origin = spec.origin;
         n.container = spec.container;
+        n.collapsed = spec.collapsed;
+        n.extent = spec.extent;
+        n.expand_container = spec.expand_container;
         self.added.push(id);
         self.edits.insert(id, n);
         self.set_connector(id, spec.branch_connector)?;
@@ -374,7 +417,7 @@ fn invalid_summary(id: NodeId) -> MindmapError {
     StoreError::Validation(1, vec![GraphValidationError::InvalidBranchSummary(id)]).into()
 }
 
-impl GraphSource for Draft<'_> {
+impl<S: GraphSource + ?Sized> GraphSource for Draft<'_, S> {
     fn source_id(&self) -> GraphId {
         self.base.source_id()
     }
@@ -386,8 +429,8 @@ impl GraphSource for Draft<'_> {
     }
     fn index_capabilities(&self) -> GraphIndexCapabilities {
         let mut indexes = self.base.index_capabilities();
-        indexes.branch_children = true;
-        indexes.branch_summaries = true;
+        indexes.branch_children |= self.hierarchy_snapshot;
+        indexes.branch_summaries |= self.hierarchy_snapshot;
         indexes.container_children = false;
         indexes
     }
@@ -424,7 +467,7 @@ impl GraphSource for Draft<'_> {
         };
         if let Some(ids) = self.summaries_by_parent.get(&key) {
             ids.iter().copied().for_each(visit);
-        } else if self.base.index_capabilities().branch_summaries {
+        } else if !self.hierarchy_snapshot || self.base.index_capabilities().branch_summaries {
             self.base.for_each_branch_summary_child(key, &mut visit);
         }
     }
@@ -436,7 +479,7 @@ impl GraphSource for Draft<'_> {
         };
         if let Some(ids) = self.summaries_by_target.get(&key) {
             ids.iter().copied().for_each(visit);
-        } else if self.base.index_capabilities().branch_summaries {
+        } else if !self.hierarchy_snapshot || self.base.index_capabilities().branch_summaries {
             self.base.for_each_summary_for_target(key, &mut visit);
         }
     }
@@ -461,7 +504,7 @@ impl GraphSource for Draft<'_> {
             for &id in list {
                 visit(id);
             }
-        } else if self.base.index_capabilities().branch_children {
+        } else if !self.hierarchy_snapshot || self.base.index_capabilities().branch_children {
             self.base.for_each_branch_child(p, &mut visit);
         }
         if merge_roots {

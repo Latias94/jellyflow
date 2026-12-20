@@ -2,12 +2,12 @@
 //! here until the complete set of rounded canvas positions passes clearance checks.
 use crate::{MindmapCommand, MindmapLayoutStrategy, MindmapPolicy};
 use jellyflow::{
-    BranchAxis, BranchLayoutMode as Mode, BranchSide, CanvasPoint, CanvasRect, GraphSource,
-    NodeExtent, NodeId, model::normalized_origin,
+    BranchAxis, BranchLayoutMode as Mode, BranchSide, CanvasPoint, CanvasSize, GraphSource,
+    NodeExtent, NodeId, model::normalized_origin, node_bounds_checked,
 };
-use jellyflow_layout::LayoutGeometry;
+use jellyflow_layout::{LayoutGeometry, LayoutNodePosition};
 use rustc_hash::FxHashSet;
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 // In this coordinate system x is depth and y is the sibling axis.
 fn orient(point: CanvasPoint, transpose: bool) -> CanvasPoint {
@@ -21,7 +21,8 @@ fn orient(point: CanvasPoint, transpose: bool) -> CanvasPoint {
 struct Card {
     id: NodeId,
     pos: CanvasPoint,
-    inset: CanvasPoint,
+    origin: CanvasPoint,
+    start: CanvasPoint,
     size: CanvasPoint,
     reverse: bool,
     depth_shift: f32,
@@ -31,19 +32,22 @@ struct Card {
 }
 
 impl Card {
-    fn start(&self) -> CanvasPoint {
-        self.pos - self.inset
+    fn set_pos(&mut self, pos: CanvasPoint) -> Option<()> {
+        let size = CanvasSize::new(self.size.x, self.size.y);
+        self.start = node_bounds_checked(pos, size, (self.origin.x, self.origin.y))?.origin;
+        self.pos = pos;
+        Some(())
     }
 
     fn end(&self) -> CanvasPoint {
-        self.start() + self.size
+        self.start + self.size
     }
 
     fn clear_parent(&mut self, parent: &Self, edited: bool, gap: f32) -> Option<()> {
         let space = if self.reverse {
-            parent.start().x - self.end().x
+            parent.start.x - self.end().x
         } else {
-            self.start().x - parent.end().x
+            self.start.x - parent.end().x
         };
         // A child carries its whole subtree. Preserve the authored offsets
         // within it and never pull children inward on shrink.
@@ -53,12 +57,12 @@ impl Card {
         } else {
             parent.depth_shift
         };
-        self.pos.x += self.depth_shift;
+        self.set_pos(CanvasPoint::new(self.pos.x + self.depth_shift, self.pos.y))?;
         let required = if edited { gap } else { 0. };
         let clear = if self.reverse {
-            parent.start().x - self.end().x >= required
+            parent.start.x - self.end().x >= required
         } else {
-            self.start().x - parent.end().x >= required
+            self.start.x - parent.end().x >= required
         };
         clear.then_some(())
     }
@@ -71,7 +75,7 @@ pub(crate) fn placements(
     root: NodeId,
     anchor: NodeId,
     command: &MindmapCommand,
-) -> Option<Vec<(NodeId, CanvasPoint)>> {
+) -> Option<Vec<LayoutNodePosition>> {
     let target = match command {
         MindmapCommand::ReflowOnSizeChange { changed_nodes, .. } if changed_nodes == &[anchor] => {
             anchor
@@ -129,14 +133,12 @@ pub(crate) fn placements(
             .filter(|s| s.is_positive_finite());
         let size = node.sizing.resolve(measured, policy.default_card_size);
         let (ox, oy) = normalized_origin(node.origin);
-        let inset = CanvasPoint::new(ox * size.width, oy * size.height);
-        if !CanvasRect::new(node.pos - inset, size).is_positive_finite() {
-            return None;
-        }
+        let start = node_bounds_checked(node.pos, size, node.origin)?.origin;
         let mut card = Card {
             id,
             pos: orient(node.pos, transpose),
-            inset: orient(inset, transpose),
+            origin: orient(CanvasPoint::new(ox, oy), transpose),
+            start: orient(start, transpose),
             size: orient(CanvasPoint::new(size.width, size.height), transpose),
             reverse: mode == Mode::Left || mode == Mode::BottomUp,
             depth_shift: 0.,
@@ -155,7 +157,7 @@ pub(crate) fn placements(
                         BranchSide::Right => false,
                         // The full solver owns the load calculation for undecided wings.
                         BranchSide::Auto if inserting => return None,
-                        BranchSide::Auto => card.end().x <= owner.start().x,
+                        BranchSide::Auto => card.end().x <= owner.start.x,
                     }
                 } else {
                     owner.reverse
@@ -186,12 +188,20 @@ pub(crate) fn placements(
     if pinned.is_some_and(|(index, pos)| cards[index].pos != pos) {
         return None;
     }
-    Some(
-        cards
-            .into_iter()
-            .map(|c| (c.id, orient(c.pos, transpose)))
-            .collect(),
-    )
+    cards
+        .into_iter()
+        .map(|c| {
+            let size = orient(c.size, transpose);
+            let size = CanvasSize::new(size.x, size.y);
+            let center = jellyflow::CanvasRect::new(orient(c.start, transpose), size).center()?;
+            Some(LayoutNodePosition::new(
+                c.id,
+                orient(c.pos, transpose),
+                center,
+                size,
+            ))
+        })
+        .collect()
 }
 
 // The draft supplies the final document slot but the new card still has its
@@ -209,9 +219,9 @@ fn insert_card(
     let gap = policy.spacing.nodesep;
     let rank = policy.spacing.ranksep;
     let x = if outline {
-        parent.start().x + rank
+        parent.start.x + rank
     } else if card.reverse {
-        parent.start().x - rank - card.size.x
+        parent.start.x - rank - card.size.x
     } else {
         parent.end().x + rank
     };
@@ -221,17 +231,21 @@ fn insert_card(
         return None;
     }
     let y = if focus < anchor {
-        cards[anchor].start().y - gap - card.size.y
+        cards[anchor].start.y - gap - card.size.y
     } else if outline {
         cards[focus - 1].end().y + gap
     } else if let Some(prev) = cards[..focus].iter().rfind(|c| peer(c)) {
         prev.end().y + gap
     } else if let Some(next) = cards[focus + 1..].iter().find(|c| peer(c)) {
-        next.start().y - gap - card.size.y
+        next.start.y - gap - card.size.y
     } else {
-        parent.start().y + (parent.size.y - card.size.y) * 0.5
+        parent.start.y + (parent.size.y - card.size.y) * 0.5
     };
-    cards[focus].pos = CanvasPoint::new(x, y) + card.inset;
+    let pos = CanvasPoint::new(
+        x + card.origin.x * card.size.x,
+        y + card.origin.y * card.size.y,
+    );
+    cards[focus].set_pos(pos)?;
     if !outline {
         let (previous, rest) = cards.split_at_mut(focus);
         rest[0].clear_parent(&previous[p], false, rank)?;
@@ -244,12 +258,12 @@ fn insert_card(
 fn depth_bands(cards: &mut [Card]) -> Option<()> {
     let mut edges = Vec::with_capacity(cards.len() * 2);
     for card in cards.iter() {
-        edges.extend([card.start().x, card.end().x]);
+        edges.extend([card.start.x, card.end().x]);
     }
     edges.sort_unstable_by(f32::total_cmp);
     edges.dedup();
     for card in cards {
-        let start = edges.partition_point(|&x| x < card.start().x);
+        let start = edges.partition_point(|&x| x < card.start.x);
         let end = edges.partition_point(|&x| x < card.end().x);
         if start >= end || !card.end().x.is_finite() {
             return None;
@@ -259,74 +273,111 @@ fn depth_bands(cards: &mut [Card]) -> Option<()> {
     Some(())
 }
 
+// A uniform segment covers every band in its interval until a partial write
+// splits it. Keep maxima for all cards and for changed cards separately:
+// unchanged cards constrain clearance but never initiate a downstream push.
 #[derive(Clone, Copy)]
 struct Boundary {
     limit: f64,
-    changed: bool,
+    changed: f64,
+    uniform: bool,
 }
 
-// Store one entry per run of bands covered by the same card. In particular,
-// a wide sibling replaces the whole run even if thousands of narrower cards
-// introduce distinct depth coordinates inside it.
-struct Contour(BTreeMap<usize, Boundary>);
+impl Boundary {
+    const EMPTY: Self = Self {
+        limit: f64::NEG_INFINITY,
+        changed: f64::NEG_INFINITY,
+        uniform: true,
+    };
+
+    fn combine(self, other: Self) -> Self {
+        Self {
+            limit: self.limit.max(other.limit),
+            changed: self.changed.max(other.changed),
+            uniform: false,
+        }
+    }
+}
+
+struct Contour {
+    bands: usize,
+    tree: Vec<Boundary>,
+    #[cfg(test)]
+    visits: std::cell::Cell<usize>,
+}
 
 impl Contour {
-    fn new() -> Self {
-        Self(BTreeMap::from([(
-            0,
-            Boundary {
-                limit: f64::NEG_INFINITY,
-                changed: false,
-            },
-        )]))
+    fn new(bands: usize) -> Self {
+        Self {
+            bands,
+            tree: vec![Boundary::EMPTY; 4 * bands],
+            #[cfg(test)]
+            visits: Default::default(),
+        }
     }
 
-    fn covering(&self, band: usize) -> (usize, Boundary) {
-        // The run starting at zero always exists.
-        let (&first, &boundary) = self.0.range(..=band).next_back().unwrap();
-        (first, boundary)
+    fn query(&self, index: usize, span: Range<usize>, range: &Range<usize>) -> Boundary {
+        #[cfg(test)]
+        self.visits.set(self.visits.get() + 1);
+        let value = self.tree[index];
+        if value.uniform || (range.start <= span.start && span.end <= range.end) {
+            return value;
+        }
+        let mid = span.start.midpoint(span.end);
+        let mut result = Boundary::EMPTY;
+        if range.start < mid {
+            result = self.query(index * 2, span.start..mid, range);
+        }
+        if range.end > mid {
+            result = result.combine(self.query(index * 2 + 1, mid..span.end, range));
+        }
+        result
+    }
+
+    fn assign(&mut self, index: usize, span: Range<usize>, range: &Range<usize>, value: Boundary) {
+        if range.start <= span.start && span.end <= range.end {
+            self.tree[index] = value;
+            return;
+        }
+        let left = index * 2;
+        if self.tree[index].uniform {
+            self.tree[left] = self.tree[index];
+            self.tree[left + 1] = self.tree[index];
+        }
+        let mid = span.start.midpoint(span.end);
+        if range.start < mid {
+            self.assign(left, span.start..mid, range, value);
+        }
+        if range.end > mid {
+            self.assign(left + 1, mid..span.end, range, value);
+        }
+        self.tree[index] = self.tree[left].combine(self.tree[left + 1]);
     }
 
     fn push(&self, card: &Card) -> f64 {
-        let (first, _) = self.covering(card.bands.start);
-        let top = f64::from(card.start().y);
-        self.0
-            .range(first..card.bands.end)
-            .filter(|(_, edge)| edge.changed)
-            .map(|(_, edge)| edge.limit - top)
-            .fold(0., f64::max)
+        (self.query(1, 0..self.bands, &card.bands).changed - f64::from(card.start.y)).max(0.)
     }
 
     fn place(&mut self, card: &Card, gap: f32, changed: bool) -> Option<()> {
-        let top = card.start().y;
+        let top = card.start.y;
         let bottom = card.end().y;
-        if !bottom.is_finite() || bottom <= top {
-            return None;
-        }
-        let Range { start, end } = card.bands;
-        let (first, _) = self.covering(start);
-        // Every earlier card in each band ends before the last one. Checking
-        // the rounded placement proves pairwise clearance, including upstream
-        // cards and pairs within the same translated subtree.
-        if self
-            .0
-            .range(first..end)
-            .any(|(_, edge)| f64::from(top) < edge.limit)
+        if !bottom.is_finite()
+            || bottom <= top
+            || f64::from(top) < self.query(1, 0..self.bands, &card.bands).limit
         {
             return None;
         }
-        let (_, next) = self.covering(end);
-        while let Some((&key, _)) = self.0.range(start + 1..end).next() {
-            self.0.remove(&key);
-        }
-        self.0.insert(
-            start,
+        let limit = f64::from(bottom) + f64::from(gap);
+        self.assign(
+            1,
+            0..self.bands,
+            &card.bands,
             Boundary {
-                limit: f64::from(bottom) + f64::from(gap),
-                changed,
+                limit,
+                changed: if changed { limit } else { f64::NEG_INFINITY },
+                uniform: true,
             },
         );
-        self.0.insert(end, next);
         Some(())
     }
 }
@@ -335,7 +386,7 @@ fn push_siblings(cards: &mut [Card], focus: usize, gap: f32, outline: bool) -> O
     if !outline {
         depth_bands(cards)?;
     }
-    let mut contour = Contour::new();
+    let mut contour = Contour::new(cards.iter().map(|c| c.bands.end).max()?);
     let mut i = 0;
     while i < cards.len() {
         // After the focus, preorder visits its children, then successive
@@ -360,10 +411,42 @@ fn push_siblings(cards: &mut [Card], focus: usize, gap: f32, outline: bool) -> O
             if f64::from(card.pos.y) < dest {
                 card.pos.y = card.pos.y.next_up();
             }
+            card.set_pos(card.pos)?;
             let changed = i == focus || push > 0. || card.depth_shift != 0.;
             contour.place(card, gap, changed)?;
         }
         i = end;
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_subtree_queries_do_not_rescan_interleaved_bands() {
+        const N: usize = 1024;
+        let mut contour = Contour::new(N);
+        for i in 0..N {
+            let limit = i as f64;
+            let changed = if i % 2 == 0 { limit } else { f64::NEG_INFINITY };
+            contour.assign(
+                1,
+                0..N,
+                &(i..i + 1),
+                Boundary {
+                    limit,
+                    changed,
+                    uniform: true,
+                },
+            );
+        }
+        for i in 0..N {
+            let span = i % 16..N - 1;
+            let bounds = contour.query(1, 0..N, &span);
+            assert_eq!(bounds.changed, (N - 2) as f64);
+        }
+        assert!(contour.visits.get() <= N * 40);
+    }
 }

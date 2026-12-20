@@ -243,6 +243,9 @@ fn reused_template_cannot_override_pending_layout_or_visibility() {
             template.branch_summary = Some(BranchSummary::new(id(98), [id(97)]));
             template.branch_connector = Some(BranchConnectorStyle::new());
             template.hidden = true;
+            template.collapsed = true;
+            template.extent = NodeExtent::Container;
+            template.expand_container = true;
             template.branch_offset = CanvasPoint::new(78., 23.);
             template
         },
@@ -254,6 +257,9 @@ fn reused_template_cannot_override_pending_layout_or_visibility() {
     assert_eq!(n.sizing, new_node.sizing);
     assert_eq!(n.origin, new_node.origin);
     assert_eq!(n.container, new_node.container);
+    assert_eq!(n.collapsed, new_node.collapsed);
+    assert_eq!(n.extent, new_node.extent);
+    assert_eq!(n.expand_container, new_node.expand_container);
     assert_eq!(n.branch_connector, new_node.branch_connector);
     assert_eq!(n.branch_summary, new_node.branch_summary.as_ref());
     assert_eq!(n.branch_parent, expected.branch_parent);
@@ -1031,4 +1037,48 @@ fn fractional_translation_of_distant_roots_preserves_route() {
         check(&mut store, Cmd::Drop(r));
         assert_eq!(store.graph().edges[&edge].waypoints, [expected]);
     }
+}
+
+#[test]
+fn edge_attachment_is_reserved_for_the_host_even_for_external_payloads() {
+    let mut s = GraphStore::new(graph([card(1, 0, Auto)]));
+    let mut r = request(
+        &[1],
+        DropIntent::AttachToEdge {
+            edge: EdgeId::from_u64(3),
+            label_slot: None,
+            position: CanvasPoint::default(),
+        },
+    );
+    assert!(matches!(
+        drop_commit(&mut s, r.clone()),
+        DropCommitOutcome::Unhandled
+    ));
+    r.external_payload_id = Some("note".into());
+    let outcome = handle_mindmap_drop(
+        &mut s,
+        &MindmapPolicy::default(),
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        r,
+        |_, _| unreachable!(),
+        |_| unreachable!(),
+    );
+    assert!(matches!(outcome, DropCommitOutcome::Unhandled));
+    assert!(!s.can_undo());
+}
+
+#[test]
+fn connector_only_edits_skip_the_hierarchy_on_unindexed_sources() {
+    let store = GraphStore::new(graph([card(1, 0, Auto), card(2, 1, Right)]));
+    let mut meter = Meter::new(&store);
+    meter.scans = Some(Cell::new(0));
+    let cmd = Cmd::SetBranchConnector {
+        node: id(2),
+        connector: Some(BranchConnectorStyle::new()),
+    };
+    let preview = plan(&meter, &MindmapPolicy::default(), &cmd);
+    assert_eq!(meter.scans.unwrap().get(), 0);
+    assert_eq!(preview.changes.len(), 1);
+    assert!(preview.affected_roots.is_empty());
 }

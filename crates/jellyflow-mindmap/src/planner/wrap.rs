@@ -1,19 +1,15 @@
-use super::{Draft, Editor, Result, descendants, facts, finite, solve, wrap_roots};
+use super::{Draft, Editor, Error, Result, finite, placement::document_sizes};
 use crate::{MindmapPolicy, PendingNodeSpec};
+use crate::{
+    ordering::{descendants, facts, wrap_roots},
+    queries::solve,
+};
 use jellyflow::{
-    BranchAxis, BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, CanvasSize,
-    GraphSource, HandlePosition, NodeFacts, NodeId, StoreError, model::normalized_origin,
+    BranchAxis, BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, GraphSource,
+    HandlePosition, HierarchicalSpatialIndex, NodeId, StoreError, node_bounds_checked,
 };
 use jellyflow_layout::{BilateralBalancePolicy, LayoutGeometry, LayoutResult, LayoutScratch};
 use rustc_hash::{FxHashMap, FxHashSet};
-
-fn rect(node: &NodeFacts<'_>, pos: CanvasPoint, size: CanvasSize) -> CanvasRect {
-    let (x, y) = normalized_origin(node.origin);
-    CanvasRect::new(
-        pos - CanvasPoint::new(x * size.width, y * size.height),
-        size,
-    )
-}
 
 impl Editor<'_, '_> {
     pub(super) fn wrap(
@@ -23,7 +19,13 @@ impl Editor<'_, '_> {
         side: Option<Side>,
     ) -> Result<()> {
         let mode = self.policy.default_layout;
-        let roots = wrap_roots(&self.draft, targets.iter().copied(), parent, mode)?;
+        let roots = wrap_roots(
+            &self.draft,
+            targets.iter().copied(),
+            parent,
+            self.policy,
+            Some(self.geometry),
+        )?;
         let explicit = side.filter(|s| *s != Side::Auto);
         let axes = mode.resolve_axes(explicit);
         // Keep the entire selection on one wing, including the first bilateral solve.
@@ -39,7 +41,8 @@ impl Editor<'_, '_> {
                 self.geometry.node_sizes.get(&id).copied(),
                 self.policy.default_card_size,
             );
-            let rect = rect(&n, n.pos, size);
+            let rect =
+                node_bounds_checked(n.pos, size, n.origin).ok_or(StoreError::InvalidGeometry)?;
             bounds = Some(match bounds {
                 Some(b) => b.union(rect).ok_or(StoreError::InvalidGeometry)?,
                 None => rect,
@@ -70,6 +73,7 @@ impl Editor<'_, '_> {
         self.plan.anchor_node = Some(parent.id);
         self.plan.affected_roots.push(parent.id);
         let locked = mode == Mode::Bilateral && explicit.is_some();
+        self.draft.prune_detached(&roots, Some(parent.id));
         for (index, &id) in roots.iter().enumerate() {
             self.reparent(id, Some(parent.id), index as i64 * 10, wing, locked)?;
         }
@@ -78,45 +82,137 @@ impl Editor<'_, '_> {
     }
 }
 
-// Independent roots are pinned by the solver. Find the nearest open sibling-axis
-// interval for the new tree, using the *solved* positions of former siblings.
+// Never move an independent card to make room. If recentering an old tree
+// would hit one, keep the entire old tree at its authored positions and solve
+// only the wrapper. This also keeps its existing routes and offsets intact.
 pub(super) fn solve_at_selection(
     source: &mut Draft<'_>,
     policy: &MindmapPolicy,
-    sizes: LayoutGeometry,
+    geometry: &LayoutGeometry,
     roots: &[NodeId],
-    parent: NodeId,
+    parent: &PendingNodeSpec,
     scratch: &mut LayoutScratch,
 ) -> Result<LayoutResult> {
-    let mut place = |source: &Draft<'_>, sizes| {
+    let tree = FxHashSet::from_iter(descendants(source, &[parent.id]));
+    let mut authored = FxHashMap::default();
+    let mut valid = true;
+    source.for_each_node(&mut |n| {
+        if n.hidden || n.is_container || tree.contains(&n.id) {
+            return;
+        }
+        let size = n.sizing.resolve(
+            geometry.node_sizes.get(&n.id).copied(),
+            policy.default_card_size,
+        );
+        if let Some(rect) = node_bounds_checked(n.pos, size, n.origin) {
+            authored.insert(n.id, rect);
+        } else {
+            valid = false;
+        }
+    });
+    if !valid {
+        return Err(StoreError::InvalidGeometry.into());
+    }
+    let mut sizes = document_sizes(geometry);
+    sizes.node_sizes.insert(parent.id, parent.size_hint);
+    let mut place = |source: &Draft<'_>, roots: &[NodeId]| {
         solve(
             source,
             policy,
-            sizes,
+            &mut sizes,
             roots,
-            Some(parent),
+            Some(parent.id),
             BilateralBalancePolicy::KeepExistingSide,
             scratch,
         )
     };
-    let result = place(source, sizes.clone())?;
-    let tree = FxHashSet::from_iter(descendants(source, &[parent]));
-    let mut bounds: Option<CanvasRect> = None;
+    let mut result = place(source, roots)?;
     let mut old = FxHashMap::default();
     for p in &result.nodes {
-        let r = rect(&facts(source, p.node)?, p.pos, p.size);
-        if tree.contains(&p.node) {
-            bounds = Some(match bounds {
-                Some(b) => b.union(r).ok_or(StoreError::InvalidGeometry)?,
-                None => r,
-            });
-        } else {
-            old.insert(p.node, r);
+        if authored.contains_key(&p.node) {
+            old.insert(
+                p.node,
+                node_bounds_checked(p.pos, p.size, facts(source, p.node)?.origin)
+                    .ok_or(StoreError::InvalidGeometry)?,
+            );
         }
     }
-    let bounds = bounds.ok_or(StoreError::InvalidGeometry)?;
+    let mut fixed = HierarchicalSpatialIndex::default();
+    if !old.is_empty() {
+        for (&id, &r) in &authored {
+            if !old.contains_key(&id) {
+                fixed.upsert(id, r);
+                if !fixed.contains(id) {
+                    return Err(StoreError::InvalidGeometry.into());
+                }
+            }
+        }
+    }
+    let keep_old = old.iter().any(|(id, &r)| {
+        authored[id] != r && fixed.any_in_rect(r, |other| overlaps(r, authored[&other]))
+    });
+    let only_parent = [parent.id];
+    let roots = if keep_old {
+        result = place(source, &only_parent)?;
+        &only_parent[..]
+    } else {
+        authored.extend(old);
+        roots
+    };
+    let bounds = tree_bounds(source, &tree, &result)?;
     let horizontal =
         policy.default_layout.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
+    let shift = open_slot(
+        bounds,
+        authored.values().copied(),
+        horizontal,
+        policy.spacing.nodesep,
+    );
+    if shift != 0. {
+        let delta = if horizontal {
+            CanvasPoint::new(shift, 0.)
+        } else {
+            CanvasPoint::new(0., shift)
+        };
+        let node = source.edit(parent.id)?;
+        node.pos = finite(node.pos + delta)?;
+        result = place(source, roots)?;
+    }
+    // Verify rounded coordinates, including the second solve and any radial layout.
+    let bounds = tree_bounds(source, &tree, &result)?;
+    if authored.values().any(|&r| overlaps(bounds, r)) {
+        return Err(Error::Invalid("wrapped tree overlaps an existing card"));
+    }
+    Ok(result)
+}
+
+fn overlaps(a: CanvasRect, b: CanvasRect) -> bool {
+    a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
+}
+
+fn tree_bounds(
+    source: &Draft<'_>,
+    tree: &FxHashSet<NodeId>,
+    result: &LayoutResult,
+) -> Result<CanvasRect> {
+    let mut bounds: Option<CanvasRect> = None;
+    for p in result.nodes.iter().filter(|p| tree.contains(&p.node)) {
+        let r = node_bounds_checked(p.pos, p.size, facts(source, p.node)?.origin)
+            .ok_or(StoreError::InvalidGeometry)?;
+        bounds = Some(match bounds {
+            Some(b) => b.union(r).ok_or(StoreError::InvalidGeometry)?,
+            None => r,
+        });
+    }
+    bounds.ok_or(StoreError::InvalidGeometry.into())
+}
+
+fn open_slot(
+    bounds: CanvasRect,
+    obstacles: impl Iterator<Item = CanvasRect>,
+    horizontal: bool,
+    gap: f32,
+) -> f32 {
     let project = |r: CanvasRect| {
         if horizontal {
             (r.top(), r.bottom(), r.left(), r.right())
@@ -125,47 +221,25 @@ pub(super) fn solve_at_selection(
         }
     };
     let (left, right, top, bottom) = project(bounds);
-    let gap = policy.spacing.nodesep;
     let mut blocked = Vec::new();
-    source.for_each_node(&mut |n| {
-        if n.hidden || n.is_container || tree.contains(&n.id) {
-            return;
-        }
-        let r = old.get(&n.id).copied().unwrap_or_else(|| {
-            let size = n.sizing.resolve(
-                sizes.node_sizes.get(&n.id).copied(),
-                policy.default_card_size,
-            );
-            rect(&n, n.pos, size)
-        });
+    for r in obstacles {
         let (a, b, start, end) = project(r);
         if left < b && a < right {
             blocked.push((start - bottom - gap, end - top + gap));
         }
-    });
+    }
     blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut up = 0.0_f32;
     let mut down = 0.0_f32;
     for &(start, end) in &blocked {
         if start < down {
             down = down.max(end);
         }
     }
-    if down == 0. {
-        return Ok(result);
-    }
+    let mut up = 0.0_f32;
     for &(start, end) in blocked.iter().rev() {
         if end > up {
             up = up.min(start);
         }
     }
-    let shift = if down <= -up { down } else { up };
-    let delta = if horizontal {
-        CanvasPoint::new(shift, 0.)
-    } else {
-        CanvasPoint::new(0., shift)
-    };
-    let node = source.edit(parent)?;
-    node.pos = finite(node.pos + delta)?;
-    place(source, sizes)
+    if down <= -up { down } else { up }
 }

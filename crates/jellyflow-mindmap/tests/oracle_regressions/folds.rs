@@ -147,10 +147,16 @@ fn two_pass_reveal_reframes_then_restores_folds_camera_and_surviving_selection()
     let first = engine
         .plan_reveal(&s, RevealTarget::Node(id(4)), size, options)
         .unwrap();
+    let mut reference = engine.clone();
+    let (initial_plan, _) = reference.reveal_node(&s, id(4), options, None).unwrap();
+    sync_fold_compaction(&s, &mut reference, &policy, &mut scratch, false).unwrap();
+    let (second, _) = reference.reveal_node(&s, id(4), options, None).unwrap();
+    let expected = RevealPlan::compose_two_phase(initial_plan, second);
     let (plan, effects) =
         reveal_node_compacted(&s, &mut engine, &policy, &mut scratch, id(4), options, None)
             .unwrap()
             .unwrap();
+    assert_eq!(plan, expected);
     assert_eq!(plan.unfolded_ancestors, [id(2)]);
     assert_eq!(plan.restore, first.restore);
     assert_eq!(plan.restore.previous_selection, Some(selection.clone()));
@@ -393,4 +399,63 @@ fn resetting_theme_preserves_local_state_but_drops_resting_overrides() {
     reset_theme(&mut engine, &s, CanvasProfile::default());
     assert_eq!(engine.view().save_state(), state);
     assert!(roots(&engine).is_empty());
+}
+
+#[test]
+fn failed_cross_focus_reveal_preserves_the_entire_resting_layout() {
+    let s = forest();
+    let mut engine = CanvasEngine::default();
+    engine.begin_frame(&s, ViewSize::new(350., 240.));
+    engine.set_focus_root(&s, Some(id(1)));
+    engine.set_view_collapsed(&s, id(2), Some(true));
+    engine.select_node(&s, Some(id(3)));
+    let mut scratch = LayoutScratch::default();
+    let mut policy = MindmapPolicy::default();
+    sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, false).unwrap();
+    let state = engine.view().save_state();
+    let camera = engine.viewport();
+    let previous = engine.view().view_layout_overrides().clone();
+    assert_eq!(roots(&engine), [id(1)]);
+    let resting = engine.view().view_resting_pos(id(3));
+    assert_ne!(resting, Some(pos(&s, 3)));
+    policy.spacing.nodesep = f32::NAN;
+    let options = RevealOptions::default().with_allow_exit_focus_root(true);
+    assert!(matches!(
+        reveal_node_compacted(
+            &s,
+            &mut engine,
+            &policy,
+            &mut scratch,
+            id(8),
+            options,
+            Some(ViewportTransition::FAST)
+        ),
+        Err(MindmapError::Layout(_))
+    ));
+    assert_eq!(engine.viewport(), camera);
+    assert_eq!(engine.view().save_state(), state);
+    assert_eq!(engine.view().focus_root(), Some(id(1)));
+    assert!(engine.view().is_collapsed(id(2)));
+    assert_eq!(engine.view().view_layout_overrides(), &previous);
+    assert_eq!(engine.view().view_resting_pos(id(3)), resting);
+    assert!(!engine.needs_tick());
+}
+
+#[test]
+fn unindexed_forest_builds_one_shared_hierarchy_per_sync() {
+    let store = GraphStore::new(graph((1..=100).flat_map(|i| {
+        [
+            card(i, 0, Auto).with_collapsed(true),
+            card(i + 100, i, Right),
+        ]
+    })));
+    let mut meter = Meter::new(&store);
+    meter.scans = Some(Cell::new(0));
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let policy = MindmapPolicy::default();
+    assert!(sync_fold_compaction(&meter, &mut engine, &policy, &mut scratch, false).unwrap());
+    assert_eq!(roots(&engine).len(), 100);
+    assert!(!sync_fold_compaction(&meter, &mut engine, &policy, &mut scratch, false).unwrap());
+    assert!(meter.scans.unwrap().get() < 12);
 }

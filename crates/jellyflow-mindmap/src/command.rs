@@ -2,7 +2,7 @@ use crate::{BranchDeleteMode, MindmapPolicy, SiblingDirection, SiblingPosition};
 use jellyflow::{
     BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, CanvasPoint, CanvasSize,
     ChangeBatch, CommitError, DropPreview, DropRequest, GraphChange, GraphId, GraphRevisions,
-    GraphSource, NodeId, NodeSizing, StoreError,
+    GraphSource, NodeExtent, NodeId, NodeSizing, StoreError,
 };
 use jellyflow_layout::LayoutError;
 use rustc_hash::FxHashMap;
@@ -29,6 +29,12 @@ pub struct PendingNodeSpec {
     pub origin: (f32, f32),
     pub container: Option<NodeId>,
     #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub extent: NodeExtent,
+    #[serde(default)]
+    pub expand_container: bool,
+    #[serde(default)]
     pub branch_connector: Option<BranchConnectorStyle>,
     #[serde(default)]
     pub branch_summary: Option<BranchSummary>,
@@ -41,6 +47,9 @@ impl PendingNodeSpec {
             size_hint,
             origin: (0., 0.),
             container: None,
+            collapsed: false,
+            extent: NodeExtent::Unbounded,
+            expand_container: false,
             branch_connector: None,
             branch_summary: None,
         }
@@ -203,13 +212,9 @@ impl MindmapCommand {
         parent: PendingNodeSpec,
         side: Option<BranchSide>,
     ) -> Option<Self> {
-        let targets = crate::ordering::wrap_roots(
-            source,
-            targets,
-            &parent,
-            MindmapPolicy::default().default_layout,
-        )
-        .ok()?;
+        let targets =
+            crate::ordering::wrap_roots(source, targets, &parent, &MindmapPolicy::default(), None)
+                .ok()?;
         Some(Self::WrapSelection {
             targets,
             parent,

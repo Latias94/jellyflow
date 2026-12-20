@@ -11,6 +11,8 @@ use std::cell::Cell;
 mod audit;
 #[path = "oracle_regressions/folds.rs"]
 mod folds;
+#[path = "oracle_regressions/placement.rs"]
+mod placement;
 #[path = "oracle_regressions/reflow.rs"]
 mod reflow;
 #[path = "oracle_regressions/study.rs"]

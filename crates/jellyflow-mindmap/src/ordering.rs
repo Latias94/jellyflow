@@ -1,7 +1,7 @@
 use crate::{MindmapError, MindmapPolicy, PendingNodeSpec};
 use jellyflow::{
-    BranchAxis, BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, CanvasView,
-    GraphSource, NodeFacts, NodeId, StoreError,
+    BranchAxis, BranchLayoutMode as Mode, BranchSide as Side, CanvasView, GraphSource, NodeFacts,
+    NodeId, StoreError, node_bounds_checked,
 };
 use jellyflow_layout::LayoutGeometry;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -86,11 +86,7 @@ impl<'a, S: GraphSource + ?Sized> BranchIndex<'a, S> {
             Measurements::Authored => None,
         };
         let size = n.sizing.resolve(measured, self.policy.default_card_size);
-        let origin = CanvasPoint::new(
-            n.pos.x - n.origin.0 * size.width,
-            n.pos.y - n.origin.1 * size.height,
-        );
-        Some(CanvasRect::new(origin, size).center()?.x)
+        Some(node_bounds_checked(n.pos, size, n.origin)?.center()?.x)
     }
 
     fn summary_wing(&mut self, id: NodeId) -> Option<Side> {
@@ -260,7 +256,8 @@ pub(crate) fn wrap_roots<S: GraphSource + ?Sized>(
     source: &S,
     targets: impl IntoIterator<Item = NodeId>,
     parent: &PendingNodeSpec,
-    mode: Mode,
+    policy: &MindmapPolicy,
+    geometry: Option<&LayoutGeometry>,
 ) -> Result<Vec<NodeId>, MindmapError> {
     if source.node(parent.id).is_some() {
         return Err(StoreError::DuplicateNode(parent.id).into());
@@ -270,12 +267,16 @@ pub(crate) fn wrap_roots<S: GraphSource + ?Sized>(
             "a wrapping parent cannot be a summary",
         ));
     }
-    let horizontal = mode.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
+    let horizontal =
+        policy.default_layout.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
     let mut ordered = top_level(source, targets, |n| {
         if n.is_container || n.branch_summary.is_some() || n.hidden {
             return Err(MindmapError::Invalid("expected visible, ordinary cards"));
         }
-        let (x, y) = (n.pos.x, n.pos.y);
+        let measured = geometry.and_then(|g| g.node_sizes.get(&n.id).copied());
+        let size = n.sizing.resolve(measured, policy.default_card_size);
+        let rect = node_bounds_checked(n.pos, size, n.origin).ok_or(StoreError::InvalidGeometry)?;
+        let (x, y) = (rect.left(), rect.top());
         Ok(if horizontal {
             (x, y, n.id)
         } else {

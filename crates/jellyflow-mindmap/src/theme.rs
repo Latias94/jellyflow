@@ -443,10 +443,13 @@ impl MindmapTheme {
         let mut attachment = None;
         let mut summary = false;
         let mut member = false;
+        let mut parent_layout = None;
         for node in lineage(source, id) {
             if node.id == id {
                 summary = node.branch_summary.is_some();
                 member = node.container.is_some();
+            } else {
+                parent_layout = parent_layout.or(node.branch_layout);
             }
             attachment =
                 attachment.or_else(|| node.branch_connector.and_then(|style| style.attachment));
@@ -465,8 +468,16 @@ impl MindmapTheme {
         }
         let style_depth = if depth == 0 && member { 2 } else { depth };
         let mut style = self.resolve_node_style(style_depth, index);
-        if let Some(BranchAttachment::BottomUnderline { min_depth, .. }) = attachment
-            && depth >= min_depth
+        let axes = parent_layout
+            .unwrap_or(self.skeleton.default_layout)
+            .resolve_axes(None);
+        if depth > 0
+            && attachment
+                .unwrap_or(self.skeleton.branch.attachment)
+                .applies_underline_at(
+                    usize::from(depth),
+                    axes.sibling_axis == jellyflow::BranchAxis::Vertical,
+                )
         {
             style.shape = NodeShape::Underline;
             style.underlined = true;
