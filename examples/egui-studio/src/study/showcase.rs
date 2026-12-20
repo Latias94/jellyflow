@@ -119,11 +119,7 @@ fn prepare(scene: &mut StudyScene, ui: &Ui) {
         };
     }
     scene.store = StudyStore::new(graph);
-    assert!(apply_mindmap_layout(
-        &mut scene.store,
-        None,
-        scene.layout_mode
-    ));
+    assert!(apply_mindmap_layout(&mut scene.store, None, scene.layout_mode).unwrap());
     scene.settle_pass = 2;
     scene.theme_layout_pending = false;
     scene.canvas.appearance.minimap = MiniMapPlacement::Hidden;
@@ -294,7 +290,15 @@ fn rasterize(
         let Primitive::Mesh(mesh) = item.primitive else {
             panic!("unexpected paint callback")
         };
-        assert_eq!(mesh.texture_id, id);
+        let atlas = if mesh.texture_id == id {
+            &atlas
+        } else {
+            let egui::ImageData::Color(texture) = &output.textures_delta.set[&mesh.texture_id]
+                .last()
+                .unwrap()
+                .image;
+            texture.as_ref()
+        };
         let clip = item.clip_rect.intersect(Rect::from_min_size(
             Pos2::ZERO,
             vec2(width as f32, height as f32),
@@ -319,8 +323,8 @@ fn rasterize(
                     }
                     let uv = a.uv.to_vec2() * u + b.uv.to_vec2() * v + c.uv.to_vec2() * w;
                     let texel = atlas[(
-                        (uv.x * atlas.width() as f32) as usize,
-                        (uv.y * atlas.height() as f32) as usize,
+                        ((uv.x * atlas.width() as f32) as usize).min(atlas.width() - 1),
+                        ((uv.y * atlas.height() as f32) as usize).min(atlas.height() - 1),
                     )];
                     let channel = |i: usize| {
                         let value = u * f32::from(a.color[i])
@@ -346,9 +350,13 @@ fn studio_canvases_settle_and_capture() {
     let dir = std::env::var_os("JELLYFLOW_CAPTURE_EGUI_DIR").map(std::path::PathBuf::from);
     const W: usize = 1440;
     const H: usize = 900;
-    for slug in ["tree", "graph", "argument", "matrix", "timeline", "study"] {
+    for slug in [
+        "tree", "graph", "argument", "matrix", "timeline", "study", "mindmap", "shader",
+    ] {
         let ctx = Context::default();
-        crate::apply_visuals(&ctx, false);
+        crate::apply_visuals(&ctx, slug == "shader");
+        let mut mindmap = crate::mindmap::MindmapScene::new();
+        let mut shader = crate::shader::ShaderScene::new();
         let mut study = StudyScene::new(false);
         let mut research = ResearchScene::new(&format!("#research/{slug}"));
         let mut output = egui::FullOutput::default();
@@ -361,16 +369,29 @@ fn studio_canvases_settle_and_capture() {
             output.viewport_output.clear();
             output.append(ctx.run_ui(input, |ui| {
                 egui::Panel::top("toolbar").show(ui, |ui| {
-                    if slug == "study" {
+                    if slug == "mindmap" {
+                        mindmap.ui_toolbar(ui);
+                    } else if slug == "shader" {
+                        shader.ui_toolbar(ui);
+                    } else if slug == "study" {
                         study.ui_toolbar(ui);
                     } else {
                         research.ui_toolbar(ui);
                     }
                 });
+                if slug == "shader" {
+                    egui::Panel::right("inspector")
+                        .default_size(260.)
+                        .show(ui, |ui| shader.ui_inspector(&ctx, ui));
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
-                        if slug == "study" {
+                        if slug == "mindmap" {
+                            mindmap.ui_canvas(&ctx, ui);
+                        } else if slug == "shader" {
+                            shader.ui_canvas(&ctx, ui);
+                        } else if slug == "study" {
                             study.ui_canvas(&ctx, ui);
                         } else {
                             research.ui_canvas(ui);

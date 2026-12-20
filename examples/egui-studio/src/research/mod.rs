@@ -100,6 +100,10 @@ impl ResearchScene {
         scene
     }
 
+    pub(crate) fn cancel_review(&mut self) {
+        self.review
+            .cancel(&mut self.diagrams[ResearchArchetype::ExtractionTree as usize]);
+    }
     pub fn follow_hash(&mut self, hash: &str) {
         let path = hash.trim().trim_start_matches('#');
         if path.eq_ignore_ascii_case("research") {
@@ -108,6 +112,9 @@ impl ResearchScene {
             && base.eq_ignore_ascii_case("research")
             && let Some(view) = ResearchArchetype::from_slug(slug)
         {
+            if view != self.active {
+                self.cancel_review();
+            }
             self.active = view;
         }
     }
@@ -142,6 +149,7 @@ impl ResearchScene {
                     .selectable_value(&mut self.active, view, RichText::new(view.label()).strong())
                     .clicked()
                 {
+                    self.cancel_review();
                     hash = Some(format!("#research/{}", view.slug()));
                 }
             }
@@ -292,6 +300,7 @@ struct Diagram {
     prepare: Option<fn(&mut Diagram, &Painter)>,
     adorn: Option<Ornament>,
     hud: Option<Hud>,
+    timeline: Option<timeline::Axis>,
     excerpt: Option<tree::Excerpt>,
 }
 
@@ -302,7 +311,7 @@ impl Diagram {
         profile.drop.enable_edge_splice = false;
         profile.scene.show_bend_handles = false;
         profile.scene.show_reconnect_knobs = false;
-        let mut canvas = FlowCanvasState::new(profile);
+        let mut canvas = FlowCanvasState::new(profile).with_appearance(crate::canvas_appearance());
         canvas.appearance.theme = CanvasTheme::light();
         canvas.appearance.theme.grid = Color32::from_gray(219);
         canvas.appearance.theme.grid_major = Color32::from_gray(202);
@@ -319,6 +328,7 @@ impl Diagram {
             live_decoration: None,
             adorn: None,
             hud: None,
+            timeline: None,
             excerpt: None,
             prepare: None,
         }
@@ -339,14 +349,17 @@ impl Diagram {
             prepare(self, ui.painter());
         }
         let editing = tree::before_canvas(self, ui);
-        if self.canvas.is_camera_preview_active()
+        let blocked = crate::input::ime(ui.ctx()).blocked;
+        if !blocked
+            && self.canvas.is_camera_preview_active()
             && ui.input_mut(|i| {
                 !i.focused || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
             })
         {
             self.canvas.cancel_camera_preview(None);
         }
-        if !editing
+        if !blocked
+            && !editing
             && !self.canvas.engine.has_active_gesture()
             && !self.canvas.has_text_selection(ui.ctx())
             && (self.filter != 0 || self.canvas.engine.view().focus_root().is_some())
@@ -450,7 +463,13 @@ impl Diagram {
                 .map(|id| s.graph().edges[&id].data)
                 .unwrap_or_default(),
         };
-        let mut layer = self.layer;
+        let mut layer = |p: &Painter, s: &Store, f: &CanvasPaintContext| {
+            if let Some(axis) = &self.timeline {
+                timeline::epochs(p, axis, f);
+            } else {
+                (self.layer)(p, s, f);
+            }
+        };
         let mut resolve_size = |p: &Painter, s: &Store, ctx: &EdgeLabelContext| {
             label_extent(p, &ctx.text, ctx.zoom, s.graph().edges[&ctx.item.edge].data)
         };
@@ -520,16 +539,24 @@ impl Diagram {
             surface(ui.painter(), r, 1., SLATE, false);
             match kind {
                 Hud::Scorecard => argument::scorecard(ui, r),
-                Hud::Scrubber => timeline::scrubber(ui, r, &mut self.canvas, size),
+                Hud::Scrubber => timeline::scrubber(
+                    ui,
+                    r,
+                    &mut self.canvas,
+                    size,
+                    self.timeline.as_ref().unwrap(),
+                ),
             }
         }
         if self.excerpt.is_some() {
-            if response.events.iter().any(|event| {
-                matches!(
-                    event,
-                    CanvasEvent::NodeFoldToggled { .. } | CanvasEvent::FocusRootChanged { .. }
-                )
-            }) {
+            if response.changed
+                || response.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        CanvasEvent::NodeFoldToggled { .. } | CanvasEvent::FocusRootChanged { .. }
+                    )
+                })
+            {
                 tree::reflow(self);
             }
             tree::update(self, ui.ctx(), edit);
@@ -547,7 +574,7 @@ impl Diagram {
     }
 }
 
-fn label_extent(p: &Painter, text: &str, zoom: f32, style: EdgeStyle) -> Vec2 {
+pub(crate) fn label_extent(p: &Painter, text: &str, zoom: f32, style: EdgeStyle) -> Vec2 {
     let size = p
         .layout_no_wrap(text.into(), FontId::proportional(15. * zoom), WHITE)
         .size();

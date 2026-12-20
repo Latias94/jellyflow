@@ -1,0 +1,218 @@
+use super::*;
+impl StudyScene {
+    pub(crate) fn sync_topic_profile(&mut self) {
+        let mut profile = *self.canvas.engine.profile();
+        profile.drop.orientation = self.layout_mode.policy().default_layout;
+        profile.scene.compact_zoom = Some(COMPACT_ZOOM);
+        profile.scene.overview_zoom = Some(if self.topics { 0.18 } else { OVERVIEW_ZOOM });
+        self.canvas.engine.set_profile(profile);
+    }
+
+    pub(crate) fn policy(&self) -> MindmapPolicy {
+        let mut policy = self.layout_mode.policy();
+        if self.topics {
+            match &mut policy.layout_strategy {
+                MindmapLayoutStrategy::Radial(options) => {
+                    // Place the long summary branch on the wide axis of the viewport.
+                    options.direction = jellyflow_layout::LayoutDirection::BottomToTop;
+                    options.node_gap = 6.0;
+                    options.rank_gap = 10.0;
+                }
+                _ if self.layout_mode == StudyLayoutMode::TopDown => {
+                    policy.spacing.nodesep = 12.0;
+                }
+                _ if self.layout_mode == StudyLayoutMode::Bilateral => {
+                    policy.spacing.nodesep = 42.0;
+                    policy.spacing.ranksep = 48.0;
+                }
+                _ => {}
+            }
+        }
+        policy
+    }
+
+    pub(crate) fn apply_layout(&mut self, mode: StudyLayoutMode) {
+        let switching_theme = std::mem::take(&mut self.theme_layout_pending);
+        if !switching_theme {
+            self.record();
+        }
+        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
+        let changed =
+            match apply_mindmap_layout(&mut self.store, Some(self.canvas.engine.view()), mode) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    if switching_theme {
+                        self.restore_presentation(self.previous);
+                    }
+                    self.status = error.to_string();
+                    return;
+                }
+            };
+        self.reveal_return.clear();
+        self.layout_mode = mode;
+        self.sync_topic_profile();
+        self.canvas.engine.clear_view_layout_overrides(None, false);
+        self.record();
+        self.canvas.engine.sync(&self.store);
+        self.refresh_fold_layout();
+        if changed {
+            self.canvas
+                .animate_layout_from_rect_snapshot(&before, &self.store);
+        }
+        self.fit_layout(
+            46.0,
+            (!switching_theme).then_some(ViewportTransition::millis(220)),
+        );
+        self.status = if changed {
+            format!("Applied {mode:?} layout.")
+        } else {
+            format!("{mode:?} layout already up to date.")
+        };
+    }
+
+    pub(super) fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
+        self.reveal_return.clear();
+        self.canvas.engine.sync(&self.store);
+        if let Some(bounds) = self.canvas.engine.view().content_bounds(&self.store, false) {
+            self.canvas.engine.fit_bounds_avoiding_panel(
+                bounds,
+                self.viewport_size,
+                self.canvas.minimap_bounds(),
+                padding,
+                transition,
+            );
+        }
+    }
+
+    pub(crate) fn fit_topics(&mut self, transition: Option<ViewportTransition>) {
+        let padding = (self.viewport_size.width * 0.035).min(32.0);
+        self.fit_layout(padding, transition);
+    }
+}
+pub(super) fn branch_roots(graph: &StudyGraph) -> Vec<NodeId> {
+    let parents: BTreeSet<_> = graph
+        .nodes
+        .values()
+        .filter_map(Node::hierarchy_parent)
+        .collect();
+    parents
+        .into_iter()
+        .filter(|id| graph.nodes[id].hierarchy_parent().is_none())
+        .collect()
+}
+
+pub(super) fn shoal_changes(
+    source: &impl jellyflow::GraphSource,
+    geometry: LayoutGeometry,
+    roots: Vec<NodeId>,
+) -> Result<Vec<GraphChange>, jellyflow_layout::LayoutError> {
+    let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
+    options.spacing = LayoutSpacing {
+        nodesep: 32.0,
+        ranksep: 72.0,
+        edgesep: 22.0,
+    };
+    let request = LayoutRequest::new(LayoutAlgorithm::Shoal(options))
+        .with_geometry(geometry)
+        .with_edge_routes(false)
+        .with_scope(LayoutScope::Branches(roots));
+    Ok(solve_layout(source, &request)?.into_changes(source, &LayoutApplyOptions::geometry()))
+}
+
+pub(super) fn apply_mindmap_layout(
+    store: &mut StudyStore,
+    view: Option<&CanvasView>,
+    mode: StudyLayoutMode,
+) -> Result<bool, jellyflow_mindmap::MindmapError> {
+    layout_with_sizes(store, view, mode, mode.policy(), &[])
+}
+
+pub(crate) fn layout_with_sizes(
+    store: &mut StudyStore,
+    view: Option<&CanvasView>,
+    mode: StudyLayoutMode,
+    policy: MindmapPolicy,
+    sizes: &[(NodeId, CanvasSize)],
+) -> Result<bool, jellyflow_mindmap::MindmapError> {
+    let geometry = view
+        .map(LayoutGeometry::sizes_from_view)
+        .unwrap_or_default()
+        .with_default_node_size(policy.default_card_size);
+    let roots = branch_roots(store.graph());
+    let offsets: Vec<_> = store
+        .graph()
+        .nodes
+        .values()
+        .filter(|node| node.branch_offset != CanvasPoint::default())
+        .map(|node| GraphChange::SetBranchOffset {
+            node: node.id,
+            offset: CanvasPoint::default(),
+        })
+        .collect();
+    let result = store.try_transaction_receipt::<jellyflow_mindmap::MindmapError>(|tx| {
+        for &(id, size) in sizes {
+            tx.resize_node(id, NodeSizing::fixed_size(size))?;
+        }
+        tx.apply_changes(&offsets)?;
+        let source = tx.as_source();
+        let changes = if mode == StudyLayoutMode::Shoal {
+            shoal_changes(&source, geometry.clone(), roots)?
+        } else {
+            // Radial packing translates components, so exclude loose cards and frame members.
+            let command = if matches!(mode, StudyLayoutMode::Radial(_)) {
+                MindmapCommand::ReflowOnSizeChange {
+                    changed_nodes: roots,
+                    anchor: None,
+                }
+            } else {
+                MindmapCommand::TidyAllForest {
+                    clear_manual_offsets: false,
+                    rebalance_wings: false,
+                }
+            };
+            plan_mindmap_command(
+                &source,
+                &policy,
+                &geometry,
+                &mut LayoutScratch::default(),
+                &command,
+            )?
+            .changes
+        };
+        tx.apply_changes(&changes)?;
+        // Keep the synthesis frame and its free notes above the outermost ring.
+        let graph = tx.graph();
+        if let Some(frame) = graph.nodes.values().find(|n| n.data.is_frame)
+            && let Some(top) = graph
+                .nodes
+                .values()
+                .filter(|n| !n.is_container && n.container.is_none())
+                .map(|n| n.pos.y)
+                .min_by(f32::total_cmp)
+        {
+            let size = frame.sizing.resolve(
+                geometry.node_sizes.get(&frame.id).copied(),
+                policy.default_card_size,
+            );
+            let dy = top - 48.0 - size.height - frame.pos.y;
+            if dy.abs() > 0.5 {
+                let moves = graph
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        n.id == frame.id
+                            || (n.container == Some(frame.id) && n.hierarchy_parent().is_none())
+                    })
+                    .map(|n| (n.id, n.pos + CanvasPoint::new(0.0, dy)))
+                    .collect();
+                tx.apply_changes(&[GraphChange::MoveNodes(moves)])?;
+            }
+        }
+        Ok(())
+    });
+    match result? {
+        ApplyOutcome::Applied(_) => Ok(true),
+        ApplyOutcome::Rejected(error) => Err(error.into()),
+        _ => Ok(false),
+    }
+}

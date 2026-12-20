@@ -1,11 +1,8 @@
-use egui::{Context, Event, Id, ImeEvent, Key};
-use jellyflow::{
-    ApplyOutcome, CanvasSize, EdgeRoute, KeySample, LogicalKey, ModifiersState, NodeId, NodeSizing,
-};
+use jellyflow::{ApplyOutcome, CanvasSize, EdgeRoute, NodeId, NodeSizing};
 use jellyflow_layout::LayoutGeometry;
 use jellyflow_mindmap::{
-    CollectorTarget, FocusScope, MindmapCommand, MindmapKeyIntent, PendingNodeSpec,
-    apply_mindmap_command, navigate_branch, resolve_mindmap_key, sync_fold_compaction,
+    CollectorTarget, MindmapCommand, MindmapKeyIntent, PendingNodeSpec, apply_mindmap_command,
+    navigate_branch, sync_fold_compaction,
 };
 
 use super::{StudyCard, StudyScene};
@@ -68,10 +65,11 @@ impl StudyScene {
             .iter()
             .copied()
             .find(|id| {
-                graph
-                    .nodes
-                    .get(id)
-                    .is_some_and(|n| !n.data.is_frame && n.container.is_none())
+                self.canvas.engine.view().is_node_effectively_visible(*id)
+                    && graph
+                        .nodes
+                        .get(id)
+                        .is_some_and(|n| !n.data.is_frame && n.container.is_none())
             });
         let fallback = graph
             .nodes
@@ -79,12 +77,21 @@ impl StudyScene {
             .filter(|n| !n.data.is_frame && n.branch_parent.is_none() && n.container.is_none())
             .min_by_key(|n| (n.sibling_order, n.id))
             .map(|n| n.id);
+        let fallback = self.canvas.engine.view().focus_root().or(fallback);
         let Some(parent) = selected.or(fallback) else {
             return;
         };
         // Selecting the last inserted note is feedback. Keep the collection cursor on its topic.
         let mut collector = self
             .collector
+            .filter(|c| {
+                self.canvas.engine.view().focus_root().is_none()
+                    || self
+                        .canvas
+                        .engine
+                        .view()
+                        .is_node_effectively_visible(c.parent)
+            })
             .filter(|c| c.after_sibling == selected || c.parent == parent)
             .unwrap_or_else(|| CollectorTarget::new(parent));
         collector.fallback_root = fallback;
@@ -102,8 +109,40 @@ impl StudyScene {
         }
     }
 
+    pub(crate) fn wrap_selection(&mut self) {
+        let view = self.canvas.engine.view();
+        let selected = &view.selection().nodes;
+        // The planner always creates a new document root for a wrap.
+        if view.focus_root().is_some() {
+            self.status = "Exit focus before wrapping branches.".into();
+            return;
+        }
+        let Some(command) = MindmapCommand::wrap_selection(
+            &self.store,
+            selected.iter().copied(),
+            self.pending_card(),
+            None,
+        ) else {
+            self.status = "Select branches to wrap together.".into();
+            return;
+        };
+        if self.apply_edit(command) {
+            self.status = "Wrapped selection. Press F2 to rename the parent.".into();
+        }
+    }
+
     pub(crate) fn add_summary(&mut self) {
         let selection = &self.canvas.engine.view().selection().nodes;
+        if self
+            .canvas
+            .engine
+            .view()
+            .focus_root()
+            .is_some_and(|root| selection.contains(&root))
+        {
+            self.status = "Exit focus to summarize the focused branch.".into();
+            return;
+        }
         let Some(command) = MindmapCommand::add_summary_from_selection_with_spec(
             &self.store,
             selection.iter().copied(),
@@ -139,7 +178,10 @@ impl StudyScene {
 
     fn apply_edit(&mut self, command: MindmapCommand) -> bool {
         let new_id = match &command {
-            MindmapCommand::AddSummary { node: new_node, .. }
+            MindmapCommand::WrapSelection {
+                parent: new_node, ..
+            }
+            | MindmapCommand::AddSummary { node: new_node, .. }
             | MindmapCommand::InsertChild { new_node, .. }
             | MindmapCommand::InsertSibling { new_node, .. } => Some(new_node.id),
             _ => None,
@@ -201,102 +243,6 @@ impl StudyScene {
         false
     }
 
-    pub(super) fn handle_keys(&mut self, ctx: &Context, canvas: Id) -> bool {
-        // A commit and its confirming Enter can arrive in the same input pass.
-        let mut composing = self.ime_active;
-        ctx.input(|input| {
-            for event in &input.raw.events {
-                #[allow(
-                    deprecated,
-                    reason = "Match legacy IME notifications accepted by the canvas adapter"
-                )]
-                match event {
-                    Event::Ime(ImeEvent::Enabled) => self.ime_active = true,
-                    Event::Ime(ImeEvent::Preedit { text, .. }) => {
-                        self.ime_active = !text.is_empty()
-                    }
-                    Event::Ime(ImeEvent::Commit(_)) => {
-                        composing = true;
-                        self.ime_active = false;
-                    }
-                    Event::Ime(ImeEvent::Disabled) | Event::WindowFocused(false) => {
-                        self.ime_active = false
-                    }
-                    Event::Ime(ImeEvent::DeleteSurrounding { .. }) => composing = true,
-                    _ => {}
-                }
-                composing |= self.ime_active;
-            }
-        });
-        if !ctx.input(|input| input.focused)
-            || self.canvas.editing_node().is_some()
-            || !ctx.memory(|m| m.has_focus(canvas))
-            || self.canvas.engine.captured_button().is_some()
-            || self.canvas.active_external_drag().is_some()
-            || self.canvas.engine.view().selection().nodes.is_empty()
-        {
-            return composing;
-        }
-        enum Action {
-            Summary,
-            Connector,
-            Mindmap(MindmapKeyIntent),
-        }
-        let mut intents = Vec::new();
-        ctx.input_mut(|input| {
-            input.events.retain(|event| {
-                let Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers: m,
-                    repeat,
-                    ..
-                } = event
-                else {
-                    return true;
-                };
-                if !composing && !repeat && m.shift && !m.alt {
-                    let command = m.command || m.ctrl || m.mac_cmd;
-                    let shortcut = match (*key, command) {
-                        (Key::S, _) => Some(Action::Summary),
-                        (Key::B, true) | (Key::C, false) => Some(Action::Connector),
-                        _ => None,
-                    };
-                    if let Some(action) = shortcut {
-                        intents.push(action);
-                        return false;
-                    }
-                }
-                let logical = match key {
-                    Key::Enter => LogicalKey::Enter,
-                    Key::Tab => LogicalKey::Tab,
-                    Key::ArrowUp => LogicalKey::ArrowUp,
-                    Key::ArrowDown => LogicalKey::ArrowDown,
-                    Key::ArrowLeft => LogicalKey::ArrowLeft,
-                    Key::ArrowRight => LogicalKey::ArrowRight,
-                    _ => return true,
-                };
-                let modifiers = ModifiersState::new(m.shift, m.alt, m.ctrl, m.mac_cmd, m.command);
-                let sample = KeySample::new(logical, modifiers)
-                    .with_composing(composing)
-                    .with_repeat(*repeat);
-                if let Some(intent) = resolve_mindmap_key(FocusScope::CanvasNode, sample) {
-                    intents.push(Action::Mindmap(intent));
-                    return false;
-                }
-                true
-            });
-        });
-        for intent in intents {
-            match intent {
-                Action::Summary => self.add_summary(),
-                Action::Connector => self.cycle_connector(),
-                Action::Mindmap(intent) => self.apply_key(intent),
-            }
-        }
-        composing
-    }
-
     pub(crate) fn apply_key(&mut self, intent: MindmapKeyIntent) {
         let view = self.canvas.engine.view();
         let Some(&node) = view.selection().nodes.first() else {
@@ -311,6 +257,17 @@ impl StudyScene {
             return;
         }
         if self.store.graph().nodes[&node].is_container {
+            return;
+        }
+        if let Some(root) = view.focus_root()
+            && (!view.is_node_effectively_visible(node)
+                || (root == node && !matches!(intent, MindmapKeyIntent::InsertChild))
+                || (matches!(intent, MindmapKeyIntent::Outdent)
+                    && view.selection().nodes.iter().any(|id| {
+                        *id == root || self.store.graph().nodes[id].hierarchy_parent() == Some(root)
+                    })))
+        {
+            self.status = "Exit focus to edit outside this branch.".into();
             return;
         }
         let command = match intent {

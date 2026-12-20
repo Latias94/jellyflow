@@ -508,6 +508,15 @@ fn edited_report_expands_and_reflows_the_next_branch() {
     assert!(rect(d, next).top() - rect(d, report).bottom() >= first_gap - 2.);
     assert!(!d.canvas.engine.needs_tick() && !f.ctx.has_requested_repaint());
 
+    let d = &mut f.scene.diagrams[ExtractionTree as usize];
+    d.canvas.select_node(&d.store, Some(next));
+    f.step(vec![shortcut(Key::D, Modifiers::COMMAND)]);
+    assert!(f.diagram().store.graph().nodes.len() > before.nodes.len());
+    f.step(vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+    f.step(vec![]);
+    let d = f.diagram();
+    assert_eq!(d.store.graph().nodes.len(), before.nodes.len());
+    assert!(rect(d, next).top() - rect(d, report).bottom() >= first_gap - 2.);
     let parent = d.store.graph().nodes[&report].branch_parent.unwrap();
     let d = &mut f.scene.diagrams[ExtractionTree as usize];
     f.scene.review.fold(d, parent);
@@ -540,7 +549,10 @@ fn extra_labels_have_their_own_projected_width() {
         let hit = f.diagram().canvas.engine.hit_plan().unwrap();
         let primary = hit.edge_label_bounds_at(id, 0).unwrap();
         let extra = hit.edge_label_bounds_at(id, 1).unwrap();
-        assert!(extra.size.width < primary.size.width * 0.2);
+        // Hit bounds include the logical minimum even when the glyphs are narrower.
+        let min = f.diagram().canvas.appearance.edge_label_min_hit_size.x;
+        assert!(extra.size.width <= (primary.size.width * 0.2).max(min + 0.01));
+        assert!(extra.size.width >= min - 0.01);
         assert!(!primary.intersects(extra));
         assert_eq!(f.pick(extra.center().unwrap()), HitTarget::Edge(id));
     }
@@ -660,4 +672,47 @@ fn compact_report_hides_edit_and_keeps_canonical_size() {
         );
         assert_eq!(f.diagram().canvas.engine.view().node_size(id), Some(size));
     }
+}
+
+#[test]
+fn review_hover_escape_and_enter_transfer_the_original_selection() {
+    let mut f = Fixture::new(ExtractionTree);
+    f.scene.review.open = true;
+    f.step(vec![]);
+    let output = f.step(vec![]);
+    let d = f.diagram();
+    let start = d.canvas.engine.viewport();
+    let selected = d.canvas.engine.view().selection().clone();
+    let pos = text_center(&output, "1. Sensory Memory");
+    let at = pos2(1350., pos.y);
+    f.step(vec![Event::PointerMoved(at)]);
+    assert!(f.diagram().canvas.is_peek_reveal_active());
+    f.step(vec![key(Key::Escape)]);
+    f.step(vec![]);
+    assert!(!f.diagram().canvas.is_peek_reveal_active());
+    assert_eq!(f.diagram().canvas.engine.viewport(), start);
+    assert_eq!(f.diagram().canvas.engine.view().selection(), &selected);
+    f.step(vec![Event::PointerMoved(pos2(1350., 60.))]);
+    f.step(vec![Event::PointerMoved(at)]);
+    f.step(vec![key(Key::Enter)]);
+    assert!(!f.diagram().canvas.is_peek_reveal_active());
+    assert_ne!(f.diagram().canvas.engine.view().selection(), &selected);
+    f.step(vec![key(Key::Escape)]);
+    assert_eq!(f.diagram().canvas.engine.view().selection(), &selected);
+    assert!(!f.diagram().store.can_undo());
+}
+
+#[test]
+fn ime_escape_does_not_close_report() {
+    let mut f = Fixture::new(ExtractionTree);
+    let output = f.step(vec![]);
+    f.click(text_center(&output, "Edit"));
+    f.step(vec![
+        Event::Ime(egui::ImeEvent::Preedit {
+            text: "go".into(),
+            active_range_chars: None,
+        }),
+        key(Key::Escape),
+    ]);
+    assert!(f.diagram().canvas.editing_node().is_some());
 }

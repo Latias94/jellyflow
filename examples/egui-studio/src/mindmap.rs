@@ -1,10 +1,8 @@
 //! Compact topic editor built on the Study canvas and its mindmap commands.
-use std::collections::{BTreeSet, VecDeque};
 
-use egui::{Context, Key, Modifiers, Ui};
+use egui::{Context, Ui};
 use jellyflow::{
-    BranchConnectorStyle, BranchSide, BranchSummary, Edge, EdgeRoute, GraphRevisions, NodeId,
-    ViewportTransition,
+    BranchConnectorStyle, BranchSide, BranchSummary, Edge, EdgeRoute, NodeId, ViewportTransition,
 };
 use jellyflow_mindmap::{MindmapKeyIntent, SiblingPosition};
 
@@ -13,7 +11,7 @@ use crate::study::{
     styles::{self, Preset},
 };
 
-const HISTORY_LIMIT: usize = 100;
+use crate::study::HISTORY_LIMIT;
 
 pub(crate) fn topic(
     graph: &mut StudyGraph,
@@ -53,82 +51,8 @@ fn ocean() -> StudyStore {
     StudyStore::new(graph).with_max_history(HISTORY_LIMIT)
 }
 
-// A fold has no GraphStore entry. Keep its position in the same undo sequence as
-// document edits, including implicit unfolds when adding a child to a folded topic.
-#[derive(Clone, Copy, PartialEq)]
-struct Presentation {
-    preset: Preset,
-    layout: StudyLayoutMode,
-}
-
-impl Presentation {
-    fn read(editor: &StudyScene) -> Self {
-        Self {
-            preset: editor.preset,
-            layout: editor.layout_mode,
-        }
-    }
-}
-
-struct Edit {
-    revisions: GraphRevisions,
-    folds: Vec<(NodeId, bool)>,
-    previous: Presentation,
-}
-
-fn revision_delta(after: GraphRevisions, before: GraphRevisions) -> GraphRevisions {
-    GraphRevisions {
-        topology: after.topology.wrapping_sub(before.topology),
-        geometry: after.geometry.wrapping_sub(before.geometry),
-        content: after.content.wrapping_sub(before.content),
-    }
-}
-
-impl Edit {
-    // GraphStore exposes no stack depth. Each independent transaction advances one or
-    // more axes, and replay advances exactly the same axes, even for a mixed batch.
-    fn replay(&self, store: &mut StudyStore, redo: bool) -> bool {
-        let advance = if redo {
-            StudyStore::redo
-        } else {
-            StudyStore::undo
-        };
-        let rollback = if redo {
-            StudyStore::undo
-        } else {
-            StudyStore::redo
-        };
-        let start = store.revisions();
-        let mut steps = 0;
-        loop {
-            let done = revision_delta(store.revisions(), start);
-            if done == self.revisions {
-                return true;
-            }
-            if done.topology > self.revisions.topology
-                || done.geometry > self.revisions.geometry
-                || done.content > self.revisions.content
-                || !advance(store)
-            {
-                // The bounded store may have evicted part of the oldest group.
-                // Never apply its presentation or leave the graph half restored.
-                for _ in 0..steps {
-                    rollback(store);
-                }
-                return false;
-            }
-            steps += 1;
-        }
-    }
-}
-
 pub struct MindmapScene {
     pub(crate) editor: StudyScene,
-    undo: VecDeque<Edit>,
-    redo: Vec<Edit>,
-    previous: Presentation,
-    folded: BTreeSet<NodeId>,
-    revisions: GraphRevisions,
     initialized: bool,
 }
 
@@ -137,114 +61,8 @@ impl MindmapScene {
         let mut editor = StudyScene::for_topics(ocean());
         editor.status = "Select a topic · Tab adds a child · Enter adds a sibling · F2 renames · Alt-drag merges".into();
         Self {
-            previous: Presentation::read(&editor),
-            folded: BTreeSet::new(),
-            revisions: editor.store.revisions(),
             editor,
-            undo: VecDeque::new(),
-            redo: Vec::new(),
             initialized: false,
-        }
-    }
-
-    fn record(&mut self) -> bool {
-        let current = Presentation::read(&self.editor);
-        let editor = &mut self.editor;
-        let revisions = revision_delta(editor.store.revisions(), self.revisions);
-        if revisions.topology != 0 {
-            // A removed topic loses its view override without a fold event.
-            editor.changed_topic_folds.extend(
-                self.folded
-                    .iter()
-                    .filter(|id| !editor.store.graph().nodes.contains_key(id)),
-            );
-        }
-        let mut folds = Vec::new();
-        for id in std::mem::take(&mut editor.changed_topic_folds) {
-            let collapsed = editor.store.graph().nodes.contains_key(&id)
-                && editor.canvas.engine.view().is_collapsed(id);
-            let changed = if collapsed {
-                self.folded.insert(id)
-            } else {
-                self.folded.remove(&id)
-            };
-            if changed {
-                folds.push((id, !collapsed));
-            }
-        }
-        if revisions != GraphRevisions::default() || !folds.is_empty() || current != self.previous {
-            if self.undo.len() == HISTORY_LIMIT {
-                self.undo.pop_front();
-            }
-            self.undo.push_back(Edit {
-                revisions,
-                folds,
-                previous: std::mem::replace(&mut self.previous, current),
-            });
-            editor.store.seal_undo_group();
-            self.revisions = editor.store.revisions();
-            self.redo.clear();
-            return true;
-        }
-        false
-    }
-
-    fn history(&mut self, redo: bool) {
-        self.record();
-        let entry = if redo {
-            self.redo.pop()
-        } else {
-            self.undo.pop_back()
-        };
-        let Some(mut entry) = entry else { return };
-        let editor = &mut self.editor;
-        editor.suspend_rename();
-        let before = editor.canvas.capture_layout_rect_snapshot(&editor.store);
-        if !entry.replay(&mut editor.store, redo) {
-            self.revisions = editor.store.revisions();
-            if redo {
-                self.redo.push(entry);
-            } else if editor.store.policy().is_read_only() {
-                self.undo.push_back(entry);
-            } else {
-                self.undo.clear();
-            }
-            editor.status = "The full edit is no longer available.".into();
-            return;
-        }
-        editor.reconcile_rename();
-        let state = &entry.previous;
-        let switched = state.preset != editor.preset || state.layout != editor.layout_mode;
-        if switched {
-            editor.set_preset(state.preset);
-            editor.layout_mode = state.layout;
-            editor.sync_topic_profile();
-        }
-        editor.canvas.engine.sync(&editor.store);
-        for (id, collapsed) in &mut entry.folds {
-            if *collapsed {
-                self.folded.insert(*id);
-            } else {
-                self.folded.remove(id);
-            }
-            editor
-                .canvas
-                .set_view_collapsed(&editor.store, *id, Some(*collapsed));
-            *collapsed = !*collapsed;
-        }
-        editor.refresh_fold_layout();
-        editor
-            .canvas
-            .animate_layout_from_rect_snapshot(&before, &editor.store);
-        if switched {
-            self.fit();
-        }
-        self.revisions = self.editor.store.revisions();
-        std::mem::swap(&mut self.previous, &mut entry.previous);
-        if redo {
-            self.undo.push_back(entry);
-        } else {
-            self.redo.push(entry);
         }
     }
 
@@ -254,6 +72,7 @@ impl MindmapScene {
 
     fn arrange(&mut self, ui: &Ui, preset: Option<Preset>, layout: Option<StudyLayoutMode>) {
         let editor = &mut self.editor;
+        let old = editor.presentation();
         let before = editor.canvas.capture_layout_rect_snapshot(&editor.store);
         if let Some(preset) = preset {
             editor.set_preset(preset);
@@ -279,7 +98,13 @@ impl MindmapScene {
                 )
             })
             .collect();
-        layout_with_sizes(&mut editor.store, None, editor.layout_mode, policy, &sizes);
+        if let Err(error) =
+            layout_with_sizes(&mut editor.store, None, editor.layout_mode, policy, &sizes)
+        {
+            editor.restore_presentation(old);
+            editor.status = error.to_string();
+            return;
+        }
         editor.canvas.engine.sync(&editor.store);
         editor.refresh_fold_layout();
         if self.initialized {
@@ -289,8 +114,7 @@ impl MindmapScene {
             self.fit();
         } else {
             editor.store.clear_history();
-            self.revisions = editor.store.revisions();
-            self.previous = Presentation::read(editor);
+            editor.reset_history();
             self.initialized = true;
         }
     }
@@ -331,13 +155,17 @@ impl MindmapScene {
                         .values()
                         .find(|node| node.hierarchy_parent().is_none())
                         .map(|node| node.id);
+                    let root = self.editor.canvas.engine.view().focus_root().or(root);
                     self.editor.canvas.select_node(&self.editor.store, root);
                 }
                 self.editor.apply_key(MindmapKeyIntent::InsertChild);
             }
             let selected = self.selected();
             if ui
-                .add_enabled(selected.is_some(), egui::Button::new("+ Sibling"))
+                .add_enabled(
+                    selected.is_some() && selected != self.editor.canvas.engine.view().focus_root(),
+                    egui::Button::new("+ Sibling"),
+                )
                 .clicked()
             {
                 self.editor
@@ -349,6 +177,17 @@ impl MindmapScene {
                 .clicked()
             {
                 self.editor.add_summary();
+            }
+            if ui
+                .add_enabled(
+                    self.editor.canvas.engine.view().focus_root().is_none(),
+                    egui::Button::new("Wrap Selection"),
+                )
+                .on_disabled_hover_text("Exit focus before creating a new root")
+                .on_hover_text("Create a shared parent for selected branches")
+                .clicked()
+            {
+                self.editor.wrap_selection();
             }
             if ui
                 .button("Subtree Connector")
@@ -395,16 +234,16 @@ impl MindmapScene {
                 self.fit();
             }
             if ui
-                .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                .add_enabled(!self.editor.undo.is_empty(), egui::Button::new("Undo"))
                 .clicked()
             {
-                self.history(false);
+                self.editor.history(false);
             }
             if ui
-                .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                .add_enabled(!self.editor.redo.is_empty(), egui::Button::new("Redo"))
                 .clicked()
             {
-                self.history(true);
+                self.editor.history(true);
             }
             if ui.button("Fit").clicked() {
                 self.fit();
@@ -421,35 +260,20 @@ impl MindmapScene {
         }
         // Toolbar buttons take keyboard focus. Hand it back after the pointer release
         // so the new selection immediately accepts Tab, Enter and F2.
-        let toolbar_edit = self.record();
+        let toolbar_edit = self.editor.record();
         self.editor.rename_banner(ui);
-        if self.editor.canvas.editing_node().is_none()
-            && ctx.memory(|m| m.has_focus(ui.next_auto_id()))
-            && let Some(redo) = ctx.input_mut(|i| {
-                // Match the more specific shortcut first. egui ignores extra Shift on Z.
-                if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                    || i.consume_key(Modifiers::COMMAND, Key::Y)
-                {
-                    Some(true)
-                } else {
-                    i.consume_key(Modifiers::COMMAND, Key::Z).then_some(false)
-                }
-            })
-        {
-            self.history(redo);
-        }
         let canvas = self.editor.render_canvas_body(ctx, ui);
         if toolbar_edit {
             canvas.response.request_focus();
         }
-        self.record();
+        self.editor.record();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, Modifiers, RawInput, Rect};
+    use egui::{Event, Key, Modifiers, RawInput, Rect};
     use jellyflow::{EdgeKind, ViewSize};
 
     fn id(scene: &MindmapScene, title: &str) -> NodeId {
@@ -504,7 +328,7 @@ mod tests {
             .store
             .update_node_data(root, |c| c.title = "Earlier".into())
             .unwrap();
-        assert!(scene.record());
+        assert!(scene.editor.record());
         let before = scene.editor.store.graph().clone();
         scene
             .editor
@@ -521,20 +345,20 @@ mod tests {
             .transaction(|tx| tx.update_node_data(branch, |c| c.title = "Second".into()))
             .unwrap();
         scene.editor.toggle_fold(branch);
-        assert!(scene.record());
-        assert_eq!(scene.undo.back().unwrap().folds, [(branch, false)]);
+        assert!(scene.editor.record());
+        assert_eq!(scene.editor.undo.back().unwrap().folds, [(branch, false)]);
         let after = scene.editor.store.graph().clone();
         for _ in 0..2 {
-            scene.history(false);
+            scene.editor.history(false);
             assert_eq!(scene.editor.store.graph(), &before);
             assert!(!scene.editor.canvas.engine.view().is_collapsed(branch));
             assert!(scene.editor.store.can_undo());
-            assert!(!scene.record());
-            scene.history(true);
+            assert!(!scene.editor.record());
+            scene.editor.history(true);
             assert_eq!(scene.editor.store.graph(), &after);
             assert!(scene.editor.canvas.engine.view().is_collapsed(branch));
             assert!(!scene.editor.store.can_redo());
-            assert!(!scene.record());
+            assert!(!scene.editor.record());
         }
     }
 
@@ -559,7 +383,7 @@ mod tests {
         step(&mut scene, &ctx, vec![]);
         step(&mut scene, &ctx, vec![Event::Text(" draft".into())]);
 
-        scene.history(false);
+        scene.editor.history(false);
         assert_eq!(
             scene.editor.reconcile_rename(),
             Some(jellyflow::EditReconcile::Conflicted)
@@ -602,13 +426,13 @@ mod tests {
                 .unwrap();
         }
         scene.editor.toggle_fold(branch);
-        assert!(scene.record());
+        assert!(scene.editor.record());
         let before = scene.editor.store.graph().clone();
-        scene.history(false);
+        scene.editor.history(false);
         assert_eq!(scene.editor.store.graph(), &before);
         assert!(scene.editor.canvas.engine.view().is_collapsed(branch));
         assert!(!scene.editor.store.can_redo());
-        assert!(!scene.record());
+        assert!(!scene.editor.record());
     }
 
     #[test]
@@ -631,11 +455,11 @@ mod tests {
         ] {
             press(&mut scene, &ctx, Key::Z, Modifiers::COMMAND);
             assert_eq!(scene.editor.store.graph().nodes[&root].data.title, "First");
-            assert_eq!((scene.undo.len(), scene.redo.len()), (1, 1));
+            assert_eq!((scene.editor.undo.len(), scene.editor.redo.len()), (1, 1));
             assert!(scene.editor.store.can_redo());
             press(&mut scene, &ctx, key, modifiers);
             assert_eq!(scene.editor.store.graph().nodes[&root].data.title, "Second");
-            assert_eq!((scene.undo.len(), scene.redo.len()), (2, 0));
+            assert_eq!((scene.editor.undo.len(), scene.editor.redo.len()), (2, 0));
         }
     }
 
@@ -882,18 +706,122 @@ mod tests {
         );
         let renamed = scene.editor.store.graph().clone();
         for expected in states.iter().rev() {
-            scene.history(false);
+            scene.editor.history(false);
             assert_eq!(scene.editor.store.graph(), expected);
         }
-        scene.history(false);
+        scene.editor.history(false);
         assert_eq!(scene.editor.store.graph(), &initial);
         assert!(scene.editor.canvas.engine.view().is_collapsed(branch));
-        scene.history(false);
+        scene.editor.history(false);
         assert!(!scene.editor.canvas.engine.view().is_collapsed(branch));
-        assert!(scene.undo.is_empty());
-        while !scene.redo.is_empty() {
-            scene.history(true);
+        assert!(scene.editor.undo.is_empty());
+        while !scene.editor.redo.is_empty() {
+            scene.editor.history(true);
         }
         assert_eq!(scene.editor.store.graph(), &renamed);
+    }
+
+    fn down(key: Key, modifiers: Modifiers, repeat: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        }
+    }
+    #[test]
+    fn history_preserves_mixed_and_repeat_order_and_blocks_ime() {
+        let ctx = Context::default();
+        let mut scene = MindmapScene::new();
+        step(&mut scene, &ctx, vec![]);
+        let root = id(&scene, "Blue planet");
+        for title in ["First", "Second"] {
+            scene
+                .editor
+                .store
+                .update_node_data(root, |c| c.title = title.into())
+                .unwrap();
+            step(&mut scene, &ctx, vec![]);
+        }
+        let undo = || down(Key::Z, Modifiers::COMMAND, false);
+        let redo = || down(Key::Y, Modifiers::COMMAND, false);
+        step(&mut scene, &ctx, vec![undo(), redo()]);
+        assert_eq!(scene.editor.store.graph().nodes[&root].data.title, "Second");
+        assert_eq!((scene.editor.undo.len(), scene.editor.redo.len()), (2, 0));
+        step(
+            &mut scene,
+            &ctx,
+            vec![undo(), down(Key::Z, Modifiers::COMMAND, true)],
+        );
+        assert_eq!(
+            scene.editor.store.graph().nodes[&root].data.title,
+            "Blue planet"
+        );
+        assert_eq!((scene.editor.undo.len(), scene.editor.redo.len()), (0, 2));
+        step(
+            &mut scene,
+            &ctx,
+            vec![
+                Event::Ime(egui::ImeEvent::Preedit {
+                    text: "go".into(),
+                    active_range_chars: None,
+                }),
+                redo(),
+            ],
+        );
+        step(
+            &mut scene,
+            &ctx,
+            vec![Event::Ime(egui::ImeEvent::Commit("語".into())), redo()],
+        );
+        assert_eq!(scene.editor.redo.len(), 2);
+        step(
+            &mut scene,
+            &ctx,
+            vec![redo(), down(Key::Y, Modifiers::COMMAND, true)],
+        );
+        assert_eq!(scene.editor.store.graph().nodes[&root].data.title, "Second");
+        assert!(!scene.editor.store.can_redo());
+    }
+    #[test]
+    fn focused_branch_blocks_sibling_and_groups_each_command_separately() {
+        let ctx = Context::default();
+        let mut scene = MindmapScene::new();
+        step(&mut scene, &ctx, vec![]);
+        let root = id(&scene, "Coasts");
+        scene
+            .editor
+            .canvas
+            .set_focus_root(&scene.editor.store, Some(root));
+        scene
+            .editor
+            .canvas
+            .select_node(&scene.editor.store, Some(root));
+        let initial = scene.editor.store.graph().nodes.len();
+        press(&mut scene, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(scene.editor.store.graph().nodes.len(), initial);
+        step(
+            &mut scene,
+            &ctx,
+            vec![
+                down(Key::Tab, Modifiers::NONE, false),
+                down(Key::Enter, Modifiers::NONE, false),
+            ],
+        );
+        assert_eq!(scene.editor.store.graph().nodes.len(), initial + 2);
+        assert_eq!(scene.editor.undo.len(), 2);
+        assert!(
+            scene
+                .editor
+                .canvas
+                .engine
+                .view()
+                .is_node_effectively_visible(scene.selected().unwrap())
+        );
+        for count in [initial + 1, initial] {
+            scene.editor.history(false);
+            assert_eq!(scene.editor.store.graph().nodes.len(), count);
+        }
     }
 }
