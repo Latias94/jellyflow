@@ -208,18 +208,34 @@ pub(super) fn paste_actions(
         )
     });
     let (mut scope, focus, stable_focus) = ctx.data_mut(|data| {
-        let previous = widget.and_then(|id| data.get_temp::<GraphId>(scope_id.with(id)));
+        let previous =
+            widget.and_then(|id| data.get_temp::<(GraphId, Option<u64>)>(scope_id.with(id)));
+        let mut scope = data.get_temp::<PasteScope>(scope_id).unwrap_or_default();
+        let cached = data.get_temp::<(GraphId, Option<u64>)>(scope_id.with(canvas.widget));
+        if cached.is_some_and(|doc| doc != canvas.document) {
+            if scope
+                .gesture
+                .and_then(PasteGesture::owner)
+                .is_some_and(|owner| owner.widget == canvas.widget)
+            {
+                scope.gesture = None;
+                scope.orphaned_release = true;
+            }
+            if scope
+                .command_owner
+                .flatten()
+                .is_some_and(|owner| owner.widget == canvas.widget)
+            {
+                scope.command_owner = Some(None);
+            }
+        }
         data.insert_temp(scope_id.with(canvas.widget), canvas.document);
         let focus = widget.and_then(|widget| {
-            let document = data.get_temp::<GraphId>(scope_id.with(widget))?;
+            let document = data.get_temp::<(GraphId, Option<u64>)>(scope_id.with(widget))?;
             Some(CanvasOwner { widget, document })
         });
         let stable_focus = had_focus && focus.is_some_and(|owner| Some(owner.document) == previous);
-        (
-            data.get_temp::<PasteScope>(scope_id).unwrap_or_default(),
-            focus,
-            stable_focus,
-        )
+        (scope, focus, stable_focus)
     });
     let new_pass = scope.pass != Some(pass);
     let actions = ctx.input(|input| {
@@ -242,8 +258,6 @@ pub(super) fn paste_actions(
             })
             .collect()
     });
-    if new_pass {
-        ctx.data_mut(|data| data.insert_temp(scope_id, scope));
-    }
+    ctx.data_mut(|data| data.insert_temp(scope_id, scope));
     actions
 }

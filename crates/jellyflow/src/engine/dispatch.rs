@@ -227,6 +227,13 @@ impl CanvasEngine {
             }
             effects.redraw = true;
         }
+        if effects
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::SelectionChanged { .. }))
+        {
+            self.hit_stamp = None;
+        }
         if effects.redraw && !paint_only {
             self.invalidate_frame();
         }
@@ -458,6 +465,11 @@ impl CanvasEngine {
                 self.space_held = pressed;
                 CanvasEffects::default()
             }
+            KeyBinding::Shortcut(HostShortcut::Copy | HostShortcut::Cut)
+                if ctx.has_text_selection =>
+            {
+                return CanvasEffects::default();
+            }
             KeyBinding::Shortcut(shortcut) => self.shortcut(target, shortcut),
             KeyBinding::Action(action) => self.key_action(target, action),
         };
@@ -502,32 +514,34 @@ impl CanvasEngine {
             _ => {}
         }
 
-        let candidates: Vec<_> = if action == CanvasKeyAction::ToggleCollapse {
-            self.selected_visible_nodes()
-                .into_iter()
-                .filter(|&id| self.view.has_branch_children(id))
-                .map(|id| {
-                    let was_collapsed = self.view.is_collapsed(id);
-                    let mut descendants = self.view.descendants(id);
-                    if was_collapsed {
-                        descendants.retain(|&node| !self.view.is_node_effectively_visible(node));
-                    }
-                    (id, was_collapsed, descendants)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Match the single ordered selection target used by on_key.
+        let candidate = self
+            .view
+            .selection
+            .nodes
+            .first()
+            .copied()
+            .filter(|&id| {
+                action == CanvasKeyAction::ToggleCollapse && self.view.has_branch_children(id)
+            })
+            .map(|id| {
+                let collapsed = self.view.is_collapsed(id);
+                let mut descendants = self.view.descendants(id);
+                if collapsed {
+                    descendants.retain(|&node| !self.view.is_node_effectively_visible(node));
+                }
+                (id, collapsed, descendants)
+            });
         let focus = self.view.focus_root();
         let mut effects = self
             .controller
             .on_key(target, &mut self.view, action, &policy);
-        for (id, was_collapsed, descendants) in candidates {
-            if was_collapsed != self.view.is_collapsed(id) {
-                self.animate_fold(target, id, was_collapsed, descendants);
-                self.drop_probe_dirty = true;
-                effects.redraw = true;
-            }
+        if let Some((id, was_collapsed, descendants)) = candidate
+            && was_collapsed != self.view.is_collapsed(id)
+        {
+            self.animate_fold(target, id, was_collapsed, descendants);
+            self.drop_probe_dirty = true;
+            effects.redraw = true;
         }
         if self.view.focus_root() != focus {
             self.layout_animator.clear();

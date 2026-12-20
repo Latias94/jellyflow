@@ -491,6 +491,13 @@ pub trait GraphCommandTarget: GraphSource {
         false
     }
 
+    /// Reports port additions for paste and duplicate receipts. Unindexed targets
+    /// conservatively signal a change without scanning the port table per node.
+    fn pasted_nodes_have_ports(&self, nodes: &[NodeId]) -> bool {
+        !nodes.is_empty()
+    }
+
+    /// An availability hint. Returning false does not disable native paste fallback.
     fn has_graph_clipboard(&self) -> bool {
         false
     }

@@ -89,6 +89,7 @@ struct FrameHitStamp {
     scene: u64,
     viewport: crate::ViewportTransform,
     size: ViewSize,
+    editing_node: Option<NodeId>,
     presentation_active: bool,
 }
 
@@ -210,6 +211,7 @@ impl CanvasEngine {
     pub fn set_scene_settings(&mut self, scene: SceneSettings) {
         if self.controller.profile.scene != scene {
             self.controller.profile.scene = scene;
+            self.hit_stamp = None;
             self.view.set_min_node_hit_size(scene.min_node_hit_size_px);
             self.view.configure_connectors(
                 scene.structural_connectors,
@@ -226,6 +228,7 @@ impl CanvasEngine {
     pub fn set_profile(&mut self, profile: CanvasProfile) -> CanvasEffects {
         let mut effects = self.cancel_gesture();
         self.space_held = false;
+        self.hit_stamp = None;
         self.controller.profile = profile;
         self.view
             .set_min_node_hit_size(profile.scene.min_node_hit_size_px);
@@ -365,9 +368,8 @@ impl CanvasEngine {
         if self.edit != next {
             self.edit = next;
             self.clicks.clear();
-            if self.profile().scene.keep_selected_full_lod {
-                self.invalidate_frame();
-            }
+            self.hit_stamp = None;
+            self.invalidate_frame();
         }
     }
 
@@ -580,6 +582,9 @@ impl CanvasEngine {
 
     pub fn set_selection<S: GraphSource + ?Sized>(&mut self, source: &S, selection: Selection) {
         self.sync(source);
+        if self.view.selection != selection {
+            self.hit_stamp = None;
+        }
         self.view.selection = selection;
         self.view.prune_structural_selection();
         self.invalidate_frame();
@@ -604,6 +609,7 @@ impl CanvasEngine {
             .camera
             .constrain(state.viewport)
             .unwrap_or(before);
+        self.hit_stamp = None;
         self.view.restore_state(state, source);
         self.prune_transients(source);
         if before != self.viewport() {

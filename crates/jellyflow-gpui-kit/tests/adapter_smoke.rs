@@ -1457,10 +1457,15 @@ fn neighboring_canvas_cannot_claim_copy_or_clear_a_native_range(cx: &mut TestApp
             let mut canvas = FlowCanvas::new(
                 name,
                 store,
-                node_renderer(|_, ctx, _, _| {
-                    div()
-                        .size_full()
-                        .child(ctx.selectable_text("body", "Alpha Beta Gamma"))
+                node_renderer(move |_, ctx, _, _| {
+                    div().size_full().child(ctx.selectable_text(
+                        "body",
+                        if name == "left" {
+                            "Alpha Beta Gamma"
+                        } else {
+                            "Sibling only"
+                        },
+                    ))
                 }),
                 cx,
             );
@@ -1479,9 +1484,20 @@ fn neighboring_canvas_cannot_claim_copy_or_clear_a_native_range(cx: &mut TestApp
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
     vcx.refresh().unwrap();
     begin_press(&mut vcx, point(px(52.), px(78.)));
-    finish_drag(&mut vcx, point(px(230.), px(78.)));
+    vcx.simulate_mouse_move(
+        point(px(180.), px(78.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    finish_drag(&mut vcx, point(px(610.), px(78.)));
     let text = vcx.update(TextSelection::selected_text);
-    assert!(text.contains("Alpha"), "{text:?}");
+    assert!(
+        text.contains("Alpha") && !text.contains("Sibling"),
+        "{text:?}"
+    );
+    vcx.dispatch_keystroke(window.into(), measured_canvas::command("c"));
+    let clipboard = vcx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(clipboard.as_deref(), Some(text.as_str()));
     vcx.update(|w, cx| {
         assert!(left.update(cx, |c, cx| c.has_text_selection(w, cx)));
         assert!(!right.update(cx, |c, cx| c.has_text_selection(w, cx)));

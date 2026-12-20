@@ -95,6 +95,7 @@ pub struct NodeRenderContext<'a> {
     pub(crate) is_dragged: bool,
     pub(crate) is_drag_root: bool,
     pub(crate) is_viewport_moving: bool,
+    pub(crate) text_scope: egui::Id,
     pub(crate) suppress_text: bool,
     pub(crate) ports: PortMeasurement,
     pub(crate) widgets: WidgetRegions,
@@ -188,7 +189,16 @@ impl NodeRenderContext<'_> {
     /// Renders a text region governed by the canvas profile's `TextDragPolicy`. When the engine
     /// grants the gesture to egui, the user can select and copy characters from the label.
     pub fn selectable_text(&mut self, ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
-        let resp = ui.add(egui::Label::new(text).selectable(!self.suppress_text));
+        // egui extends selection across all labels on the same layer. Keep
+        // the canvas capture widget and the card itself on their original layer.
+        let parent = ui.layer_id();
+        let layer = egui::LayerId::new(parent.order, self.text_scope);
+        ui.ctx().set_sublayer(parent, layer);
+        let resp = ui
+            .scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| {
+                ui.add(egui::Label::new(text).selectable(!self.suppress_text))
+            })
+            .inner;
         if !self.suppress_text && !ui.is_sizing_pass() {
             crate::input::track_selection(&resp);
         }

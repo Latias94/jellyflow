@@ -147,13 +147,27 @@ fn select_region<S: GraphSource + ?Sized>(
     live: Option<&crate::view::LiveGeometry>,
 ) {
     let nodes = live.map(|g| &g.nodes);
+    let hulls = live.map(|g| &g.hulls);
     let hit_nodes = view
-        .live_nodes_in_rect(rect, nodes)
+        .live_nodes_in_rect(rect, nodes, hulls)
         .into_iter()
         .filter(|&id| {
             let Some(n) = source.node(id) else {
                 return false;
             };
+            if let Some(hull) = hulls.map_or_else(|| view.container_hull(id), |h| h.get(id)) {
+                let corners = [
+                    rect.origin,
+                    CanvasPoint::new(rect.right(), rect.origin.y),
+                    CanvasPoint::new(rect.right(), rect.bottom()),
+                    CanvasPoint::new(rect.origin.x, rect.bottom()),
+                ];
+                let region = polygon.unwrap_or(&corners);
+                // A gesture entirely inside a backdrop selects its contents only.
+                return policy.node_selectable(&n)
+                    && (point_in_polygon(hull.top_right_anchor(), region)
+                        || view.hull_crosses_region(hull, region));
+            }
             let Some(bounds) = nodes
                 .and_then(|m| m.get(&id))
                 .copied()

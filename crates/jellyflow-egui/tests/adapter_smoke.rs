@@ -4365,3 +4365,186 @@ fn select_when_selected_arbitrates_stationary_hover_and_scopes_native_selection(
         [false, false]
     );
 }
+
+#[test]
+fn same_graph_reload_invalidates_pending_paste_key() {
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    let mut store = store_with_graph_clipboard();
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    let p = pos2(90., 110.);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![Event::PointerMoved(p), button(p, true), button(p, false)],
+    );
+    let down = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.2,
+        vec![key(Key::V, Modifiers::COMMAND, true)],
+    );
+    assert!(down.response.has_focus() && !down.changed);
+    store.reload_graph(store.graph().clone()).unwrap();
+    let id = *store.graph().nodes.keys().next().unwrap();
+    assert!(store.copy_to_clipboard([id]));
+    let up = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.3,
+        vec![key(Key::V, Modifiers::COMMAND, false)],
+    );
+    assert!(!up.changed && up.paste_request.is_none());
+    assert_eq!(store.graph().nodes.len(), 1);
+}
+
+#[test]
+fn unlabeled_primary_reaches_custom_size_and_paint_callbacks() {
+    let mut graph: Graph = Graph::new();
+    let [a, b] = [50., 400.].map(|x| {
+        graph.add_node(
+            Node::new("card", CanvasPoint::new(x, 90.), ())
+                .with_fixed_size(CanvasSize::new(90., 50.)),
+        )
+    });
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default();
+    let mut scene = canvas.engine.profile().scene;
+    scene.include_unlabeled_edge_labels = true;
+    canvas.engine.set_scene_settings(scene);
+    let mut measured = false;
+    let mut painted = false;
+    run_frame(&egui::Context::default(), raw_frame(0., vec![]), |ui| {
+        let mut node = |_: &mut egui::Ui, _: &GraphStore, _: &mut NodeRenderContext<'_>| {};
+        let mut measure =
+            |_: &egui::Painter, _: &GraphStore, label: &jellyflow_egui::EdgeLabelContext| {
+                assert!(label.text.is_empty());
+                measured = true;
+                vec2(64., 20.)
+            };
+        let mut paint =
+            |ui: &mut egui::Ui, _: &GraphStore, label: jellyflow_egui::EdgeLabelContext| {
+                assert!(label.text.is_empty());
+                painted = true;
+                ui.label("custom");
+            };
+        let mut cb = FlowCanvasCallbacks::new(&mut node);
+        cb.edge_label = Some(ScreenOverlay::with_size_resolver(&mut measure, &mut paint));
+        canvas.show(ui, &mut store, &mut cb);
+    });
+    assert!(measured && painted && canvas.engine.edge_label_bounds(edge).is_some());
+}
+
+#[test]
+fn drag_across_sibling_canvases_copies_only_origin_text() {
+    let ctx = egui::Context::default();
+    let mut canvases = [FlowCanvasState::default(), FlowCanvasState::default()];
+    let mut stores = [store_with_graph_clipboard(), store_with_graph_clipboard()];
+    for c in &mut canvases {
+        let mut profile = *c.engine.profile();
+        profile.text = TextDragPolicy::SelectText;
+        c.engine.set_profile(profile);
+    }
+    let mut step = |time, events| {
+        let mut labels = [Rect::NOTHING; 2];
+        let out = run_frame(&ctx, raw_frame(time, events), |ui| {
+            for (i, (canvas, store)) in canvases.iter_mut().zip(&mut stores).enumerate() {
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(
+                    Rect::from_min_size(pos2(i as f32 * 320., 0.), vec2(320., 480.)),
+                ));
+                let mut draw =
+                    |ui: &mut egui::Ui, _: &GraphStore, node: &mut NodeRenderContext<'_>| {
+                        labels[i] = node
+                            .selectable_text(ui, ["Alpha origin", "Sibling only"][i])
+                            .rect;
+                    };
+                canvas.show(&mut child, store, &mut FlowCanvasCallbacks::new(&mut draw));
+            }
+        });
+        (
+            labels,
+            out.platform_output.commands,
+            canvases.each_ref().map(|c| c.has_text_selection(&ctx)),
+        )
+    };
+    let ([a, b], _, _) = step(0., vec![]);
+    let start = a.left_center() + vec2(1., 0.);
+    let end = b.right_center();
+    step(0.1, vec![Event::PointerMoved(start), button(start, true)]);
+    step(0.2, vec![Event::PointerMoved(a.right_center())]);
+    step(0.3, vec![Event::PointerMoved(end)]);
+    assert_eq!(step(0.4, vec![button(end, false)]).2, [true, false]);
+    let (_, commands, _) = step(0.5, vec![Event::Copy]);
+    let copied: Vec<_> = commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["Alpha origin"]);
+}
+
+#[test]
+fn child_viewport_range_does_not_own_root_clipboard_or_escape() {
+    let ctx = egui::Context::default();
+    let child = egui::ViewportId::from_hash_of("child");
+    let mut canvases = [FlowCanvasState::default(), FlowCanvasState::default()];
+    let mut stores = [store_with_graph_clipboard(), store_with_graph_clipboard()];
+    for (canvas, store) in canvases.iter_mut().zip(&stores) {
+        let mut profile = *canvas.engine.profile();
+        profile.text = TextDragPolicy::SelectText;
+        canvas.engine.set_profile(profile);
+        canvas
+            .engine
+            .select_node(store, store.graph().nodes.keys().next().copied());
+    }
+    let mut step = |i: usize, time, events| {
+        let mut raw = raw_frame(time, events);
+        if i == 1 {
+            raw.viewport_id = child;
+            raw.viewports.insert(
+                child,
+                egui::ViewportInfo {
+                    parent: Some(egui::ViewportId::ROOT),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut range = false;
+        let mut copied = false;
+        let mut rect = Rect::NOTHING;
+        run_frame(&ctx, raw, |ui| {
+            let mut draw = |ui: &mut egui::Ui, _: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                rect = n.selectable_text(ui, "viewport label").rect;
+            };
+            let r = canvases[i].show(ui, &mut stores[i], &mut FlowCanvasCallbacks::new(&mut draw));
+            r.response.request_focus();
+            copied = r.events.contains(&CanvasEvent::ClipboardCopied);
+            range = canvases[i].has_text_selection(&ctx);
+        });
+        (rect, range, copied)
+    };
+    let text = step(1, 0., vec![]).0;
+    let p = text.left_center() + vec2(1., 0.);
+    let end = text.right_center();
+    step(1, 0.1, vec![Event::PointerMoved(p), button(p, true)]);
+    step(1, 0.2, vec![Event::PointerMoved(end)]);
+    assert!(step(1, 0.3, vec![button(end, false)]).1);
+    step(0, 0.4, vec![]);
+    step(
+        0,
+        0.5,
+        vec![Event::PointerMoved(p), button(p, true), button(p, false)],
+    );
+    let (_, range, copied) = step(0, 0.6, vec![Event::Copy]);
+    assert!(!range && copied);
+    assert!(step(0, 0.7, vec![Event::Cut]).2);
+    step(0, 0.8, vec![key(Key::Escape, Modifiers::NONE, true)]);
+    assert!(step(1, 0.9, vec![]).1);
+}

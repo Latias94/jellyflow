@@ -35,6 +35,8 @@ struct Workflow {
     revisions: Option<GraphRevisions>,
     full_resync: bool,
     node_walks: Cell<usize>,
+    port_probes: Cell<usize>,
+    clipboard: Vec<NodeId>,
 }
 
 impl Workflow {
@@ -44,6 +46,8 @@ impl Workflow {
             revisions: None,
             full_resync: true,
             node_walks: Cell::new(0),
+            port_probes: Cell::new(0),
+            clipboard: Vec::new(),
         }
     }
 }
@@ -75,6 +79,7 @@ impl GraphSource for Workflow {
     }
 
     fn for_each_node_port(&self, id: NodeId, visit: &mut dyn FnMut(PortFacts<'_>)) {
+        self.port_probes.set(self.port_probes.get() + 1);
         self.document.for_each_node_port(id, visit);
     }
 
@@ -88,6 +93,30 @@ impl GraphSource for Workflow {
 }
 
 impl GraphCommandTarget for Workflow {
+    fn copy_selection(&mut self, ids: &[NodeId]) -> bool {
+        self.clipboard = ids.to_vec();
+        !ids.is_empty()
+    }
+
+    fn paste_clipboard(&mut self, step: CanvasPoint) -> jellyflow::PasteOutcome {
+        if self.clipboard.is_empty() {
+            return jellyflow::PasteOutcome::Empty;
+        }
+        let nodes = self
+            .clipboard
+            .iter()
+            .map(|id| {
+                let pos = self.document.nodes[id].data + step;
+                self.document.add_node(Node::new("copy", pos, pos))
+            })
+            .collect();
+        self.revisions.as_mut().unwrap().topology += 1;
+        jellyflow::PasteOutcome::Inserted {
+            nodes,
+            edges: vec![],
+        }
+    }
+
     fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
         if let Err(error) = batch.validate(self) {
             return ApplyOutcome::Rejected(error);
@@ -502,4 +531,44 @@ fn receipts_sync_precise_geometry_without_a_scan_and_force_full_sync_when_reques
         engine.sync(&target);
         assert_eq!(target.node_walks.get(), walks);
     }
+}
+
+#[test]
+fn legacy_clipboard_paste_is_incremental_without_per_node_port_probes() {
+    use jellyflow::{KeySample, LogicalKey, ModifiersState, PasteOutcome};
+    let mut doc = Document::new();
+    for _ in 0..32 {
+        doc.add_node(Node::new("source", START, START));
+    }
+    let mut target = Workflow::new(doc);
+    target.revisions = Some(GraphRevisions::default());
+    let mut engine = CanvasEngine::default();
+    let mut ctx = InputContext::default();
+    ctx.has_keyboard_focus = true;
+    let key = |ch| {
+        CanvasInput::Key(KeySample::new(
+            LogicalKey::Char(ch),
+            ModifiersState::new(false, false, true, false, true),
+        ))
+    };
+    let paste = |engine: &mut CanvasEngine, target: &mut Workflow| {
+        engine.dispatch_with_paste_handler(target, key('v'), ctx, None, false, |_, request| {
+            assert!(!request.has_graph_clipboard);
+            PasteOutcome::Unhandled
+        })
+    };
+    assert!(!paste(&mut engine, &mut target).consumed);
+    engine.dispatch(&mut target, key('a'), ctx);
+    engine.dispatch(&mut target, key('c'), ctx);
+    let walks = target.node_walks.get();
+    let base = target.revisions;
+    let effects = paste(&mut engine, &mut target);
+    assert!(effects.consumed);
+    let Some(ApplyOutcome::Applied(receipt)) = effects.apply_outcome else {
+        panic!()
+    };
+    assert_eq!(receipt.base_revisions, base);
+    assert_eq!(receipt.delta.added_nodes.len(), 32);
+    assert_eq!(target.node_walks.get(), walks);
+    assert_eq!(target.port_probes.get(), 0);
 }

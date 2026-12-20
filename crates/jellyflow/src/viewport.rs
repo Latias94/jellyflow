@@ -96,6 +96,8 @@ impl RevealOptions {
 #[non_exhaustive]
 pub struct RevealRestore {
     pub source_id: GraphId,
+    #[serde(default)]
+    pub source_instance_id: Option<u64>,
     /// A missing entry or None inherits the document fold state, including undo and redo.
     /// When combining reveals, append both ancestor IDs and overrides in reveal order.
     pub previous_fold_overrides: Vec<(NodeId, Option<bool>)>,
@@ -109,6 +111,7 @@ pub struct RevealRestore {
 #[non_exhaustive]
 pub struct RevealPlan {
     pub source_id: GraphId,
+    pub source_instance_id: Option<u64>,
     pub target_viewport: ViewportTransform,
     pub pan_delta_view: ViewPoint,
     pub moved: bool,

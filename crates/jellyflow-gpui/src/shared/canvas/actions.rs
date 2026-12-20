@@ -183,18 +183,19 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let mut external = None;
         let (_, consumed) =
             self.insert_from_clipboard(window, cx, clipboard.as_ref(), |source, request| {
-                if prefer_graph
-                    || (request.has_graph_clipboard && request.text.is_none() && !request.has_image)
-                {
+                if prefer_graph {
                     source.paste_clipboard(CanvasPoint::new(24., 24.))
                 } else {
                     external = Some(request);
                     PasteOutcome::Unhandled
                 }
             });
-        if let Some(request) = external {
+        if !consumed && let Some(request) = external {
+            // Notify observers even on an empty fallback, while letting native
+            // handlers continue when nothing was inserted or rejected.
+            let has_external = request.text.is_some() || request.has_image;
             cx.emit(FlowCanvasEvent::PasteRequested(request));
-            return true;
+            return has_external;
         }
         consumed
     }

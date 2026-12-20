@@ -149,7 +149,7 @@ pub struct FlowCanvasState {
     pub reduce_motion: bool,
     input: NativeInput,
     pending_motion_events: Vec<CanvasEvent>,
-    last_document: Option<GraphId>,
+    last_document: Option<(GraphId, Option<u64>)>,
     last_viewport_rect: Option<Rect>,
     minimap_bounds: Option<ViewRect>,
     viewport_settle_delay: Duration,
@@ -724,7 +724,7 @@ impl FlowCanvasState {
             .last_viewport_rect
             .map(|prev| ViewSize::new(prev.width(), prev.height()));
         self.last_viewport_rect = Some(rect);
-        let document = target.source_id();
+        let document = (target.source_id(), target.instance_id());
         self.engine.sync(target);
         if self
             .last_document
@@ -1206,12 +1206,16 @@ impl OverlayPainter<'_> {
                 continue;
             };
             let edge = source.edge(item.edge);
-            let Some((text, _)) = edge
+            let text = match edge
                 .as_ref()
                 .and_then(|edge| edge.label_at(item.label_index))
-            else {
-                hits.push_label(item.edge, item.label_index, None);
-                continue;
+            {
+                Some((text, _)) => text,
+                None if item.label_index == 0 && edge.is_some() => "",
+                None => {
+                    hits.push_label(item.edge, item.label_index, None);
+                    continue;
+                }
             };
             let center = projection.screen(item.screen_pos);
             let mut context = EdgeLabelContext {
@@ -1435,6 +1439,12 @@ impl CardRenderer<'_> {
         let zoom = projection.viewport.zoom.max(0.001);
         let compatibility = |port| self.engine.port_compatibility(source, port);
         let mut ctx = NodeRenderContext {
+            text_scope: self.canvas_id.with((
+                "selectable",
+                ui.ctx().viewport_id(),
+                source.source_id(),
+                source.instance_id(),
+            )),
             item: *item,
             zoom,
             viewport: projection.viewport,

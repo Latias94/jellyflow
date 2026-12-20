@@ -489,6 +489,14 @@ impl CanvasView {
             ids.retain(|&id| !has_visual_override(presentation, id));
             let mut seen: FxHashSet<NodeId> = ids.iter().copied().collect();
             let visible_count = ids.len();
+            if self.has_container_hulls() {
+                let hulls = self.frame_hulls(&self.live_node_overrides(presentation));
+                for id in self.hull_candidates(expanded, Some(&hulls)) {
+                    if seen.insert(id) {
+                        ids.push(id);
+                    }
+                }
+            }
             for id in visual_node_ids(presentation) {
                 if seen.insert(id)
                     && self

@@ -193,7 +193,7 @@ struct DragPayload {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CanvasOwner {
     widget: Id,
-    document: GraphId,
+    document: (GraphId, Option<u64>),
 }
 
 fn touch_owner(
@@ -255,7 +255,9 @@ fn selection_key(ctx: &Context) -> Id {
 }
 
 pub(crate) fn track_selection(response: &Response) {
-    if response.is_pointer_button_down_on() || response.drag_started() || response.clicked() {
+    // A plain click is not a range. In particular, a selection in another
+    // viewport must never turn a local click into a native clipboard owner.
+    if response.dragged() || response.double_clicked() || response.triple_clicked() {
         let key = selection_key(&response.ctx);
         response
             .ctx
@@ -293,7 +295,20 @@ impl NativeInput {
     }
 
     pub fn reset_document(&mut self, response: &Response) {
+        let key = selection_key(&response.ctx);
+        response.ctx.data_mut(|data| {
+            if data
+                .get_temp::<Id>(key)
+                .is_some_and(|id| self.widgets.owns(id))
+            {
+                data.remove::<Id>(key);
+            }
+        });
         self.widgets = WidgetRegions::default();
+        self.ime_active = false;
+        self.had_focus = false;
+        self.last_modifiers = None;
+        self.time = None;
         self.reset_capture(response);
         self.external = None;
         self.cancel_external = false;
@@ -372,7 +387,7 @@ impl NativeInput {
         frame.effects.focused = focused;
         let canvas = CanvasOwner {
             widget: response.id,
-            document: frame.target.source_id(),
+            document: (frame.target.source_id(), frame.target.instance_id()),
         };
         let paste = paste_actions(
             ctx,
@@ -386,9 +401,6 @@ impl NativeInput {
             frame.send(CanvasInput::FocusLost, InputContext::default());
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             self.reset_document(response);
-            self.ime_active = false;
-            self.time = None;
-            self.had_focus = false;
             response.surrender_focus();
             frame.effects.hover_pos = None;
             return frame.effects;

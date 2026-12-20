@@ -68,7 +68,7 @@ fn preserve_routes(
 ) -> Result<()> {
     let delta = |id| {
         let from = source.node(id)?.pos;
-        Some(*plan.preview_positions.get(&id)? - from)
+        Some((from, *plan.preview_positions.get(&id)? - from))
     };
     let mut routes = Vec::new();
     for change in &request.default_batch.changes {
@@ -81,10 +81,18 @@ fn preserve_routes(
         let Some(e) = source.edge(*edge) else {
             continue;
         };
-        let Some(shift) = delta(e.source) else {
+        let (Some((a, shift)), Some((b, other))) = (delta(e.source), delta(e.target)) else {
             continue;
         };
-        if shift == CanvasPoint::default() || delta(e.target) != Some(shift) {
+        // Subtracting the old position loses precision at large coordinates.
+        let same = |a: f32, b: f32, x: f32, y: f32| {
+            let scale = a.abs().max(b.abs()).max(x.abs()).max(y.abs()).max(1.0);
+            (x - y).abs() <= 2.0 * f32::EPSILON * scale
+        };
+        if shift == CanvasPoint::default()
+            || !same(a.x, b.x, shift.x, other.x)
+            || !same(a.y, b.y, shift.y, other.y)
+        {
             continue;
         }
         if matches!(change, Change::TranslateEdgeExtraLabels { .. }) {

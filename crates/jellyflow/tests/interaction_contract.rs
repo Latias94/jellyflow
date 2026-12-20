@@ -1041,3 +1041,211 @@ fn becoming_read_only_cancels_active_drag_at_frame_boundary() {
 
 #[path = "interaction_contract/hardening.rs"]
 mod hardening;
+
+mod audit_regressions {
+    use super::*;
+    use jellyflow::{CanvasRect, CanvasView, GraphSource, NodeLod};
+    fn command() -> ModifiersState {
+        ModifiersState::new(false, false, true, false, true)
+    }
+    #[test]
+    fn native_text_copy_and_cut_leave_graph_and_clipboard_untouched() {
+        let mut graph: Graph = Graph::new();
+        let id = graph.add_node(card(100., 100.));
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::default();
+        engine.select_node(&store, Some(id));
+        let mut ctx = InputContext::default();
+        ctx.has_keyboard_focus = true;
+        ctx.has_text_selection = true;
+        for ch in ['c', 'x'] {
+            let effects = engine.dispatch(
+                &mut store,
+                CanvasInput::Key(KeySample::new(LogicalKey::Char(ch), command())),
+                ctx,
+            );
+            assert!(!effects.consumed && effects.events.is_empty());
+            assert!(store.node(id).is_some() && !store.has_clipboard() && !store.can_undo());
+        }
+    }
+
+    #[test]
+    fn same_id_switches_clear_view_state_and_reject_old_reveal() {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(100., 100.).with_is_container(true));
+        let b = graph.add_node(card(2000., 100.).with_container(a).with_branch_parent(a, 0));
+        let measured = graph.add_node(Node::new("auto", CanvasPoint::default(), ()));
+        let mut store = GraphStore::new(graph.clone());
+        let other = GraphStore::new(graph.clone());
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        for (from, to) in [
+            (&store as &dyn GraphSource, &graph as &dyn GraphSource),
+            (&graph, &other),
+        ] {
+            assert!(view.set_node_geometry(
+                from,
+                measured,
+                CanvasRect::new(CanvasPoint::default(), CARD),
+                None,
+                jellyflow::MeasurementKind::Canonical
+            ));
+            view.selection_mut().select_node(a, SelectionMode::Replace);
+            view.set_container_hull(a, Some(jellyflow::HullOptions::new(10., 5.)));
+            view.set_view_collapsed(from, a, Some(true));
+            view.sync_graph(to);
+            assert!(view.selection().nodes.is_empty() && !view.is_collapsed(a));
+            assert!(view.container_hull(a).is_none());
+            assert!(view.node_size(measured).is_none());
+        }
+        let mut engine = CanvasEngine::default();
+        frame(&mut engine, &store);
+        let plan = engine
+            .plan_reveal(
+                &store,
+                jellyflow::RevealTarget::Node(b),
+                SIZE,
+                jellyflow::RevealOptions::default(),
+            )
+            .unwrap();
+        assert!(plan.moved);
+        store.reload_graph(graph).unwrap();
+        assert!(!engine.apply_reveal(&store, &plan, None).redraw);
+        engine.set_viewport(plan.target_viewport);
+        engine.restore_reveal(&store, &plan.restore, None);
+        assert_eq!(engine.viewport(), plan.target_viewport);
+    }
+
+    #[test]
+    fn published_hits_require_current_label_keys_and_native_layout() {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(100., 100.));
+        let b = graph.add_node(card(600., 100.));
+        let edge = graph.add_edge(Edge::between_nodes(a, b).with_label("text"));
+        let mut store = GraphStore::new(graph);
+        let rect = ViewRect::new(ViewPoint::new(315., 325.), ViewSize::new(50., 35.));
+        for case in 0..4 {
+            let mut engine = CanvasEngine::default();
+            let mut f = frame(&mut engine, &store);
+            let mut hits = jellyflow::FrameHits::default();
+            hits.push_label(edge, 2, Some(rect));
+            hits.push_label(edge, 1, None);
+            hits.push_label(edge, 0, Some(rect));
+            assert!(engine.publish_frame_hits(&mut f, hits.clone()));
+            assert_eq!(f.hit_plan.all_edge_label_bounds(), &[(edge, rect)]);
+            assert_eq!(engine.edge_label_bounds_at(edge, 2), None);
+            assert_eq!(engine.edge_label_bounds(edge), Some(rect));
+            hits.push_adornment(a, 7, rect);
+            assert!(engine.publish_frame_hits(&mut f, hits));
+            match case {
+                0 => engine.select_node(&store, Some(a)),
+                1 => engine.set_editing_node(Some(a)),
+                2 => {
+                    engine.set_node_lod_override(a, Some(NodeLod::Compact));
+                }
+                _ => {
+                    let mut settings = engine.profile().scene;
+                    settings.compact_zoom = Some(1.2);
+                    engine.set_scene_settings(settings);
+                }
+            }
+            let p = rect.center().unwrap();
+            dispatch(
+                &mut engine,
+                &mut store,
+                CanvasInput::PointerMove(sample(p, 0.)),
+            );
+            assert_eq!(engine.edge_label_bounds(edge), None);
+            assert!(!matches!(
+                engine.hit_plan().unwrap().pick(engine.view(), &store, p),
+                jellyflow::HitTarget::NodeAdornment(..)
+            ));
+        }
+    }
+
+    #[test]
+    fn splice_dissolve_preserves_all_labels_through_history() {
+        let mut graph: Graph = Graph::new();
+        let [a, b, c] = [0., 300., 600.].map(|x| graph.add_node(card(x, 100.)));
+        let original = Edge::between_nodes(a, c)
+            .with_label("primary")
+            .with_label_progress(0.3)
+            .with_extra_label(jellyflow::EdgeLabel::new("second"));
+        let id = graph.add_edge(original.clone());
+        let mut store = GraphStore::new(graph);
+        store
+            .splice_node_onto_edge(id, b, EdgeAnchor::default(), EdgeAnchor::default())
+            .unwrap();
+        let bridge = store.dissolve_node(b).unwrap()[0];
+        for _ in 0..2 {
+            let edge = &store.graph().edges[&bridge];
+            assert_eq!(edge.label, original.label);
+            assert_eq!(edge.label_placement, original.label_placement);
+            assert_eq!(edge.extra_labels, original.extra_labels);
+            assert!(store.undo() && store.redo());
+        }
+    }
+
+    #[test]
+    fn select_all_then_fold_targets_only_first_selected_branch() {
+        let mut graph: Graph = Graph::new();
+        let mut parent = None;
+        for i in 1..=512 {
+            let mut node = card(0., 0.).with_id(jellyflow::NodeId::from_u64(i));
+            if let Some(id) = parent {
+                node = node.with_branch_parent(id, 0);
+            }
+            parent = Some(graph.add_node(node));
+        }
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+        key(&mut engine, &mut store, LogicalKey::Char('a'), command());
+        assert_eq!(engine.view().selection().nodes.len(), 512);
+        key(
+            &mut engine,
+            &mut store,
+            LogicalKey::Char('f'),
+            ModifiersState::default(),
+        );
+        assert!(engine.view().is_collapsed(jellyflow::NodeId::from_u64(1)));
+        assert!(!engine.view().is_collapsed(jellyflow::NodeId::from_u64(2)));
+    }
+
+    #[test]
+    fn hull_offscreen_owner_is_painted_and_selected_by_contour() {
+        for tool in [ToolMode::Select, ToolMode::Lasso] {
+            let mut graph: Graph = Graph::new();
+            let owner = graph.add_node(card(-4000., 100.).with_is_container(true).with_z_index(-1));
+            graph.add_node(card(200., 200.).with_container(owner));
+            let mut store = GraphStore::new(graph);
+            let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+            engine.set_tool_mode(tool);
+            frame(&mut engine, &store);
+            assert!(engine.set_container_hull(owner, Some(jellyflow::HullOptions::new(30., 25.))));
+            let f = frame(&mut engine, &store);
+            assert!(f.backdrop_nodes.iter().any(|n| n.id == owner));
+            for (end, expected) in [(173., false), (440., true)] {
+                let p = |x, y| sample(ViewPoint::new(x, y), 1.);
+                dispatch(
+                    &mut engine,
+                    &mut store,
+                    CanvasInput::PointerDown(p(130., 130.)),
+                );
+                for (x, y) in [(end, 130.), (end, end), (130., end)] {
+                    dispatch(&mut engine, &mut store, CanvasInput::PointerMove(p(x, y)));
+                }
+                let up = if tool == ToolMode::Lasso {
+                    p(130., 130.)
+                } else {
+                    p(end, end)
+                };
+                dispatch(&mut engine, &mut store, CanvasInput::PointerUp(up));
+                assert_eq!(
+                    engine.view().selection().nodes.contains(&owner),
+                    expected,
+                    "{tool:?}"
+                );
+            }
+        }
+    }
+}

@@ -108,6 +108,7 @@ impl CanvasEngine {
         let current = self.viewport_destination();
         let mut restore = RevealRestore {
             source_id: source.source_id(),
+            source_instance_id: source.instance_id(),
             previous_fold_overrides: Vec::new(),
             viewport: current,
             unfolded_ancestors: Vec::new(),
@@ -137,6 +138,7 @@ impl CanvasEngine {
         let screen = crate::scene::project_rect(zoomed, rect)?;
         let plan = RevealPlan {
             source_id: source.source_id(),
+            source_instance_id: source.instance_id(),
             target_viewport: zoomed,
             pan_delta_view: ViewPoint::default(),
             moved: false,
@@ -256,7 +258,7 @@ impl CanvasEngine {
         plan: &RevealPlan,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        if source.source_id() != plan.source_id {
+        if source.source_id() != plan.source_id || source.instance_id() != plan.source_instance_id {
             return CanvasEffects::default();
         }
         let mut changed = self.set_reveal_folds(
@@ -282,7 +284,9 @@ impl CanvasEngine {
         restore: &RevealRestore,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
-        if source.source_id() != restore.source_id {
+        if source.source_id() != restore.source_id
+            || source.instance_id() != restore.source_instance_id
+        {
             return CanvasEffects::default();
         }
         // Hosts can accumulate subsequent reveals by appending ancestor IDs. Missing

@@ -262,6 +262,7 @@ impl CanvasEngine {
             scene: self.view.scene_rev(),
             viewport: self.view.viewport(),
             size: self.viewport_size,
+            editing_node: self.editing_node(),
             presentation_active: !self.controller.is_idle() || self.is_layout_animating(),
         }
     }
@@ -356,6 +357,7 @@ impl CanvasEngine {
             plan.occluders.clone_from(&self.occluders);
             if self.hit_stamp == Some(self.frame_hit_stamp()) {
                 plan.hits = std::mem::take(&mut self.saved_hits);
+                plan.revalidate_adornments(&self.view);
             } else {
                 self.saved_hits = Arc::default();
                 self.hit_stamp = None;

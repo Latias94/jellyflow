@@ -1315,17 +1315,23 @@ pub fn flatten_edge_path(
     path: &EdgePath,
     options: EdgeFlattenOptions,
 ) -> Result<FlattenedEdgePath, EdgePathFlattenError> {
+    flatten_commands(&path.commands, options)
+}
+
+pub(crate) fn flatten_commands(
+    commands: &[PathCommand],
+    options: EdgeFlattenOptions,
+) -> Result<FlattenedEdgePath, EdgePathFlattenError> {
     let mut current = None;
     let mut segments = Vec::new();
     let mut bounds = PathBounds::default();
 
     let mut options = options;
-    let mut remaining_curves = path
-        .commands
+    let mut remaining_curves = commands
         .iter()
         .filter(|c| matches!(c, PathCommand::CubicTo { .. }))
         .count();
-    for command in &path.commands {
+    for command in commands {
         match *command {
             PathCommand::MoveTo(to) => {
                 bounds.include(to)?;

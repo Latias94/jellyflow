@@ -1157,9 +1157,19 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                         Ok(_) | Err(StoreError::ConnectionRejected(_)) => continue,
                         Err(other) => return Err(other),
                     };
-                    let edge =
+                    let mut edge =
                         self.store
                             .new_connection_edge(src, dst, e_in.kind, e_in.data.clone());
+                    if incoming.len() == 1 && outgoing.len() == 1 {
+                        let labels = if e_in.label.is_some() || !e_in.extra_labels.is_empty() {
+                            e_in
+                        } else {
+                            e_out
+                        };
+                        edge.label.clone_from(&labels.label);
+                        edge.label_placement = labels.label_placement;
+                        edge.extra_labels.clone_from(&labels.extra_labels);
+                    }
                     let id = edge.id;
                     self.ops.push(self.store.exec_insert_connection(edge, &[])?);
                     self.set_edge_route(id, e_in.route, None)?;
@@ -1372,6 +1382,12 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphCommandTarget for GraphStore<N
 
     fn redo(&mut self) -> bool {
         GraphStore::redo(self)
+    }
+
+    fn pasted_nodes_have_ports(&self, nodes: &[NodeId]) -> bool {
+        nodes
+            .iter()
+            .any(|id| self.index.node_ports.contains_key(id))
     }
 
     fn has_graph_clipboard(&self) -> bool {

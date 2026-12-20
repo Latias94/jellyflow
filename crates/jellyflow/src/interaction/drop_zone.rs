@@ -522,12 +522,9 @@ fn probe_drop<S: GraphSource + ?Sized>(
         }
         slots
     };
-    let mut candidates = view.live_nodes_in_rect(probe, overrides);
     // The supplied layout excludes pointer translation and speculative drag previews.
     let hulls = live.map(|geometry| &geometry.hulls);
-    candidates.extend(view.hull_candidates(probe, hulls));
-    candidates.sort_unstable();
-    candidates.dedup();
+    let mut candidates = view.live_nodes_in_rect(probe, overrides, hulls);
     view.sort_nodes_for_paint(&mut candidates);
 
     let mut foreground_hit = None;

@@ -205,6 +205,21 @@ impl FrameHits {
     }
 
     pub(crate) fn validate_owners(&mut self, frame: &super::FramePlan) {
+        if !self.index.is_empty() || !self.suppressed.is_empty() {
+            let valid: FxHashSet<_> = frame
+                .edge_labels
+                .iter()
+                .map(|item| (item.edge, item.label_index))
+                .collect();
+            for slot in (0..self.entries.len()).rev() {
+                let edge = self.entries[slot].0;
+                let index = self.slots[slot];
+                if !valid.contains(&(edge, index)) {
+                    self.push_label(edge, index, None);
+                }
+            }
+            self.suppressed.retain(|key| valid.contains(key));
+        }
         if self.adornments.is_empty() {
             return;
         }
@@ -252,6 +267,22 @@ pub struct HitPlan {
 impl HitPlan {
     pub(crate) fn hulls(&self) -> &crate::view::FrameHulls {
         &self.geometry.hulls
+    }
+
+    pub(crate) fn revalidate_adornments(&mut self, view: &CanvasView) {
+        if self.hits.adornments.is_empty() {
+            return;
+        }
+        let g = &self.geometry;
+        Arc::make_mut(&mut self.hits)
+            .adornments
+            .retain(|&(id, _), _| {
+                view.is_node_effectively_visible(id)
+                    && !g.node_overrides.contains_key(&id)
+                    && g.options
+                        .item_lod(view, id, g.lod, view.selection().nodes.contains(&id))
+                        == NodeLod::Full
+            });
     }
 
     pub(crate) fn shows_ports(&self, view: &CanvasView, id: NodeId) -> bool {

@@ -20,6 +20,18 @@ impl crate::TextSelectionHost for BackendTextSelection {
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         // The native layer is shared by all views in a window. Track the originating
         // press in capture, even when another pane consumes its bubble event.
+        // The window layer extends a range in bubble. End it in capture before
+        // a sibling canvas can become a participant in the same drag.
+        let anchor = self.anchor.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase.capture()
+                && event.pressed_button == Some(MouseButton::Left)
+                && anchor.get().is_some()
+                && !bounds.contains(&event.position)
+            {
+                TextSelection::end(window, cx);
+            }
+        });
         let anchor = self.anchor.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase.capture() && event.button == MouseButton::Left {

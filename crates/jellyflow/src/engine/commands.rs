@@ -381,19 +381,19 @@ impl CanvasEngine {
             has_image,
             has_graph_clipboard: target.has_graph_clipboard(),
         };
+        let base_revisions = target.revisions();
         let pasted = if target.policy().is_read_only() {
             PasteOutcome::Rejected(crate::CommitError::ReadOnly)
         } else {
             let external = request.text.is_some() || request.has_image;
-            let graph = request.has_graph_clipboard;
             match handler(target, request) {
-                PasteOutcome::Unhandled if graph && !external => {
+                PasteOutcome::Unhandled if !external => {
                     target.paste_clipboard(CanvasPoint::new(24., 24.))
                 }
                 other => other,
             }
         };
-        let mut effects = self.finish_paste(target, pasted);
+        let mut effects = self.finish_paste(target, base_revisions, pasted);
         if before != self.view.selection {
             effects.events.push(CanvasEvent::SelectionChanged {
                 selection: self.view.selection.clone(),
@@ -409,17 +409,19 @@ impl CanvasEngine {
         duplicate: bool,
     ) -> CanvasEffects {
         const STEP: CanvasPoint = CanvasPoint::new(24., 24.);
+        let base_revisions = target.revisions();
         let pasted = if duplicate {
             target.duplicate_selection_outcome(&self.selected_visible_nodes(), STEP)
         } else {
             target.paste_clipboard(STEP)
         };
-        self.finish_paste(target, pasted)
+        self.finish_paste(target, base_revisions, pasted)
     }
 
     fn finish_paste<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &T,
+        base_revisions: Option<crate::GraphRevisions>,
         pasted: PasteOutcome,
     ) -> CanvasEffects {
         let mut effects = CanvasEffects {
@@ -434,24 +436,22 @@ impl CanvasEngine {
                     nodes: nodes.clone(),
                     edges: edges.clone(),
                 });
-                let ports_changed = nodes.iter().any(|&id| {
-                    let mut found = false;
-                    target.for_each_node_port(id, &mut |_| found = true);
-                    found
-                });
+                let ports_changed = target.pasted_nodes_have_ports(&nodes);
                 let delta = GraphDelta {
-                    ports_changed,
                     added_nodes: nodes,
                     added_edges: edges,
                     hierarchy_changed: true,
                     ..GraphDelta::default()
                 };
-                let receipt = ChangeReceipt::new(
+                let mut receipt = ChangeReceipt::new(
                     target.source_id(),
                     target.revisions().unwrap_or_default(),
                     delta,
                 );
+                receipt.base_revisions = base_revisions;
+                // Fresh port IDs on new nodes cannot invalidate existing port measurements.
                 self.sync_receipt(target, &receipt);
+                receipt.delta.ports_changed = ports_changed;
                 self.view.selection.clear();
                 self.view
                     .selection

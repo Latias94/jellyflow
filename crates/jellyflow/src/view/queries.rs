@@ -848,6 +848,32 @@ impl CanvasView {
         }
     }
 
+    pub(crate) fn has_container_hulls(&self) -> bool {
+        !self.hulls.options.is_empty()
+    }
+
+    pub(crate) fn hull_crosses_region(
+        &self,
+        hull: &crate::RoundedHull,
+        region: &[CanvasPoint],
+    ) -> bool {
+        let Some(options) =
+            crate::routing::EdgeFlattenOptions::new(0.1).for_zoom(self.viewport.zoom)
+        else {
+            return false;
+        };
+        crate::routing::flatten_commands(hull.path(), options).is_ok_and(|path| {
+            region
+                .iter()
+                .zip(region.iter().cycle().skip(1))
+                .any(|(&a, &b)| {
+                    path.segments
+                        .iter()
+                        .any(|s| segments_intersect(a, b, s.from, s.to))
+                })
+        })
+    }
+
     /// Returns all effectively visible nodes whose bounding box intersects `rect`.
     #[must_use]
     pub fn nodes_in_rect<S: GraphSource + ?Sized>(
@@ -855,13 +881,14 @@ impl CanvasView {
         _source: &S,
         rect: CanvasRect,
     ) -> Vec<NodeId> {
-        self.live_nodes_in_rect(rect, None)
+        self.live_nodes_in_rect(rect, None, None)
     }
 
     pub(crate) fn live_nodes_in_rect(
         &self,
         rect: CanvasRect,
         overrides: Option<&LiveNodeRects>,
+        hulls: Option<&super::FrameHulls>,
     ) -> Vec<NodeId> {
         let candidates = self.node_index.query_rect(rect);
         let mut out: Vec<NodeId> = candidates
@@ -877,6 +904,14 @@ impl CanvasView {
         out.extend(overrides.into_iter().flatten().filter_map(|(&id, live)| {
             live.is_some_and(|live| live.intersects(rect)).then_some(id)
         }));
+        if self.has_container_hulls() {
+            out.retain(|&id| {
+                hulls
+                    .map_or_else(|| self.container_hull(id), |h| h.get(id))
+                    .is_none()
+            });
+            out.extend(self.hull_candidates(rect, hulls));
+        }
         out.sort();
         out
     }

@@ -46,11 +46,7 @@ impl CanvasView {
     ) {
         self.projection_dirty = false;
         let switching_document = self.last_sync.is_some_and(|(prev_id, _)| {
-            prev_id != source_id
-                || self
-                    .instance
-                    .zip(source.instance_id())
-                    .is_some_and(|(a, b)| a != b)
+            prev_id != source_id || self.instance != source.instance_id()
         });
         self.instance = source.instance_id();
         if switching_document {
@@ -320,11 +316,7 @@ impl CanvasView {
     pub fn sync_delta<S: GraphSource + ?Sized>(&mut self, source: &S, delta: &GraphDelta) {
         let source_id = source.source_id();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
-        // An explicit nonempty delta can be supplied through an unversioned
-        // projection of the same store. Retain the last known instance there.
-        if self.instance != source.instance_id()
-            && (source.instance_id().is_some() || delta.is_empty())
-        {
+        if self.instance != source.instance_id() {
             self.sync_full(source, source_id, spatial_key);
             return;
         }

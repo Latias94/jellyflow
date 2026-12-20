@@ -720,3 +720,45 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
     );
     assert_eq!(colors, [(gray(0.45), gray(0.48))]);
 }
+
+#[test]
+fn knockout_keeps_subpixel_segments_after_long_prefix() {
+    let long = 33_554_432.;
+    let gap = ViewRect::new(ViewPoint::new(0.25, -1.), ViewSize::new(0.5, 2.));
+    let stroke = KnockoutStroke::new(
+        pt(0., 0.),
+        &[
+            (pt(-long, 0.), pt(0., 0.), long.into()),
+            (pt(0., 0.), pt(1., 0.), 1.),
+        ],
+        &[gap],
+    );
+    assert_eq!(stroke.spans[0].1[1].2, 0.25);
+    assert_eq!(stroke.spans[1].0, f64::from(long) + 0.75);
+    assert_eq!(stroke.spans[1].1[0].2, 0.25);
+    assert_eq!(stroke.total, f64::from(long) + 1.);
+}
+
+#[test]
+fn animation_requires_visible_stroke_gradient_or_halo() {
+    let clear = hsla(0., 0., 0., 0.);
+    let ink = hsla(0., 0., 0., 1.);
+    let animated = |style| {
+        styled_wire(
+            StrokeState::default(),
+            style,
+            &CanvasAppearance::default(),
+            1.,
+            2.,
+            0.,
+        )
+        .1
+    };
+    let mut style = EdgeStyle::default().with_color(clear).with_animated(3.);
+    assert!(!animated(style));
+    style.target_color = Some(clear);
+    assert!(!animated(style.with_halo(clear, 2.)));
+    assert!(animated(style.with_halo(ink, 2.)));
+    style.target_color = Some(ink);
+    assert!(animated(style));
+}

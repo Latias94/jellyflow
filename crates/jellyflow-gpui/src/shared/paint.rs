@@ -680,7 +680,10 @@ fn styled_wire(
         target_marker: item.target_marker,
         target_marker_backoff: item.target_marker_backoff_px,
     };
-    (wire, animated)
+    let visible_ink = wire.color.a > 0.0
+        || wire.target.is_some_and(|c| c.a > 0.0)
+        || wire.halo().is_some_and(|halo| halo.color.a > 0.0);
+    (wire, animated && visible_ink)
 }
 
 fn edge_intersects_bounds(
@@ -839,32 +842,47 @@ impl KnockoutStroke {
     fn new(origin: ScreenPoint, segments: &[ScreenSegment], rects: &[ViewRect]) -> Self {
         let local = |p: ScreenPoint| ViewPoint::new(p.x.as_f32(), p.y.as_f32());
         let mut total = 0.;
-        let mut spans = Vec::new();
-        // A MoveTo discontinuity must never acquire a connecting segment.
-        for chain in segments.chunk_by(|a, b| a.1 == b.0) {
-            let mut points = vec![local(chain[0].0)];
-            let mut distances = vec![total as f32];
-            for &(_, end, len) in chain {
-                total += len;
-                points.push(local(end));
-                distances.push(total as f32);
+        let mut spans: Vec<(f64, Vec<ScreenSegment>)> = Vec::new();
+        let mut intervals = Vec::new();
+        let mut previous_end = None;
+        for &(a, b, len) in segments {
+            intervals.clear();
+            intervals.extend(
+                rects
+                    .iter()
+                    .filter(|r| r.is_positive_finite())
+                    .filter_map(|r| {
+                        let clip = Bounds::new(
+                            point(px(r.origin.x), px(r.origin.y)),
+                            size(px(r.size.width), px(r.size.height)),
+                        );
+                        clip_segment_to_bounds(a, b, clip).filter(|(lo, hi)| lo < hi)
+                    }),
+            );
+            intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let (a, b) = (local(a), local(b));
+            let at = |t: f64| {
+                let lerp = |x: f32, y: f32| ((1. - t) * f64::from(x) + t * f64::from(y)) as f32;
+                view_to_window(origin, ViewPoint::new(lerp(a.x, b.x), lerp(a.y, b.y)))
+            };
+            let mut cursor = 0.0_f64;
+            for (t1, end) in intervals.iter().copied().chain([(1., 1.)]) {
+                let t0 = cursor;
+                cursor = cursor.max(end);
+                if t0 >= t1 {
+                    continue;
+                }
+                if t0 != 0. || previous_end != Some(a) {
+                    spans.push((total + t0 * len, Vec::new()));
+                }
+                spans
+                    .last_mut()
+                    .unwrap()
+                    .1
+                    .push((at(t0), at(t1), (t1 - t0) * len));
             }
-            for (points, distances) in
-                jellyflow::knockout_polyline_spans(&points, &distances, rects)
-            {
-                let span = points
-                    .windows(2)
-                    .zip(distances.windows(2))
-                    .map(|(p, d)| {
-                        (
-                            view_to_window(origin, p[0]),
-                            view_to_window(origin, p[1]),
-                            f64::from(d[1]) - f64::from(d[0]),
-                        )
-                    })
-                    .collect();
-                spans.push((f64::from(distances[0]), span));
-            }
+            previous_end = intervals.iter().all(|i| i.1 < 1.).then_some(b);
+            total += len;
         }
         Self { total, spans }
     }

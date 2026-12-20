@@ -1996,6 +1996,10 @@ impl<'a, S> ObservedSource<'a, S> {
 }
 
 impl<S: GraphSource> GraphSource for ObservedSource<'_, S> {
+    fn instance_id(&self) -> Option<u64> {
+        self.source.instance_id()
+    }
+
     fn source_id(&self) -> GraphId {
         self.source.source_id()
     }
@@ -3795,20 +3799,20 @@ fn incremental_branch_projection_matches_full_rebuild_and_folds_only_read_incide
     ));
     graph.nodes.get_mut(&root).unwrap().branch_layout =
         Some(jellyflow::BranchLayoutMode::Bilateral);
-    view.sync_graph(&graph);
+    let mut store = GraphStore::new(graph);
+    view.sync_graph(&store);
     view.set_view_layout_overrides(
         root,
         [(leaf, CanvasPoint::new(150., 220.))].into_iter().collect(),
     );
     for collapsed in [true, false] {
-        let observed = ObservedSource::new(&graph);
+        let observed = ObservedSource::new(&store);
         assert!(view.set_view_collapsed(&observed, left, Some(collapsed)));
         assert_eq!(observed.edge_scans.get(), 0);
         assert_eq!(observed.edge_reads.get(), 1);
         let before = view.save_state();
-        assert_delta_parity(&mut view, &graph, before, &GraphDelta::default());
+        assert_delta_parity(&mut view, &store, before, &GraphDelta::default());
     }
-    let mut store = GraphStore::new(graph);
     let extra = NodeId::from_u64(2000);
     for step in 0..6 {
         let before = view.save_state();
