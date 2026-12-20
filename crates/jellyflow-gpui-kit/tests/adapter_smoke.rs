@@ -1076,6 +1076,8 @@ mod measured_canvas {
                 .with_resizable(true),
         );
         let source = cx.new(|_| GraphStore::new(graph));
+        let hovered = Rc::new(Cell::new(false));
+        let observed = hovered.clone();
         let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
             FlowCanvas::new(
                 "adornment",
@@ -1085,6 +1087,8 @@ mod measured_canvas {
             )
             .with_spatial_preset()
             .with_node_adornment_renderer(node_adornment_renderer(move |_, ctx, _, _| {
+                observed.set(ctx.is_slot_hovered(7));
+                assert!(!ctx.is_slot_hovered(8));
                 assert_ne!(ctx.item.layer, NodeLayer::MeasureOnly);
                 assert_eq!(ctx.item.screen_rect().size.width, 160.);
                 vec![NodeAdornment {
@@ -1111,6 +1115,9 @@ mod measured_canvas {
             })
             .detach();
         });
+        vcx.simulate_mouse_move(point(px(244.), px(124.)), None, Modifiers::default());
+        vcx.refresh().unwrap();
+        assert!(hovered.get());
         vcx.simulate_click(point(px(244.), px(124.)), Modifiers::default());
         assert_eq!(clicks.get(), 1);
         vcx.update(|_, cx| {
@@ -1313,6 +1320,21 @@ mod measured_canvas {
         vcx.dispatch_keystroke(window, Keystroke::parse("escape").unwrap());
         assert!(!selected.get());
         assert!(vcx.read(|cx| canvas.read(cx).selection().nodes.contains(&id)));
+        vcx.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.copy_selection(cx))));
+        selected.set(true);
+        vcx.dispatch_keystroke(window, command("v"));
+        assert!(!selected.get());
+        assert_eq!(
+            vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len()),
+            2
+        );
+        selected.set(true);
+        vcx.dispatch_keystroke(window, Keystroke::parse("delete").unwrap());
+        assert!(!selected.get());
+        assert_eq!(
+            vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len()),
+            1
+        );
     }
 
     #[gpui_kit::test]
@@ -1375,6 +1397,12 @@ mod measured_canvas {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].text.as_deref(), Some(" new "));
         assert!(requests[0].has_graph_clipboard);
+        vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("old".into())));
+        vcx.dispatch_keystroke(window, command("v"));
+        assert_eq!(
+            vcx.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len()),
+            1
+        );
         assert!(
             vcx.update(|w, cx| canvas.update(cx, |c, cx| c.paste_clipboard(
                 CanvasPoint::new(10., 20.),
@@ -1433,53 +1461,74 @@ mod measured_canvas {
     }
 }
 
+struct Pair {
+    left: Option<Entity<Canvas>>,
+    right: Entity<Canvas>,
+    split: f32,
+}
+
+impl gpui::Render for Pair {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+        use gpui::IntoElement;
+        let left = match &self.left {
+            Some(canvas) => canvas.clone().into_any_element(),
+            None => div()
+                .pt(px(70.))
+                .pl(px(50.))
+                .child(gpui::base::SelectableText::new("external", "Outside text"))
+                .into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .child(div().w(px(self.split)).h_full().child(left))
+            .child(
+                div()
+                    .w(px(880. - self.split))
+                    .h_full()
+                    .child(self.right.clone()),
+            )
+    }
+}
+
+fn text_canvas(cx: &mut TestAppContext, name: &'static str) -> Entity<Canvas> {
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(
+        Node::new("text", CanvasPoint::new(50., 70.), ()).with_sizing(NodeSizing::fixed(230., 90.)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    cx.new(|cx| {
+        let mut canvas = FlowCanvas::new(
+            name,
+            store,
+            node_renderer(move |_, ctx, _, _| {
+                div().size_full().child(ctx.selectable_text(
+                    "body",
+                    if name == "left" {
+                        "Alpha Beta Gamma"
+                    } else {
+                        "Sibling only"
+                    },
+                ))
+            }),
+            cx,
+        );
+        let mut profile = canvas.profile();
+        profile.text = TextDragPolicy::SelectWhenSelected;
+        canvas.set_profile(profile, cx);
+        canvas.select_node(Some(node), cx);
+        canvas
+    })
+}
+
 #[gpui_kit::test]
 fn neighboring_canvas_cannot_claim_copy_or_clear_a_native_range(cx: &mut TestAppContext) {
-    use gpui::{IntoElement, Render, Window};
-    struct Pair(Entity<Canvas>, Entity<Canvas>);
-    impl Render for Pair {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .flex()
-                .child(div().w(px(440.)).h_full().child(self.0.clone()))
-                .child(div().w(px(440.)).h_full().child(self.1.clone()))
-        }
-    }
-    let mut make = |name: &'static str| {
-        let mut graph: Graph = Graph::new();
-        let node = graph.add_node(
-            Node::new("text", CanvasPoint::new(50., 70.), ())
-                .with_sizing(NodeSizing::fixed(230., 90.)),
-        );
-        let store = cx.new(|_| GraphStore::new(graph));
-        cx.new(|cx| {
-            let mut canvas = FlowCanvas::new(
-                name,
-                store,
-                node_renderer(move |_, ctx, _, _| {
-                    div().size_full().child(ctx.selectable_text(
-                        "body",
-                        if name == "left" {
-                            "Alpha Beta Gamma"
-                        } else {
-                            "Sibling only"
-                        },
-                    ))
-                }),
-                cx,
-            );
-            let mut profile = canvas.profile();
-            profile.text = TextDragPolicy::SelectWhenSelected;
-            canvas.set_profile(profile, cx);
-            canvas.select_node(Some(node), cx);
-            canvas
-        })
-    };
-    let left = make("left");
-    let right = make("right");
-    let window = cx.open_window(size(px(880.), px(480.)), |_, _| {
-        Pair(left.clone(), right.clone())
+    let left = text_canvas(cx, "left");
+    let right = text_canvas(cx, "right");
+    let window = cx.open_window(size(px(880.), px(480.)), |_, _| Pair {
+        left: Some(left.clone()),
+        right: right.clone(),
+        split: 440.,
     });
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
     vcx.refresh().unwrap();
@@ -1508,4 +1557,209 @@ fn neighboring_canvas_cannot_claim_copy_or_clear_a_native_range(cx: &mut TestApp
     assert!(vcx.read(|cx| right.read(cx).source().read(cx).has_clipboard()));
     vcx.dispatch_keystroke(window.into(), Keystroke::parse("escape").unwrap());
     assert_eq!(vcx.update(TextSelection::selected_text), text);
+}
+
+#[gpui_kit::test]
+fn moved_and_resized_canvas_keeps_text_ownership_on_cut(cx: &mut TestAppContext) {
+    let right = text_canvas(cx, "right");
+    let window = cx.open_window(size(px(880.), px(480.)), |_, _| Pair {
+        left: None,
+        right: right.clone(),
+        split: 300.,
+    });
+    let pair = window.root(cx).unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.refresh().unwrap();
+    begin_press(&mut vcx, point(px(352.), px(78.)));
+    finish_drag(&mut vcx, point(px(470.), px(78.)));
+    assert!(vcx.update(TextSelection::selected_text).contains("Sibling"));
+    vcx.update(|_, cx| {
+        pair.update(cx, |pair, cx| {
+            pair.split = 480.;
+            cx.notify();
+        })
+    });
+    vcx.refresh().unwrap();
+    assert!(vcx.update(|w, cx| right.update(cx, |c, cx| c.has_text_selection(w, cx))));
+    vcx.dispatch_keystroke(window.into(), measured_canvas::command("x"));
+    assert_eq!(
+        vcx.read(|cx| right.read(cx).source().read(cx).graph().nodes.len()),
+        1
+    );
+    vcx.dispatch_keystroke(window.into(), Keystroke::parse("escape").unwrap());
+    assert!(!vcx.update(TextSelection::has_selection));
+    assert_eq!(vcx.read(|cx| right.read(cx).selection().nodes.len()), 1);
+}
+
+#[gpui_kit::test]
+fn shift_click_in_another_canvas_cannot_extend_the_previous_range(cx: &mut TestAppContext) {
+    let left = text_canvas(cx, "left");
+    let right = text_canvas(cx, "right");
+    right.update(cx, |c, cx| {
+        let mut profile = c.profile();
+        profile.text = TextDragPolicy::SelectText;
+        c.set_profile(profile, cx);
+    });
+    let window = cx.open_window(size(px(880.), px(480.)), |_, _| Pair {
+        left: Some(left),
+        right,
+        split: 440.,
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.refresh().unwrap();
+    begin_press(&mut vcx, point(px(52.), px(78.)));
+    finish_drag(&mut vcx, point(px(180.), px(78.)));
+    assert!(vcx.update(TextSelection::selected_text).contains("Alpha"));
+    vcx.simulate_click(
+        point(px(550.), px(78.)),
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert!(!vcx.update(TextSelection::has_selection));
+}
+
+#[gpui_kit::test]
+fn dragging_from_a_non_canvas_pane_stops_at_canvas_entry(cx: &mut TestAppContext) {
+    let right = text_canvas(cx, "right");
+    let window = cx.open_window(size(px(880.), px(480.)), |_, _| Pair {
+        left: None,
+        right,
+        split: 440.,
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.refresh().unwrap();
+    begin_press(&mut vcx, point(px(52.), px(78.)));
+    vcx.simulate_mouse_move(
+        point(px(170.), px(78.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    let text = vcx.update(TextSelection::selected_text);
+    assert!(text.contains("Outside"), "{text:?}");
+    finish_drag(&mut vcx, point(px(610.), px(78.)));
+    assert_eq!(vcx.update(TextSelection::selected_text), text);
+}
+
+#[gpui_kit::test]
+fn dual_standalone_canvases_suppress_card_double_clicks_before_word_selection(
+    cx: &mut TestAppContext,
+) {
+    let left = text_canvas(cx, "left");
+    let right = text_canvas(cx, "right");
+    let window = cx.open_window(size(px(880.), px(480.)), |_, _| Pair {
+        left: Some(left.clone()),
+        right,
+        split: 440.,
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    for policy in [
+        TextDragPolicy::SelectWhenSelected,
+        TextDragPolicy::DragCardUnlessEditing,
+    ] {
+        vcx.update(|_, cx| {
+            left.update(cx, |c, cx| {
+                c.clear_selection(cx);
+                let mut profile = c.profile();
+                profile.text = policy;
+                c.set_profile(profile, cx);
+            })
+        });
+        vcx.refresh().unwrap();
+        let position = point(px(64.), px(78.));
+        vcx.simulate_mouse_move(position, None, Modifiers::default());
+        vcx.simulate_event(gpui::MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        assert!(vcx.read(GlobalState::is_text_selection_suppressed));
+        assert!(!vcx.update(TextSelection::has_selection));
+        vcx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+    }
+}
+
+#[gpui_kit::test]
+fn full_selection_publishes_one_resolved_programmatic_event(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(Node::new("root", CanvasPoint::default(), ()));
+    let child = graph
+        .add_node(Node::new("child", CanvasPoint::new(300., 100.), ()).with_branch_parent(root, 0));
+    let edge = graph.add_edge(Edge::between_nodes(root, child));
+    let source = cx.new(|_| GraphStore::new(graph));
+    let (_, mut vcx, canvas) = mount(cx, false, move |cx| {
+        FlowCanvas::new(
+            "selection",
+            source,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_profile(
+            jellyflow::CanvasProfile::mindmap()
+                .with_derived_structural_connectors(jellyflow::EdgeRoute::fork_spine()),
+        )
+    });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut selection = jellyflow::Selection::default();
+    selection.nodes.insert(root);
+    selection.edges.insert(edge);
+    selection.structural_branches.insert(child);
+    vcx.update(|_, cx| {
+        let events = events.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            if let FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
+                selection,
+                origin: jellyflow::ChangeOrigin::Programmatic,
+            }) = event
+            {
+                events.borrow_mut().push(selection.clone());
+            }
+        })
+        .detach();
+        canvas.update(cx, |c, cx| {
+            assert!(c.set_selection(selection.clone(), cx));
+            assert!(!c.set_selection(selection.clone(), cx));
+            assert_eq!(c.selection(), selection);
+        });
+    });
+    assert_eq!(*events.borrow(), vec![selection]);
+}
+
+#[gpui_kit::test]
+fn passthrough_copy_reaches_the_parent_action(cx: &mut TestAppContext) {
+    use gpui::InteractiveElement as _;
+    struct Parent(Entity<Canvas>, Rc<std::cell::Cell<bool>>);
+    impl gpui::Render for Parent {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let handled = self.1.clone();
+            div()
+                .size_full()
+                .on_action(move |_: &gpui::base::input::Copy, _, _| handled.set(true))
+                .child(self.0.clone())
+        }
+    }
+    let canvas = text_canvas(cx, "left");
+    let handled = Rc::new(std::cell::Cell::new(false));
+    let window = cx.open_window(size(px(500.), px(320.)), |_, _| {
+        Parent(canvas.clone(), handled.clone())
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|w, cx| {
+        w.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |c, cx| {
+            c.set_tool_mode(jellyflow::ToolMode::Passthrough, cx)
+        });
+    });
+    vcx.refresh().unwrap();
+    vcx.dispatch_action(gpui::base::input::Copy);
+    assert!(handled.get());
+    vcx.dispatch_keystroke(window.into(), measured_canvas::command("c"));
+    assert!(!vcx.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
 }

@@ -348,10 +348,19 @@ pub struct NodeAdornment {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct NodeAdornmentContext {
+    /// The hovered adornment on this node, if any.
+    pub hovered_slot: Option<u32>,
     pub item: NodeLayoutItem,
     pub zoom: f32,
     pub viewport: ViewportTransform,
     pub hull_top_right: Option<ViewPoint>,
+}
+
+impl NodeAdornmentContext {
+    #[must_use]
+    pub const fn is_slot_hovered(&self, slot: u32) -> bool {
+        matches!(self.hovered_slot, Some(hovered) if hovered == slot)
+    }
 }
 
 pub type NodeAdornmentRenderer<S> =
@@ -610,6 +619,8 @@ impl EdgeHalo {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeStyle {
+    /// Alpha multiplier for the entire wire, including halos and markers (default 1.0).
+    pub opacity: f32,
     /// Overrides the primary stroke color (or source-end color when `target_color` is set).
     pub stroke_color: Option<Hsla>,
     /// Optional target-end color for smooth source→target type-cast gradients.
@@ -646,6 +657,7 @@ pub struct EdgeStyle {
 impl Default for EdgeStyle {
     fn default() -> Self {
         Self {
+            opacity: 1.0,
             stroke_color: None,
             target_color: None,
             stroke_width: None,
@@ -669,6 +681,12 @@ impl Default for EdgeStyle {
 }
 
 impl EdgeStyle {
+    #[must_use]
+    pub const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
     /// Negative or non-finite padding disables knockout.
     #[must_use]
     pub fn with_label_knockout(mut self, padding_px: f32) -> Self {

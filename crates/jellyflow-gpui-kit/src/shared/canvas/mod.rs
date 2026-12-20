@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use jellyflow::{
     CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, ChangeOrigin,
-    CommitError, ContextMenuRequest, CursorHint, DropCommitOutcome, DropIntent, DropPreview,
-    DropRequest, EmphasisMode, GraphCommandTarget, GraphId, InputBindings, InputPreset,
+    CommitError, ContextMenuRequest, CursorHint, DocumentKey, DropCommitOutcome, DropIntent,
+    DropPreview, DropRequest, EmphasisMode, GraphCommandTarget, InputBindings, InputPreset,
     InteractionPresentation, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewSize,
     ViewportBookmark, ViewportTransform, WireDrop,
 };
@@ -98,11 +98,19 @@ pub enum FlowCanvasEvent {
 
 const DEFAULT_VIEWPORT_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
+type MeasuredPorts = Rc<RefCell<FxHashMap<NodeId, Vec<jellyflow::PortId>>>>;
+
+struct CancelledImperativeDrag {
+    id: String,
+    awaiting_release: bool,
+}
+
 struct ActiveExternalDrag {
     id: String,
-    document: GraphId,
+    document: DocumentKey,
     inside_viewport: bool,
     native_drag: bool,
+    started_focused: bool,
 }
 
 /// Unstyled, retained GPUI canvas wrapping [`CanvasEngine`].
@@ -123,7 +131,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     drop_handler: Option<Box<DropHandler<S>>>,
     drag_preview: Option<Box<DragPreviewHandler<S>>>,
-    graph_clipboard_at: Option<(GraphId, u64)>,
+    last_document: Option<DocumentKey>,
+    graph_clipboard_at: Option<(DocumentKey, u64)>,
     text_selection_host: Rc<dyn TextSelectionHost>,
     last_pointer: Option<(Point<Pixels>, Modifiers)>,
     focus_handle: FocusHandle,
@@ -133,6 +142,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     last_viewport_size: Rc<Cell<ViewSize>>,
     mounted_nodes: Rc<RefCell<Vec<NodeId>>>,
+    measured_ports: MeasuredPorts,
     tick_scheduled: Rc<Cell<bool>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
     edge_anim_phase: Rc<Cell<f32>>,
@@ -144,6 +154,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     was_viewport_moving: bool,
     active_external_drag: Option<ActiveExternalDrag>,
     suppressed_external_drag_id: Option<String>,
+    cancelled_imperative_drag: Option<CancelledImperativeDrag>,
     cursor: CursorHint,
     bookmarks: BTreeMap<String, ViewportBookmark>,
     _source_subscription: Subscription,
@@ -172,6 +183,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let source_subscription = cx.observe(&source, |this, _, cx| this.sync_now(cx));
         Self {
             id: id.into(),
+            last_document: engine.document_key(),
             source,
             engine: Rc::new(RefCell::new(engine)),
             appearance: CanvasAppearance::default(),
@@ -197,6 +209,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             last_viewport_size: Rc::new(Cell::new(ViewSize::default())),
             mounted_nodes: Rc::new(RefCell::new(Vec::new())),
+            measured_ports: Rc::default(),
             tick_scheduled: Rc::new(Cell::new(false)),
             edge_anim_scheduled: Rc::new(Cell::new(false)),
             edge_anim_phase: Rc::new(Cell::new(0.0)),
@@ -208,6 +221,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             was_viewport_moving: false,
             active_external_drag: None,
             suppressed_external_drag_id: None,
+            cancelled_imperative_drag: None,
             cursor: CursorHint::Default,
             bookmarks: BTreeMap::new(),
             _source_subscription: source_subscription,
@@ -666,18 +680,25 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         )
     }
 
-    /// Synchronizes with `source` and notifies the host if synchronization pruned the selection.
-    pub fn sync_now(&mut self, cx: &mut Context<Self>) {
-        let document = self.source.read(cx).source_id();
-        self.sync_external_drag_document(document);
-        let doc_changed = self.engine.borrow().document() != Some(document);
-        if doc_changed {
+    // A frame or command can sync the engine before the source observer runs.
+    fn sync_document(&mut self, cx: &App) -> DocumentKey {
+        let document = self.source.read(cx).document_key();
+        if self.last_document.replace(document) != Some(document) {
+            self.sync_external_drag_document(document);
+            self.engine.borrow_mut().sync(self.source.read(cx));
             self.graph_clipboard_at = None;
             self.bookmarks.clear();
+            self.measured_ports.borrow_mut().clear();
             self.reset_viewport_settle_state();
         }
+        document
+    }
+
+    /// Synchronizes with the source and notifies the host if synchronization pruned the selection.
+    pub fn sync_now(&mut self, cx: &mut Context<Self>) {
+        let before = self.selection();
+        self.sync_document(cx);
         let mut engine = self.engine.borrow_mut();
-        let before = engine.view().selection().clone();
         engine.sync(self.source.read(cx));
         let selection = engine.view().selection();
         if *selection != before {

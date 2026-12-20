@@ -761,4 +761,30 @@ fn animation_requires_visible_stroke_gradient_or_halo() {
     assert!(animated(style.with_halo(ink, 2.)));
     style.target_color = Some(ink);
     assert!(animated(style));
+    assert!(!animated(style.with_opacity(0.).with_halo(ink, 3.)));
+    assert!(!animated(style.with_solid()));
+    for invalid in [0., -1., f32::NAN, f32::INFINITY] {
+        assert!(!animated(style.with_dash(invalid, 1.)));
+        assert!(!animated(style.with_dash(1., invalid)));
+    }
+}
+
+#[test]
+fn tiny_dashes_only_expand_inside_the_viewport() {
+    let dash = sanitized_dash((1e-12, 1e-12));
+    assert_eq!(dash, Some((1., 1.)));
+    let clip = Bounds::new(pt(0., 0.), size(px(100.), px(100.)));
+    let mut count = 0;
+    visible_runs(
+        &[(pt(-1e8, 5.), pt(1e8, 5.), 2e8)],
+        clip,
+        dash,
+        0.,
+        0.,
+        |run| {
+            assert!(run.iter().all(|(p, _)| clip.contains(p)));
+            count += 1;
+        },
+    );
+    assert_eq!(count, 50);
 }
