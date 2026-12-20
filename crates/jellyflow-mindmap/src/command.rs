@@ -230,6 +230,20 @@ impl MindmapCommand {
     }
 }
 
+/// Displacement of pre-existing cards in canvas units, before viewport compensation.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ReflowImpact {
+    pub moved_nodes: usize,
+    /// Moved cards outside the focal top-level branch, excluding its shared root.
+    /// Zero when the focal node is a root or the plan has no focal node.
+    pub moved_unrelated_nodes: usize,
+    pub focal_displacement_px: f32,
+    pub max_displacement_px: f32,
+    /// True for a validated local placement, including a zero-move resize.
+    pub used_local_slack: bool,
+}
+
 /// Snapshot of one proposed edit. Replan against the live source at commit time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -249,6 +263,45 @@ pub struct MindmapPlan {
     /// Number of distinct pre-existing nodes that changed position.
     #[serde(default)]
     pub displaced_nodes: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used_local_slack: bool,
     pub next_selection: Option<Vec<NodeId>>,
     pub edit_target: Option<NodeId>,
+}
+
+impl MindmapPlan {
+    /// Compute optional diagnostics against the same pre-edit document used to plan.
+    pub fn reflow_impact(&self, source: &dyn GraphSource) -> ReflowImpact {
+        let mut impact = ReflowImpact {
+            moved_nodes: self.displaced_nodes,
+            focal_displacement_px: self.anchor_world_delta.length(),
+            used_local_slack: self.used_local_slack,
+            ..Default::default()
+        };
+        if self.displaced_nodes == 0 {
+            return impact;
+        }
+        let related = self.anchor_node.and_then(|id| {
+            let path = crate::ordering::ancestry(source, id).ok()?;
+            let [.., branch, root] = path.as_slice() else {
+                return None;
+            };
+            let mut ids = crate::ordering::descendants(source, &[*branch]);
+            ids.push(*root);
+            Some(rustc_hash::FxHashSet::from_iter(ids))
+        });
+        for (&id, &after) in &self.preview_positions {
+            if let Some(before) = source.node(id)
+                && before.pos != after
+            {
+                impact.max_displacement_px = impact
+                    .max_displacement_px
+                    .max((after - before.pos).length());
+                if related.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                    impact.moved_unrelated_nodes += 1;
+                }
+            }
+        }
+        impact
+    }
 }

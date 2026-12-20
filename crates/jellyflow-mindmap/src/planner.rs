@@ -1,7 +1,8 @@
 use crate::{
     BlankDragBehavior, BranchDeleteMode, EditAnchorMode, MindmapCommand as Command,
     MindmapError as Error, MindmapPlan, MindmapPolicy, PendingNodePlacement, PendingNodeSpec,
-    SiblingDirection, SiblingPosition, draft::Draft, ordering::*, queries::solve,
+    ReflowAnchorPolicy, ReflowScopePolicy, SiblingDirection, SiblingPosition, draft::Draft,
+    ordering::*, queries::solve,
 };
 use jellyflow::{
     BranchSide as Side, BranchSummary, CanvasPoint, ChangeBatch, DropIntent, DropRequest,
@@ -191,6 +192,7 @@ pub(crate) fn prepare<'a>(
             },
             anchor_world_delta: CanvasPoint::default(),
             displaced_nodes: 0,
+            used_local_slack: false,
             next_selection: None,
             edit_target: None,
         },
@@ -1052,12 +1054,36 @@ fn finish_layout(
     command: &Command,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
-    let anchor = match command {
-        Command::ReflowOnSizeChange { anchor, .. } => match policy.edit_anchor_mode {
-            EditAnchorMode::KeepRootFixed => *anchor,
-            EditAnchorMode::KeepEditedNodeFixed => plan.anchor_node,
+    if policy.reflow_anchor == ReflowAnchorPolicy::LocalSlackFirst
+        && policy.reflow_scope == ReflowScopePolicy::Auto
+        && let Command::ReflowOnSizeChange { changed_nodes, .. } = command
+        && let [target] = changed_nodes.as_slice()
+        && plan.anchor_node == Some(*target)
+        && let [root] = plan.affected_roots.as_slice()
+        && let Some(positions) =
+            crate::local_reflow::placements(source, policy, &sizes, *root, *target)
+    {
+        plan.used_local_slack = true;
+        plan.preview_positions.extend(positions.iter().copied());
+        let moves = positions
+            .into_iter()
+            .filter(|&(id, pos)| source.node(id).is_some_and(|node| node.pos != pos))
+            .collect();
+        plan.changes.push(Change::MoveNodes(moves));
+        return Ok(());
+    }
+    let anchor = match policy.reflow_anchor {
+        ReflowAnchorPolicy::Auto => match command {
+            Command::ReflowOnSizeChange { anchor, .. } => match policy.edit_anchor_mode {
+                EditAnchorMode::KeepRootFixed => *anchor,
+                EditAnchorMode::KeepEditedNodeFixed => plan.anchor_node,
+            },
+            _ => None,
         },
-        _ => None,
+        ReflowAnchorPolicy::KeepRoot => None,
+        ReflowAnchorPolicy::KeepEditedNode | ReflowAnchorPolicy::LocalSlackFirst => {
+            plan.anchor_node
+        }
     };
     for p in &plan.create_nodes {
         sizes.node_sizes.insert(p.spec.id, p.spec.size_hint);
