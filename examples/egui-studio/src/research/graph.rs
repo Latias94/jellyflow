@@ -1,6 +1,5 @@
-//! The four clusters are visual regions. Moving a concept never reparents it.
+//! Three fixed frames and one live convex hull share explicit containment.
 use super::*;
-use jellyflow::EdgeLabelPlacement;
 
 struct Cluster {
     heading: &'static str,
@@ -63,27 +62,43 @@ fn zone(i: usize) -> CanvasRect {
 
 pub(super) fn build() -> Diagram {
     let mut g = Document::new();
+    let groups: [_; 4] = std::array::from_fn(|i| {
+        let r = zone(i);
+        let mut group = container(
+            CLUSTERS[i].heading,
+            CLUSTERS[i].color,
+            [r.left(), r.top(), r.size.width, r.size.height],
+        );
+        group.data.detail = CLUSTERS[i].code.into();
+        g.add_node(group)
+    });
+    let mut topics = Vec::new();
     let hubs = std::array::from_fn(|i| {
         let cluster = &CLUSTERS[i];
         let CanvasPoint { x, y } = zone(i).origin;
         let c = cluster.color;
-        let hub = g.add_node(card(
-            "hub",
-            cluster.hub,
-            "",
-            c,
-            [x + 164., y + 160., 272., 60.],
-        ));
+        let hub = g.add_node(
+            card("hub", cluster.hub, "", c, [x + 164., y + 160., 272., 60.])
+                .with_id(NodeId::from_u64(1 + i as u64))
+                .with_container(groups[i]),
+        );
 
         for (j, topic) in cluster.topics.iter().enumerate() {
             let left = j % 2 == 0;
-            let pos = [
+            let mut pos = [
                 x + if left { 24. } else { 390. },
                 y + if j < 2 { 61. } else { 266. },
                 186.,
                 52.,
             ];
-            let satellite = g.add_node(card("concept", topic, "", c, pos));
+            if i == 2 {
+                let (dx, dy) = [(34., 86.), (342., 38.), (100., 280.), (386., 264.)][j];
+                pos[0] = x + dx;
+                pos[1] = y + dy;
+            }
+            let satellite =
+                g.add_node(card("concept", topic, "", c, pos).with_container(groups[i]));
+            topics.push(satellite);
             let mut link = wire(hub, satellite, tint(c, 0.75));
             let (a, b) = if j < 2 {
                 (HandlePosition::Top, HandlePosition::Bottom)
@@ -118,22 +133,43 @@ pub(super) fn build() -> Diagram {
         link.target_anchor = EdgeAnchor::side(HandlePosition::Top);
         g.add_edge(link);
     }
-    for (from, to, text, offset, color) in [
-        (a, d, "derived from", 80., ORANGE),
-        (c, b, "extends", -80., VIOLET),
+    // Use the inward-facing satellites for the diagonal comparisons. Both
+    // arcs stay in the gutter instead of running through the four corner cards.
+    for (from, to, text, color) in [
+        (topics[3], topics[12], "modeled by", ORANGE),
+        (topics[9], topics[6], "grounds", VIOLET),
     ] {
         let mut link = wire(from, to, color)
             .with_label(text)
-            .with_label_placement(EdgeLabelPlacement::along_path(0.40).with_normal_offset(offset));
+            .with_label_progress(0.28);
         link.data = link.data.with_dash(6., 4.);
         g.add_edge(link);
     }
+    for link in g.edges.values_mut() {
+        if let Some(label) = link.label.as_deref() {
+            link.route = EdgeRoute::Arc {
+                curvature: match label {
+                    "supports" | "contradicts" => 0.,
+                    "correlates with" | "grounds" => 0.045,
+                    _ => -0.045,
+                },
+            };
+            link.data = link.data.with_label_knockout(6.);
+        }
+    }
     let mut profile = CanvasProfile::workflow();
-    profile.scene.parallel_edge_spacing = 46.;
+    profile.scene.parallel_edge_spacing = 68.;
     let mut diagram = Diagram::new(g, profile, render);
     diagram.canvas.appearance.theme.background = Color32::from_rgb(249, 250, 252);
-    diagram.decoration = zone(0).union(zone(3));
+    let mut extent = zone(0).union(zone(3)).unwrap();
+    extent.size.height += 32.;
+    diagram.decoration = Some(extent);
+    diagram.canvas.engine.sync(&diagram.store);
+    diagram
+        .canvas
+        .set_container_hull(groups[2], Some(jellyflow::HullOptions::new(26., 20.)));
     diagram.layer = paint_zones;
+    diagram.adorn = Some(cluster_badge);
     diagram.filters = vec![
         ("All", EmphasisMode::None),
         (
@@ -154,44 +190,71 @@ pub(super) fn build() -> Diagram {
     diagram
 }
 
-fn paint_zones(p: &Painter, _: &Store, f: &CanvasPaintContext) {
-    if f.layer != CanvasPaintLayer::BehindBackdrop {
+fn paint_zones(p: &Painter, s: &Store, f: &CanvasPaintContext) {
+    if f.layer != CanvasPaintLayer::AboveBackdrop {
         return;
     }
     let z = f.zoom();
-    for (i, cluster) in CLUSTERS.iter().enumerate() {
-        let Some(r) = f.canvas_rect_to_screen(zone(i)) else {
-            continue;
-        };
-        let c = cluster.color;
-        p.rect_filled(r, 4, c.gamma_multiply(0.06));
-        p.extend(Shape::dashed_line(
-            &[r.min, r.right_top(), r.max, r.left_bottom(), r.min],
-            Stroke::new(1.4 * z, tint(c, 0.76)),
-            9. * z,
-            6. * z,
-        ));
-        line(
-            p,
-            Rect::from_min_size(
-                r.min + vec2(10., if i < 2 { 10. } else { 330. }) * z,
-                vec2(454., 26.) * z,
-            ),
-            cluster.heading,
-            14. * z,
-            c,
-        );
-        badge(
-            p,
-            Rect::from_min_size(r.right_top() + vec2(-123., 10.) * z, vec2(108., 26.) * z),
-            z,
-            cluster.code,
-            c,
-        );
+    for n in s.graph().nodes.values().filter(|n| n.is_container) {
+        let c = n.data.accent;
+        let fill = c.gamma_multiply(0.065);
+        let stroke = Stroke::new(1.5 * z, tint(c, 0.75));
+        if let Some(hull) = f.container_hull(n.id) {
+            f.paint_path_commands(
+                p,
+                hull.path(),
+                Some(fill),
+                Some(stroke),
+                Some((9. * z, 6. * z)),
+            );
+        } else if let Some(r) = f.canvas_rect_to_screen(bounds(n)) {
+            p.rect_filled(r, 4, fill);
+            p.extend(Shape::dashed_line(
+                &[r.min, r.right_top(), r.max, r.left_bottom(), r.min],
+                stroke,
+                9. * z,
+                6. * z,
+            ));
+        }
     }
 }
 
-fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
+fn cluster_badge(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornments<'_>) {
+    if !ctx.item.is_container {
+        return;
+    }
+    let card = &s.graph().nodes[&ctx.item.id].data;
+    let z = ctx.zoom;
+    let offset =
+        ctx.hull_top_right.unwrap_or(ctx.node_rect.right_top()) - ctx.node_rect.right_top();
+    let placement = AdornmentPlacement::top_right()
+        .with_offset_px(ViewPoint::new(offset.x - 72. * z, offset.y));
+    art.passive(NodeLayer::Backdrop, placement, vec2(116., 30.) * z, |r| {
+        let text = p.layout_no_wrap(card.detail.clone(), FontId::proportional(14. * z), WHITE);
+        Shape::Vec(vec![
+            Shape::rect_filled(r, 40, card.accent),
+            Shape::galley(r.center() - text.size() * 0.5, text, WHITE),
+        ])
+    });
+}
+
+fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {
+    let p = ui.painter();
+    if n.is_container {
+        let y = if matches!(n.data.accent, VIOLET | ORANGE) {
+            365.
+        } else {
+            10.
+        };
+        line(
+            p,
+            Rect::from_min_size(r.min + vec2(14., y) * z, vec2(435., 28.) * z),
+            n.data.title,
+            15. * z,
+            n.data.accent,
+        );
+        return;
+    }
     let hub = n.kind == "hub";
     surface(p, r, z, n.data.accent, hub);
     if !hub {
@@ -201,11 +264,12 @@ fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
             n.data.accent,
         );
     }
-    line(
-        p,
+    body(
+        ui,
+        nc,
         r.shrink2(vec2(13. * z, 0.)),
         n.data.title,
-        if hub { 20. * z } else { 16. * z },
+        if hub { 18. * z } else { 16. * z },
         INK,
     );
 }

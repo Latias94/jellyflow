@@ -1079,3 +1079,97 @@ fn switching_presets_remeasures_the_study_document_without_overlapping_notes() {
         }
     }
 }
+
+#[test]
+fn study_escape_clears_excerpt_then_returns_then_deselects() {
+    let mut studio = Studio::new();
+    let quote = "Short excerpt";
+    studio
+        .scene
+        .store
+        .update_node_data(LEFT, |card| card.excerpt = quote.into())
+        .unwrap();
+    let start = studio.scene.canvas.engine.viewport();
+    studio
+        .scene
+        .canvas
+        .center_on(CanvasPoint::new(510., 335.), 1., None);
+    studio
+        .scene
+        .canvas
+        .select_node(&studio.scene.store, Some(LEFT));
+    let mut out = studio.ctx.run_ui(
+        RawInput {
+            time: Some(studio.time),
+            ..Default::default()
+        },
+        |ui| studio.scene.ui_canvas(&studio.ctx, ui),
+    );
+    out.textures_delta.clear();
+    studio.time += 0.05;
+    let rect = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == quote => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let a = rect.left_center() + vec2(1., 0.);
+    let b = rect.right_center() - vec2(1., 0.);
+    studio.step(vec![Event::PointerMoved(a)]);
+    studio.press(a);
+    studio.step(vec![Event::PointerMoved(b)]);
+    studio.step(vec![button(b, false)]);
+    assert!(studio.scene.canvas.has_text_selection(&studio.ctx));
+    assert!(studio.scene.canvas.can_navigate_back());
+    let escape = || key(Key::Escape, Modifiers::NONE);
+    studio.step(vec![escape()]);
+    assert!(!studio.scene.canvas.has_text_selection(&studio.ctx));
+    assert!(studio.scene.canvas.can_navigate_back());
+    studio.step(vec![escape()]);
+    assert_eq!(studio.scene.canvas.engine.viewport_destination(), start);
+    assert!(
+        studio
+            .scene
+            .canvas
+            .engine
+            .view()
+            .selection()
+            .nodes
+            .contains(&LEFT)
+    );
+    studio.step(vec![escape()]);
+    assert!(
+        studio
+            .scene
+            .canvas
+            .engine
+            .view()
+            .selection()
+            .nodes
+            .is_empty()
+    );
+}
+
+#[test]
+fn fitting_reserves_the_more_spacious_side_of_the_minimap() {
+    let viewport = ViewSize::new(1000., 700.);
+    let panel = ViewRect::new(
+        jellyflow::ViewPoint::new(820., 580.),
+        ViewSize::new(160., 100.),
+    );
+    let fit = |w, h| {
+        fit_content_avoiding_panel(
+            CanvasRect::new(CanvasPoint::default(), CanvasSize::new(w, h)),
+            viewport,
+            ViewInsets::all(4.),
+            Some(panel),
+            20.,
+        )
+    };
+    assert_eq!(fit(1200., 500.), ViewInsets::new(24., 24., 140., 24.));
+    assert_eq!(fit(500., 1200.), ViewInsets::new(24., 200., 24., 24.));
+}

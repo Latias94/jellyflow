@@ -30,7 +30,7 @@ fn track<const N: usize>(
     entries.map(|(name, year, x, offset)| {
         let featured = year == "2017";
         let (kind, c, w) = if featured {
-            ("breakthrough", GOLD, 224.)
+            ("breakthrough", VIOLET, 194.)
         } else {
             ("milestone", color, 158.)
         };
@@ -43,7 +43,7 @@ pub(super) fn build() -> Diagram {
     let [word, glove] = track(
         &mut g,
         0,
-        [("Word2Vec", "2013", 24., 64.), ("GloVe", "2014", 226., 64.)],
+        [("Word2Vec", "2013", 48., 64.), ("GloVe", "2014", 226., 64.)],
     );
     let [seq, attention, transformer] = track(
         &mut g,
@@ -51,7 +51,7 @@ pub(super) fn build() -> Diagram {
         [
             ("Seq2Seq", "2014", 224., 66.),
             ("Attention", "2015", 430., 24.),
-            ("2017 Transformer Breakthrough", "2017", 578., 106.),
+            ("Transformer", "2017", 590., 106.),
         ],
     );
     let [elmo, bert, gpt1, gpt3, instruct] = track(
@@ -71,7 +71,7 @@ pub(super) fn build() -> Diagram {
         [
             ("Chain-of-Thought", "2022", 1244., 36.),
             ("Tree of Thoughts", "2023", 1462., 36.),
-            ("Reasoning Models", "2024–2025+", 1462., 106.),
+            ("Reasoning Models", "2025", 1462., 106.),
         ],
     );
     // The label offsets leave the diagonal corridor between tracks clear.
@@ -81,8 +81,8 @@ pub(super) fn build() -> Diagram {
         (glove, attention, "derived from", 0.54, -18.),
         (seq, attention, "", 0.5, 0.),
         (attention, transformer, "", 0.5, 0.),
-        (transformer, elmo, "cited by 12k+", 0.48, -22.),
-        (transformer, gpt1, "paradigm shift", 0.43, 28.),
+        (transformer, elmo, "influenced", 0.55, -48.),
+        (transformer, gpt1, "inspired", 0.53, 0.),
         (elmo, bert, "", 0.5, 0.),
         (gpt1, gpt3, "", 0.5, 0.),
         (gpt3, instruct, "", 0.5, 0.),
@@ -93,7 +93,10 @@ pub(super) fn build() -> Diagram {
     ] {
         let mut link = wire(from, to, g.nodes[&from].data.accent);
         if g.nodes[&from].container != g.nodes[&to].container {
-            link.data = link.data.with_dash(7., 4.);
+            link.route = EdgeRoute::Arc {
+                curvature: if to == gpt1 { 0.18 } else { -0.14 },
+            };
+            link.data = link.data.with_dash(7., 4.).with_label_knockout(5.);
         }
         if [word, attention, instruct, tree].contains(&from) && to != glove {
             link.source_anchor = EdgeAnchor::side(HandlePosition::Bottom);
@@ -116,6 +119,8 @@ pub(super) fn build() -> Diagram {
     }
     let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
     d.layer = epochs;
+    d.hud = Some(Hud::Scrubber);
+    d.adorn = Some(star);
     d.decoration = Some(CanvasRect::new(
         CanvasPoint::new(0., -68.),
         CanvasSize::new(WIDTH, 68.),
@@ -161,6 +166,14 @@ fn epochs(p: &Painter, _: &Store, f: &CanvasPaintContext) {
                 5. * z,
             ));
         }
+        if i > 0 {
+            let pill = Rect::from_center_size(
+                r.min + vec2(0., if i == 1 { 105. } else { 180. }) * z,
+                vec2(132., 28.) * z,
+            );
+            p.rect_filled(pill, 40, TRACKS[i].1);
+            line(p, pill, "Paradigm Shift", 14. * z, WHITE);
+        }
         let top = Rect::from_min_size(r.min, vec2(r.width(), 48. * z)).shrink2(vec2(9. * z, 0.));
         line(p, top, text, 17. * z, INK);
         let tick = vec2(0., 8. * z);
@@ -176,34 +189,132 @@ fn epochs(p: &Painter, _: &Store, f: &CanvasPaintContext) {
     }
 }
 
-fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
+fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {
+    let p = ui.painter();
     let c = n.data.accent;
     if n.is_container {
-        p.rect_filled(r, 6, tint(c, 0.09));
-        p.rect_filled(Rect::from_min_size(r.min, vec2(8. * z, r.height())), 4, c);
-        line(
-            p,
-            Rect::from_min_size(
-                r.min + vec2(12., if c == VIOLET { 144. } else { 6. }) * z,
-                vec2(370., 26.) * z,
-            ),
+        p.rect_filled(r, 6, tint(c, 0.075));
+        let strip = Rect::from_min_size(r.min, vec2(34. * z, r.height()));
+        p.rect_filled(strip, 4, c);
+        let (track, name) = n.data.title.split_once(": ").unwrap();
+        let text = p.layout_no_wrap(track.into(), FontId::proportional(16. * z), WHITE);
+        let origin = strip.center() + vec2(-text.size().y, text.size().x) * 0.5;
+        p.add(
+            egui::epaint::TextShape::new(origin, text, WHITE)
+                .with_angle(-std::f32::consts::FRAC_PI_2),
+        );
+        let label = Rect::from_min_size(
+            r.min + vec2(48., if c == VIOLET { 142. } else { 9. }) * z,
+            vec2(310., 25.) * z,
+        );
+        line(p, label, name, 17. * z, c);
+    } else {
+        surface(p, r, z, c, n.kind == "breakthrough");
+        let strip = Rect::from_min_size(r.min, vec2(r.width(), 24. * z));
+        p.rect_filled(strip, 5, c);
+        body(ui, nc, strip, &n.data.detail, 15. * z, WHITE);
+        body(
+            ui,
+            nc,
+            r.translate(vec2(0., 12. * z)),
             n.data.title,
             16. * z,
-            c,
+            INK,
         );
-    } else {
-        let star = n.kind == "breakthrough";
-        surface(p, r, z, c, star);
-        if star {
-            p.rect_stroke(
-                r.expand(4. * z),
-                10,
-                Stroke::new(1.4 * z, c),
-                StrokeKind::Outside,
-            );
-            line(p, r.shrink2(vec2(10. * z, 0.)), n.data.title, 17. * z, INK);
-        } else {
-            caption(p, r, z, &n.data);
-        }
     }
+}
+
+fn star(_: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornments<'_>) {
+    if s.graph().nodes[&ctx.item.id].kind != "breakthrough" {
+        return;
+    }
+    let z = ctx.zoom;
+    art.passive(
+        NodeLayer::Foreground,
+        AdornmentPlacement::top_right(),
+        Vec2::splat(40. * z),
+        |r| {
+            let mut shapes = vec![Shape::circle_filled(r.center(), 19. * z, WHITE)];
+            let point = |i| {
+                r.center()
+                    + Vec2::angled((i as f32 - 2.5) * std::f32::consts::PI / 5.)
+                        * z
+                        * if i % 2 == 0 { 18. } else { 8.5 }
+            };
+            for i in (0..10).step_by(2) {
+                shapes.push(Shape::convex_polygon(
+                    vec![r.center(), point(i - 1), point(i), point(i + 1)],
+                    Color32::from_rgb(247, 177, 21),
+                    Stroke::NONE,
+                ));
+            }
+            Shape::Vec(shapes)
+        },
+    );
+}
+
+pub(super) fn scrubber(ui: &mut Ui, r: Rect, canvas: &mut FlowCanvasState, size: ViewSize) {
+    let response = ui.interact(
+        r,
+        ui.scope_id().with("timeline-scrubber"),
+        Sense::click_and_drag(),
+    );
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    let viewport = canvas.engine.viewport();
+    let middle = ViewPoint::new(size.width * 0.5, size.height * 0.5);
+    let Some(center) = viewport.canvas_point_at_screen(middle) else {
+        return;
+    };
+    let track = r.shrink2(vec2(54_f32.min(r.width() * 0.22), 0.));
+    let mut t = (center.x / WIDTH).clamp(0., 1.);
+    let mut target = t;
+    if (response.clicked() || response.dragged())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        target = ((pos.x - track.left()) / track.width()).clamp(0., 1.);
+    }
+    if response.has_focus() {
+        ui.input_mut(|input| {
+            for (key, step) in [(egui::Key::ArrowLeft, -1.), (egui::Key::ArrowRight, 1.)] {
+                if input.consume_key(egui::Modifiers::NONE, key) {
+                    target = (target + step / 13.).clamp(0., 1.);
+                }
+            }
+        });
+    }
+    if (t - target).abs() * track.width() > 0.01 {
+        t = target;
+        canvas.center_on(CanvasPoint::new(t * WIDTH, center.y), viewport.zoom, None);
+        ui.ctx().request_repaint();
+    }
+    let p = ui.painter();
+    for (x, year) in [(r.left() + 26., "2012"), (r.right() - 26., "2025")] {
+        line(
+            p,
+            Rect::from_center_size(egui::pos2(x, r.center().y), vec2(40., 22.)),
+            year,
+            13.,
+            INK,
+        );
+    }
+    let y = r.center().y;
+    p.hline(track.x_range(), y, Stroke::new(4., tint(VIOLET, 0.2)));
+    let thumb = egui::pos2(track.left() + t * track.width(), y);
+    p.hline(track.left()..=thumb.x, y, Stroke::new(4., VIOLET));
+    for i in 0..=13 {
+        p.circle_filled(
+            egui::pos2(track.left() + track.width() * i as f32 / 13., y),
+            3.,
+            VIOLET,
+        );
+    }
+    p.circle(
+        thumb,
+        if response.has_focus() { 9. } else { 7. },
+        WHITE,
+        Stroke::new(3., VIOLET),
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
 }

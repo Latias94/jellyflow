@@ -17,10 +17,11 @@ use egui::{
 };
 use jellyflow::{
     ApplyOutcome, BranchLayoutMode, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile,
-    CanvasSize, CanvasView, ContextMenuRequest, DropCommitOutcome, DropIntent, DropMergeMode,
-    DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange,
-    GraphPolicy, GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, ViewSize,
-    ViewportBookmark, ViewportTransition,
+    CanvasRect, CanvasSize, CanvasView, ContextMenuRequest, DropCommitOutcome, DropIntent,
+    DropMergeMode, DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
+    GraphChange, GraphPolicy, GraphStore, HitTarget, Node, NodeEmphasis, NodeId, NodeLod,
+    NodeSizing, TextDragPolicy, ViewInsets, ViewRect, ViewSize, ViewportBookmark,
+    ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
@@ -186,6 +187,37 @@ impl StudyLayoutMode {
     }
 }
 
+// Reserve the cheaper strip around the bottom-right overview for this move only.
+fn fit_content_avoiding_panel(
+    bounds: CanvasRect,
+    viewport: ViewSize,
+    base: ViewInsets,
+    panel: Option<ViewRect>,
+    padding: f32,
+) -> ViewInsets {
+    let Some(panel) = panel else {
+        return base.expanded(padding);
+    };
+    let mut right = base;
+    right.right = right.right.max(viewport.width - panel.origin.x);
+    let mut bottom = base;
+    bottom.bottom = bottom.bottom.max(viewport.height - panel.origin.y);
+    let zoom = |insets: ViewInsets| {
+        insets
+            .expanded(padding)
+            .inset_rect(viewport)
+            .map_or(0., |safe| {
+                (safe.size.width / bounds.size.width).min(safe.size.height / bounds.size.height)
+            })
+    };
+    if zoom(right) > zoom(bottom) {
+        right
+    } else {
+        bottom
+    }
+    .expanded(padding)
+}
+
 pub struct StudyScene {
     pub store: StudyStore,
     pub canvas: FlowCanvasState,
@@ -240,6 +272,7 @@ impl StudyScene {
         styles::apply_palette(&mut appearance, &theme.palette);
 
         let mut profile = CanvasProfile::mindmap();
+        profile.text = TextDragPolicy::SelectWhenSelected;
         profile.scene.structural_connectors = theme.structural_connector_mode();
         profile.drop.orientation = theme.skeleton.default_layout;
         profile.drop.merge_mode = DropMergeMode::AltOnly;
@@ -412,9 +445,19 @@ impl StudyScene {
 
     fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
         if let Some(bounds) = self.canvas.engine.view().content_bounds(&self.store, false) {
-            self.canvas
-                .engine
-                .fit_bounds(bounds, self.viewport_size, padding, transition);
+            let insets = fit_content_avoiding_panel(
+                bounds,
+                self.viewport_size,
+                self.canvas.engine.profile().camera.safe_insets,
+                self.canvas.minimap_bounds(),
+                padding,
+            );
+            self.canvas.engine.fit_bounds_with_insets(
+                bounds,
+                self.viewport_size,
+                insets,
+                transition,
+            );
         }
     }
 
@@ -542,6 +585,7 @@ impl StudyScene {
 
     pub fn ui_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
             egui::ComboBox::from_id_salt("study-preset")
                 .selected_text(self.preset.label())
                 .show_ui(ui, |ui| {
@@ -695,6 +739,18 @@ impl StudyScene {
         {
             self.rename_needs_focus = true;
             self.canvas.set_editing_node(Some(node));
+        }
+        if !self.topics
+            && !self.canvas.engine.has_active_gesture()
+            && !self.canvas.has_text_selection(ctx)
+            && self.canvas.editing_node().is_none()
+            && self.context_menu.is_none()
+            && self.canvas.active_external_drag().is_none()
+            && self.canvas.can_navigate_back()
+            && ctx.memory(|m| m.focused().is_none() || m.has_focus(ui.next_auto_id()))
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.canvas.navigate_back(None);
         }
         let composing = self.handle_keys(ctx, ui.next_auto_id());
         let drop_target = if self.canvas.engine.captured_button().is_some()
@@ -1236,7 +1292,7 @@ impl StudyScene {
                     self.store.clear_history();
                     self.canvas.engine.sync(&self.store);
                 }
-                let _ = self.canvas.fit_view(&self.store, 46.0, None);
+                self.fit_layout(46., None);
             }
             self.settle_pass += 1;
             if self.settle_pass == 2 {

@@ -9,13 +9,14 @@ use egui::{
     Color32, FontId, Painter, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, vec2,
 };
 use jellyflow::{
-    CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge, EdgeAnchor, EdgeMarkerKind,
-    EdgeRoute, EmphasisMode, Graph, GraphStore, HandlePosition, Node, NodeEmphasis, NodeId,
-    ViewSize,
+    AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
+    EdgeAnchor, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, HandlePosition, Node,
+    NodeEmphasis, NodeId, NodeLayer, TextDragPolicy, ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
 use jellyflow_egui::{
     CanvasPaintContext, CanvasPaintLayer, CanvasTheme, EdgeLabelContext, EdgeStyle,
-    EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext, ScreenOverlay,
+    EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState, NodeAdornmentContext, NodeAdornments,
+    NodeRenderContext, ScreenOverlay,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,7 +127,7 @@ impl ResearchScene {
                 "Filled sockets mark sources, open rings mark connections and bars mark limits."
             }
             ResearchArchetype::GenealogyTimeline => {
-                "Solid arcs trace direct developments. Dashed arcs show influences across tracks."
+                "Drag the timeline or focus it and press Left / Right to pan. Dashed arcs link tracks."
             }
         }
     }
@@ -216,7 +217,7 @@ type Store = GraphStore<Card, EdgeStyle>;
 #[derive(Clone)]
 struct Card {
     title: &'static str,
-    detail: &'static str,
+    detail: String,
     accent: Color32,
     tags: &'static [&'static str],
 }
@@ -233,7 +234,7 @@ fn card(
         CanvasPoint::new(x, y),
         Card {
             title,
-            detail,
+            detail: detail.into(),
             accent,
             tags: &[],
         },
@@ -268,6 +269,15 @@ fn bounds(node: &Node<Card>) -> CanvasRect {
     node.rect_with_fallback(None, CanvasSize::default())
 }
 
+type CardRenderer = fn(&mut Ui, &mut NodeRenderContext<'_>, &Node<Card>, Rect, f32);
+type Ornament = fn(&Painter, &Store, &NodeAdornmentContext, &mut NodeAdornments<'_>);
+
+#[derive(Clone, Copy)]
+enum Hud {
+    Scorecard,
+    Scrubber,
+}
+
 struct Diagram {
     store: Store,
     canvas: FlowCanvasState,
@@ -275,28 +285,27 @@ struct Diagram {
     guides: bool,
     filters: Vec<(&'static str, EmphasisMode)>,
     filter: usize,
-    render: fn(&Painter, &Node<Card>, Rect, f32),
+    render: CardRenderer,
     layer: fn(&Painter, &Store, &CanvasPaintContext),
     // Include headings and painted zones outside the graph in Fit View.
     decoration: Option<CanvasRect>,
-    label_size: Option<Vec2>,
-    prepare: Option<fn(&mut Diagram, Vec2)>,
+    prepare: Option<fn(&mut Diagram, &Painter)>,
+    adorn: Option<Ornament>,
+    hud: Option<Hud>,
+    excerpt: Option<tree::Excerpt>,
 }
 
 impl Diagram {
-    fn new(
-        graph: Document,
-        mut profile: CanvasProfile,
-        render: fn(&Painter, &Node<Card>, Rect, f32),
-    ) -> Self {
+    fn new(graph: Document, mut profile: CanvasProfile, render: CardRenderer) -> Self {
+        profile.text = TextDragPolicy::SelectWhenSelected;
         profile.connection.show_node_connect_handles = false;
         profile.drop.enable_edge_splice = false;
+        profile.scene.show_bend_handles = false;
+        profile.scene.show_reconnect_knobs = false;
         let mut canvas = FlowCanvasState::new(profile);
         canvas.appearance.theme = CanvasTheme::light();
         canvas.appearance.theme.grid = Color32::from_gray(219);
         canvas.appearance.theme.grid_major = Color32::from_gray(202);
-        canvas.appearance.show_bend_handles = false;
-        canvas.appearance.show_reconnect_knobs = false;
         Self {
             store: Store::new(graph),
             canvas,
@@ -307,7 +316,9 @@ impl Diagram {
             render,
             layer: |_, _, _| {},
             decoration: None,
-            label_size: None,
+            adorn: None,
+            hud: None,
+            excerpt: None,
             prepare: None,
         }
     }
@@ -323,27 +334,27 @@ impl Diagram {
         if !size.is_positive_finite() {
             return None;
         }
-        // ScreenOverlay uses one extent for the canvas. Reserve the widest measured
-        // pill in the solver, then project that same footprint for painting and hits.
-        let label_size = *self.label_size.get_or_insert_with(|| {
-            let mut extent = Vec2::ZERO;
-            for text in self
-                .store
-                .graph()
-                .edges
-                .values()
-                .filter_map(|e| e.label.as_ref())
-            {
-                let g = ui
-                    .painter()
-                    .layout_no_wrap(text.clone(), FontId::proportional(15.), WHITE);
-                extent = extent.max(g.size() + vec2(24., 9.));
-            }
-            extent
-        });
         if let Some(prepare) = self.prepare.take() {
-            prepare(self, label_size);
+            prepare(self, ui.painter());
         }
+        let hud = self.hud.map(|kind| {
+            let width: f32 = match kind {
+                Hud::Scorecard => 392.,
+                Hud::Scrubber => 620.,
+            };
+            let rect = Rect::from_center_size(
+                egui::pos2(available.x * 0.5, available.y - 34.),
+                vec2(width.min((available.x - 24.).max(1.)), 44.),
+            );
+            self.canvas.set_occluders(vec![ViewRect::new(
+                ViewPoint::new(rect.left(), rect.top()),
+                ViewSize::new(rect.width(), rect.height()),
+            )]);
+            (
+                kind,
+                rect.translate(ui.available_rect_before_wrap().min.to_vec2()),
+            )
+        });
         if self.fit {
             let engine = &mut self.canvas.engine;
             engine.sync(&self.store);
@@ -351,30 +362,40 @@ impl Diagram {
                 if let Some(extra) = self.decoration {
                     rect = rect.union(extra).unwrap();
                 }
-                engine.fit_bounds(rect, size, (size.width * 0.025).min(28.), None);
+                let pad = (size.width * 0.022).min(26.);
+                let mut insets = ViewInsets::all(pad);
+                if hud.is_some() {
+                    insets.bottom = 68.;
+                }
+                engine.fit_bounds_with_insets(rect, size, insets, None);
                 self.fit = false;
             }
         }
-        let mut fold = None;
+        let mut edit = false;
         let mut draw = |ui: &mut Ui, store: &Store, nc: &mut NodeRenderContext<'_>| {
             let node = &store.graph().nodes[&nc.id()];
             nc.set_accessible_label(node.data.title);
-            let (rect, _) = ui.allocate_exact_size(nc.rect.size(), Sense::hover());
-            let mut p = ui.painter().clone();
-            if nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected && !node.is_container {
-                p.set_opacity(0.32);
+            let z = nc.zoom;
+            let mut extent = nc.rect.size();
+            if node.kind == "report" {
+                extent.y = tree::report_height(ui.painter(), &node.data.detail, z);
             }
-            (self.render)(&p, node, rect, nc.zoom);
-            if nc.item.selected || nc.item.hovered {
+            let (rect, _) = ui.allocate_exact_size(extent, Sense::hover());
+            if nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected && !node.is_container {
+                ui.set_opacity(0.32);
+            }
+            (self.render)(ui, nc, node, rect, z);
+            if node.kind == "report" && !ui.is_sizing_pass() {
+                edit |= tree::edit_button(ui, nc, rect);
+            }
+            let p = ui.painter();
+            if !node.is_container && (nc.item.selected || nc.item.hovered) {
                 p.rect_stroke(
                     rect.expand(2.),
                     9,
                     Stroke::new(if nc.item.selected { 2. } else { 1. }, node.data.accent),
                     StrokeKind::Outside,
                 );
-            }
-            if nc.has_branch_children() && tree::fold_button(ui, nc, rect) {
-                fold = Some(nc.id());
             }
         };
         let mut style = |s: &Store, target: EdgeStyleTarget| match target {
@@ -389,36 +410,107 @@ impl Diagram {
                 .map(|id| s.graph().edges[&id].data)
                 .unwrap_or_default(),
         };
-        let zoom = self.canvas.engine.viewport().zoom.min(1.4);
         let mut layer = self.layer;
+        let mut resolve_size = |p: &Painter, s: &Store, ctx: &EdgeLabelContext| {
+            label_extent(p, &ctx.text, ctx.zoom, s.graph().edges[&ctx.item.edge].data)
+        };
         let mut label = |ui: &mut Ui, s: &Store, ctx: EdgeLabelContext| {
-            let edge = &s.graph().edges[&ctx.item.edge];
-            let Some(text) = &edge.label else {
-                return;
-            };
+            let style = s.graph().edges[&ctx.item.edge].data;
             let mut p = ui.painter().clone();
             if ctx.item.emphasis == NodeEmphasis::Dimmed {
                 p.set_opacity(0.32);
             }
-            let fill = if ctx.item.selected || ctx.item.hovered {
+            let active = ctx.item.selected || ctx.item.hovered;
+            let mut color = if active {
                 INK
             } else {
-                edge.data.color.unwrap_or(SLATE)
+                style.color.unwrap_or(SLATE)
             };
-            p.rect_filled(ctx.rect, 40, fill);
-            line(&p, ctx.rect, text, 15. * zoom, WHITE);
+            if style.label_knockout_padding_px.is_none() {
+                p.rect_filled(ctx.rect, 40, color);
+                color = WHITE;
+            } else if active {
+                p.hline(
+                    ctx.rect.x_range(),
+                    ctx.rect.bottom(),
+                    Stroke::new(1., color),
+                );
+            }
+            p.text(
+                ctx.rect.center(),
+                egui::Align2::CENTER_CENTER,
+                ctx.text,
+                FontId::proportional(15. * ctx.zoom),
+                color,
+            );
+        };
+        let painter = ui.painter().clone();
+        let mut adorn = |s: &Store, c: &NodeAdornmentContext, a: &mut NodeAdornments<'_>| {
+            if let Some(draw) = self.adorn {
+                draw(&painter, s, c, a);
+            }
         };
         let mut cb = FlowCanvasCallbacks::new(&mut draw);
         cb.edge_style = Some(&mut style);
         if self.guides {
             cb.on_paint_layer(&mut layer);
         }
-        if label_size != Vec2::ZERO {
-            cb.edge_label = Some(ScreenOverlay::new(label_size * zoom, &mut label));
+        cb.edge_label = Some(ScreenOverlay::with_size_resolver(
+            &mut resolve_size,
+            &mut label,
+        ));
+        cb.node_adornments = Some(&mut adorn);
+        let response = self.canvas.show(ui, &mut self.store, &mut cb);
+        if let Some((kind, r)) = hud {
+            surface(ui.painter(), r, 1., SLATE, false);
+            match kind {
+                Hud::Scorecard => argument::scorecard(ui, r),
+                Hud::Scrubber => timeline::scrubber(ui, r, &mut self.canvas, size),
+            }
         }
-        self.canvas.show(ui, &mut self.store, &mut cb);
-        fold
+        if self.excerpt.is_some() {
+            tree::update(self, ui.ctx(), edit);
+        }
+        response.events.into_iter().find_map(|event| match event {
+            CanvasEvent::NodeAdornmentClicked {
+                node,
+                slot: tree::FOLD,
+            } => Some(node),
+            _ => None,
+        })
     }
+}
+
+fn label_extent(p: &Painter, text: &str, zoom: f32, style: EdgeStyle) -> Vec2 {
+    let size = p
+        .layout_no_wrap(text.into(), FontId::proportional(15. * zoom), WHITE)
+        .size();
+    if style.label_knockout_padding_px.is_some() {
+        size
+    } else {
+        size + vec2(20., 9.) * zoom
+    }
+}
+
+// A child Ui keeps the label's real egui selection region aligned with the
+// card artwork without extending the parent layout or its canonical size.
+fn body(
+    ui: &mut Ui,
+    nc: &mut NodeRenderContext<'_>,
+    r: Rect,
+    text: &str,
+    size: f32,
+    color: Color32,
+) {
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        FontId::proportional(size),
+        color,
+        r.width(),
+    );
+    let rect = Rect::from_center_size(r.center(), galley.size());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    nc.selectable_text(&mut child, galley);
 }
 
 // Shrink a single line only if the current font metrics exceed its box.
@@ -467,27 +559,24 @@ fn surface(p: &Painter, r: Rect, z: f32, color: Color32, featured: bool) {
     );
 }
 
-fn caption(p: &Painter, r: Rect, z: f32, card: &Card) {
-    let row = |y: f32| {
+fn caption(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, r: Rect, z: f32, card: &Card) {
+    let row = |offset| {
         Rect::from_center_size(
-            r.center() + vec2(0., y * z),
-            vec2(r.width() - 20. * z, 20. * z),
+            r.center() + vec2(0., offset * z),
+            vec2(r.width() - 24. * z, 22. * z),
         )
     };
-    line(
-        p,
-        row(if card.detail.is_empty() { 0. } else { -10. }),
-        card.title,
-        17. * z,
-        INK,
-    );
-    line(p, row(12.), card.detail, 13. * z, SLATE);
+    body(ui, nc, row(-14.), card.title, 17. * z, INK);
+    body(ui, nc, row(15.), &card.detail, 14. * z, SLATE);
 }
 
 fn badge(p: &Painter, r: Rect, z: f32, text: &str, accent: Color32) {
     p.rect_filled(r, 40, tint(accent, 0.14));
     line(p, r.shrink2(vec2(6. * z, 0.)), text, 12. * z, accent);
 }
+
+#[cfg(test)]
+mod interaction_tests;
 
 #[cfg(test)]
 mod tests {
@@ -598,16 +687,26 @@ mod tests {
         frame(&mut scene, &egui::Context::default(), 0.);
         let d = &scene.diagrams[ArgumentFlow as usize];
         let graph = d.store.graph();
-        let size = d.label_size.unwrap();
+
         let mut pills: Vec<CanvasRect> = vec![];
         for e in graph.edges.values().filter(|e| e.label.is_some()) {
             assert_eq!(e.route, EdgeRoute::Polyline);
             let EdgeLabelPlacement::CanvasPoint(c) = e.label_placement else {
                 panic!("unsolved {:?}", e.label)
             };
+            let extent = d
+                .canvas
+                .engine
+                .hit_plan()
+                .unwrap()
+                .edge_label_bounds(e.id)
+                .unwrap()
+                .to_canvas_rect(d.canvas.engine.viewport())
+                .unwrap()
+                .size;
             let pill = CanvasRect::new(
-                CanvasPoint::new(c.x - size.x / 2., c.y - size.y / 2.),
-                CanvasSize::new(size.x, size.y),
+                CanvasPoint::new(c.x - extent.width / 2., c.y - extent.height / 2.),
+                extent,
             );
             assert!(
                 graph

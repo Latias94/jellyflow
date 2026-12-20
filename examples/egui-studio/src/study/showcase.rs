@@ -236,7 +236,15 @@ fn styles_showcase() {
             }
         });
         if let Some(pixels) = &mut pixels {
-            rasterize(panel, pixels, &ctx, &mut output);
+            let width = WIDTH * SCALE;
+            let offset = (panel / 2 * HEIGHT * SCALE * 2 + panel % 2) * width;
+            rasterize(
+                &mut pixels[offset * 3..],
+                width * 2,
+                [WIDTH, HEIGHT],
+                &ctx,
+                &mut output,
+            );
         }
         output.textures_delta.clear();
     }
@@ -256,18 +264,32 @@ fn styles_showcase() {
     }
 }
 
-// The first frame uses only egui's font atlas, including its white texel for solid shapes.
-fn rasterize(panel: usize, pixels: &mut [u8], ctx: &Context, output: &mut egui::FullOutput) {
+// A settled frame may refer to glyphs uploaded across several passes.
+fn rasterize(
+    pixels: &mut [u8],
+    stride: usize,
+    [width, height]: [usize; 2],
+    ctx: &Context,
+    output: &mut egui::FullOutput,
+) {
     let id = TextureId::Managed(0);
-    let [delta] = output.textures_delta.set[&id].as_slice() else {
-        panic!("expected a single atlas")
-    };
-    assert!(delta.pos.is_none());
-    let egui::ImageData::Color(atlas) = &delta.image;
+    let mut atlas = None;
+    for delta in &output.textures_delta.set[&id] {
+        let egui::ImageData::Color(image) = &delta.image;
+        if let Some([x, y]) = delta.pos {
+            let full: &mut egui::ColorImage = atlas.as_mut().unwrap();
+            for row in 0..image.height() {
+                let dst = (y + row) * full.width() + x;
+                let src = row * image.width();
+                full.pixels_mut()[dst..dst + image.width()]
+                    .copy_from_slice(&image.pixels()[src..src + image.width()]);
+            }
+        } else {
+            atlas = Some(image.as_ref().clone());
+        }
+    }
+    let atlas = atlas.unwrap();
     let scale = output.pixels_per_point;
-    let width = WIDTH * SCALE;
-    let height = HEIGHT * SCALE;
-    let offset = (panel / 2 * height * 2 + panel % 2) * width;
     for item in ctx.tessellate(std::mem::take(&mut output.shapes), scale) {
         let Primitive::Mesh(mesh) = item.primitive else {
             panic!("unexpected paint callback")
@@ -275,7 +297,7 @@ fn rasterize(panel: usize, pixels: &mut [u8], ctx: &Context, output: &mut egui::
         assert_eq!(mesh.texture_id, id);
         let clip = item.clip_rect.intersect(Rect::from_min_size(
             Pos2::ZERO,
-            vec2(WIDTH as f32, HEIGHT as f32),
+            vec2(width as f32, height as f32),
         ));
         for triangle in mesh.indices.as_chunks::<3>().0 {
             let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[triangle[i] as usize]);
@@ -306,12 +328,95 @@ fn rasterize(panel: usize, pixels: &mut [u8], ctx: &Context, output: &mut egui::
                             + w * f32::from(c.color[i]);
                         value * f32::from(texel[i]) / 255.
                     };
-                    let dst = (offset + y * width * 2 + x) * 3;
+                    let dst = (y * stride + x) * 3;
                     let keep = 1. - channel(3) / 255.;
                     for i in 0..3 {
                         pixels[dst + i] =
                             (channel(i) + f32::from(pixels[dst + i]) * keep).round() as u8;
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn studio_canvases_settle_and_capture() {
+    use crate::research::ResearchScene;
+    let dir = std::env::var_os("JELLYFLOW_CAPTURE_EGUI_DIR").map(std::path::PathBuf::from);
+    const W: usize = 1440;
+    const H: usize = 900;
+    for slug in ["tree", "graph", "argument", "matrix", "timeline", "study"] {
+        let ctx = Context::default();
+        crate::apply_visuals(&ctx, false);
+        let mut study = StudyScene::new(false);
+        let mut research = ResearchScene::new(&format!("#research/{slug}"));
+        let mut output = egui::FullOutput::default();
+        for i in 0..7 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                time: Some(i as f64 * 0.25),
+                ..Default::default()
+            };
+            output.viewport_output.clear();
+            output.append(ctx.run_ui(input, |ui| {
+                egui::Panel::top("toolbar").show(ui, |ui| {
+                    if slug == "study" {
+                        study.ui_toolbar(ui);
+                    } else {
+                        research.ui_toolbar(ui);
+                    }
+                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        if slug == "study" {
+                            study.ui_canvas(&ctx, ui);
+                        } else {
+                            research.ui_canvas(ui);
+                        }
+                    });
+            }));
+        }
+        if let Some(dir) = &dir {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut pixels = vec![255; W * H * 3];
+            rasterize(&mut pixels, W, [W, H], &ctx, &mut output);
+            let file = std::io::BufWriter::new(
+                std::fs::File::create(dir.join(format!("{slug}.png"))).unwrap(),
+            );
+            let mut encoder = png::Encoder::new(file, W as u32, H as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        output.textures_delta.clear();
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .as_secs_f32()
+                > 1.,
+            "{slug}"
+        );
+        if slug == "study" {
+            assert!(!study.canvas.engine.needs_tick());
+            let panel = study
+                .canvas
+                .minimap_bounds()
+                .unwrap()
+                .to_canvas_rect(study.canvas.engine.viewport())
+                .unwrap();
+            for n in study.store.graph().nodes.values() {
+                let view = study.canvas.engine.view();
+                if view.is_node_effectively_visible(n.id) {
+                    assert!(
+                        !panel.intersects(view.node_rect(&study.store, n.id).unwrap()),
+                        "{}",
+                        n.data.title
+                    );
                 }
             }
         }

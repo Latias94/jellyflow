@@ -12,21 +12,17 @@ pub(super) fn build() -> Diagram {
     let [sources, methods, themes, verdicts] = [
         ("SOURCE PAPERS", BLUE, 0., 242.),
         ("CORE METHODOLOGY & ARCHITECTURE", VIOLET, 312., 310.),
-        (MATRIX, GREEN, 718., 356.),
-        ("RESEARCH GAPS & VERDICT", GOLD, 1160., 292.),
+        (MATRIX, GREEN, 704., 510.),
+        ("RESEARCH GAPS & VERDICT", GOLD, 1280., 292.),
     ]
     .map(|(title, c, x, w)| g.add_node(container(title, c, [x, 0., w, HEIGHT])));
-    let mut method_ids = Vec::new();
-    let mut theme_ids = Vec::new();
-    for (i, (paper, focus, method, detail, theme, claim, tags, color)) in [
+    let mut methods_by_paper = Vec::new();
+    for (i, (paper, focus, method, detail, color)) in [
         (
             "Vaswani 2017",
             "Attention Is All You Need",
             "Self-attention",
             "Parallel token interactions",
-            "Context matters",
-            "Attention links distant tokens",
-            &["Consensus"],
             BLUE,
         ),
         (
@@ -34,9 +30,6 @@ pub(super) fn build() -> Diagram {
             "BERT",
             "Masked language modeling",
             "Bidirectional context",
-            "Transfer learning",
-            "Pre-training helps new tasks",
-            &["Consensus"],
             GREEN,
         ),
         (
@@ -44,9 +37,6 @@ pub(super) fn build() -> Diagram {
             "GPT-3",
             "Autoregressive scaling",
             "In-context examples",
-            "Adaptation strategy",
-            "Fine-tune weights or prompt?",
-            &["Contradiction"],
             ROSE,
         ),
         (
@@ -54,9 +44,6 @@ pub(super) fn build() -> Diagram {
             "Sparks of AGI",
             "Capability probes",
             "Exploratory task suite",
-            "Generalization",
-            "Do gains survive new tasks?",
-            &["Unresolved Gap"],
             VIOLET,
         ),
     ]
@@ -70,23 +57,65 @@ pub(super) fn build() -> Diagram {
         let method = g.add_node(
             card("method", method, detail, color, [334., y, 266., 96.]).with_container(methods),
         );
-        let mut synthesis =
-            card("theme", theme, claim, color, [750., y - 5., 292., 106.]).with_container(themes);
-        synthesis.data.tags = tags;
-        let theme = g.add_node(synthesis);
-        method_ids.push(method);
-        theme_ids.push(theme);
+        methods_by_paper.push(method);
         connect(&mut g, paper, method, color, CircleOpen);
+    }
+    let mut comparisons = Vec::new();
+    for (i, (theme, claim, verdict, reason, c)) in [
+        (
+            "Context",
+            "Token interactions",
+            "Consensus",
+            "Context helps prediction",
+            GREEN,
+        ),
+        (
+            "Adaptation",
+            "Transfer to new tasks",
+            "Contradiction",
+            "Update weights or prompt?",
+            ROSE,
+        ),
+        (
+            "Generalization",
+            "Beyond benchmarks",
+            "Unresolved Gap",
+            "Test on unseen problems",
+            VIOLET,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 102. + i as f32 * 196.;
+        let theme = g
+            .add_node(card("theme", theme, claim, c, [724., y, 204., 110.]).with_container(themes));
+        let comparison = g.add_node(
+            card("comparison", verdict, reason, c, [978., y, 216., 110.]).with_container(themes),
+        );
+        connect(&mut g, methods_by_paper[i], theme, c, CircleOpen);
+        connect(&mut g, methods_by_paper[i + 1], theme, SLATE, CircleOpen);
         connect(
             &mut g,
-            method,
             theme,
-            color,
-            if color == ROSE { Bar } else { CircleOpen },
+            comparison,
+            c,
+            if i == 1 { Bar } else { CircleOpen },
         );
-    }
-    for (a, b) in [(0, 1), (1, 2), (2, 3)] {
-        connect(&mut g, method_ids[a], theme_ids[b], SLATE, CircleOpen);
+        if let Some(&previous) = comparisons.last() {
+            let mut link = wire(previous, comparison, SLATE)
+                .with_source_marker(Circle)
+                .with_target_marker(Circle)
+                .with_route(EdgeRoute::Straight);
+            link.source_anchor = EdgeAnchor::side(HandlePosition::Bottom);
+            link.target_anchor = EdgeAnchor::side(HandlePosition::Top);
+            link.data = link
+                .data
+                .with_marker_scale(1.45)
+                .with_endpoint_backoff(4., 4.);
+            g.add_edge(link);
+        }
+        comparisons.push(comparison);
     }
     let gap = g.add_node(
         card(
@@ -94,21 +123,21 @@ pub(super) fn build() -> Diagram {
             "Evaluation gap",
             "Benchmarks may be familiar",
             ROSE,
-            [1180., 137., 252., 100.],
+            [1300., 137., 252., 100.],
         )
         .with_container(verdicts),
     );
     let h1 = g.add_node(
         card(
             "hypothesis",
-            "Target Research Hypothesis (H1)",
+            "H1 · Target Hypothesis",
             "Novel tasks narrow the scale advantage",
             GOLD,
-            [1176., 410., 260., 138.],
+            [1296., 410., 260., 138.],
         )
         .with_container(verdicts),
     );
-    for (i, id) in theme_ids.into_iter().enumerate() {
+    for (i, id) in comparisons.into_iter().enumerate() {
         connect(
             &mut g,
             id,
@@ -138,9 +167,9 @@ fn connect(g: &mut Document, from: NodeId, to: NodeId, c: Color32, end: EdgeMark
         .with_endpoint_backoff(2., 6.);
     // Keep evidence from adjacent rows on distinct sockets.
     if c == SLATE {
-        link.source_anchor = EdgeAnchor::side_at(HandlePosition::Right, 0.78);
-        link.target_anchor = EdgeAnchor::side_at(HandlePosition::Left, 0.22);
-    } else if g.nodes[&from].kind == "theme" {
+        link.source_anchor = EdgeAnchor::side_at(HandlePosition::Right, 0.24);
+        link.target_anchor = EdgeAnchor::side_at(HandlePosition::Left, 0.76);
+    } else if g.nodes[&from].kind == "comparison" {
         let above = bounds(&g.nodes[&from]).top() < bounds(&g.nodes[&to]).top();
         link.target_anchor =
             EdgeAnchor::side_at(HandlePosition::Left, if above { 0.3 } else { 0.7 });
@@ -160,19 +189,18 @@ fn hairlines(p: &Painter, s: &Store, f: &CanvasPaintContext) {
     };
     let z = f.zoom();
     let stroke = Stroke::new(1., GREEN.gamma_multiply(0.27));
-    for i in 0..=4 {
-        p.hline(r.x_range(), r.top() + (59. + ROW * i as f32) * z, stroke);
+    for i in 0..=3 {
+        p.hline(r.x_range(), r.top() + (59. + 196. * i as f32) * z, stroke);
     }
-    for i in 1..4 {
-        p.vline(
-            r.left() + r.width() * i as f32 / 4.,
-            r.top() + 59. * z..=r.bottom() - 11. * z,
-            stroke,
-        );
-    }
+    p.vline(
+        r.left() + r.width() * 0.49,
+        r.top() + 59. * z..=r.bottom() - 11. * z,
+        stroke,
+    );
 }
 
-fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
+fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {
+    let p = ui.painter();
     let c = n.data.accent;
     if n.is_container {
         p.rect(
@@ -197,21 +225,38 @@ fn render(p: &Painter, n: &Node<Card>, r: Rect, z: f32) {
     if n.kind == "paper" {
         let q = r.right_top();
         p.add(Shape::convex_polygon(
-            vec![q - vec2(26. * z, 0.), q, q + vec2(0., 26. * z)],
+            vec![
+                q - vec2(40., 0.) * z,
+                q - vec2(19., 0.) * z,
+                q + vec2(0., 19.) * z,
+                q + vec2(0., 40.) * z,
+            ],
             c,
             Stroke::NONE,
         ));
+        let paper = Rect::from_min_size(r.min + vec2(15., 21.) * z, vec2(15., 19.) * z);
+        p.rect_stroke(paper, 2, Stroke::new(1.5 * z, c), StrokeKind::Inside);
+        for i in 1..=3 {
+            p.hline(
+                paper.shrink(3. * z).x_range(),
+                paper.top() + i as f32 * 5. * z,
+                Stroke::new(z, c),
+            );
+        }
     }
-    if let Some(tag) = n.data.tags.first() {
-        caption(p, r.translate(vec2(0., -14. * z)), z, &n.data);
-        badge(
-            p,
-            Rect::from_center_size(r.center_bottom() - vec2(0., 23. * z), vec2(126., 24.) * z),
-            z,
-            tag,
-            c,
+    if n.kind == "comparison" {
+        let strip = Rect::from_min_size(r.min, vec2(r.width(), 40. * z));
+        p.rect_filled(strip, 6, c);
+        body(ui, nc, strip, n.data.title, 17. * z, WHITE);
+        body(
+            ui,
+            nc,
+            r.shrink(9. * z).translate(vec2(0., 18. * z)),
+            &n.data.detail,
+            15. * z,
+            INK,
         );
     } else {
-        caption(p, r, z, &n.data);
+        caption(ui, nc, r, z, &n.data);
     }
 }
