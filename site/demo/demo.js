@@ -1,7 +1,8 @@
 const scenes = [...document.querySelectorAll(".studio-scenes a")];
 
 function syncScene() {
-  const active = scenes.find((link) => link.hash === window.location.hash) ?? scenes[0];
+  const hash = window.location.hash.toLowerCase();
+  const active = scenes.find((link) => link.hash === hash) ?? scenes[0];
   for (const link of scenes) {
     if (link === active) {
       link.setAttribute("aria-current", "location");

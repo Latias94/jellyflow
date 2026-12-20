@@ -1,8 +1,8 @@
 mod drop;
 mod editing;
 #[path = "../../study-canvas/src/study_shared.rs"]
-mod shared;
-mod styles;
+pub(crate) mod shared;
+pub(crate) mod styles;
 
 #[cfg(test)]
 mod parity;
@@ -42,8 +42,8 @@ use self::styles::{Preset, color};
 const COMPACT_ZOOM: f32 = 0.45;
 const OVERVIEW_ZOOM: f32 = 0.24;
 
-type StudyGraph = Graph<StudyCard, String, ()>;
-type StudyStore = GraphStore<StudyCard, String, ()>;
+pub(crate) type StudyGraph = Graph<StudyCard, String, ()>;
+pub(crate) type StudyStore = GraphStore<StudyCard, String, ()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudyAccent {
@@ -104,6 +104,21 @@ pub enum StudyLayoutMode {
 }
 
 impl StudyCard {
+    pub(crate) fn topic(title: &str) -> Node<Self> {
+        Node::new(
+            "topic",
+            CanvasPoint::default(),
+            Self {
+                title: title.into(),
+                citation: String::new(),
+                excerpt: String::new(),
+                tags: Vec::new(),
+                accent: StudyAccent::Indigo,
+                is_frame: false,
+            },
+        )
+    }
+
     fn excerpt(number: u32) -> Node<Self> {
         const ACCENTS: [StudyAccent; 6] = [
             StudyAccent::Cyan,
@@ -130,6 +145,16 @@ impl StudyCard {
 }
 
 impl StudyLayoutMode {
+    pub(crate) fn tree_modes() -> [(&'static str, Self); 5] {
+        [
+            ("Bilateral", Self::Bilateral),
+            ("Right", Self::Right),
+            ("TopDown", Self::TopDown),
+            ("Radial", Self::Radial(Default::default())),
+            ("Outline", Self::Outline),
+        ]
+    }
+
     fn policy(self) -> MindmapPolicy {
         let mut policy = MindmapPolicy::default();
         policy.default_layout = match self {
@@ -165,9 +190,10 @@ pub struct StudyScene {
     pub store: StudyStore,
     pub canvas: FlowCanvasState,
     pub dark: bool,
-    preset: Preset,
-    theme: MindmapTheme,
-    palette: shared::PaletteCache,
+    pub(crate) preset: Preset,
+    pub(crate) theme: MindmapTheme,
+    pub(crate) palette: shared::PaletteCache,
+    topics: bool,
     viewport_size: ViewSize,
     pending_rename: Option<NodeId>,
     theme_layout_pending: bool,
@@ -192,6 +218,17 @@ impl StudyScene {
         let _ = apply_mindmap_layout(&mut store, None, StudyLayoutMode::Bilateral);
         store.clear_history();
 
+        Self::with_store(store, dark, false)
+    }
+
+    pub(crate) fn for_topics(store: StudyStore) -> Self {
+        let mut editor = Self::with_store(store, false, true);
+        editor.canvas.appearance.minimap = MiniMapPlacement::Hidden;
+        editor.set_preset(Preset::Organic);
+        editor
+    }
+
+    fn with_store(store: StudyStore, dark: bool, topics: bool) -> Self {
         let preset = Preset::Study;
         let mut theme = preset.theme();
         if dark {
@@ -215,6 +252,7 @@ impl StudyScene {
 
         Self {
             store,
+            topics,
             canvas,
             dark,
             preset,
@@ -231,7 +269,7 @@ impl StudyScene {
             rename_draft: String::new(),
             rename_needs_focus: false,
             context_menu: None,
-            settle_pass: 0,
+            settle_pass: if topics { 2 } else { 0 },
             spawn_counter: 0,
             collector: None,
             ime_active: false,
@@ -257,7 +295,7 @@ impl StudyScene {
         styles::apply_palette(&mut self.canvas.appearance, &self.theme.palette);
     }
 
-    fn set_preset(&mut self, preset: Preset) {
+    pub(crate) fn set_preset(&mut self, preset: Preset) {
         self.preset = preset;
         self.theme = preset.theme();
         self.dark = self.theme.palette.surface.dark;
@@ -278,11 +316,46 @@ impl StudyScene {
         self.pending_rename = None;
         self.rename_needs_focus = false;
         shared::reset_theme(&mut self.canvas.engine, &self.store, profile);
+        if self.topics {
+            self.canvas.set_editing_node(None);
+            return;
+        }
         // Measure at native scale so minimum screen font sizes do not inflate tiny cards.
         self.canvas
             .engine
             .set_viewport(jellyflow::ViewportTransform::default());
         self.theme_layout_pending = true;
+    }
+
+    pub(crate) fn sync_topic_profile(&mut self) {
+        let mut profile = *self.canvas.engine.profile();
+        profile.drop.orientation = self.layout_mode.policy().default_layout;
+        profile.scene.compact_zoom = Some(COMPACT_ZOOM);
+        profile.scene.overview_zoom = Some(0.18);
+        self.canvas.engine.set_profile(profile);
+    }
+
+    pub(crate) fn policy(&self) -> MindmapPolicy {
+        let mut policy = self.layout_mode.policy();
+        if self.topics {
+            match &mut policy.layout_strategy {
+                MindmapLayoutStrategy::Radial(options) => {
+                    // Place the long summary branch on the wide axis of the viewport.
+                    options.direction = jellyflow_layout::LayoutDirection::BottomToTop;
+                    options.node_gap = 6.0;
+                    options.rank_gap = 10.0;
+                }
+                _ if self.layout_mode == StudyLayoutMode::TopDown => {
+                    policy.spacing.nodesep = 12.0;
+                }
+                _ if self.layout_mode == StudyLayoutMode::Bilateral => {
+                    policy.spacing.nodesep = 42.0;
+                    policy.spacing.ranksep = 48.0;
+                }
+                _ => {}
+            }
+        }
+        policy
     }
 
     fn refresh_emphasis(&mut self) {
@@ -339,8 +412,15 @@ impl StudyScene {
 
     fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
         if let Some(bounds) = self.canvas.engine.view().content_bounds(&self.store, false) {
-            self.canvas.fit_bounds(bounds, padding, transition);
+            self.canvas
+                .engine
+                .fit_bounds(bounds, self.viewport_size, padding, transition);
         }
+    }
+
+    pub(crate) fn fit_topics(&mut self, transition: Option<ViewportTransition>) {
+        let padding = (self.viewport_size.width * 0.035).min(32.0);
+        self.fit_layout(padding, transition);
     }
 
     fn reveal_node(&mut self, node: NodeId, editing: bool) {
@@ -399,14 +479,27 @@ impl StudyScene {
         let old = styles::measure_card(painter, card, style, &geometry);
         let mut renamed = card.clone();
         renamed.data.title = next.to_owned();
-        let new = styles::measure_card(painter, &renamed, style, &geometry);
+        let new = if self.topics {
+            styles::topic_size(
+                painter,
+                next,
+                style,
+                self.canvas.engine.view().has_branch_children(node),
+            )
+        } else {
+            styles::measure_card(painter, &renamed, style, &geometry)
+        };
+        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         geometry.node_sizes.insert(node, new);
-        let policy = self.layout_mode.policy();
+        let policy = self.policy();
         let outcome = self
             .store
             .try_transaction::<_, jellyflow_mindmap::MindmapError>(|tx| {
                 tx.update_node_data(node, |card| card.title = renamed.data.title)?;
-                if old.height != new.height {
+                if self.topics {
+                    tx.resize_node(node, NodeSizing::fixed_size(new))?;
+                }
+                if old != new {
                     let changes = if self.layout_mode == StudyLayoutMode::Shoal {
                         shoal_changes(&tx.as_source(), geometry, branch_roots(tx.graph()))?
                     } else {
@@ -417,7 +510,7 @@ impl StudyScene {
                             &mut self.layout_scratch,
                             &MindmapCommand::ReflowOnSizeChange {
                                 changed_nodes: vec![node],
-                                anchor: Some(node),
+                                anchor: (!self.topics).then_some(node),
                             },
                         )?
                         .changes
@@ -430,7 +523,9 @@ impl StudyScene {
             Ok(_) => {
                 self.canvas.engine.sync(&self.store);
                 self.refresh_fold_layout();
-                self.status = "Renamed card in 1 atomic Undo step.".to_owned();
+                self.canvas
+                    .animate_layout_from_rect_snapshot(&before, &self.store);
+                self.status = "Renamed.".to_owned();
             }
             Err(error) => self.status = error.to_string(),
         }
@@ -456,12 +551,8 @@ impl StudyScene {
                         }
                     }
                 });
-            for (label, mode) in [
-                ("Bilateral", StudyLayoutMode::Bilateral),
-                ("Right", StudyLayoutMode::Right),
-                ("Outline", StudyLayoutMode::Outline),
-                ("Shoal DAG", StudyLayoutMode::Shoal),
-            ] {
+            for (label, mode) in StudyLayoutMode::tree_modes().into_iter()
+                .chain([("Shoal DAG", StudyLayoutMode::Shoal)]) {
                 if ui
                     .selectable_label(self.layout_mode == mode, label)
                     .clicked()
@@ -546,22 +637,7 @@ impl StudyScene {
                 );
             }
             ui.separator();
-            ui.label("Search:");
-            let resp = ui.add(
-                TextEdit::singleline(&mut self.search_query)
-                    .desired_width(130.0)
-                    .hint_text("Filter cards…"),
-            );
-            if resp.changed() {
-                self.refresh_emphasis();
-            }
-            if (!self.search_query.is_empty() || self.active_tag.is_some())
-                && ui.button("Clear").clicked()
-            {
-                self.search_query.clear();
-                self.active_tag = None;
-                self.refresh_emphasis();
-            }
+            self.search_box(ui);
             ui.separator();
             let zoom_pct = (self.canvas.engine.viewport().zoom * 100.0).round() as i32;
             ui.label(
@@ -575,13 +651,43 @@ impl StudyScene {
         });
     }
 
+    pub(crate) fn search_box(&mut self, ui: &mut Ui) {
+        let resp = ui.add(
+            TextEdit::singleline(&mut self.search_query)
+                .desired_width(130.0)
+                .hint_text(if self.topics {
+                    "Search topics…"
+                } else {
+                    "Filter cards…"
+                }),
+        );
+        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+            resp.request_focus();
+        }
+        if resp.changed() {
+            self.refresh_emphasis();
+        }
+        if (!self.search_query.is_empty() || self.active_tag.is_some())
+            && ui.button("Clear").clicked()
+        {
+            self.search_query.clear();
+            self.active_tag = None;
+            self.refresh_emphasis();
+        }
+    }
+
     pub fn ui_canvas(&mut self, ctx: &Context, ui: &mut Ui) {
         self.render_canvas(ctx, ui);
     }
 
-    fn render_canvas(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
+    pub(crate) fn render_canvas(&mut self, ctx: &Context, ui: &mut Ui) -> FlowCanvasResponse {
         let available = ui.available_size();
-        self.viewport_size = ViewSize::new(available.x, available.y);
+        let size = ViewSize::new(available.x, available.y);
+        let resized = self.viewport_size != size;
+        self.viewport_size = size;
+        if self.topics && resized && size.is_positive_finite() {
+            self.fit_topics(None);
+        }
         if !self.canvas.engine.is_viewport_moving()
             && let Some(node) = self.pending_rename.take()
             && self.lod() == NodeLod::Full
@@ -705,10 +811,15 @@ impl StudyScene {
                 }
             };
 
-            if style.shape != NodeShape::Card {
+            if self.topics || style.shape != NodeShape::Card {
                 let width = nc.item.screen_size.width;
                 let pad = vec2(style.padding_x_px, style.padding_y_px) * zoom;
-                let fold = nc.has_branch_children() && nc.item.lod == NodeLod::Full;
+                // A leaf can acquire children without changing its authored width.
+                let fold = nc.has_branch_children()
+                    && nc.item.lod == NodeLod::Full
+                    && (!self.topics
+                        || styles::topic_size(ui.painter(), &card.title, style, true).width * zoom
+                            <= width + 1.);
                 let badge = if fold { 20.0 * zoom } else { 0.0 };
                 let available = (width - 2.0 * pad.x - badge).max(1.0);
                 let title = ui.painter().layout(
@@ -743,6 +854,14 @@ impl StudyScene {
                         Stroke::new(stroke, border_col),
                         StrokeKind::Inside,
                     );
+                    if style.shape == NodeShape::Card {
+                        let inset = style.padding_x_px * zoom;
+                        ui.painter().hline(
+                            rect.left() + inset..=rect.right() - inset,
+                            rect.top() + 4.0 * zoom,
+                            Stroke::new(2.5 * zoom, accent.gamma_multiply(alpha)),
+                        );
+                    }
                 } else {
                     let highlighted =
                         nc.item.selected || nc.item.hovered || drop_target == Some(node.id);
@@ -977,8 +1096,17 @@ impl StudyScene {
             }
         };
 
-        let mut edge_style =
-            |store: &StudyStore, target| styles::edge_style(&self.palette, theme, store, target);
+        // Keep screen-space strokes from obscuring the smaller topic titles at fit zoom.
+        let stroke_scale = self.canvas.engine.viewport().zoom.clamp(0.4, 1.0);
+        let mut edge_style = |store: &StudyStore, target| {
+            let mut style = styles::edge_style(&self.palette, theme, store, target);
+            if self.topics && stroke_scale < 1.0 {
+                style.width = style.width.map(|w| (w * stroke_scale).max(1.0));
+                style.end_width = style.end_width.map(|w| (w * stroke_scale).max(1.0));
+                style.marker_scale = Some(stroke_scale);
+            }
+            style
+        };
         let mut minimap_style = |store: &StudyStore, target: MiniMapNodeTarget| {
             MiniMapNodeStyle::default().with_fill(color(
                 styles::node_style(&self.palette, theme, store, target.node).accent,
@@ -1035,7 +1163,10 @@ impl StudyScene {
         let mut callbacks = FlowCanvasCallbacks::new(&mut draw_node);
         callbacks.edge_style = Some(&mut edge_style);
         callbacks.minimap_style = Some(&mut minimap_style);
-        callbacks.selection_overlay = Some(ScreenOverlay::new(vec2(230.0, 30.0), &mut sel_overlay));
+        if !self.topics {
+            callbacks.selection_overlay =
+                Some(ScreenOverlay::new(vec2(230.0, 30.0), &mut sel_overlay));
+        }
 
         let release = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let before = release.then(|| self.canvas.capture_layout_rect_snapshot(&self.store));
@@ -1044,7 +1175,7 @@ impl StudyScene {
         } else {
             LayoutGeometry::default()
         };
-        let policy = self.layout_mode.policy();
+        let policy = self.policy();
         let mut added = None;
         let painter = ui.painter().clone();
         let mut handler = |store: &mut StudyStore, request: DropRequest| {
@@ -1058,7 +1189,11 @@ impl StudyScene {
                 note_size,
                 |store, card| {
                     let style = styles::node_style(&self.palette, theme, store, card.id);
-                    styles::measure_card(&painter, card, style, &geometry)
+                    if self.topics {
+                        styles::topic_size(&painter, &card.data.title, style, true)
+                    } else {
+                        styles::measure_card(&painter, card, style, &geometry)
+                    }
                 },
             );
             if external && let DropCommitOutcome::Committed { receipt, .. } = &outcome {
@@ -1086,7 +1221,7 @@ impl StudyScene {
             self.settle_pass = 2;
             self.apply_layout(self.layout_mode);
             self.status = format!("Applied {}.", self.preset.label());
-            ctx.request_repaint();
+            ctx.request_discard("Apply measured theme layout");
         } else if self.settle_pass < 2 && resp.response.rect.width() > 64.0 {
             if self.settle_pass == 1 {
                 // Re-run layout once frame-0 canonical card heights have been measured into the view.
@@ -1104,7 +1239,9 @@ impl StudyScene {
                 let _ = self.canvas.fit_view(&self.store, 46.0, None);
             }
             self.settle_pass += 1;
-            ctx.request_repaint();
+            if self.settle_pass == 2 {
+                ctx.request_discard("Fit measured cards");
+            }
         }
 
         if let Some(commit) = rename_commit {
@@ -1112,7 +1249,7 @@ impl StudyScene {
             if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
                 resp.response.request_focus();
             }
-            ctx.request_repaint();
+            ctx.request_discard("Finish inline edit");
         } else if !editor_mounted && self.canvas.editing_node().is_some() {
             self.commit_rename(false, ui.painter());
         }
@@ -1149,7 +1286,7 @@ impl StudyScene {
             match event {
                 CanvasEvent::EditRequested(node) | CanvasEvent::NodeDoubleClicked { node, .. } => {
                     self.start_rename(*node);
-                    ctx.request_repaint();
+                    ctx.request_discard("Mount inline editor");
                 }
                 CanvasEvent::DropCommitted { preview, .. } => {
                     if matches!(
@@ -1161,7 +1298,6 @@ impl StudyScene {
                     {
                         self.canvas
                             .animate_layout_from_rect_snapshot(before, &self.store);
-                        ctx.request_repaint();
                     }
                     if let DropIntent::MergeInto { target } = preview.intent {
                         self.canvas.select_node(&self.store, Some(target));
@@ -1196,12 +1332,9 @@ impl StudyScene {
                         .clicked()
                 })
                 .inner;
-            if clicked
-                && self
-                    .canvas
-                    .back_to_content(&self.store, 46.0, Some(ViewportTransition::FAST))
-            {
-                ctx.request_repaint();
+            if clicked {
+                self.canvas
+                    .back_to_content(&self.store, 46.0, Some(ViewportTransition::FAST));
             }
         }
         if let Some(menu) = resp.context_menu() {
@@ -1243,7 +1376,17 @@ impl StudyScene {
                                 }
                             }
                             _ => {
-                                if ui.button("Add Study Card Here").clicked() {
+                                if self.topics && ui.button("Add Topic Here").clicked() {
+                                    let mut node = StudyCard::topic("New topic");
+                                    node.pos = menu.canvas_pos;
+                                    node.sizing = NodeSizing::fixed_size(self.note_size());
+                                    if let Ok(id) = self.store.add_node(node) {
+                                        self.canvas.select_node(&self.store, Some(id));
+                                        self.start_rename(id);
+                                    }
+                                    close = true;
+                                }
+                                if !self.topics && ui.button("Add Study Card Here").clicked() {
                                     let node = Node::new(
                                         "note",
                                         menu.canvas_pos,
@@ -1278,7 +1421,7 @@ impl StudyScene {
                 self.context_menu = None;
             }
         }
-        if self.canvas.engine.needs_tick() || self.pending_rename.is_some() {
+        if self.canvas.engine.needs_tick() {
             ctx.request_repaint();
         }
         resp
@@ -1578,7 +1721,16 @@ fn apply_mindmap_layout(
     view: Option<&CanvasView>,
     mode: StudyLayoutMode,
 ) -> bool {
-    let policy = mode.policy();
+    layout_with_sizes(store, view, mode, mode.policy(), &[])
+}
+
+pub(crate) fn layout_with_sizes(
+    store: &mut StudyStore,
+    view: Option<&CanvasView>,
+    mode: StudyLayoutMode,
+    policy: MindmapPolicy,
+    sizes: &[(NodeId, CanvasSize)],
+) -> bool {
     let geometry = view
         .map(LayoutGeometry::sizes_from_view)
         .unwrap_or_default()
@@ -1595,6 +1747,9 @@ fn apply_mindmap_layout(
         })
         .collect();
     let result = store.try_transaction_receipt::<jellyflow_mindmap::MindmapError>(|tx| {
+        for &(id, size) in sizes {
+            tx.resize_node(id, NodeSizing::fixed_size(size))?;
+        }
         tx.apply_changes(&offsets)?;
         let source = tx.as_source();
         let changes = if mode == StudyLayoutMode::Shoal {

@@ -1,5 +1,6 @@
 //! Set JELLYFLOW_STYLES_PNG to export the four headless Study canvases.
 use super::*;
+use crate::mindmap::topic;
 use egui::{RawInput, TextureId, epaint::Primitive};
 use jellyflow::{BranchConnectorStyle, BranchSummary, ViewportTransform};
 
@@ -7,17 +8,6 @@ const WIDTH: usize = 1024;
 const HEIGHT: usize = 592;
 const HEADER: f32 = 64.;
 const SCALE: usize = 2;
-
-fn topic(graph: &mut StudyGraph, title: &str, parent: Option<NodeId>, side: BranchSide) -> NodeId {
-    let mut node = StudyCard::excerpt(0);
-    node.data.title = title.into();
-    node.data.citation.clear();
-    node.data.tags.clear();
-    node.branch_parent = parent;
-    node.branch_side = side;
-    node.sibling_order = graph.nodes.len() as i64;
-    graph.add_node(node)
-}
 
 fn diagram(preset: Preset) -> StudyGraph {
     use BranchSide::{Auto, Left, Right};
@@ -114,22 +104,16 @@ fn prepare(scene: &mut StudyScene, ui: &Ui) {
     let mut graph = store.graph().clone();
     for node in graph.nodes.values_mut() {
         let style = styles::node_style(&scene.palette, &scene.theme, &store, node.id);
-        let galley = ui.painter().layout_no_wrap(
-            node.data.title.clone(),
-            FontId::proportional(style.font_size_px),
-            Color32::WHITE,
-        );
         let has_children = store
             .graph()
             .nodes
             .values()
             .any(|child| child.branch_parent == Some(node.id));
-        let badge = if has_children { 20. } else { 0. };
-        let width = (galley.size().x + badge + 2. * style.padding_x_px + 8.).ceil();
-        // Equal sectors on the outer ring keep the ray endpoints clear of the hub's rounded corners.
-        let height = (galley.size().y + 2. * style.padding_y_px).ceil();
+        let CanvasSize { width, height } =
+            styles::topic_size(ui.painter(), &node.data.title, style, has_children);
+        // Keep the ray endpoints clear of the hub's rounded corners.
         node.sizing = if scene.preset == Preset::Radial && !has_children {
-            NodeSizing::fixed(width.max(112.), height.max(68.))
+            NodeSizing::fixed(width.max(104.), height.max(54.))
         } else {
             NodeSizing::fixed(width, height)
         };
@@ -168,6 +152,18 @@ fn prepare(scene: &mut StudyScene, ui: &Ui) {
     let available = vec2(WIDTH as f32, HEIGHT as f32 - HEADER);
     let zoom = ((available - vec2(80., 60.)) / bounds.size()).min_elem();
     let pan = available * (0.5 / zoom) - bounds.center().to_vec2();
+    let viewport = Rect::from_min_size(Pos2::ZERO, available).shrink(28.);
+    for rect in rects {
+        let screen = Rect::from_min_size(
+            ((rect.min.to_vec2() + pan) * zoom).to_pos2(),
+            rect.size() * zoom,
+        );
+        assert!(
+            viewport.contains_rect(screen),
+            "clipped topic in {:?}",
+            scene.preset
+        );
+    }
     scene
         .canvas
         .engine
@@ -180,23 +176,11 @@ fn styles_showcase() {
     let mut pixels = path
         .as_ref()
         .map(|_| vec![0u8; 4 * WIDTH * HEIGHT * SCALE * SCALE * 3]);
-    for (panel, (preset, heading, detail)) in [
-        (
-            Preset::Organic,
-            "Organic Underline",
-            "Light   /   Tapered branches",
-        ),
-        (
-            Preset::Balanced,
-            "Balanced Rainbow",
-            "Fork spine   /   Summary",
-        ),
-        (Preset::Radial, "Radial Bloom", "Dark   /   360°"),
-        (
-            Preset::Midnight,
-            "Midnight Dark",
-            "Organic underline   /   Summary",
-        ),
+    for (panel, (preset, detail)) in [
+        (Preset::Organic, "Light   /   Tapered branches"),
+        (Preset::Balanced, "Fork spine   /   Summary"),
+        (Preset::Radial, "Dark   /   360°"),
+        (Preset::Midnight, "Organic underline   /   Summary"),
     ]
     .into_iter()
     .enumerate()
@@ -226,7 +210,7 @@ fn styles_showcase() {
             ui.painter().text(
                 pos2(32., 34.),
                 Align2::LEFT_CENTER,
-                heading,
+                preset.label(),
                 FontId::proportional(24.),
                 color(palette.text_primary),
             );
