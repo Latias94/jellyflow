@@ -289,10 +289,8 @@ fn place_component(
         .copied()
         .find(|&index| input.anchor == Some(input.nodes[index as usize].id));
     let root = input.nodes[component[0] as usize];
-    let anchor = anchor.or_else(|| {
-        (input.anchor.is_none() && tree_source == TreeSource::BranchHierarchy)
-            .then_some(component[0])
-    });
+    let anchor =
+        anchor.or_else(|| (tree_source == TreeSource::BranchHierarchy).then_some(component[0]));
     for &index in component {
         if let Some(parent) = forest.parent(index) {
             let offset = input.nodes[index as usize].branch_offset;

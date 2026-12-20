@@ -65,13 +65,12 @@ impl LayoutGeometry {
                     continue;
                 };
                 let anchor = measured.anchor;
+                let Some(local) = measured.rect_in_node.center() else {
+                    continue;
+                };
                 let (offset, length) = match anchor.position {
-                    HandlePosition::Left | HandlePosition::Right => {
-                        (anchor.point.y - rect.top(), rect.size.height)
-                    }
-                    HandlePosition::Top | HandlePosition::Bottom => {
-                        (anchor.point.x - rect.left(), rect.size.width)
-                    }
+                    HandlePosition::Left | HandlePosition::Right => (local.y, rect.size.height),
+                    HandlePosition::Top | HandlePosition::Bottom => (local.x, rect.size.width),
                 };
                 let ratio = (offset / length).clamp(0.0, 1.0);
                 if anchor.point.is_finite() && ratio.is_finite() {

@@ -764,3 +764,52 @@ fn radial_keeps_roots_and_accumulates_offsets_outside_summary_sectors() {
         assert!(after.center.distance_to(at(id).center.offset(d)) < 0.001);
     }
 }
+
+#[cfg(feature = "shoal")]
+#[test]
+fn unindexed_empty_frames_share_one_charged_membership_scan() {
+    let mut graph: Graph = Graph::new();
+    let frames: Vec<_> = (1..=128)
+        .map(|id| {
+            let mut frame = card(id);
+            frame.is_container = true;
+            graph.add_node(frame)
+        })
+        .collect();
+    let request = LayoutRequest::grid()
+        .with_scope(LayoutScope::nodes(frames))
+        .with_edge_routes(false);
+    let counted = Counted::new(&graph);
+    let limited = request.clone().with_budget(LayoutBudget::steps(130));
+    assert_eq!(
+        layout(&counted, &limited),
+        Err(LayoutError::WorkBudgetExceeded)
+    );
+    assert_eq!(counted.scans.get(), 1);
+    let counted = Counted::new(&graph);
+    assert_eq!(layout(&counted, &request).unwrap().nodes.len(), 128);
+    assert_eq!(counted.scans.get(), 1);
+}
+
+#[test]
+fn indexed_summary_visitors_stop_materializing_owners_when_out_of_budget() {
+    let mut graph: Graph = Graph::new();
+    let p = graph.add_node(card(1));
+    let t = graph.add_node(card(2).with_branch_parent(p, 0));
+    for id in 3..=1002 {
+        graph.add_node(card(id).with_branch_summary(BranchSummary::new(p, [t])));
+    }
+    let store = GraphStore::new(graph);
+    for scope in [LayoutScope::nodes([p, t]), LayoutScope::Branches(vec![t])] {
+        let source = Counted::new(&store);
+        let request = LayoutRequest::default()
+            .with_scope(scope)
+            .with_budget(LayoutBudget::steps(12));
+        assert_eq!(
+            layout(&source, &request),
+            Err(LayoutError::WorkBudgetExceeded)
+        );
+        assert!(source.lookups.get() <= 12);
+        assert_eq!(source.scans.get(), 0);
+    }
+}

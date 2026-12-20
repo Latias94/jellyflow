@@ -336,6 +336,7 @@ pub struct TimelineOptions {
     /// by their index in the visible layout input.
     pub items: Vec<TimelineItemSpec>,
     /// Minimum lane count, including empty lanes before, between and after cards.
+    /// Dense output is limited to 65,536 lanes, including those implied by item indices.
     pub lane_count: Option<usize>,
     /// Minimum separation along a track.
     pub item_gap: f32,

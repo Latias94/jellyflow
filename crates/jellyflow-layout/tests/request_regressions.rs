@@ -659,3 +659,134 @@ fn obstacle_routing_reuses_the_card_list_across_edges() {
         );
     }
 }
+
+#[test]
+fn radial_anchor_moves_only_its_own_tree() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(340., 500.));
+    let child = graph.add_node(card(900., 450.).with_branch_parent(a, 0));
+    let b = graph.add_node(card(12_000., -280.));
+    graph.add_node(card(12_500., -200.).with_branch_parent(b, 0));
+    for anchor in [a, child] {
+        let request = LayoutRequest::radial()
+            .with_constraints(LayoutConstraints::default().with_anchor_node(anchor));
+        let result = layout(&graph, &request).unwrap();
+        for id in [anchor, b] {
+            assert_eq!(
+                result.nodes.iter().find(|n| n.node == id).unwrap().pos,
+                graph.nodes[&id].pos
+            );
+        }
+    }
+}
+
+#[test]
+fn measured_ratio_uses_local_coordinates_at_large_canvas_offsets() {
+    let mut graph: Graph = Graph::new();
+    let pos = CanvasPoint::new(0., 16_777_216.);
+    let id = graph.add_node(Node::new("card", pos, ()));
+    let port = graph.add_port(Port::new(id, "out", PortDirection::Out));
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    let measured = MeasuredPort {
+        id: port,
+        rect_in_node: CanvasRect::new(CanvasPoint::new(98., 4.), CanvasSize::new(4., 2.)),
+        side: HandlePosition::Right,
+    };
+    assert!(view.set_node_geometry(
+        &graph,
+        id,
+        CanvasRect::new(pos, CanvasSize::new(100., 80.)),
+        Some(&[measured]),
+        MeasurementKind::Canonical
+    ));
+    let geometry = LayoutGeometry::from_view(&graph, &view);
+    assert_eq!(geometry.port_ratios[&port], 5. / 80.);
+    assert_eq!(
+        geometry.port_anchors[&port],
+        view.port_anchor(&graph, port).unwrap()
+    );
+}
+
+#[cfg(feature = "shoal")]
+#[test]
+fn same_port_loop_has_two_dimensions_after_canvas_rounding() {
+    use jellyflow::EdgeAnchor;
+    use jellyflow_layout::{EdgeRouteRequest, route_edges};
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(card(0., 16_777_216.).with_fixed_size(CanvasSize::new(100., 80.)));
+    let contact = EdgeAnchor::NodeSide {
+        side: HandlePosition::Right,
+        ratio: 0.5,
+    };
+    let edge = graph.add_edge(Edge::with_anchors(id, contact, id, contact, ()));
+    let result = route_edges(&graph, &EdgeRouteRequest::new([edge]).with_separation(0.)).unwrap();
+    let points = &result.routes[0].points;
+    assert_eq!(points.first(), points.last());
+    assert!(points.iter().any(|p| p.x > points[0].x));
+    assert!(points.iter().any(|p| p.y != points[0].y));
+}
+
+#[cfg(feature = "shoal")]
+#[test]
+fn parallel_normal_edges_share_one_routing_scene() {
+    use jellyflow_layout::{EdgeRouteRequest, LayoutBudget, route_edges};
+    let mut graph: Graph = Graph::new();
+    // Distinct parallel contacts isolate scene setup from the kernel's pricing
+    // of coincident segments. Re-seeding every prior trail exceeds this budget.
+    let size = CanvasSize::new(40., 2000.);
+    let a = graph.add_node(card(0., 0.).with_fixed_size(size));
+    let b = graph.add_node(card(500., 0.).with_fixed_size(size));
+    let edges: Vec<_> = (0..1000)
+        .map(|i| {
+            let anchor = |side| jellyflow::EdgeAnchor::NodeSide {
+                side,
+                ratio: (i as f32 + 0.5) / 1000.,
+            };
+            graph.add_edge(Edge::with_anchors(
+                a,
+                anchor(HandlePosition::Right),
+                b,
+                anchor(HandlePosition::Left),
+                (),
+            ))
+        })
+        .collect();
+    for n in [100, 1000] {
+        let request = EdgeRouteRequest::new(edges[..n].iter().copied())
+            .with_separation(0.)
+            .with_budget(LayoutBudget::steps(200 * n as u64));
+        let result = route_edges(&graph, &request).unwrap();
+        assert_eq!(
+            result.routes.iter().map(|r| r.edge).collect::<Vec<_>>(),
+            edges[..n]
+        );
+    }
+}
+
+#[cfg(feature = "shoal")]
+#[test]
+fn coincident_normal_edges_keep_request_order_across_batch_boundaries() {
+    use jellyflow_layout::{EdgeRouteRequest, route_edges};
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0.));
+    let b = graph.add_node(card(500., 0.));
+    let c = graph.add_node(card(1000., 0.));
+    let edges: Vec<_> = (0..1000)
+        .map(|i| {
+            let (from, to) = match i {
+                500 => (b, c),
+                _ if i % 2 == 0 => (a, b),
+                _ => (b, a),
+            };
+            graph.add_edge(Edge::between_nodes(from, to))
+        })
+        .collect();
+    let request = EdgeRouteRequest::new(edges.iter().copied());
+    let result = route_edges(&graph, &request).unwrap();
+    assert_eq!(result.routes.len(), edges.len());
+    for (route, edge) in result.routes.iter().zip(edges) {
+        assert_eq!(route.edge, edge);
+        assert!(route.points.len() >= 2);
+    }
+}

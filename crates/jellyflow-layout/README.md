@@ -44,8 +44,12 @@ Use `LayoutRequest::timeline` with `TimelineOptions::default().with_items(...)` 
 align each card's leading edge to a shared axis. Linear placement scales time
 differences, while compressed placement sizes each column to its widest card.
 Overlapping intervals share a lane on separate tracks. Undated cards follow
-the dated range in relative order. Read `LayoutResult::timeline` for lane
-rectangles, dated ticks, and the optional start of the undated region.
+the dated range in relative order. Prefer `LayoutResult::timeline_bands()` to
+borrow lane rectangles. Read `LayoutResult::timeline` for dated ticks and the
+optional start of the undated region. The dense output includes empty lanes
+and supports up to 65,536 lanes (indices 0 through 65,535). Larger requests
+return `LayoutError::InvalidOptions`. If canvas rounding collapses card
+separation, the layout returns `LayoutError::InvalidBounds`.
 
 Use `LayoutGeometry::from_view` with a synchronized view to capture canonical
 sizes, exact measured port contacts, and effective fold and focus visibility.

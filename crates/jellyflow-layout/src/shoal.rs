@@ -363,18 +363,24 @@ impl<'a> CompoundGraph<'a> {
             kernel::Endpoint::Node(id) => Some(id.0 as usize),
             kernel::Endpoint::Group(_) => None,
         });
+        let mut job = PlacedEdge::new(
+            edge.id,
+            [start, end],
+            endpoints,
+            edge.source == edge.target,
+            separation,
+        );
         with_other_cards(obstacles, endpoints, |obstacles| {
-            route_placed(
-                edge.id,
-                [start, end],
+            route_batch(
+                std::slice::from_mut(&mut job),
                 obstacles,
                 &[],
+                &mut Vec::new(),
                 separation,
-                edge.source == edge.target,
                 work,
             )
-        })
-        .map(Cow::Owned)
+        })?;
+        Ok(Cow::Owned(job.points))
     }
 
     fn encloses(
@@ -487,8 +493,7 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
     )?;
     work.charge(obstacles.len())?;
     let separation = f64::from(request.separation);
-    let mut routes = Vec::new();
-    let mut trails = Vec::new();
+    let mut jobs = Vec::new();
     let mut seen = HashSet::new();
     for &id in &request.edges {
         work.charge(1)?;
@@ -548,31 +553,41 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
                 && !self_loop
                 && is_container_ancestor(source, edge.target, edge.source, &mut work)?,
         )?;
-        let points = with_other_cards(
-            &mut obstacles,
+        jobs.push(PlacedEdge::new(
+            id,
+            [start, end],
             [start_box.card_index, end_box.card_index],
-            |obstacles| {
-                route_placed(
-                    id,
-                    [start, end],
-                    obstacles,
-                    &trails,
-                    separation,
-                    self_loop,
-                    &mut work,
-                )
-            },
-        )?;
-        let mut canvas = points
-            .iter()
-            .map(|point| checked_point(point.x, point.y).ok_or(LayoutError::InvalidBounds))
-            .collect::<Result<Vec<_>, _>>()?;
-        canvas.dedup();
-        if canvas.len() < 2 {
-            return Err(unroutable(id));
+            self_loop,
+            separation,
+        ));
+    }
+
+    // Each completed job owns its trail. Disjoint mutable chunks let later batches
+    // borrow every earlier path without rebuilding a list of slices per edge.
+    let mut trails = Vec::new();
+    let mut spans = Vec::new();
+    let mut routes = Vec::new();
+    for batch in jobs.chunk_by_mut(PlacedEdge::compatible) {
+        with_other_cards(&mut obstacles, batch[0].excluded, |obstacles| {
+            route_batch(batch, obstacles, &trails, &mut spans, separation, &mut work)
+        })?;
+        for job in batch {
+            let mut canvas = job
+                .points
+                .iter()
+                .map(|point| checked_point(point.x, point.y).ok_or(LayoutError::InvalidBounds))
+                .collect::<Result<Vec<_>, _>>()?;
+            canvas.dedup();
+            if canvas.len() < 2
+                || (job.self_loop
+                    && (!canvas.iter().any(|p| p.x != canvas[0].x)
+                        || !canvas.iter().any(|p| p.y != canvas[0].y)))
+            {
+                return Err(unroutable(job.id));
+            }
+            routes.push(LayoutEdgeRoute::new(job.id, canvas));
+            trails.push(job.points.as_slice());
         }
-        routes.push(LayoutEdgeRoute::new(id, canvas));
-        trails.push(points);
     }
     Ok(EdgeRouteResult { routes })
 }
@@ -717,65 +732,134 @@ impl Terminal {
     }
 }
 
-fn route_placed(
-    edge: EdgeId,
-    [start, end]: [Terminal; 2],
-    obstacles: &[kernel::Rect],
-    trails: &[Vec<kernel::RoutePoint>],
-    separation: f64,
+struct PlacedEdge {
+    id: EdgeId,
+    terminals: [Terminal; 2],
+    excluded: [Option<usize>; 2],
+    blockers: [Option<kernel::Rect>; 2],
     self_loop: bool,
+    span: OrthogonalSpan,
+    loop_step: Option<f64>,
+    points: Vec<kernel::RoutePoint>,
+}
+
+impl PlacedEdge {
+    fn new(
+        id: EdgeId,
+        [start, end]: [Terminal; 2],
+        mut excluded: [Option<usize>; 2],
+        self_loop: bool,
+        separation: f64,
+    ) -> Self {
+        excluded.sort_unstable();
+        let clearance = separation * 0.5;
+        let minimum = if self_loop {
+            // Use the wider adjacent f32 interval at a power-of-two boundary.
+            [start.point.x, start.point.y, end.point.x, end.point.y]
+                .into_iter()
+                .map(|v| {
+                    let v = v.abs() as f32;
+                    f64::from(v.next_up()) - f64::from(v)
+                })
+                .fold(1.0, f64::max)
+        } else {
+            0.0
+        };
+        let span = OrthogonalSpan {
+            start: start.lead(clearance.max(minimum)),
+            end: end.lead(clearance.max(minimum)),
+        };
+        let loop_step =
+            (self_loop && near_knot(span.start.0, span.end.0)).then_some(separation.max(minimum));
+        Self {
+            id,
+            terminals: [start, end],
+            excluded,
+            blockers: [
+                (!start.inward).then_some(start.rect),
+                (!end.inward && !self_loop).then_some(end.rect),
+            ],
+            self_loop,
+            span,
+            loop_step,
+            points: Vec::new(),
+        }
+    }
+
+    fn compatible(&self, next: &Self) -> bool {
+        self.loop_step.is_none()
+            && next.loop_step.is_none()
+            && self.excluded == next.excluded
+            && (self.blockers == next.blockers
+                || self.blockers == [next.blockers[1], next.blockers[0]])
+    }
+
+    fn check_leads(
+        &self,
+        obstacles: &[kernel::Rect],
+        clearance: f64,
+        work: &mut WorkBudget,
+    ) -> Result<(), LayoutError> {
+        let [start, end] = self.terminals;
+        let span = self.span;
+        work.charge(obstacles.len())?;
+        if obstacles.iter().any(|&rect| {
+            crosses_interior(start.point, span.start.0, rect, clearance)
+                || crosses_interior(span.end.0, end.point, rect, clearance)
+        }) || (!self.self_loop
+            && ((!end.inward && crosses_interior(start.point, span.start.0, end.rect, 0.0))
+                || (!start.inward && crosses_interior(span.end.0, end.point, start.rect, 0.0))))
+        {
+            return Err(unroutable(self.id));
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        inner: Option<Vec<kernel::RoutePoint>>,
+        work: &mut WorkBudget,
+    ) -> Result<(), LayoutError> {
+        let inner = inner.ok_or_else(|| unroutable(self.id))?;
+        work.charge(inner.len())?;
+        self.points.reserve(inner.len() + 2);
+        self.points.push(self.terminals[0].point);
+        self.points.extend(inner);
+        self.points.push(self.terminals[1].point);
+        self.points.dedup_by(|a, b| a.x == b.x && a.y == b.y);
+        Ok(())
+    }
+}
+
+fn route_batch(
+    batch: &mut [PlacedEdge],
+    obstacles: &[kernel::Rect],
+    trails: &[&[kernel::RoutePoint]],
+    spans: &mut Vec<OrthogonalSpan>,
+    separation: f64,
     work: &mut WorkBudget,
-) -> Result<Vec<kernel::RoutePoint>, LayoutError> {
+) -> Result<(), LayoutError> {
     let clearance = separation * 0.5;
-    let lead_length = if self_loop {
-        clearance.max(1.0)
-    } else {
-        clearance
-    };
-    let span = OrthogonalSpan {
-        start: start.lead(lead_length),
-        end: end.lead(lead_length),
-    };
-    let mut blockers = Vec::new();
-    if !start.inward {
-        blockers.push(start.rect);
+    spans.clear();
+    for job in batch.iter() {
+        job.check_leads(obstacles, clearance, work)?;
+        spans.push(job.span);
     }
-    if !end.inward && !self_loop {
-        blockers.push(end.rect);
+    let first = &mut batch[0];
+    if let Some(step) = first.loop_step {
+        let inner = rectangular_loop(first.span.start, step, obstacles, clearance, work)?;
+        return first.finish(inner, work);
     }
-    work.charge(obstacles.len())?;
-    if obstacles.iter().any(|&rect| {
-        crosses_interior(start.point, span.start.0, rect, clearance)
-            || crosses_interior(span.end.0, end.point, rect, clearance)
-    }) || (!self_loop
-        && ((!end.inward && crosses_interior(start.point, span.start.0, end.rect, 0.0))
-            || (!start.inward && crosses_interior(span.end.0, end.point, start.rect, 0.0))))
-    {
-        return Err(unroutable(edge));
+    let blockers: Vec<_> = first.blockers.into_iter().flatten().collect();
+    let mut request = SpanRouteRequest::new(obstacles, spans, separation);
+    request.blockers = &blockers;
+    request.parallel_spacing = separation;
+    request.trails = trails;
+    let paths = route_spans(&request, work).map_err(map_error)?;
+    for (job, path) in batch.iter_mut().zip(paths) {
+        job.finish(path, work)?;
     }
-    let inner = if self_loop && near_knot(span.start.0, span.end.0) {
-        rectangular_loop(span.start, separation.max(1.0), obstacles, clearance, work)?
-            .ok_or_else(|| unroutable(edge))?
-    } else {
-        work.charge(trails.len())?;
-        let trail_refs: Vec<_> = trails.iter().map(Vec::as_slice).collect();
-        let mut request = SpanRouteRequest::new(obstacles, std::slice::from_ref(&span), separation);
-        request.blockers = &blockers;
-        request.parallel_spacing = separation;
-        request.trails = &trail_refs;
-        route_spans(&request, work)
-            .map_err(map_error)?
-            .pop()
-            .flatten()
-            .ok_or_else(|| unroutable(edge))?
-    };
-    work.charge(inner.len())?;
-    let mut points = Vec::with_capacity(inner.len() + 2);
-    points.push(start.point);
-    points.extend(inner);
-    points.push(end.point);
-    points.dedup_by(|a, b| a.x == b.x && a.y == b.y);
-    Ok(points)
+    Ok(())
 }
 
 fn rectangular_loop(
