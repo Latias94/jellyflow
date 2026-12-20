@@ -5,6 +5,7 @@ pub(crate) struct Ime {
     pub active: bool,
     pub blocked: bool,
     pub committed: bool,
+    pub preedit_after_commit: bool,
 }
 
 // Toolbar, inline editors and canvas shortcuts share one raw-input snapshot per viewport.
@@ -22,6 +23,7 @@ pub(crate) fn ime(ctx: &Context) -> Ime {
         active,
         blocked: active,
         committed: false,
+        preedit_after_commit: false,
     };
     ctx.input(|i| {
         for e in &i.raw.events {
@@ -31,9 +33,13 @@ pub(crate) fn ime(ctx: &Context) -> Ime {
             )]
             match e {
                 Event::Ime(ImeEvent::Enabled) => ime.active = true,
-                Event::Ime(ImeEvent::Preedit { text, .. }) => ime.active = !text.is_empty(),
+                Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                    ime.active = !text.is_empty();
+                    ime.preedit_after_commit = ime.committed && ime.active;
+                }
                 Event::Ime(ImeEvent::Commit(_)) => {
                     ime.committed = true;
+                    ime.preedit_after_commit = false;
                     ime.active = false;
                 }
                 Event::Ime(ImeEvent::Disabled) | Event::WindowFocused(false) => ime.active = false,

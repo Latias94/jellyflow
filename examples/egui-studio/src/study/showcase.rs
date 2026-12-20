@@ -351,13 +351,40 @@ fn studio_canvases_settle_and_capture() {
     const W: usize = 1440;
     const H: usize = 900;
     for slug in [
-        "tree", "graph", "argument", "matrix", "timeline", "study", "mindmap", "shader",
+        "tree",
+        "graph",
+        "argument",
+        "matrix",
+        "timeline",
+        "study",
+        "study-note",
+        "mindmap",
+        "shader",
     ] {
         let ctx = Context::default();
         crate::apply_visuals(&ctx, slug == "shader");
         let mut mindmap = crate::mindmap::MindmapScene::new();
         let mut shader = crate::shader::ShaderScene::new();
         let mut study = StudyScene::new(false);
+        let mut annotated = None;
+        if slug == "study-note" {
+            let mut graph = study.store.graph().clone();
+            let edge = graph
+                .edges
+                .values_mut()
+                .find(|e| e.label.as_deref() == Some("synthesizes"))
+                .unwrap();
+            edge.label = None;
+            let edge = edge.id;
+            study.store = StudyStore::new(graph);
+            study.apply_test_excerpt(DropIntent::AttachToEdge {
+                edge,
+                label_slot: None,
+                position: CanvasPoint::default(),
+            });
+            study.store.clear_history();
+            annotated = Some(edge);
+        }
         let mut research = ResearchScene::new(&format!("#research/{slug}"));
         let mut output = egui::FullOutput::default();
         for i in 0..7 {
@@ -373,7 +400,7 @@ fn studio_canvases_settle_and_capture() {
                         mindmap.ui_toolbar(ui);
                     } else if slug == "shader" {
                         shader.ui_toolbar(ui);
-                    } else if slug == "study" {
+                    } else if slug.starts_with("study") {
                         study.ui_toolbar(ui);
                     } else {
                         research.ui_toolbar(ui);
@@ -391,13 +418,27 @@ fn studio_canvases_settle_and_capture() {
                             mindmap.ui_canvas(&ctx, ui);
                         } else if slug == "shader" {
                             shader.ui_canvas(&ctx, ui);
-                        } else if slug == "study" {
+                        } else if slug.starts_with("study") {
                             study.ui_canvas(&ctx, ui);
                         } else {
                             research.ui_canvas(ui);
                         }
                     });
             }));
+        }
+        if let Some(edge) = annotated {
+            assert!(
+                study
+                    .canvas
+                    .engine
+                    .hit_plan()
+                    .unwrap()
+                    .edge_label_bounds(edge)
+                    .is_some()
+            );
+            assert!(output.shapes.iter().any(
+                |shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Note")
+            ));
         }
         if let Some(dir) = &dir {
             std::fs::create_dir_all(dir).unwrap();

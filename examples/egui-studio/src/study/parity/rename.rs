@@ -156,6 +156,86 @@ fn deleted_card_draft_can_be_copied_before_discard() {
 }
 
 #[test]
+fn commit_then_new_preedit_keeps_the_commit_on_blur_or_cancel() {
+    for blur in [true, false] {
+        let mut studio = Studio::new();
+        studio.draft("abc");
+        let preedit = |text: &str| {
+            Event::Ime(egui::ImeEvent::Preedit {
+                text: text.into(),
+                active_range_chars: None,
+            })
+        };
+        studio.step(vec![preedit("yu")]);
+        studio.step(vec![
+            Event::Ime(egui::ImeEvent::Commit("语".into())),
+            preedit("yan"),
+        ]);
+        assert!(
+            studio
+                .scene
+                .rename
+                .as_ref()
+                .unwrap()
+                .edit
+                .draft()
+                .contains("语yan")
+        );
+        if blur {
+            let pos = pos2(200., 500.);
+            studio.press(pos);
+            studio.step(vec![button(pos, false)]);
+        } else {
+            studio.step(vec![preedit("")]);
+        }
+        assert_eq!(studio.scene.rename.as_ref().unwrap().edit.draft(), "abc语");
+        assert!(!studio.scene.store.can_undo());
+    }
+}
+
+#[test]
+fn empty_toolbar_history_suspends_without_saving_on_blur() {
+    for label in ["Undo", "Redo"] {
+        let mut studio = Studio::new();
+        let before = studio.scene.store.graph().clone();
+        studio.render(vec![], true);
+        studio.scene.start_rename(ROOT);
+        studio.render(vec![], true);
+        studio.render(vec![Event::Text(" draft".into())], true);
+        studio.click_label(label, true);
+        let edit = &studio.scene.rename.as_ref().unwrap().edit;
+        assert_eq!(edit.phase(), EditPhase::Suspended);
+        assert!(edit.draft().contains("draft"));
+        assert_eq!(studio.scene.store.graph(), &before);
+        assert!(!studio.scene.store.can_undo());
+    }
+}
+
+#[test]
+fn same_frame_undo_redo_reconciles_a_suspended_draft_only_at_the_end() {
+    let mut studio = Studio::new();
+    let original = studio.scene.store.graph().nodes[&ROOT].data.title.clone();
+    studio
+        .scene
+        .store
+        .update_node_data(ROOT, |card| card.title = "Saved".into())
+        .unwrap();
+    studio.step(vec![]);
+    studio.draft(&original);
+    studio.scene.suspend_rename();
+    studio.step(vec![]).response.request_focus();
+    studio.step(vec![
+        key(Key::Z, Modifiers::COMMAND),
+        key(Key::Y, Modifiers::COMMAND),
+    ]);
+    let edit = &studio.scene.rename.as_ref().unwrap().edit;
+    assert_eq!(edit.baseline(), "Saved");
+    assert_eq!(edit.draft(), &original);
+    assert!(edit.is_dirty());
+    assert_eq!(edit.conflict(), None);
+}
+
+#[test]
 fn toolbar_undo_and_redo_reconcile_instead_of_committing_on_blur() {
     let mut studio = Studio::new();
     let original = studio.scene.store.graph().nodes[&ROOT].data.title.clone();

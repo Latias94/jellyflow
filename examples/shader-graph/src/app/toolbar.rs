@@ -222,6 +222,7 @@ impl ShaderGraphWorkspace {
                             .opacity(if can_undo { 1.0 } else { 0.42 })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.canvas.update(cx, |c, cx| c.undo(window, cx)) {
+                                    this.last_param_step = None;
                                     this.reconcile_document(cx);
                                     cx.notify();
                                 }
@@ -232,6 +233,7 @@ impl ShaderGraphWorkspace {
                             .opacity(if can_redo { 1.0 } else { 0.42 })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.canvas.update(cx, |c, cx| c.redo(window, cx)) {
+                                    this.last_param_step = None;
                                     this.reconcile_document(cx);
                                     cx.notify();
                                 }

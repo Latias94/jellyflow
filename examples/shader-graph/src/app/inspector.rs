@@ -38,9 +38,10 @@ impl ShaderGraphWorkspace {
         let now = Instant::now();
         let key = format!("shader:{node_id:?}:{is_param_b}:{delta_sign}");
         let result = self.store.update(cx, |store, cx| {
-            if self
-                .last_param_step
-                .is_none_or(|last| now.duration_since(last) > STEP_BURST)
+            if store.can_redo()
+                || self
+                    .last_param_step
+                    .is_none_or(|last| now.duration_since(last) > STEP_BURST)
             {
                 store.seal_undo_group();
             }

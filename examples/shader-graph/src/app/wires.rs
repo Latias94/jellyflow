@@ -61,7 +61,11 @@ impl ShaderGraphWorkspace {
     }
 
     pub(super) fn sync_wire_style(&mut self, cx: &mut Context<Self>) {
-        let style = WireStylePreset::from_graph(self.store.read(cx).graph());
+        let style = WireStylePreset::from_graph(self.store.read(cx).graph(), self.wire_preset);
+        self.set_wire_style(style, cx);
+    }
+
+    fn set_wire_style(&mut self, style: WireStylePreset, cx: &mut Context<Self>) {
         if style != self.wire_preset {
             self.wire_preset = style;
             self.store.update(cx, |store, _| {
@@ -72,7 +76,7 @@ impl ShaderGraphWorkspace {
 
     pub(super) fn cycle_wire_style(&mut self, cx: &mut Context<Self>) {
         let graph = self.store.read(cx).graph();
-        let next = WireStylePreset::from_graph(graph).next();
+        let next = WireStylePreset::from_graph(graph, self.wire_preset).next();
         let route = next.edge_route();
         // Manual routing and custom curvature are per-wire overrides, outside the preset cycle.
         let changes: Vec<_> = graph
@@ -86,6 +90,9 @@ impl ShaderGraphWorkspace {
             })
             .collect();
         if changes.is_empty() {
+            self.set_wire_style(next, cx);
+            self.status_banner = format!("New shader wires will use {}.", next.label());
+            cx.notify();
             return;
         }
         let batch = ChangeBatch::new(changes);
@@ -123,14 +130,14 @@ impl WireStylePreset {
                 .any(|preset| edge.route == preset.edge_route())
     }
 
-    fn from_graph(graph: &ShaderGraph) -> Self {
+    fn from_graph(graph: &ShaderGraph, fallback: Self) -> Self {
         let mut routes = graph
             .edges
             .values()
             .filter(|edge| Self::managed(edge))
             .map(|e| e.route);
         let Some(first) = routes.next() else {
-            return Self::Noodle;
+            return fallback;
         };
         if routes.any(|route| route != first) {
             return Self::Mixed;

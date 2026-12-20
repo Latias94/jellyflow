@@ -500,6 +500,10 @@ impl ShaderScene {
         }
     }
 
+    pub(crate) fn leave_scene(&mut self) {
+        self.store.seal_undo_group();
+    }
+
     fn set_ramp_parameter(&mut self, hue: bool, value: f32, dragging: bool) {
         let id = self.color_ramp_node;
         let Some(node) = self.store.graph().nodes.get(&id) else {

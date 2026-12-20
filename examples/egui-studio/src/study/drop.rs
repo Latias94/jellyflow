@@ -40,11 +40,13 @@ pub(super) fn commit_drop(
                 "Choose one card and a live relation.".into(),
             ))
         };
-        let Some(relation) = store.graph().edges.get(&edge) else {
+        let Some(relation) = store.edge(edge) else {
             return reject();
         };
         if label_slot.is_some_and(|slot| {
-            slot >= usize::from(relation.label.is_some()) + relation.extra_labels.len()
+            relation
+                .label_at(slot)
+                .is_none_or(|(text, _)| text.trim().is_empty())
         }) {
             return reject();
         }
@@ -92,12 +94,13 @@ pub(super) fn commit_drop(
         } else {
             None
         };
-        let (Some(mut node), Some(incoming)) = (card(target).cloned(), incoming) else {
+        let (Some(mut node), Some(mut incoming)) = (card(target).cloned(), incoming) else {
             return DropCommitOutcome::Rejected(CommitError::Validation(
                 "Select one study card to merge into another.".into(),
             ));
         };
         let topic = node.kind == "topic";
+        node.data.attachments.append(&mut incoming.attachments);
         if topic {
             node.data.title.push_str(" · ");
             node.data.title.push_str(&incoming.title);
@@ -156,7 +159,7 @@ pub(super) fn commit_drop(
         &mut LayoutScratch::default(),
         request,
         |tx, request| {
-            let (target, data, resize) =
+            let (target, mut data, resize) =
                 merged.ok_or(MindmapError::Invalid("Expected a merge target."))?;
             if request.external_payload_id.is_none() {
                 tx.merge_node_topology(
@@ -164,6 +167,12 @@ pub(super) fn commit_drop(
                     target,
                     MergeTopologyOptions::default(),
                 )?;
+                data.attachments.retain(|note| {
+                    tx.graph()
+                        .edges
+                        .get(&note.edge)
+                        .is_some_and(|edge| edge.source == target)
+                });
             }
             if let Some(size) = resize {
                 tx.resize_node(target, NodeSizing::fixed_size(size))?;

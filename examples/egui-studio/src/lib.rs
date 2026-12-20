@@ -197,6 +197,7 @@ impl StudioApp {
             StudioTab::Research => self.research.cancel_review(),
             StudioTab::Study => self.study.leave_scene(),
             StudioTab::Mindmap => self.mindmap.editor.leave_scene(),
+            StudioTab::Shader => self.shader.leave_scene(),
             _ => {}
         }
         self.active_tab = tab;

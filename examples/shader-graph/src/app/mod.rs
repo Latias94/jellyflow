@@ -216,6 +216,7 @@ impl ShaderGraphWorkspace {
                 }
             }
             FlowCanvasEvent::GraphMutated => {
+                self.last_param_step = None;
                 self.dismiss_quick_add(window, cx);
                 self.context_menu = None;
                 self.reconcile_document(cx);

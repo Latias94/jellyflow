@@ -258,7 +258,9 @@ pub(super) fn build_seed_study_store() -> StudyStore {
         graph.add_edge(e);
     }
 
-    GraphStore::new(graph)
-        .with_policy(GraphPolicy::default().with_self_loops(true))
-        .with_edge_defaults(EdgeRoute::reference_link(), jellyflow::EdgeMarkerKind::None)
+    StudyStore(
+        GraphStore::new(graph)
+            .with_policy(GraphPolicy::default().with_self_loops(true))
+            .with_edge_defaults(EdgeRoute::reference_link(), jellyflow::EdgeMarkerKind::None),
+    )
 }

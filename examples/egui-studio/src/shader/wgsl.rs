@@ -1,5 +1,5 @@
 use super::{
-    ShaderKind,
+    PortType, ShaderKind,
     eval::{Arg, Step},
 };
 use std::fmt::Write;
@@ -57,6 +57,7 @@ fn fs_main(@location(0) coord: vec2f) -> @location(0) vec4f {
             MixEmission => format!("mix({x}, {y}, {z}.x)"),
             Multiply => format!("saturate({x} * {a:?})"),
             Invert => format!("vec3f(1.0) - {x}"),
+            Reroute(PortType::Float) => format!("vec3f({x}.x)"),
             Reroute(_) | CommentGroup => x,
             PbrMaster => {
                 writeln!(code,"  let base = {y};\n  let rough = clamp({x}.x, 0.08, 0.95);\n  let metallic = {w}.x;\n  let emission = {z};").unwrap();

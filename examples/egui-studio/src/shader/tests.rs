@@ -201,6 +201,101 @@ fn ramp_drag_is_one_undo_per_gesture_and_noop_preserves_redo() {
 }
 
 #[test]
+fn starting_a_slider_drag_seals_an_unfinished_parameter_group() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = Context::default();
+    let mut scene = ShaderScene::new();
+    scene.set_ramp_parameter(true, 0.45, true);
+    let frame = |scene: &mut ShaderScene, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300., 720.))),
+                events,
+                ..Default::default()
+            },
+            |ui| scene.ui_inspector(&ctx, ui),
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let output = frame(&mut scene, vec![]);
+    let y = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Hue Shift" => {
+                Some(t.pos.y + t.galley.size().y * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let pos = egui::pos2(82., y);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    frame(&mut scene, vec![Event::PointerMoved(pos), button(true)]);
+    frame(&mut scene, vec![button(false)]);
+    assert_ne!(
+        scene.store.graph().nodes[&scene.color_ramp_node]
+            .data
+            .param_a,
+        0.45
+    );
+    assert!(scene.store.undo());
+    assert_eq!(
+        scene.store.graph().nodes[&scene.color_ramp_node]
+            .data
+            .param_a,
+        0.45
+    );
+}
+
+#[test]
+fn leaving_shader_during_drag_separates_the_next_parameter_change() {
+    let mut scene = ShaderScene::new();
+    scene.set_ramp_parameter(true, 0.45, true);
+    scene.leave_scene();
+    scene.set_ramp_parameter(true, 0.8, true);
+    assert!(scene.store.undo());
+    assert_eq!(
+        scene.store.graph().nodes[&scene.color_ramp_node]
+            .data
+            .param_a,
+        0.45
+    );
+}
+
+#[test]
+fn muted_noise_broadcasts_one_scalar_before_the_muted_ramp() {
+    let scene = ShaderScene::new();
+    let mut graph = scene.store.graph().clone();
+    for node in graph.nodes.values_mut() {
+        node.muted = matches!(
+            node.data.kind,
+            ShaderKind::SimplexNoise | ShaderKind::ColorRamp
+        );
+    }
+    let steps = eval::plan(&graph).unwrap();
+    let (index, noise) = steps
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.kind == ShaderKind::Reroute(PortType::Float))
+        .unwrap();
+    let eval::Arg::Register(input) = noise.args[0] else {
+        panic!()
+    };
+    let mut registers = vec![[0.; 3]; steps.len()];
+    eval::pixel(&steps, &mut registers, [0.25, 0.8, 0.5], [0., 0., 1.]);
+    assert_ne!(registers[input][0], registers[input][1]);
+    assert_eq!(registers[index], [registers[input][0]; 3]);
+    let (_, code) = evaluate_shader(&graph);
+    assert!(code.contains(&format!("let r{index} = vec3f(r{input}.x);")));
+}
+
+#[test]
 fn fragment_and_preview_follow_reachable_wires_and_long_chains() {
     let s = ShaderScene::new();
     let mut g = s.store.graph().clone();
