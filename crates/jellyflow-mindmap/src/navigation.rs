@@ -1,10 +1,154 @@
 use crate::{
-    MindmapLayoutStrategy, MindmapPolicy,
+    MindmapError, MindmapLayoutStrategy, MindmapPolicy,
     ordering::{BranchIndex, Measurements},
+    sync_fold_compaction,
 };
 use jellyflow::{
-    BranchLayoutMode as Mode, BranchSide, CanvasView, GraphSource, HandlePosition, NodeId,
+    BranchLayoutMode as Mode, BranchSide, CanvasEffects, CanvasEngine, CanvasView, DocumentKey,
+    GraphSource, HandlePosition, NodeId, RevealOptions, RevealPlan, RevealRestore,
+    ViewportTransition,
 };
+use jellyflow_layout::LayoutScratch;
+use std::collections::VecDeque;
+
+/// Reveal a card, then reframe it after any change to the visible hierarchy.
+/// The returned plan describes both passes and restores the original camera,
+/// focus, folds and optional selection. A failed solve rolls back the reveal.
+pub fn reveal_node_compacted<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    node: NodeId,
+    options: RevealOptions,
+    transition: Option<ViewportTransition>,
+) -> Result<Option<(RevealPlan, CanvasEffects)>, MindmapError> {
+    let Some((mut plan, mut effects)) = engine.reveal_node(source, node, options, transition)
+    else {
+        return Ok(None);
+    };
+    // Exiting focus also clears resting overrides, even when no ancestor unfolded.
+    if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
+        match sync_fold_compaction(source, engine, policy, scratch, transition.is_some()) {
+            Ok(changed) => effects.redraw |= changed,
+            Err(error) => {
+                engine.restore_reveal(source, &plan.restore, None);
+                return Err(error);
+            }
+        }
+        // A visible node is normally revealed at its live (interpolated) rect.
+        // If the target itself is moving, plan at rest without snapping the
+        // caller's camera or cancelling any of its layout animations.
+        let second = if engine.is_layout_animating()
+            && engine.drop_probe_pos(node) != engine.view().view_resting_pos(node)
+        {
+            let mut settled = engine.clone();
+            settled.set_reduce_motion(true);
+            settled
+                .reveal_node(source, node, options, transition)
+                .map(|(next, _)| {
+                    let effects = engine.apply_reveal(source, &next, transition);
+                    (next, effects)
+                })
+        } else {
+            engine.reveal_node(source, node, options, transition)
+        };
+        if let Some((next, more)) = second {
+            plan.restore.merge(&next.restore);
+            plan.unfolded_ancestors
+                .clone_from(&plan.restore.unfolded_ancestors);
+            plan.exit_focus_root |= next.exit_focus_root;
+            plan.moved |= next.moved;
+            plan.target_viewport = next.target_viewport;
+            plan.pan_delta_view.x += next.pan_delta_view.x;
+            plan.pan_delta_view.y += next.pan_delta_view.y;
+            plan.oversized = next.oversized;
+            effects.redraw |= more.redraw;
+            effects.needs_tick |= more.needs_tick;
+            effects.events.extend(more.events);
+        }
+        effects.needs_tick |= engine.needs_tick();
+    }
+    Ok(Some((plan, effects)))
+}
+
+/// Return points for one document instance, retaining the latest 64 stops.
+/// Use [Self::push] for nested navigation or [Self::push_merged] for a series
+/// of reveals that should be undone together.
+#[derive(Default, Clone, Debug)]
+pub struct RevealReturnStack {
+    entries: VecDeque<RevealRestore>,
+}
+
+impl RevealReturnStack {
+    pub const MAX_LEN: usize = 64;
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Discard old stops when switching documents or reloading the same graph.
+    pub fn sync_document(&mut self, key: DocumentKey) {
+        if self
+            .entries
+            .back()
+            .is_some_and(|top| top.document_key() != key)
+        {
+            self.clear();
+        }
+    }
+
+    pub fn push(&mut self, restore: RevealRestore) {
+        self.sync_document(restore.document_key());
+        if self.len() == Self::MAX_LEN {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(restore);
+    }
+
+    /// Extend the latest stop, keeping its original viewport and first observed state.
+    pub fn push_merged(&mut self, restore: RevealRestore) {
+        if !self
+            .entries
+            .back_mut()
+            .is_some_and(|top| top.merge(&restore))
+        {
+            self.push(restore);
+        }
+    }
+
+    /// Restore a matching stop and recompact any restored folds or focus scope.
+    /// On layout failure the view has already returned. Keep the stop for retry.
+    pub fn pop_and_restore<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        engine: &mut CanvasEngine,
+        policy: &MindmapPolicy,
+        scratch: &mut LayoutScratch,
+        transition: Option<ViewportTransition>,
+    ) -> Result<Option<CanvasEffects>, MindmapError> {
+        self.sync_document(source.document_key());
+        let Some(restore) = self.entries.back() else {
+            return Ok(None);
+        };
+        let mut effects = engine.restore_reveal(source, restore, transition);
+        if !restore.unfolded_ancestors.is_empty() || restore.previous_focus_root.is_some() {
+            effects.redraw |=
+                sync_fold_compaction(source, engine, policy, scratch, transition.is_some())?;
+            effects.needs_tick |= engine.needs_tick();
+        }
+        self.entries.pop_back();
+        Ok(Some(effects))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

@@ -1,8 +1,8 @@
-use crate::{BranchDeleteMode, SiblingDirection, SiblingPosition};
+use crate::{BranchDeleteMode, MindmapPolicy, SiblingDirection, SiblingPosition};
 use jellyflow::{
     BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, CanvasPoint, CanvasSize,
     ChangeBatch, CommitError, DropPreview, DropRequest, GraphChange, GraphId, GraphRevisions,
-    NodeId, NodeSizing, StoreError,
+    GraphSource, NodeId, NodeSizing, StoreError,
 };
 use jellyflow_layout::LayoutError;
 use rustc_hash::FxHashMap;
@@ -183,6 +183,51 @@ pub enum MindmapCommand {
         node: NodeId,
         connector: Option<BranchConnectorStyle>,
     },
+}
+
+impl MindmapCommand {
+    /// Summarize ordinary siblings in document order with a fresh, default-sized card.
+    /// The planner checks contiguity and wing membership against the full document.
+    pub fn add_summary_from_selection<S: GraphSource + ?Sized>(
+        source: &S,
+        selection: impl IntoIterator<Item = NodeId>,
+    ) -> Option<Self> {
+        Self::add_summary_from_selection_with_spec(
+            source,
+            selection,
+            PendingNodeSpec::new(NodeId::new(), MindmapPolicy::default().default_card_size),
+        )
+    }
+
+    /// Like [Self::add_summary_from_selection], with a host-supplied identity and sizing.
+    pub fn add_summary_from_selection_with_spec<S: GraphSource + ?Sized>(
+        source: &S,
+        selection: impl IntoIterator<Item = NodeId>,
+        node: PendingNodeSpec,
+    ) -> Option<Self> {
+        let mut parent = None;
+        let mut ordered = Vec::new();
+        for id in selection {
+            let target = source.node(id)?;
+            if target.is_container || target.hidden || target.branch_summary.is_some() {
+                return None;
+            }
+            let owner = target.branch_parent?;
+            if *parent.get_or_insert(owner) != owner {
+                return None;
+            }
+            ordered.push((target.sibling_order, id));
+        }
+        let parent = parent?;
+        source.node(parent)?;
+        ordered.sort_unstable();
+        ordered.dedup();
+        Some(Self::AddSummary {
+            parent,
+            targets: ordered.into_iter().map(|(_, id)| id).collect(),
+            node,
+        })
+    }
 }
 
 /// Snapshot of one proposed edit. Replan against the live source at commit time.

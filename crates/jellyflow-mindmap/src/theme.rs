@@ -1,7 +1,8 @@
 //! Serializable mindmap styles. Colors use straight alpha and sRGB byte channels.
 use crate::MindmapLayoutStrategy;
 use jellyflow::{
-    BranchAttachment, BranchLayoutMode, EdgeRoute, FloatingStrategy, GraphSource, NodeId,
+    BranchAttachment, BranchConnectorStyle, BranchLayoutMode, CanvasEngine, CanvasProfile,
+    DocumentKey, EdgeRoute, FloatingStrategy, GraphSource, NodeFacts, NodeId,
     StructuralConnectorMode,
 };
 use jellyflow_layout::RadialOptions;
@@ -271,6 +272,38 @@ pub struct ResolvedSummaryTheme {
     pub node: ResolvedNodeTheme,
 }
 
+/// First-level palette positions for one loading of one document.
+#[derive(Default, Clone, Debug)]
+pub struct BranchPaletteCache {
+    key: Option<(DocumentKey, u64)>,
+    indices: FxHashMap<NodeId, usize>,
+}
+
+impl BranchPaletteCache {
+    /// Unversioned projections bypass the cache without displacing the committed document.
+    pub fn index<S: GraphSource + ?Sized>(&mut self, source: &S, branch: NodeId) -> Option<usize> {
+        let Some(revisions) = source.revisions() else {
+            return document_root_branch_index(source, branch);
+        };
+        let key = (source.document_key(), revisions.topology);
+        if self.key != Some(key) {
+            self.indices = document_root_branch_indices(source);
+            self.key = Some(key);
+        }
+        self.indices.get(&branch).copied()
+    }
+}
+
+/// Discard theme-dependent measurements and motion while preserving document-local view state.
+pub fn reset_theme<S: GraphSource + ?Sized>(
+    engine: &mut CanvasEngine,
+    source: &S,
+    profile: CanvasProfile,
+) {
+    engine.reset_profile_preserving_view(profile);
+    engine.sync(source);
+}
+
 /// Build all first-level color indices once per topology revision. Each root
 /// starts at zero. Summary owners inherit the earliest covered sibling's index.
 /// Linear in nodes plus target memberships, including on unindexed sources.
@@ -383,7 +416,98 @@ fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 /// Color choices that can be swapped independently of the layout skeleton.
 pub type MindmapPalette = ColorPalette;
 
+// External projections may contain cycles. Stop before revisiting a node, without
+// requiring a full node count from sources that don't maintain one.
+fn lineage<S: GraphSource + ?Sized>(source: &S, id: NodeId) -> impl Iterator<Item = NodeFacts<'_>> {
+    let mut seen = FxHashSet::default();
+    let mut next = Some(id);
+    std::iter::from_fn(move || {
+        let id = next.take().filter(|&id| seen.insert(id))?;
+        let node = source.node(id)?;
+        next = node.hierarchy_parent();
+        Some(node)
+    })
+}
+
 impl MindmapTheme {
+    /// Resolve a card in document hierarchy order, including inherited connector
+    /// attachments. The second value is the stroke width of an underlined summary.
+    pub fn resolve_node_style_for_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        cache: &mut BranchPaletteCache,
+        id: NodeId,
+    ) -> (ResolvedNodeTheme, Option<f32>) {
+        let mut depth = 0_u16;
+        let mut root_branch = None;
+        let mut attachment = None;
+        let mut summary = false;
+        let mut member = false;
+        for node in lineage(source, id) {
+            if node.id == id {
+                summary = node.branch_summary.is_some();
+                member = node.container.is_some();
+            }
+            attachment =
+                attachment.or_else(|| node.branch_connector.and_then(|style| style.attachment));
+            if node.hierarchy_parent().is_some() {
+                depth = depth.saturating_add(1);
+                root_branch = Some(node.id);
+            }
+        }
+        let index = root_branch.and_then(|branch| cache.index(source, branch));
+        if summary {
+            let style = self.resolve_summary_style(depth, index);
+            return (
+                style.node,
+                style.node.underlined.then_some(style.stroke_width_px),
+            );
+        }
+        let style_depth = if depth == 0 && member { 2 } else { depth };
+        let mut style = self.resolve_node_style(style_depth, index);
+        if let Some(BranchAttachment::BottomUnderline { min_depth, .. }) = attachment
+            && depth >= min_depth
+        {
+            style.shape = NodeShape::Underline;
+            style.underlined = true;
+            style.fill = style.fill.with_alpha(0);
+            style.border = style.border.with_alpha(0);
+            style.border_width_px = 0.;
+            style.radius_px = 0.;
+        }
+        (style, None)
+    }
+
+    /// Cycle from the inherited route to its alternative, the other explicit
+    /// style, then back to inheritance. A missing node also returns None.
+    pub fn cycle_branch_connector_style<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        node: NodeId,
+    ) -> Option<BranchConnectorStyle> {
+        let mut path = lineage(source, node);
+        let card = path.next()?;
+        let inherited = path
+            .find_map(|ancestor| ancestor.branch_connector?.route)
+            .unwrap_or(self.skeleton.branch.route);
+        let underline = BranchConnectorStyle::new()
+            .with_route(EdgeRoute::mindmap_branch())
+            .with_attachment(BranchAttachment::bottom_underline(1));
+        let fork = BranchConnectorStyle::new()
+            .with_route(EdgeRoute::fork_spine())
+            .with_attachment(BranchAttachment::SideCenter);
+        let (first, second) = if matches!(inherited, EdgeRoute::ForkSpine { .. }) {
+            (underline, fork)
+        } else {
+            (fork, underline)
+        };
+        match card.branch_connector {
+            None => Some(first),
+            Some(style) if style == first => Some(second),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn with_palette(mut self, palette: MindmapPalette) -> Self {
         self.palette = palette;

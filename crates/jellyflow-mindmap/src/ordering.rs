@@ -6,7 +6,10 @@ use jellyflow::{
 use jellyflow_layout::LayoutGeometry;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) fn facts(source: &dyn GraphSource, id: NodeId) -> Result<NodeFacts<'_>, MindmapError> {
+pub(crate) fn facts<S: GraphSource + ?Sized>(
+    source: &S,
+    id: NodeId,
+) -> Result<NodeFacts<'_>, MindmapError> {
     source.node(id).ok_or(StoreError::MissingNode(id).into())
 }
 
@@ -53,8 +56,8 @@ pub(crate) enum Measurements<'a> {
 }
 
 /// Resolve the original hierarchy once per command, before any reparenting.
-pub(crate) struct BranchIndex<'a> {
-    source: &'a dyn GraphSource,
+pub(crate) struct BranchIndex<'a, S: ?Sized = dyn GraphSource + 'a> {
+    source: &'a S,
     policy: &'a MindmapPolicy,
     measurements: Measurements<'a>,
     branches: FxHashMap<NodeId, Branch>,
@@ -62,12 +65,8 @@ pub(crate) struct BranchIndex<'a> {
     owners_by_target: Option<FxHashMap<NodeId, Vec<NodeId>>>,
 }
 
-impl<'a> BranchIndex<'a> {
-    pub fn new(
-        source: &'a dyn GraphSource,
-        policy: &'a MindmapPolicy,
-        measurements: Measurements<'a>,
-    ) -> Self {
+impl<'a, S: GraphSource + ?Sized> BranchIndex<'a, S> {
+    pub fn new(source: &'a S, policy: &'a MindmapPolicy, measurements: Measurements<'a>) -> Self {
         Self {
             source,
             policy,
@@ -281,7 +280,7 @@ pub(crate) fn selected_roots(
     ordered.sort_unstable();
     Ok(ordered.into_iter().map(|(_, _, id)| id).collect())
 }
-pub(crate) fn descendants(source: &dyn GraphSource, roots: &[NodeId]) -> Vec<NodeId> {
+pub(crate) fn descendants<S: GraphSource + ?Sized>(source: &S, roots: &[NodeId]) -> Vec<NodeId> {
     walk_descendants(source, roots, true)
 }
 
@@ -290,7 +289,11 @@ pub(crate) fn branch_subtree(source: &dyn GraphSource, roots: &[NodeId]) -> Vec<
     walk_descendants(source, roots, false)
 }
 
-fn walk_descendants(source: &dyn GraphSource, roots: &[NodeId], summaries: bool) -> Vec<NodeId> {
+fn walk_descendants<S: GraphSource + ?Sized>(
+    source: &S,
+    roots: &[NodeId],
+    summaries: bool,
+) -> Vec<NodeId> {
     // The default GraphSource child visitor scans every node on each call.
     let caps = source.index_capabilities();
     let indexed = caps.branch_children && (!summaries || caps.branch_summaries);
