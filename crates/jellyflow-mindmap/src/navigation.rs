@@ -23,52 +23,43 @@ pub fn reveal_node_compacted<S: GraphSource + ?Sized>(
     options: RevealOptions,
     transition: Option<ViewportTransition>,
 ) -> Result<Option<(RevealPlan, CanvasEffects)>, MindmapError> {
-    let Some((mut plan, mut effects)) = engine.reveal_node(source, node, options, transition)
+    // Focus changes can clear both resting positions and in-flight animations.
+    // Stage the entire operation so even an unavailable second reveal is atomic.
+    let mut staged = engine.clone();
+    let Some((mut plan, mut effects)) = staged.reveal_node(source, node, options, transition)
     else {
         return Ok(None);
     };
     // Exiting focus also clears resting overrides, even when no ancestor unfolded.
     if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
-        match sync_fold_compaction(source, engine, policy, scratch, transition.is_some()) {
-            Ok(changed) => effects.redraw |= changed,
-            Err(error) => {
-                engine.restore_reveal(source, &plan.restore, None);
-                return Err(error);
-            }
-        }
+        effects.redraw |=
+            sync_fold_compaction(source, &mut staged, policy, scratch, transition.is_some())?;
         // A visible node is normally revealed at its live (interpolated) rect.
         // If the target itself is moving, plan at rest without snapping the
         // caller's camera or cancelling any of its layout animations.
-        let second = if engine.is_layout_animating()
-            && engine.drop_probe_pos(node) != engine.view().view_resting_pos(node)
+        let second = if staged.is_layout_animating()
+            && staged.drop_probe_pos(node) != staged.view().view_resting_pos(node)
         {
-            let mut settled = engine.clone();
+            let mut settled = staged.clone();
             settled.set_reduce_motion(true);
             settled
                 .reveal_node(source, node, options, transition)
                 .map(|(next, _)| {
-                    let effects = engine.apply_reveal(source, &next, transition);
+                    let effects = staged.apply_reveal(source, &next, transition);
                     (next, effects)
                 })
         } else {
-            engine.reveal_node(source, node, options, transition)
+            staged.reveal_node(source, node, options, transition)
         };
-        if let Some((next, more)) = second {
-            plan.restore.merge(&next.restore);
-            plan.unfolded_ancestors
-                .clone_from(&plan.restore.unfolded_ancestors);
-            plan.exit_focus_root |= next.exit_focus_root;
-            plan.moved |= next.moved;
-            plan.target_viewport = next.target_viewport;
-            plan.pan_delta_view.x += next.pan_delta_view.x;
-            plan.pan_delta_view.y += next.pan_delta_view.y;
-            plan.oversized = next.oversized;
-            effects.redraw |= more.redraw;
-            effects.needs_tick |= more.needs_tick;
-            effects.events.extend(more.events);
-        }
-        effects.needs_tick |= engine.needs_tick();
+        let Some((next, more)) = second else {
+            return Ok(None);
+        };
+        plan = RevealPlan::compose_two_phase(plan, next);
+        effects.redraw |= more.redraw;
+        effects.needs_tick = staged.needs_tick();
+        effects.events.extend(more.events);
     }
+    *engine = staged;
     Ok(Some((plan, effects)))
 }
 

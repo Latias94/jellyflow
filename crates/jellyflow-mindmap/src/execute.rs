@@ -2,8 +2,8 @@ use crate::{
     MindmapCommand, MindmapError, MindmapPlan, MindmapPolicy, PendingNodeSpec, plan_mindmap_command,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasPoint, CanvasRect, CommitError, DropCommitOutcome, DropIntent, DropRequest,
-    GraphSource, GraphStore, GraphTransaction, Node,
+    ApplyOutcome, CanvasPoint, CommitError, DropCommitOutcome, DropIntent, DropRequest,
+    GraphSource, GraphStore, GraphTransaction, Node, node_bounds_checked,
 };
 use jellyflow_layout::{LayoutGeometry, LayoutScratch};
 
@@ -42,6 +42,9 @@ where
         for (p, mut node) in plan.create_nodes.iter().zip(nodes) {
             node.id = p.spec.id;
             node.hidden = false;
+            node.collapsed = p.spec.collapsed;
+            node.extent = p.spec.extent;
+            node.expand_container = p.spec.expand_container;
             node.is_container = false;
             node.origin = p.spec.origin;
             node.sizing = p.spec.sizing;
@@ -78,6 +81,9 @@ where
     FMerge: FnOnce(&mut GraphTransaction<'_, N, E, P>, &DropRequest) -> Result<(), MindmapError>,
     FExternal: FnOnce(&DropRequest) -> Option<Node<N>>,
 {
+    if matches!(request.preview.intent, DropIntent::AttachToEdge { .. }) {
+        return DropCommitOutcome::Unhandled;
+    }
     if let Err(error) = request.default_batch.validate(store) {
         return DropCommitOutcome::Rejected(error);
     }
@@ -117,13 +123,14 @@ where
                 geometry.node_sizes.get(&container).copied(),
                 policy.default_card_size,
             );
-            let origin = frame.pos
-                - CanvasPoint::new(size.width * frame.origin.0, size.height * frame.origin.1);
-            let rect = request
+            let Some(rect) = request
                 .preview
                 .target_rect
                 .filter(|r| r.is_positive_finite())
-                .unwrap_or(CanvasRect::new(origin, size));
+                .or_else(|| node_bounds_checked(frame.pos, size, frame.origin))
+            else {
+                return DropCommitOutcome::Rejected(jellyflow::StoreError::InvalidGeometry.into());
+            };
             if node.pos == CanvasPoint::default() || !rect.contains_point(node.pos) {
                 let card = node.sizing.resolve(
                     geometry.node_sizes.get(&node.id).copied(),

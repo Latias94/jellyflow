@@ -296,3 +296,31 @@ fn radial_arrows_follow_visible_centers_and_radial_roots_keep_their_positions() 
     .unwrap();
     assert_eq!(pos(&store, 2), expected);
 }
+
+#[test]
+fn inherited_underlines_follow_the_incoming_connector_axis() {
+    let theme = MindmapTheme::structured_study();
+    for mode in [Mode::TopDown, Mode::BottomUp, Mode::Left, Mode::Right] {
+        let mut parent = card(1, 0, Auto).with_branch_layout(mode);
+        parent.branch_connector = Some(
+            BranchConnectorStyle::new().with_attachment(BranchAttachment::bottom_underline(1)),
+        );
+        let g = graph([parent, card(2, 1, Right).with_branch_layout(Mode::Right)]);
+        let (style, _) =
+            theme.resolve_node_style_for_node(&g, &mut BranchPaletteCache::default(), id(2));
+        assert_eq!(style.underlined, matches!(mode, Mode::Left | Mode::Right));
+    }
+}
+
+#[test]
+fn theme_default_attachment_respects_the_skeleton_direction() {
+    let mut theme = MindmapTheme::structured_study();
+    theme.skeleton.branch.attachment = BranchAttachment::bottom_underline(1);
+    let g = graph([card(1, 0, Auto), card(2, 1, Right)]);
+    for mode in [Mode::TopDown, Mode::BottomUp, Mode::Right] {
+        theme.skeleton.default_layout = mode;
+        let (style, _) =
+            theme.resolve_node_style_for_node(&g, &mut BranchPaletteCache::default(), id(2));
+        assert_eq!(style.underlined, mode == Mode::Right);
+    }
+}

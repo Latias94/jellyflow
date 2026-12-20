@@ -1,0 +1,302 @@
+use super::{Change, Editor, Error, Result, Slot, finite, placement::document_sizes};
+use crate::{BlankDragBehavior, MindmapPlan, ordering::*, queries::solve};
+use jellyflow::{
+    CanvasPoint, DropIntent, DropRequest, EdgeLabelPlacement, GraphSource, NodeId, StoreError,
+};
+use jellyflow_layout::{BilateralBalancePolicy, LayoutScratch};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+pub(super) fn preserve_routes(
+    source: &dyn GraphSource,
+    request: &DropRequest,
+    plan: &mut MindmapPlan,
+) -> Result<()> {
+    let delta = |id| {
+        let from = source.node(id)?.pos;
+        Some((from, *plan.preview_positions.get(&id)? - from))
+    };
+    let mut routes = Vec::new();
+    for change in &request.default_batch.changes {
+        let (Change::SetEdgeRoute { edge, .. }
+        | Change::SetEdgeLabelPlacement { edge, .. }
+        | Change::TranslateEdgeExtraLabels { edge, .. }) = change
+        else {
+            continue;
+        };
+        let Some(e) = source.edge(*edge) else {
+            continue;
+        };
+        let (Some((a, shift)), Some((b, other))) = (delta(e.source), delta(e.target)) else {
+            continue;
+        };
+        // Subtracting the old position loses precision at large coordinates.
+        let same = |a: f32, b: f32, x: f32, y: f32| {
+            let scale = a.abs().max(b.abs()).max(x.abs()).max(y.abs()).max(1.0);
+            (x - y).abs() <= 2.0 * f32::EPSILON * scale
+        };
+        // Prefer the requested translation when both rounded destinations confirm it.
+        // A layout operation may instead have moved the whole branch by another delta.
+        let shift = if a + request.drag_delta == plan.preview_positions[&e.source]
+            && b + request.drag_delta == plan.preview_positions[&e.target]
+        {
+            request.drag_delta
+        } else if same(a.x, b.x, shift.x, other.x) && same(a.y, b.y, shift.y, other.y) {
+            shift
+        } else {
+            continue;
+        };
+        if shift == CanvasPoint::default() {
+            continue;
+        }
+        if matches!(change, Change::TranslateEdgeExtraLabels { .. }) {
+            routes.push(Change::TranslateEdgeExtraLabels {
+                edge: *edge,
+                delta: shift,
+            });
+            continue;
+        }
+        if matches!(change, Change::SetEdgeLabelPlacement { .. }) {
+            if let EdgeLabelPlacement::CanvasPoint(point) = e.label_placement {
+                routes.push(Change::SetEdgeLabelPlacement {
+                    edge: *edge,
+                    placement: EdgeLabelPlacement::CanvasPoint(finite(point + shift)?),
+                });
+            }
+            continue;
+        }
+        let route = match e.route.center() {
+            Some(center) => e.route.with_center(Some(finite(center + shift)?)),
+            None => e.route,
+        };
+        let waypoints = e
+            .waypoints
+            .iter()
+            .map(|&p| finite(p + shift))
+            .collect::<Result<Vec<_>>>()?;
+        routes.push(Change::SetEdgeRoute {
+            edge: *edge,
+            route,
+            waypoints: (!waypoints.is_empty()).then_some(waypoints),
+        });
+    }
+    plan.changes.extend(routes);
+    Ok(())
+}
+
+impl Editor<'_, '_> {
+    fn translate(&mut self, node: NodeId, delta: CanvasPoint) -> Result<()> {
+        let n = self.draft.edit(node)?;
+        n.pos = finite(n.pos + delta)?;
+        self.plan
+            .changes
+            .push(Change::MoveNodes(vec![(node, n.pos)]));
+        Ok(())
+    }
+    pub(super) fn detach(&mut self, ids: &[NodeId], delta: CanvasPoint) -> Result<()> {
+        let mut branches = vec![];
+        for &id in ids {
+            let n = facts(&self.draft, id)?;
+            if n.branch_summary.is_some() {
+                self.touch(id)?;
+                self.set_summary(id, None)?;
+                self.offset(id, CanvasPoint::default())?;
+                self.plan.affected_roots.push(id);
+            } else if n.hierarchy_parent().is_some() {
+                branches.push(id);
+            } else {
+                self.touch(id)?;
+                self.offset(id, CanvasPoint::default())?;
+            }
+            if delta != CanvasPoint::default() {
+                self.translate(id, delta)?;
+            }
+        }
+        self.attach(&branches, None, None, Slot::Append)
+    }
+    fn set_container(&mut self, node: NodeId, container: Option<NodeId>) -> Result<()> {
+        if facts(&self.draft, node)?.container == container {
+            return Ok(());
+        }
+        if let Some(container) = container {
+            let mut next = Some(container);
+            let mut seen = FxHashSet::default();
+            while let Some(c) = next {
+                if c == node || !seen.insert(c) {
+                    return Err(StoreError::ContainerCycle { node, container }.into());
+                }
+                next = facts(&self.draft, c)?.container;
+            }
+        }
+        self.draft.edit(node)?.container = container;
+        self.plan
+            .changes
+            .push(Change::SetContainer { node, container });
+        Ok(())
+    }
+
+    fn apply_drop_geometry(
+        &mut self,
+        request: &DropRequest,
+        ids: &[NodeId],
+        nested: &FxHashSet<NodeId>,
+    ) -> Result<()> {
+        let pinned = |id: &NodeId| {
+            self.policy
+                .container_fit
+                .as_ref()
+                .is_some_and(|fit| fit.pinned_containers.contains(id))
+        };
+        let mut branch_nodes = None;
+        for change in &request.default_batch.changes {
+            match change {
+                Change::SetContainer { node, container } if !nested.contains(node) => {
+                    self.set_container(*node, *container)?
+                }
+                Change::ResizeNode { node, sizing }
+                    if !pinned(node) && facts(&self.draft, *node)?.is_container =>
+                {
+                    if !sizing.is_valid() {
+                        return Err(StoreError::InvalidGeometry.into());
+                    }
+                    self.draft.edit(*node)?.sizing = *sizing;
+                    self.plan.changes.push(change.clone());
+                }
+                Change::MoveNodes(moves) => {
+                    let branch = branch_nodes
+                        .get_or_insert_with(|| FxHashSet::from_iter(descendants(&self.draft, ids)));
+                    let mut carried = Vec::new();
+                    for &(node, pos) in moves {
+                        if branch.contains(&node) || pinned(&node) {
+                            continue;
+                        }
+                        if !pos.is_finite() {
+                            return Err(StoreError::InvalidGeometry.into());
+                        }
+                        self.draft.edit(node)?.pos = pos;
+                        carried.push((node, pos));
+                    }
+                    if !carried.is_empty() {
+                        self.plan.changes.push(Change::MoveNodes(carried));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn drop_nodes(
+        &mut self,
+        r: &DropRequest,
+        scratch: &mut LayoutScratch,
+    ) -> Result<()> {
+        let ids = selected_roots(&self.draft, &r.drag_roots)?;
+        if ids.is_empty() {
+            return Err(Error::Invalid(
+                "drop requires branch roots or an external node",
+            ));
+        }
+        let parent = match r.preview.intent {
+            DropIntent::AsChild { parent, .. } => Some(parent),
+            DropIntent::InsertSibling { parent, .. } => parent,
+            _ => None,
+        };
+        let mut moving: FxHashSet<_> = ids.iter().copied().collect();
+        if let Some(parent) = parent
+            && let Some(node) = ancestry(&self.draft, parent)?
+                .into_iter()
+                .find(|id| moving.contains(id))
+        {
+            return Err(StoreError::BranchCycle { node, parent }.into());
+        }
+        moving.extend(r.dragging_nodes.iter().copied());
+        let nested = moving
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.draft
+                    .node(id)
+                    .and_then(|n| n.container)
+                    .is_some_and(|c| moving.contains(&c))
+            })
+            .collect();
+        self.apply_drop_geometry(r, &ids, &nested)?;
+        self.plan.next_selection = Some(ids.clone());
+        match r.preview.intent {
+            DropIntent::AsChild { parent, side } => {
+                self.attach(&ids, Some(parent), Some(side), Slot::Append)
+            }
+            DropIntent::InsertSibling {
+                parent,
+                side,
+                before_node,
+                after_node,
+                ..
+            } => {
+                self.attach(&ids, parent, side, Slot::Between(before_node, after_node))?;
+                if let Some(parent) = parent
+                    && r.external_payload_id.is_some()
+                {
+                    for node in ids {
+                        self.enroll_sibling(parent, node)?;
+                    }
+                }
+                Ok(())
+            }
+            DropIntent::DetachBranch { .. } => self.detach(&ids, r.drag_delta),
+            DropIntent::Canvas { .. }
+                if self.policy.blank_drag == BlankDragBehavior::DetachToRoot =>
+            {
+                self.detach(&ids, r.drag_delta)
+            }
+            DropIntent::InsideContainer { container } if r.external_payload_id.is_some() => {
+                for node in ids.into_iter().filter(|id| !nested.contains(id)) {
+                    self.set_container(node, Some(container))?;
+                }
+                Ok(())
+            }
+            DropIntent::Canvas { .. } | DropIntent::InsideContainer { .. } => {
+                let mut offsets = vec![];
+                for &node in &ids {
+                    self.touch(node)?;
+                    if let DropIntent::InsideContainer { container } = r.preview.intent
+                        && !nested.contains(&node)
+                    {
+                        self.set_container(node, Some(container))?;
+                    }
+                    let n = facts(&self.draft, node)?;
+                    if n.hierarchy_parent().is_none() {
+                        self.translate(node, r.drag_delta)?;
+                    } else {
+                        offsets.push((node, finite(n.pos + r.drag_delta)?));
+                        // Retain ancestor offsets when measuring the branch's own tidy origin.
+                        self.offset(node, CanvasPoint::default())?;
+                    }
+                }
+                if !offsets.is_empty() {
+                    self.plan.affected_roots.sort_unstable();
+                    self.plan.affected_roots.dedup();
+                    let tidy = solve(
+                        &self.draft,
+                        self.policy,
+                        &mut document_sizes(self.geometry),
+                        &self.plan.affected_roots,
+                        None,
+                        BilateralBalancePolicy::KeepExistingSide,
+                        scratch,
+                    )?;
+                    let positions: FxHashMap<_, _> =
+                        tidy.nodes.iter().map(|n| (n.node, n.pos)).collect();
+                    for (id, pos) in offsets {
+                        let origin = *positions
+                            .get(&id)
+                            .ok_or(Error::Invalid("missing branch origin"))?;
+                        self.offset(id, pos - origin)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(Error::Invalid("drop requires a host handler")),
+        }
+    }
+}

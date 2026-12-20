@@ -2,7 +2,7 @@ use crate::{
     MindmapCommand, MindmapError, MindmapLayoutStrategy, MindmapPolicy, PendingNodeSpec,
     draft::Draft,
     ordering::{BranchIndex, Measurements, descendants, facts, root},
-    planner::{finish, prepare},
+    planner::{finish_layout, prepare},
 };
 use jellyflow::{
     BranchLayoutMode as Mode, CanvasEngine, CanvasPoint, CanvasSize, CanvasView, ChangeBatch,
@@ -13,12 +13,12 @@ use jellyflow_layout::{
     LayoutScope, LayoutScratch, TreeForestPolicy, TreeMode, TreeOptions, layout_with_scratch,
 };
 use rustc_hash::FxHashMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn solve<S: GraphSource + ?Sized>(
     source: &S,
     policy: &MindmapPolicy,
-    geometry: LayoutGeometry,
+    geometry: &mut LayoutGeometry,
     roots: &[NodeId],
     anchor: Option<NodeId>,
     balance: BilateralBalancePolicy,
@@ -32,14 +32,17 @@ pub(crate) fn solve<S: GraphSource + ?Sized>(
     };
     let mut request = LayoutRequest::new(algorithm)
         .with_scope(LayoutScope::Branches(roots.to_vec()))
-        .with_geometry(geometry.with_default_node_size(policy.default_card_size))
+        // Reuse the measurement table for placement checks and any retry.
+        .with_geometry(std::mem::take(geometry).with_default_node_size(policy.default_card_size))
         .with_edge_routes(policy.compute_edge_routes);
     request.constraints.anchor_node = anchor;
     request
         .constraints
         .container_fit
         .clone_from(&policy.container_fit);
-    Ok(layout_with_scratch(source, &request, scratch)?)
+    let result = layout_with_scratch(source, &request, scratch);
+    *geometry = request.geometry;
+    Ok(result?)
 }
 
 fn tree_options(policy: &MindmapPolicy) -> TreeOptions {
@@ -125,7 +128,7 @@ pub fn plan_ghost_slot(
         .get(hovered)
         .ok()?
         .mode;
-    finish(&mut draft, &local, geometry, scratch, &command, &mut plan).ok()?;
+    finish_layout(&mut draft, &local, geometry, scratch, &command, &mut plan).ok()?;
     if external {
         plan.preview_positions.remove(&moving[0]);
     }
@@ -162,27 +165,23 @@ pub fn sync_fold_compaction<S: GraphSource + ?Sized>(
             );
         }
     });
-    let existing = view.view_layout_overrides();
-    let stale: Vec<_> = existing
-        .keys()
-        .copied()
-        .filter(|root| !roots.contains(root))
-        .collect();
-    let mut updates = Vec::new();
+    // Draft builds missing branch and summary indexes once, and delegates
+    // indexed lookups to the source without copying its node records.
+    let mut layouts = BTreeMap::new();
     let mut local = policy.clone();
     local.container_fit = None;
-    for root in roots {
-        let map = compact_view_for_fold(source, view, &local, root, scratch)?;
-        if existing.get(&root) != (!map.is_empty()).then_some(&map) {
-            updates.push((root, map));
+    if !roots.is_empty() {
+        let hierarchy = Draft::new(source);
+        for root in roots {
+            let map = compact_view_for_fold(&hierarchy, view, &local, root, scratch)?;
+            if !map.is_empty() {
+                layouts.insert(root, map);
+            }
         }
     }
-    let changed = old_count != existing.len() || !stale.is_empty() || !updates.is_empty();
-    for root in stale {
-        engine.clear_view_layout_overrides(Some(root), animate);
-    }
-    for (root, map) in updates {
-        engine.set_view_layout_overrides(root, map, animate);
+    let changed = old_count != layouts.len() || view.view_layout_overrides() != &layouts;
+    if changed {
+        engine.replace_all_resting_overrides(layouts, animate);
     }
     Ok(changed)
 }
@@ -196,7 +195,7 @@ pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
     scratch: &mut LayoutScratch,
 ) -> Result<FxHashMap<NodeId, CanvasPoint>, MindmapError> {
     facts(source, root)?;
-    let geometry = visible_geometry(source, view, &[root]);
+    let mut geometry = visible_geometry(source, view, &[root]);
     let mut local = policy.clone();
     local.default_layout = BranchIndex::new(source, policy, Measurements::View(view))
         .get(root)?
@@ -204,7 +203,7 @@ pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
     let result = solve(
         source,
         &local,
-        geometry,
+        &mut geometry,
         &[root],
         None,
         BilateralBalancePolicy::KeepExistingSide,
@@ -263,26 +262,47 @@ pub fn root_drop_position<S: GraphSource + ?Sized>(
     else {
         return None;
     };
+    if !indicator_start.is_finite()
+        || !indicator_end.is_finite()
+        || !size.is_positive_finite()
+        || !fallback.is_positive_finite()
+        || !gap.is_finite()
+        || gap < 0.
+    {
+        return None;
+    }
     let horizontal = indicator_start.x == indicator_end.x && indicator_start.y != indicator_end.y;
-    let axes = |x, y| if horizontal { (y, x) } else { (x, y) };
+    let axes = |x: f32, y: f32| {
+        let (a, b) = if horizontal { (y, x) } else { (x, y) };
+        (f64::from(a), f64::from(b))
+    };
     let (cross, line) = axes(indicator_start.x, indicator_start.y);
     let (width, height) = axes(size.width, size.height);
+    let gap = f64::from(gap);
     let before = after_node.is_some()
         && (preview.target_node.is_none() || preview.target_node == after_node);
     let mut intervals = Vec::new();
+    let mut valid = true;
     source.for_each_node(&mut |node| {
         if node.hidden {
             return;
         }
-        let bounds = node
+        let size = node
             .sizing
             .resolve(geometry.node_sizes.get(&node.id).copied(), fallback);
-        let (left, top) = axes(node.pos.x, node.pos.y);
-        let (w, h) = axes(bounds.width, bounds.height);
-        if left < cross + width + gap && left + w + gap > cross {
-            intervals.push((top, top + h));
+        let Some(bounds) = jellyflow::node_bounds_checked(node.pos, size, node.origin) else {
+            valid = false;
+            return;
+        };
+        let (left, top) = axes(bounds.left(), bounds.top());
+        let (right, bottom) = axes(bounds.right(), bounds.bottom());
+        if left < cross + width + gap && right + gap > cross {
+            intervals.push((top, bottom));
         }
     });
+    if !valid {
+        return None;
+    }
     intervals.sort_by(|a, b| {
         if before {
             b.1.total_cmp(&a.1)
@@ -304,6 +324,20 @@ pub fn root_drop_position<S: GraphSource + ?Sized>(
             };
         }
     }
-    let (x, y) = axes(cross, pos);
-    Some(CanvasPoint::new(x, y))
+    // Round away from the occupied interval so narrowing never consumes clearance.
+    let rounded = pos as f32;
+    let pos = if before && f64::from(rounded) > pos {
+        rounded.next_down()
+    } else if !before && f64::from(rounded) < pos {
+        rounded.next_up()
+    } else {
+        rounded
+    };
+    let candidate = if horizontal {
+        CanvasPoint::new(pos, cross as f32)
+    } else {
+        CanvasPoint::new(cross as f32, pos)
+    };
+    let rect = jellyflow::node_bounds_checked(candidate, size, (0., 0.))?;
+    (rect.right() > rect.left() && rect.bottom() > rect.top()).then_some(candidate)
 }
