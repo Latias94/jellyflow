@@ -31,9 +31,10 @@ pub type NodeAction = Rc<dyn Fn(NodeId, &mut Window, &mut App)>;
 #[derive(Clone)]
 pub struct CardInteractions {
     pub active_tag: ActiveTagCell,
+    pub revealed: Rc<std::cell::Cell<Option<NodeId>>>,
     pub on_tag_click: StringAction,
     pub on_toggle_fold: NodeAction,
-    pub on_citation_click: NodeAction,
+    pub on_citation_click: StringAction,
     pub on_copied: StringAction,
 }
 
@@ -52,38 +53,60 @@ impl StudyCardMeasurer {
     }
 
     pub fn measure(&self, node: &Node<StudyCard>, style: ResolvedNodeTheme) -> CanvasSize {
+        let root = node.branch_parent.is_none()
+            && node.container.is_none()
+            && node.branch_summary.is_none();
+        self.measure_at_depth(node, style, root)
+    }
+
+    pub fn measure_excerpt(&self, node: &Node<StudyCard>, style: ResolvedNodeTheme) -> CanvasSize {
+        // The uncommitted card has no parent yet. Use the branch typography of its ghost slot.
+        self.measure_at_depth(node, style, false)
+    }
+
+    fn measure_at_depth(
+        &self,
+        node: &Node<StudyCard>,
+        style: ResolvedNodeTheme,
+        root: bool,
+    ) -> CanvasSize {
         let card = &node.data;
-        let size = node.sizing.resolve(None, CanvasSize::new(272.0, 74.0));
-        let is_card = style.shape == NodeShape::Card;
-        let pad_x = if is_card { 12.0 } else { style.padding_x_px };
-        let pad_y = if is_card { 9.0 } else { style.padding_y_px };
-        let title_px = if is_card {
-            if node.branch_parent.is_none() && node.container.is_none() {
-                14.5
+        let size = node.sizing.resolve(None, CanvasSize::new(272., 74.));
+        let (pad_x, pad_y, title_px, border, weight) = if style.shape == NodeShape::Card {
+            if root {
+                (16., 12., 14.5, 1.25, style.font_weight)
             } else {
-                12.5
+                (12., 9., 12.5, 1., 600)
             }
         } else {
-            style.font_size_px
+            (
+                style.padding_x_px,
+                style.padding_y_px,
+                style.font_size_px,
+                style.border_width_px,
+                style.font_weight,
+            )
         };
-        let content_width = (size.width - 2.0 * (pad_x + style.border_width_px)).max(1.0);
-        let line_height = title_px * 1.3;
-        let badge_text = card.tags.first().cloned().or_else(|| card.citation_label());
-        let badge_width = badge_text.as_deref().map_or(0.0, |badge| {
-            self.text_size(badge, FontWeight::MEDIUM, 9.5, 13.0, None)
+        let content_width = (size.width - 2. * (pad_x + border)).max(1.);
+        let line_height = title_px * 1.28;
+        let badge_width = card.tags.first().map_or(0., |badge| {
+            self.text_size(badge, FontWeight::MEDIUM, 9.5, 13., None)
                 .width
-                + 18.0
+                + 21.
         });
         let header = self.text_size(
             &card.title,
-            FontWeight(f32::from(style.font_weight)),
+            FontWeight(f32::from(weight)),
             title_px,
             line_height,
             Some((content_width - badge_width).max(60.0)),
         );
-        let mut height = 2.0 * (pad_y + style.border_width_px) + header.height.max(line_height);
+        let mut height = 2.0 * (pad_y + border)
+            + header
+                .height
+                .max(if badge_width > 0. { 17. } else { line_height });
         if !card.excerpt.is_empty() {
-            height += 6.0
+            height += 5.0
                 + self
                     .text_size(
                         &card.excerpt,
@@ -106,10 +129,23 @@ impl StudyCardMeasurer {
                     )
                     .height;
         }
-        let has_footer =
-            (!card.tags.is_empty() && card.citation_label().is_some()) || card.tags.len() > 1;
-        if has_footer {
-            height += 20.0;
+        // Wrap each source independently, including merged cards with several pages.
+        let mut row_width = 0.;
+        for label in card
+            .sources
+            .iter()
+            .map(|s| &s.citation)
+            .chain(card.tags.iter().skip(1))
+        {
+            let width = self
+                .text_size(label, FontWeight::MEDIUM, 9.5, 13., None)
+                .width
+                + 10.;
+            if row_width == 0. || row_width + width > content_width {
+                height += 21.;
+                row_width = 0.;
+            }
+            row_width += width + 5.;
         }
         node.sizing
             .resolve(Some(CanvasSize::new(size.width, height.ceil())), size)
@@ -238,8 +274,13 @@ pub fn build_study_card_renderer(
             let dimmed = (ctx.emphasis() == jellyflow::NodeEmphasis::Dimmed
                 || (active_tag.is_some() && !matches_tag))
                 && !item.selected;
-            let shell =
-                card_shell(ctx, style, matches_tag, underline).opacity(card_opacity(ctx, dimmed));
+            let shell = card_shell(
+                ctx,
+                style,
+                matches_tag || interactions.revealed.get() == Some(item.id),
+                underline,
+            )
+            .opacity(card_opacity(ctx, dimmed));
             match item.lod {
                 NodeLod::Full => render_full_card(
                     card,
@@ -413,7 +454,7 @@ fn render_full_card(
     };
     let pad_x = style.padding_x_px * zoom;
     let pad_y = style.padding_y_px * zoom;
-    let citation = card.citation_label();
+
     let primary_tag = card.tags.first().cloned();
     let on_citation = interactions.on_citation_click.clone();
     let on_fold = interactions.on_toggle_fold.clone();
@@ -421,17 +462,11 @@ fn render_full_card(
 
     let excerpt_el_id = ElementId::Name(SharedString::from(format!("study-excerpt-{node_id}")));
     let note_el_id = ElementId::Name(SharedString::from(format!("study-note-{node_id}")));
-    let cit_el_id = ElementId::Name(SharedString::from(format!("study-cit-{node_id}")));
+
     let fold_el_id = ElementId::Name(SharedString::from(format!("study-fold-{node_id}")));
 
-    // Decide whether the compact top-right badge shows the primary category tag or page citation.
+    // Keep citations together in the footer so each source has its own jump target.
     let header_tag = primary_tag.clone().filter(|_| editors.is_none());
-    let header_cit = citation
-        .clone()
-        .filter(|_| editors.is_none() && header_tag.is_none());
-    let footer_cit = citation
-        .clone()
-        .filter(|_| editors.is_none() && header_tag.is_some());
     let extra_tags: Vec<(usize, String)> = card
         .tags
         .iter()
@@ -442,7 +477,7 @@ fn render_full_card(
     let flags: Vec<_> = state_badges(ctx, dark, (9.0 * zoom).max(4.0)).collect();
     let show_fold =
         !centered_root && (ctx.has_branch_children() || item.collapsed_descendant_count > 0);
-    let show_footer = footer_cit.is_some()
+    let show_footer = !card.sources.is_empty()
         || !extra_tags.is_empty()
         || !flags.is_empty()
         || item.is_focus_root
@@ -503,6 +538,7 @@ fn render_full_card(
                                             }
                                         })
                                         .text_size(px((9.5 * zoom).max(3.5)))
+                                        .line_height(px(13. * zoom))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if is_active {
                                             hsla(0.0, 0.0, 1.0, 1.0)
@@ -514,31 +550,6 @@ fn render_full_card(
                                             on_tag_primary(tag_owned.clone(), window, cx);
                                         })
                                         .child(tag),
-                                ),
-                            )
-                        })
-                        .when_some(header_cit, |row, cit| {
-                            let on_cit = on_citation.clone();
-                            row.child(
-                                ctx.nodrag(
-                                    div()
-                                        .id(cit_el_id.clone())
-                                        .flex_none()
-                                        .px(px((6.5 * zoom).max(2.5)))
-                                        .py(px((2.0 * zoom).max(1.0)))
-                                        .rounded(px((5.0 * zoom).max(2.0)))
-                                        .bg(Hsla {
-                                            a: if dark { 0.22 } else { 0.13 },
-                                            ..stripe
-                                        })
-                                        .text_size(px((9.5 * zoom).max(3.5)))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(stripe)
-                                        .cursor_pointer()
-                                        .on_click(move |_, window, cx| {
-                                            on_cit(node_id, window, cx);
-                                        })
-                                        .child(cit),
                                 ),
                             )
                         }),
@@ -586,23 +597,27 @@ fn render_full_card(
                             .items_center()
                             .flex_wrap()
                             .gap(px((5.0 * zoom).max(1.5)))
-                            .when_some(footer_cit, |row, cit| {
+                            .children(card.sources.iter().enumerate().map(|(ix, source)| {
+                                let pid = source.passage_id.clone();
                                 let on_cit = on_citation.clone();
-                                row.child(
-                                    ctx.nodrag(
-                                        div()
-                                            .id(cit_el_id)
-                                            .text_size(px((9.5 * zoom).max(3.5)))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(muted_color)
-                                            .cursor_pointer()
-                                            .on_click(move |_, window, cx| {
-                                                on_cit(node_id, window, cx);
-                                            })
-                                            .child(cit),
-                                    ),
+                                ctx.nodrag(
+                                    div()
+                                        .id(SharedString::from(format!("study-cit-{node_id}-{ix}")))
+                                        .px(px(5. * zoom))
+                                        .py(px(1.5 * zoom))
+                                        .rounded_full()
+                                        .bg(Hsla { a: 0.12, ..stripe })
+                                        .text_size(px((9.5 * zoom).max(3.5)))
+                                        .line_height(px(13. * zoom))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(stripe)
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            on_cit(pid.clone(), window, cx)
+                                        })
+                                        .child(source.citation.clone()),
                                 )
-                            })
+                            }))
                             .children(flags)
                             .children(extra_tags.into_iter().map(|(ix, tag)| {
                                 let is_active = active_tag.as_deref() == Some(tag.as_str());

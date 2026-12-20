@@ -6,7 +6,7 @@ pub mod shared;
 mod store;
 mod theme;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
@@ -53,8 +53,11 @@ impl CanvasMode {
         profile.bindings.context_menu = true;
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
         profile.scene.structural_connectors = theme.structural_connector_mode();
-        profile.scene.compact_zoom = Some(0.36);
-        profile.scene.overview_zoom = Some(0.20);
+        profile.scene.lod_hysteresis = 0.04;
+        profile.scene.keep_selected_full_lod = true;
+        // The 34% and 18% demo states must cross the descending hysteresis thresholds.
+        profile.scene.compact_zoom = Some(0.39);
+        profile.scene.overview_zoom = Some(0.23);
         profile.drop.orientation = theme.skeleton.default_layout;
         profile
     }
@@ -306,6 +309,50 @@ impl ReaderPassage {
             ),
         )
         .with_sizing(NodeSizing::fixed_width(256.0))
+    }
+}
+
+/// Both directions are rebuilt together at the document notification boundary, including undo.
+#[derive(Default)]
+pub struct Occurrences<K> {
+    pub cards: BTreeMap<K, BTreeSet<NodeId>>,
+    pub passages: BTreeMap<NodeId, BTreeSet<K>>,
+}
+
+impl Occurrences<usize> {
+    pub fn index(graph: &Graph<StudyCard>, passages: &[ReaderPassage]) -> Self {
+        let ids: BTreeMap<_, _> = passages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id.as_str(), i))
+            .collect();
+        let mut index = Self::default();
+        for (&id, node) in &graph.nodes {
+            for &ix in node.data.passage_ids().filter_map(|key| ids.get(key)) {
+                index.cards.entry(ix).or_default().insert(id);
+                index.passages.entry(id).or_default().insert(ix);
+            }
+        }
+        index
+    }
+}
+
+/// The drag owns the uncommitted card. Neither preview nor drop allocates another ID.
+pub struct PendingExcerpt {
+    pub node: Node<StudyCard>,
+    pub spec: jellyflow_mindmap::PendingNodeSpec,
+}
+
+impl PendingExcerpt {
+    pub fn new(
+        passage: &ReaderPassage,
+        measure: impl FnOnce(&Node<StudyCard>) -> CanvasSize,
+    ) -> Self {
+        let mut node = passage.excerpt_node(CanvasPoint::default());
+        node.data.note = "Excerpted via cross-pane drag".into();
+        let mut spec = jellyflow_mindmap::PendingNodeSpec::new(node.id, measure(&node));
+        spec.sizing = node.sizing;
+        Self { node, spec }
     }
 }
 

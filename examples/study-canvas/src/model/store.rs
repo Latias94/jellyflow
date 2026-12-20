@@ -13,7 +13,7 @@ use jellyflow_mindmap::{
     plan_mindmap_command,
 };
 
-use super::{ReaderPassage, StudyCard, StudyLayout};
+use super::{PendingExcerpt, StudyCard, StudyLayout};
 
 /// The typed Study document, participating in the same command and undo path as the canvas.
 pub struct StudyStore {
@@ -94,17 +94,21 @@ impl StudyStore {
         &mut self,
         request: DropRequest,
         layout: &StudyLayout,
-        passages: &[ReaderPassage],
+        pending: Option<PendingExcerpt>,
         measure: impl FnOnce(&Node<StudyCard>) -> CanvasSize,
     ) -> DropCommitOutcome {
         if let Err(error) = request.default_batch.validate(self) {
             return DropCommitOutcome::Rejected(error);
         }
+        let mut geometry = layout.geometry();
         let mut external = if let Some(id) = &request.external_payload_id {
-            let Some(passage) = passages.iter().find(|p| p.id == *id) else {
+            let Some(PendingExcerpt { mut node, spec }) =
+                pending.filter(|p| p.node.data.passage_ids().any(|pid| pid == id))
+            else {
                 return DropCommitOutcome::Unhandled;
             };
-            let mut node = passage.excerpt_node(CanvasPoint::default());
+            node.sizing = spec.sizing;
+            geometry.node_sizes.insert(spec.id, spec.size_hint);
             if let DropIntent::InsideContainer { container } = request.preview.intent {
                 let Some(frame) = self
                     .graph()
@@ -133,7 +137,6 @@ impl StudyStore {
             None
         };
 
-        let mut geometry = layout.geometry();
         let merged = if let DropIntent::MergeInto { target } = request.preview.intent {
             let mut card = match self.card(target) {
                 Ok(card) => card.clone(),
@@ -154,8 +157,7 @@ impl StudyStore {
             Some((target, card.data))
         } else {
             if let Some(node) = &mut external {
-                node.data.note = "Excerpted via cross-pane drag".into();
-                let size = measure(node);
+                let size = geometry.node_sizes[&node.id];
                 let policy = layout.mode.policy();
                 if let Some(pos) = super::shared::root_drop_position(
                     self,
@@ -167,7 +169,6 @@ impl StudyStore {
                 ) {
                     node.pos = pos;
                 }
-                geometry.node_sizes.insert(node.id, size);
             }
             None
         };

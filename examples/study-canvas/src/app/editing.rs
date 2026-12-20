@@ -20,6 +20,13 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(view) = self.research.get(&self.kind) {
+            if key.key == "escape" && view.update(cx, |view, cx| view.restore(cx)) {
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+            return;
+        }
         let mods = key.modifiers;
         if key.key == "f" && (mods.control || mods.platform) && !mods.alt && !mods.shift {
             self.toggle_search(window, cx);
@@ -32,12 +39,26 @@ impl StudyCanvasWorkspace {
             if key_intent(scope, key, ime_composing) != Some(Intent::ExitEdit) {
                 return;
             }
-            self.finish_title_edit(false, window, cx);
+            self.finish_title_edit(EditExitMode::Suspend, window, cx);
+            window.focus(&self.canvas.read(cx).focus_handle(cx), cx);
         } else if key.key == "escape"
             && self.search.is_some()
             && !self.search_input.read(cx).is_composing()
         {
             self.toggle_search(window, cx);
+        } else if key.key == "escape" && self.chooser.take().is_some() {
+            cx.notify();
+        } else if key.key == "escape"
+            && self.search.is_none()
+            && let Some(stop) = self.return_stack.pop()
+        {
+            self.canvas.update(cx, |canvas, cx| {
+                canvas.restore_reveal(&stop.reveal, None, cx)
+            });
+            self.revealed.set(stop.previous_reveal);
+            self.show_passage(stop.previous_passage_id);
+            self.status_banner = "Returned to previous view.".into();
+            cx.notify();
         } else {
             let canvas = self.canvas.read(cx);
             let scope = if self.outline_focus.is_focused(window) {
@@ -178,22 +199,13 @@ impl StudyCanvasWorkspace {
     ) {
         let passage = &self.passages[index];
         let store = self.store.read(cx);
-        let root = store
-            .card(self.root_id)
-            .ok()
-            .filter(|node| node.branch_parent.is_none())
-            .or_else(|| {
-                store
-                    .graph()
-                    .nodes
-                    .values()
-                    .find(|n| !n.is_container && !n.hidden && n.branch_parent.is_none())
-            })
-            .map(|n| n.id);
-        let parent = self
-            .active_node
-            .filter(|&id| store.card(id).is_ok())
-            .or(root);
+        let stale = self
+            .pinned_collector
+            .is_some_and(|target| !store.graph().nodes.contains_key(&target.parent));
+        if stale {
+            self.pinned_collector = None;
+        }
+        let mut collector = collector_for(store, self.pinned_collector, self.root_id);
         let canvas = self.canvas.read(cx);
         let size = canvas.viewport_size();
         let pos = canvas
@@ -205,14 +217,6 @@ impl StudyCanvasWorkspace {
             .unwrap_or_default();
         let node = passage.excerpt_node(pos);
         let id = node.id;
-        let mut collector = parent.map(|parent| {
-            let mut target = self
-                .collector
-                .filter(|target| target.parent == parent)
-                .unwrap_or_else(|| CollectorTarget::new(parent));
-            target.fallback_root = root;
-            target
-        });
         let command = collector.as_ref().and_then(|target| {
             target.next_command(
                 store,
@@ -234,7 +238,9 @@ impl StudyCanvasWorkspace {
             if let Some(cursor) = &mut collector {
                 cursor.after_sibling = Some(id);
             }
-            self.collector = collector;
+            if self.pinned_collector.is_some() {
+                self.pinned_collector = collector;
+            }
         } else {
             let result = self.store.update(cx, |store, cx| {
                 let result = store
@@ -252,9 +258,14 @@ impl StudyCanvasWorkspace {
             }
         }
         let passage = &self.passages[index];
-        self.recent_excerpts.insert(passage.id.clone(), id);
+
         self.status_banner = format!(
-            "Collected “{}”. Click View to open the card.",
+            "{}Collected “{}”. Click View to open the card.",
+            if stale {
+                "Pinned branch deleted · Sent to Inbox. "
+            } else {
+                ""
+            },
             passage.title
         );
         cx.notify();
@@ -330,4 +341,20 @@ fn key_intent(scope: FocusScope, key: &Keystroke, composing: bool) -> Option<Int
         scope,
         KeySample::new(logical, modifiers).with_composing(composing),
     )
+}
+
+/// Selection deliberately does not participate in the collector cursor.
+pub(super) fn collector_for(
+    store: &StudyStore,
+    pin: Option<CollectorTarget>,
+    root: NodeId,
+) -> Option<CollectorTarget> {
+    pin.filter(|target| store.graph().nodes.contains_key(&target.parent))
+        .or_else(|| {
+            store
+                .card(root)
+                .ok()
+                .filter(|n| n.branch_parent.is_none())
+                .map(|_| CollectorTarget::new(root))
+        })
 }

@@ -7,6 +7,7 @@ use jellyflow_mindmap::{MindmapTheme, ResolvedNodeTheme, ThemeColor, ThemeGridKi
 
 use super::StudyStore;
 
+#[derive(Clone)]
 pub struct StudyPreset {
     pub slug: &'static str,
     pub label: &'static str,

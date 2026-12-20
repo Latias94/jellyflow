@@ -33,6 +33,7 @@ pub enum ActiveLayout {
     #[default]
     Bilateral,
     Right,
+    Left,
     Outline,
     ShoalDag,
     TopDown,
@@ -44,6 +45,7 @@ impl ActiveLayout {
         match self {
             Self::Bilateral | Self::Radial(_) => BranchLayoutMode::Bilateral,
             Self::TopDown => BranchLayoutMode::TopDown,
+            Self::Left => BranchLayoutMode::Left,
             Self::Right | Self::ShoalDag => BranchLayoutMode::Right,
             Self::Outline => BranchLayoutMode::IndentOutline,
         }
@@ -70,6 +72,7 @@ impl ActiveLayout {
             Self::TopDown => TreeMode::TopDown,
             Self::Radial(options) => return LayoutAlgorithm::Radial(options),
             Self::Right => TreeMode::Right,
+            Self::Left => TreeMode::Left,
             Self::Outline => TreeMode::IndentOutline,
             Self::ShoalDag => {
                 let mut options = ShoalOptions::default().with_include_branch_hierarchy(true);
@@ -88,7 +91,7 @@ impl ActiveLayout {
 
 pub struct StudyLayout {
     pub root: NodeId,
-    pub preset: &'static StudyPreset,
+    pub preset: StudyPreset,
     pub mode: ActiveLayout,
     pub sizes: BTreeMap<NodeId, CanvasSize>,
 }
@@ -97,21 +100,32 @@ impl StudyLayout {
     pub fn new(root: NodeId) -> Self {
         Self {
             root,
-            preset: StudyPreset::study_cards(),
+            preset: StudyPreset::study_cards().clone(),
             mode: ActiveLayout::default(),
             sizes: BTreeMap::new(),
         }
     }
 
-    pub fn set_preset(&mut self, preset: &'static StudyPreset) {
-        self.preset = preset;
+    pub fn set_preset(&mut self, preset: &StudyPreset) {
+        self.preset = preset.clone();
         self.mode = match preset.theme.layout_strategy() {
             MindmapLayoutStrategy::Radial(options) => ActiveLayout::Radial(options),
-            _ if preset.theme.skeleton.default_layout == BranchLayoutMode::TopDown => {
-                ActiveLayout::TopDown
-            }
-            _ => ActiveLayout::Bilateral,
+            _ => match preset.theme.skeleton.default_layout {
+                BranchLayoutMode::Right => ActiveLayout::Right,
+                BranchLayoutMode::Left => ActiveLayout::Left,
+                BranchLayoutMode::TopDown => ActiveLayout::TopDown,
+                BranchLayoutMode::IndentOutline => ActiveLayout::Outline,
+                _ => ActiveLayout::Bilateral,
+            },
         };
+    }
+
+    pub fn swap_palette(&mut self, colors: &StudyPreset) {
+        self.preset.theme = self
+            .preset
+            .theme
+            .clone()
+            .with_palette(colors.theme.palette.clone());
     }
 
     pub fn geometry(&self) -> LayoutGeometry {
@@ -276,7 +290,7 @@ impl StudyLayout {
                         y += sz.height + gap_y;
                     }
                 }
-                ActiveLayout::Right | ActiveLayout::ShoalDag => {
+                ActiveLayout::Left | ActiveLayout::Right | ActiveLayout::ShoalDag => {
                     let all: Vec<_> = left_clusters
                         .iter()
                         .chain(&right_clusters)
@@ -287,7 +301,14 @@ impl StudyLayout {
                     let mut y = root_cy - total_h * 0.5;
                     let x = root_pos.x + root_size.width + gap_x;
                     for (_, id, sz) in all {
-                        let next = CanvasPoint::new(x, y);
+                        let next = CanvasPoint::new(
+                            if self.mode == ActiveLayout::Left {
+                                root_pos.x - gap_x - sz.width
+                            } else {
+                                x
+                            },
+                            y,
+                        );
                         if (target.nodes[&id].pos - next).length() > 0.25 {
                             cluster_moves.push((id, next));
                         }
