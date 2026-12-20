@@ -564,6 +564,10 @@ fn render_card(
     })
 }
 
+pub(crate) fn can_restore(gesture: bool, pending_drag: bool) -> bool {
+    !gesture && !pending_drag
+}
+
 pub(crate) struct Research {
     kind: WorkspaceKind,
     store: Entity<Store>,
@@ -768,6 +772,9 @@ impl Research {
         }
     }
     pub fn restore(&mut self, cx: &mut Context<Self>) -> bool {
+        if !can_restore(self.canvas.read(cx).has_active_gesture(), false) {
+            return false;
+        }
         let Some((stop, previous)) = self.returns.pop() else {
             return false;
         };
@@ -904,6 +911,83 @@ impl Render for Research {
     }
 }
 #[cfg(test)]
+pub(crate) fn assert_drag_before_return(
+    store: &mut impl jellyflow::GraphCommandTarget,
+    profile: CanvasProfile,
+    node: NodeId,
+) {
+    use jellyflow::{
+        CanvasEngine, CanvasInput, InputContext, KeySample, LogicalKey, PointerButton,
+        PointerSample, RevealTarget, ViewPoint, ViewSize,
+    };
+    let size = ViewSize::new(540., 420.);
+    let mut engine = CanvasEngine::new(profile);
+    engine.sync(store);
+    let before = engine.viewport();
+    let revisions = store.revisions();
+    let pos = store.node(node).unwrap().pos;
+    let plan = engine
+        .plan_reveal(
+            store,
+            RevealTarget::Node(node),
+            size,
+            RevealOptions::default(),
+        )
+        .unwrap();
+    engine.apply_reveal(store, &plan, None);
+    let mut stops = vec![plan.restore];
+    assert_ne!(engine.viewport(), before);
+    let frame = engine.begin_frame(store, size);
+    engine.finish_frame(store, frame, []);
+    let center = engine
+        .view()
+        .node_rect(store, node)
+        .unwrap()
+        .center()
+        .unwrap();
+    let start = engine.viewport().screen_point_for_canvas(center).unwrap();
+    let sample = |offset, time| {
+        PointerSample::new(
+            ViewPoint::new(start.x - offset, start.y),
+            PointerButton::Left,
+            Default::default(),
+            size,
+            time,
+            1,
+        )
+    };
+    let mut context = InputContext::default();
+    context.has_keyboard_focus = true;
+    engine.dispatch(store, CanvasInput::PointerDown(sample(0., 0.)), context);
+    engine.dispatch(store, CanvasInput::PointerMove(sample(52., 0.1)), context);
+    assert!(engine.has_active_gesture());
+    assert!(engine.presentation(store).dragging_nodes.contains(&node));
+    let escape = |engine: &mut CanvasEngine, stops: &mut Vec<RevealRestore>| {
+        if can_restore(engine.has_active_gesture(), false) {
+            stops.pop()
+        } else {
+            None
+        }
+    };
+    assert!(escape(&mut engine, &mut stops).is_none());
+    assert_eq!(stops.len(), 1);
+    engine.dispatch(
+        store,
+        CanvasInput::Key(KeySample::new(LogicalKey::Escape, Default::default())),
+        context,
+    );
+    assert!(!engine.has_active_gesture());
+    let up = engine.dispatch(store, CanvasInput::PointerUp(sample(52., 0.2)), context);
+    assert!(up.apply_outcome.is_none());
+    assert_eq!(store.node(node).unwrap().pos, pos);
+    assert_eq!(store.revisions(), revisions);
+    let stop = escape(&mut engine, &mut stops).unwrap();
+    engine.restore_reveal(store, &stop, None);
+    assert!(stops.is_empty());
+    assert_eq!(engine.viewport(), before);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     // Deterministic metrics keep layout tests independent of the installed system font.
@@ -978,6 +1062,20 @@ mod tests {
                 graph.edges.values().filter(|e| e.label.is_some()).count()
             );
         }
+    }
+
+    #[test]
+    fn research_escape_cancels_drag_before_returning() {
+        let graph = tree::build().graph;
+        let leaf = graph
+            .nodes
+            .values()
+            .find(|n| n.data.face == Face::Letters)
+            .unwrap()
+            .id;
+        let mut store = Store::new(graph);
+        assert_drag_before_return(&mut store, ExtractionTree.profile(), leaf);
+        assert!(!store.can_undo());
     }
 
     #[test]

@@ -102,11 +102,12 @@ impl StudyStore {
         }
         let mut geometry = layout.geometry();
         let mut external = if let Some(id) = &request.external_payload_id {
-            let Some(PendingExcerpt { mut node, spec }) =
+            let Some(mut excerpt) =
                 pending.filter(|p| p.node.data.passage_ids().any(|pid| pid == id))
             else {
                 return DropCommitOutcome::Unhandled;
             };
+            let PendingExcerpt { node, spec } = &mut excerpt;
             node.sizing = spec.sizing;
             geometry.node_sizes.insert(spec.id, spec.size_hint);
             if let DropIntent::InsideContainer { container } = request.preview.intent {
@@ -132,7 +133,7 @@ impl StudyStore {
                 node.pos = CanvasPoint::new(frame.pos.x + 24., y);
                 node.expand_container = true;
             }
-            Some(node)
+            Some(excerpt)
         } else {
             None
         };
@@ -143,7 +144,7 @@ impl StudyStore {
                 Err(error) => return DropCommitOutcome::Rejected(error),
             };
             if let Some(excerpt) = external.take() {
-                card.data.merge_source_card(&excerpt.data);
+                card.data.merge_source_card(&excerpt.into_merge_data());
             } else {
                 if let Err(error) = validate_merge(self, target, &request.drag_roots) {
                     return DropCommitOutcome::Rejected(error);
@@ -156,7 +157,7 @@ impl StudyStore {
             geometry.node_sizes.insert(target, measure(&card));
             Some((target, card.data))
         } else {
-            if let Some(node) = &mut external {
+            if let Some(PendingExcerpt { node, .. }) = &mut external {
                 let size = geometry.node_sizes[&node.id];
                 let policy = layout.mode.policy();
                 if let Some(pos) = super::shared::root_drop_position(
@@ -172,6 +173,8 @@ impl StudyStore {
             }
             None
         };
+
+        let external = external.map(|excerpt| excerpt.node);
 
         // A branch drop can also change frame membership. The mindmap planner
         // owns branch placement, while the canvas owns the frame hit test.

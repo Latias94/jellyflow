@@ -27,6 +27,16 @@ impl StudyCanvasWorkspace {
             }
             return;
         }
+        if key.key == "escape"
+            && !crate::workspaces::can_restore(
+                self.canvas.read(cx).has_active_gesture(),
+                self.pending_drag.borrow().is_some(),
+            )
+        {
+            self.pending_drag.borrow_mut().take();
+            // Leave Escape available to the canvas and the native drag handler.
+            return;
+        }
         let mods = key.modifiers;
         if key.key == "f" && (mods.control || mods.platform) && !mods.alt && !mods.shift {
             self.toggle_search(window, cx);
@@ -52,9 +62,29 @@ impl StudyCanvasWorkspace {
             && self.search.is_none()
             && let Some(stop) = self.return_stack.pop()
         {
+            let restore =
+                stop.selection_to_restore(&self.canvas.read(cx).selection(), self.store.read(cx));
             self.canvas.update(cx, |canvas, cx| {
                 canvas.restore_reveal(&stop.reveal, None, cx)
             });
+            if !stop.reveal.previous_fold_overrides.is_empty()
+                || stop.reveal.previous_focus_root.is_some()
+            {
+                self.refresh_fold_layout(window, cx);
+            }
+            if let Some(previous) = restore {
+                let changed = self
+                    .canvas
+                    .update(cx, |canvas, cx| canvas.select_nodes(previous, cx));
+                let selection = self.canvas.read(cx).selection();
+                self.active_node = stop
+                    .previous_active_node
+                    .filter(|id| selection.nodes.contains(id))
+                    .or_else(|| selection.nodes.iter().next().copied());
+                if changed {
+                    self.reveal_selection = Some(selection);
+                }
+            }
             self.revealed.set(stop.previous_reveal);
             self.show_passage(stop.previous_passage_id);
             self.status_banner = "Returned to previous view.".into();
@@ -70,10 +100,13 @@ impl StudyCanvasWorkspace {
             } else {
                 return;
             };
-            let Some(node) = self
-                .active_node
-                .filter(|&node| self.store.read(cx).card(node).is_ok())
-            else {
+            let selection = canvas.selection();
+            let target = if scope == FocusScope::OutlineRow {
+                outline_target(self.active_node, &selection)
+            } else {
+                self.active_node
+            };
+            let Some(node) = target.filter(|&node| self.store.read(cx).card(node).is_ok()) else {
                 return;
             };
             if (mods.control || mods.platform) && mods.shift && !mods.alt {
@@ -90,7 +123,7 @@ impl StudyCanvasWorkspace {
             let Some(intent) = key_intent(scope, key, false) else {
                 return;
             };
-            let nodes = canvas.selection().nodes.into_iter().collect();
+            let nodes = selection.nodes.into_iter().collect();
             match intent {
                 Intent::InsertSibling(position) => {
                     self.add_branch(node, Some(position), window, cx)

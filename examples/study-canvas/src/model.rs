@@ -354,6 +354,13 @@ impl PendingExcerpt {
         spec.sizing = node.sizing;
         Self { node, spec }
     }
+
+    pub fn into_merge_data(self) -> StudyCard {
+        let mut data = self.node.data;
+        // The creation note belongs only to the premeasured standalone card.
+        data.note.clear();
+        data
+    }
 }
 
 /// Initial IDs kept by the showcase for demo shortcuts (fold, focus, root).

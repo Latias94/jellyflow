@@ -559,7 +559,9 @@ fn reset_theme_discards_old_heights_and_preserves_focus_and_selection() {
 #[test]
 fn external_excerpt_is_created_or_merged_exactly_once() {
     let mut graph = Graph::new();
-    let root = graph.add_node(topic(1, 400., 180.));
+    let mut original = topic(1, 400., 180.);
+    original.data.note = "Prior".into();
+    let root = graph.add_node(original);
     let passage = ReaderPassage {
         id: "p1".into(),
         section: "Reading".into(),
@@ -584,18 +586,17 @@ fn external_excerpt_is_created_or_merged_exactly_once() {
             }),
             context,
         );
+        let pending = model::PendingExcerpt::new(&passage, |n| {
+            assert_eq!(n.data.note, "Excerpted via cross-pane drag");
+            SIZE
+        });
+        let spec = pending.spec.clone();
+        let mut pending = Some(pending);
         let result = engine.dispatch_with_drop_handler(
             &mut store,
             CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
             context,
-            |store, request| {
-                store.handle_drop(
-                    request,
-                    &layout,
-                    Some(model::PendingExcerpt::new(&passage, |_| SIZE)),
-                    |_| SIZE,
-                )
-            },
+            |store, request| store.handle_drop(request, &layout, pending.take(), |_| SIZE),
         );
         assert!(result.drop_handled);
         assert_eq!(
@@ -612,15 +613,20 @@ fn external_excerpt_is_created_or_merged_exactly_once() {
         } else {
             children(&store, root)[0]
         };
-        assert_eq!(
-            store
-                .card(target)
-                .unwrap()
-                .data
-                .passage_ids()
-                .collect::<Vec<_>>(),
-            ["p1"]
-        );
+        let card = store.card(target).unwrap();
+        if merge {
+            assert_eq!(card.data.note, "Prior · Excerpt");
+            assert!(!card.data.note.contains("Excerpted via cross-pane drag"));
+            assert_eq!(card.data.excerpt, "[p. 1] Text");
+        } else {
+            assert_eq!(card.id, spec.id);
+            assert_eq!(card.sizing, spec.sizing);
+            assert_eq!(spec.size_hint, SIZE);
+            assert_eq!(card.data.note, "Excerpted via cross-pane drag");
+        }
+        assert_eq!(card.data.citation_label().as_deref(), Some("p. 1"));
+        assert!(card.data.tags.iter().any(|tag| tag == "Excerpt"));
+        assert_eq!(card.data.passage_ids().collect::<Vec<_>>(), ["p1"]);
         assert!(store.undo());
         assert_eq!(store.graph(), &graph);
         assert!(!store.document().can_undo());

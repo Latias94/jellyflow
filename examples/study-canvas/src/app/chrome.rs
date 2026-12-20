@@ -79,7 +79,7 @@ impl StudyCanvasWorkspace {
         cx.notify();
     }
 
-    pub(super) fn jump_to_search_hit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(search) = self.search.as_mut() else {
             return;
         };
@@ -87,7 +87,7 @@ impl StudyCanvasWorkspace {
             return;
         };
         search.next = (search.next + 1) % search.hits.len();
-        self.reveal(node, None, cx);
+        self.reveal(node, None, window, cx);
     }
 
     pub(super) fn begin_title_edit(
@@ -116,16 +116,15 @@ impl StudyCanvasWorkspace {
             canvas.editing_node() == Some(node)
         });
         if started {
-            let (title, note) = match self.edit.begin(node) {
-                Some(draft) => {
-                    self.status_banner = "Draft restored".into();
-                    (draft.title, draft.note)
-                }
-                None => {
-                    self.status_banner = "Editing · Enter to save".into();
-                    (title, note)
-                }
-            };
+            let (CardBaseline { title, note }, conflict) = self.edit.begin(node, &title, &note);
+            self.status_banner = if conflict {
+                "Draft restored with conflict · Card updated elsewhere"
+            } else if self.edit.unsaved_drafts.contains_key(&node) {
+                "Draft restored"
+            } else {
+                "Editing · Enter to save"
+            }
+            .into();
             self.note_input
                 .update(cx, |input, cx| input.set_value(note, window, cx));
             self.title_input.update(cx, |input, cx| {
@@ -144,13 +143,31 @@ impl StudyCanvasWorkspace {
         cx: &mut Context<Self>,
     ) {
         let Some(node) = self.edit.active else { return };
-        let title = self.title_input.read(cx).value().to_string();
-        let note = self.note_input.read(cx).value().to_string();
+        let mut values = CardBaseline::new(
+            self.title_input.read(cx).value().to_string(),
+            self.note_input.read(cx).value().to_string(),
+        );
         if mode == EditExitMode::Commit {
+            if let Some(card) = self.store.read(cx).graph().nodes.get(&node)
+                && !self.edit.prepare_commit(&card.data, &mut values)
+            {
+                for (input, value) in [
+                    (&self.title_input, values.title),
+                    (&self.note_input, values.note),
+                ] {
+                    if input.read(cx).value().as_ref() != value {
+                        input.update(cx, |input, cx| input.set_value(value, window, cx));
+                    }
+                }
+                self.status_banner = "Conflict · Card updated elsewhere · Press Enter again to overwrite or discard draft".into();
+                cx.notify();
+                return;
+            }
+            let (title, note) = self.edit.changes(&values);
             let result = self.store.update(cx, |store, cx| {
                 let layout = self.layout.borrow();
                 let style = node_style(store, &layout.preset.theme, node);
-                let result = edit_card(store, node, &title, &note, &layout, |n| {
+                let result = edit_card(store, node, title, note, &layout, |n| {
                     self.card_measurer.measure(n, style)
                 });
                 if matches!(result, Ok(Some(_))) {
@@ -168,7 +185,7 @@ impl StudyCanvasWorkspace {
                 }
                 Ok(None) => self.status_banner = "Kept the original card.".into(),
                 Err(error) => {
-                    self.edit.remember(title, note);
+                    self.edit.remember(&values);
                     self.status_banner = format!("Could not save card. {error} · Draft kept");
                     cx.notify();
                     return;
@@ -176,10 +193,12 @@ impl StudyCanvasWorkspace {
             }
         } else if mode == EditExitMode::Discard {
             self.status_banner = "Draft discarded.".into();
-        } else {
+        } else if self.edit.changes(&values) != (None, None) {
             self.status_banner = "Draft suspended · Reopen the card to continue".into();
+        } else {
+            self.status_banner = "Kept the original card.".into();
         }
-        self.edit.finish(mode, title, note);
+        self.edit.finish(mode, &values);
         self.canvas.update(cx, |canvas, cx| {
             if mode == EditExitMode::Suspend {
                 canvas.set_editing_node(None, cx)
@@ -775,28 +794,31 @@ pub(super) fn search_cards(graph: &Graph<StudyCard, (), ()>, query: &str) -> Vec
 pub(super) fn edit_card(
     store: &mut StudyStore,
     node: NodeId,
-    draft: &str,
-    note: &str,
+    draft: Option<&str>,
+    note: Option<&str>,
     layout: &StudyLayout,
     measure: impl FnOnce(&Node<StudyCard>) -> jellyflow::CanvasSize,
 ) -> Result<Option<CanvasPoint>, MindmapError> {
-    let title = draft.trim();
+    let title = draft.map(str::trim).filter(|s| !s.is_empty());
     let current = store
         .graph()
         .nodes
         .get(&node)
         .ok_or(StoreError::MissingNode(node))?;
-    if (title.is_empty() || current.data.title == title) && current.data.note == note {
+    if title.is_none_or(|t| current.data.title == t) && note.is_none_or(|n| current.data.note == n)
+    {
         return Ok(None);
     }
     let delta = store
         .document_mut()
         .try_transaction::<_, MindmapError>(|tx| {
             tx.update_node_data(node, |card| {
-                if !title.is_empty() {
+                if let Some(title) = title {
                     title.clone_into(&mut card.title);
                 }
-                note.clone_into(&mut card.note);
+                if let Some(note) = note {
+                    note.clone_into(&mut card.note);
+                }
             })?;
             let card = &tx.graph().nodes[&node];
             if !card.is_container {
