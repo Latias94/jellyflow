@@ -230,9 +230,14 @@ impl CanvasEngine {
             self.gesture_stamp = None;
         }
         self.controller.flush_hover(&mut effects);
-        // Changing handles on the same owner only changes paint. Keep the current hit
-        // geometry available to hosts registering overlays between pointer samples.
-        let paint_only = hover && effects.events.is_empty();
+        let connect_side_changed = self.controller.take_connect_side_changed();
+        if connect_side_changed {
+            self.hit_stamp = None;
+        }
+        // Changing handles on the same owner only changes paint unless proximity handle hit
+        // targets themselves changed. Keep the current hit geometry available to hosts
+        // registering overlays between pointer samples.
+        let paint_only = hover && effects.events.is_empty() && !connect_side_changed;
         self.complete_effects(effects, paint_only)
     }
 

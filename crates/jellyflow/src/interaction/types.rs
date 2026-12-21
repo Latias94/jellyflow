@@ -574,6 +574,8 @@ pub struct InteractionPresentation {
     pub hovered_port: Option<PortId>,
     /// Active hovered `(node, slot)` when the pointer rests over a published foreground adornment.
     pub hovered_adornment: Option<(NodeId, u32)>,
+    /// Latest finite view-local pointer position while hovering the canvas (cleared on pointer leave).
+    pub pointer_view_pos: Option<ViewPoint>,
     pub node_visual_overrides: BTreeMap<NodeId, CanvasPoint>,
     /// Active interpolated visual sizes (e.g. smooth container frame reflow transitions).
     pub node_size_overrides: BTreeMap<NodeId, CanvasSize>,

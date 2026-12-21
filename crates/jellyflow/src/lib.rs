@@ -77,8 +77,8 @@ pub use policy::{
 };
 pub use profile::{
     CameraSettings, CanvasProfile, CollapsedContainerSizing, ConnectTriggerMode, ConnectionPolicy,
-    EmptyWireDropPolicy, GestureSettings, NodeConnectAnchorMode, SceneSettings, SideMask,
-    TextDragPolicy,
+    EmptyWireDropPolicy, GestureSettings, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
+    NodeConnectHandleVisibility, SceneSettings, SideMask, TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,

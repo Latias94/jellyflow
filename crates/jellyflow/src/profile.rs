@@ -183,6 +183,44 @@ pub enum NodeConnectAnchorMode {
     PinHandleSide,
 }
 
+/// How node perimeter connect handles choose which sides are eligible based on each node's
+/// topological role (free whiteboard card vs. mindmap branch node).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum NodeConnectHandleRolePolicy {
+    /// Expose `node_connect_handle_sides` on every eligible foreground node.
+    #[default]
+    AllNodes,
+    /// Hybrid whiteboard + mindmap mode: free cards expose all configured sides, while mindmap
+    /// branch nodes automatically omit their incoming parent-attachment side and outward
+    /// growth/fold side so connect handles never collide with branch trunks or `+/-` adornments.
+    AvoidBranchAxes,
+    /// Pure mindmap restraint: only free (non-branch) nodes expose perimeter connect handles;
+    /// mindmap branch nodes rely on toolbar or `ToolMode::Connect` for cross-links.
+    FreeNodesOnly,
+}
+
+/// When eligible perimeter connect handles appear around a card.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum NodeConnectHandleVisibility {
+    /// Show all eligible sides on the hovered card or single-selected card.
+    #[default]
+    HoveredOrSelected,
+    /// Show all eligible sides on the single-selected card only (zero hover noise while moving
+    /// across dense maps).
+    SelectedOnly,
+    /// Proximity mode: illuminate only the single eligible side nearest to the pointer while
+    /// hovering or approaching the hovered/single-selected card.
+    NearestSideOnHover,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ConnectionPolicy {
@@ -196,6 +234,8 @@ pub struct ConnectionPolicy {
     pub empty_wire_drop: EmptyWireDropPolicy,
     pub show_node_connect_handles: bool,
     pub node_connect_handle_sides: SideMask,
+    pub node_connect_handle_role_policy: NodeConnectHandleRolePolicy,
+    pub node_connect_handle_visibility: NodeConnectHandleVisibility,
     pub node_connect_handle_offset_px: f32,
     pub node_connect_handle_radius_px: f32,
     pub node_connect_handle_hit_radius_px: f32,
@@ -205,6 +245,24 @@ impl ConnectionPolicy {
     #[must_use]
     pub const fn with_node_connect_anchor_mode(mut self, mode: NodeConnectAnchorMode) -> Self {
         self.node_connect_anchor_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_node_connect_handle_role_policy(
+        mut self,
+        policy: NodeConnectHandleRolePolicy,
+    ) -> Self {
+        self.node_connect_handle_role_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_node_connect_handle_visibility(
+        mut self,
+        visibility: NodeConnectHandleVisibility,
+    ) -> Self {
+        self.node_connect_handle_visibility = visibility;
         self
     }
 
@@ -275,6 +333,8 @@ impl Default for ConnectionPolicy {
             empty_wire_drop: EmptyWireDropPolicy::EmitWireDrop,
             show_node_connect_handles: false,
             node_connect_handle_sides: SideMask::ALL,
+            node_connect_handle_role_policy: NodeConnectHandleRolePolicy::AllNodes,
+            node_connect_handle_visibility: NodeConnectHandleVisibility::HoveredOrSelected,
             node_connect_handle_offset_px: 16.0,
             node_connect_handle_radius_px: 4.0,
             node_connect_handle_hit_radius_px: 8.0,
@@ -473,6 +533,10 @@ impl CanvasProfile {
         profile.gestures.carry_branch_subtree = true;
         profile.gestures.alt_disables_drag_carry = false;
         profile.gestures.structural_edge_delete_detaches_branch = true;
+        profile.connection.node_connect_handle_role_policy =
+            NodeConnectHandleRolePolicy::AvoidBranchAxes;
+        profile.connection.node_connect_handle_visibility =
+            NodeConnectHandleVisibility::NearestSideOnHover;
         profile.drop.merge_mode = DropMergeMode::Disabled;
         profile.drop.orientation = crate::BranchLayoutMode::Bilateral;
         profile.drop.emit_blank_canvas_drop_request = true;

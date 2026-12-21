@@ -78,8 +78,15 @@ impl<'a> NodeFacts<'a> {
             selectable: None,
             deletable: None,
             resizable: None,
+            connect_handle_sides: None,
             z_index: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn with_connect_handle_sides(mut self, sides: Option<crate::SideMask>) -> Self {
+        self.connect_handle_sides = sides;
+        self
     }
 }
 
@@ -185,6 +192,7 @@ pub(super) fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
         selectable: node.selectable,
         deletable: node.deletable,
         resizable: node.resizable,
+        connect_handle_sides: None,
         z_index: node.z_index,
     }
 }

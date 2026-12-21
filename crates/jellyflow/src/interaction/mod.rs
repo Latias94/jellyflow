@@ -250,6 +250,9 @@ pub(crate) struct CanvasController {
     hovered_chrome_cursor: Option<CursorHint>,
     hovered_edge: Option<EdgeId>,
     hovered_port: Option<PortId>,
+    hovered_pointer_pos: Option<ViewPoint>,
+    hovered_connect_side: Option<(NodeId, HandlePosition)>,
+    connect_side_changed: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -291,6 +294,9 @@ impl CanvasController {
             hovered_chrome_cursor: None,
             hovered_edge: None,
             hovered_port: None,
+            hovered_pointer_pos: None,
+            hovered_connect_side: None,
+            connect_side_changed: false,
         }
     }
 
@@ -464,10 +470,37 @@ impl CanvasController {
                             .hits_container_drag_handle(rect, pos, view.viewport)
                     })
             });
+        let prev_connect_side = self.hovered_connect_side;
+        self.hovered_pointer_pos = pos.is_finite().then_some(pos);
+        let next_connect_side = if self.profile.connection.show_node_connect_handles
+            && self.profile.connection.node_connect_handle_visibility
+                == crate::NodeConnectHandleVisibility::NearestSideOnHover
+        {
+            let selected = &view.selection().nodes;
+            let single_selected = selected.first().copied().filter(|_| selected.len() == 1);
+            let candidate = node.or(single_selected);
+            candidate.and_then(|cid| {
+                crate::scene::nearest_connect_handle_side(
+                    view,
+                    source,
+                    &policy,
+                    &self.profile,
+                    cid,
+                    pos,
+                )
+                .map(|side| (cid, side))
+            })
+        } else {
+            None
+        };
+        let connect_side_changed = prev_connect_side != next_connect_side;
+        self.hovered_connect_side = next_connect_side;
+        self.connect_side_changed |= connect_side_changed;
         let chrome_changed = self.hovered_part != Some(part)
             || self.hovered_target != target
             || self.hovered_backdrop_interior != interior
-            || self.hovered_chrome_cursor != chrome_cursor;
+            || self.hovered_chrome_cursor != chrome_cursor
+            || connect_side_changed;
         let changed = self.set_hover(target, node, edge, port);
         self.hovered_part = Some(part);
         self.hovered_backdrop_interior = interior;
@@ -478,6 +511,10 @@ impl CanvasController {
         }
     }
 
+    pub(crate) fn take_connect_side_changed(&mut self) -> bool {
+        std::mem::take(&mut self.connect_side_changed)
+    }
+
     pub(crate) fn hovered_structural_branch(&self) -> Option<NodeId> {
         match self.hovered_target {
             HitTarget::StructuralBranch(child) => Some(child),
@@ -486,6 +523,10 @@ impl CanvasController {
     }
 
     fn clear_hover(&mut self) -> bool {
+        self.hovered_pointer_pos = None;
+        if self.hovered_connect_side.take().is_some() {
+            self.connect_side_changed = true;
+        }
         self.set_hover(HitTarget::Background, None, None, None)
     }
 
@@ -829,6 +870,7 @@ impl CanvasController {
                 }
                 _ => None,
             },
+            pointer_view_pos: self.hovered_pointer_pos,
             cursor: self.cursor_hint(),
             ..InteractionPresentation::default()
         };

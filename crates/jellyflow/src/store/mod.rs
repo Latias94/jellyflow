@@ -92,6 +92,7 @@ pub struct NodeFacts<'a> {
     pub selectable: Option<bool>,
     pub deletable: Option<bool>,
     pub resizable: Option<bool>,
+    pub connect_handle_sides: Option<crate::SideMask>,
     pub z_index: i32,
 }
 

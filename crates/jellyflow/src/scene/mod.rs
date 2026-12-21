@@ -19,11 +19,11 @@ pub(crate) use frame::minimap_panel;
 pub use frame::{
     FramePlan, MountPlan, NodeMeasurement, PortMeasurement, resolve_minimap_panel_rect,
 };
-pub(crate) use hit::project_rect;
 pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
     NodeConnectHandleItem, OverlayId,
 };
+pub(crate) use hit::{nearest_connect_handle_side, project_rect};
 pub use items::{
     BendHandleItem, CanvasHitTarget, CanvasPaintLayer, EdgeLabelItem, EdgePaintItem, EdgePaintPlan,
     EdgePathRef, ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem,

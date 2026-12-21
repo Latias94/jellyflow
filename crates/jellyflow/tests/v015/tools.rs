@@ -383,3 +383,139 @@ fn external_editor_yields_canvas_keys_and_paste_while_camera_gestures_stay_live(
         CustomPointerPhase::Down
     );
 }
+
+#[test]
+fn connect_handle_role_policy_avoids_branch_axes_and_keeps_free_cards_symmetric() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1, 200.0, 200.0));
+    let right_child = graph.add_node(
+        card(2, 420.0, 200.0)
+            .with_branch_parent(root, 0)
+            .with_branch_side(BranchSide::Right),
+    );
+    let left_child = graph.add_node(
+        card(3, -20.0, 200.0)
+            .with_branch_parent(root, 1)
+            .with_branch_side(BranchSide::Left),
+    );
+    let free_card = graph.add_node(card(4, 200.0, 400.0));
+    let store = GraphStore::new(graph);
+
+    let mut profile = CanvasProfile::mindmap();
+    profile.connection.node_connect_handle_visibility =
+        NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut engine = CanvasEngine::new(profile);
+
+    // Free card keeps all 4 sides under AvoidBranchAxes.
+    engine.select_node(&store, Some(free_card));
+    let sides: Vec<_> = frame(&mut engine, &store)
+        .connect_handles
+        .iter()
+        .map(|h| h.side)
+        .collect();
+    assert_eq!(
+        sides,
+        vec![
+            HandlePosition::Top,
+            HandlePosition::Right,
+            HandlePosition::Bottom,
+            HandlePosition::Left,
+        ]
+    );
+
+    // Bilateral mindmap root omits Left/Right growth axes, keeping Top/Bottom.
+    engine.select_node(&store, Some(root));
+    let root_sides: Vec<_> = frame(&mut engine, &store)
+        .connect_handles
+        .iter()
+        .map(|h| h.side)
+        .collect();
+    assert_eq!(
+        root_sides,
+        vec![HandlePosition::Top, HandlePosition::Bottom]
+    );
+
+    // Right and left branch children omit incoming parent side AND outward growth side.
+    for child in [right_child, left_child] {
+        engine.select_node(&store, Some(child));
+        let child_sides: Vec<_> = frame(&mut engine, &store)
+            .connect_handles
+            .iter()
+            .map(|h| h.side)
+            .collect();
+        assert_eq!(
+            child_sides,
+            vec![HandlePosition::Top, HandlePosition::Bottom]
+        );
+    }
+
+    // FreeNodesOnly hides handles on branch nodes while keeping free cards interactive.
+    profile.connection.node_connect_handle_role_policy = NodeConnectHandleRolePolicy::FreeNodesOnly;
+    engine.set_profile(profile);
+    engine.select_node(&store, Some(right_child));
+    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    engine.select_node(&store, Some(free_card));
+    assert_eq!(frame(&mut engine, &store).connect_handles.len(), 4);
+}
+
+#[test]
+fn connect_handle_visibility_modes_support_selected_only_and_nearest_side_proximity() {
+    let mut graph: Graph = Graph::new();
+    let card_a = graph.add_node(card(1, 200.0, 200.0));
+    let _card_b = graph.add_node(card(2, 460.0, 200.0));
+    let mut store = GraphStore::new(graph);
+
+    // SelectedOnly ignores hover on unselected card_b.
+    let mut profile = CanvasProfile::spatial_hypertext();
+    profile.connection.node_connect_handle_visibility = NodeConnectHandleVisibility::SelectedOnly;
+    let mut engine = CanvasEngine::new(profile);
+    frame(&mut engine, &store);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(510.0, 230.0, 1.0)),
+    );
+    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    engine.select_node(&store, Some(card_a));
+    assert_eq!(frame(&mut engine, &store).connect_handles.len(), 4);
+
+    // NearestSideOnHover illuminates only the single closest eligible side and updates on move.
+    profile.connection.node_connect_handle_visibility =
+        NodeConnectHandleVisibility::NearestSideOnHover;
+    engine.set_profile(profile);
+    send(&mut engine, &mut store, CanvasInput::PointerLeave);
+    engine.select_node(&store, Some(card_a));
+    // No pointer over the canvas -> zero visual noise.
+    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+
+    // Hover near top edge of card_a (200..300, 200..260).
+    let near_top = send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(250.0, 204.0, 2.0)),
+    );
+    assert!(near_top.redraw);
+    let handles = frame(&mut engine, &store).connect_handles;
+    assert_eq!(handles.len(), 1);
+    assert_eq!(handles[0].node, card_a);
+    assert_eq!(handles[0].side, HandlePosition::Top);
+
+    // Move near right edge of the same card_a -> switches cleanly to Right and requests redraw.
+    let near_right = send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(296.0, 230.0, 2.1)),
+    );
+    assert!(near_right.redraw);
+    let handles = frame(&mut engine, &store).connect_handles;
+    assert_eq!(handles.len(), 1);
+    assert_eq!(handles[0].side, HandlePosition::Right);
+
+    // Moving far away clears the proximity handle.
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(10.0, 10.0, 2.2)),
+    );
+    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+}
