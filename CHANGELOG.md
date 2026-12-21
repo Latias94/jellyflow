@@ -4,6 +4,64 @@ All notable changes to Jellyflow are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Major multi-paradigm expansion, first-class mindmap & timeline engines, lazy edge routing, fluid spatial interaction primitives, and a full-workspace architectural modularization across all 6 crates (`jellyflow`, `jellyflow-layout`, `jellyflow-mindmap`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`) and all flagship studios.
+
+![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
+
+![Jellyflow Mindmap Styles — Organic Underline, Balanced Rainbow, Radial Bloom, and Midnight Dark](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/mindmap-styles.png)
+
+![Jellyflow Spatial Interaction and Layout Primitives — Timeline Swimlane Solver, AttachToEdge WGPU Preview, Unlabeled Edge Notes, and WrapSelection with LocalSlackFirst Reflow](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/interaction-primitives.png)
+
+### Breaking Changes
+- **Atomic drop handler & derived structural connector contracts (`jellyflow`, all adapters)**:
+  - Replaced legacy drop hooks and placeholder `EdgeId`s with single-transaction `DropHandler` + `DropCommitOutcome` (`Applied`, `Rejected`, `Unhandled`) and `ViewEdgeId::{Authored(EdgeId), Structural(NodeId)}` under `StructuralConnectorMode::DerivedFromBranchHierarchy` (ADR-0005).
+- **Unified `CanvasPaintLayer` & `GraphSource::for_each_port` (`jellyflow`, `jellyflow-layout`, all adapters)**:
+  - Standardized custom world-space layer hooks on `jellyflow::CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}` across both GPUI and `egui` adapters.
+  - Replaced `jellyflow-layout::LayoutPortSource` with `GraphSource::for_each_port` (shipping a default per-node fallback alongside fast bulk overrides on `Graph`, `GraphStore`, and `TransactionSource`).
+
+### Added
+- **New `jellyflow-mindmap` crate (`crates/jellyflow-mindmap`)**:
+  - Headless, synchronous, `#![forbid(unsafe_code)]`, `wasm32`-ready ordered forest editing engine with `MindmapCommand`, `MindmapPolicy`, `PendingNodeSpec`, `plan_mindmap_command`, `apply_mindmap_command`, synchronous `plan_ghost_slot` / `handle_mindmap_drop`, and `BranchSummary` curly summary brackets (`add_summary_from_selection[_with_spec]`).
+  - Added pure-data `MindmapTheme` presets (Study Cards, Organic Underline, Balanced Rainbow, Radial Bloom, Org Chart, Midnight Dark), `BranchPaletteCache` keyed on `(DocumentKey, topology_rev)`, `sync_fold_compaction`, `reveal_node_compacted`, and `RevealReturnStack`.
+  - Added `MindmapCommand::WrapSelection` to group freeform or mixed-selection cards into a structured branch in one atomic Undo step while keeping unselected freeform cards at `0.0 px` displacement.
+  - Added `ReflowAnchorPolicy::{Auto, KeepRoot, KeepEditedNode, LocalSlackFirst}`, `ReflowScopePolicy`, and `MindmapPlan::reflow_impact` so height edits and single-card `InsertSibling` / `InsertChild` absorb into local contour slack without shifting unrelated subtrees.
+- **First-class `Timeline` / Swimlane layout & `Shoal 0.13.1` (`jellyflow-layout`)**:
+  - Added `LayoutAlgorithm::Timeline(TimelineOptions)` and `LayoutRequest::timeline(...)` available in every build (`--no-default-features` & `wasm32`, zero new dependencies): horizontal or vertical axes (`TimelineAxis`), `TimelineScale::{Linear, Compressed}`, `TimelinePosition::{Point, Span, Undated}`, deterministic collision-free per-lane sub-track packing, separated undated bucket, bounded dense lanes (up to `65,536`), `LayoutResult::timeline_bands()`, and `compute_timeline_bands`.
+  - Upgraded `merman-layout-shoal`, `dugong`, and `manatee` to `0.13.1` with native `edge_label_sizes` / `label_center` clearance routing, plus `O(N)` mixed-mode `FlexTree` (`Right`, `Left`, `Bilateral`, `TopDown`, `BottomUp`, `IndentOutline`) and radial summary packing.
+- **Unrestricted visual styling freedom (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Added `EdgeRoute::Arc` + `parallel_edge_spacing` fan-out, multi-anchor `Edge::extra_labels` with same-frame `with_label_knockout`, world-space `CanvasPaintLayer` painters, live-morphing `RoundedHull` organic cluster contours, border-straddling `NodeAdornment`s with `hovered_adornment_slot` propagation, `BranchAttachment::{Center, Underline, Floating}`, `ForkSpine` shared branch trunks, and single-source `MarkerMetrics` / `MarkerPose` / `sample_polyline_marker_pose` (fixing curved arrowheads and inset `Circle` / `CircleOpen` / `Bar` markers).
+- **Fluid spatial interactions, `AttachToEdge`, `PeekReveal` & `CanvasPart` (`jellyflow`, all adapters)**:
+  - Added `EdgeDropMode::{Disabled, Splice, Attach, AttachOnLabelSpliceOnWire}` and `DropIntent::AttachToEdge { edge, label_slot, position }` with slot-targeted highlights and distinct attach badges in both GPUI and `egui`.
+  - Added ephemeral `PeekReveal` (`begin_peek_reveal`, `end_peek_reveal`, `commit_peek_reveal`, `is_peek_reveal_active`) isolated from `ViewportHistory` and preserving folds, focus, selection, and view-local layout overrides.
+  - Added truthful `RevealOutcome::{Unchanged, Revealed, Partial, Blocked, Stale}` with per-candidate free-rect zoom, stale-plan validation (`apply_reveal_checked`), and `RevealPlan::compose_two_phase`.
+  - Added atomic gesture ownership (`WheelSource`, `GesturePhase`, `PinchSample::with_pan_delta`, per-axis `InputContext`), `CanvasPart` / `HostPartId` / `HitDetail` / `HitPlan::pick_detail`, and configurable accessible hit targets (`ViewRect::expand_to_min_size`, `FrameHits::push_{label,adornment,host_part}_with_min_hit`, `CanvasAppearance::with_min_hit_size`).
+  - Added `TextDragPolicy::SelectWhenSelected` + `TextSelectionHost`, `ReadOnly<S>`, `EditSession<T>` draft conflict lifecycle, `ViewportSettleTracker`, camera preview-commit sessions, `ExternalDragSession<I>`, and `delegate_graph_source!` / `delegate_graph_command_target!` store macros.
+- **Multi-paradigm showcases (`examples/study-canvas`, `examples/egui-studio`, `examples/shader-graph`)**:
+  - Added five reference research workspaces (**Extraction Tree**, **Bidirectional Knowledge Graph**, **Argumentation Flow DAG**, **2×3 Literature Synthesis Matrix**, and **Swimlane Genealogy Timeline** powered by `jellyflow-layout::Timeline`) alongside the Mindmap Theme Studio, Study Studio (`WrapSelection`, `AttachToEdge` relation notes, `PeekReveal`, `min_hit`), and graph-driven WGSL PBR Shader Studio.
+
+### Performance
+- **Two-stage lazy edge routing (`jellyflow`)**: indexed edges via conservative coarse AABBs and resolved exact routes strictly on demand for visible, hovered, selected, or queried edges — cutting cold first-frame route solves on a 5,000-node / 9,850-edge graph from **9,850 → 119 (`-98.8%`, `~1.12 ms`)** with byte-identical visible geometry and decoupled `JELLYFLOW_ENFORCE_PERF_BUDGET=1` gating.
+- **Eliminated quadratic cliffs across core, layout & mindmap**:
+  - `LocalSlackFirst` reflows 4,095-node trees with slack in `0` unrelated node moves (`0.0 px` drift).
+  - Deduplicated repeated summary parity links (`FlexTree`), batched summary pruning & undo history on bulk reparent / `WrapSelection` (`Θ(N²) → O(N)`), batched compatible normal edges in `Shoal` (`Θ(E²) → O(E)`), switched unindexed container validation & `sync_fold_compaction` to single-pass snapshots with `WorkBudget` charging, added `CanvasEngine::replace_all_resting_overrides` reverse indexing, and deferred `document_sizes` cloning on metadata-only mindmap edits.
+
+### Changed
+- **Core consolidation & cross-adapter convergence**: sank unified `f64` Liang-Barsky clipping, `walk_visible_stroke_runs`, multi-segment ribbon joins, adaptive `GridOctave::axis_ticks`, `ForkWingAccumulator`, `EdgeVisualRole` / `resolve_edge_visual_state`, `EdgeStrokeInterval` / `resolve_edge_stroke_interval`, `NodeFacts::bounds_checked`, `BranchAttachment::applies_underline_at`, and `FramePlan` chrome/minimap layout into `crates/jellyflow` so GPUI, `gpui-kit`, and `egui` share one geometric source of truth.
+- **Full-workspace modularization (0 god production files)**: split all 15 oversized production files (`≥ 1,500 LOC`) into focused submodules across `jellyflow` (`routing/`, `model/`, `scene/`, `store/transaction/`), `jellyflow-layout` (`flextree/`), `jellyflow-mindmap` (`planner/`), `jellyflow-gpui` & `jellyflow-gpui-kit` (`shared/paint/`), `jellyflow-egui` (`canvas/`, `paint/`), `examples/study-canvas`, `examples/egui-studio`, and `examples/shader-graph` while preserving every public re-export and rustdoc symbol (`944` core workspace tests / `1,269` total tests passing).
+
+### Fixed
+- **Core engine & transaction invariants (`jellyflow`)**:
+  - Isolated late or cross-engine `MountPlan`s via unforgeable `FrameToken`s before syncing, fixed `RevealPlan` freshness checks across window/safe-inset/constraint/dynamic-layout changes, separated Wheel vs. Pinch ownership locks, honored `InputContext.over_occluder` during captured/external drags, protected `AttachToEdge` previews across label-republish gaps, hardened `ContextMenuRequest` per-`CanvasPart` validation, indexed distant measured ports, fixed hidden-summary `doc_hidden` incremental proxy sync, removed global `last_edge_query` leakage, made same-transaction summary edits & reparenting order-independent, pre-validated clipboard summaries before `cut_selection`, made coalesced payload edits unwind-safe, outward-rounded `PathBounds::finish`, switched marquee clipping to `f64`, added local curve refinement on flatten budget exhaustion, guarded `sample_polyline_marker_pose` against NaN/Inf, and made `emphasis_cache` lock poison-safe (`if let Ok(guard) = cache.read()` + `clear_poison()`).
+- **Layout & mindmap correctness (`jellyflow-layout`, `jellyflow-mindmap`)**:
+  - Bounded dense `Timeline` lane allocation (`≤ 65,536`) with fallible `try_reserve_exact` in both `prepare` and `finish`, verified post-`f32` card/tick/undated separation (including explicit `0.0` gap support), rejected dual-parent summaries cleanly via `LayoutError::InvalidOptions`, preserved out-of-scope summary wing constraints on scoped bilateral rebalances, preserved independent roots on anchored radial layouts, fixed `WrapSelection` multi-tree collision & `NodeExtent` validation, guarded `LocalSlackFirst` sibling order & fallback clearance with manual `branch_offset`, fixed `root_drop_position` non-zero `origin` & NaN guards, preserved resting overrides on cross-focus `reveal_node_compacted` failure without dropping in-flight `PendingFrame`s, and moved `draft` unit tests inside `src/draft/tests.rs` to eliminate cross-directory `#[path]` packaging escapes.
+- **Adapter parity & showcase UX (`jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`, `examples/`)**:
+  - Fixed GPUI discrete mouse-wheel `TouchPhase::Moved` ownership leaks, `ScrollSource::Touch` detection, off-canvas `min_hit` clipping, and static-edge implicit dash synthesis; fixed `egui` modifier-wheel (`Ctrl+wheel`) Pinch ownership leaks, overlay stacking priority, animated edge hover action midpoint tracking, `marker_scale` validation parity, and external-drag cleanup on tool/focus changes.
+  - Fixed `Shader Graph` empty-selection Dissolve, delayed `settle_initial_state` history wiping, Undo-boundary parameter coalescing, and Float muted-node bypass parity; fixed `Study` root `StudyPresentation` delete/cut/merge protection, same-frame `Delete` + `Undo` ordering, same-frame IME `Commit` + `Preedit` draft recovery, edge-attached annotation migration across card/topic merges & source reconnects, and `Suspended` draft preservation on external Escape.
+
+---
+
 ## [0.12.0] - 2026-12-19
 
 Major visual-craft, safe-area camera, and customizability release across `jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui` — bringing first-class 4-side safe-area insets & HUD occluders, interruptible spring & pan-inertia camera physics, fully styled native minimaps with exposed bounds, tapered/halo/round-cap edges with dynamic markers, multi-tier canvas backgrounds with vignette, and configurable chrome micro-interactions.
@@ -290,6 +348,7 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.12.0...HEAD
 [0.12.0]: https://github.com/Latias94/jellyflow/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/Latias94/jellyflow/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Latias94/jellyflow/compare/v0.10.0...v0.11.0
