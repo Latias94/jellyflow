@@ -145,12 +145,12 @@ impl GroupResizeState {
         let min = min_resize_size(settings);
         let mut minimum = CanvasSize::new(1.0, 1.0);
         for node in self.members.values().filter(|member| member.resizable) {
-            minimum.width = minimum
-                .width
-                .max(min.width / node.rect.size.width * initial.size.width);
-            minimum.height = minimum
-                .height
-                .max(min.height / node.rect.size.height * initial.size.height);
+            minimum.width = minimum.width.max(
+                min.width.min(node.rect.size.width) / node.rect.size.width * initial.size.width,
+            );
+            minimum.height = minimum.height.max(
+                min.height.min(node.rect.size.height) / node.rect.size.height * initial.size.height,
+            );
         }
         if sample.modifiers.alt {
             settings.alignment_snap_px = None;

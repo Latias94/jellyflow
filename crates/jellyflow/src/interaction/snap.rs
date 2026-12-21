@@ -300,19 +300,14 @@ fn spacing_snap(
     });
     let overlapping = neighbors
         .iter()
-        .copied()
-        .filter(|(_, rect)| {
-            let (_, _, top, bottom) = coordinates(*rect);
-            top < cross_far && bottom > cross_near
-        })
-        .collect::<Vec<_>>();
+        .map(|&(_, rect)| coordinates(rect))
+        .filter(|&(_, _, top, bottom)| top < cross_far && bottom > cross_near)
+        .map(|(start, end, _, _)| (start, end));
     let left = overlapping
-        .iter()
-        .rev()
-        .find(|(_, rect)| coordinates(*rect).1 <= near);
-    let right = overlapping
-        .iter()
-        .find(|(_, rect)| coordinates(*rect).0 >= far);
+        .clone()
+        .filter(|&(_, end)| end <= near)
+        .max_by(|candidate, other| candidate.1.total_cmp(&other.1));
+    let right = overlapping.clone().find(|&(start, _)| start >= far);
     let mut best: Option<(f32, SpacingGuide)> = None;
     let mut consider = |delta: f32, first, second, gap: f32| {
         if delta.is_finite()
@@ -326,32 +321,45 @@ fn spacing_snap(
             best = Some((delta, SpacingGuide::new(axis, first, second, gap)));
         }
     };
-    if let (Some((_, left)), Some((_, right))) = (left, right) {
-        let start = coordinates(*left).1;
-        let end = coordinates(*right).0;
+    if let (Some((_, start)), Some((end, _))) = (left, right) {
         let gap = (end - start - (far - near)) * 0.5;
         let delta = start + gap - near;
-        if ((near - start) - (end - far)).abs() <= tolerance {
-            consider(
-                delta,
-                span(start, near + delta),
-                span(far + delta, end),
-                gap,
-            );
+        consider(
+            delta,
+            span(start, near + delta),
+            span(far + delta, end),
+            gap,
+        );
+    }
+    let mut ranges: Vec<(f32, f32)> = Vec::new();
+    for (start, end) in overlapping {
+        if let Some(last) = ranges.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            ranges.push((start, end));
         }
     }
-    for pair in overlapping.windows(2) {
-        let (a, b) = (coordinates(pair[0].1), coordinates(pair[1].1));
-        let gap = b.0 - a.1;
-        if gap <= 0.0 {
-            continue;
-        }
-        if b.1 <= near {
-            let delta = b.1 + gap - near;
-            consider(delta, span(a.1, b.0), span(b.1, near + delta), gap);
-        } else if a.0 >= far {
-            let delta = a.0 - gap - far;
-            consider(delta, span(far + delta, a.0), span(a.1, b.0), gap);
+    for pair in ranges.windows(2) {
+        let (first, second) = (pair[0], pair[1]);
+        let gap = second.0 - first.1;
+        if second.1 <= near {
+            let delta = second.1 + gap - near;
+            consider(
+                delta,
+                span(first.1, second.0),
+                span(second.1, near + delta),
+                gap,
+            );
+        } else if first.0 >= far {
+            let delta = first.0 - gap - far;
+            consider(
+                delta,
+                span(far + delta, first.0),
+                span(first.1, second.0),
+                gap,
+            );
         }
     }
     best
@@ -717,4 +725,57 @@ fn best_axis_snap(
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_spacing_acquires_within_the_full_pointer_displacement_tolerance() {
+        for horizontal in [true, false] {
+            let rect = |start, length| {
+                if horizontal {
+                    CanvasRect::new(CanvasPoint::new(start, 0.0), CanvasSize::new(length, 20.0))
+                } else {
+                    CanvasRect::new(CanvasPoint::new(0.0, start), CanvasSize::new(20.0, length))
+                }
+            };
+            let mut neighbors = [
+                (NodeId::from_u64(1), rect(0.0, 40.0)),
+                (NodeId::from_u64(2), rect(160.0, 40.0)),
+            ];
+            let (delta, guide) =
+                spacing_snap(rect(77.0, 30.0), &mut neighbors, horizontal, 8.0).unwrap();
+            assert_eq!(delta, 8.0);
+            assert_eq!(guide.gap, 45.0);
+            assert!(spacing_snap(rect(76.0, 30.0), &mut neighbors, horizontal, 8.0).is_none());
+        }
+    }
+
+    #[test]
+    fn spacing_uses_outer_edges_of_overlapping_neighbors() {
+        let rect = |start, width| {
+            CanvasRect::new(CanvasPoint::new(start, 0.0), CanvasSize::new(width, 20.0))
+        };
+        let mut neighbors = [
+            (NodeId::from_u64(1), rect(0.0, 100.0)),
+            (NodeId::from_u64(2), rect(35.0, 30.0)),
+            (NodeId::from_u64(3), rect(180.0, 40.0)),
+        ];
+        let (delta, guide) = spacing_snap(rect(129.0, 30.0), &mut neighbors, true, 6.0).unwrap();
+        assert_eq!(delta, -4.0);
+        assert_eq!(guide.gap, 25.0);
+        assert_eq!(guide.span_a.0.x, 100.0);
+
+        neighbors[2].1 = rect(120.0, 30.0);
+        assert!(spacing_snap(rect(205.0, 30.0), &mut neighbors, true, 6.0).is_none());
+        let (delta, guide) = spacing_snap(rect(174.0, 30.0), &mut neighbors, true, 6.0).unwrap();
+        assert_eq!(delta, -4.0);
+        assert_eq!(guide.gap, 20.0);
+        assert_eq!(
+            guide.span_a,
+            (CanvasPoint::new(100.0, 10.0), CanvasPoint::new(120.0, 10.0))
+        );
+    }
 }

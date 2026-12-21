@@ -1,5 +1,7 @@
 //! Viewport-aware placement shared by native edge label renderers.
 
+use rustc_hash::FxHashSet;
+
 use crate::{HierarchicalSpatialIndex, ViewPoint, ViewRect, ViewSize, ViewportTransform};
 
 const LABEL_EDGE_MARGIN_PX: f32 = 4.0;
@@ -86,6 +88,8 @@ pub fn resolve_edge_label_rects(
         insert(&mut index, &mut occupied, rect);
     }
     let mut results = vec![None; candidates.len()];
+    let mut nearby = Vec::new();
+    let mut seen = FxHashSet::default();
     for pinned in [true, false] {
         for (slot, &candidate) in candidates
             .iter()
@@ -95,12 +99,10 @@ pub fn resolve_edge_label_rects(
             let rect = solve_label(viewport, candidate, |rect| {
                 let bounds = rect.to_canvas_rect(identity)?.expand(LABEL_GAP_PX)?;
                 let mut span = None;
-                let mut checked = 0;
-                let _ = index.any_in_rect(bounds, |key| {
+                index.query_rect_into(bounds, &mut nearby, &mut seen);
+                for &key in &nearby {
                     include_blocker(&mut span, rect, occupied[key], LABEL_GAP_PX);
-                    checked += 1;
-                    checked >= 1024
-                });
+                }
                 span
             });
             if let Some(rect) = rect {
@@ -115,7 +117,7 @@ pub fn resolve_edge_label_rects(
 fn solve_label(
     viewport: ViewRect,
     candidate: EdgeLabelCandidate,
-    blockers: impl Fn(ViewRect) -> Option<(f32, f32)>,
+    mut blockers: impl FnMut(ViewRect) -> Option<(f32, f32)>,
 ) -> Option<ViewRect> {
     let EdgeLabelCandidate {
         center,
@@ -144,7 +146,7 @@ fn solve_label(
     if pinned {
         return Some(initial);
     }
-    let blocked = |rect: ViewRect| {
+    let mut blocked = |rect: ViewRect| {
         let mut span = blockers(rect);
         if let Some((point, clearance)) = bend_handle.filter(|(point, _)| point.is_finite()) {
             let gap = if clearance.is_finite() {
@@ -152,12 +154,14 @@ fn solve_label(
             } else {
                 0.0
             };
+            let top = point.y - gap;
+            let bottom = point.y + gap;
             if point.x >= rect.left() - gap
                 && point.x <= rect.right() + gap
-                && point.y > rect.top() - gap
-                && point.y < rect.bottom() + gap
+                && rect.top() < bottom
+                && rect.bottom() > top
             {
-                extend_span(&mut span, point.y - gap, point.y + gap);
+                extend_span(&mut span, top, bottom);
             }
         }
         span
@@ -167,8 +171,18 @@ fn solve_label(
     };
     let mut best: Option<(f32, ViewRect)> = None;
     for up in [true, false] {
-        let mut y = if up { top - size.height } else { bottom };
+        let (mut top, mut bottom) = (top, bottom);
         for _ in 0..MAX_SEARCH_STEPS {
+            let mut y = if up { top - size.height } else { bottom };
+            if up {
+                while y.is_finite() && y + size.height > top {
+                    y = y.next_down();
+                }
+            } else {
+                while y.is_finite() && y < bottom {
+                    y = y.next_up();
+                }
+            }
             if y < min_y || y > max_y || !y.is_finite() {
                 break;
             }
@@ -176,7 +190,7 @@ fn solve_label(
             if !rect.is_positive_finite() {
                 break;
             }
-            let Some((top, bottom)) = blocked(rect) else {
+            let Some(next_span) = blocked(rect) else {
                 let displacement = (rect.top() - initial.top()).abs();
                 let better = best
                     .as_ref()
@@ -186,11 +200,7 @@ fn solve_label(
                 }
                 break;
             };
-            let next = if up { top - size.height } else { bottom };
-            if next == y {
-                break;
-            }
-            y = next;
+            (top, bottom) = next_span;
         }
     }
     Some(best.map_or(initial, |(_, rect)| rect))
@@ -216,6 +226,75 @@ fn extend_span(span: &mut Option<(f32, f32)>, top: f32, bottom: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_lifts_past_a_blocker_when_subtraction_rounds_up() {
+        let viewport = ViewRect::new(ViewPoint::default(), ViewSize::new(100.0, 75.0));
+        let size = ViewSize::new(20.0, 9.4);
+        let obstacle = ViewRect::new(ViewPoint::new(40.0, 60.2), ViewSize::new(20.0, 10.0));
+        let top = obstacle.top() - LABEL_GAP_PX;
+        let rounded_y = top - size.height;
+        assert!(rounded_y + size.height > top);
+        let rect = resolve_edge_label_rect(
+            ViewPoint::new(50.0, 60.0),
+            size,
+            viewport,
+            None,
+            &[obstacle],
+        )
+        .unwrap();
+        assert_eq!(rect.top(), rounded_y.next_down());
+        assert!(rect.bottom() <= top);
+    }
+
+    #[test]
+    fn bend_handle_clearance_uses_the_same_rounded_boundaries_in_both_directions() {
+        for (point_y, clearance, label_height, viewport_height, up) in [
+            (26.0, 1.1, 8.7, 38.0, true),
+            (24.4, 4.2, 8.0, 38.0, true),
+            (10.1, 6.2, 18.0, 80.0, false),
+        ] {
+            let viewport =
+                ViewRect::new(ViewPoint::default(), ViewSize::new(100.0, viewport_height));
+            let handle = ViewPoint::new(50.0, point_y);
+            let rect = resolve_edge_label_rect(
+                handle,
+                ViewSize::new(20.0, label_height),
+                viewport,
+                Some((handle, clearance)),
+                &[],
+            )
+            .unwrap();
+            if up {
+                assert!(rect.bottom() <= point_y - clearance, "{rect:?}");
+            } else {
+                assert_eq!(rect.top(), point_y + clearance);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dense_spatial_cell_keeps_the_intersecting_blocker() {
+        let viewport = ViewRect::new(ViewPoint::default(), ViewSize::new(500.0, 500.0));
+        let blockers = (0..1024).map(|index| {
+            ViewRect::new(
+                ViewPoint::new(
+                    30.0 + (index % 32) as f32 * 2.0,
+                    100.0 + (index / 32) as f32 * 2.0,
+                ),
+                ViewSize::new(1.0, 1.0),
+            )
+        });
+        let card = ViewRect::new(ViewPoint::new(195.0, 95.0), ViewSize::new(20.0, 10.0));
+        let obstacles: Vec<_> = blockers.chain([card]).collect();
+        let candidate =
+            EdgeLabelCandidate::new(ViewPoint::new(200.0, 100.0), ViewSize::new(20.0, 12.0));
+        let rect = resolve_edge_label_rects(viewport, &[candidate], &obstacles)[0].unwrap();
+        assert!(
+            rect.bottom() <= card.top() - LABEL_GAP_PX
+                || rect.top() >= card.bottom() + LABEL_GAP_PX
+        );
+    }
 
     #[test]
     fn flips_below_bend_handle_near_top_and_stacks_sibling_labels() {

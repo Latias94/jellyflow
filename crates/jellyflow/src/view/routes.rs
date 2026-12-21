@@ -12,7 +12,7 @@ use crate::routing::{
 };
 use crate::store::{EdgeFacts, GraphSource};
 
-use super::derived_routes::RouteEndpoints;
+use super::derived_routes::{RouteEndpoints, relative_port_offset};
 use super::{CachedEdgeRoute, CanvasView, EdgeRouteFingerprint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,6 +35,18 @@ impl ParallelAnchor {
 }
 
 pub(super) type ParallelPair = (ParallelAnchor, ParallelAnchor);
+
+pub(super) fn effective_route_anchor(
+    node: NodeId,
+    original: NodeId,
+    anchor: EdgeAnchor,
+) -> EdgeAnchor {
+    if node == original {
+        anchor
+    } else {
+        EdgeAnchor::Floating(FloatingStrategy::NearestSide)
+    }
+}
 
 /// Geometry changes can invalidate an already coarse-indexed edge again. Only drain
 /// these new invalidations before a query, never scan the offscreen backlog.
@@ -240,7 +252,7 @@ impl CanvasView {
             source,
             edge,
             Some(route_override),
-            true,
+            route_override == edge.route,
             |id| self.node_rect(source, id),
             |_| None,
         )
@@ -274,38 +286,21 @@ impl CanvasView {
         rect_for_node: impl Fn(NodeId) -> Option<CanvasRect>,
         delta_for_node: impl Fn(NodeId) -> Option<CanvasPoint>,
     ) -> Option<CachedEdgeRoute> {
-        let (eff_src, eff_dst, hidden) = self.resolve_effective_edge_endpoints(edge);
-        if hidden {
-            return None;
-        }
-        let eff_src = eff_src?;
-        let eff_dst = eff_dst?;
-        let proxied_src = eff_src != edge.source;
-        let proxied_dst = eff_dst != edge.target;
-        let proxied = proxied_src || proxied_dst;
+        let (eff_src, eff_dst) = self.resolve_effective_edge_endpoints(edge)?;
+        let proxied = eff_src != edge.source || eff_dst != edge.target;
 
         let src_rect = rect_for_node(eff_src)?;
         let dst_rect = rect_for_node(eff_dst)?;
 
-        let src_anchor_spec = if proxied_src {
-            EdgeAnchor::Floating(FloatingStrategy::NearestSide)
-        } else {
-            edge.source_anchor
-        };
-        let dst_anchor_spec = if proxied_dst {
-            EdgeAnchor::Floating(FloatingStrategy::NearestSide)
-        } else {
-            edge.target_anchor
-        };
+        let src_anchor_spec = effective_route_anchor(eff_src, edge.source, edge.source_anchor);
+        let dst_anchor_spec = effective_route_anchor(eff_dst, edge.target, edge.target_anchor);
 
-        let src_port_anchor = src_anchor_spec.port_id().and_then(|pid| {
-            self.port_geometry_for_rect(pid, eff_src, src_rect)
-                .map(|port| port.anchor)
-        });
-        let dst_port_anchor = dst_anchor_spec.port_id().and_then(|pid| {
-            self.port_geometry_for_rect(pid, eff_dst, dst_rect)
-                .map(|port| port.anchor)
-        });
+        let src_port = src_anchor_spec
+            .port_id()
+            .and_then(|pid| self.port_geometry_for_rect(pid, eff_src, src_rect));
+        let dst_port = dst_anchor_spec
+            .port_id()
+            .and_then(|pid| self.port_geometry_for_rect(pid, eff_dst, dst_rect));
 
         let src_fallback = src_anchor_spec
             .port_id()
@@ -320,14 +315,14 @@ impl CanvasView {
             src_rect,
             src_anchor_spec,
             dst_rect,
-            src_port_anchor,
+            src_port.map(|port| port.anchor),
             src_fallback,
         )?;
         let dst_ep = resolve_anchor_position(
             dst_rect,
             dst_anchor_spec,
             src_rect,
-            dst_port_anchor,
+            dst_port.map(|port| port.anchor),
             dst_fallback,
         )?;
 
@@ -355,7 +350,6 @@ impl CanvasView {
             .unwrap_or_default();
         let spacing = f64::from(self.parallel_edge_spacing);
         let derived = if allow_derived
-            && !proxied
             && self
                 .last_sync
                 .is_some_and(|(doc, _)| doc == source.document_key())
@@ -369,8 +363,21 @@ impl CanvasView {
                     dst_rect,
                     src_anchor: src_anchor_spec,
                     dst_anchor: dst_anchor_spec,
+                    src_port_offset: relative_port_offset(
+                        src_anchor_spec,
+                        src_rect,
+                        src_port,
+                        src_fallback,
+                    ),
+                    dst_port_offset: relative_port_offset(
+                        dst_anchor_spec,
+                        dst_rect,
+                        dst_port,
+                        dst_fallback,
+                    ),
+                    route,
                 },
-                !edge.waypoints.is_empty() || edge.route.center().is_some(),
+                !edge.waypoints.is_empty() || route.center().is_some(),
             )
         } else {
             None
@@ -541,12 +548,7 @@ impl CanvasView {
         if moving_nodes.is_empty() || (delta.x == 0.0 && delta.y == 0.0) || edge.hidden {
             return None;
         }
-        let (eff_src, eff_dst, hidden) = self.resolve_effective_edge_endpoints(edge);
-        if hidden {
-            return None;
-        }
-        let eff_src = eff_src?;
-        let eff_dst = eff_dst?;
+        let (eff_src, eff_dst) = self.resolve_effective_edge_endpoints(edge)?;
         let translation = |node| moving_nodes.contains(&node).then_some(delta);
         if !moving_nodes.contains(&eff_src)
             && !moving_nodes.contains(&eff_dst)
@@ -731,21 +733,14 @@ impl CanvasView {
     pub(crate) fn resolve_effective_edge_endpoints(
         &self,
         edge: &EdgeFacts<'_>,
-    ) -> (Option<NodeId>, Option<NodeId>, bool) {
+    ) -> Option<(NodeId, NodeId)> {
         if edge.hidden || self.suppresses(edge.kind) {
-            return (None, None, true);
+            return None;
         }
-        let Some(eff_src) = self.visible_endpoint_or_proxy(edge.source) else {
-            return (None, None, true);
-        };
-        let Some(eff_dst) = self.visible_endpoint_or_proxy(edge.target) else {
-            return (None, None, true);
-        };
-        // A collapsed edge between different cards has no visible span.
-        if eff_src == eff_dst && edge.source != edge.target {
-            return (None, None, true);
-        }
-        (Some(eff_src), Some(eff_dst), false)
+        let eff_src = self.visible_endpoint_or_proxy(edge.source)?;
+        let eff_dst = self.visible_endpoint_or_proxy(edge.target)?;
+        let proxied = eff_src != edge.source || eff_dst != edge.target;
+        (!(proxied && eff_src == eff_dst)).then_some((eff_src, eff_dst))
     }
 
     pub(super) fn edge_fingerprint<S: GraphSource + ?Sized>(
@@ -753,8 +748,7 @@ impl CanvasView {
         source: &S,
         edge: &EdgeFacts<'_>,
     ) -> EdgeRouteFingerprint {
-        let (effective_source, effective_target, hidden) =
-            self.resolve_effective_edge_endpoints(edge);
+        let endpoints = self.resolve_effective_edge_endpoints(edge);
         let port_side = |anchor: EdgeAnchor| {
             anchor
                 .port_id()
@@ -764,8 +758,8 @@ impl CanvasView {
         EdgeRouteFingerprint {
             source: edge.source,
             target: edge.target,
-            effective_source,
-            effective_target,
+            effective_source: endpoints.map(|(src, _)| src),
+            effective_target: endpoints.map(|(_, dst)| dst),
             source_anchor: edge.source_anchor,
             target_anchor: edge.target_anchor,
             route: edge.route,
@@ -774,7 +768,7 @@ impl CanvasView {
             extra_placements: edge.extra_labels.iter().map(|l| l.placement).collect(),
             waypoints: edge.waypoints.to_vec(),
             interaction_width: edge.interaction_width,
-            hidden,
+            hidden: endpoints.is_none(),
             src_port_side: port_side(edge.source_anchor),
             dst_port_side: port_side(edge.target_anchor),
         }

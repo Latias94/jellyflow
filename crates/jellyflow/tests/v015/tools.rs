@@ -82,6 +82,7 @@ fn custom_cancellation_delivers_one_terminal_on_every_takeover_path() {
         "profile",
         "reset",
         "external-editor",
+        "node-editor",
         "focus",
         "blur",
         "pointer",
@@ -90,7 +91,9 @@ fn custom_cancellation_delivers_one_terminal_on_every_takeover_path() {
         "invalid-release",
     ] {
         let mut engine = CanvasEngine::default();
-        let mut store = GraphStore::new(Graph::<(), (), ()>::new());
+        let mut graph: Graph = Graph::new();
+        let node = graph.add_node(card(1, 200.0, 250.0));
+        let mut store = GraphStore::new(graph);
         engine.set_tool_mode(ToolMode::Custom);
         let doc = store.document_key();
         let down = pointer(70.0, 85.0, 1.0);
@@ -129,6 +132,12 @@ fn custom_cancellation_delivers_one_terminal_on_every_takeover_path() {
                 engine.drain_pending_events()
             }
             "external-editor" => engine.set_external_text_editing(true).events,
+            "node-editor" => {
+                engine.set_editing_node(Some(node));
+                engine.set_editing_node(Some(node));
+                assert_eq!(engine.editing_node(), Some(node));
+                engine.drain_pending_events()
+            }
             "focus" => send(&mut engine, &mut store, CanvasInput::FocusLost).events,
             "blur" => send(&mut engine, &mut store, CanvasInput::WindowBlur).events,
             "pointer" => send(&mut engine, &mut store, CanvasInput::PointerCancel).events,
@@ -174,7 +183,7 @@ fn custom_cancellation_delivers_one_terminal_on_every_takeover_path() {
         );
         assert!(engine.captured_button().is_none(), "{abort}");
         let release = send(&mut engine, &mut store, CanvasInput::PointerUp(moved));
-        if matches!(abort, "document" | "reset") {
+        if matches!(abort, "document" | "reset" | "node-editor") {
             assert_eq!(release.capture, PointerCaptureEffect::Release, "{abort}");
         }
         assert!(custom_events(&release.events).is_empty(), "{abort}");
@@ -294,6 +303,7 @@ fn custom_preserves_minimap_context_menu_and_both_pan_bindings() {
         let effects = send(&mut engine, &mut store, CanvasInput::PointerMove(moved));
         assert!(custom_events(&effects.events).is_empty());
         assert_ne!(engine.viewport().pan, initial);
+        assert!(!engine.is_minimap_dragging());
         send(&mut engine, &mut store, CanvasInput::PointerUp(moved));
     }
 }
@@ -517,5 +527,167 @@ fn connect_handle_visibility_modes_support_selected_only_and_nearest_side_proxim
         &mut store,
         CanvasInput::PointerMove(pointer(10.0, 10.0, 2.2)),
     );
+    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+}
+
+#[test]
+fn mixed_branch_axes_reserve_the_incoming_axis_and_the_child_growth_side() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1, 100.0, 200.0).with_branch_layout(BranchLayoutMode::Right));
+    let vertical = graph.add_node(
+        card(2, 300.0, 200.0)
+            .with_branch_parent(root, 0)
+            .with_branch_layout(BranchLayoutMode::TopDown),
+    );
+    let leaf = graph.add_node(card(3, 300.0, 350.0).with_branch_parent(vertical, 0));
+    let store = GraphStore::new(graph);
+    for connectors in [
+        StructuralConnectorMode::ExplicitEdges,
+        StructuralConnectorMode::derived(EdgeRoute::orthogonal()),
+    ] {
+        let mut profile = CanvasProfile::mindmap();
+        profile.scene.structural_connectors = connectors;
+        profile.connection.node_connect_handle_visibility =
+            NodeConnectHandleVisibility::SelectedOnly;
+        let mut engine = CanvasEngine::new(profile);
+        engine.select_node(&store, Some(vertical));
+        let plan = frame(&mut engine, &store);
+        let [top] = plan.connect_handles.as_slice() else {
+            panic!(
+                "expected only the unoccupied top side: {:?}",
+                plan.connect_handles
+            );
+        };
+        assert_eq!(top.side, HandlePosition::Top);
+        engine.select_node(&store, Some(leaf));
+        let plan = frame(&mut engine, &store);
+        let sides = plan
+            .connect_handles
+            .iter()
+            .map(|handle| handle.side)
+            .collect::<Vec<_>>();
+        assert_eq!(sides, [HandlePosition::Right, HandlePosition::Left]);
+    }
+}
+
+#[test]
+fn pointer_leave_and_hidden_hover_owner_clear_selected_proximity_handles() {
+    let mut graph: Graph = Graph::new();
+    let selected = graph.add_node(card(1, 200.0, 200.0));
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::spatial_hypertext();
+    profile.connection.node_connect_handle_visibility =
+        NodeConnectHandleVisibility::NearestSideOnHover;
+    let mut engine = CanvasEngine::new(profile);
+    engine.select_node(&store, Some(selected));
+    frame(&mut engine, &store);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(250.0, 170.0, 1.0)),
+    );
+    assert_eq!(
+        engine.presentation(&store).hovered_target,
+        HitTarget::Background
+    );
+    assert_eq!(frame(&mut engine, &store).connect_handles.len(), 1);
+    let leave = send(&mut engine, &mut store, CanvasInput::PointerLeave);
+    assert!(leave.redraw);
+    assert!(leave.events.is_empty());
+    assert!(engine.presentation(&store).pointer_view_pos.is_none());
+    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(250.0, 204.0, 1.1)),
+    );
+    assert_eq!(engine.presentation(&store).hovered_node, Some(selected));
+    assert!(engine.set_view_node_hidden(&store, selected, true));
+    let pruned = engine.presentation(&store);
+    assert!(pruned.hovered_node.is_none());
+    assert!(pruned.pointer_view_pos.is_none());
+    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+}
+
+#[test]
+fn backdrop_hover_moves_the_selected_handle_and_preserves_native_hits() {
+    let mut graph: Graph = Graph::new();
+    let backdrop = graph.add_node(Node::container_frame(
+        "frame",
+        rect(100.0, 100.0, 260.0, 260.0),
+        (),
+    ));
+    let selected = graph.add_node(card(1, 200.0, 200.0));
+    let neighbor = graph.add_node(card(2, 450.0, 400.0));
+    let edge = graph.add_edge(
+        Edge::with_anchors(
+            selected,
+            EdgeAnchor::side(HandlePosition::Bottom),
+            neighbor,
+            EdgeAnchor::side(HandlePosition::Top),
+            (),
+        )
+        .with_label("native label"),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::spatial_hypertext();
+    profile.connection.node_connect_handle_visibility =
+        NodeConnectHandleVisibility::NearestSideOnHover;
+    let mut engine = CanvasEngine::new(profile);
+    engine.select_node(&store, Some(selected));
+    let mut plan = frame(&mut engine, &store);
+    let label = screen_rect(380.0, 100.0, 80.0, 20.0);
+    let mut hits = FrameHits::default();
+    hits.push_label(edge, 0, Some(label));
+    assert!(engine.publish_frame_hits(&mut plan, hits));
+    let scene = engine.view().scene_rev();
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(250.0, 170.0, 1.0)),
+    );
+    assert_eq!(engine.presentation(&store).hovered_node, Some(backdrop));
+    let side_change = send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(330.0, 230.0, 1.1)),
+    );
+    assert!(side_change.redraw);
+    assert!(side_change.events.is_empty(), "{:?}", side_change.events);
+    assert_eq!(engine.presentation(&store).hovered_node, Some(backdrop));
+    assert_eq!(engine.view().scene_rev(), scene);
+
+    let handle_x = 300.0 + profile.connection.node_connect_handle_offset_px;
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(handle_x, 230.0, 1.2)),
+    );
+    assert_eq!(
+        engine.presentation(&store).hovered_target,
+        HitTarget::Connect(selected, HandlePosition::Right)
+    );
+    assert_eq!(engine.edge_label_bounds(edge), Some(label));
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(330.0, 230.0, 1.3)),
+    );
+    let leave = send(&mut engine, &mut store, CanvasInput::PointerLeave);
+    assert!(leave.redraw);
+    assert!(engine.presentation(&store).pointer_view_pos.is_none());
+    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(330.0, 230.0, 1.4)),
+    );
+    assert_eq!(engine.presentation(&store).hovered_node, Some(backdrop));
+    assert!(engine.set_view_node_hidden(&store, selected, true));
+    let pruned = engine.presentation(&store);
+    assert_eq!(pruned.hovered_node, Some(backdrop));
+    assert!(pruned.pointer_view_pos.is_none());
     assert!(frame(&mut engine, &store).connect_handles.is_empty());
 }

@@ -1,12 +1,44 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{CanvasPoint, CanvasRect, EdgeAnchor, EdgeId, EdgeRoute, GraphId, GraphSource, NodeId};
+use crate::{
+    CanvasPoint, CanvasRect, EdgeAnchor, EdgeId, EdgeRoute, GraphId, GraphSource, HandlePosition,
+    NodeId, PortGeometry,
+};
 
+use super::geometry::{MEASURE_GEOMETRY_EPSILON, sizes_close};
+use super::routes::effective_route_anchor;
 use super::{CanvasView, EdgeRouteFingerprint};
 
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn derived_route_size_stamps_use_the_canonical_measurement_tolerance() {
+        let original = super::RouteEndpoints {
+            src_node: NodeId::from_u64(1),
+            dst_node: NodeId::from_u64(2),
+            src_rect: CanvasRect::new(CanvasPoint::default(), CanvasSize::new(100.0, 60.0)),
+            dst_rect: CanvasRect::new(CanvasPoint::new(400.0, 0.0), CanvasSize::new(100.0, 60.0)),
+            src_anchor: EdgeAnchor::side(HandlePosition::Right),
+            dst_anchor: EdgeAnchor::side(HandlePosition::Left),
+            src_port_offset: None,
+            dst_port_offset: None,
+            route: EdgeRoute::smooth_step(),
+        };
+        let mut noisy = original;
+        noisy.src_rect.size.width += super::MEASURE_GEOMETRY_EPSILON * 0.5;
+        noisy.dst_rect.size.height -= super::MEASURE_GEOMETRY_EPSILON * 0.5;
+        assert_eq!(
+            noisy.translation_since(original),
+            Some(CanvasPoint::default())
+        );
+        noisy.src_rect.size.width += super::MEASURE_GEOMETRY_EPSILON;
+        assert!(noisy.translation_since(original).is_none());
+        noisy.src_rect.size = original.src_rect.size;
+        noisy.dst_rect.size.height -= super::MEASURE_GEOMETRY_EPSILON;
+        assert!(noisy.translation_since(original).is_none());
+    }
 
     #[test]
     fn bending_preview_bypasses_derived_route_without_discarding_the_resting_stamp() {
@@ -90,6 +122,9 @@ pub(super) struct RouteEndpoints {
     pub(super) dst_rect: CanvasRect,
     pub(super) src_anchor: EdgeAnchor,
     pub(super) dst_anchor: EdgeAnchor,
+    pub(super) src_port_offset: Option<CanvasPoint>,
+    pub(super) dst_port_offset: Option<CanvasPoint>,
+    pub(super) route: EdgeRoute,
 }
 
 impl RouteEndpoints {
@@ -101,14 +136,47 @@ impl RouteEndpoints {
             || self.dst_node != old.dst_node
             || self.src_anchor != old.src_anchor
             || self.dst_anchor != old.dst_anchor
-            || self.src_rect.size != old.src_rect.size
-            || self.dst_rect.size != old.dst_rect.size
+            || self.src_port_offset != old.src_port_offset
+            || self.dst_port_offset != old.dst_port_offset
+            || self.route != old.route
+            || !sizes_close(
+                self.src_rect.size,
+                old.src_rect.size,
+                MEASURE_GEOMETRY_EPSILON,
+            )
+            || !sizes_close(
+                self.dst_rect.size,
+                old.dst_rect.size,
+                MEASURE_GEOMETRY_EPSILON,
+            )
         {
             return None;
         }
         let delta = self.src_rect.origin - old.src_rect.origin;
-        (delta.is_finite() && self.dst_rect.origin - old.dst_rect.origin == delta).then_some(delta)
+        let dst_delta = self.dst_rect.origin - old.dst_rect.origin;
+        let max_coord = [self.src_rect, self.dst_rect, old.src_rect, old.dst_rect]
+            .into_iter()
+            .map(|rect| rect.origin.x.abs().max(rect.origin.y.abs()))
+            .fold(0.0_f32, f32::max);
+        let tol = (1e-3_f32).max(8.0 * f32::EPSILON * max_coord);
+        (delta.is_finite()
+            && (dst_delta.x - delta.x).abs() <= tol
+            && (dst_delta.y - delta.y).abs() <= tol)
+            .then_some(delta)
     }
+}
+
+pub(super) fn relative_port_offset(
+    anchor: EdgeAnchor,
+    rect: CanvasRect,
+    measured: Option<PortGeometry>,
+    fallback: HandlePosition,
+) -> Option<CanvasPoint> {
+    anchor.port_id()?;
+    measured.map_or_else(
+        || CanvasRect::new(CanvasPoint::default(), rect.size).side_anchor(fallback, 0.5),
+        |port| port.rect_in_node.side_anchor(port.anchor.position, 0.5),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +224,7 @@ impl CanvasView {
             .into_iter()
             .filter_map(|route| {
                 let edge = self.edge_fingerprints.get(&route.edge)?;
-                let endpoints = self.resting_route_endpoints(edge, edge.source, edge.target)?;
+                let endpoints = self.resting_route_endpoints(edge)?;
                 if !EdgeRoute::polyline_rounded(route.border_radius).is_valid()
                     || route.points.iter().any(|pt| !pt.is_finite())
                     || route.label_center.is_some_and(|pt| !pt.is_finite())
@@ -219,19 +287,36 @@ impl CanvasView {
         })
     }
 
-    fn resting_route_endpoints(
-        &self,
-        fp: &EdgeRouteFingerprint,
-        src_node: NodeId,
-        dst_node: NodeId,
-    ) -> Option<RouteEndpoints> {
+    fn resting_route_endpoints(&self, fp: &EdgeRouteFingerprint) -> Option<RouteEndpoints> {
+        let (src_node, dst_node) = fp.effective_source.zip(fp.effective_target)?;
+        let src_rect = self.nodes.get(&src_node)?.rect;
+        let dst_rect = self.nodes.get(&dst_node)?.rect;
+        let src_anchor = effective_route_anchor(src_node, fp.source, fp.source_anchor);
+        let dst_anchor = effective_route_anchor(dst_node, fp.target, fp.target_anchor);
+        let measured = |anchor: EdgeAnchor, node| {
+            self.port_geometry(anchor.port_id()?)
+                .filter(|port| port.node == node)
+        };
         Some(RouteEndpoints {
             src_node,
             dst_node,
-            src_rect: self.nodes.get(&src_node)?.rect,
-            dst_rect: self.nodes.get(&dst_node)?.rect,
-            src_anchor: fp.source_anchor,
-            dst_anchor: fp.target_anchor,
+            src_rect,
+            dst_rect,
+            src_anchor,
+            dst_anchor,
+            src_port_offset: relative_port_offset(
+                src_anchor,
+                src_rect,
+                measured(src_anchor, src_node),
+                fp.src_port_side.unwrap_or(HandlePosition::Right),
+            ),
+            dst_port_offset: relative_port_offset(
+                dst_anchor,
+                dst_rect,
+                measured(dst_anchor, dst_node),
+                fp.dst_port_side.unwrap_or(HandlePosition::Left),
+            ),
+            route: fp.route,
         })
     }
 
@@ -240,8 +325,7 @@ impl CanvasView {
         edge: EdgeId,
         fp: &EdgeRouteFingerprint,
     ) -> Option<(&StampedDerivedRoute, CanvasPoint)> {
-        let endpoints =
-            self.resting_route_endpoints(fp, fp.effective_source?, fp.effective_target?)?;
+        let endpoints = self.resting_route_endpoints(fp)?;
         self.active_derived_route(
             edge,
             endpoints,
@@ -283,8 +367,11 @@ impl CanvasView {
                 self.edge_fingerprints
                     .get(id)
                     .and_then(|fp| {
-                        self.resting_route_endpoints(fp, fp.source, fp.target)?
-                            .translation_since(stamp.endpoints)
+                        let mut endpoints = self.resting_route_endpoints(fp)?;
+                        if !fp.waypoints.is_empty() || fp.route.center().is_some() {
+                            endpoints.route = stamp.endpoints.route;
+                        }
+                        endpoints.translation_since(stamp.endpoints)
                     })
                     .is_none()
             })

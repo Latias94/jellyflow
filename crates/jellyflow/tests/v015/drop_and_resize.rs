@@ -70,6 +70,50 @@ fn narrow_safe_pane_uses_the_same_clamped_badge_for_arming_hits_and_hysteresis()
 }
 
 #[test]
+fn changing_safe_insets_reclamps_a_stationary_drop_badge_on_the_next_frame() {
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(card(1, 180.0, 150.0));
+    let mut store = GraphStore::new(graph);
+    let mut profile = narrow_badge_profile();
+    profile.drop.merge_mode = DropMergeMode::AltOnly;
+    let mut engine = CanvasEngine::new(profile);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            sample: pointer(195.0, 180.0, 1.0),
+            payload_id: "fixture".into(),
+        }),
+    );
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Move(pointer(250.0, 180.0, 1.1))),
+    );
+    let before = engine.presentation(&store).drop_preview.unwrap();
+    assert_eq!(
+        before.intent,
+        DropIntent::AsChild {
+            parent,
+            side: BranchSide::Right
+        }
+    );
+    assert_eq!(before.badge_rect, Some(rect(216.0, 167.0, 80.0, 26.0)));
+
+    assert!(engine.set_safe_insets(ViewInsets::new(0.0, 520.0, 0.0, 160.0)));
+    let after = frame(&mut engine, &store)
+        .presentation
+        .drop_preview
+        .unwrap();
+    assert_eq!(after.intent, before.intent);
+    assert_eq!(after.badge_rect, Some(rect(196.0, 167.0, 80.0, 26.0)));
+    assert_eq!(
+        after.side_badges_iter().next().unwrap().rect,
+        after.badge_rect.unwrap()
+    );
+}
+
+#[test]
 fn clip_keeps_badge_geometry_and_remote_cards_do_not_become_boundary_targets() {
     let mut graph: Graph = Graph::new();
     graph.add_node(card(1, 180.0, 150.0));
@@ -326,6 +370,53 @@ fn group_resize_snaps_outer_edges_clamps_member_size_and_obeys_handle_setting() 
     engine.set_profile(profile);
     let locked = frame(&mut engine, &store);
     assert!(locked.group_resize_handles.is_empty() && locked.group_resize_bounds.is_none());
+}
+
+#[test]
+fn group_resize_starts_from_the_actual_size_of_compact_members() {
+    let mut graph: Graph = Graph::new();
+    let compact_size = CanvasSize::new(40.0, 24.0);
+    let compact = graph.add_node(
+        card(1, 100.0, 100.0)
+            .with_fixed_size(compact_size)
+            .with_resizable(true),
+    );
+    let regular = graph.add_node(card(2, 300.0, 200.0).with_resizable(true));
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.min_node_size = CanvasSize::new(80.0, 48.0);
+    profile.gestures.alignment_snap_px = None;
+    profile.gestures.grid_snap = None;
+    let mut engine = CanvasEngine::new(profile);
+    select(&mut engine, &store, [compact, regular]);
+    let before = frame(&mut engine, &store);
+    let bounds = before
+        .group_resize_bounds
+        .unwrap()
+        .to_canvas_rect(engine.viewport())
+        .unwrap();
+    let at = group_handle(&before, ResizeHandle::BottomRight);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown(pointer(at.x, at.y, 1.0)),
+    );
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(at.x + 8.0, at.y + 8.0, 1.1)),
+    );
+    let growth = engine.presentation(&store).group_resize.unwrap();
+    assert_eq!(growth.bounds.right(), bounds.right() + 8.0);
+    assert_eq!(growth.bounds.bottom(), bounds.bottom() + 8.0);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(pointer(at.x - 8.0, at.y - 8.0, 1.2)),
+    );
+    let shrink = engine.presentation(&store).group_resize.unwrap();
+    assert_eq!(shrink.bounds, bounds);
+    assert_eq!(shrink.nodes[&compact].size, compact_size);
 }
 
 #[test]

@@ -310,6 +310,7 @@ impl CanvasEngine {
         }
         self.controller.profile.camera.safe_insets = insets;
         self.occluder_rev = self.occluder_rev.wrapping_add(1);
+        self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
     }
@@ -474,6 +475,12 @@ impl CanvasEngine {
         self.pointer.map(HeldPointer::button)
     }
 
+    /// Whether the pointer is held down to drag the minimap.
+    #[must_use]
+    pub fn is_minimap_dragging(&self) -> bool {
+        matches!(self.pointer, Some(HeldPointer::MiniMap(_)))
+    }
+
     /// Whether a pointer is captured or a controller gesture is in progress.
     #[must_use]
     pub fn has_active_gesture(&self) -> bool {
@@ -502,7 +509,7 @@ impl CanvasEngine {
     pub fn is_viewport_moving(&self) -> bool {
         self.animator.is_active()
             || self.controller.is_panning()
-            || matches!(self.pointer, Some(HeldPointer::MiniMap(_)))
+            || self.is_minimap_dragging()
             || self
                 .last_sample
                 .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel))
@@ -565,6 +572,9 @@ impl CanvasEngine {
                 collapsed: self.view.is_collapsed(node),
             });
         if self.edit != next {
+            if next.is_some() && matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. })) {
+                self.cancel_gesture();
+            }
             self.edit = next;
             self.clicks.clear();
             self.hit_stamp = None;
