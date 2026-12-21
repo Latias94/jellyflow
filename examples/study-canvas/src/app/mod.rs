@@ -44,8 +44,9 @@ use jellyflow_gpui_kit::{
 };
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
 use jellyflow_mindmap::{
-    CollectorTarget, MindmapCommand, PendingNodeSpec, SiblingPosition, plan_ghost_slot,
-    plan_mindmap_command, sync_fold_compaction,
+    CollectorTarget, CompactionOptions, MindmapCommand, PendingNodeSpec, SiblingPosition,
+    plan_ghost_slot, plan_mindmap_command, reveal_node_compacted_with_options,
+    sync_and_animate_from_snapshot, sync_fold_compaction,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -58,7 +59,11 @@ use crate::model::{
     node_style,
 };
 use crate::model::{Occurrences, PendingExcerpt};
-use crate::workspaces::{Research, RevealHistory, WorkspaceKind, reveal_with_layout, tabular};
+use crate::workspaces::{
+    Research, RevealHistory, WorkspaceKind, begin_peek_with_layout, end_peek_with_layout,
+    peek_options, tabular,
+};
+#[cfg(test)]
 use jellyflow::RevealOptions;
 use search::CardSearch;
 use std::collections::BTreeMap;

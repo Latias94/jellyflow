@@ -177,6 +177,10 @@ impl ShaderGraphWorkspace {
 
         div()
             .id("quick-add-popup")
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.dismiss_quick_add(window, cx);
+            }))
             .track_focus(&self.quick_add_focus)
             .on_key_down(cx.listener(Self::handle_quick_add_key_down))
             .absolute()

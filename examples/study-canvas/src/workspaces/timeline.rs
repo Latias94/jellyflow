@@ -1,7 +1,7 @@
 //! Horizontal tracks share one year axis. The epoch grid is a world layer,
 //! independent of citation routing and the cards' container membership.
 use super::*;
-use jellyflow::{CanvasEngine, ViewportTransform};
+use jellyflow::{CanvasEngine, EdgeAnchor, HandlePosition, ViewportTransform};
 use jellyflow_layout::{
     LayoutAlgorithm, LayoutScope, TimelineAxis, TimelineGeometry, TimelineItemSpec,
     TimelineOptions, TimelinePosition, TimelineScale,
@@ -20,23 +20,11 @@ pub(super) struct Axis {
     starts: [f32; ERAS.len()],
 }
 impl Axis {
-    fn new(geometry: TimelineGeometry, graph: &Document) -> Self {
-        let (left, right) = geometry.axis_bounds;
+    fn new(geometry: TimelineGeometry) -> Self {
         let starts = ERAS.map(|(year, _)| {
-            let i = geometry
-                .ticks
-                .partition_point(|&(date, _)| date < f64::from(year));
-            if i == 0 {
-                return left;
-            }
-            let next = geometry.ticks.get(i).map_or(right, |tick| tick.1);
-            let previous_end = graph
-                .nodes
-                .values()
-                .filter(|n| !n.is_container && n.pos.x < next)
-                .map(|n| bounds(n).right())
-                .fold(left, f32::max);
-            (previous_end + next) * 0.5
+            geometry
+                .divider_before_time(f64::from(year))
+                .expect("dated milestone columns")
         });
         Self { geometry, starts }
     }
@@ -48,8 +36,10 @@ impl Axis {
     }
     pub(super) fn center(&self, i: usize) -> CanvasPoint {
         let lanes = &self.geometry.lanes;
+        let first = self.geometry.time_for_coord(self.starts[i]).unwrap();
+        let last = self.geometry.time_for_coord(self.end(i)).unwrap();
         CanvasPoint::new(
-            (self.starts[i] + self.end(i)) * 0.5,
+            self.geometry.coord_for_time(first.midpoint(last)).unwrap(),
             (lanes[0].rect.top() + lanes.last().unwrap().rect.bottom()) * 0.5,
         )
     }
@@ -254,7 +244,7 @@ pub(super) fn build() -> Scene {
     }
     let geometry = result.timeline.take().unwrap();
     let mut g = apply_layout(g, result, false);
-    let axis = Axis::new(geometry, &g);
+    let axis = Axis::new(geometry);
     for (a, b, label, progress, normal, dashed) in [
         (word, glove, "", 0.5, 0., false),
         (word, seq, "pioneered", 0.30, -4., false),
@@ -280,20 +270,22 @@ pub(super) fn build() -> Scene {
         if !label.is_empty() {
             let curvature = match label {
                 "paradigm shift" => 0.34,
-                "pioneered" => 0.18,
-                "cited by 12k+" => 0.15,
+                "pioneered" | "cited by 12k+" => -0.14,
                 "derived from" => 0.14,
-                "alignment" => -0.16,
-                _ => -0.12,
+                _ => -0.16,
             };
-            edge = edge.with_route(EdgeRoute::Arc { curvature });
+            edge = edge.with_route(EdgeRoute::arc(curvature));
         }
-        if a == transformer && b == gpt {
+        if [(word, seq), (transformer, bert), (scale, chain)].contains(&(a, b)) {
+            // Cross the lane gutter and approach the next card through its top edge.
+            edge.source_anchor = EdgeAnchor::side_at(HandlePosition::Bottom, 0.82);
+            edge.target_anchor = EdgeAnchor::side_at(HandlePosition::Top, 0.24);
+        } else if a == transformer && b == gpt {
             // GPT shares BERT's year. Approach the lower track from the gutter.
-            edge.source_anchor = jellyflow::EdgeAnchor::side(jellyflow::HandlePosition::Bottom);
-            edge.target_anchor = jellyflow::EdgeAnchor::side(jellyflow::HandlePosition::Left);
+            edge.source_anchor = EdgeAnchor::side(HandlePosition::Bottom);
+            edge.target_anchor = EdgeAnchor::side(HandlePosition::Left);
         } else if b == reasoning && a == instruct {
-            edge.target_anchor = jellyflow::EdgeAnchor::side(jellyflow::HandlePosition::Top);
+            edge.target_anchor = EdgeAnchor::side(HandlePosition::Top);
         }
         edge.data.dashed = dashed;
         if !label.is_empty() {

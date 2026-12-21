@@ -1,4 +1,5 @@
 use super::*;
+use jellyflow_mindmap::reveal_node_compacted_with_options;
 
 impl Research {
     pub(super) fn sync_hud(&mut self, cx: &mut Context<Self>) {
@@ -41,9 +42,13 @@ impl Research {
         cx.notify();
     }
     pub(super) fn cancel_peek(&mut self, cx: &mut Context<Self>) {
-        if self.peek.take().is_some() {
-            self.canvas
-                .update(cx, |canvas, cx| canvas.end_peek_reveal(None, cx));
+        if self.peek.is_some()
+            && self.canvas.update(cx, |canvas, cx| {
+                end_peek_with_layout(canvas, &tree::policy(), tree::compaction(false), cx);
+                !canvas.is_peek_reveal_active()
+            })
+        {
+            self.peek = None;
             cx.notify();
         }
     }
@@ -62,30 +67,22 @@ impl Research {
             return;
         }
         let shown = self.canvas.update(cx, |canvas, cx| {
-            begin_peek_with_layout(canvas, id, cx, |engine, cx| {
-                let store = self.store.read(cx);
-                if jellyflow_mindmap::sync_fold_compaction(
-                    store,
-                    engine,
-                    &tree::policy(),
-                    &mut LayoutScratch::default(),
-                    false,
-                )
-                .is_err()
-                {
-                    return false;
-                }
-                tree::layout_expanded(store, engine);
-                true
-            })
+            begin_peek_with_layout(canvas, &tree::policy(), id, tree::compaction(false), cx)
         });
-        self.peek = shown.then_some(id);
-        cx.notify();
+        if shown {
+            self.peek = Some(id);
+            cx.notify();
+        } else {
+            self.cancel_peek(cx);
+        }
     }
 
     pub(super) fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
         if self.peek != Some(id) {
             self.cancel_peek(cx);
+            if self.peek.is_some() {
+                return;
+            }
         }
         let committing = self.peek.take().is_some();
         let restore = self.canvas.update(cx, |canvas, cx| {
@@ -93,15 +90,19 @@ impl Research {
             if committing && let Some(restore) = canvas.commit_peek_reveal(cx) {
                 return Some(restore);
             }
-            let store = self.store.read(cx);
-            reveal_with_layout(
-                store,
+            let (plan, _) = reveal_node_compacted_with_options(
+                self.store.read(cx),
                 &mut canvas.engine_mut(),
                 &tree::policy(),
+                &mut LayoutScratch::default(),
                 id,
-                RevealOptions::default(),
-                |engine| tree::layout_expanded(store, engine),
+                RevealOptions::default().with_restore_selection(true),
+                tree::compaction(false),
+                None,
             )
+            .ok()??;
+            cx.notify();
+            Some(plan.restore)
         });
         if let Some(restore) = restore {
             self.returns.push(restore, self.review);
@@ -181,9 +182,15 @@ impl Research {
             canvas.sync_now(cx);
             let store = self.store.read(cx);
             let mut engine = canvas.engine_mut();
-            let previous = self.returns.restore(store, &mut engine, &tree::policy())?;
-            tree::layout_expanded(store, &mut engine);
-            Some(previous.filter(|id| store.graph().nodes.contains_key(id)))
+            let previous = self.returns.restore(
+                store,
+                &mut engine,
+                &tree::policy(),
+                tree::compaction(false),
+            )?;
+            let previous = previous.filter(|id| store.graph().nodes.contains_key(id));
+            cx.notify();
+            Some(previous)
         });
         let Some(previous) = previous else {
             if self.active != 0 {

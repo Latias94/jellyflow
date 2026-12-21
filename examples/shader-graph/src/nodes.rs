@@ -316,7 +316,11 @@ fn render_reroute_knot(
     let any_valid = in_compat == Some(true) || out_compat == Some(true);
     let any_checked = in_compat.is_some() || out_compat.is_some();
     let dimmed = any_checked && !any_valid;
-    let glow = any_valid || ctx.item.selected || ctx.item.hovered;
+    let port_hovered = in_port
+        .into_iter()
+        .chain(out_port)
+        .any(|id| ctx.is_port_hovered(id));
+    let glow = any_valid || port_hovered || ctx.item.selected || ctx.item.hovered;
 
     let border_col = if glow {
         hsla(0.0, 0.0, 1.0, 0.96)
@@ -695,13 +699,11 @@ fn render_port_row(
         .is_some_and(|c| c.from.anchor == EdgeAnchor::Port(port_id));
     let is_valid_target = compat == Some(true);
     let is_invalid_target = compat == Some(false);
+    let hovered = ctx.is_port_hovered(port_id);
+    let highlighted = is_valid_target || is_origin || hovered;
 
-    let dot_d = if is_valid_target || is_origin {
-        12.5 * z
-    } else {
-        10.0 * z
-    };
-    let dot_border = if is_valid_target || is_origin {
+    let dot_d = if highlighted { 12.5 * z } else { 10.0 * z };
+    let dot_border = if highlighted {
         hsla(0.0, 0.0, 1.0, 0.98)
     } else {
         hsla(0.62, 0.22, 0.09, 0.95)
@@ -709,16 +711,26 @@ fn render_port_row(
     let socket = ctx.track_port(
         port_id,
         side,
+        // Keep the socket anchor and the label in place while the dot grows.
         div()
-            .w(px(dot_d))
-            .h(px(dot_d))
-            .rounded_full()
-            .bg(ty.color())
-            .border_2()
-            .border_color(dot_border),
+            .w(px(10.0 * z))
+            .h(px(10.0 * z))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(dot_d))
+                    .h(px(dot_d))
+                    .rounded_full()
+                    .bg(ty.color())
+                    .border_2()
+                    .border_color(dot_border),
+            ),
     );
 
-    let label_color = if is_valid_target {
+    let label_color = if is_valid_target || hovered {
         hsla(0.0, 0.0, 1.0, 1.0)
     } else {
         hsla(0.60, 0.12, 0.84, 0.94)

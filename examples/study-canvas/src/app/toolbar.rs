@@ -184,9 +184,7 @@ impl StudyCanvasWorkspace {
                                 } else {
                                     Some(this.active_node.unwrap_or(this.focus_demo_id))
                                 };
-                                this.canvas.update(cx, |c, cx| {
-                                    c.set_focus_root(next, true, window, cx);
-                                });
+                                this.focus_branch(next, window, cx);
                                 cx.notify();
                             }),
                         ),

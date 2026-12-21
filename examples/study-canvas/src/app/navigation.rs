@@ -67,21 +67,24 @@ impl StudyCanvasWorkspace {
         }
         let mode = self.layout.borrow().mode;
         let shown = self.canvas.update(cx, |canvas, cx| {
-            crate::workspaces::begin_peek_with_layout(canvas, node, cx, |engine, cx| {
-                if mode == ActiveLayout::ShoalDag {
-                    engine.clear_view_layout_overrides(None, false);
-                    true
-                } else {
-                    sync_fold_compaction(
-                        self.store.read(cx),
-                        engine,
-                        &mode.policy(),
-                        &mut LayoutScratch::default(),
-                        false,
+            if mode == ActiveLayout::ShoalDag {
+                canvas
+                    .begin_peek_reveal(
+                        jellyflow::RevealTarget::Node(node),
+                        peek_options(),
+                        None,
+                        cx,
                     )
-                    .is_ok()
-                }
-            })
+                    .is_some()
+            } else {
+                begin_peek_with_layout(
+                    canvas,
+                    &mode.policy(),
+                    node,
+                    CompactionOptions::new(false),
+                    cx,
+                )
+            }
         });
         if !shown {
             self.cancel_peek(cx);
@@ -99,13 +102,23 @@ impl StudyCanvasWorkspace {
     }
 
     pub(super) fn cancel_peek(&mut self, cx: &mut Context<Self>) {
+        if self.canvas.read(cx).is_peek_reveal_active() {
+            let mode = self.layout.borrow().mode;
+            let active = self.canvas.update(cx, |canvas, cx| {
+                if mode == ActiveLayout::ShoalDag {
+                    canvas.end_peek_reveal(None, cx);
+                } else {
+                    end_peek_with_layout(canvas, &mode.policy(), CompactionOptions::new(false), cx);
+                }
+                canvas.is_peek_reveal_active()
+            });
+            if active {
+                return;
+            }
+        }
         if let Some(peek) = self.peek.take() {
             self.revealed.set(peek.previous_reveal);
             cx.notify();
-        }
-        if self.canvas.read(cx).is_peek_reveal_active() {
-            self.canvas
-                .update(cx, |canvas, cx| canvas.end_peek_reveal(None, cx));
         }
     }
 
@@ -252,24 +265,34 @@ impl StudyCanvasWorkspace {
                 .update(cx, |canvas, cx| canvas.commit_peek_reveal(cx))
         } else {
             self.cancel_peek(cx);
+            if self.peek.is_some() {
+                return false;
+            }
             None
         };
         let restore = committed.or_else(|| {
             self.canvas.update(cx, |canvas, cx| {
                 canvas.sync_now(cx);
                 let mode = self.layout.borrow().mode;
-                reveal_with_layout(
-                    self.store.read(cx),
-                    &mut canvas.engine_mut(),
-                    &mode.policy(),
-                    node,
-                    RevealOptions::default().with_allow_exit_focus_root(true),
-                    |engine| {
-                        if mode == ActiveLayout::ShoalDag {
-                            engine.clear_view_layout_overrides(None, false);
-                        }
-                    },
-                )
+                let store = self.store.read(cx);
+                let mut engine = canvas.engine_mut();
+                let (plan, _) = if mode == ActiveLayout::ShoalDag {
+                    engine.reveal_node(store, node, peek_options(), None)
+                } else {
+                    reveal_node_compacted_with_options(
+                        store,
+                        &mut engine,
+                        &mode.policy(),
+                        &mut LayoutScratch::default(),
+                        node,
+                        peek_options(),
+                        CompactionOptions::new(false),
+                        None,
+                    )
+                    .ok()?
+                }?;
+                cx.notify();
+                Some(plan.restore)
             })
         });
         if let Some(restore) = restore {
@@ -306,11 +329,17 @@ impl StudyCanvasWorkspace {
             let mut engine = canvas.engine_mut();
             let before = engine.view().selection().clone();
             let mode = self.layout.borrow().mode;
-            let state = self.returns.restore(store, &mut engine, &mode.policy())?;
+            let state = self.returns.restore(
+                store,
+                &mut engine,
+                &mode.policy(),
+                CompactionOptions::new(false),
+            )?;
             if mode == ActiveLayout::ShoalDag {
                 engine.clear_view_layout_overrides(None, false);
             }
             self.active_node = state.restore_visible_selection(&mut engine, store, before);
+            cx.notify();
             Some(state)
         });
         let Some(state) = restored else { return false };

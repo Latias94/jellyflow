@@ -18,7 +18,8 @@ use gpui_kit::{
 };
 use jellyflow::{
     ApplyOutcome, CanvasInput, CanvasPoint, CanvasProfile, CanvasView, ChangeBatch, EdgePathAnchor,
-    InputContext, ModifiersState, PointerButton, PointerSample, ToolMode, ViewPoint, ViewSize,
+    InputContext, ModifiersState, PanInertia, PointerButton, PointerSample, ToolMode, ViewPoint,
+    ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasTheme, FlowCanvas, MiniMapNodeStyle, edge_hover_action_renderer,
@@ -116,6 +117,10 @@ impl ShaderGraphWorkspace {
             });
 
         let mut profile = CanvasProfile::shader_graph();
+        profile.camera = profile
+            .camera
+            .with_pan_inertia(PanInertia::crisp())
+            .with_wheel_zoom_smoothing(0.10);
         profile.bindings.context_menu = true;
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);
@@ -156,13 +161,25 @@ impl ShaderGraphWorkspace {
             .detach();
         cx.subscribe_in(&search_input, window, Self::on_search_input)
             .detach();
-        cx.subscribe_in(&rename_input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. })
-                && !this.rename_input.read(cx).is_composing()
-            {
-                this.finish_rename(RenameExit::Commit, window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } if !this.rename_input.read(cx).is_composing() => {
+                    this.finish_rename(RenameExit::Commit, window, cx);
+                }
+                InputEvent::Blur
+                    if !this
+                        .rename_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window) =>
+                {
+                    this.finish_rename(RenameExit::Suspend, window, cx);
+                }
+                _ => {}
+            },
+        )
         .detach();
         window.focus(&canvas.read(cx).focus_handle(cx), cx);
 

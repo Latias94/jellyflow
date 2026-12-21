@@ -77,6 +77,7 @@ impl ShaderGraphWorkspace {
         });
         if let Ok(true) = applied {
             self.status_banner = format!("Aligned {} selected nodes cleanly.", targets.len());
+            self.reconcile_document(cx);
             cx.notify();
         }
     }
@@ -114,6 +115,7 @@ impl ShaderGraphWorkspace {
         });
         if let Ok(true) = applied {
             self.status_banner = format!("Distributed {} selected nodes evenly.", targets.len());
+            self.reconcile_document(cx);
             cx.notify();
         }
     }
