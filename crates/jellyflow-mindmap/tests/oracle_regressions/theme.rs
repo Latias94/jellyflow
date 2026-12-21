@@ -1,6 +1,7 @@
 use super::*;
 use jellyflow_layout::{
-    LayoutAlgorithm, LayoutDirection, LayoutRequest, LayoutScope, RadialOptions, layout,
+    LayoutAlgorithm, LayoutBudget, LayoutDirection, LayoutRequest, LayoutScope, RadialOptions,
+    layout,
 };
 
 #[test]
@@ -13,11 +14,13 @@ fn radial_edit_and_fold_match_the_requested_solver() {
         card(5, 2, Auto),
     ]);
     let mut store = GraphStore::new(before.clone());
-    let mut options = RadialOptions::default().with_direction(LayoutDirection::TopToBottom);
-    let mut policy = MindmapPolicy::default().with_layout(MindmapLayout::Radial(options));
+    let mut policy = MindmapPolicy::default().with_layout(MindmapLayout::Radial(
+        MindmapRadialOptions::default().with_direction(LayoutDirection::TopToBottom),
+    ));
     policy.spacing.nodesep = 67.;
     policy.spacing.ranksep = 146.;
     policy.spacing.edgesep = 51.;
+    let mut options = RadialOptions::default().with_direction(LayoutDirection::TopToBottom);
     options.node_gap = 67.;
     options.rank_gap = 146.;
     options.component_gap = 51.;
@@ -311,8 +314,7 @@ fn radial_root_navigation_skips_hidden_siblings_in_the_requested_direction() {
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     assert!(view.set_view_node_hidden(&store, id(2), true));
-    let policy =
-        MindmapPolicy::default().with_layout(MindmapLayout::Radial(RadialOptions::default()));
+    let policy = MindmapPolicy::default().with_layout(MindmapLayout::Radial(Default::default()));
     let nav = |node, dir| navigate_branch(&store, &view, &policy, id(node), dir);
     assert_eq!(nav(1, ArrowDirection::Right), Some(id(3)));
     assert_eq!(nav(3, ArrowDirection::Left), Some(id(1)));
@@ -329,7 +331,7 @@ fn radial_ghost_slots_use_policy_spacing() {
     let mut view = CanvasView::new();
     view.sync_graph(&store);
     let mut policy =
-        MindmapPolicy::default().with_layout(MindmapLayout::Radial(RadialOptions::default()));
+        MindmapPolicy::default().with_layout(MindmapLayout::Radial(Default::default()));
     let preview = DropPreview::new(
         DropIntent::AsChild {
             parent: id(1),
@@ -358,6 +360,17 @@ fn radial_ghost_slots_use_policy_spacing() {
         let radius = |index: usize| (positions[index][&id(i)] - positions[index][&id(1)]).length();
         assert!(radius(1) > radius(0) + 150.);
     }
+    assert!(
+        plan_ghost_slot(
+            &store,
+            &view,
+            &policy.with_budget(LayoutBudget::steps(0)),
+            &preview,
+            &[id(3)],
+            &mut LayoutScratch::default(),
+        )
+        .is_none()
+    );
 }
 
 #[test]

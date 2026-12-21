@@ -131,19 +131,33 @@ where
             else {
                 return DropCommitOutcome::Rejected(jellyflow::StoreError::InvalidGeometry.into());
             };
-            if node.pos == CanvasPoint::default() || !rect.contains_point(node.pos) {
-                let card = node.sizing.resolve(
-                    geometry.node_sizes.get(&node.id).copied(),
-                    policy.default_card_size,
-                );
-                let x = card.width.min(rect.size.width);
-                let y = card.height.min(rect.size.height);
-                node.pos = rect.origin
-                    + CanvasPoint::new(
-                        (rect.size.width - x) * 0.5 + x * node.origin.0,
-                        (rect.size.height - y) * 0.5 + y * node.origin.1,
-                    );
+            let card = node.sizing.resolve(
+                geometry.node_sizes.get(&node.id).copied(),
+                policy.default_card_size,
+            );
+            if !card.is_positive_finite() {
+                return DropCommitOutcome::Rejected(jellyflow::StoreError::InvalidGeometry.into());
             }
+            let (origin_x, origin_y) = jellyflow::model::normalized_origin(node.origin);
+            let release = request
+                .drop_canvas_pos
+                .filter(|&pos| rect.contains_point(pos));
+            node.pos = CanvasPoint::new(
+                clamped_drop_axis(
+                    rect.left(),
+                    rect.size.width,
+                    card.width,
+                    origin_x,
+                    release.map(|p| p.x),
+                ),
+                clamped_drop_axis(
+                    rect.top(),
+                    rect.size.height,
+                    card.height,
+                    origin_y,
+                    release.map(|p| p.y),
+                ),
+            );
         }
         request.drag_roots = vec![node.id];
         request.drag_delta = CanvasPoint::default();
@@ -180,5 +194,27 @@ where
         Err(MindmapError::Store(e)) => DropCommitOutcome::Rejected(e.into()),
         Err(e) => DropCommitOutcome::Rejected(CommitError::Validation(e.to_string())),
         _ => DropCommitOutcome::Noop,
+    }
+}
+
+fn clamped_drop_axis(start: f32, span: f32, size: f32, origin: f32, release: Option<f32>) -> f32 {
+    let card = f64::from(size.min(span));
+    let min = f64::from(start) + card * f64::from(origin);
+    let max = min + (f64::from(span) - card);
+    let anchor = release.map_or(min.midpoint(max), |pos| f64::from(pos).clamp(min, max));
+    let rounded = anchor as f32;
+    // At a clamped edge, round into the available band when it contains a
+    // representable anchor. The final rectangle check runs after frame fitting.
+    let inward = if f64::from(rounded) < min {
+        rounded.next_up()
+    } else if f64::from(rounded) > max {
+        rounded.next_down()
+    } else {
+        rounded
+    };
+    if (min..=max).contains(&f64::from(inward)) {
+        inward
+    } else {
+        rounded
     }
 }

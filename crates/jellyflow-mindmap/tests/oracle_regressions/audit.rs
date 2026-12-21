@@ -574,14 +574,15 @@ fn deep_reflow_and_tidy_reuse_ancestry_and_wide_indent_visits_peers_once() {
 
 #[test]
 fn external_container_drop_fits_nested_frames_in_preview_and_one_commit() {
-    let mut inner = frame(2, 0);
+    let mut inner = frame(2, 0).with_fixed_size(CanvasSize::new(96., 80.));
     inner.container = Some(id(1));
     let original = graph([frame(1, 0), inner, frame(4, 0)]);
     let mut store = GraphStore::new(original.clone());
-    let mut excerpt = card(3, 0, Auto);
-    excerpt.pos = CanvasPoint::new(390., 300.);
+    let mut excerpt = card(3, 0, Auto).with_fixed_size(CanvasSize::new(188., 150.));
+    excerpt.pos = original.nodes[&id(2)].pos;
     let mut drop = request(&[], DropIntent::InsideContainer { container: id(2) });
     drop.external_payload_id = Some("excerpt".into());
+    drop.drop_canvas_pos = Some(CanvasPoint::new(390., 300.));
     let mut preview = original.clone();
     preview.add_node(excerpt.clone());
     let mut pending = drop.clone();
@@ -600,6 +601,7 @@ fn external_container_drop_fits_nested_frames_in_preview_and_one_commit() {
     );
     assert!(matches!(outcome, DropCommitOutcome::Committed { .. }));
     assert_eq!(store.node(id(3)).unwrap().container, Some(id(2)));
+    assert_eq!(pos(&store, 3), plan.preview_positions[&id(3)]);
     for frame in [id(1), id(2)] {
         let node = store.node(frame).unwrap();
         let size = node.sizing.resolve(None, policy.default_card_size);

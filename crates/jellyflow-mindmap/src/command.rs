@@ -96,6 +96,10 @@ struct DropWire {
     drag_delta: CanvasPoint,
     raw_delta: CanvasPoint,
     external_payload_id: Option<String>,
+    #[serde(default)]
+    drop_canvas_pos: Option<CanvasPoint>,
+    #[serde(default)]
+    drop_view_pos: Option<jellyflow::ViewPoint>,
     default_batch: ChangeBatch,
 }
 fn get_preview(request: &DropRequest) -> DropPreview {
@@ -103,7 +107,7 @@ fn get_preview(request: &DropRequest) -> DropPreview {
 }
 impl From<DropWire> for DropRequest {
     fn from(w: DropWire) -> Self {
-        Self::new(
+        let mut request = Self::new(
             w.preview,
             w.drag_roots,
             w.dragging_nodes,
@@ -111,7 +115,10 @@ impl From<DropWire> for DropRequest {
             w.raw_delta,
             w.external_payload_id,
             w.default_batch,
-        )
+        );
+        request.drop_canvas_pos = w.drop_canvas_pos;
+        request.drop_view_pos = w.drop_view_pos;
+        request
     }
 }
 
