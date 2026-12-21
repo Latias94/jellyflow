@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
     BranchSide, CanvasPoint, CanvasRect, CanvasSize, DerivedEdgeRoute, EdgeId, EdgeLabelPlacement,
@@ -6,7 +6,7 @@ use jellyflow::{
 };
 
 use crate::containers::{ProposedNode, ProposedNodes, carry_collapsed_members, fit_frames};
-use crate::{ContainerFitOptions, LayoutGeometry};
+use crate::{ContainerFitOptions, LayoutError, LayoutGeometry};
 
 /// Placed position of one node returned by layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -220,65 +220,81 @@ impl LayoutResult {
 
     /// Extracts placed node positions for view-local layout overrides without mutating the document.
     ///
-    /// Preserves pinned and anchor nodes at their current positions, including when hidden in a
-    /// collapsed container. Other moved headers carry their hidden members into the view layout.
+    /// Moved headers carry their hidden members into the view layout. Pins and anchors are
+    /// resolved before solving, so these positions match the returned placement snapshot.
+    ///
+    /// # Panics
+    /// Panics on invalid geometry. Use [`Self::try_to_view_positions`] to handle conversion errors.
     #[must_use]
     pub fn to_view_positions<S: GraphSource + ?Sized>(
         &self,
         source: &S,
     ) -> BTreeMap<NodeId, CanvasPoint> {
-        let mut proposed = self.proposed_nodes(source);
+        self.try_to_view_positions(source)
+            .expect("invalid layout geometry; use try_to_view_positions to handle errors")
+    }
+
+    /// Extracts solved positions, rejecting non-finite placements or collapsed-member overflow.
+    pub fn try_to_view_positions<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<BTreeMap<NodeId, CanvasPoint>, LayoutError> {
+        let proposed = self.proposed_nodes(source);
+        validate_proposed(&proposed)?;
         let geometry = self.container_fit.as_ref().map(|(geometry, _)| geometry);
-        self.keep_constrained_headers(source, &mut proposed, geometry);
         let mut moves = Vec::new();
         for (&id, placed) in &proposed {
             let Some(node) = source.node(id) else {
                 continue;
             };
-            if self.pinned_nodes.contains(&id)
-                || self.anchor_node == Some(id)
-                || !placed.pos.is_finite()
-            {
-                continue;
-            }
             if placed.pos != node.pos {
                 moves.push((id, placed.pos));
             }
         }
-        if self.carry_members(source, &mut moves, geometry).is_none() {
-            return BTreeMap::new();
-        }
+        self.carry_members(source, &mut moves, geometry)?;
         let mut positions: BTreeMap<NodeId, CanvasPoint> = proposed
             .into_iter()
             .filter_map(|(id, placed)| {
-                let node = source.node(id)?;
-                if self.pinned_nodes.contains(&id) || self.anchor_node == Some(id) {
-                    Some((id, node.pos))
-                } else {
-                    placed.pos.is_finite().then_some((id, placed.pos))
-                }
+                source.node(id)?;
+                Some((id, placed.pos))
             })
             .collect();
         for (id, pos) in moves {
             positions.insert(id, pos);
         }
-        positions
+        Ok(positions)
     }
 
     /// Creates one batch of edits, omitting geometry and route values already present in `source`.
     /// The last placement or route for each ID wins. A fit takes precedence over its frame's
     /// placement, and pins inherited from the request take precedence over fitting.
+    ///
+    /// # Panics
+    /// Panics on invalid geometry. Use [`Self::try_into_changes`] to handle conversion errors
+    /// without losing an entire atomic batch, including its container resizes.
     #[must_use]
     pub fn into_changes<S: GraphSource + ?Sized>(
         self,
         source: &S,
         options: &LayoutApplyOptions<'_>,
     ) -> Vec<GraphChange> {
+        self.try_into_changes(source, options)
+            .expect("invalid layout geometry; use try_into_changes to handle errors")
+    }
+
+    /// Creates an atomic batch, rejecting non-finite placements or collapsed-member overflow.
+    /// The result is borrowed so a failed conversion can be retried with different apply options.
+    pub fn try_into_changes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        options: &LayoutApplyOptions<'_>,
+    ) -> Result<Vec<GraphChange>, LayoutError> {
         let epsilon = options.position_epsilon;
         let within_epsilon = |pos: CanvasPoint, current: CanvasPoint| {
             epsilon.is_finite() && epsilon > 0.0 && (pos - current).length() <= epsilon
         };
         let mut proposed = self.proposed_nodes(source);
+        validate_proposed(&proposed)?;
         if epsilon.is_finite() && epsilon > 0.0 {
             for (&id, placed) in &mut proposed {
                 if let Some(node) = source.node(id)
@@ -301,7 +317,6 @@ impl LayoutResult {
             None
         };
         let fit_geometry = fit.map(|(geometry, _)| geometry);
-        self.keep_constrained_headers(source, &mut proposed, fit_geometry);
         let fitted = fit.map_or_else(BTreeMap::new, |(geometry, fit)| {
             let merged;
             let geometry = if self
@@ -379,16 +394,11 @@ impl LayoutResult {
             }
         }
         if !moves.is_empty() {
-            if self
-                .carry_members(source, &mut moves, fit_geometry)
-                .is_none()
-            {
-                return Vec::new();
-            }
+            self.carry_members(source, &mut moves, fit_geometry)?;
             changes.insert(0, GraphChange::MoveNodes(moves));
         }
         if options.persist_resolved_sides {
-            for (id, side) in self.resolved_sides {
+            for (&id, &side) in &self.resolved_sides {
                 let Some(node) = source.node(id) else {
                     continue;
                 };
@@ -404,7 +414,12 @@ impl LayoutResult {
         }
         if options.include_edge_routes {
             let polyline = polyline_route(options.edge_route_border_radius);
-            for route in unique_routes(self.edge_routes) {
+            let routes: BTreeMap<_, _> = self
+                .edge_routes
+                .iter()
+                .map(|route| (route.edge, route))
+                .collect();
+            for route in routes.into_values() {
                 let Some(edge) = source.edge(route.edge) else {
                     continue;
                 };
@@ -425,32 +440,7 @@ impl LayoutResult {
                 }
             }
         }
-        changes
-    }
-
-    fn keep_constrained_headers<S: GraphSource + ?Sized>(
-        &self,
-        source: &S,
-        proposed: &mut ProposedNodes,
-        geometry: Option<&LayoutGeometry>,
-    ) {
-        let mut visited = HashSet::new();
-        for id in self.pinned_nodes.iter().copied().chain(self.anchor_node) {
-            let mut parent = source
-                .node(id)
-                .filter(|node| self.is_hidden_member(node, geometry))
-                .and_then(|node| node.container);
-            while let Some(id) = parent.filter(|&id| visited.insert(id)) {
-                let Some(owner) = source.node(id) else { break };
-                if let Some(placed) = proposed.get_mut(&id)
-                    && (self.collapsed_containers.contains_key(&id)
-                        || geometry.is_some_and(|geometry| geometry.is_container_collapsed(&owner)))
-                {
-                    placed.pos = owner.pos;
-                }
-                parent = owner.container;
-            }
-        }
+        Ok(changes)
     }
 
     fn carry_members<S: GraphSource + ?Sized>(
@@ -458,7 +448,7 @@ impl LayoutResult {
         source: &S,
         moves: &mut Vec<(NodeId, CanvasPoint)>,
         geometry: Option<&LayoutGeometry>,
-    ) -> Option<()> {
+    ) -> Result<(), LayoutError> {
         carry_collapsed_members(
             source,
             moves,
@@ -472,6 +462,7 @@ impl LayoutResult {
             },
             |node| self.is_hidden_member(node, geometry),
         )
+        .ok_or(LayoutError::InvalidGeometry)
     }
 
     fn is_hidden_member(&self, node: &NodeFacts<'_>, geometry: Option<&LayoutGeometry>) -> bool {
@@ -498,10 +489,22 @@ impl LayoutResult {
                     ProposedNode {
                         pos: placed.pos,
                         size,
+                        preserve_frame: self.timeline.is_some()
+                            && self.solved_containers.contains(&placed.node),
                     },
                 )
             })
             .collect()
+    }
+}
+
+fn validate_proposed(proposed: &ProposedNodes) -> Result<(), LayoutError> {
+    if proposed.values().any(|placed| {
+        !placed.pos.is_finite() || placed.size.is_some_and(|size| !size.is_positive_finite())
+    }) {
+        Err(LayoutError::InvalidGeometry)
+    } else {
+        Ok(())
     }
 }
 

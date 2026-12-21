@@ -13,8 +13,14 @@ use jellyflow_layout::{
     LayoutRequest, LayoutResult, LayoutScope, TreeMode, fit_containers, layout,
 };
 
+#[path = "request_regressions/budgets.rs"]
+mod budgets;
 #[path = "request_regressions/collapsed.rs"]
 mod collapsed;
+#[path = "request_regressions/recipes.rs"]
+mod recipes;
+#[path = "request_regressions/serde_compat.rs"]
+mod serde_compat;
 
 fn card(x: f32, y: f32) -> Node {
     Node::new("card", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(40.0, 30.0))

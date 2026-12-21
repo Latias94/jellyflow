@@ -44,6 +44,8 @@ pub use align::{
     DistributeAxis, GroupPadding, NodeAlignment, align_nodes, align_nodes_in_view,
     distribute_nodes, distribute_nodes_in_view, group_bounds_for_nodes, group_bounds_in_view,
 };
+/// Axis shared by alignment and distribution policies.
+pub type AlignmentAxis = DistributeAxis;
 pub use containers::{ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, fit_containers};
 pub use geometry::LayoutGeometry;
 pub use matrix::{
@@ -59,7 +61,8 @@ pub use request::{
 pub use result::{LayoutApplyOptions, LayoutEdgeRoute, LayoutNodePosition, LayoutResult};
 pub use routing::{EdgeRouteRequest, EdgeRouteResult, route_edges};
 pub use timeline::{
-    TimelineBand, TimelineGeometry, TimelineLaneBand, TimelineTickSpan, compute_timeline_bands,
+    TimelineBand, TimelineGeometry, TimelineLane, TimelineLaneBand, TimelineTickSpan,
+    compute_timeline_bands,
 };
 
 use jellyflow::{GraphSource, NodeId};
@@ -87,6 +90,8 @@ pub enum LayoutError {
     InvalidOptions(&'static str),
     #[error("node {0} has invalid geometry")]
     InvalidNodeGeometry(NodeId),
+    #[error("layout conversion produced non-finite geometry")]
+    InvalidGeometry,
     #[error("missing node position for {0}")]
     MissingNodePosition(NodeId),
     #[error("could not resolve overlap for node {0}")]
@@ -97,6 +102,12 @@ pub enum LayoutError {
     WorkBudgetExceeded,
     #[error("layout algorithm failed: {0}")]
     AlgorithmFailed(String),
+}
+
+impl LayoutError {
+    /// The shared projection, solver, or post-processing work limit was exhausted.
+    #[allow(non_upper_case_globals)]
+    pub const BudgetExceeded: Self = Self::WorkBudgetExceeded;
 }
 
 /// Runs the algorithm selected by `request` without changing the source document.
@@ -164,7 +175,8 @@ fn solve_layout<S: GraphSource + ?Sized>(
     let mut work = WorkBudget::new(request.budget.max_work_steps);
     let run = PreparedRun::prepare(source, request, &mut work)?;
     let placements = solve(&run.input, &mut work)?;
-    let mut result = run.finish(placements)?;
+    let mut result = run.finish(placements, &mut work)?;
+    work.charge(request.geometry.collapsed_containers.len())?;
     result.collapsed_containers.extend(
         request
             .geometry
@@ -173,13 +185,37 @@ fn solve_layout<S: GraphSource + ?Sized>(
             .map(|(&id, &size)| (id, size)),
     );
     if !result.collapsed_containers.is_empty() {
+        work.charge(
+            request
+                .geometry
+                .visible_nodes
+                .as_ref()
+                .map_or(0, |nodes| nodes.len()),
+        )?;
         result
             .visible_nodes
             .clone_from(&request.geometry.visible_nodes);
     }
     let constraints = &request.constraints;
-    result.pinned_nodes.clone_from(&constraints.pinned_nodes);
-    result.anchor_node = constraints.anchor_node;
+    work.charge(constraints.pinned_nodes.len())?;
+    result.pinned_nodes.extend(&constraints.pinned_nodes);
+    result.anchor_node = result.anchor_node.or(constraints.anchor_node);
+    if let LayoutAlgorithm::Timeline(options) = &request.algorithm {
+        timeline::bind_containers(source, request, options, &mut result, &mut work)?;
+    }
+    if let Some(fit) = &constraints.container_fit {
+        let geometry = &request.geometry;
+        work.charge(geometry.node_sizes.len())?;
+        work.charge(
+            geometry
+                .visible_nodes
+                .as_ref()
+                .map_or(0, |nodes| nodes.len()),
+        )?;
+        work.charge(geometry.collapsed_containers.len())?;
+        work.charge(geometry.endpoint_proxies.len())?;
+        work.charge(fit.pinned_containers.len())?;
+    }
     result.container_fit = constraints
         .container_fit
         .as_ref()
