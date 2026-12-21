@@ -264,10 +264,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Registers an inline editor after the host has opened it, or clears it when it closes.
     pub fn set_editing_node(&mut self, node: Option<NodeId>, cx: &mut Context<Self>) {
-        let mut engine = self.engine.borrow_mut();
-        let before = engine.editing_node();
-        engine.set_editing_node(node);
-        if engine.editing_node() != before {
+        let changed = {
+            let mut engine = self.engine.borrow_mut();
+            let before = engine.editing_node();
+            engine.set_editing_node(node);
+            engine.editing_node() != before
+        };
+        self.publish_pending_events(cx);
+        if changed {
             cx.notify();
         }
     }

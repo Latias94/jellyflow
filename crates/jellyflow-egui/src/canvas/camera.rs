@@ -104,13 +104,12 @@ impl FlowCanvasState {
         let Some(effects) = self.engine.goto_bookmark(source, name, transition) else {
             return false;
         };
-        let changed = effects.redraw
-            && (self.engine.viewport() != viewport
-                || self.engine.viewport_destination() != destination
-                || effects
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. })));
+        let changed = self.engine.viewport() != viewport
+            || self.engine.viewport_destination() != destination
+            || effects
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. }));
         self.queue_camera_effects(effects);
         changed
     }
@@ -302,12 +301,8 @@ impl FlowCanvasState {
         transition: Option<ViewportTransition>,
     ) -> bool {
         self.sync_reduce_motion();
-        self.engine.sync(source);
-        let Some(bounds) = self.engine.view().content_bounds(source, false) else {
-            return false;
-        };
-        self.engine.fit_bounds_avoiding_panel(
-            bounds,
+        self.engine.fit_content_avoiding_panel(
+            source,
             viewport_size,
             self.minimap_bounds(),
             padding,
@@ -406,19 +401,44 @@ impl FlowCanvasState {
             return false;
         };
         self.sync_reduce_motion();
-        self.engine.set_zoom(size, zoom, transition)
+        let before = self.engine.viewport();
+        let was_ticking = self.engine.needs_tick();
+        let changed = self.engine.set_zoom(size, zoom, transition);
+        self.finish_programmatic_camera(before, was_ticking, changed)
     }
 
     pub fn reset_zoom(&mut self, transition: Option<ViewportTransition>) -> bool {
         self.set_zoom(1.0, transition)
     }
 
-    pub fn zoom_by(&mut self, factor: f32, transition: Option<ViewportTransition>) {
+    pub fn zoom_by(&mut self, factor: f32, transition: Option<ViewportTransition>) -> bool {
         let Some(size) = self.camera_size() else {
-            return;
+            return false;
         };
         self.sync_reduce_motion();
-        self.engine.zoom_by(size, factor, transition);
+        let before = self.engine.viewport();
+        let was_ticking = self.engine.needs_tick();
+        let changed = self.engine.zoom_by(size, factor, transition);
+        self.finish_programmatic_camera(before, was_ticking, changed)
+    }
+
+    fn finish_programmatic_camera(
+        &mut self,
+        before: ViewportTransform,
+        was_ticking: bool,
+        changed: bool,
+    ) -> bool {
+        let after = self.engine.viewport();
+        if after != before {
+            self.queue_events([CanvasEvent::ViewportChanged {
+                viewport: after,
+                origin: jellyflow::ChangeOrigin::Programmatic,
+            }]);
+        }
+        if !was_ticking && self.engine.needs_tick() {
+            self.input.clear_timebase();
+        }
+        changed
     }
 
     /// Pans by a delta in view points relative to the camera destination.

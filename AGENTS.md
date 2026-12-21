@@ -66,7 +66,7 @@ python3 tools/publish_workspace.py --dry-run
 - **Shared adapter geometry & host state**: Derive edge label paint, knockout, and hit rectangles from core `resolve_edge_label_rects(...)` in both `jellyflow-egui` and `jellyflow-gpui` (separating visual label rects from expanded `min_hit_size` in `FrameHits`); keep `jellyflow-egui` `ime_state`, focused-window repaint gating, and pass-scoped `sync_host_mutations` backed by one shared state.
 - **Seam evolution**: Public cross-seam structs and enums (`NodeFacts`, `EdgeFacts`, `RenderLayoutOptions`, `CanvasEffects`, `CanvasEvent`, `DropIntent`, `ApplyOutcome`, `LayoutRequest`, etc.) carry `#[non_exhaustive]` or private fields with builders and readers.
 - **Zero idle frame ticks**: `CanvasEngine::needs_tick()` is `true` strictly while viewport animation, layout animation, or drag auto-pan is active.
-- **Contract-driven gate tests**: Back policy truth tables (`invariants_matrix`, `Theme × Layout` matrices), interleaved engine transitions (`engine_state_machine_fuzz`), degenerate geometry (`degenerate_geometry`), frozen prior-version JSON fixtures (`serde_compat`), and `docs/best-practices.md` recipes with runnable tests.
+- **Contract-driven gate tests**: Back policy truth tables (`invariants_matrix`, `Theme × Layout` matrices, pairwise cross-feature combinations such as collapsed containers × derived routes/layout pins), non-dyadic `f32` 1-ULP geometry/seam/clearance cases, interleaved engine transitions (`engine_state_machine_fuzz`), degenerate geometry (`degenerate_geometry`), frozen prior-version JSON fixtures (`serde_compat`), and `docs/best-practices.md` recipes with runnable compile-checked tests (verifying release-doc API names against live source).
 
 ## Architecture References
 

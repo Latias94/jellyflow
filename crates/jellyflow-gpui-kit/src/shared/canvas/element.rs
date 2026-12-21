@@ -733,18 +733,52 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             .collect();
         let label_rects = resolve_edge_label_rects(viewport, &candidates, &obstacles);
         state.labels.reserve(measured_labels.len());
+        let clip_rect = ViewRect::new(
+            ViewPoint::default(),
+            ViewSize::new(
+                f32::from(mask.bounds.size.width),
+                f32::from(mask.bounds.size.height),
+            ),
+        );
         for ((item, mut element, attach_target), label_rect) in
             measured_labels.into_iter().zip(label_rects)
         {
-            hits.push_label_with_min_hit(
-                item.edge,
-                item.label_index,
-                label_rect,
-                self.appearance.min_hit_size,
-            );
             let Some(label_rect) = label_rect else {
+                hits.push_label_with_min_hit(
+                    item.edge,
+                    item.label_index,
+                    None,
+                    self.appearance.min_hit_size,
+                );
                 continue;
             };
+            let clipped = label_rect.intersect(clip_rect);
+            let min_hit = clipped.map_or(ViewSize::default(), |visible| {
+                let slack_x = (visible.left() - clip_rect.left())
+                    .min(clip_rect.right() - visible.right())
+                    .max(0.0);
+                let slack_y = (visible.top() - clip_rect.top())
+                    .min(clip_rect.bottom() - visible.bottom())
+                    .max(0.0);
+                let cap = |requested: f32, limit: f32| {
+                    if requested.is_finite() {
+                        requested.min(limit)
+                    } else {
+                        0.0
+                    }
+                };
+                ViewSize::new(
+                    cap(
+                        self.appearance.min_hit_size.width,
+                        visible.size.width + slack_x * 2.0,
+                    ),
+                    cap(
+                        self.appearance.min_hit_size.height,
+                        visible.size.height + slack_y * 2.0,
+                    ),
+                )
+            });
+            hits.push_label_with_min_hit(item.edge, item.label_index, clipped, min_hit);
             if attach_target {
                 state.attach_label_rect = Some(label_rect);
             }

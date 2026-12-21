@@ -303,7 +303,7 @@ impl StudyStore {
                 _ => return reject("The targeted label is unavailable."),
             },
             None => Placement::along_path(if progress.is_finite() {
-                progress.clamp(0.15, 0.85)
+                progress.clamp(0.0, 1.0)
             } else {
                 0.5
             }),

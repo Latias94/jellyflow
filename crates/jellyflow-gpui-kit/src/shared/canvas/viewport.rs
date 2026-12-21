@@ -322,13 +322,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) -> bool {
         self.move_camera(window, cx, |engine, source, size| {
-            engine.sync(source);
-            engine
-                .view()
-                .content_bounds(source, false)
-                .is_some_and(|bounds| {
-                    engine.fit_bounds_avoiding_panel(bounds, size, panel, padding_px, transition)
-                })
+            engine.fit_content_avoiding_panel(source, size, panel, padding_px, transition)
         })
     }
 
@@ -841,10 +835,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .engine
             .borrow_mut()
             .focus_node(source, node, 0.65, transition);
-        if select {
+        self.apply_effects(effects, window, cx);
+        if select
+            && self
+                .engine
+                .borrow()
+                .view()
+                .is_node_effectively_visible(node)
+        {
             self.select_node(Some(node), cx);
         }
-        self.apply_effects(effects, window, cx);
     }
 
     pub fn toggle_collapse(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {

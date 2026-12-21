@@ -192,6 +192,7 @@ pub(super) fn paste_actions(
     bindings: InputBindings,
     window_focused: bool,
     keyboard_blocked: bool,
+    cancel_pending: bool,
 ) -> Vec<(usize, PasteAction)> {
     let id = Id::unique(("jellyflow-paste", ctx.viewport_id()));
     let pass = ctx.cumulative_pass_nr();
@@ -222,6 +223,9 @@ pub(super) fn paste_actions(
         return Vec::new();
     }
     scope.pass = Some(pass);
+    if cancel_pending && scope.focus.is_some_and(|owner| owner.widget == canvas.widget) {
+        scope.set_focus(None);
+    }
     let actions = ctx.input(|input| {
         // Observe raw releases even if another widget consumed them.
         let raw = &input.raw.events;

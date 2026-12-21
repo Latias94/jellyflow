@@ -63,7 +63,7 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 - `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, ghost slots, atomic fold compaction (`toggle_fold_compacted`, `sync_and_animate_from_snapshot`, `CompactionOptions`), peek reveal compaction, `MindmapTheme` (`resolve_node_style_in_layout`), keyboard navigation and collector targets.
 - `crates/jellyflow-gpui/src/` — Official Zed `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules, `NodeRenderContext::hovered_port`, `BendHandle` shaping with label clearance).
 - `crates/jellyflow-gpui-kit/src/` — `gpui-kit 1.0` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `ThemeAppearance`, standalone lockfile, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
-- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas.rs`, `node.rs`, `paint.rs`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with `FlowCanvasState::sync_host_mutations`, `ime_state`, `InteractionSnapshot`-aligned `nodrag_response`, scoped multi-canvas paste/multi-touch ownership, AccessKit/ARIA widget semantics, and `ExternalDragPayload` drop previews.
+- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas/`, `node.rs`, `paint/`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with `FlowCanvasState::sync_host_mutations`, `ime_state`, `InteractionSnapshot`-aligned `nodrag_response`, scoped multi-canvas paste/multi-touch ownership, AccessKit/ARIA widget semantics, and `ExternalDragPayload` drop previews.
 
 ## Core Data & Ownership Contracts
 

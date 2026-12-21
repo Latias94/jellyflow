@@ -4,8 +4,7 @@
 use super::*;
 use jellyflow::EdgeMarkerKind::{Bar, Circle, CircleOpen};
 use jellyflow_layout::{
-    GroupPadding, LayoutConstraints, LayoutRequest, LayoutScope, MatrixGeometry, MatrixOptions,
-    layout,
+    GroupPadding, LayoutRequest, LayoutScope, MatrixGeometry, MatrixOptions, layout,
 };
 
 const MATRIX: &str = "SYNTHESIS THEMES & CROSS-PAPER MATRIX";
@@ -68,10 +67,10 @@ pub(super) fn build() -> Diagram {
     let mut matrix_options = MatrixOptions::default()
         .with_rows(3)
         .with_cols(2)
-        .with_min_cell_size(CanvasSize::new(224., 180.))
-        .with_cell_padding(GroupPadding::new(42., 10., 28., 20.))
+        .with_min_cell_size(CanvasSize::new(240., 184.))
+        .with_cell_padding(GroupPadding::new(37., 12., 37., 12.))
         .with_row_gap(16.)
-        .with_col_gap(30.);
+        .with_col_gap(24.);
     let mut matrix_nodes = Vec::new();
     let mut comparisons = Vec::new();
     for (i, (theme, claim, verdict, reason, c)) in [
@@ -101,10 +100,10 @@ pub(super) fn build() -> Diagram {
     .enumerate()
     {
         let theme = g.add_node(
-            card("theme", theme, claim, c, [724., 102., 204., 110.]).with_container(themes),
+            card("theme", theme, claim, c, [716., 97., 204., 110.]).with_container(themes),
         );
         let comparison = g.add_node(
-            card("comparison", verdict, reason, c, [724., 102., 216., 110.]).with_container(themes),
+            card("comparison", verdict, reason, c, [716., 97., 216., 110.]).with_container(themes),
         );
         matrix_options = matrix_options
             .with_item(theme, i, 0)
@@ -131,9 +130,10 @@ pub(super) fn build() -> Diagram {
         }
         comparisons.push(comparison);
     }
-    let matrix_request = LayoutRequest::matrix(matrix_options)
-        .with_scope(LayoutScope::nodes(matrix_nodes))
-        .with_constraints(LayoutConstraints::default().with_margin(CanvasSize::new(704., 60.)));
+    // Scoped matrix anchors its top-left card to the seeded corner `(716, 97)`
+    // so `cells_bounds` spans `[704.., 60..]` symmetrically inside the frame.
+    let matrix_request =
+        LayoutRequest::matrix(matrix_options).with_scope(LayoutScope::nodes(matrix_nodes));
     let matrix_result = layout(&g, &matrix_request).expect("valid 3x2 synthesis matrix");
     let matrix_geometry = matrix_result
         .matrix
@@ -143,9 +143,10 @@ pub(super) fn build() -> Diagram {
         g.nodes.get_mut(&placed.node).unwrap().pos = placed.pos;
     }
     let themes_frame = g.nodes.get_mut(&themes).unwrap();
-    let frame_w = matrix_geometry.cells_bounds.right() - themes_frame.pos.x + 12.;
-    themes_frame.sizing = jellyflow::NodeSizing::fixed(frame_w.max(510.), HEIGHT);
-    let verdicts_x = themes_frame.pos.x + frame_w.max(510.) + 66.;
+    let frame_w = matrix_geometry.cells_bounds.size.width;
+    themes_frame.pos.x = matrix_geometry.cells_bounds.left();
+    themes_frame.sizing = jellyflow::NodeSizing::fixed(frame_w, HEIGHT);
+    let verdicts_x = themes_frame.pos.x + frame_w + 66.;
     g.nodes.get_mut(&verdicts).unwrap().pos.x = verdicts_x;
     let gap = g.add_node(
         card(

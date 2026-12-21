@@ -463,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn ocean_has_balanced_wings_a_fork_a_summary_and_a_cross_link() {
+    fn ocean_has_balanced_wings_a_summary_and_a_cross_link() {
         let scene = MindmapScene::new();
         let graph = scene.editor.store.graph();
         graph.validate().unwrap();

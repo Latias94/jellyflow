@@ -322,8 +322,19 @@ pub(crate) struct NativeInput {
     had_focus: bool,
     copy_key: bool,
     cut_key: bool,
+    paste_fence_dirty: bool,
     graph_clipboard_marker: Option<(DocumentKey, String)>,
     suppress_text: bool,
+}
+
+impl NativeInput {
+    pub(crate) fn clear_timebase(&mut self) {
+        self.time = None;
+    }
+
+    pub(crate) fn cancel_pending_paste(&mut self) {
+        self.paste_fence_dirty = true;
+    }
 }
 
 #[derive(Default)]
@@ -542,6 +553,7 @@ impl NativeInput {
             self.copy_key = false;
             self.cut_key = false;
         }
+        let cancel_pending_paste = std::mem::take(&mut self.paste_fence_dirty);
         let paste = paste_actions(
             ctx,
             canvas,
@@ -549,6 +561,7 @@ impl NativeInput {
             frame.engine.profile().bindings,
             frame.effects.focused,
             keyboard_blocked,
+            cancel_pending_paste,
         );
         if !frame.effects.focused {
             touch_owner(ctx, canvas, any_touches, false);

@@ -380,11 +380,18 @@ impl FlowCanvasState {
 
     /// Sets the node whose editor the host is mounting, or clears edit mode when it closes.
     pub fn set_editing_node(&mut self, node: Option<NodeId>) {
+        if node.is_some() {
+            self.input.cancel_pending_paste();
+        }
         self.engine.set_editing_node(node);
+        self.drain_engine_events();
     }
 
     /// Gives a host text editor ownership of keyboard and clipboard input.
     pub fn set_external_text_editing(&mut self, active: bool) {
+        if active {
+            self.input.cancel_pending_paste();
+        }
         let effects = self.engine.set_external_text_editing(active);
         self.queue_events(effects.events);
         self.drain_engine_events();
